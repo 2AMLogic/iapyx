@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{prose, tables, unfenced};
+use common::{prose, read, repo_root, tables, unfenced};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -46,18 +46,6 @@ const SPEC_HEADER: [&str; 5] = ["Source", "Revision", "Licence", "Read on", "Sco
 const STATUSES: [&str; 2] = ["built", "planned"];
 const ACCESS: [&str; 2] = ["open to all", "spec route only"];
 const NONE: &str = "—";
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("the crate directory sits inside the repository")
-        .to_path_buf()
-}
-
-fn read(relative: &str) -> String {
-    let path = repo_root().join(relative);
-    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{relative}: {error}"))
-}
 
 fn without_code(line: &str) -> String {
     let mut text = String::new();
