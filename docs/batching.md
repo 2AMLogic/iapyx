@@ -88,8 +88,8 @@ scoped to the lane:
   the lane's log. A combined log interleaves them with a lane prefix when
   asked for.
 - **Dumps** are per lane, and a lane's dump equals its single-run dump.
-- **Finish and status**: `$finish`, `$fatal`, `$stop` and the time limit end
-  the lane, not the batch. The batch's exit status is 0 only if every lane
+- **Finish and status**: `$finish`, `$fatal` and the time limit end the
+  lane, not the batch (`$stop` is refused in batch mode, §5.4). The batch's exit status is 0 only if every lane
   passed; the per-lane records say which did.
 - **Environment and subprocesses**: `$getenv`, `$setenv` and `$system` act
   in the lane's scope. A construct whose effect the engine cannot scope to a
@@ -150,10 +150,10 @@ per lane: about ten register operations per register, against one for a
 two-state add. Packed pays for it per plane. Hand counts for 256 lanes with
 256-bit registers:
 
-| Operation on 256 lanes | Packed | Strided | One lane at a time |
+| Operation on 256 lanes | Packed | Strided | One lane at a time (word-level) |
 |---|---|---|---|
 | 1-bit AND | 2 | 2 (same layout) | about 500 |
-| 32-bit bitwise AND | 64 | 64 | about 16,000 |
+| 32-bit bitwise AND | 64 | 64 | about 500 |
 | 32-bit add | about 380 | about 320 | 1,500–2,000 |
 | 32 × 32 multiply | over 10,000 | about 320 | about 2,000 |
 | Read one lane's 32-bit value | about 64 | 1 | 1 |
@@ -320,8 +320,8 @@ precisely when event-driven evaluation is losing to divergence:
   work for one lane, so the slicing gain falls from W towards 1.
 - Oblivious work is per slot, whatever changed. It erodes only with *time
   divergence*: with whether the lanes have their events in the same slots.
-  Tests that share a clock have (§4.4), so the sweep keeps nearly the full
-  W.
+  Tests that share a clock have little time divergence (§4.4), so the sweep
+  keeps nearly the full W.
 
 **When the sweep is allowed.** It reschedules work; it may not change what
 a lane can observe. A zero-delay combinational cone may be swept when it is
@@ -808,7 +808,8 @@ Chung and Chung developed a global-clock schedule, a hybrid of it with
 Chandy–Misra, and a lookahead variant for the Connection Machine, all three
 ahead of Time Warp in their experiments [S17]; Seth et al. found that on an
 SIMD machine each method of reducing message traffic slowed the simulation
-down, the deciding costing more than the messages [S18]; Avril and Tropper
+down, the decision about which messages to send costing more than the
+messages it saved [S18]; Avril and Tropper
 clustered Time Warp and traded checkpoint memory against speed [S19].
 Fujimoto's survey records that vectorisation on supercomputers gave
 single-run discrete event simulation little benefit. Kim et al. partition one
