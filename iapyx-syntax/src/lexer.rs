@@ -1,15 +1,24 @@
-//! The lexer: source text to tokens and trivia (IEEE 1364-2005 clause 2).
+//! The lexer: source text to tokens and trivia (IEEE 1364-2005 clause 2,
+//! and the lexical conventions IEEE 1800 adds in its clause 5).
 //!
 //! Every byte of the text becomes exactly one token, so lexing is lossless.
 //! White space, comments and compiler directives are trivia tokens: the
 //! parser keeps them in the tree and skips them. A based number is lexed as
 //! up to three tokens, its size, its base and its digits, because the
 //! standard lets white space stand between them (§2.5.1).
+//!
+//! The language decides which words are keywords: [`lex`] reads a text as
+//! Verilog-2005, where the words IEEE 1800 reserves are identifiers, and
+//! [`lex_in`] reads it as SystemVerilog, where they are keywords and the
+//! time literal, the apostrophe, `::`, `++` and `--` are tokens. In
+//! SystemVerilog, `` `begin_keywords "1364-2001" `` and `` `end_keywords ``
+//! switch the keyword set for a stretch of the text (§22.14).
 
 use alloc::vec::Vec;
 
 use crate::syntax_kind::SyntaxKind::{self, *};
 use crate::text::TextRange;
+use crate::Language;
 
 /// One token as the lexer produces it: a kind and the range it covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,12 +41,19 @@ pub struct Lexed {
     pub errors: Vec<LexError>,
 }
 
-/// Splits `source` into tokens, trivia included.
+/// Splits `source` into tokens, trivia included, read as Verilog-2005.
 pub fn lex(source: &str) -> Lexed {
+    lex_in(source, Language::Verilog2005)
+}
+
+/// Splits `source` into tokens, trivia included, read in `language`.
+pub fn lex_in(source: &str, language: Language) -> Lexed {
     let mut lexer = Lexer {
         source,
         bytes: source.as_bytes(),
         pos: 0,
+        language,
+        keywords: Vec::new(),
         tokens: Vec::new(),
         errors: Vec::new(),
     };
@@ -69,6 +85,10 @@ struct Lexer<'a> {
     source: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    language: Language,
+    /// The keyword sets opened by `` `begin_keywords `` and not yet closed
+    /// (§22.14), the innermost last.
+    keywords: Vec<Language>,
     tokens: Vec<RawToken>,
     errors: Vec<LexError>,
 }
@@ -313,12 +333,44 @@ impl<'a> Lexer<'a> {
         let name = &self.source[start + 1..self.pos];
         if NO_ARGUMENT.contains(&name) {
             self.push(DIRECTIVE, start);
+            if name == "end_keywords" {
+                self.keywords.pop();
+            }
         } else if is_directive(name) {
             self.directive_line(name == "define");
             self.push(DIRECTIVE, start);
+            if name == "begin_keywords" && self.language.is_systemverilog() {
+                self.begin_keywords(start);
+            }
         } else {
             self.push(MACRO_CALL, start);
         }
+    }
+
+    /// The keyword set a `` `begin_keywords "standard" `` directive opens
+    /// (§22.14): the keywords of IEEE 1364 for a 1364 standard, of IEEE
+    /// 1800 for any other. The keywords of 1364-2005 stand for every
+    /// generation of 1364 the directive may name.
+    fn begin_keywords(&mut self, start: usize) {
+        let directive = &self.source[start..self.pos];
+        let standard = directive
+            .split('"')
+            .nth(1)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let keywords = if standard.starts_with("1364") {
+            Language::Verilog2005
+        } else {
+            Language::SystemVerilog
+        };
+        self.keywords.push(keywords);
+    }
+
+    /// The keyword set in effect: the language of the text, or the one the
+    /// innermost `` `begin_keywords `` opened.
+    fn keyword_language(&self) -> Language {
+        self.keywords.last().copied().unwrap_or(self.language)
     }
 
     /// The rest of a directive's line, with the line continuations a
@@ -388,6 +440,10 @@ impl<'a> Lexer<'a> {
                     self.push(BASED_DIGITS, digits);
                 }
             }
+            _ if self.language.is_systemverilog() => {
+                self.pos += 1;
+                self.push(APOSTROPHE, start);
+            }
             _ => {
                 self.pos += 1;
                 self.push(UNKNOWN, start);
@@ -431,6 +487,33 @@ impl<'a> Lexer<'a> {
         } else {
             self.push(INT_NUMBER, start);
         }
+        // A time literal (IEEE 1800 §5.8) is a number and its unit, which
+        // stands directly after it: `1ns`, `2.1ms`.
+        if self.language.is_systemverilog() {
+            if let Some(len) = self.time_unit() {
+                let unit = self.pos;
+                self.pos += len;
+                self.push(TIME_UNIT, unit);
+            }
+        }
+    }
+
+    /// The length of the time unit at the position, when a unit stands
+    /// there and no identifier continues it: `1ns` is a time literal and
+    /// `1step` is a number and a name.
+    fn time_unit(&self) -> Option<usize> {
+        const UNITS: [&[u8]; 6] = [b"fs", b"ps", b"ns", b"us", b"ms", b"s"];
+        UNITS
+            .iter()
+            .copied()
+            .find(|unit| {
+                self.starts_with(unit)
+                    && !self
+                        .bytes
+                        .get(self.pos + unit.len())
+                        .is_some_and(|&byte| is_ident_char(byte))
+            })
+            .map(|unit| unit.len())
     }
 
     fn ident(&mut self) {
@@ -440,7 +523,7 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
         }
         let text = &self.source[start..self.pos];
-        let kind = SyntaxKind::from_keyword(text).unwrap_or(IDENT);
+        let kind = SyntaxKind::from_keyword_in(text, self.keyword_language()).unwrap_or(IDENT);
         self.push(kind, start);
     }
 
@@ -456,6 +539,9 @@ impl<'a> Lexer<'a> {
             b'[' => (LBRACKET, 1),
             b']' => (RBRACKET, 1),
             b';' => (SEMI, 1),
+            b':' if self.language.is_systemverilog() && self.peek_at(1) == Some(b':') => {
+                (COLON2, 2)
+            }
             b':' => (COLON, 1),
             b',' => (COMMA, 1),
             b'.' => (DOT, 1),
@@ -467,12 +553,14 @@ impl<'a> Lexer<'a> {
             b'%' if self.peek_at(1) == Some(b'=') => (PERCENT_EQ, 2),
             b'%' => (PERCENT, 1),
             b'+' if self.peek_at(1) == Some(b':') => (PLUS_COLON, 2),
+            b'+' if self.language.is_systemverilog() && self.peek_at(1) == Some(b'+') => (PLUS2, 2),
             b'+' if self.starts_with(b"+=>") => (PLUS, 1),
             b'+' if self.peek_at(1) == Some(b'=') => (PLUS_EQ, 2),
             b'+' => (PLUS, 1),
             b'-' if self.peek_at(1) == Some(b':') => (DASH_COLON, 2),
             b'-' if self.peek_at(1) == Some(b'>') => (ARROW, 2),
             b'-' if self.starts_with(b"-=>") => (DASH, 1),
+            b'-' if self.language.is_systemverilog() && self.peek_at(1) == Some(b'-') => (DASH2, 2),
             b'-' if self.peek_at(1) == Some(b'=') => (DASH_EQ, 2),
             b'-' => (DASH, 1),
             b'*' if self.peek_at(1) == Some(b'*') => (POW, 2),

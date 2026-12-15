@@ -1,5 +1,5 @@
 //! The recursive-descent parser: tokens to a lossless tree (IEEE 1364-2005,
-//! Annex A).
+//! Annex A, and the productions IEEE 1800 adds to Annex A).
 //!
 //! The parser reads the token stream the lexer produces, keeping trivia in
 //! the tree, and builds one node per production of Annex A. It never
@@ -12,6 +12,13 @@
 //!
 //! A compiler directive is trivia and a text macro substitution is an
 //! opaque item, so a file that has not been preprocessed still parses.
+//!
+//! The productions of Verilog-2005 are in this file; the productions IEEE
+//! 1800 adds are in [`sv`], reached from the places a construct of either
+//! language may appear. A production the two languages share, a module
+//! header or a continuous assignment, is parsed here for both.
+
+mod sv;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -20,11 +27,11 @@ use alloc::vec::Vec;
 
 use crate::diagnostics::Diagnostic;
 use crate::green::{Event, TreeBuilder};
-use crate::lexer::{lex, RawToken};
+use crate::lexer::{lex_in, RawToken};
 use crate::syntax_kind::SyntaxKind::{self, *};
 use crate::text::{TextRange, TextSize};
 
-use crate::{LineIndex, Parse};
+use crate::{Language, LineIndex, Parse};
 
 /// The deepest nesting of expressions the parser follows before it stops
 /// and reports, so a pathological input cannot overflow the stack.
@@ -40,9 +47,9 @@ const MAX_NEST: usize = 500;
 /// A mark the parser opens a node with; `complete` closes it.
 type Mark = usize;
 
-/// Parses the text of one file.
-pub fn parse(source: &str) -> Parse {
-    let lexed = lex(source);
+/// Parses the text of one file in `language`.
+pub fn parse_in(source: &str, language: Language) -> Parse {
+    let lexed = lex_in(source, language);
     let mut tokens = lexed.tokens;
     tokens.push(RawToken {
         kind: EOF,
@@ -58,6 +65,7 @@ pub fn parse(source: &str) -> Parse {
         source,
         tokens,
         pos: 0,
+        language,
         events: Vec::new(),
         diagnostics,
         suppress: false,
@@ -88,6 +96,8 @@ struct Parser<'s> {
     tokens: Vec<RawToken>,
     /// The index into `tokens` of the next token, which may be trivia.
     pos: usize,
+    /// The language the text is read as.
+    language: Language,
     events: Vec<Event>,
     diagnostics: Vec<Diagnostic>,
     /// Whether a diagnostic was already recorded for the construct being
@@ -128,6 +138,11 @@ impl<'s> Parser<'s> {
             }
         }
         self.tokens[index].kind
+    }
+
+    /// Whether the text is read as IEEE 1800.
+    fn is_sv(&self) -> bool {
+        self.language.is_systemverilog()
     }
 
     fn at(&self, kind: SyntaxKind) -> bool {
@@ -308,8 +323,8 @@ impl<'s> Parser<'s> {
         let mut level = 0usize;
         while !self.at(EOF) {
             match self.kind() {
-                KW_begin | KW_fork | KW_case | KW_casez | KW_casex => level += 1,
-                KW_end | KW_join | KW_endcase => {
+                kind if kind.is_block_start() || kind.is_case_keyword() => level += 1,
+                kind if kind.is_block_end() || kind == KW_endcase => {
                     if level == 0 {
                         break;
                     }
@@ -327,7 +342,9 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// Whether a token may start a module item (§A.1.4).
+    /// Whether a token may start a module item (§A.1.4), or an item of a
+    /// body IEEE 1800 defines, an interface or a package (§A.1.2, §A.1.4).
+    /// The keywords only IEEE 1800 reserves never occur in Verilog-2005.
     fn at_item_start(&self) -> bool {
         match self.kind() {
             SEMI | KW_endmodule | KW_endprimitive | KW_endgenerate | KW_endspecify | KW_end
@@ -337,7 +354,12 @@ impl<'s> Parser<'s> {
             | KW_input | KW_output | KW_inout | KW_reg | KW_integer | KW_real | KW_time
             | KW_realtime | KW_event | KW_genvar | KW_function | KW_task | IDENT
             | ESCAPED_IDENT | MACRO_CALL | LPAREN | EOF => true,
-            kind => kind.is_net_type() || kind.is_gate_type(),
+            KW_endinterface | KW_endpackage | KW_interface | KW_package | KW_always_comb
+            | KW_always_ff | KW_always_latch | KW_final | KW_typedef | KW_import | KW_export
+            | KW_timeunit | KW_timeprecision | KW_nettype | KW_bind | KW_let | KW_modport
+            | KW_var | KW_const | KW_struct | KW_union | KW_enum | KW_void => true,
+            kind if kind.is_unsupported_item() || kind.is_lifetime() => true,
+            kind => kind.is_net_type() || kind.is_gate_type() || kind.is_data_type_keyword(),
         }
     }
 
@@ -396,7 +418,8 @@ impl<'s> Parser<'s> {
                 | LBRACE
                 | MACRO_CALL
                 | EOF
-        )
+        ) || self.at_attribute()
+            || (self.is_sv() && self.sv_at_stmt_boundary())
     }
 
     /// Skips to the next statement boundary inside an `ERROR` node, eating
@@ -417,9 +440,9 @@ impl<'s> Parser<'s> {
     fn at_expr_start(&self) -> bool {
         match self.kind() {
             IDENT | ESCAPED_IDENT | SYSTEM_IDENT | INT_NUMBER | REAL_NUMBER | STRING | BASE
-            | LBRACE | MACRO_CALL | BASED_DIGITS => true,
+            | LBRACE | MACRO_CALL | BASED_DIGITS | UNBASED => true,
             LPAREN => !self.at_attribute() || self.nth(1) == STAR && self.nth(2) != RPAREN,
-            kind => self.at_unary() || is_unary_keyword(kind),
+            kind => self.at_unary() || is_unary_keyword(kind) || self.sv_at_expr_start(kind),
         }
     }
 
@@ -429,12 +452,15 @@ impl<'s> Parser<'s> {
         self.at(LPAREN) && !self.at_attribute()
     }
 
-    /// Whether the current token is a unary operator (§5.1.1). A `*`
-    /// before `)` closes an attribute instance and is no operator.
+    /// Whether the current token is a unary operator (§5.1.1), the prefix
+    /// `++` and `--` of IEEE 1800 included. A `*` before `)` closes an
+    /// attribute instance and is no operator.
     fn at_unary(&self) -> bool {
         matches!(
             self.kind(),
             PLUS | DASH
+                | PLUS2
+                | DASH2
                 | BANG
                 | TILDE
                 | AMP
@@ -486,14 +512,15 @@ fn is_compound_assignment(kind: SyntaxKind) -> bool {
 }
 
 /// The precedence of a binary operator: a larger number binds tighter
-/// (§5.1, Table 5-4). `None` when the token is no binary operator here.
+/// (§5.1, Table 5-4; IEEE 1800 Table 11-5 for `inside` and `matches`).
+/// `None` when the token is no binary operator here.
 fn binary_precedence(kind: SyntaxKind) -> Option<u8> {
     Some(match kind {
         POW => 12,
         STAR | SLASH | PERCENT => 11,
         PLUS | DASH => 10,
         SHL | SHR | ASHL | ASHR => 9,
-        LT | LE | GT | GE => 8,
+        LT | LE | GT | GE | KW_inside | KW_matches => 8,
         EQ2 | NE | EQ3 | NE3 | EQ_QUESTION | NE_QUESTION => 7,
         AMP => 6,
         CARET | CARET_TILDE | TILDE_CARET => 5,
@@ -527,6 +554,7 @@ impl<'s> Parser<'s> {
                     self.reset_suppress();
                     self.config_decl();
                 }
+                _ if self.is_sv() && self.sv_description() => {}
                 _ => {
                     self.error(format!(
                         "expected a module, a primitive or a configuration, found {}",
@@ -551,8 +579,7 @@ impl<'s> Parser<'s> {
     /// the node being built.
     fn recover_to_description(&mut self) {
         while !self.at(EOF) {
-            let next = self.kind_after_attributes();
-            if matches!(next, KW_module | KW_macromodule | KW_primitive | KW_config) {
+            if self.at_end_of_description() || self.kind_after_attributes() == KW_primitive {
                 return;
             }
             self.bump();
@@ -593,15 +620,28 @@ impl<'s> Parser<'s> {
     /// `attribute_instance* module_keyword [name] [#(params)] [(ports)] ;`
     /// `{ item } endmodule` (§12.1).
     fn module_decl(&mut self) {
-        let mark = self.start(MODULE_DECL);
+        self.description(MODULE_DECL, KW_endmodule);
+    }
+
+    /// `module_keyword [lifetime] [name] [import] [#(params)] [(ports)] ;`
+    /// `{ item } endmodule [: name]` (§12.1), and an interface, whose
+    /// declaration has the same shape (§25.3).
+    fn description(&mut self, kind: SyntaxKind, end: SyntaxKind) {
+        let mark = self.start(kind);
         self.attributes();
-        self.bump(); // module or macromodule
+        self.bump(); // module, macromodule or interface
         let header = self.start(MODULE_HEADER);
         self.attributes();
+        if self.is_sv() {
+            self.opt_lifetime();
+        }
         if self.at_any(&[IDENT, ESCAPED_IDENT]) {
             self.name();
         } else {
-            self.error("expected a module name");
+            self.error("expected a name");
+        }
+        if self.is_sv() {
+            self.opt_import_decls();
         }
         if self.at(HASH) {
             self.param_list_paren();
@@ -611,7 +651,10 @@ impl<'s> Parser<'s> {
         }
         self.expect(SEMI);
         self.complete(header);
-        while !self.at_any(&[KW_endmodule, EOF]) {
+        if self.is_sv() {
+            self.opt_timeunit_decls();
+        }
+        while !self.at_any(&[end, EOF]) {
             let before = self.pos;
             self.module_item();
             self.recover_items();
@@ -621,7 +664,10 @@ impl<'s> Parser<'s> {
                 self.complete(error);
             }
         }
-        self.expect(KW_endmodule);
+        self.expect(end);
+        if self.is_sv() {
+            self.end_label();
+        }
         self.eat(SEMI);
         self.complete(mark);
     }
@@ -631,7 +677,7 @@ impl<'s> Parser<'s> {
         matches!(
             self.kind(),
             KW_module | KW_macromodule | KW_primitive | KW_config
-        )
+        ) || (self.is_sv() && matches!(self.kind(), KW_interface | KW_package | KW_program))
     }
 
     /// A name: a simple or an escaped identifier.
@@ -666,7 +712,7 @@ impl<'s> Parser<'s> {
     fn param_decl_or_assign(&mut self) {
         let mark = self.start(PARAM_DECL);
         self.attributes();
-        if self.eat(KW_parameter) {
+        if self.eat(KW_parameter) || self.is_sv() && (self.eat(KW_localparam) || self.at(KW_type)) {
             self.param_type_and_assigns();
         } else if self.at_any(&[IDENT, ESCAPED_IDENT]) {
             self.param_assign();
@@ -677,8 +723,13 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `parameter [signed] [range] | parameter_type`, then the assignment.
+    /// `parameter [signed] [range] | parameter_type`, then the assignment
+    /// (§12.2.1); in IEEE 1800 a data type or `type` (§A.2.1.2, §6.20).
     fn param_type_and_assigns(&mut self) {
+        if self.is_sv() {
+            self.sv_param_type_and_assigns();
+            return;
+        }
         self.opt_type();
         self.opt_type_name();
         self.opt_signing();
@@ -686,10 +737,14 @@ impl<'s> Parser<'s> {
         self.param_assign();
     }
 
-    /// `name = expression`.
+    /// `name = expression`, with the `{ unpacked_dimension }` IEEE 1800
+    /// allows after the name.
     fn param_assign(&mut self) {
         let mark = self.start(PARAM_ASSIGN);
         self.name();
+        if self.is_sv() {
+            self.unpacked_dimensions();
+        }
         self.expect(EQ);
         self.expr();
         self.complete(mark);
@@ -726,9 +781,12 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// The optional `[msb:lsb]` of a declaration.
+    /// The optional `[msb:lsb]` of a declaration, or the several packed
+    /// dimensions IEEE 1800 allows after a type.
     fn opt_dimension(&mut self) {
-        if self.at(LBRACKET) {
+        if self.is_sv() {
+            self.packed_dimensions();
+        } else if self.at(LBRACKET) {
             self.dimension();
         }
     }
@@ -766,7 +824,11 @@ impl<'s> Parser<'s> {
         while !self.at_any(&[RPAREN, EOF]) {
             let before = self.pos;
             self.reset_suppress();
-            self.port_or_decl();
+            if self.is_sv() {
+                self.sv_port_or_decl();
+            } else {
+                self.port_or_decl();
+            }
             if !self.eat(COMMA) || self.pos == before {
                 break;
             }
@@ -896,6 +958,9 @@ impl<'s> Parser<'s> {
 
     /// A `module_or_generate_item` (§A.4.1) after its attributes.
     fn item_content(&mut self) {
+        if self.is_sv() && self.sv_item() {
+            return;
+        }
         match self.kind() {
             KW_input | KW_output | KW_inout => self.port_decl(),
             kind if kind.is_net_type() => self.net_decl(),
@@ -959,6 +1024,10 @@ impl<'s> Parser<'s> {
     /// A declaration whose type is an identifier: `type [signed] [range]
     /// names ;`, laid out like a `reg` declaration.
     fn typed_decl(&mut self) {
+        if self.is_sv() {
+            self.sv_typed_decl();
+            return;
+        }
         let mark = self.start(VAR_DECL);
         let path = self.start(PATH_EXPR);
         let part = self.start(PATH_NAME);
@@ -975,6 +1044,10 @@ impl<'s> Parser<'s> {
     /// `input [net_type | reg] [signed] [range] names ;` in a module body
     /// (§12.3.3).
     fn port_decl(&mut self) {
+        if self.is_sv() {
+            self.sv_port_decl();
+            return;
+        }
         let mark = self.start(PORT_DECL);
         self.bump(); // input, output or inout
         if self.at(KW_reg) || self.kind().is_net_type() {
@@ -1008,8 +1081,12 @@ impl<'s> Parser<'s> {
             self.bump();
             self.complete(kind);
         }
-        self.opt_signing();
-        self.opt_dimension();
+        if self.is_sv() {
+            self.sv_net_data_type();
+        } else {
+            self.opt_signing();
+            self.opt_dimension();
+        }
         if self.at(HASH) {
             self.delay();
         }
@@ -1067,10 +1144,16 @@ impl<'s> Parser<'s> {
     }
 
     /// `reg [signed] [range] names ;`, and the `integer`, `real`, `time`
-    /// and `realtime` declarations (§A.2.1.2).
+    /// and `realtime` declarations (§A.2.1.2); in IEEE 1800 every type that
+    /// is one keyword (§A.2.1.1 `data_declaration`).
     fn var_decl(&mut self) {
         let mark = self.start(VAR_DECL);
         self.bump();
+        if self.is_sv() && (self.at(KW_vectored) || self.at(KW_scalared)) {
+            let kind = self.start(VECTOR_KIND);
+            self.bump();
+            self.complete(kind);
+        }
         self.opt_signing();
         self.opt_dimension();
         self.decl_items();
@@ -1091,11 +1174,16 @@ impl<'s> Parser<'s> {
     fn param_decl(&mut self) {
         let mark = self.start(PARAM_DECL);
         self.bump();
-        self.opt_type();
-        self.opt_type_name();
-        self.opt_signing();
-        self.opt_dimension();
-        self.param_assigns();
+        if self.is_sv() {
+            self.sv_param_type_and_assigns();
+            self.sv_param_assigns_rest();
+        } else {
+            self.opt_type();
+            self.opt_type_name();
+            self.opt_signing();
+            self.opt_dimension();
+            self.param_assigns();
+        }
         self.expect(SEMI);
         self.complete(mark);
     }
@@ -1145,8 +1233,12 @@ impl<'s> Parser<'s> {
             self.attributes();
             if self.at_any(&[IDENT, ESCAPED_IDENT]) {
                 self.name();
-                while self.at(LBRACKET) {
-                    self.select();
+                if self.is_sv() {
+                    self.unpacked_dimensions();
+                } else {
+                    while self.at(LBRACKET) {
+                        self.select();
+                    }
                 }
                 if self.eat(EQ) {
                     self.expr();
@@ -1246,9 +1338,14 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `always statement` or `initial statement` (§9.9).
+    /// `always statement` or `initial statement` (§9.9), and the
+    /// `always_comb`, `always_ff` and `always_latch` of IEEE 1800 (§9.2.2).
     fn process(&mut self) {
-        let kind = if self.at(KW_always) { ALWAYS } else { INITIAL };
+        let kind = if self.kind().is_always_keyword() {
+            ALWAYS
+        } else {
+            INITIAL
+        };
         let mark = self.start(kind);
         self.bump();
         if self.at(HASH) || self.at(AT) {
@@ -1323,8 +1420,23 @@ impl<'s> Parser<'s> {
             let before = self.pos;
             if self.at(KW_posedge) || self.at(KW_negedge) {
                 self.bump();
+            } else if self.is_sv() && self.at(KW_edge) {
+                // `edge [01] a` and `edge a` (IEEE 1800 §9.4.3).
+                self.bump();
+                if self.at(LBRACKET) {
+                    let mark = self.start(DIMENSION);
+                    self.bump();
+                    while !self.at_any(&[RBRACKET, EOF]) {
+                        self.bump();
+                    }
+                    self.expect(RBRACKET);
+                    self.complete(mark);
+                }
             }
             self.expr();
+            if self.is_sv() {
+                self.opt_iff();
+            }
             if self.pos == before {
                 break;
             }
@@ -1394,6 +1506,11 @@ impl<'s> Parser<'s> {
         let part = self.start(PATH_NAME);
         self.bump();
         self.complete(part);
+        while self.eat(COLON2) {
+            let part = self.start(PATH_NAME);
+            self.name();
+            self.complete(part);
+        }
         self.complete(module);
         if self.at(HASH) {
             self.param_value_assignment();
@@ -1489,23 +1606,25 @@ impl<'s> Parser<'s> {
                 // 1800), which Icarus Verilog reads in its Verilog-2005 mode.
                 self.bump();
                 self.bump();
-            } else if self.at(DOT) {
-                self.bump();
-                self.name();
-                if self.at_paren_expr() {
-                    let args = self.start(ARG_LIST);
-                    self.bump();
-                    if !self.at(RPAREN) {
-                        let arg = self.start(ARG);
-                        self.expr();
-                        self.complete(arg);
-                    }
-                    self.expect(RPAREN);
-                    self.complete(args);
-                }
             } else {
                 self.attributes();
-                self.expr();
+                if self.at(DOT) {
+                    self.bump();
+                    self.name();
+                    if self.at_paren_expr() {
+                        let args = self.start(ARG_LIST);
+                        self.bump();
+                        if !self.at(RPAREN) {
+                            let arg = self.start(ARG);
+                            self.expr();
+                            self.complete(arg);
+                        }
+                        self.expect(RPAREN);
+                        self.complete(args);
+                    }
+                } else {
+                    self.expr();
+                }
             }
             self.complete(connection);
             if !self.eat(COMMA) {
@@ -1518,15 +1637,20 @@ impl<'s> Parser<'s> {
 
     // ---- tasks and functions ------------------------------------------------
 
-    /// A function declaration (§A.1.4, §10.2).
+    /// A function declaration (§A.1.4, §10.2), in IEEE 1800 with its
+    /// lifetime, its return type and its label (§A.1.4, §13.4).
     fn function_decl(&mut self) {
         let mark = self.start(FUNCTION_DECL);
         self.bump();
-        self.eat(KW_automatic);
-        self.opt_type();
-        self.opt_type_name();
-        self.opt_signing();
-        self.opt_dimension();
+        self.opt_lifetime();
+        if self.is_sv() {
+            self.function_return_type();
+        } else {
+            self.opt_type();
+            self.opt_type_name();
+            self.opt_signing();
+            self.opt_dimension();
+        }
         self.name();
         if self.at_paren_expr() {
             self.tf_header_ports();
@@ -1544,14 +1668,18 @@ impl<'s> Parser<'s> {
             }
         }
         self.expect(KW_endfunction);
+        if self.is_sv() {
+            self.end_label();
+        }
         self.complete(mark);
     }
 
-    /// A task declaration (§A.1.4, §10.1).
+    /// A task declaration (§A.1.4, §10.1), in IEEE 1800 with its lifetime,
+    /// its port forms and its label (§A.1.4, §13.3).
     fn task_decl(&mut self) {
         let mark = self.start(TASK_DECL);
         self.bump();
-        self.eat(KW_automatic);
+        self.opt_lifetime();
         self.name();
         if self.at_paren_expr() {
             self.tf_header_ports();
@@ -1569,6 +1697,9 @@ impl<'s> Parser<'s> {
             }
         }
         self.expect(KW_endtask);
+        if self.is_sv() {
+            self.end_label();
+        }
         self.complete(mark);
     }
 
@@ -1580,7 +1711,11 @@ impl<'s> Parser<'s> {
         while !self.at_any(&[RPAREN, EOF]) {
             let before = self.pos;
             self.reset_suppress();
-            self.tf_port(true);
+            if self.is_sv() {
+                self.sv_tf_port(true);
+            } else {
+                self.tf_port(true);
+            }
             if !self.eat(COMMA) || self.pos == before {
                 break;
             }
@@ -1616,8 +1751,13 @@ impl<'s> Parser<'s> {
     }
 
     /// The declarations at the start of a task or function body: `input`
-    /// and `output` ports, then block items (§10.1.1).
+    /// and `output` ports, then block items (§10.1.1); in IEEE 1800 the
+    /// block item declarations of any block (§A.6.4).
     fn tf_items(&mut self) {
+        if self.is_sv() {
+            self.sv_tf_items();
+            return;
+        }
         loop {
             let before = self.pos;
             self.reset_suppress();
@@ -1704,7 +1844,7 @@ impl<'s> Parser<'s> {
         self.expect(LPAREN);
         self.expr();
         self.expect(RPAREN);
-        self.case_items(true);
+        self.case_items(true, false, false);
         self.expect(KW_endcase);
         self.complete(mark);
     }
@@ -1716,11 +1856,19 @@ impl<'s> Parser<'s> {
         self.bump();
         self.expect(LPAREN);
         let spec = self.start(GENERATE_FOR_SPEC);
-        self.for_clause();
+        if self.is_sv() {
+            self.generate_init();
+        } else {
+            self.for_clause();
+        }
         self.expect(SEMI);
         self.expr();
         self.expect(SEMI);
-        self.for_clause();
+        if self.is_sv() {
+            self.for_step();
+        } else {
+            self.for_clause();
+        }
         self.complete(spec);
         self.expect(RPAREN);
         self.generate_block();
@@ -1746,6 +1894,9 @@ impl<'s> Parser<'s> {
             self.recover_stuck(before);
         }
         self.expect(KW_end);
+        if self.is_sv() {
+            self.end_label();
+        }
         self.complete(mark);
     }
 
@@ -2179,10 +2330,14 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// One statement (§9), each construct in a node of its own inside.
+    /// One statement (§9), each construct in a node of its own inside; in
+    /// IEEE 1800 with the label before it (§A.6.3).
     fn statement(&mut self) {
         self.reset_suppress();
         let mark = self.start(STMT);
+        if self.is_sv() {
+            self.opt_statement_label();
+        }
         self.attributes();
         self.stmt_content();
         self.complete(mark);
@@ -2197,6 +2352,9 @@ impl<'s> Parser<'s> {
     }
 
     fn stmt_content_inner(&mut self) {
+        if self.is_sv() && self.sv_statement() {
+            return;
+        }
         match self.kind() {
             SEMI => {
                 let null = self.start(NULL_STMT);
@@ -2206,7 +2364,15 @@ impl<'s> Parser<'s> {
             KW_begin => self.seq_block(),
             KW_fork => self.par_block(),
             KW_if => self.if_stmt(),
-            KW_case | KW_casez | KW_casex => self.case_stmt(),
+            kind if kind.is_uniqueness_qualifier() => {
+                // `unique if`, `priority case` and the like (§12.4.2).
+                if matches!(self.nth(1), KW_case | KW_casez | KW_casex) {
+                    self.case_stmt();
+                } else {
+                    self.if_stmt();
+                }
+            }
+            kind if kind.is_case_keyword() => self.case_stmt(),
             KW_for => self.for_stmt(),
             KW_while => {
                 let mark = self.start(WHILE_STMT);
@@ -2282,25 +2448,39 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `begin [: name] { declaration } { statement } end` (§9.8.1).
+    /// `begin [: name] { declaration } { statement } end [: name]`
+    /// (§9.8.1).
     fn seq_block(&mut self) {
         let mark = self.start(SEQ_BLOCK);
         self.bump();
         self.block_header();
         self.block_items();
-        self.block_statements(KW_end);
+        self.block_statements(&[KW_end]);
         self.expect(KW_end);
+        if self.is_sv() {
+            self.end_label();
+        }
         self.complete(mark);
     }
 
-    /// `fork [: name] { declaration } { statement } join` (§9.8.2).
+    /// `fork [: name] { declaration } { statement } join [: name]`
+    /// (§9.8.2), closing with `join_any` or `join_none` in IEEE 1800
+    /// (§9.3.2).
     fn par_block(&mut self) {
         let mark = self.start(PAR_BLOCK);
         self.bump();
+        let ends: &[SyntaxKind] = if self.is_sv() {
+            &[KW_join, KW_join_any, KW_join_none]
+        } else {
+            &[KW_join]
+        };
         self.block_header();
         self.block_items();
-        self.block_statements(KW_join);
-        self.expect(KW_join);
+        self.block_statements(ends);
+        self.expect(self.kind());
+        if self.is_sv() {
+            self.end_label();
+        }
         self.complete(mark);
     }
 
@@ -2311,8 +2491,13 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// The declarations at the start of a block (§9.8.1).
+    /// The declarations at the start of a block (§9.8.1), in IEEE 1800
+    /// every block item declaration (§A.6.4).
     fn block_items(&mut self) {
+        if self.is_sv() {
+            self.sv_block_items();
+            return;
+        }
         while self.at_any(&[
             KW_reg,
             KW_integer,
@@ -2340,9 +2525,10 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// Statements until `end` or `join`.
-    fn block_statements(&mut self, end: SyntaxKind) {
-        while !self.at_any(&[end, EOF]) && !self.at_end_of_description() {
+    /// Statements until one of the `ends` keywords, or `join`, `join_any`
+    /// and `join_none` (§9.8.2).
+    fn block_statements(&mut self, ends: &[SyntaxKind]) {
+        while !ends.contains(&self.kind()) && !self.at(EOF) && !self.at_end_of_description() {
             let before = self.pos;
             self.statement();
             self.recover_stmts();
@@ -2354,9 +2540,11 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `if (expr) statement [else statement]` (§9.4).
+    /// `[unique | unique0 | priority] if (expr) statement [else
+    /// statement]` (§9.4, §12.4.2).
     fn if_stmt(&mut self) {
         let mark = self.start(IF_STMT);
+        self.opt_uniqueness_qualifier();
         self.bump();
         if self.paren_expr() {
             self.statement_or_null();
@@ -2367,19 +2555,28 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `case (expr) { expr : statement } [default [:] statement] endcase`
-    /// (§9.5).
+    /// `[unique | unique0 | priority] case (expr) [inside | matches]
+    /// { expr : statement } [default [:] statement] endcase` (§9.5, §12.5,
+    /// §12.6).
     fn case_stmt(&mut self) {
         let mark = self.start(CASE_STMT);
+        self.opt_uniqueness_qualifier();
         self.bump();
         self.paren_expr();
-        self.case_items(false);
+        let (inside, matches) = if self.is_sv() {
+            self.opt_case_kind()
+        } else {
+            (false, false)
+        };
+        self.case_items(false, inside, matches);
         self.expect(KW_endcase);
         self.complete(mark);
     }
 
-    /// The arms of a case statement or a generate case (§9.5, §12.4.4).
-    fn case_items(&mut self, generate: bool) {
+    /// The arms of a case statement or a generate case (§9.5, §12.4.4);
+    /// `inside` lets a range `[low : high]` match, and `matches` makes
+    /// each arm a pattern (§12.5.2, §12.6.1).
+    fn case_items(&mut self, generate: bool, inside: bool, matches: bool) {
         while !self.at_any(&[KW_endcase, EOF]) && !self.at_end_of_description() {
             let before = self.pos;
             self.reset_suppress();
@@ -2392,7 +2589,13 @@ impl<'s> Parser<'s> {
             } else if self.at_expr_start() {
                 let mark = self.start(CASE_ITEM);
                 loop {
-                    self.expr();
+                    if matches {
+                        self.pattern();
+                    } else if inside {
+                        self.case_inside_expr();
+                    } else {
+                        self.expr();
+                    }
                     if !self.eat(COMMA) {
                         break;
                     }
@@ -2433,7 +2636,11 @@ impl<'s> Parser<'s> {
         self.expect(LPAREN);
         let spec = self.start(FOR_SPEC);
         if !self.at(SEMI) {
-            self.for_clause();
+            if self.is_sv() {
+                self.for_init();
+            } else {
+                self.for_clause();
+            }
         }
         self.expect(SEMI);
         if !self.at(SEMI) {
@@ -2441,7 +2648,11 @@ impl<'s> Parser<'s> {
         }
         self.expect(SEMI);
         if !self.at(RPAREN) {
-            self.for_clause();
+            if self.is_sv() {
+                self.for_step();
+            } else {
+                self.for_clause();
+            }
         }
         self.complete(spec);
         self.expect(RPAREN);
@@ -2475,6 +2686,16 @@ impl<'s> Parser<'s> {
                 break;
             }
         }
+    }
+
+    /// `( expression )` as a node of its own, `PAREN_EXPR`: the value of a
+    /// named argument, or what a cast applies to (IEEE 1800 §A.8.1).
+    fn paren_expr_node(&mut self) {
+        let mark = self.start(PAREN_EXPR);
+        self.expect(LPAREN);
+        self.expr();
+        self.expect(RPAREN);
+        self.complete(mark);
     }
 
     /// `( expr )` of a statement header; `false` when the header is
@@ -2552,6 +2773,12 @@ impl<'s> Parser<'s> {
                 self.expr();
                 self.expect(SEMI);
             }
+            PLUS2 | DASH2 => {
+                self.retype(mark, INC_DEC_STMT);
+                self.wrap_range(start, end, LVALUE);
+                self.bump();
+                self.expect(SEMI);
+            }
             _ => {
                 self.expect(SEMI);
             }
@@ -2563,7 +2790,9 @@ impl<'s> Parser<'s> {
     /// selects, or a concatenation (§A.4.2). A `<=` after it is the
     /// nonblocking assignment, never the operator.
     fn lvalue_expr(&mut self) {
-        if self.at(LBRACE) {
+        if self.is_sv() && self.at_stream_concat() {
+            self.stream_concat();
+        } else if self.at(LBRACE) {
             self.concat();
         } else {
             self.path_or_call();
@@ -2608,11 +2837,42 @@ impl<'s> Parser<'s> {
             if bp < min_bp {
                 break;
             }
-            self.events.insert(lhs_start, Event::Start(BINARY_EXPR));
-            self.bump();
-            self.expr_bp(bp + 1);
-            self.events.push(Event::Finish);
+            if self.is_sv() && matches!(self.kind(), KW_inside | KW_matches) {
+                self.keyword_binary(lhs_start, self.kind());
+            } else {
+                self.events.insert(lhs_start, Event::Start(BINARY_EXPR));
+                self.bump();
+                self.expr_bp(bp + 1);
+                self.events.push(Event::Finish);
+            }
         }
+    }
+
+    /// The right side of `inside` and `matches` (§A.8.1, §11.4.13, §12.6.3):
+    /// a list in braces, or a pattern.
+    fn keyword_binary(&mut self, lhs_start: usize, kind: SyntaxKind) {
+        self.events.insert(
+            lhs_start,
+            Event::Start(if kind == KW_inside {
+                INSIDE_EXPR
+            } else {
+                MATCHES_EXPR
+            }),
+        );
+        self.bump();
+        if kind == KW_inside {
+            self.expect(LBRACE);
+            loop {
+                self.case_inside_expr();
+                if !self.eat(COMMA) {
+                    break;
+                }
+            }
+            self.expect(RBRACE);
+        } else {
+            self.pattern();
+        }
+        self.events.push(Event::Finish);
     }
 
     /// A unary operator with its operand, or a primary (§5.1.1).
@@ -2631,16 +2891,31 @@ impl<'s> Parser<'s> {
             self.complete(mark);
             self.leave();
         } else {
+            let start = self.events.len();
             self.primary();
+            // The cast `type'(expression)` (§6.24) and the postfix `++` and
+            // `--` of IEEE 1800 (§11.4.1), after any primary.
+            if self.is_sv() {
+                self.cast_from(start);
+            }
+            if self.is_sv() && self.at_any(&[PLUS2, DASH2]) {
+                self.open_before(start, POSTFIX_EXPR);
+                self.bump();
+                self.complete(start);
+            }
         }
     }
 
-    /// The primaries of §A.8.1.
+    /// The primaries of §A.8.1, and those IEEE 1800 adds.
     fn primary(&mut self) {
+        if self.is_sv() && self.sv_primary() {
+            return;
+        }
         match self.kind() {
             INT_NUMBER | REAL_NUMBER | BASE | BASED_DIGITS | UNBASED => self.number(),
             STRING => self.bump(),
             SYSTEM_IDENT => self.system_call(),
+            DOLLAR if self.is_sv() => self.bump(),
             IDENT | ESCAPED_IDENT => self.path_or_call(),
             MACRO_CALL => {
                 let mark = self.start(MACRO_ITEM);
@@ -2662,6 +2937,14 @@ impl<'s> Parser<'s> {
                     self.bump();
                     self.expr();
                     self.expect(COLON);
+                    self.expr();
+                    self.complete(inner);
+                } else if self.is_sv() && (self.at(EQ) || is_compound_assignment(self.kind())) {
+                    // `(lvalue = expression)`: an assignment within an
+                    // expression, in parentheses (§11.3.6).
+                    self.open_before(inner, BLOCKING_ASSIGN);
+                    self.wrap_range(inner + 1, self.events.len(), LVALUE);
+                    self.bump();
                     self.expr();
                     self.complete(inner);
                 }
@@ -2702,6 +2985,9 @@ impl<'s> Parser<'s> {
             self.based_value();
         } else {
             self.bump();
+            if self.is_sv() {
+                self.opt_time_unit();
+            }
         }
         self.complete(mark);
     }
@@ -2721,26 +3007,24 @@ impl<'s> Parser<'s> {
 
     /// `$name(args)`: a system function call (§A.8.1).
     fn system_call(&mut self) {
-        let mark = self.start(CALL);
-        let path = self.start(PATH_EXPR);
-        let part = self.start(PATH_NAME);
-        self.bump();
-        self.complete(part);
-        self.complete(path);
-        if self.at_paren_expr() {
-            self.call_args(true);
-        }
-        self.complete(mark);
+        self.path_from(true);
     }
 
     /// A hierarchical identifier with selects, or a call of it (§4.3,
-    /// §10.2).
+    /// §10.2); in IEEE 1800 with the scope operator `::` (§6.20.2) and the
+    /// `with` clause of a call (§7.12.2).
     fn path_or_call(&mut self) {
+        self.path_from(false);
+    }
+
+    /// A hierarchical identifier with selects, or a call of it, whose first
+    /// segment is a system identifier when `system` is set.
+    fn path_from(&mut self, system: bool) {
         let call = self.start(CALL);
         let mark = self.start(PATH_EXPR);
         loop {
             let part = self.start(PATH_NAME);
-            if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            if system || self.at_any(&[IDENT, ESCAPED_IDENT, KW_this, KW_super]) {
                 self.bump();
             } else {
                 self.error("expected a name");
@@ -2749,13 +3033,30 @@ impl<'s> Parser<'s> {
             while self.at(LBRACKET) {
                 self.select();
             }
-            if !self.eat(DOT) {
+            if !self.eat(DOT) && !(self.is_sv() && self.eat(COLON2)) {
+                break;
+            }
+            if self.is_sv() && self.kind().is_keyword() && !self.at_any(&[KW_this, KW_super]) {
+                // A member or a method named by a keyword, `arr.unique` and
+                // `arr.sum`: the built-in method names are reserved words
+                // (§7.12).
+                let part = self.start(PATH_NAME);
+                self.bump();
+                self.complete(part);
                 break;
             }
         }
         self.complete(mark);
+        let mut called = false;
         if self.at_paren_expr() {
-            self.call_args(false);
+            self.call_args(system);
+            called = true;
+        }
+        if self.is_sv() && self.at(KW_with) && matches!(self.nth(1), LPAREN | LBRACKET) {
+            self.opt_with_clause();
+            called = true;
+        }
+        if called {
             self.complete(call);
         } else {
             self.events.remove(call);
@@ -2763,8 +3064,12 @@ impl<'s> Parser<'s> {
     }
 
     /// `{a, b}` or `{n{a}}`: a concatenation or a replication (§5.1.10,
-    /// §5.1.11).
+    /// §5.1.11), or a streaming concatenation of IEEE 1800 (§11.4.14).
     fn concat(&mut self) {
+        if self.is_sv() && self.at_stream_concat() {
+            self.stream_concat();
+            return;
+        }
         // The replication branch below recurses without passing through
         // `expr()` (which returns having consumed nothing at its limit), so
         // a concatenation carries its own guard.
@@ -2774,6 +3079,14 @@ impl<'s> Parser<'s> {
         }
         let mark = self.start(CONCAT);
         self.expect(LBRACE);
+        if self.is_sv() && self.at(RBRACE) {
+            // The empty concatenation `{}` of IEEE 1800, the empty queue or
+            // the empty string (§5.11).
+            self.bump();
+            self.complete(mark);
+            self.leave();
+            return;
+        }
         self.expr();
         if self.at(LBRACE) {
             self.retype(mark, REPLICATION);
@@ -2784,6 +3097,10 @@ impl<'s> Parser<'s> {
             }
         }
         self.expect(RBRACE);
+        // A part select of the concatenation: `{b, c}[9:6]` (§11.4.12).
+        while self.is_sv() && self.at(LBRACKET) {
+            self.select();
+        }
         self.complete(mark);
         self.leave();
     }
@@ -2793,12 +3110,20 @@ impl<'s> Parser<'s> {
     fn call_args(&mut self, allow_empty: bool) {
         let mark = self.start(ARG_LIST);
         self.expect(LPAREN);
+        let empty = allow_empty || self.is_sv();
         while !self.at_any(&[RPAREN, EOF]) {
             let arg = self.start(ARG);
             self.attributes();
-            if allow_empty && self.at(COMMA) {
+            if empty && self.at(COMMA) {
                 self.complete(arg);
                 self.bump();
+                continue;
+            }
+            if self.is_sv() && self.call_argument() {
+                self.complete(arg);
+                if !self.eat(COMMA) {
+                    break;
+                }
                 continue;
             }
             self.expr();

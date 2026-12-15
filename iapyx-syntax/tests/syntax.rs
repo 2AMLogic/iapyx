@@ -730,6 +730,15 @@ endmodule";
             StmtKind::Nonblocking(_) => "nonblocking",
             StmtKind::Task(_) => "task",
             StmtKind::Macro(_) => "macro",
+            // The statements of IEEE 1800, which tests/systemverilog.rs
+            // reads through this view; none is in this block.
+            StmtKind::DoWhile(_) => "do-while",
+            StmtKind::Foreach(_) => "foreach",
+            StmtKind::Break => "break",
+            StmtKind::Continue => "continue",
+            StmtKind::Return(_) => "return",
+            StmtKind::Expr(_) => "expression",
+            StmtKind::IncDec(_) => "increment",
         })
         .collect();
     assert_eq!(
