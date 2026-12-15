@@ -104,14 +104,18 @@ fn ci_runs_on_pull_requests_and_on_pushes_to_main() {
 }
 
 #[test]
-fn ci_cancels_the_run_a_newer_push_supersedes() {
+fn ci_cancels_superseded_runs_on_pull_requests_and_never_on_main() {
     if !in_repository_checkout() {
         return;
     }
     let ci = workflow();
     assert_eq!(values(&ci, "concurrency"), [""]);
     assert_eq!(values(&ci, "group").len(), 1);
-    assert_eq!(one(&ci, "cancel-in-progress"), "true");
+    // Cancel only on pull requests; a started `main` run is never cancelled.
+    assert_eq!(
+        one(&ci, "cancel-in-progress"),
+        "${{ github.event_name == 'pull_request' }}"
+    );
 }
 
 #[test]
