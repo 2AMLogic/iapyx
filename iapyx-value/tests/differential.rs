@@ -865,10 +865,11 @@ fn strength_resolution_matches_icarus_verilog() {
 
 /// Verilator is two-state and models strength only partly. 5.050 accepts a
 /// drive strength whose two sides are equal and resolves known values by
-/// strength, but rejects an unequal pair such as `(strong1, weak0)` on a net
-/// with two drivers, rejects every `highz` strength, and gives `1` where the
-/// standard gives `x` on a tie. So it checks the decided pairs with equal
-/// sides, and the ambiguous strengths are checked against Icarus alone.
+/// strength; it also accepts an unequal pair such as `(strong1, weak0)` when
+/// the values are decided, but rejects it when a driver's value is `x`,
+/// rejects every `highz` strength, and gives `1` where the standard gives `x`
+/// on a tie. This case set is kept to decided pairs with equal sides, and the
+/// ambiguous strengths are checked against Icarus alone.
 #[test]
 fn strength_resolution_matches_verilator() {
     if find_tool("verilator").is_none() {

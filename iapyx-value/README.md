@@ -183,17 +183,19 @@ Recorded disagreements with the references, kept out of the comparison:
   Drivers of a net resolve together, in no order (§7.10.3), and the net can
   be `x` at pull: a weak `0` from the first with the pull `0` of the third
   ties the pull `1` of the second. This crate gives `x`, from pull to supply.
-  Icarus Verilog's `%v` range also differs from the record above where it
-  does not change the value: it prints the range of every strength on the
-  winning side (`530` for `pull0` with `(highz1, weak0)` driving `x`, which
-  is `Pu0` here), and `StX` for `(strong1, weak0)` with `(weak1, strong0)`
-  both driving `x`, where a weak `x` is also possible (`36X` here).
+  Icarus Verilog's `%v` strengths agree with this crate for every two-driver
+  combination whose value is decided (a sweep of all 9216 combinations the
+  test generates found none that differ). They differ only on an `x` result:
+  `StX` for `(strong1, weak0)` with `(weak1, strong0)` both driving `x`,
+  where a weak `x` is also possible (`36X` here).
 - Verilator 5.050 does not model ambiguous strengths. It accepts a drive
   strength whose two sides are equal and resolves decided values by strength,
-  strongest first; it rejects an unequal pair such as `(strong1, weak0)` on
-  a net with two drivers (`Unable to resolve unequal strength specifier`),
+  strongest first; it also accepts an unequal pair such as `(strong1, weak0)`
+  on a net with two drivers when the values are decided, but rejects it when
+  a driver's value is `x` (`Unable to resolve unequal strength specifier`),
   rejects every `highz` strength, and being two-state gives `1` where the
-  standard gives `x` on a tie. So the ambiguous strengths are checked against
+  standard gives `x` on a tie. The Verilator case set is kept to equal-sided
+  drives. So the ambiguous strengths are checked against
   Icarus Verilog alone.
 - Unsigned all-ones base with a negative exponent. `8'hFF ** -3` evaluated
   at the base width: this crate and Verilator 5.050 give `00000000`, Icarus
