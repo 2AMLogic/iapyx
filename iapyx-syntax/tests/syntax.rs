@@ -2,7 +2,7 @@
 
 use iapyx_syntax::ast::{self, AstNode, Expr, Item, Stmt, StmtKind};
 use iapyx_syntax::{
-    dump, lex, parse,
+    dump, lex, parse, GreenElement, GreenNode,
     SyntaxKind::{self, *},
     SyntaxNode, TextRange,
 };
@@ -1205,6 +1205,124 @@ fn nesting_below_the_limit_still_parses() {
         " end".repeat(n)
     );
     assert!(parse(&source).is_ok());
+}
+
+/// A module assigning `a op a op … a` with `n` operators, so `n` + 1 operands,
+/// in one continuous assignment. Same-precedence operators are
+/// left-associative (§5.1), so the chain is one `BINARY_EXPR` per operator,
+/// each nested in the next: valid input the depth guard never sees, because
+/// the parser reads a chain iteratively.
+fn long_chain(op: &str, n: usize) -> String {
+    let mut source = String::from("module m; assign w = a");
+    for _ in 0..n {
+        source.push_str(op);
+        source.push('a');
+    }
+    source.push_str("; endmodule\n");
+    source
+}
+
+/// The levels between the root and the chain, so a tree over
+/// `long_chain(op, n)` is `n` + `CHAIN_WRAPPERS` deep.
+const CHAIN_WRAPPERS: usize = 8;
+
+/// Parses `source` on a thread with a `stack`-byte stack, returns what `check`
+/// makes of the `Parse`, and drops the `Parse` on that thread: a tree walker
+/// that recursed once per level aborted the process there.
+fn parse_on_stack<T: Send + 'static>(
+    source: String,
+    stack: usize,
+    check: impl FnOnce(&iapyx_syntax::Parse) -> T + Send + 'static,
+) -> T {
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            let parse = parse(&source);
+            let checked = check(&parse);
+            drop(parse);
+            checked
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+#[test]
+fn a_long_valid_binary_chain_drops_on_a_small_stack() {
+    // The tree is as deep as the chain is long, and the `Parse` is dropped on
+    // the 1 MiB thread: a `GreenNode` drop that recursed once per level
+    // aborted the process with a stack overflow there.
+    let n = 50_000;
+    for op in [" + ", "&&"] {
+        parse_on_stack(long_chain(op, n), 1 << 20, move |parse| {
+            assert!(
+                parse.is_ok(),
+                "unexpected diagnostics:\n{}",
+                parse.render("test.v")
+            );
+            let root = parse.syntax();
+            assert_eq!(root.text(), parse.source());
+            let chains = root
+                .descendants()
+                .filter(|node| node.kind() == BINARY_EXPR)
+                .count();
+            assert_eq!(chains, n, "one BINARY_EXPR per operator");
+            assert_eq!(tree_depth(&root), n + CHAIN_WRAPPERS);
+        });
+    }
+}
+
+#[test]
+fn a_cursor_into_a_deep_chain_outlives_the_parse() {
+    // A cursor holds its own `Arc` to its green node, so dropping the tree
+    // releases the levels above that node and stops at it; the cursor keeps
+    // the rest alive, and drops it once it is the last owner.
+    let n = 50_000;
+    let innermost = parse_on_stack(long_chain(" + ", n), 1 << 20, |parse| {
+        parse
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == BINARY_EXPR)
+            .last()
+            .unwrap()
+    });
+    assert_eq!(innermost.text(), "a + a");
+    assert!(innermost.child_nodes(BINARY_EXPR).next().is_none());
+    drop(innermost);
+}
+
+#[test]
+fn a_green_node_shared_by_two_parents_is_released_once() {
+    let leaf = std::sync::Arc::new(GreenNode::new(BINARY_EXPR, Vec::new()));
+    let parent = || {
+        GreenElement::Node(std::sync::Arc::new(GreenNode::new(
+            MODULE_DECL,
+            vec![GreenElement::Node(std::sync::Arc::clone(&leaf))],
+        )))
+    };
+    let root = GreenNode::new(SOURCE_FILE, vec![parent(), parent()]);
+    assert_eq!(std::sync::Arc::strong_count(&leaf), 3);
+    drop(root);
+    assert_eq!(std::sync::Arc::strong_count(&leaf), 1);
+}
+
+#[test]
+fn a_deep_tree_dumps_without_recursing_per_level() {
+    // `dump` indents two spaces per level, so its text grows with the square
+    // of the depth: 2 000 terms make 28 MB, small enough to hold, on a stack
+    // small enough that a walk recursing once per level overflows it.
+    let n = 2_000;
+    parse_on_stack(long_chain(" + ", n), 1 << 16, |parse| {
+        let root = parse.syntax();
+        let dumped = dump(&root);
+        let elements = 1 + root.descendants().count() + root.descendant_tokens().count();
+        assert_eq!(dumped.lines().count(), elements, "one line per element");
+        let debugged = format!("{:?}", parse);
+        assert!(
+            debugged.contains(&dumped),
+            "Debug for Parse embeds the dump"
+        );
+    });
 }
 
 #[test]
