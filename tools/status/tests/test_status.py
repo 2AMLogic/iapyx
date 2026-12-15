@@ -1,0 +1,356 @@
+import re
+import subprocess
+import tomllib
+import unittest
+
+from support import REPO, REVISION, StatusCase, design, record, script, table, write_config
+
+CLAUSES = "| Clause | Title | Tests | Pass | Fail | Unsupported | Timeout | Pass rate | Δ |"
+FIRST = "| Measure | iapyx | Change |"
+DESIGNS = "| Design | Testbench | iapyx | Δ | {icarus} | {verilator} |"
+STAGES = ("elaboration", "parsing", "simulation")
+
+
+def pins():
+    """The references as a report names them, from the pins file."""
+    data = tomllib.loads((REPO / "tools" / "oracle" / "pins.toml").read_text(encoding="utf-8"))
+    return (
+        f"Icarus Verilog {data['iverilog']['version']}",
+        f"Verilator {data['verilator']['version']}",
+    )
+
+
+def rows(markdown, header):
+    """The table's rows keyed by their first cell."""
+    return {row[0]: row[1:] for row in table(markdown, header)}
+
+
+def summary(markdown):
+    """The summary table of a report, whatever revision it compares with."""
+    header = next(line for line in markdown.splitlines() if line.startswith("| Measure |"))
+    return rows(markdown, header)
+
+
+class SuiteTest(StatusCase):
+    def setUp(self):
+        super().setUp()
+        self.icarus, self.verilator = pins()
+
+    def test_the_first_report_runs_each_stage_that_has_a_command(self):
+        result = self.write()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.written()
+        table_ = summary(text)
+        self.assertEqual(
+            table_["Suite: preprocessing stage"],
+            ["2 of 3 tests passed (66.7%)", "—"],
+        )
+        for stage in STAGES:
+            self.assertEqual(
+                table_[f"Suite: {stage} stage"],
+                ["not run: status.toml gives no command (1 test in the selection)", "—"],
+            )
+        self.assertEqual(
+            table(text, CLAUSES),
+            [
+                ["5.7.1", "Integer literal constants", "1", "1", "0", "0", "0", "100.0%", "—"],
+                ["7.4", "Packed and unpacked arrays", "2", "1", "1", "0", "0", "50.0%", "—"],
+            ],
+        )
+        self.assertIn("First report: nothing to compare with.", text)
+
+    def test_the_summary_sets_the_references_beside_iapyx(self):
+        self.write()
+        table_ = summary(self.written())
+        self.assertEqual(table_[f"Corpus: under {self.icarus}"], ["1 of 1", "reference"])
+        self.assertEqual(table_["Corpus: designs completing under iapyx"], ["0 of 1", "—"])
+        self.assertEqual(
+            table_[f"Suite: simulation stage under {self.icarus}"],
+            ["206 of 307", "reference"],
+        )
+        self.assertEqual(
+            table_[f"Suite: simulation stage under {self.verilator}"],
+            ["294 of 307", "reference"],
+        )
+
+    def test_the_record_carries_what_was_measured(self):
+        self.write()
+        data = record(self.written())
+        self.assertEqual((data["format"], data["kind"]), (1, "iapyx-status"))
+        self.assertEqual(data["suite"]["revision"], REVISION)
+        self.assertRegex(data["revision"], r"^[0-9a-f]{40}$")
+        self.assertRegex(data["date"], r"^\d{4}-\d{2}-\d{2}$")
+        self.assertEqual(data["references"], {"icarus": self.icarus, "verilator": self.verilator})
+        preprocessing = data["stages"]["preprocessing"]
+        self.assertEqual(preprocessing["command"], f"{self.iapyx} -o {{work}}/pp.v {{file}}")
+        self.assertEqual(
+            preprocessing["outcomes"],
+            {"pass": 2, "fail": 1, "unsupported": 0, "timeout": 0},
+        )
+        self.assertEqual(
+            data["clauses"]["preprocessing"]["7.4"],
+            {
+                "title": "Packed and unpacked arrays",
+                "tests": 2,
+                "pass": 1,
+                "fail": 1,
+                "unsupported": 0,
+                "timeout": 0,
+            },
+        )
+        self.assertEqual(data["stages"]["simulation"], {"command": None, "selected": 1})
+
+    def test_a_moved_report_is_written_again_with_the_change(self):
+        self.write()
+        previous = record(self.written())
+        result = self.write(FAKE_IAPYX_REFUSE="*-bad.*")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("moved", result.stdout.splitlines()[-1])
+        text = self.written()
+        self.assertIn(f"| Measure | iapyx | Change since `{previous['revision'][:7]}` |", text)
+        table_ = summary(text)
+        self.assertEqual(table_["Suite: preprocessing stage"], ["3 of 3 tests passed (100.0%)", "+1 passed"])
+        self.assertEqual([row[-1] for row in table(text, CLAUSES)], ["—", "+1"])
+
+    def test_nothing_moved_leaves_the_report_as_it_is(self):
+        self.write()
+        before = self.written()
+        result = self.write()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unchanged", result.stdout.splitlines()[-1])
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(self.written(), before)
+
+    def test_a_clause_that_moves_moves_the_report_though_the_total_does_not(self):
+        self.write()
+        result = self.write(FAKE_IAPYX_REFUSE="*int-literals* *-bad.*")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.written()
+        self.assertEqual([row[-1] for row in table(text, CLAUSES)], ["-1", "+1"])
+        self.assertEqual(summary(text)["Suite: preprocessing stage"], ["2 of 3 tests passed (66.7%)", "unchanged"])
+
+    def test_a_new_revision_on_its_own_does_not_move_the_report(self):
+        self.write()
+        before = record(self.written())
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=str(REPO), check=True, capture_output=True, text=True
+        ).stdout.strip()
+        result = self.write("--revision", head)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(record(self.written()), before)
+
+    def test_the_previous_report_can_be_another_file(self):
+        self.write()
+        first = self.tmp / "first.md"
+        first.write_text(self.written(), encoding="utf-8")
+        self.out.unlink()
+        result = self.status("--out", self.out, "--previous", first, FAKE_IAPYX_REFUSE="*-bad.*")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Change since", summary_header(self.written()))
+        self.assertIn("First report", first.read_text(encoding="utf-8"))
+
+
+def summary_header(markdown):
+    return next(line for line in markdown.splitlines() if line.startswith("| Measure |"))
+
+
+class TargetPlaceholderTest(StatusCase):
+    def test_the_target_placeholder_is_cargos_target_directory(self):
+        write_config(
+            self.config,
+            [{"stage": "preprocessing", "run": "{target}/debug/fake-iapyx -o {work}/pp.v {file}"}],
+        )
+        script(self.tmp / "cargo" / "debug", "fake-iapyx", self.iapyx.read_text(encoding="utf-8"))
+        result = self.write(CARGO_TARGET_DIR=str(self.tmp / "cargo"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        command = record(self.written())["stages"]["preprocessing"]["command"]
+        self.assertEqual(command, "{target}/debug/fake-iapyx -o {work}/pp.v {file}")
+
+    def test_without_cargo_target_dir_the_placeholder_is_target(self):
+        write_config(self.config, [{"stage": "preprocessing", "run": "{target}/debug/nowhere {file}"}])
+        result = self.write(CARGO_TARGET_DIR=None)
+        self.assertEqual(result.returncode, 5)
+        self.assertIn("target/debug/nowhere", result.stderr)
+
+
+class ConfigTest(StatusCase):
+    def refused(self, text):
+        self.config.write_text(text, encoding="utf-8")
+        result = self.write()
+        self.assertEqual(result.returncode, 3, result.stderr)
+        return result.stderr
+
+    def test_a_stage_the_suite_does_not_have_is_refused(self):
+        self.assertIn("'layout'", self.refused('schema = 1\n\n[[conformance]]\nstage = "layout"\nrun = "true"\n'))
+
+    def test_a_stage_listed_twice_is_refused(self):
+        stderr = self.refused(
+            'schema = 1\n\n[[conformance]]\nstage = "parsing"\nrun = "true"\n\n[[conformance]]\nstage = "parsing"\nrun = "false"\n'
+        )
+        self.assertIn("twice", stderr)
+
+    def test_a_target_without_a_command_is_refused(self):
+        self.assertIn("run", self.refused('schema = 1\n\n[[conformance]]\nstage = "parsing"\n'))
+
+    def test_an_unknown_placeholder_is_refused(self):
+        stderr = self.refused('schema = 1\n\n[[conformance]]\nstage = "parsing"\nrun = "iapyx {everything}"\n')
+        self.assertIn("{everything}", stderr)
+
+    def test_an_unknown_key_is_refused(self):
+        stderr = self.refused('schema = 1\n\n[[conformance]]\nstage = "parsing"\nrun = "true"\nflag = "x"\n')
+        self.assertIn("flag", stderr)
+
+    def test_a_verilog_bench_with_one_command_is_refused(self):
+        self.refused('schema = 1\n\n[corpus.verilog]\nbuild = "iapyx {sources}"\n')
+
+    def test_an_unknown_bench_is_refused(self):
+        self.refused('schema = 1\n\n[corpus.cocotb]\nrun = "iapyx"\n')
+
+    def test_a_malformed_table_is_refused(self):
+        self.refused("schema = [\n")
+
+    def test_another_config_can_be_named(self):
+        other = write_config(self.tmp / "other.toml", [])
+        result = self.status("--out", self.out, "--config", other)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(record(self.written())["stages"]["preprocessing"], {"command": None, "selected": 3})
+
+    def test_a_report_without_a_record_is_refused(self):
+        self.out.write_text("# Status\n\nhand-written\n", encoding="utf-8")
+        result = self.write()
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("record", result.stderr)
+
+    def test_a_record_of_another_format_is_refused(self):
+        self.write()
+        self.out.write_text(self.written().replace('"format": 1', '"format": 2'), encoding="utf-8")
+        result = self.write()
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("format 2", result.stderr)
+
+    def test_a_command_that_cannot_be_run_is_an_environment_error(self):
+        write_config(self.config, [{"stage": "preprocessing", "run": "/nowhere/iapyx {file}"}])
+        result = self.write()
+        self.assertEqual(result.returncode, 5)
+        self.assertIn("/nowhere/iapyx", result.stderr)
+
+
+class CorpusTest(StatusCase):
+    def setUp(self):
+        super().setUp()
+        self.icarus, self.verilator = pins()
+
+    def header(self):
+        return DESIGNS.format(icarus=self.icarus, verilator=self.verilator)
+
+    def entries(self, *names):
+        """A manifest of the named designs: `tiny` completes under both
+        references, `tiny-fail` fails under Verilator, `tiny-cocotb` is a
+        cocotb bench and `tiny-nofinish` is built to end without `$finish`."""
+        special = {
+            "tiny-fail": {"ci": False, "verilator": {"status": "fails", "reason": "a warning"}},
+            "tiny-cocotb": {"testbench": "cocotb", "test_module": "test_module", "sources": ["rtl/tiny.v"]},
+        }
+        return self.designs(*(design(name, **special.get(name, {})) for name in names))
+
+    def test_without_a_command_no_design_is_run_and_none_is_fetched(self):
+        self.entries("tiny", "tiny-fail", "tiny-cocotb")
+        result = self.write()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.written()
+        self.assertEqual(
+            table(text, self.header()),
+            [
+                ["tiny", "Verilog", "not run: no command for a Verilog testbench", "—", "completes", "completes"],
+                ["tiny-fail", "Verilog", "not run: no command for a Verilog testbench", "—", "completes", "fails"],
+                ["tiny-cocotb", "cocotb", "not run: no command for a cocotb bench", "—", "completes", "completes"],
+            ],
+        )
+        table_ = summary(text)
+        self.assertEqual(table_["Corpus: designs completing under iapyx"], ["0 of 3", "—"])
+        self.assertEqual(table_[f"Corpus: under {self.icarus}"], ["3 of 3", "reference"])
+        self.assertFalse((self.tmp / "corpus-home" / "designs").exists())
+
+    def test_with_a_command_each_verilog_design_is_built_and_run(self):
+        write_config(self.config, [], corpus=self.simulator)
+        self.entries("tiny", "tiny-fail", "tiny-nofinish", "tiny-cocotb")
+        result = self.write()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.written()
+        found = rows(text, self.header())
+        self.assertEqual(found["tiny"], ["Verilog", "completes", "—", "completes", "completes"])
+        self.assertEqual(found["tiny-fail"], ["Verilog", "fails: build exit 3", "—", "completes", "fails"])
+        self.assertEqual(found["tiny-nofinish"], ["Verilog", "fails: ended without `$finish`", "—", "completes", "completes"])
+        self.assertEqual(found["tiny-cocotb"], ["cocotb", "not run: no command for a cocotb bench", "—", "completes", "completes"])
+        self.assertEqual(summary(text)["Corpus: designs completing under iapyx"], ["1 of 4", "—"])
+        self.assertTrue((self.tmp / "corpus-home" / "designs" / "tiny").is_dir())
+        designs = record(text)["designs"]
+        self.assertEqual(
+            designs["tiny-fail"],
+            {"testbench": "verilog", "iapyx": "fails", "reason": "build exit 3", "icarus": "completes", "verilator": "fails"},
+        )
+        self.assertEqual(
+            designs["tiny"],
+            {"testbench": "verilog", "iapyx": "completes", "icarus": "completes", "verilator": "completes"},
+        )
+
+    def test_a_design_that_starts_to_complete_is_the_change(self):
+        self.entries("tiny")
+        self.write()
+        first = self.tmp / "first.md"
+        first.write_text(self.written(), encoding="utf-8")
+        write_config(self.config, [], corpus=self.simulator)
+        self.out.unlink()
+        result = self.status("--out", self.out, "--previous", first)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = self.written()
+        self.assertEqual(rows(text, self.header())["tiny"][1:3], ["completes", "not run → completes"])
+        self.assertEqual(summary(text)["Corpus: designs completing under iapyx"], ["1 of 1", "+1 complete"])
+
+    def test_a_verilog_command_that_cannot_be_run_is_an_environment_error(self):
+        write_config(self.config, [], corpus=self.tmp / "bin" / "nowhere")
+        self.entries("tiny")
+        result = self.write()
+        self.assertEqual(result.returncode, 5)
+        self.assertIn("nowhere", result.stderr)
+
+
+class DocumentationTest(unittest.TestCase):
+    def test_the_readme_documents_the_commands_and_the_publish_step(self):
+        text = (REPO / "tools" / "status" / "README.md").read_text(encoding="utf-8")
+        for word in ("status.toml", "docs/status.md", "{target}", "STATUS_TOKEN", "loom:review-requested", "unchanged"):
+            with self.subTest(word=word):
+                self.assertIn(word, text)
+
+    def test_the_readme_links_resolve(self):
+        base = REPO / "tools" / "status"
+        for target in re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", (base / "README.md").read_text(encoding="utf-8")):
+            if "://" in target:
+                continue
+            with self.subTest(target=target):
+                self.assertTrue((base / target).exists(), target)
+
+    def test_the_report_links_resolve(self):
+        base = REPO / "docs"
+        for target in re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", (base / "status.md").read_text(encoding="utf-8")):
+            if "://" in target:
+                continue
+            with self.subTest(target=target):
+                self.assertTrue((base / target).exists(), target)
+
+    def test_the_committed_report_is_the_pinned_measurement(self):
+        data = record((REPO / "docs" / "status.md").read_text(encoding="utf-8"))
+        suite = tomllib.loads((REPO / "tools" / "conformance" / "suite.toml").read_text(encoding="utf-8"))
+        self.assertEqual(data["suite"]["revision"], suite["sv-tests"]["revision"])
+        self.assertEqual(data["references"], dict(zip(("icarus", "verilator"), pins(), strict=True)))
+
+    def test_ci_tests_the_tool_and_main_regenerates_the_report(self):
+        oracles = (REPO / ".github" / "workflows" / "oracles.yml").read_text(encoding="utf-8")
+        self.assertIn("python3 -m unittest discover -s tools/status/tests", oracles)
+        status = (REPO / ".github" / "workflows" / "status.yml").read_text(encoding="utf-8")
+        self.assertIn("cargo build --workspace", status)
+        self.assertIn("tools/status/status", status)
+
+
+if __name__ == "__main__":
+    unittest.main()

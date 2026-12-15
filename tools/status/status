@@ -1,0 +1,708 @@
+#!/usr/bin/env python3
+"""The pass-rate report: iapyx against the conformance suite and the corpus.
+
+status.toml names the iapyx commands the stages of the suite and the designs
+of the corpus are run through. This script runs each stage that has a command
+through tools/conformance/conformance and each Verilog testbench through the
+recipe of tools/corpus/corpus, counts the selection of a stage that has none,
+and writes docs/status.md: the outcome per IEEE clause and per design, and
+the change since the previous report, whose record the report carries. See
+README.md.
+"""
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+PROGRAM = "tools/status/status"
+CONFIG = HERE / "status.toml"
+REPORT = ROOT / "docs" / "status.md"
+CONFORMANCE = ROOT / "tools" / "conformance" / "conformance"
+PINS = ROOT / "tools" / "oracle" / "pins.toml"
+BASELINES = ROOT / "tools" / "conformance" / "baselines"
+FORMAT = 1
+KIND = "iapyx-status"
+MARKER = "<!-- iapyx-status"
+CLOSE = "-->"
+TARGET = "{target}"
+# The stages of the suite in the order a run passes through them.
+STAGES = ("preprocessing", "parsing", "elaboration", "simulation")
+# A reference: the section of pins.toml that pins it, its name in a report
+# and the file its suite baseline is kept in.
+REFERENCES = {
+    "icarus": ("iverilog", "Icarus Verilog", "iverilog"),
+    "verilator": ("verilator", "Verilator", "verilator"),
+}
+BENCHES = {"verilog": "Verilog", "cocotb": "cocotb"}
+COMPLETES = "completes"
+FAILS = "fails"
+NOT_RUN = "not run"
+NONE = "—"
+HEAD = ("format", "kind", "revision", "date", "suite", "references")
+VOLATILE = ("revision", "date")
+
+EXIT_UNCHANGED = 1
+EXIT_USAGE = 2
+EXIT_CONFIG = 3
+EXIT_FETCH = 4
+EXIT_ENVIRONMENT = 5
+
+SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+class StatusError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def note(message):
+    print(f"{PROGRAM}: {message}")
+
+
+def load(name, path):
+    """A tool script of this repository, loaded as a module."""
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+SUITE = load("conformance", CONFORMANCE)
+CORPUS = load("corpus", ROOT / "tools" / "corpus" / "corpus")
+
+
+def target_dir():
+    """Cargo's target directory, which `{target}` in a command stands for."""
+    return os.environ.get("CARGO_TARGET_DIR") or "target"
+
+
+def command_text(template):
+    return template.replace(TARGET, target_dir())
+
+
+def template(value, where, key):
+    """A command template: a non-empty string whose placeholders are the
+    suite runner's, or `{target}`."""
+    if not isinstance(value, str) or not value.strip():
+        raise StatusError(EXIT_CONFIG, f"{where}: {key} must be a command template")
+    try:
+        SUITE.expand(value.replace(TARGET, "target"), SUITE.PROBE)
+    except SUITE.ConformanceError as err:
+        raise StatusError(EXIT_CONFIG, f"{where}: {err.message}") from err
+    return value
+
+
+def load_config(text):
+    """status.toml: the commands of each stage that has one, and of a Verilog
+    testbench when it has them."""
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as err:
+        raise StatusError(EXIT_CONFIG, f"status.toml: {err}") from err
+    if data.get("schema") != FORMAT:
+        raise StatusError(EXIT_CONFIG, f"status.toml: schema must be {FORMAT}")
+    unknown = sorted(set(data) - {"schema", "conformance", "corpus"})
+    if unknown:
+        raise StatusError(EXIT_CONFIG, f"status.toml: unknown key {unknown[0]!r}")
+    stages = {}
+    for entry in data.get("conformance", []):
+        stage = entry.get("stage") if isinstance(entry, dict) else None
+        if stage not in SUITE.STAGES:
+            raise StatusError(
+                EXIT_CONFIG,
+                f"status.toml: unknown stage {stage!r}; expected one of {', '.join(SUITE.STAGES)}",
+            )
+        where = f"[[conformance]] {stage!r} in status.toml"
+        if stage in stages:
+            raise StatusError(EXIT_CONFIG, f"{where}: listed twice")
+        unknown = sorted(set(entry) - {"stage", "run", "build"})
+        if unknown:
+            raise StatusError(EXIT_CONFIG, f"{where}: unknown key {unknown[0]!r}")
+        stages[stage] = {"command": template(entry.get("run"), where, "run")}
+        if entry.get("build") is not None:
+            stages[stage]["build"] = template(entry["build"], where, "build")
+    corpus = data.get("corpus", {})
+    unknown = sorted(set(corpus) - {"verilog"})
+    if unknown:
+        raise StatusError(
+            EXIT_CONFIG,
+            f"[corpus.{unknown[0]}] in status.toml: only a Verilog testbench has commands",
+        )
+    verilog = corpus.get("verilog")
+    if verilog is not None and set(verilog) != {"build", "run"}:
+        raise StatusError(
+            EXIT_CONFIG, "[corpus.verilog] in status.toml: needs a build and a run command"
+        )
+    bench = (
+        {
+            key: template(verilog[key], "[corpus.verilog] in status.toml", key)
+            for key in ("build", "run")
+        }
+        if verilog is not None
+        else None
+    )
+    return {"stages": stages, "verilog": bench}
+
+
+def runner(arguments, doing):
+    """tools/conformance/conformance, run from the repository root: its
+    output, or a StatusError carrying what it printed."""
+    proc = subprocess.run(
+        [sys.executable, str(CONFORMANCE), *arguments],
+        cwd=str(ROOT),
+        check=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+    )
+    if proc.returncode != 0:
+        code = EXIT_FETCH if proc.returncode == SUITE.EXIT_FETCH else EXIT_ENVIRONMENT
+        raise StatusError(
+            code, f"the suite runner exited {proc.returncode} while {doing}:\n{proc.stderr.strip()}"
+        )
+    return proc.stdout
+
+
+def suite_pin():
+    """The suite's name, revision and licence, as its pin file records them."""
+    name, revision, licence = runner(["pin"], "reading its pin").split()
+    return {"name": name, "revision": revision, "licence": licence}
+
+
+def references():
+    """The references as a report names them, at their pins."""
+    pins = tomllib.loads(PINS.read_text(encoding="utf-8"))
+    return {name: f"{title} {pins[tool]['version']}" for name, (tool, title, _) in REFERENCES.items()}
+
+
+def baseline(name):
+    """`passed of tests` in a reference's committed baseline of the suite's
+    simulation stage, or None without a baseline."""
+    path = BASELINES / f"{REFERENCES[name][2]}.json"
+    if not path.is_file():
+        return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return f"{data['outcomes']['pass']} of {len(data['tests'])}"
+
+
+def run_stage(stage, target, work):
+    """The suite's results for one stage, each test through its command."""
+    out = work / f"{stage}.json"
+    name = Path(shlex.split(command_text(target["command"]))[0]).name
+    arguments = [
+        "run",
+        "--type",
+        stage,
+        "--name",
+        name,
+        "--run",
+        command_text(target["command"]),
+    ]
+    if target.get("build"):
+        arguments += ["--build", command_text(target["build"])]
+    runner([*arguments, "--out", str(out)], f"running its {stage} stage")
+    return json.loads(out.read_text(encoding="utf-8"))
+
+
+def selected(stage):
+    """How many tests the selection of a stage holds."""
+    listed = runner(["list", "--type", stage], f"listing its {stage} stage")
+    return len([line for line in listed.splitlines() if line.strip()])
+
+
+def measure_suite(config, work):
+    """(stages, clauses): what iapyx did with each stage of the suite, and
+    with each clause of a stage it ran."""
+    stages = {}
+    clauses = {}
+    for stage in STAGES:
+        target = config["stages"].get(stage)
+        if target is None:
+            stages[stage] = {"command": None, "selected": selected(stage)}
+            continue
+        results = run_stage(stage, target, work)
+        stages[stage] = {
+            "command": target["command"],
+            "outcomes": results["outcomes"],
+            "selected": results["counts"]["selected"],
+        }
+        if target.get("build"):
+            stages[stage]["build"] = target["build"]
+        clauses[stage] = {
+            row["clause"]: {key: row[key] for key in ("title", "tests", *SUITE.OUTCOMES)}
+            for row in results["clauses"]
+        }
+    return stages, clauses
+
+
+def resolve(token, where):
+    """An executable named by a command of status.toml: a path from the
+    repository root, else a program of the PATH."""
+    path = Path(token)
+    if not path.is_absolute():
+        path = ROOT / path
+    if path.exists():
+        return str(path)
+    found = shutil.which(token)
+    if not found:
+        raise StatusError(EXIT_ENVIRONMENT, f"cannot run {token}: no such file ({where})")
+    return found
+
+
+def bench_command(bench, phase, values):
+    tokens = SUITE.expand(command_text(bench[phase]), values)
+    return [resolve(tokens[0], f"[corpus.verilog] {phase} in status.toml"), *tokens[1:]]
+
+
+def run_design(design, bench, home, timeout, work):
+    """What iapyx did with a Verilog testbench: completes, or fails with the
+    reason. It completes under the rule of tools/corpus: the run exits with
+    status 0 after `$finish`."""
+    try:
+        path = CORPUS.fetch_design(home, design)
+    except CORPUS.CorpusError as err:
+        raise StatusError(EXIT_FETCH, f"{design['name']}: {err.message}") from err
+    scratch = Path(tempfile.mkdtemp(prefix=f"{design['name']}-", dir=str(work)))
+    values = {
+        "sources": [str(path / source) for source in design["sources"]],
+        "include": [str(path / include) for include in design.get("includes", [])],
+        "defines": list(design.get("defines", [])),
+        "work": str(scratch),
+    }
+    record = {"iapyx": COMPLETES}
+    try:
+        for phase in ("build", "run"):
+            _, code, output = CORPUS.timed_run(
+                bench_command(bench, phase, values), path, os.environ, timeout
+            )
+            if code is None:
+                record = {"iapyx": FAILS, "reason": f"{phase} timed out"}
+                break
+            if code != 0:
+                record = {"iapyx": FAILS, "reason": f"{phase} exit {code}"}
+                break
+        else:
+            if not CORPUS.FINISH_PATTERN.search(output):
+                record = {"iapyx": FAILS, "reason": "ended without `$finish`"}
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    return record
+
+
+def measure_corpus(config, timeout, work, manifest=None):
+    """What iapyx did with each design of the corpus, in the manifest's order."""
+    try:
+        designs = CORPUS.read_manifest(argparse.Namespace(manifest=manifest))["design"]
+    except CORPUS.CorpusError as err:
+        code = EXIT_CONFIG if err.code == CORPUS.EXIT_MANIFEST else EXIT_ENVIRONMENT
+        raise StatusError(code, err.message) from err
+    bench = config["verilog"]
+    if bench is not None:
+        resolve(
+            SUITE.expand(command_text(bench["build"]), SUITE.PROBE)[0],
+            "[corpus.verilog] build in status.toml",
+        )
+    home = CORPUS.corpus_home()
+    records = {}
+    for design in designs:
+        kind = design["testbench"]
+        if kind != "verilog":
+            outcome = {"iapyx": NOT_RUN, "reason": "no command for a cocotb bench"}
+        elif bench is None:
+            outcome = {"iapyx": NOT_RUN, "reason": "no command for a Verilog testbench"}
+        else:
+            outcome = run_design(design, bench, home, timeout, work)
+        records[design["name"]] = {
+            "testbench": kind,
+            "iapyx": outcome["iapyx"],
+            **({"reason": outcome["reason"]} if "reason" in outcome else {}),
+            "icarus": design["icarus"]["status"],
+            "verilator": design["verilator"]["status"],
+        }
+    return records
+
+
+def git(*arguments):
+    proc = subprocess.run(
+        ["git", *arguments],
+        cwd=str(ROOT),
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise StatusError(EXIT_ENVIRONMENT, f"git {' '.join(arguments)}: {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def measured(value):
+    """(the commit measured, its date): the one named, else HEAD."""
+    if value is None:
+        value = git("rev-parse", "HEAD")
+    if not SHA.match(value):
+        raise StatusError(EXIT_USAGE, f"--revision must be a full commit id, got {value!r}")
+    return value, git("show", "-s", "--format=%cs", value)
+
+
+def record_of(markdown):
+    """The record a report carries; ValueError when it carries none."""
+    lines = markdown.splitlines()
+    starts = [number for number, line in enumerate(lines) if line.strip() == MARKER]
+    if len(starts) != 1:
+        raise ValueError("no status record; the report is written by tools/status/status")
+    body = lines[starts[0] + 1 :]
+    if CLOSE not in body:
+        raise ValueError("the status record is not closed")
+    try:
+        data = json.loads("\n".join(body[: body.index(CLOSE)]))
+    except ValueError as err:
+        raise ValueError(f"the status record is not JSON: {err}") from err
+    if not isinstance(data, dict) or data.get("kind") != KIND:
+        raise ValueError("the status record is not an iapyx-status record")
+    if data.get("format") != FORMAT:
+        raise ValueError(f"the status record has format {data.get('format')}; this script reads {FORMAT}")
+    return data
+
+
+def previous(path):
+    """The record of the report at `path`, or None when there is none."""
+    if not path.exists():
+        return None
+    try:
+        return record_of(path.read_text(encoding="utf-8"))
+    except ValueError as err:
+        raise StatusError(EXIT_CONFIG, f"{path}: {err}") from err
+
+
+def core(record):
+    """What must move for a report to be published again."""
+    return {key: value for key, value in record.items() if key not in VOLATILE}
+
+
+def cell(text):
+    return str(text).replace("|", "\\|")
+
+
+def plural(count, thing):
+    return f"{count} {thing}{'' if count == 1 else 's'}"
+
+
+def signed(delta):
+    return f"{'+' if delta > 0 else ''}{delta}"
+
+
+def stage_result(stage):
+    """A stage as the summary shows it."""
+    tests = stage["selected"]
+    if stage["command"] is None:
+        return f"not run: status.toml gives no command ({plural(tests, 'test')} in the selection)"
+    rate = f"{100 * stage['outcomes']['pass'] / tests:.1f}%" if tests else NONE
+    return f"{stage['outcomes']['pass']} of {plural(tests, 'test')} passed ({rate})"
+
+
+def stage_change(stage, was):
+    """The change of a stage that ran, against what it did before."""
+    if stage["command"] is None or was is None:
+        return NONE
+    if was["command"] is None:
+        return "first measured"
+    delta = stage["outcomes"]["pass"] - was["outcomes"]["pass"]
+    return "unchanged" if delta == 0 else f"{signed(delta)} passed"
+
+
+def completing(designs):
+    return sum(1 for design in designs.values() if design["iapyx"] == COMPLETES)
+
+
+def recorded(designs, reference):
+    return sum(1 for design in designs.values() if design[reference] == COMPLETES)
+
+
+def summary_rows(record, before):
+    """The rows of the summary table: each stage of the suite, then the corpus."""
+    rows = []
+    for stage, data in record["stages"].items():
+        was = before["stages"].get(stage) if before else None
+        rows.append([f"Suite: {stage} stage", stage_result(data), stage_change(data, was)])
+    designs = record["designs"]
+    total = len(designs)
+    now = completing(designs)
+    if before is None:
+        change = NONE
+    else:
+        delta = now - completing(before["designs"])
+        change = "unchanged" if delta == 0 else f"{signed(delta)} complete"
+    rows.append(["Corpus: designs completing under iapyx", f"{now} of {total}", change])
+    for name, title in record["references"].items():
+        rows.append([f"Corpus: under {title}", f"{recorded(designs, name)} of {total}", "reference"])
+    for name, title in record["references"].items():
+        count = baseline(name)
+        if count:
+            rows.append([f"Suite: simulation stage under {title}", count, "reference"])
+    return rows
+
+
+def clause_rows(clauses, was):
+    """The rows of a stage's clause table; `was` holds the previous report's
+    clauses of that stage, None when there was none."""
+    rows = []
+    for clause, row in clauses.items():
+        if was is not None and clause in was:
+            delta = row["pass"] - was[clause]["pass"]
+            change = NONE if delta == 0 else signed(delta)
+        else:
+            change = "new" if was is not None else NONE
+        rate = f"{100 * row['pass'] / row['tests']:.1f}%" if row["tests"] else NONE
+        rows.append(
+            [
+                clause,
+                row["title"],
+                row["tests"],
+                row["pass"],
+                row["fail"],
+                row["unsupported"],
+                row["timeout"],
+                rate,
+                change,
+            ]
+        )
+    return rows
+
+
+def design_rows(designs, was):
+    rows = []
+    for name, design in designs.items():
+        before = was.get(name) if was else None
+        moved = before is not None and before["iapyx"] != design["iapyx"]
+        change = f"{before['iapyx']} → {design['iapyx']}" if moved else NONE
+        result = design["iapyx"] if design["iapyx"] == COMPLETES else f"{design['iapyx']}: {design['reason']}"
+        rows.append([name, BENCHES[design["testbench"]], result, change, design["icarus"], design["verilator"]])
+    return rows
+
+
+def table(header, rows):
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    lines += ["| " + " | ".join(cell(value) for value in row) + " |" for row in rows]
+    return lines
+
+
+def json_object(key, members):
+    """`"key": {` with one member a line, or `"key": {}` without one."""
+    if not members:
+        return f"{json.dumps(key)}: {{}}"
+    return f"{json.dumps(key)}: {{\n" + ",\n".join(members) + "\n}"
+
+
+def dump(record):
+    """The record as JSON with a line per stage, clause and design, so a
+    changed outcome is a one-line diff."""
+
+    def member(key, value):
+        return f"{json.dumps(key)}: {json.dumps(value)}"
+
+    stages = json_object("stages", [member(stage, data) for stage, data in record["stages"].items()])
+    clauses = json_object(
+        "clauses",
+        [
+            json_object(stage, [member(clause, row) for clause, row in rows.items()])
+            for stage, rows in record["clauses"].items()
+            if rows
+        ],
+    )
+    designs = json_object("designs", [member(name, row) for name, row in record["designs"].items()])
+    head = ", ".join(member(key, record[key]) for key in HEAD)
+    return "{\n" + head + ",\n" + ",\n".join([stages, clauses, designs]) + "\n}"
+
+
+def render(record, before):
+    """docs/status.md for a record, against the previous report's record
+    `before` when there is one."""
+    icarus, verilator = (record["references"][name] for name in REFERENCES)
+    short = record["revision"][:7]
+    lines = [
+        "# Status",
+        "",
+        "How far iapyx on `main` is through the conformance suite and the design corpus. "
+        "[`tools/status`](../tools/status/README.md) writes this report from a build of `main`; "
+        "the `status` workflow reruns it on every push to `main` and publishes it when a number moves.",
+        "",
+        f"Measured at `{short}` on {record['date']}: the suite at `{record['suite']['revision'][:7]}`, "
+        "the corpus of [`corpus/manifest.toml`](../corpus/manifest.toml) with "
+        f"{plural(len(record['designs']), 'design')}. Pass rate is passes over tests.",
+        "",
+    ]
+    if before is None:
+        lines += ["First report: nothing to compare with.", ""]
+    else:
+        lines += [f"Change since `{before['revision'][:7]}` on {before['date']}: `Δ` is against that report.", ""]
+    change = "Change" if before is None else f"Change since `{before['revision'][:7]}`"
+    lines += ["## Summary", "", *table(["Measure", "iapyx", change], summary_rows(record, before)), ""]
+    for stage, clauses in record["clauses"].items():
+        data = record["stages"][stage]
+        was = before["clauses"].get(stage, {}) if before else None
+        result = stage_result(data)
+        lines += [
+            f"## Suite: {stage} stage by clause",
+            "",
+            f"Each test is given `{data['command']}`; an outcome means what "
+            "[`tools/conformance`](../tools/conformance/README.md) says it means. "
+            f"{result[0].upper()}{result[1:]}.",
+            "",
+            *table(
+                ["Clause", "Title", "Tests", "Pass", "Fail", "Unsupported", "Timeout", "Pass rate", "Δ"],
+                clause_rows(clauses, was),
+            ),
+            "",
+        ]
+    lines += [
+        "## Corpus, design by design",
+        "",
+        "A design completes under iapyx when the commands in `status.toml` build its testbench and the run "
+        "exits with status 0 after `$finish`, the rule of [`tools/corpus`](../tools/corpus/README.md); "
+        "the references' columns are what the manifest records for them.",
+        "",
+        *table(
+            ["Design", "Testbench", "iapyx", "Δ", icarus, verilator],
+            design_rows(record["designs"], before["designs"] if before else None),
+        ),
+        "",
+        "## How this was measured",
+        "",
+        f"iapyx is `main` at `{short}` ({record['date']}), built by `cargo build --workspace`; "
+        "`{target}` in a command is cargo's target directory. The suite is "
+        f"{record['suite']['name']} at `{record['suite']['revision']}` ({record['suite']['licence']}), "
+        "fetched by `tools/conformance/conformance`; the corpus is "
+        "[`corpus/manifest.toml`](../corpus/manifest.toml), fetched by `tools/corpus/corpus`. "
+        f"The references are {icarus} and {verilator} at the pins of "
+        "[`tools/oracle/pins.toml`](../tools/oracle/pins.toml); their numbers are the committed "
+        "records, [`tools/conformance/baselines/`](../tools/conformance/baselines) for the suite and "
+        "the manifest for the corpus, each made by the command its README names. From the repository root:",
+        "",
+        "```sh",
+        "cargo build --workspace",
+        "tools/conformance/conformance fetch",
+        "tools/status/status --out docs/status.md",
+        "```",
+        "",
+        MARKER,
+        dump(record),
+        CLOSE,
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def positive(value):
+    number = float(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"must be positive, got {value}")
+    return number
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog=PROGRAM,
+        description="Run the conformance suite and the design corpus against iapyx and write "
+        "the pass-rate report, with its change since the previous report.",
+    )
+    parser.add_argument("--version", action="version", version=f"iapyx status format {FORMAT}")
+    parser.add_argument(
+        "--config",
+        metavar="PATH",
+        default=os.environ.get("IAPYX_STATUS_CONFIG") or str(CONFIG),
+        help="the commands to measure with (default: IAPYX_STATUS_CONFIG, else status.toml next to this script)",
+    )
+    parser.add_argument(
+        "--out",
+        metavar="FILE",
+        default=str(REPORT),
+        help=f"where to write the report (default: {REPORT.relative_to(ROOT)})",
+    )
+    parser.add_argument(
+        "--previous", metavar="FILE", help="the report to compare with (default: the file --out names)"
+    )
+    parser.add_argument("--revision", metavar="SHA", help="the commit measured (default: HEAD)")
+    parser.add_argument(
+        "--manifest",
+        metavar="PATH",
+        help="corpus manifest to read (default: IAPYX_CORPUS_MANIFEST, else corpus/manifest.toml)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=positive,
+        default=600,
+        metavar="SECONDS",
+        help="time limit of each build and run of a corpus design (default: 600)",
+    )
+    return parser.parse_args(argv)
+
+
+def write(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def run(args):
+    try:
+        text = Path(args.config).read_text(encoding="utf-8")
+    except OSError as err:
+        raise StatusError(EXIT_CONFIG, f"cannot read {args.config}: {err.strerror}") from err
+    config = load_config(text)
+    revision, date = measured(args.revision)
+    with tempfile.TemporaryDirectory(prefix="iapyx-status-") as scratch:
+        work = Path(scratch)
+        stages, clauses = measure_suite(config, work)
+        designs = measure_corpus(config, args.timeout, work, args.manifest)
+    record = {
+        "format": FORMAT,
+        "kind": KIND,
+        "revision": revision,
+        "date": date,
+        "suite": suite_pin(),
+        "references": references(),
+        "stages": stages,
+        "clauses": clauses,
+        "designs": designs,
+    }
+    before = previous(Path(args.previous or args.out))
+    for stage, data in stages.items():
+        note(f"suite {stage} stage: {stage_result(data)}")
+    note(f"corpus: {completing(designs)} of {len(designs)} designs complete under iapyx")
+    if before is not None and core(before) == core(record):
+        note("unchanged: nothing to publish")
+        return EXIT_UNCHANGED
+    write(args.out, render(record, before))
+    note(f"moved: {args.out}")
+    return 0
+
+
+def main(argv):
+    args = parse_args(argv[1:])
+    try:
+        return run(args)
+    except StatusError as err:
+        print(f"{PROGRAM}: error: {err.message}", file=sys.stderr)
+        return err.code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
