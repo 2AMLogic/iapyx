@@ -22,7 +22,7 @@ workspace member as `Cargo.toml` names it.
 | `tools/timing-census` | tool | built | Counts the gate-level timing and SDF constructs in pinned cell libraries; the census behind [`gate-level.md`](gate-level.md). It takes no part in a run. |
 | `iapyx-preproc` | preprocessing | planned | Macro expansion, includes and conditional directives, with a source map back to the original text. |
 | `iapyx-syntax` | parsing | planned | A hand-written lexer and parser producing a lossless syntax tree, and a typed view over it. |
-| `iapyx-value` | kernel values | planned | Four-state vectors as two bit-planes, the operators of the standard, and net strengths. |
+| `iapyx-value` | kernel values | built | Four-state vectors as two bit-planes, the operators of the standard, and net strengths. |
 
 *Built* means the crate is a workspace member today. *Planned* means a
 roadmap issue names the crate and no code exists yet. A crate moves from
