@@ -889,14 +889,11 @@ impl Vec4 {
             return Vec4::concat(&[&kept, &Vec4::unknown(below)]);
         }
         let lsb = if ascending { b } else { b + 1 - len as u128 };
-        if lsb > u32::MAX as u128 {
+        if lsb > u32::MAX as u128 || lsb + len as u128 - 1 > u32::MAX as u128 {
             return all_x();
         }
-        self.part_select(
-            (lsb + len as u128 - 1).min(u32::MAX as u128) as u32,
-            lsb as u32,
-        )
-        .unwrap_or_else(all_x)
+        self.part_select((lsb + len as u128 - 1) as u32, lsb as u32)
+            .unwrap_or_else(all_x)
     }
 }
 
