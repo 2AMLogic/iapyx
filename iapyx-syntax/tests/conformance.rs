@@ -20,8 +20,12 @@
 //! Icarus Verilog that is not on `PATH` is reported and skipped, so the
 //! test still runs where none is installed. The `pinned-oracles` CI job
 //! sets `IAPYX_REQUIRE_ORACLES`, which makes a missing simulator fail the
-//! test instead. `IAPYX_CONFORMANCE_IVERILOG` names another binary. The
-//! files of [`MISREAD`] are the exception in the elaboration bucket:
+//! test instead, and the version the `iverilog` on `PATH` reports must
+//! then equal the one `tools/oracle/pins.toml` pins, by the check the two
+//! differential suites share: `tools/oracle/pin.rs`, included here with
+//! `#[path]` as they include it. `IAPYX_CONFORMANCE_IVERILOG` names
+//! another binary to measure; the version check reads the one on `PATH`.
+//! The files of [`MISREAD`] are the exception in the elaboration bucket:
 //! SystemVerilog that the oracle reads as Verilog-2005 and this parser
 //! rejects.
 
@@ -29,6 +33,9 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+#[path = "../../tools/oracle/pin.rs"]
+mod oracle_pin;
 
 /// Files Icarus Verilog reads as Verilog-2005 although they are
 /// SystemVerilog. It reads the constructs of the later language in this
@@ -215,6 +222,7 @@ fn every_verilog_2005_test_of_the_suite_parses() {
         assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
         return;
     };
+    oracle_pin::require_pin("iverilog");
     let version = Command::new(&iverilog)
         .arg("-V")
         .output()

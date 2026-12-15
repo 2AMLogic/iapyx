@@ -9,7 +9,7 @@ build and run the same pair.
 | [`pins.toml`](pins.toml) | The one file the versions live in: `version`, `url` and `sha256` per tool |
 | [`oracle`](oracle) | The one script that builds, caches and verifies them |
 | [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
-| [`pin.rs`](pin.rs) | The check that a simulator on `PATH` reports its pinned version, which the value library's and the preprocessor's differential tests each include with `#[path]` |
+| [`pin.rs`](pin.rs) | The check that a simulator on `PATH` reports its pinned version, which the value library's and the preprocessor's differential tests and the syntax parser's conformance test each include with `#[path]` |
 | `iverilog`, `vvp`, `verilator` | Symlinks that run the pinned binaries through the script |
 | [`smoke/`](smoke) | A counter design both references run in CI, checked against `expected.txt` |
 | [`tests/`](tests) | Unit and end-to-end tests for the script; they need no network and no real simulator |
@@ -122,12 +122,13 @@ is fetched, `cargo test -p iapyx-syntax --test conformance -- --nocapture`,
 the syntax parser's differential parse of that suite against `iverilog` in
 its Verilog-2005 mode ([`tools/conformance`](../conformance/README.md)). It
 requires `iverilog` and the fetched suite, so a missing one fails the step,
-but it does not compare the `iverilog` version with `pins.toml`: it prints the
-version it finds, and it measures the pinned build only because the job has
-put the wrapper first on `PATH` (`IAPYX_CONFORMANCE_IVERILOG` overrides the
-lookup). Without the variable a missing `iverilog` or suite prints
-`skipped: ...` and the test passes. To run the value and
-preprocessor tests against the pinned builds:
+and, as in the two tests above, an `iverilog` that reports another version
+than the pinned one fails it too; the test prints the version it finds, so
+a recorded run names it. `IAPYX_CONFORMANCE_IVERILOG` overrides the lookup
+of the binary that is measured, not of the one that is checked. Without
+the variable a missing `iverilog` or suite prints `skipped: ...` and the
+test passes. To run the value and preprocessor tests against the pinned
+builds:
 
 ```sh
 PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx-value --test differential -- --nocapture
