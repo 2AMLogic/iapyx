@@ -64,6 +64,11 @@ jobs:
         env:
           IAPYX_REQUIRE_ORACLES: "1"
 
+      - name: Run the preprocessor's differential test against the pinned references
+        run: cargo test -p iapyx-preproc --test differential -- --nocapture
+        env:
+          IAPYX_REQUIRE_ORACLES: "1"
+
       - name: Test the conformance runner
         run: python3 -m unittest discover -s tools/conformance/tests -v
 

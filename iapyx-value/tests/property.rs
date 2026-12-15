@@ -374,7 +374,7 @@ proptest! {
 }
 
 /// Expected values below are written out by hand (checked against Icarus
-/// Verilog 13.0 and Verilator 5.050), not derived from the reference model,
+/// Verilog 13.0 and Verilator 5.054), not derived from the reference model,
 /// so a defect the model shares with the library cannot hide.
 #[test]
 fn power_uses_every_exponent_bit() {
