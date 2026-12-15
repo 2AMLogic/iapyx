@@ -1,0 +1,47 @@
+# The licence gate. CONTRIBUTING.md, "What the licence gate checks", describes
+# each check and how to run it locally.
+name: Licence gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a pull request supersedes the run in flight. A push to main
+# never cancels a started run: every main commit is distinct work and keeps its
+# own verdict.
+concurrency:
+  group: licence-gate-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  licence-gate:
+    name: Licence gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The spec-route check diffs the pull request's base against its head.
+          fetch-depth: 0
+
+      # deny.toml names the licences allowed and crates.io as the only source.
+      # The action's image is pinned by digest and carries cargo-deny 0.22.2.
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command-arguments: licenses sources
+
+      - name: Copyleft notice scan
+        run: scripts/check-copyleft-notice.sh
+
+      - name: Spec-route path check
+        if: github.event_name == 'pull_request'
+        run: |
+          scripts/check-spec-route.sh \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}"
+
+      - name: Gate script tests
+        run: scripts/tests/run.sh

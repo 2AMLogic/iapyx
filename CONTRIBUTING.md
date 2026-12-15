@@ -62,8 +62,9 @@ project's working practice, not as legal advice.
 
 - Rust stable, pinned by `rust-toolchain.toml`; the CI commands below are
   green before you open a pull request.
-- A new dependency must be permissively licensed (MIT, Apache-2.0, BSD,
-  ISC, Zlib, Unicode-3.0) and come from crates.io.
+- A new dependency must be permissively licensed (MIT, Apache-2.0,
+  BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, Unlicense; the list
+  `deny.toml` enforces) and come from crates.io.
 - A performance claim in the README or docs names the design, the
   hardware, the thread count, the reference version and the command that
   reproduces it. The protocol is in [`docs/benchmarks.md`](docs/benchmarks.md).
@@ -86,3 +87,27 @@ linter and scanner excludes the vendored tool trees `.loom/`, `.claude/`,
 (`workspace.exclude` in `Cargo.toml`), and a new check skips them too.
 `iapyx/tests/ci_workflow.rs` pins this contract and runs as part of
 `cargo test --workspace`.
+
+## What the licence gate checks
+
+Three checks run on every pull request
+(`.github/workflows/licence-gate.yml`), and each runs locally from the
+repository root. Their tests are in `scripts/tests/`, and
+`scripts/tests/run.sh` runs them all.
+
+- `cargo deny check licenses sources` reads `deny.toml`: every package in
+  `Cargo.lock` carries one of the licences listed there and comes from
+  crates.io. CI runs cargo-deny 0.22.2; locally, `cargo install cargo-deny`.
+  Admitting a licence is a pull request of its own that names the dependency
+  which needs it.
+- `scripts/check-copyleft-notice.sh` fails when a tracked file outside the
+  vendored trees carries GPL, AGPL or LGPL notice text. The vendored trees
+  (`.loom`, `.claude`, `.codex`, `.agents`) and the exempt files are lists in
+  the script, each entry with its reason. Add an entry only with a reason a
+  reviewer can check. A file is exempt because it names a licence, never
+  because it carries one.
+- `scripts/check-spec-route.sh` fails a pull request that touches
+  `docs/specs/` and anything outside it other than `docs/sources.md`, which
+  is step 2 of the spec route above. Such a pull request is split, not
+  argued with. Locally it takes `--base <ref>` and `--head <ref>`, and
+  defaults to `origin/main` and `HEAD`.
