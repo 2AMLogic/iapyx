@@ -336,8 +336,10 @@ fn shift(value: i128, amount: i128, op: &str) -> i128 {
     match op {
         "<<" => value.checked_shl(amount).unwrap_or(0),
         "<<<" => value.wrapping_shl(amount),
-        ">>" => value.checked_shr(amount).unwrap_or(0),
-        _ => ((value as u128) >> amount) as i128,
+        // `>>` fills with zeros and `>>>` with the sign (IEEE 1364-2005
+        // §5.1.12; IEEE 1800-2017 §11.4.10).
+        ">>" => ((value as u128) >> amount) as i128,
+        _ => value.checked_shr(amount).unwrap_or(0),
     }
 }
 
@@ -451,6 +453,16 @@ mod tests {
         assert_eq!(eval("1 ? 2 : 3"), Err("unexpected `?`".into()));
         assert_eq!(eval("1 +"), Err("the expression ends early".into()));
         assert_eq!(eval(""), Err("the expression ends early".into()));
+    }
+
+    #[test]
+    fn right_shifts_fill_with_zeros_and_arithmetic_right_shifts_with_the_sign() {
+        assert_eq!(eval("(-8 >> 1) == -4"), Ok(false));
+        assert_eq!(eval("(-8 >> 1) > 0"), Ok(true));
+        assert_eq!(eval("(-8 >>> 1) == -4"), Ok(true));
+        assert_eq!(eval("(-1 >>> 200) == -1"), Ok(true));
+        assert_eq!(eval("(8 >> 1) == 4 && (8 >>> 1) == 4"), Ok(true));
+        assert_eq!(eval("(-8 << 1) == -16 && (-8 <<< 1) == -16"), Ok(true));
     }
 
     #[test]

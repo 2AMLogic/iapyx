@@ -443,6 +443,10 @@ fn directives_for_later_stages_pass_through_unchanged_and_are_checked() {
         "`resetall\n",
         "`default_decay_time infinite\n",
         "`default_trireg_strength 36\n",
+        "`delay_mode_distributed\n",
+        "`delay_mode_path\n",
+        "`delay_mode_unit\n",
+        "`delay_mode_zero\n",
         "module m;\n",
         "endmodule\n",
     );
@@ -460,6 +464,7 @@ fn directives_for_later_stages_pass_through_unchanged_and_are_checked() {
         "`begin_keywords 1364-2005\n",
         "`resetall\nmodule m;\n`resetall\nendmodule\n",
         "`default_trireg_strength many\n",
+        "`delay_mode_zero extra\n",
     ] {
         assert!(memory.one(bad).has_errors(), "{bad}");
     }

@@ -18,7 +18,7 @@ file, line and column it came from, through any number of macro expansions.
 | `` `ifdef ``, `` `ifndef ``, `` `elsif ``, `` `else ``, `` `endif `` | yes |
 | `` `include `` | yes: the file is read and inlined |
 | `` `line ``, `` `__FILE__ ``, `` `__LINE__ `` | yes |
-| `` `timescale ``, `` `default_nettype ``, `` `celldefine ``, `` `endcelldefine ``, `` `unconnected_drive ``, `` `nounconnected_drive ``, `` `begin_keywords ``, `` `end_keywords ``, `` `pragma ``, `` `resetall ``, `` `default_decay_time ``, `` `default_trireg_strength `` | checked, then passed through for the parser |
+| `` `timescale ``, `` `default_nettype ``, `` `celldefine ``, `` `endcelldefine ``, `` `unconnected_drive ``, `` `nounconnected_drive ``, `` `begin_keywords ``, `` `end_keywords ``, `` `pragma ``, `` `resetall ``, `` `default_decay_time ``, `` `default_trireg_strength ``, `` `delay_mode_distributed ``, `` `delay_mode_path ``, `` `delay_mode_unit ``, `` `delay_mode_zero `` | checked, then passed through for the parser |
 
 A directive may appear anywhere a token can, including inside a line, as
 `` wire a `ifdef FEATURE , b `endif ; `` does; the preprocessor keeps the
