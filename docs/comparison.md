@@ -195,44 +195,169 @@ changes is a time like any other.
 
 [`tools/corpus/corpus compare`](../tools/corpus/README.md) runs a design
 of [`corpus/manifest.toml`](../corpus/README.md) under both references
-with a dump wrapper written in this repository, and compares the two
-runs with the rules above: `--known-only` unless `--strict`, every
-artifact, every divergence. A design **compares equal** when the
-comparator finds no divergence; with `--intersection` it says so for the
-signals both dumps declare. The first record:
+and compares the two runs with the rules above: `--known-only` unless
+`--strict`, every artifact, every divergence. A Verilog testbench runs
+under a dump wrapper written in this repository; a cocotb bench runs
+unchanged while each reference writes a dump
+([`tools/corpus/README.md`](../tools/corpus/README.md)). A design
+**compares equal** when the comparator finds no divergence; with
+`--intersection` it says so for the signals both dumps declare. The
+record:
 
 | | |
 |---|---|
 | Date | 2026-12-15 |
 | Host | Intel Xeon Platinum 8488C, 16 hardware threads shared with other jobs, 61 GiB, Ubuntu 24.04.4 on Linux 7.0.0-1018-aws |
 | Threads | 1 for every simulation; the Verilator model builds with `-j 2` |
-| References | Icarus Verilog 13.0 and Verilator 5.054, the pinned builds of `tools/oracle/pins.toml` |
-| Command | `tools/corpus/corpus compare picorv32-ez sqrt-pipelined gate-counter gate-shift gate-johnson --json`, once plain and once with `--intersection` |
+| References | Icarus Verilog 13.0 and Verilator 5.054, the pinned builds of `tools/oracle/pins.toml`; cocotb 2.1.0 for the cocotb benches |
+| Commands | The two below, each once plain and once with `--intersection` |
 
-Five designs were compared: the five with a Verilog testbench that
-complete under both references. The 19 cocotb designs that complete
-under both are not in the record: a cocotb bench names the design as
-the top module, so the wrapper cannot be its root, and a Verilator
-model built with `--binary` writes no dump unless the design calls
-`$dumpvars`. They need a trace main for Verilator before they can be
-compared, and the criterion that asks for ten designs is not met by
-this record.
+```sh
+tools/corpus/corpus compare picorv32-ez sqrt-pipelined mulacc-pipelined crc32-stream \
+    gate-counter gate-shift gate-johnson gate-bank --json
+tools/corpus/corpus compare cocotb-adder cocotb-dff cocotb-counter cocotb-matrix-multiplier \
+    axil-ram axil-register axil-adapter axil-cdc axis-register axis-adapter axis-rate-limit \
+    axi-cdma axi-dma-rd eth-axis-rx eth-axis-tx axi-fifo axi-register axi-adapter axi-ram \
+    --python venv/bin/python --json
+```
+
+Twenty-seven designs were compared: every design of the corpus that
+completes under both references, the eight with a Verilog testbench and
+the nineteen with a cocotb bench. Eleven compare equal with
+`--intersection`; every other difference is recorded below with its
+cause.
+
+### The eight designs with a Verilog testbench
+
+The wrapper instantiates the testbench as `iapyx_top.tb_i` and dumps
+from it.
 
 | Design | Outcome | The difference, and why |
 |---|---|---|
 | `picorv32-ez` | differs; **equal** with `--intersection` (275 signals, 2201 time steps, 0 to 11000000 ps, 272 log lines, `$finish` at 11 us) | Only the signal set differs: Verilator declares the 32 words of the `cpuregs` array and three more signals that Icarus's dump does not carry. Icarus does not write unpacked arrays; nothing simulated differs. |
-| `sqrt-pipelined` | differs | Icarus declares three integers of generate loops (`mask_4[0].i`, `mask_4[1].i`, `pipeline[0].i`) that Verilator does not; with `--intersection`, the parameter `OUTPUT_BITS` is 33 bits in the Icarus dump and 32 in Verilator's. Both dumps end at 10060000 ps; the `$finish` time prints as `10060000 (1ps)` and as `10us`, which agrees within the rounding of Verilator's print. |
+| `sqrt-pipelined` | differs | Icarus declares three integers of generate loops (`mask_4[0].i`, `mask_4[1].i`, `pipeline[0].i`) that Verilator does not; with `--intersection`, the parameter `OUTPUT_BITS` is 33 bits in the Icarus dump and 32 in Verilator's (the first cause of the cocotb table below). Both dumps end at 10060000 ps; the `$finish` time prints as `10060000 (1ps)` and as `10us`, which agrees within the rounding of Verilator's print. |
+| `mulacc-pipelined` | differs; **equal** with `--intersection` (42 signals, 120357 time steps, 1 log line, `$finish` at 402 us) | Only the signal set differs: the static variable of the testbench's `xorshift` function is `tb_i.xorshift.x` in the Icarus dump and `tb_i.xorshift__Vstatic__x` in Verilator's. |
+| `crc32-stream` | differs; **equal** with `--intersection` (36 signals, 223912 time steps, 1 log line, `$finish` at 746 us) | Only the signal set differs: the static variables of the `xorshift` function and of the `crc_byte` task, named `tb_i.xorshift.x`, `tb_i.crc_byte.d`, `tb_i.crc_byte.fb` and `tb_i.crc_byte.i` by Icarus and `xorshift__Vstatic__x`, `crc_byte__Vstatic__fb` and `crc_byte__Vstatic__i` by Verilator. |
 | `gate-counter` | differs | `iapyx_top.tb_i.uut.d` at 30000 ps: Icarus `0000`, Verilator `0001`; the first log line is `180 ps q=xxxx tc=0` against `35000 ps q=0001 tc=0`. Verilator 5.054 does not annotate SDF ([`corpus/README.md`](../corpus/README.md)), so its outputs change at the clock edge where Icarus's change a delay later; and its two-state start reads `xxxx` as `0000`. |
 | `gate-shift` | differs | `iapyx_top.tb_i.uut.d` at 30000 ps: `0000` against `1010`; `5090 ps q=0000 ends=x q0n=x` against `35000 ps q=1010 ends=1 q0n=1`. The same two causes. |
 | `gate-johnson` | differs | `iapyx_top.tb_i.q` at 35000 ps: `0000` against `0001`; `5090 ps q=0000 any_low=x` against `35000 ps q=0001 any_low=1`. The same two causes. |
+| `gate-bank` | differs | With `--intersection`, `iapyx_top.tb_i.uut.d8` at 35200 ps: `0000` against `0001`; the first log line is `5090 ps q[3:0]=0000` against `45000 ps q[3:0]=0001`. The same two causes; the signal set differs as in `mulacc-pipelined`. |
 
-No divergence in the record is a same-time ordering difference: at
+No divergence among the eight is a same-time ordering difference: at
 every time step the end-of-time-step rule found either agreement or a
 value that one reference reaches at another time, and each of those is
-one of the two causes above (dump coverage, and SDF annotation with the
+one of the causes above (dump coverage, and SDF annotation with the
 two-state start). The gate-level differences are the ones the corpus
 was built to show; iapyx's own SDF annotation is measured against the
 Icarus log.
+
+### The nineteen designs with a cocotb bench
+
+A cocotb bench names the design as the top module, so the wrapper
+cannot be its root. The bench runs unchanged instead, and each
+reference writes `dump.vcd`: Verilator through the trace main that
+cocotb links into every model it builds, started with `--trace`;
+Icarus through a second top-level module, written in this repository,
+that calls `$dumpvars` on the design. Both references run the bench
+with `COCOTB_RANDOM_SEED=0`. The log compared is the simulator's own
+log, after `--ignore-line` for the line that names the simulator and
+for the rows of cocotb's result table, which carry wall-clock times.
+
+Plain, every one of the nineteen differs in the signal set. The model
+cocotb builds of Verilator declares the top-level ports once more under
+a `$rootio` scope, and, as in `picorv32-ez`, the words of unpacked
+arrays that Icarus does not write. In `cocotb-matrix-multiplier` Icarus
+also declares the integers of a loop inside a function
+(`multiply.$ivl_for_loop0.i`) that Verilator does not. With
+`--intersection`:
+
+| Design | Outcome with `--intersection` | Cause |
+|---|---|---|
+| `cocotb-adder` | **equal**: 4 signals, 12 time steps, 13 log lines | |
+| `cocotb-dff` | **equal**: 3 signals, 24 time steps, 10 log lines | |
+| `cocotb-matrix-multiplier` | **equal**: 10 signals, 18037 time steps | |
+| `axil-cdc` | **equal**: 141 signals, 97858 time steps | |
+| `axis-register` | **equal**: 50 signals, 43317 time steps | |
+| `axis-adapter` | **equal**: 35 signals, 45269 time steps | |
+| `axis-rate-limit` | **equal**: 66 signals, 94699 time steps | |
+| `axi-register` | **equal**: 337 signals, 818783 time steps | |
+| `axil-register` | differs: output text, line 2533; the waveform is equal (135 signals, 9745 time steps) | 3 |
+| `axi-adapter` | differs: output text, line 23548; the waveform is equal (422 signals, 676063 time steps) | 3 |
+| `axi-cdma` | differs: `axi_cdma.CYCLE_COUNT_WIDTH` is 34 bits in the Icarus dump and 32 in Verilator's; output text, line 604 | 1, 3 |
+| `axi-dma-rd` | differs: `axi_dma_rd.CYCLE_COUNT_WIDTH`, 34 bits against 32 | 1 |
+| `eth-axis-rx` | differs: `eth_axis_rx.CYCLE_COUNT`, 34 against 32 | 1 |
+| `eth-axis-tx` | differs: `eth_axis_tx.CYCLE_COUNT`, 34 against 32 | 1 |
+| `axi-ram` | differs: `axi_ram.VALID_ADDR_WIDTH`, 33 against 32 | 1 |
+| `axi-fifo` | differs: `axi_fifo.axi_fifo_rd_inst.ID_OFFSET`, 33 against 32 | 1, 2 |
+| `cocotb-counter` | differs: output text, line 14; the waveform is equal (6 signals, 339 time steps) | 2 |
+| `axil-ram` | differs: `axil_ram.VALID_ADDR_WIDTH`, 33 against 32; output text, line 1983 | 1, 4 |
+| `axil-adapter` | differs: `axil_adapter.s_axil_araddr` at 36120008 ps; output text, line 2538 | 4 |
+
+The causes:
+
+1. **The width of a parameter in the dump.** Icarus writes a parameter
+   with the width of the expression as it evaluated it, observed as the
+   32 bits of an unsized number and one carry bit for each addition or
+   subtraction. `LEN_WIDTH - AXI_BURST_SIZE + 1` (`CYCLE_COUNT_WIDTH`
+   of `axi-cdma` and `axi-dma-rd`) and `(HDR_SIZE+BYTE_LANES-1)/BYTE_LANES`
+   (`CYCLE_COUNT` of `eth-axis-rx` and `eth-axis-tx`) are 34 bits,
+   `ADDR_WIDTH - $clog2(STRB_WIDTH)` (`VALID_ADDR_WIDTH` of `axil-ram`
+   and `axi-ram`) is 33, and the chain of offsets in `axi-fifo`
+   (`ID_OFFSET = LAST_OFFSET + 1`, `RESP_OFFSET = ID_OFFSET + ID_WIDTH`,
+   ...) reaches 36. Verilator writes 32 for each. The values agree in
+   the bits both declare; the comparator, which refuses a signal
+   declared with another width, names the declaration and stops. To
+   see past it, every parameter was renamed in copies of both dumps so
+   that `--intersection` leaves it out, and the copies were compared
+   the same way: `axi-ram` (90 signals, 1046467 time steps),
+   `axi-cdma` (164, 55894), `axi-dma-rd` (136, 11260), `eth-axis-rx`
+   (75, 553516) and `eth-axis-tx` (70, 553804) are then **equal**;
+   `axi-fifo` names cause 2 and `axil-ram` cause 4.
+2. **The two-state start.** Verilator reads an unknown bit as 0. In
+   `cocotb-counter` the bench prints two inputs it has not driven yet,
+   at 2 ns: `Logic('Z')` and `LogicArray('ZZZZZZZZ', ...)` under
+   Icarus, `Logic('0')` and `LogicArray('00000000', ...)` under
+   Verilator. In `axi-fifo`, `store_output` of the read FIFO is 0
+   under Icarus and 1 under Verilator from 10000 ps on: its condition
+   `s_axi_rready || !s_axi_rvalid` is unknown there, because
+   `s_axi_rvalid` being a register that reset has not reached yet;
+   Icarus does not take a branch whose condition is unknown and leaves
+   the default `1'b0`, while Verilator reads the register as 0, the
+   condition as true, and enters the branch.
+3. **The order of the bench's lines within one time.** The stress tests
+   log from a read master and a write master that run as concurrent
+   tasks. When both are ready at the same simulation time, each
+   reference resumes them in its own order, and the two lines they
+   print at that time come out swapped: `Write data` before `Read
+   data` at 23620.01 ns in `axil-register`, `Write burst` before
+   `Read burst` at 8310.00 ns in `axi-cdma` and at 3288320.02 ns in
+   `axi-adapter`, and `Read data` before `Write data` at 29730.01 ns
+   in `axil-adapter`, in that order under Icarus and the other way
+   round under Verilator. With
+   the lines of each log grouped by their time stamp and each group
+   compared as a set of lines, the two logs differ in nothing else:
+   294 of 3434 groups are reordered in `axil-register`, 468 of 6557 in
+   `axi-cdma` and 2 of 13238 in `axi-adapter`, and no group holds
+   different lines. The waveform rule compares such an order away; the
+   text rule compares line by line and names the first swapped pair.
+4. **The stimulus after a reordering.** In `axil-ram` and `axil-adapter`
+   the stress test starts sixteen workers that draw from Python's one
+   random stream. Once a reference resumes two ready workers in the
+   other order (`Write complete` before `Read complete` at 47200.01 ns
+   in `axil-ram`), the next random numbers go to different workers and
+   the bench drives a different stimulus from there on: the first
+   waveform divergence is `s_axil_araddr`, an input, at 47280.008 ns
+   in `axil-ram` and at 36120.008 ns in `axil-adapter`, after a
+   reordering at 29730.01 ns, and the logs hold different lines from
+   then on. Up to that time the two dumps agree. Each reference
+   compared with itself over two runs of `axil-adapter` is equal
+   (Icarus: 182 signals, 18013 time steps; Verilator: 222, 18043), so
+   the difference is between the references, not within one.
+
+The waveform of every design whose stimulus stayed the same is equal at
+each time the comparator reached, and the time it stopped is one of
+the four above. The two of cause 4 compare the references only up to
+the moment the bench made them diverge.
 
 ## Licence boundary
 
