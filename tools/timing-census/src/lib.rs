@@ -434,20 +434,20 @@ pub const CONSTRUCTS: &[Construct] = &[
     c("lib.files", "Liberty files scanned", "-", Group::Liberty),
     c(
         "lib.arc",
-        "`timing()` groups (`related_pin`)",
-        "Liberty `timing()` group",
+        "`related_pin` attributes, whole file",
+        "Liberty, whole file",
         Group::Liberty,
     ),
     c(
         "lib.when",
-        "`when` conditions",
-        "Liberty `timing()` group",
+        "`when` attributes, whole file",
+        "Liberty, whole file",
         Group::Liberty,
     ),
     c(
         "lib.three_state",
-        "`three_state` conditions",
-        "Liberty `timing()` group",
+        "`three_state` attributes, whole file",
+        "Liberty, whole file",
         Group::Liberty,
     ),
 ];
@@ -1454,7 +1454,6 @@ library (demo) {
             ("sdf.INTERCONNECT", 1),
             ("sdf.TIMINGCHECK", 1),
             ("sdf.SETUPHOLD", 1),
-            ("sdf.TIMINGCHECK", 1),
             ("sdf.mintypmax", 2),
             ("sdf.INCREMENT", 0),
         ] {

@@ -190,8 +190,9 @@ value of `$setuphold`, `HOLD` likewise, `SETUPHOLD` to both values,
 The SDF entry annotates every Verilog check of that type between the same
 two terminals **unless** it carries an edge or a condition, in which case
 the edge and condition must match exactly, including the text of the
-condition. The Liberty `when` strings and the model's `&&&` conditions are
-generated from the same source, so they match in these libraries.
+condition. Whether the Liberty `when` strings and the model's `&&&`
+conditions agree text for text is not measured by the census; the engine
+must apply the exact-match rule as written.
 
 ## Annotation
 
@@ -227,7 +228,14 @@ Counts are occurrences, with the number of files containing each construct
 in parentheses. Verilog counts are lexical: a construct is counted when its
 keyword or operator appears outside comments, after no preprocessing, so a
 block guarded by `ifdef FUNCTIONAL` counts. The Liberty rows count one
-typical corner per library. Recorded on 2026-12-15 with
+typical corner per library. Liberty keyword rows (`related_pin`, `when`,
+`three_state`) are whole-file counts: Liberty also uses `related_pin` and
+`when` in `internal_power()` and `leakage_power()` groups, so these rows
+are upper bounds on the `timing()` arc counts, not the counts themselves.
+The `timing_type` and `timing_sense` rows are attributes of `timing()`
+groups only. The edge-sensitive UDP row counts parenthesised edge pairs such
+as `(01)`; the single-symbol shorthands `r f p n *` (§8.4) are not counted,
+so it is a floor. Recorded on 2026-12-15 with
 `tools/timing-census`, which scans the four checkouts laid out as
 `$IAPYX_TIMING_CENSUS_ROOT/{sky130,gf7,gf9,ihp}`:
 
@@ -338,9 +346,9 @@ the pinned revisions.
 | min:typ:max value triples | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
 | **Liberty timing views, the source of generated SDF** | | | | | |
 | Liberty files scanned | - | 428 | 229 | 229 | 1 |
-| `timing()` groups (`related_pin`) | Liberty `timing()` group | 3138 (414 files) | 5507 (211 files) | 5507 (211 files) | 647 (1 file) |
-| `when` conditions | Liberty `timing()` group | 6270 (416 files) | 12245 (213 files) | 12245 (213 files) | 939 (1 file) |
-| `three_state` conditions | Liberty `timing()` group | 13 (13 files) | 15 (15 files) | 15 (15 files) | 6 (1 file) |
+| `related_pin` attributes, whole file | Liberty, whole file | 3138 (414 files) | 5507 (211 files) | 5507 (211 files) | 647 (1 file) |
+| `when` attributes, whole file | Liberty, whole file | 6270 (416 files) | 12245 (213 files) | 12245 (213 files) | 939 (1 file) |
+| `three_state` attributes, whole file | Liberty, whole file | 13 (13 files) | 15 (15 files) | 15 (15 files) | 6 (1 file) |
 | `timing_sense` = `negative_unate` | Liberty `timing()` group | 604 (251 files) | 1414 (135 files) | 1414 (135 files) | 117 (1 file) |
 | `timing_sense` = `non_unate` | Liberty `timing()` group | 91 (63 files) | 0 | 0 | 39 (1 file) |
 | `timing_sense` = `positive_unate` | Liberty `timing()` group | 668 (292 files) | 718 (120 files) | 718 (120 files) | 114 (1 file) |
@@ -397,9 +405,13 @@ the pinned revisions.
   `VDD`/`VSS` under `USE_POWER_PINS`, a conditional outside the standard's
   timing constructs.
 - **SDF and annotation.** No SDF file and no `$sdf_annotate` in any
-  repository. The Liberty views are rich in `when` conditions, so the
-  generated SDF carries `COND` entries on most arcs, and `three_state`
-  arcs appear in all three.
+  repository. The whole-file `when` counts cannot say how many arcs are
+  conditional. For `ihp-sg13g2` alone, classifying each hit by its enclosing
+  group (an `awk` pass over the pinned `sg13g2_stdcell_typ_1p20V_25C.lib`,
+  not recorded by the tool) gives 384 `timing()` groups of which 70 carry a
+  `when`, so `COND` entries cover about 18% of arcs there; the other
+  libraries are not classified. Three-state arcs appear in all three, per
+  the `three_state_enable` and `three_state_disable` rows.
 
 ## What this fixes for the engine
 
@@ -415,7 +427,8 @@ Ordered by what the libraries exercise, not by what the standards allow:
 3. UDPs with edge-sensitive rows and a notifier column, the gate primitives
    `and` to `notif1`, `supply0` / `supply1` nets and `pullup`.
 4. An SDF reader for `DELAYFILE` / `CELL` / `DELAY` with `ABSOLUTE` and
-   `INCREMENT` `IOPATH` under `COND`, `TIMINGCHECK` with the eight entries
+   `INCREMENT` `IOPATH` under `COND` (present on a minority of arcs in the one
+   library measured, so required but not dominant), `TIMINGCHECK` with the eight entries
    above, `INTERCONNECT` on nets, and the matching rules of §16.2; it
    warns on what it cannot annotate and ignores `TIMINGENV` and `RETAIN`.
 5. Everything else in clauses 14 to 16 stays in scope under the

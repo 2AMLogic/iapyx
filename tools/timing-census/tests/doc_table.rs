@@ -49,12 +49,9 @@ fn table_rows_are_registered_constructs() {
             );
             continue;
         }
-        for c in row[2..].iter().copied() {
+        for c in &row[2..] {
             assert!(
-                c == "0"
-                    || c.parse::<u64>().is_ok()
-                    || c.ends_with("(1 file)")
-                    || c.ends_with(" files)"),
+                c.parse::<u64>().is_ok() || c.ends_with("(1 file)") || c.ends_with(" files)"),
                 "cell `{c}` in `{line}` is a count with an optional file count"
             );
         }
