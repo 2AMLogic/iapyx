@@ -1403,7 +1403,8 @@ endprimitive
         let c = "module m; specify $setuphold (posedge clk, posedge d, 1, 1, notif,, en, ); endspecify endmodule";
         assert_eq!(v(c, "v.delayed_sig"), 0);
         // $timeskew has one limit, so its notifier is argument 3
-        let t = "module m; specify $timeskew (posedge clk, posedge d, 1, notif); endspecify endmodule";
+        let t =
+            "module m; specify $timeskew (posedge clk, posedge d, 1, notif); endspecify endmodule";
         assert_eq!(v(t, "v.notifier"), 1);
     }
 
