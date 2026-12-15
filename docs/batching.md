@@ -89,8 +89,9 @@ scoped to the lane:
   asked for.
 - **Dumps** are per lane, and a lane's dump equals its single-run dump.
 - **Finish and status**: `$finish`, `$fatal` and the time limit end the
-  lane, not the batch (`$stop` is refused in batch mode, §5.4). The batch's exit status is 0 only if every lane
-  passed; the per-lane records say which did.
+  lane, not the batch (`$stop` is refused in batch mode, §5.4). The
+  batch's exit status is 0 only if every lane passed; the per-lane
+  records say which did.
 - **Environment and subprocesses**: `$getenv`, `$setenv` and `$system` act
   in the lane's scope. A construct whose effect the engine cannot scope to a
   lane is refused in batch mode (§5.4).
@@ -389,8 +390,10 @@ the number of lanes per shared evaluation, W/ρ_S, is:
 | 0.99 | 39 | 72 | 84 |
 
 The lesson is that in event-driven mode **widening the word stops helping
-once W is large, and only f matters**: the speedup saturates at
-1 ÷ ((1 − f)·a), where a is the sliceable share of the kernel's time (§7).
+once W is large, and only f matters**: the lane gain W/ρ_S saturates at
+1 ÷ (1 − f), as the f = 0.99 row climbing toward 100 shows. The speedup
+saturates lower, because only the sliceable share of the kernel's time
+gains from lanes (§7.2).
 In oblivious mode the erosion is ρ_T, which is near 1 for synchronous tests
 sharing a clock.
 
