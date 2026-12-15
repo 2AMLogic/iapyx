@@ -12,8 +12,9 @@ A from-scratch MIT Rust simulator for Verilog and SystemVerilog. Read
   writes a behavioural specification under `docs/specs/` and no engine
   code; every other session works from the IEEE standards, documentation
   and those specs (`CONTRIBUTING.md` §The spec route for copyleft
-  sources). When a source is not in the table there, check its licence
-  and add the row in the same PR.
+  sources). When a source is not in the register,
+  [`docs/sources.md`](docs/sources.md), check its licence and add the row
+  in the same PR.
 - **The standard decides; the references are the oracles.** Every feature
   is differentially tested against Icarus Verilog and Verilator. Where
   they disagree, cite the IEEE clause and record the disagreement.

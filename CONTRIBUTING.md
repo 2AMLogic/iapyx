@@ -81,12 +81,14 @@ with the toolchain `rust-toolchain.toml` pins:
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo test --workspace`
 
-A newer push to an open pull request cancels the run it supersedes. Every
-linter and scanner excludes the vendored tool trees `.loom/`, `.claude/`,
-`.codex/` and `.agents/`: they are outside the Cargo workspace
-(`workspace.exclude` in `Cargo.toml`), and a new check skips them too.
-`iapyx/tests/ci_workflow.rs` pins this contract and runs as part of
-`cargo test --workspace`.
+A newer push to an open pull request cancels the run it supersedes. The
+vendored tool trees `.loom/`, `.claude/`, `.codex/` and `.agents/` are
+outside the Cargo workspace (`workspace.exclude` in `Cargo.toml`), so the
+three cargo commands above never see them; `iapyx/tests/ci_workflow.rs`
+pins that exclusion and runs as part of `cargo test --workspace`. A new
+check skips them too. GitHub's CodeQL default setup is the exception: it
+is repository configuration rather than part of the workflow, and it
+analyses those trees as well as the Python under `tools/`.
 
 ## What the licence gate checks
 
@@ -105,7 +107,10 @@ repository root. Their tests are in `scripts/tests/`, and
   (`.loom`, `.claude`, `.codex`, `.agents`) and the exempt files are lists in
   the script, each entry with its reason. Add an entry only with a reason a
   reviewer can check. A file is exempt because it names a licence, never
-  because it carries one.
+  because it carries one. One line is exempt in place rather than by file:
+  the `Licence:` field of a specification's header block under `docs/specs/`
+  names the licence of the copyleft source it was read from. The rest of the
+  specification, header block included, is scanned.
 - `scripts/check-spec-route.sh` fails a pull request that touches
   `docs/specs/` and anything outside it other than `docs/sources.md`, which
   is step 2 of the spec route above. Such a pull request is split, not

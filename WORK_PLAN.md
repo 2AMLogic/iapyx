@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-15T07:20:06Z (snapshot; compare against live labels)_
+_Generated: 2026-12-15T08:34:45Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -24,7 +24,7 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-- **#8**: [Epic #7] Conformance runner over the public SystemVerilog test suites *(held)*
+- **#8**: [Epic #7] Conformance runner over the public SystemVerilog test suites *(building)*
 
 ## Ready
 
@@ -42,25 +42,24 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#3**: [Epic #2] CI workflow: fmt, clippy, tests on Linux x86-64 and arm64
-- **#4**: [Epic #2] Licence gate: cargo-deny, a copyleft-notice scan and the spec-route path check
-- **#5**: [Epic #2] Pinned reference simulators for CI and local runs
-- **#6**: [Epic #2] Docs skeleton: architecture, benchmarks protocol and the sources register
+- **#8**: [Epic #7] Conformance runner over the public SystemVerilog test suites
+- **#9**: [Epic #7] Design corpus with a pinned manifest
 - **#18**: [Epic #17] Architecture note: the kernel
 - **#19**: [Epic #17] Four-state value library with portable SIMD
 - **#20**: Spec: event scheduling and same-time ordering in the reference simulators
-- **#22**: [Epic #21] The VPI surface cocotb uses
-- **#24**: [Epic #21] Design note: fewer crossings without changing benches
 - **#27**: [Epic #25] SDF and gate-level semantics from the standards
-- **#28**: [Epic #25] Design note: batched simulation of many stimuli
+- **#35**: CONTRIBUTING.md overstates the vendored-tree exclusion: CodeQL's Analyze (python) scans only those trees
+- **#41**: CLAUDE.md points at the licence table CONTRIBUTING.md no longer has
+- **#51**: Licence gate: the copyleft scan rejects the spec header the spec route requires
+- **#52**: Share one markdown-table reader between the docs test files
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#31**: chore: add fmt, clippy and test CI on Linux x86-64 and arm64
-- **#32**: feat: add licence gate: cargo-deny, notice scan, spec-route check
-- **#33**: docs: add note on fewer cocotb crossings with unchanged benches
+- **#37**: docs: add gate-level timing and SDF design note with construct census
+- **#43**: feat: add four-state value library with two-plane vectors
+- **#54**: docs: point the licence boundary at the sources register
 
 ## Approved (Awaiting Merge)
 
@@ -76,8 +75,6 @@ _None._
 
 ## Proposed (Architect / Hermit)
 
-- **#8**: [Epic #7] Conformance runner over the public SystemVerilog test suites *(architect)* *(held)*
-- **#9**: [Epic #7] Design corpus with a pinned manifest *(architect)* *(held)*
 - **#10**: [Epic #7] Result comparator: waveforms, output text and exit status *(architect)* *(held)*
 - **#11**: [Epic #7] Pass-rate report published on every merge *(architect)* *(held)*
 - **#13**: [Epic #12] Preprocessor: macros, includes, conditionals and source maps *(architect)* *(held)*
@@ -104,11 +101,11 @@ _None._
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 11 |
-| Held, no other bucket | 0 |
+| In Progress (`loom:building`) | 10 |
+| Held, no other bucket | 3 |
 | PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 0 |
 | Curated | 0 |
-| Architect / Hermit proposals | 10 |
+| Architect / Hermit proposals | 8 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->

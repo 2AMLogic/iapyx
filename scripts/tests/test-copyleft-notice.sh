@@ -26,24 +26,27 @@ write() {
   cat > "$REPO/$1"
 }
 
-# record <name> <want-exit> <got-exit> <output> [<text the output must contain>]
+# record <name> <want-exit> <got-exit> <output> [<text the output must contain>
+#        [<text the output must not contain>]]
 record() {
-  local name="$1" want="$2" got="$3" output="$4" must="${5:-}"
-  if [ "$got" -eq "$want" ] && [[ -z "$must" || "$output" == *"$must"* ]]; then
+  local name="$1" want="$2" got="$3" output="$4" must="${5:-}" must_not="${6:-}"
+  if [ "$got" -eq "$want" ] &&
+    [[ -z "$must" || "$output" == *"$must"* ]] &&
+    [[ -z "$must_not" || "$output" != *"$must_not"* ]]; then
     pass=$((pass + 1))
     echo "ok   $name"
   else
     fail=$((fail + 1))
-    echo "FAIL $name: expected exit $want${must:+ naming \"$must\"}, got $got"
+    echo "FAIL $name: expected exit $want${must:+ naming \"$must\"}${must_not:+ without \"$must_not\"}, got $got"
     printf '%s\n' "$output" | sed 's/^/     | /'
   fi
 }
 
-# expect <name> <want-exit> [<text the output must contain>]
+# expect <name> <want-exit> [<text the output must contain> [<text it must not contain>]]
 expect() {
-  local name="$1" want="$2" must="${3:-}" got output
+  local name="$1" want="$2" must="${3:-}" must_not="${4:-}" got output
   output="$(cd "$REPO" && "$CHECK" 2>&1)" && got=0 || got=$?
-  record "$name" "$want" "$got" "$output" "$must"
+  record "$name" "$want" "$got" "$output" "$must" "$must_not"
 }
 
 write iapyx/src/lib.rs <<'EOF'
@@ -165,6 +168,123 @@ expect 'the failing output names every planted file' 1 'GNU General Public Licen
 rm -r "$REPO/planted"
 git -C "$REPO" add -A
 expect 'removing the planted files makes the tree pass again' 0
+
+# A specification opens with a header block whose Licence: field names the
+# licence of the source it was read from (docs/specs/README.md). The spec
+# route exists only for copyleft sources, so that field always names a GPL,
+# LGPL or AGPL licence, and it alone is exempt: the header block and the body
+# around it are still scanned.
+write docs/specs/event-order.md <<'EOF'
+# Event order
+
+```
+Source:    Icarus Verilog (https://github.com/steveicarus/iverilog) and
+           Verilator (https://github.com/verilator/verilator)
+Licence:   Icarus Verilog GPL-2.0-or-later; Verilator under the GNU
+           Lesser General Public License, version 3
+Read on:   2026-12-15
+Scope:     The order in which the two reference simulators run events
+```
+
+This specification describes behaviour in prose.
+EOF
+git -C "$REPO" add -A
+expect "a spec header's Licence: line and its continuation are exempt" 0
+
+write docs/specs/event-order.md <<'EOF'
+# Event order
+
+```
+Source:    Icarus Verilog (https://github.com/steveicarus/iverilog) and
+           Verilator (https://github.com/verilator/verilator)
+Licence:   Icarus Verilog GPL-2.0-or-later; Verilator under the GNU
+           Lesser General Public License, version 3
+Read on:   2026-12-15
+Scope:     The order in which the two reference simulators run events
+```
+
+This specification describes behaviour in prose.
+
+    It under the terms of the GNU General Public License as published by
+    the Free Software Foundation.
+EOF
+git -C "$REPO" add -A
+expect 'a notice in a spec body fails, naming the body line' 1 'docs/specs/event-order.md:14:'
+expect "the failing output leaves the header's Licence: line out" 1 '' 'docs/specs/event-order.md:6:'
+expect 'and its continuation line out' 1 '' 'docs/specs/event-order.md:7:'
+
+write docs/specs/event-order.md <<'EOF'
+Source:    Icarus Verilog (https://github.com/steveicarus/iverilog)
+Licence:   Icarus Verilog GPL-2.0-or-later
+Read on:   2026-12-15
+Scope:     The order in which the reference simulator runs events
+
+This specification describes behaviour in prose.
+EOF
+git -C "$REPO" add -A
+expect 'a header block the file opens with is exempt without a fence' 0
+
+write docs/specs/event-order.md <<'EOF'
+# Event order
+
+```
+Source:    Icarus Verilog (https://github.com/steveicarus/iverilog), GPL-2.0
+Licence:   recorded in docs/sources.md
+Read on:   2026-12-15
+Scope:     The order in which the reference simulator runs events
+```
+
+This specification describes behaviour in prose.
+EOF
+git -C "$REPO" add -A
+expect 'a licence named on another header line still fails, naming it' 1 'docs/specs/event-order.md:4:'
+
+write docs/specs/event-order.md <<'EOF'
+# Event order
+
+```
+Source:    Icarus Verilog (https://github.com/steveicarus/iverilog)
+Licence:   Icarus Verilog GPL-2.0-or-later
+Read on:   2026-12-15
+Scope:     The order in which the reference simulator runs events
+```
+
+This specification describes behaviour in prose.
+
+```
+Licence:   Icarus Verilog GPL-2.0-or-later
+```
+EOF
+git -C "$REPO" add -A
+expect 'a Licence: line outside the header block still fails, naming it' 1 'docs/specs/event-order.md:13:' 'docs/specs/event-order.md:5:'
+
+write docs/specs/README.md <<'EOF'
+# Specifications
+
+A specification starts with a header:
+
+```
+Licence:   GPL-2.0-or-later
+```
+EOF
+git -C "$REPO" add -A
+expect 'a file that does not open with the header block has no exempt line' 1 'docs/specs/README.md:6:'
+
+rm "$REPO/docs/specs/event-order.md" "$REPO/docs/specs/README.md"
+write docs/event-order.md <<'EOF'
+# Event order
+
+```
+Source:    Icarus Verilog (https://github.com/steveicarus/iverilog)
+Licence:   Icarus Verilog GPL-2.0-or-later
+Read on:   2026-12-15
+Scope:     The order in which the reference simulator runs events
+```
+
+This specification describes behaviour in prose.
+EOF
+git -C "$REPO" add -A
+expect 'the same header outside docs/specs/ is not exempt' 1 'docs/event-order.md:5:'
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]
