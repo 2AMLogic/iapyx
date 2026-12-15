@@ -20,6 +20,10 @@ its class names) are carried into iapyx. The identifiers in the tables are
 the IEEE standard's. Icarus Verilog and Verilator were run as external
 programs only; their source was not opened.
 
+Companion document: [`docs/cocotb-fast.md`](cocotb-fast.md) designs how to
+remove crossings without changing benches, building on the counts in
+[Measurements](#measurements).
+
 ## Summary
 
 cocotb's VPI shim calls **16 VPI routines** (17 in the builds for Xcelium,
@@ -372,7 +376,8 @@ later write wins. On Icarus cocotb does not trust this: it queues deposits
 in Python and performs them from a `cbReadWriteSynch` callback it registers
 for that purpose, one crossing into Python per batch of writes. On Verilator
 it does trust it (`COCOTB_TRUST_INERTIAL_WRITES`), writes at once, and also
-drives clocks from C++ (see [Cost of a crossing](#measurements)).
+drives clocks from C++ (see [Cost of a crossing](#cost-of-a-crossing), and
+`docs/cocotb-fast.md` for where in a time step each write lands).
 
 **W4. An immediate write is immediate.** After `vpi_put_value` with
 `vpiNoDelay` returns, `vpi_get_value` on the same object returns the new
@@ -402,7 +407,8 @@ when it fires; confirm the clause when implementing). Removing one before
 it fires must prevent it from firing. **Oracle:** the Verilator build also
 calls `vpi_remove_cb` on every one-shot after it fires (23 calls in the
 first bench, where the Icarus build makes 6), so removing a fired callback
-must succeed there.
+must succeed there. None of them may be delivered twice: cocotb frees its
+callback object after delivering it.
 
 **W8. `cbAfterDelay` time is a delay.** The `s_vpi_time` of the
 registration is the delay from now in simulation precision units, split
@@ -531,8 +537,12 @@ The difference between the simulators is one environment variable:
 with `COCOTB_TRUST_INERTIAL_WRITES` set (Verilator), deposits go straight
 to `vpi_put_value` and clocks run in C++; without it (Icarus), every
 deposit costs a `cbReadWriteSynch` round trip and every clock edge a
-`cbAfterDelay` one. That is the largest single crossing in a clocked bench
-and the subject of the design note (issue #24).
+`cbAfterDelay` one. That is the largest single crossing in a clocked
+bench. [`docs/cocotb-fast.md`](cocotb-fast.md) builds on these counts:
+it tabulates the same traffic per bench operation, fixes where in a
+time step each trigger returns, and designs the mechanisms that remove
+crossings without changing benches; the wall-time cost of a crossing is
+the profile's to measure (issue #23).
 
 ### Wider surface
 
