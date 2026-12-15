@@ -80,9 +80,11 @@ with the toolchain `rust-toolchain.toml` pins:
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo test --workspace`
 
-A newer push to an open pull request cancels the run it supersedes. Every
-linter and scanner excludes the vendored tool trees `.loom/`, `.claude/`,
-`.codex/` and `.agents/`: they are outside the Cargo workspace
-(`workspace.exclude` in `Cargo.toml`), and a new check skips them too.
-`iapyx/tests/ci_workflow.rs` pins this contract and runs as part of
-`cargo test --workspace`.
+A newer push to an open pull request cancels the run it supersedes. The
+vendored tool trees `.loom/`, `.claude/`, `.codex` and `.agents/` are
+outside the Cargo workspace (`workspace.exclude` in `Cargo.toml`), so the
+three cargo commands above never see them; `iapyx/tests/ci_workflow.rs`
+pins that exclusion and runs as part of `cargo test --workspace`. A new
+check skips them too. GitHub's CodeQL default setup is the exception: it
+is repository configuration rather than part of the workflow, and it
+analyses those trees, where every tracked `.py` file lives.
