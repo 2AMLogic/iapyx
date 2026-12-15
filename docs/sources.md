@@ -48,6 +48,7 @@ and the new row names the revision read and the specification it produced.
 | [Yosys](https://github.com/YosysHQ/yosys) | An open synthesis suite for Verilog | ISC | open to all | 2026-12-15 | — | — |
 | [sv-tests](https://github.com/chipsalliance/sv-tests) | A test suite that checks compliance with the SystemVerilog standard | ISC | open to all | 2026-12-15 | — | — |
 | [capsaicin](https://github.com/2AMLogic/capsaicin) | The sibling circuit simulator; the netlist, waveform and results layers are shared with it where they overlap | MIT | open to all | 2026-12-15 | — | — |
+| Open-PDK standard-cell libraries: sky130, gf180mcu, IHP SG13G2 | Verilog models and Liberty views of open process design kits; counted for constructs, never copied into this repository | Apache-2.0 | open to all | 2026-12-15 | — | — |
 | [Icarus Verilog](https://github.com/steveicarus/iverilog) | An open-source Verilog simulator; a reference oracle | GPL-2.0 | spec route only | 2026-12-15 | — | — |
 | [ivtest](https://github.com/steveicarus/ivtest) | Icarus Verilog's regression test suite; the repository is archived and calls itself obsolete | GPL-2.0 | spec route only | 2026-12-15 | — | — |
 | [GTKWave](https://github.com/gtkwave/gtkwave) | A waveform viewer for VCD, FST and other dump formats | GPL-2.0 | spec route only | 2026-12-15 | — | — |
