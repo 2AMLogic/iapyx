@@ -8,6 +8,7 @@ build and run the same pair.
 |---|---|
 | [`pins.toml`](pins.toml) | The one file the versions live in: `version`, `url` and `sha256` per tool |
 | [`oracle`](oracle) | The one script that builds, caches and verifies them |
+| [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
 | `iverilog`, `vvp`, `verilator` | Symlinks that run the pinned binaries through the script |
 | [`smoke/`](smoke) | A counter design both references run in CI, checked against `expected.txt` |
 | [`tests/`](tests) | Unit and end-to-end tests for the script; they need no network and no real simulator |
@@ -87,7 +88,7 @@ failed build prints their last lines.
 | 1 | A resolved version differs from its pin, or `smoke` output differs from `expected.txt` |
 | 2 | Usage error, or an unknown tool name |
 | 3 | The pins file is missing or malformed (the message names the line) |
-| 4 | The archive could not be downloaded or its SHA-256 differs |
+| 4 | The archive could not be downloaded, its SHA-256 differs, or one of its members is unsafe to unpack |
 | 5 | A build, compile or simulation run failed |
 
 ## CI

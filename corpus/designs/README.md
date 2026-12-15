@@ -1,8 +1,8 @@
 # Gate-level designs written here
 
-Three small gate-level netlists with SDF files, written in this repository so
-that the corpus has a gate-level workload with timing before any external
-design at a permissive licence offers one. They use a generic gate library,
+Gate-level netlists with SDF files, written in this repository so that the
+corpus has a gate-level workload with timing before any external design at a
+permissive licence offers one. They use a generic gate library,
 [`gates.v`](gates.v), whose cells name their timing paths in specify blocks
 (IEEE 1364-2005 clause 15) and so can be annotated by an SDF file
 (IEEE 1497).
@@ -12,6 +12,18 @@ design at a permissive licence offers one. They use a generic gate library,
 | [`gate-counter`](gate-counter) | 12 | A 4-bit enabling counter with a terminal-count output |
 | [`gate-shift`](gate-shift) | 10 | A 4-bit shift register with a synchronous load |
 | [`gate-johnson`](gate-johnson) | 7 | A 4-bit Johnson counter with an any-low-bits output |
+| [`gate-bank`](gate-bank) | 768 | 64 enabling counters side by side, one enable port each, clocked for 2000 cycles and reduced to one checksum |
+
+The first three are small: a run of each is start-up and little else. The
+bank is the workload a gate-level benchmark is measured on
+([`docs/benchmarks.md`](../../docs/benchmarks.md#benchmark-gate-level-sdf)).
+[`gen.py`](gate-bank/gen.py) writes its netlist, its SDF file and its
+testbench, and the three are committed next to it: a flat netlist, every
+cell instance spelled out as a synthesis tool writes it, with gate-counter's
+twenty interconnect paths and twelve cells per slice. Each slice's enable is
+a port of its own because Icarus annotates an interconnect only from a whole
+port: a bit of a vector (`en[3]`) is found and refused at insertion, and an
+internal net is not found at all, and either way the delay is dropped.
 
 Each directory holds the netlist (`*_gate.v`), the SDF file (`*_gate.sdf`)
 and a testbench (`*_gate_tb.v`) that annotates the SDF onto the design with
@@ -52,7 +64,22 @@ difference is the reason the designs are in the corpus: a result comparator
 has to know it, and iapyx's own SDF annotation will be measured against the
 Icarus log, which now does carry delays to measure against.
 
+## Seeded designs for the benchmark set
+
+Two RTL designs with a self-checking Verilog testbench are written here for
+the benchmark design set ([`docs/benchmarks.md`](../../docs/benchmarks.md)):
+[`mulacc-pipelined`](mulacc-pipelined), a pipelined multiply-accumulator,
+and [`crc32-stream`](crc32-stream), a byte-stream CRC-32 with a Galois
+scrambler. Each testbench takes a `+seed=N` plus argument (1 when absent)
+that seeds a xorshift generator, checks the design against a behavioural
+model in the same file after every operation, and ends with
+`PASS seed=N ... checksum=XXXXXXXX`; a mismatch ends with `FAIL` and exit
+status 1. The generator is written in Verilog rather than taken from
+`$urandom`, so the same seed gives the same stimulus in any simulator, and
+the two references agree on every checksum.
+
 ## Licence
 
 MIT, like the rest of this repository: the netlists, the gate library, the
-SDF files and the testbenches are written here from the standards.
+SDF files, the seeded designs and the testbenches are written here from the
+standards.

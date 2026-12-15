@@ -58,20 +58,34 @@ Run on 2026-12-15 by `cargo test -p iapyx-syntax --test conformance`,
 which needs the pinned suite fetched (`tools/conformance/conformance
 fetch`) and Icarus Verilog on `PATH`. The suite carries no Verilog-2005
 tag, so the set is defined by the oracle: every test that Icarus Verilog
-accepts with `-g2005` is a Verilog-2005 test the references accept.
+accepts with `-g2005` is a Verilog-2005 test the references accept, and so
+is every test it parses and refuses later, at elaboration. The oracle's
+exit status counts the errors of every stage alike, so the test reads the
+stage from stderr. It also asserts the three bucket sizes below: a moved
+pin that changes the set the oracle accepts, or the wording of a
+diagnostic the stage is read from, fails the test instead of silently
+shrinking the set required to parse.
 
 - Icarus Verilog 13.0 (stable) (v13_0), the version `tools/oracle/pins.toml`
   pins, read as `-g2005`.
 - 1016 tests in the suite (the `uvm` and `testbenches` directories
-  excluded, as the runner excludes them for a missing library), 187
-  accepted as Verilog-2005, 187 parsed, 0 failures. Two of the 187 parse
-  only after the oracle's preprocessor: their text macros open a string
-  that the file closes after the substitution.
+  excluded, as the runner excludes them for a missing library): 187
+  accepted as Verilog-2005, 753 refused for syntax, 76 parsed and refused
+  at elaboration.
+- 253 are required to parse, the 187 accepted and 66 of the 76 refused at
+  elaboration; 253 parsed, 0 failures. Four parse only after the oracle's
+  preprocessor: two open a string in a text macro that the file closes
+  after the substitution, and two carry their only content under an
+  `ifdef` that is false. The other ten of the 76 are SystemVerilog that
+  Icarus Verilog reads as Verilog-2005, a declaration `bit [7:0] a;` as an
+  instance of a module type `bit` and `assert #0 (...)` as one of
+  `assert`; the test lists them with the oracle's line that shows the
+  misreading, and this parser rejects each of them.
 - Every one of the 1016 files round-trips through the tree, including the
   829 the oracle rejects.
-- 188 of the 829 rejected files parse without a diagnostic: Icarus rejects
-  them for their semantics or for SystemVerilog that happens to fit the
-  grammar, which a parse does not decide.
+- 124 of the 753 files refused for syntax parse without a diagnostic:
+  SystemVerilog that happens to fit the grammar, which a parse does not
+  decide.
 - Verilator was not used to select the set: in its `1364-2005` mode it
   rejects legal Verilog-2005 such as `==?` (§5.1.4), so it would define a
   smaller set than the standard's.
@@ -116,4 +130,5 @@ is made for it beyond these numbers.
 - `tests/conformance.rs`: the Verilog-2005 set of the conformance suite
   against Icarus Verilog, and the round trip of every file of the suite.
   A simulator missing from `PATH`, or a suite not fetched, is reported and
-  skipped; `IAPYX_REQUIRE_ORACLES` makes either fail instead.
+  skipped; `IAPYX_REQUIRE_ORACLES` makes either fail instead, and the
+  `pinned-oracles` CI job sets it.

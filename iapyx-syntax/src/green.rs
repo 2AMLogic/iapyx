@@ -8,6 +8,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::mem;
 
 use crate::syntax_kind::SyntaxKind;
 use crate::text::TextSize;
@@ -101,6 +102,25 @@ impl GreenNode {
     /// The offset of the `index`-th child relative to this node.
     pub fn child_offset(&self, index: usize) -> TextSize {
         self.offsets[index]
+    }
+}
+
+impl Drop for GreenNode {
+    /// Releases the subtree iteratively. The default drop recursed once per
+    /// nesting level, and a left-associative binary chain is one level per
+    /// operator, so a long valid expression overflowed the stack when its
+    /// tree was dropped.
+    fn drop(&mut self) {
+        let mut work = mem::take(&mut self.children);
+        while let Some(element) = work.pop() {
+            if let GreenElement::Node(node) = element {
+                // Only the last owner unpacks a node: one that another parent
+                // or a cursor still holds is released here and dropped there.
+                if let Ok(mut node) = Arc::try_unwrap(node) {
+                    work.append(&mut node.children);
+                }
+            }
+        }
     }
 }
 

@@ -12,6 +12,29 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-15
 
+- **PR #103**: fix(syntax): parse parenthesised path output lists and PATHPULSE$
+- **Issue #84** (closed): iapyx-syntax rejects two legal specify productions: the parenthesised path-output list (A.7.4) and PATHPULSE$ pulse control specparams (A.2.4)
+- **PR #106**: test: hold the Verilator strength run to the pinned-oracle gate
+- **Issue #96** (closed): strength_resolution_matches_verilator escapes both the required-mode and the pins.toml check
+- **PR #99**: feat: add result comparator for waveforms, output text and exit status
+- **PR #102**: ci: run every pull-request gate on merge groups too
+- **PR #101**: test(syntax): require files Icarus refuses only at elaboration
+- **Issue #79** (closed): Conformance: separate syntax rejections from elaboration failures in accepts()
+- **PR #95**: feat: add benchmark runner, three benchmarks and reference baselines
+- **Issue #26** (closed): [Epic #25] Benchmark protocol and reference baselines
+- **PR #100**: fix(syntax): drop green trees iteratively to avoid stack overflow
+- **Issue #86** (closed): iapyx-syntax: a long valid binary chain builds a tree deep enough to overflow the stack on drop
+- **PR #94**: test: require the pinned references in the differential tests
+- **Issue #93** (closed): No CI job runs iapyx-preproc's differential test against the pinned references, and neither differential test checks PATH against pins.toml
+- **PR #75**: feat: add Verilog-2005 lexer and parser with lossless syntax tree
+- **Issue #14** (closed): [Epic #12] Lexer and parser for IEEE 1364-2005 Verilog with a lossless syntax tree
+- **PR #88**: docs(preproc): fix the elsif row, record escaped identifiers
+- **Issue #83** (closed): iapyx-preproc: two gaps in the crate's differential record (the `elsif` row names one reference; the escaped-identifier disagreement is missing)
+- **PR #92**: fix: record Verilator runs at the pin and widen the drift check
+- **Issue #85** (closed): Verilator 5.050 still recorded as a run in docs/vpi.md and three iapyx-value comments, outside the new pin-drift check
+- **PR #89**: docs: re-point iapyx-preproc's differential record at Verilator 5.054
+- **Issue #87** (closed): main is red: iapyx-preproc/README.md names a Verilator 5.050 run while pins.toml pins 5.054
+- **Issue #13** (closed): [Epic #12] Preprocessor: macros, includes, conditionals and source maps
 - **PR #81**: fix: record oracle runs at the pinned Verilator and guard the pin
 - **PR #76**: feat: add Verilog preprocessor with a source map to the original text
 - **Issue #77** (closed): Verilator version skew: pins.toml says 5.054, docs/sources.md and iapyx-value/README.md say 5.050

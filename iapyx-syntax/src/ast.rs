@@ -198,8 +198,25 @@ node_type!(
     SpecparamDecl = SPECPARAM_DECL
 );
 node_type!(
+    /// A `name = value` of a `specparam` declaration.
+    SpecparamAssign = SPECPARAM_ASSIGN
+);
+node_type!(
+    /// The `( reject , error )` of a `PATHPULSE$` specparam.
+    PulseControl = PULSE_CONTROL
+);
+node_type!(
     /// A path declaration.
     PathDecl = PATH_DECL
+);
+node_type!(
+    /// A path description: `(a => b)`, `(a, b *> c, d)` or
+    /// `(posedge a *> (c, d +: e))`.
+    PathDesc = PATH_DESC
+);
+node_type!(
+    /// One end of a path: a name with an optional select.
+    PathTerminal = PATH_TERMINAL
 );
 node_type!(
     /// A `pulsestyle_*` or `*showcancelled` declaration.
@@ -1328,8 +1345,40 @@ impl SpecifyBlock {
 
 impl SpecparamDecl {
     /// The `name = value` pairs.
-    pub fn assignments(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
-        self.0.child_nodes(SPECPARAM_ASSIGN)
+    pub fn assignments(&self) -> impl Iterator<Item = SpecparamAssign> + use<> {
+        self.0
+            .child_nodes(SPECPARAM_ASSIGN)
+            .filter_map(SpecparamAssign::cast)
+    }
+}
+
+impl SpecparamAssign {
+    /// The specparam's name.
+    pub fn name(&self) -> Option<&str> {
+        name_of(&self.0)
+    }
+
+    /// The constant expression assigned, when the assignment is not a
+    /// pulse control.
+    pub fn value(&self) -> Option<SyntaxNode> {
+        exprs(&self.0).next()
+    }
+
+    /// The pulse limits of a `PATHPULSE$` specparam, when it has them.
+    pub fn pulse_control(&self) -> Option<PulseControl> {
+        PulseControl::cast(self.0.child_node(PULSE_CONTROL)?)
+    }
+}
+
+impl PulseControl {
+    /// The reject limit: a constant expression or a `min:typ:max`.
+    pub fn reject_limit(&self) -> Option<SyntaxNode> {
+        exprs(&self.0).next()
+    }
+
+    /// The error limit, when the specparam has one.
+    pub fn error_limit(&self) -> Option<SyntaxNode> {
+        exprs(&self.0).nth(1)
     }
 }
 
@@ -1350,14 +1399,89 @@ impl PathDecl {
         })
     }
 
-    /// The path description: its ends and its edge.
-    pub fn path(&self) -> Option<SyntaxNode> {
-        self.0.child_node(PATH_DESC)
+    /// The path description: its ends, its edge and its data source.
+    pub fn path(&self) -> Option<PathDesc> {
+        PathDesc::cast(self.0.child_node(PATH_DESC)?)
     }
 
     /// The delay value.
     pub fn delay(&self) -> Option<SyntaxNode> {
         self.0.child_node(PATH_DELAY_VALUE)
+    }
+}
+
+impl PathDesc {
+    /// The `posedge` or `negedge` of the path, when it has one.
+    pub fn edge(&self) -> Option<&str> {
+        self.0.child_text(PATH_EDGE)
+    }
+
+    /// The input terminals of the path, before `=>` or `*>`.
+    pub fn inputs(&self) -> impl Iterator<Item = PathTerminal> + use<> {
+        self.terminals(false)
+    }
+
+    /// The output terminals of the path, after `=>` or `*>`: one, a list
+    /// for a full connection, or the parenthesised list of an
+    /// edge-sensitive path.
+    pub fn outputs(&self) -> impl Iterator<Item = PathTerminal> + use<> {
+        self.terminals(true)
+    }
+
+    /// Whether the path is a full connection (`*>`) rather than a
+    /// parallel one (`=>`).
+    pub fn is_full(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .any(|element| element.kind() == STAR_GT)
+    }
+
+    /// The data source of an edge-sensitive path, when it has one.
+    pub fn data_source(&self) -> Option<SyntaxNode> {
+        exprs(&self.0).next()
+    }
+
+    /// The polarity operator before the data source, `+` or `-`, when
+    /// the path has a data source and the operator: the `+:` or `-:` token
+    /// without its colon.
+    pub fn data_source_polarity(&self) -> Option<&str> {
+        self.0
+            .children_with_tokens()
+            .find(|element| matches!(element.kind(), COLON | PLUS_COLON | DASH_COLON))
+            .and_then(|element| element.into_token())
+            .map(|token| self.0.text_at(token.text_range()))
+            .and_then(|text| text.strip_suffix(':'))
+            .filter(|operator| !operator.is_empty())
+    }
+
+    /// The terminals on one side of the path's `=>` or `*>`.
+    fn terminals(&self, outputs: bool) -> impl Iterator<Item = PathTerminal> + use<> {
+        let mut past = false;
+        self.0
+            .children_with_tokens()
+            .filter_map(move |element| match element {
+                crate::syntax::SyntaxElement::Token(token)
+                    if matches!(token.kind(), EQ_GT | STAR_GT) =>
+                {
+                    past = true;
+                    None
+                }
+                crate::syntax::SyntaxElement::Node(node) => (past == outputs).then_some(node),
+                _ => None,
+            })
+            .filter_map(PathTerminal::cast)
+    }
+}
+
+impl PathTerminal {
+    /// The terminal's name.
+    pub fn name(&self) -> Option<&str> {
+        name_of(&self.0)
+    }
+
+    /// The select after the name, `[a]` or `[a:b]`, when there is one.
+    pub fn select(&self) -> Option<SyntaxNode> {
+        self.0.child_node(SELECT)
     }
 }
 

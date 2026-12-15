@@ -2,7 +2,7 @@
 
 use iapyx_syntax::ast::{self, AstNode, Expr, Item, Stmt, StmtKind};
 use iapyx_syntax::{
-    dump, lex, parse,
+    dump, lex, parse, GreenElement, GreenNode,
     SyntaxKind::{self, *},
     SyntaxNode, TextRange,
 };
@@ -1207,6 +1207,124 @@ fn nesting_below_the_limit_still_parses() {
     assert!(parse(&source).is_ok());
 }
 
+/// A module assigning `a op a op … a` with `n` operators, so `n` + 1 operands,
+/// in one continuous assignment. Same-precedence operators are
+/// left-associative (§5.1), so the chain is one `BINARY_EXPR` per operator,
+/// each nested in the next: valid input the depth guard never sees, because
+/// the parser reads a chain iteratively.
+fn long_chain(op: &str, n: usize) -> String {
+    let mut source = String::from("module m; assign w = a");
+    for _ in 0..n {
+        source.push_str(op);
+        source.push('a');
+    }
+    source.push_str("; endmodule\n");
+    source
+}
+
+/// The levels between the root and the chain, so a tree over
+/// `long_chain(op, n)` is `n` + `CHAIN_WRAPPERS` deep.
+const CHAIN_WRAPPERS: usize = 8;
+
+/// Parses `source` on a thread with a `stack`-byte stack, returns what `check`
+/// makes of the `Parse`, and drops the `Parse` on that thread: a tree walker
+/// that recursed once per level aborted the process there.
+fn parse_on_stack<T: Send + 'static>(
+    source: String,
+    stack: usize,
+    check: impl FnOnce(&iapyx_syntax::Parse) -> T + Send + 'static,
+) -> T {
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            let parse = parse(&source);
+            let checked = check(&parse);
+            drop(parse);
+            checked
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+#[test]
+fn a_long_valid_binary_chain_drops_on_a_small_stack() {
+    // The tree is as deep as the chain is long, and the `Parse` is dropped on
+    // the 1 MiB thread: a `GreenNode` drop that recursed once per level
+    // aborted the process with a stack overflow there.
+    let n = 50_000;
+    for op in [" + ", "&&"] {
+        parse_on_stack(long_chain(op, n), 1 << 20, move |parse| {
+            assert!(
+                parse.is_ok(),
+                "unexpected diagnostics:\n{}",
+                parse.render("test.v")
+            );
+            let root = parse.syntax();
+            assert_eq!(root.text(), parse.source());
+            let chains = root
+                .descendants()
+                .filter(|node| node.kind() == BINARY_EXPR)
+                .count();
+            assert_eq!(chains, n, "one BINARY_EXPR per operator");
+            assert_eq!(tree_depth(&root), n + CHAIN_WRAPPERS);
+        });
+    }
+}
+
+#[test]
+fn a_cursor_into_a_deep_chain_outlives_the_parse() {
+    // A cursor holds its own `Arc` to its green node, so dropping the tree
+    // releases the levels above that node and stops at it; the cursor keeps
+    // the rest alive, and drops it once it is the last owner.
+    let n = 50_000;
+    let innermost = parse_on_stack(long_chain(" + ", n), 1 << 20, |parse| {
+        parse
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == BINARY_EXPR)
+            .last()
+            .unwrap()
+    });
+    assert_eq!(innermost.text(), "a + a");
+    assert!(innermost.child_nodes(BINARY_EXPR).next().is_none());
+    drop(innermost);
+}
+
+#[test]
+fn a_green_node_shared_by_two_parents_is_released_once() {
+    let leaf = std::sync::Arc::new(GreenNode::new(BINARY_EXPR, Vec::new()));
+    let parent = || {
+        GreenElement::Node(std::sync::Arc::new(GreenNode::new(
+            MODULE_DECL,
+            vec![GreenElement::Node(std::sync::Arc::clone(&leaf))],
+        )))
+    };
+    let root = GreenNode::new(SOURCE_FILE, vec![parent(), parent()]);
+    assert_eq!(std::sync::Arc::strong_count(&leaf), 3);
+    drop(root);
+    assert_eq!(std::sync::Arc::strong_count(&leaf), 1);
+}
+
+#[test]
+fn a_deep_tree_dumps_without_recursing_per_level() {
+    // `dump` indents two spaces per level, so its text grows with the square
+    // of the depth: 2 000 terms make 28 MB, small enough to hold, on a stack
+    // small enough that a walk recursing once per level overflows it.
+    let n = 2_000;
+    parse_on_stack(long_chain(" + ", n), 1 << 16, |parse| {
+        let root = parse.syntax();
+        let dumped = dump(&root);
+        let elements = 1 + root.descendants().count() + root.descendant_tokens().count();
+        assert_eq!(dumped.lines().count(), elements, "one line per element");
+        let debugged = format!("{:?}", parse);
+        assert!(
+            debugged.contains(&dumped),
+            "Debug for Parse embeds the dump"
+        );
+    });
+}
+
 #[test]
 fn a_file_that_round_trips_is_lossless_even_where_it_does_not_parse() {
     let source = "module m; assign a = b + (* x *) ); wire ] [ ; endmodule\n\"unterminated";
@@ -1425,4 +1543,164 @@ fn an_edge_sensitive_path_takes_the_polarity_operator() {
     let spaced =
         "module m (input a, b, c); specify (posedge a => (b + : c)) = (1, 2); endspecify endmodule";
     assert!(!parse(spaced).is_ok());
+}
+
+// Differentially checked against `iverilog -g2005` (Icarus Verilog 13.0)
+// and Verilator 5.054, the versions `tools/oracle/pins.toml` pins.
+
+#[test]
+fn an_edge_sensitive_path_takes_a_parenthesised_list_of_outputs() {
+    // Each path below compiles in both references with exit 0, in either
+    // spelling of the connection and with or without the edge.
+    let source = "module m (input a, output b, output [1:0] c, output [1:0] d);\n  specify\n    \
+        (posedge a *> (c, d +: b)) = (1, 2);\n    \
+        (posedge a => (c, d -: b)) = (1, 2);\n    \
+        (a *> (c, d : b)) = 1;\n    \
+        (a, a *> (c[1], d[0] +: b)) = (1, 2);\n    \
+        (posedge a *> (c +: b)) = (1, 2);\n  endspecify\nendmodule\n";
+    let parse = ok(source);
+    assert_eq!(parse.syntax().text(), source);
+    let paths: Vec<ast::PathDesc> = parse
+        .syntax()
+        .descendants()
+        .filter_map(ast::PathDesc::cast)
+        .collect();
+    assert_eq!(paths.len(), 5);
+    let inputs = |path: &ast::PathDesc| -> Vec<String> {
+        path.inputs()
+            .map(|terminal| terminal.name().unwrap().to_string())
+            .collect()
+    };
+    let outputs = |path: &ast::PathDesc| -> Vec<String> {
+        path.outputs()
+            .map(|terminal| terminal.name().unwrap().to_string())
+            .collect()
+    };
+
+    let full = &paths[0];
+    assert_eq!(full.edge(), Some("posedge"));
+    assert!(full.is_full());
+    assert_eq!(inputs(full), ["a"]);
+    assert_eq!(outputs(full), ["c", "d"]);
+    assert_eq!(full.data_source().unwrap().text(), "b");
+    assert_eq!(full.data_source_polarity(), Some("+"));
+
+    let parallel = &paths[1];
+    assert_eq!(parallel.edge(), Some("posedge"));
+    assert!(!parallel.is_full());
+    assert_eq!(outputs(parallel), ["c", "d"]);
+    assert_eq!(parallel.data_source().unwrap().text(), "b");
+    assert_eq!(parallel.data_source_polarity(), Some("-"));
+
+    let no_edge = &paths[2];
+    assert_eq!(no_edge.edge(), None);
+    assert_eq!(outputs(no_edge), ["c", "d"]);
+    assert_eq!(no_edge.data_source().unwrap().text(), "b");
+    assert_eq!(no_edge.data_source_polarity(), None);
+
+    let selected: Vec<(Option<String>, Option<String>)> = paths[3]
+        .outputs()
+        .map(|terminal| {
+            (
+                terminal.name().map(str::to_string),
+                terminal.select().map(|s| s.text().to_string()),
+            )
+        })
+        .collect();
+    assert_eq!(inputs(&paths[3]), ["a", "a"]);
+    assert_eq!(
+        selected,
+        [
+            (Some("c".to_string()), Some("[1]".to_string())),
+            (Some("d".to_string()), Some("[0]".to_string()))
+        ]
+    );
+
+    assert_eq!(outputs(&paths[4]), ["c"]);
+    assert_eq!(paths[4].data_source().unwrap().text(), "b");
+    assert_eq!(paths[4].data_source_polarity(), Some("+"));
+
+    // A list of outputs is the edge-sensitive form, which needs its data
+    // source. Icarus Verilog 13.0 rejects both paths below ("Invalid
+    // simple path"); Verilator 5.054 takes them.
+    for source in [
+        "module m (input a, output c, output d); specify (a *> (c, d)) = (1, 2); endspecify endmodule",
+        "module m (input a, output c, output d); specify (posedge a *> (c, d)) = (1, 2); endspecify endmodule",
+    ] {
+        let parse = iapyx_syntax::parse(source);
+        assert_eq!(parse.diagnostics().len(), 1, "{source}");
+        assert!(
+            parse
+                .render("test.v")
+                .contains("expected `:` and a data source"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn a_pathpulse_specparam_takes_a_reject_limit_and_an_error_limit() {
+    // The first two declarations compile in both references with exit 0.
+    // A limit is a `constant_mintypmax_expression` (A.2.4), so the third
+    // parses here as Verilator 5.054 takes it; Icarus Verilog 13.0 reports
+    // a syntax error for the `min:typ:max` form.
+    let source = "module m (input a, output b);\n  specify\n    \
+        specparam PATHPULSE$ = (1, 2);\n    \
+        specparam PATHPULSE$a$b = (3, 4), PATHPULSE$b$c = (5), tRise = 1:2:3;\n    \
+        specparam PATHPULSE$x$y = (1:2:3, 4:5:6);\n    \
+        (a => b) = 1;\n  endspecify\nendmodule\n";
+    let parse = ok(source);
+    assert_eq!(parse.syntax().text(), source);
+    let declared: Vec<ast::SpecparamDecl> = parse
+        .syntax()
+        .descendants()
+        .filter_map(ast::SpecparamDecl::cast)
+        .collect();
+    assert_eq!(declared.len(), 3);
+    let assigned: Vec<Vec<ast::SpecparamAssign>> = declared
+        .iter()
+        .map(|decl| decl.assignments().collect())
+        .collect();
+    assert_eq!(assigned.iter().map(Vec::len).collect::<Vec<_>>(), [1, 3, 1]);
+
+    let whole = &assigned[0][0];
+    assert_eq!(whole.name(), Some("PATHPULSE$"));
+    assert_eq!(whole.value(), None);
+    let limits = whole.pulse_control().unwrap();
+    assert_eq!(limits.reject_limit().unwrap().text(), "1");
+    assert_eq!(limits.error_limit().unwrap().text(), "2");
+
+    let between = &assigned[1][0];
+    assert_eq!(between.name(), Some("PATHPULSE$a$b"));
+    let limits = between.pulse_control().unwrap();
+    assert_eq!(limits.reject_limit().unwrap().text(), "3");
+    assert_eq!(limits.error_limit().unwrap().text(), "4");
+
+    let reject_only = &assigned[1][1];
+    assert_eq!(reject_only.name(), Some("PATHPULSE$b$c"));
+    let limits = reject_only.pulse_control().unwrap();
+    assert_eq!(limits.reject_limit().unwrap().text(), "5");
+    assert_eq!(limits.error_limit(), None);
+
+    let ordinary = &assigned[1][2];
+    assert_eq!(ordinary.name(), Some("tRise"));
+    assert_eq!(ordinary.pulse_control(), None);
+    assert_eq!(ordinary.value().unwrap().text(), "1:2:3");
+
+    let limits = assigned[2][0].pulse_control().unwrap();
+    assert_eq!(limits.reject_limit().unwrap().text(), "1:2:3");
+    assert_eq!(limits.error_limit().unwrap().text(), "4:5:6");
+
+    // A pulse control is a specparam too outside a specify block.
+    ok("module m; specparam PATHPULSE$ = (1, 2); endmodule");
+    // Two limits at most, and a list of two only behind `PATHPULSE$`,
+    // spelled exactly so: both references reject each of these.
+    for source in [
+        "module m; specify specparam PATHPULSE$ = (1, 2, 3); endspecify endmodule",
+        "module m; specify specparam PATHPULSE$ = (1, ); endspecify endmodule",
+        "module m; specify specparam foo = (1, 2); endspecify endmodule",
+        "module m; specify specparam pathpulse$ = (1, 2); endspecify endmodule",
+    ] {
+        assert!(!iapyx_syntax::parse(source).is_ok(), "{source}");
+    }
 }

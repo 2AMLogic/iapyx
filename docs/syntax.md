@@ -100,6 +100,25 @@ the file still parses.
   `+:` and `-:` are tokens of the language (A.8.3), so maximal munch makes
   the spaced `+ :` unlexable as written. Icarus Verilog 13.0 accepts `+:`
   and rejects `+ :` ("Invalid simple path"); this parser does the same.
+- The parenthesised output side of an edge-sensitive path is a list, as
+  `full_edge_sensitive_path_description` spells it: `(posedge a *> (c, d +:
+  b)) = (1, 2);` has the outputs `c` and `d`, the polarity `+` and the
+  data source `b`, which `PathDesc::outputs`,
+  `PathDesc::data_source_polarity` and `PathDesc::data_source` give. The
+  list needs its data source: Icarus Verilog 13.0 rejects `(a *> (c, d))`
+  ("Invalid simple path") and so does this parser, in one diagnostic,
+  where Verilator 5.054 takes it. Both references take the list in the `=>`
+  spelling and without an edge as well, and so does this parser.
+- `specparam PATHPULSE$ = ( reject , error )` is a
+  `pulse_control_specparam` (A.2.4): a `specparam` whose simple name
+  begins `PATHPULSE$` and whose value stands in parentheses takes one or
+  two limits, `PulseControl::reject_limit` and `PulseControl::error_limit`;
+  `PATHPULSE$ = 1` is an ordinary specparam, as the grammar reads it. A
+  limit is a `constant_mintypmax_expression`, and here the references
+  disagree: Icarus Verilog 13.0 reports a syntax error for
+  `PATHPULSE$ = (1:2:3, 4:5:6);` and Verilator 5.054 accepts it. This
+  parser accepts it, as the standard does, and records the disagreement
+  here.
 - A block comment on a compiler-directive line ends the directive's
   arguments for `` `timescale ``, `` `include ``, `` `ifdef `` and the rest
   (§19.3.1). The comment is its own trivia token, so it may span lines, an
@@ -120,12 +139,18 @@ the file still parses.
   reference takes; the standard's text on macro bodies does not settle it,
   and the case is recorded here as an open disagreement.
 
-## Known gap in the evidence
+## Evidence from the suite
 
-The conformance test treats any non-zero `iverilog` exit as a rejection, so
-a file that is valid syntax but does not elaborate is never required to
-parse. Productions that appear only in such files are not covered by the
-test; the forms above were found by probing, not by the suite.
+The conformance test requires every file that Icarus Verilog parses with
+`-g2005`, not only the ones it accepts: the oracle's exit status counts the
+errors of every stage alike, so the test reads the stage from stderr, and a
+file the oracle refuses at elaboration only, for an unknown module type,
+must parse. Ten such files are SystemVerilog that the oracle reads as
+Verilog-2005, and the test lists them. At the pinned revision the suite
+holds no module instance array, `pulsestyle_*`, `showcancelled` or polarity
+operator of an edge-sensitive path outside the directories the test
+excludes, so those forms above are covered by `tests/syntax.rs` alone: they
+were found by probing, not by the suite.
 
 ## Growing into SystemVerilog
 

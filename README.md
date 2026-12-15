@@ -87,12 +87,16 @@ keeps both references' baselines.
 - [`docs/syntax.md`](docs/syntax.md): the syntax tree, how it is built,
   read and extended to SystemVerilog.
 - [`docs/benchmarks.md`](docs/benchmarks.md): the rules every published
-  performance number follows.
+  performance number follows, the three benchmarks and the reference
+  baselines, run by [`tools/bench`](tools/bench/README.md).
 - [`docs/sources.md`](docs/sources.md): the register of external sources,
   their licences and what may be opened from each.
 - [`corpus/README.md`](corpus/README.md): the design corpus of open designs
   with testbenches, pinned in [`corpus/manifest.toml`](corpus/manifest.toml),
   and how it is fetched and run under the references.
+- [`docs/comparison.md`](docs/comparison.md): how two simulation runs are
+  compared, waveforms, output text and exit status, and the rule for the
+  ordering differences the standard leaves open.
 
 ## Licence
 
