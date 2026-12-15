@@ -6,12 +6,16 @@
 //! check reads the committed files, so a change that breaks a rule fails
 //! `cargo test` instead of waiting for a reader to notice.
 
+mod common;
+
+use common::{prose, read, repo_root, tables, unfenced};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 const README: &str = "README.md";
 const CONTRIBUTING: &str = "CONTRIBUTING.md";
+const CLAUDE: &str = "CLAUDE.md";
 const CARGO_MANIFEST: &str = "Cargo.toml";
 const ARCHITECTURE: &str = "docs/architecture.md";
 const BENCHMARKS: &str = "docs/benchmarks.md";
@@ -43,74 +47,6 @@ const STATUSES: [&str; 2] = ["built", "planned"];
 const ACCESS: [&str; 2] = ["open to all", "spec route only"];
 const NONE: &str = "—";
 
-struct Table {
-    header: Vec<String>,
-    rows: Vec<Vec<String>>,
-}
-
-impl Table {
-    fn has_header(&self, expected: &[&str]) -> bool {
-        self.header.len() == expected.len()
-            && self
-                .header
-                .iter()
-                .zip(expected)
-                .all(|(found, wanted)| found.as_str() == *wanted)
-    }
-}
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("the crate directory sits inside the repository")
-        .to_path_buf()
-}
-
-fn read(relative: &str) -> String {
-    let path = repo_root().join(relative);
-    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{relative}: {error}"))
-}
-
-fn fence_marker(line: &str) -> Option<String> {
-    let marker: String = line
-        .trim_start()
-        .chars()
-        .take_while(|character| *character == '`' || *character == '~')
-        .collect();
-    let first = marker.chars().next()?;
-    (marker.len() >= 3 && marker.chars().all(|character| character == first)).then_some(marker)
-}
-
-/// The lines outside every fenced block.
-fn unfenced(md: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let mut fence: Option<String> = None;
-    for line in md.lines() {
-        if let Some(marker) = fence_marker(line) {
-            if fence.as_deref() == Some(marker.as_str()) {
-                fence = None;
-            } else if fence.is_none() {
-                fence = Some(marker);
-            }
-            continue;
-        }
-        if fence.is_none() {
-            lines.push(line);
-        }
-    }
-    lines
-}
-
-/// The unfenced lines without the backticks of inline code, so that a name
-/// in code reads like the name.
-fn prose(md: &str) -> String {
-    unfenced(md)
-        .iter()
-        .map(|line| line.replace('`', ""))
-        .collect::<Vec<String>>()
-        .join("\n")
-}
-
 fn without_code(line: &str) -> String {
     let mut text = String::new();
     let mut code = false;
@@ -122,55 +58,6 @@ fn without_code(line: &str) -> String {
         }
     }
     text
-}
-
-fn cells(line: &str) -> Vec<String> {
-    line.trim()
-        .trim_start_matches('|')
-        .trim_end_matches('|')
-        .split('|')
-        .map(|cell| cell.trim().to_string())
-        .collect()
-}
-
-fn is_separator(line: &str) -> bool {
-    let trimmed = line.trim();
-    if !trimmed.starts_with('|') {
-        return false;
-    }
-    let found = cells(trimmed);
-    !found.is_empty()
-        && found.iter().all(|cell| {
-            !cell.is_empty()
-                && cell
-                    .chars()
-                    .all(|character| character == '-' || character == ':')
-        })
-}
-
-fn tables(md: &str) -> Vec<Table> {
-    let text = prose(md);
-    let lines: Vec<&str> = text.lines().collect();
-    let mut found = Vec::new();
-    let mut index = 0;
-    while index + 1 < lines.len() {
-        if lines[index].trim_start().starts_with('|') && is_separator(lines[index + 1]) {
-            let mut rows = Vec::new();
-            let mut end = index + 2;
-            while end < lines.len() && lines[end].trim_start().starts_with('|') {
-                rows.push(cells(lines[end]));
-                end += 1;
-            }
-            found.push(Table {
-                header: cells(lines[index]),
-                rows,
-            });
-            index = end;
-        } else {
-            index += 1;
-        }
-    }
-    found
 }
 
 /// The destination of every markdown link outside code.
@@ -578,6 +465,35 @@ fn results_problems(benchmarks: &str) -> Vec<String> {
     problems
 }
 
+fn item_lead(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    trimmed
+        .strip_prefix(['-', '*', '+'])
+        .unwrap_or(trimmed)
+        .trim_start()
+}
+
+fn licence_boundary_problems(md: &str) -> Vec<String> {
+    let mut lines = unfenced(md)
+        .into_iter()
+        .skip_while(|line| !item_lead(line).starts_with("**Licence boundary.**"));
+    let Some(first) = lines.next() else {
+        return vec!["no list item opens with \"**Licence boundary.**\"".to_string()];
+    };
+    let mut rule = first.to_string();
+    for line in lines.take_while(|line| line.starts_with([' ', '\t'])) {
+        rule.push('\n');
+        rule.push_str(line);
+    }
+    if rule.contains(SOURCES) {
+        Vec::new()
+    } else {
+        vec![format!(
+            "the licence-boundary rule neither links to nor names {SOURCES}"
+        )]
+    }
+}
+
 #[test]
 fn the_skeleton_documents_exist_and_the_readme_links_to_them() {
     let linked = link_targets(&read(README));
@@ -624,6 +540,12 @@ fn contributing_keeps_the_rule_and_links_the_register() {
 }
 
 #[test]
+fn claude_keeps_the_rule_and_links_the_register() {
+    let problems = licence_boundary_problems(&read(CLAUDE));
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
 fn the_register_is_complete() {
     let problems = register_problems(&read(SOURCES));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -658,6 +580,26 @@ fn every_stage_names_a_listed_crate() {
 fn every_result_carries_every_listed_field() {
     let problems = results_problems(&read(BENCHMARKS));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_licence_boundary_rule_without_the_register_is_reported() {
+    let md = "\
+- **Licence boundary.** Never copy or translate code or test files from
+  another simulator. When a source is not in the table there, check its
+  licence and add the row in the same PR.
+- **Siblings first.** Netlist, waveform and results layers are shared with
+  `capsaicin` where they overlap; check docs/sources.md before building
+  a second one.
+";
+    assert_eq!(
+        licence_boundary_problems(md),
+        ["the licence-boundary rule neither links to nor names docs/sources.md"]
+    );
+    assert_eq!(
+        licence_boundary_problems("- **Public repo.** Nothing private.\n"),
+        ["no list item opens with \"**Licence boundary.**\""]
+    );
 }
 
 #[test]

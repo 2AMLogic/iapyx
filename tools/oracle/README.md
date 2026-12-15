@@ -99,6 +99,19 @@ a digest of `pins.toml` and the build recipe, so a new pin is the only thing
 that makes CI build again. It then runs the tests, `ensure`, the two version
 commands and `smoke`.
 
+The `pinned-oracles` job then puts this directory on `PATH`, so `iverilog`,
+`vvp` and `verilator` resolve to the wrappers, sets `IAPYX_REQUIRE_ORACLES=1`
+and runs `cargo test -p iapyx-value --test differential -- --nocapture`: the
+value library's differential tests against the pinned pair. With that
+variable set a simulator missing from `PATH` fails the test, because in that
+job a missing wrapper is a defect and not a machine without the simulator.
+Locally, without the variable, the same tests print `SKIP` for each simulator
+that is not installed and pass. To run them against the pinned builds:
+
+```sh
+PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx-value --test differential -- --nocapture
+```
+
 ## Bumping a pin
 
 1. Pick the release and download its archive.

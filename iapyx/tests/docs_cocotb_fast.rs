@@ -1,5 +1,6 @@
-use std::fs;
-use std::path::PathBuf;
+mod common;
+
+use common::{read, tables, Table};
 
 const MECHANISMS: [(&str, &str); 4] = [
     ("4.1", "Clock generation inside the simulator"),
@@ -11,16 +12,6 @@ const MECHANISMS: [(&str, &str); 4] = [
 const CLASSES: [&str; 2] = ["No cocotb change", "Upstream proposal"];
 
 const COUNT_COLUMNS: [&str; 3] = ["VPI calls in", "Callbacks out", "Into Python"];
-
-struct Table {
-    header: Vec<String>,
-    rows: Vec<Vec<String>>,
-}
-
-fn note() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../docs/cocotb-fast.md");
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
-}
 
 fn heading_level(line: &str) -> Option<usize> {
     let hashes = line.chars().take_while(|c| *c == '#').count();
@@ -49,43 +40,9 @@ fn section<'a>(lines: &'a [&'a str], level: usize, starts_with: &str) -> &'a [&'
     &lines[start..section_end(lines, start, level)]
 }
 
-fn is_row(line: &str) -> bool {
-    line.trim_start().starts_with('|')
-}
-
-fn is_separator(line: &str) -> bool {
-    is_row(line) && line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
-}
-
-fn cells(line: &str) -> Vec<String> {
-    let inner = line.trim().trim_start_matches('|').trim_end_matches('|');
-    inner.split('|').map(|c| c.trim().to_string()).collect()
-}
-
-fn tables(lines: &[&str]) -> Vec<Table> {
-    let mut found = Vec::new();
-    let mut i = 0;
-    while i + 1 < lines.len() {
-        if is_row(lines[i]) && is_separator(lines[i + 1]) {
-            let header = cells(lines[i]);
-            let mut rows = Vec::new();
-            let mut j = i + 2;
-            while j < lines.len() && is_row(lines[j]) {
-                rows.push(cells(lines[j]));
-                j += 1;
-            }
-            found.push(Table { header, rows });
-            i = j;
-        } else {
-            i += 1;
-        }
-    }
-    found
-}
-
 #[test]
 fn each_mechanism_lists_preserved_behaviour_and_test() {
-    let note = note();
+    let note = read("docs/cocotb-fast.md");
     let lines: Vec<&str> = note.lines().collect();
     for (number, name) in MECHANISMS {
         let heading = format!("{number} {name}");
@@ -107,9 +64,9 @@ fn each_mechanism_lists_preserved_behaviour_and_test() {
 
 #[test]
 fn classification_table_classifies_every_mechanism() {
-    let note = note();
+    let note = read("docs/cocotb-fast.md");
     let lines: Vec<&str> = note.lines().collect();
-    let table = tables(section(&lines, 2, "5."))
+    let table = tables(&section(&lines, 2, "5.").join("\n"))
         .into_iter()
         .find(|t| t.header.last().map(String::as_str) == Some("cocotb change"))
         .expect("section 5 has no table whose last column is `cocotb change`");
@@ -139,10 +96,10 @@ fn classification_table_classifies_every_mechanism() {
 
 #[test]
 fn crossing_count_tables_add_up() {
-    let note = note();
+    let note = read("docs/cocotb-fast.md");
     let lines: Vec<&str> = note.lines().collect();
     let section = section(&lines, 2, "3.");
-    let count_tables: Vec<Table> = tables(section)
+    let count_tables: Vec<Table> = tables(&section.join("\n"))
         .into_iter()
         .filter(|t| {
             COUNT_COLUMNS

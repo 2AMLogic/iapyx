@@ -1,0 +1,25 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc de019f770f8a5d325f0f5d4d58b1cdd53a116bf0211590d6da01cd05ec2d4f40 # shrinks to a = Ref { bits: [Zero] }, e = Ref { bits: [Zero] }, s = Signed
+cc c4cfa729d649a0fc2116b88ad7a5eb948aae00c3697aa3fe4b318e5c18da3e22 # shrinks to a = Ref { bits: [Zero] }, b = Ref { bits: [Zero] }, extra = 0
+cc 44202530347c21d9c91c4a041f4879627bc5108c038c24c77192ff07082133f7 # shrinks to a = Ref { bits: [Zero] }, w = 0, s = Signed
+cc 823c0ae629162459d8835df431aad765e670e1e9b73446fa528e62c3d9e7b0b4 # shrinks to a = Ref { bits: [Zero] }, b = Ref { bits: [Zero] }, s = Signed
+cc 341d85116b99fee9a2228a145f82423f1c38334868b9abec6342d9104b169a06 # shrinks to a = Ref { bits: [Zero] }, b = Ref { bits: [Zero] }
+cc 4231f9d915a445db49cc2b6b744c117b6d1d8722679ba7c67eb7e218eddd3aea # shrinks to a = Ref { bits: [Zero] }, b = Ref { bits: [Zero] }, s = Signed
+cc 99f0947ec00ef53dd588a0f5f5cf87b1d29e6607907a90860d48ce357c453449 # shrinks to a = Ref { bits: [Zero] }
+cc 09db16a10bc7a0719237cc221585c64e3ec2c75b1f859e78e9397c9ca3e88c03 # shrinks to a = Ref { bits: [Zero] }, b = Ref { bits: [Zero] }, extra = 0
+cc 31f6f956a973a1f0eb4c5b7a30ffcf8b6a14af80e38dad0df6080ca101971ae0 # shrinks to a = Ref { bits: [Zero] }, n = 0, s = Signed
+cc 5be3864f32b5a15ffdee3259b878be5de5f5f4339aedd712b0a2c983857227e2 # shrinks to c = Ref { bits: [Zero] }, a = Ref { bits: [Zero] }, b = Ref { bits: [Zero] }, extra = 0, s = Signed
+cc a530b8c292133f9cb4d460782cea650d89e18c8a8f19b3d74d0b2d4055d73568 # shrinks to a = Ref { bits: [Zero] }, b = Ref { bits: [Zero] }, s = Signed, extra = 0
+cc 6e9c40af7f1311dbe0ba4342e0d28bf1a10cb3dcfdfd7311d8fd40558f39c9e6 # shrinks to a = Ref { bits: [Zero] }, b = Ref { bits: [Zero] }
+cc 03a28fe15a8811cc72a4f01f6dc302e35a900decc0a6933c28b472154695a9f3 # shrinks to a = Ref { bits: [Zero] }, b = Ref { bits: [Zero] }, n = 0, msb = 0, lsb = 0, base = Ref { bits: [Zero] }
+cc e0c8e7457177a1a221d79ce3c1cc83719fafcefc4191afac691ce732474c13aa # shrinks to a = Ref { bits: [One] }, e = Ref { bits: [Zero] }, s = Signed
+cc fcafeae4845a39328759a1c2d446e59cc6fc07ba26f181deda47cae3f25b2f12 # shrinks to a = Ref { bits: [X] }
+cc daae79a14f1685f469790fede05f779aab8b24946f7c57568eb8bba8e0ba2b74 # shrinks to a = Ref { bits: [Zero] }, b = Ref { bits: [Zero, X] }
+cc 7530490139c0cf2ed46e76503a9b6bf71bb0990f78a144f85533ec31b7f48b6e # shrinks to a = Ref { bits: [One] }, b = Ref { bits: [Zero, Zero] }, s = Unsigned
+cc 018c795a89774edf8f283bbffc90960ef964e182e9026ab156b9a06e8e434063 # shrinks to a = Ref { bits: [One] }, b = Ref { bits: [Zero, One, Zero] }
+cc 233fe38862d7b1a5d585f5c06d08829c4fd0e38c563a62c44432fc38b8bd0132 # shrinks to a = Ref { bits: [Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero, Zero] }, b = Ref { bits: [Zero, Zero, Zero, One, One, One, One, Zero, Zero, Zero, Zero, One, One, One, Zero, Zero, One, One, One, One, One, One, One, One, One, One, Zero, Zero, One, Zero, Zero, Zero, Zero, One, Zero, Zero, One, One, Zero, Zero, Zero, Zero, One, Zero, Zero, One, One, Zero, Zero, One, Zero, Zero, One, One, Zero, Zero, One, One, One, Zero, Zero, One, Zero, One, One, Zero, Zero, One, One, One, One, One, Zero, One, One, Zero, Zero, One, One, One, One, One, Zero, Zero, One, One, One, One, One, One, Zero, Zero, One, One, One, One, Zero, Zero, Zero, Zero, One, Zero, Zero, Zero, Zero, One, Zero, One, One, Zero, Zero, Zero, One, One, Zero, Zero, One, Zero, Zero, Zero, Zero, One, Zero, Zero, One, One, Zero, One, Zero, Zero, Zero, Zero, One] }, s = Signed, extra = 10
