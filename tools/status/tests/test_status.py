@@ -116,7 +116,7 @@ class SuiteTest(StatusCase):
         self.write()
         before = self.written()
         result = self.write()
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 10)
         self.assertIn("unchanged", result.stdout.splitlines()[-1])
         self.assertEqual(result.stderr, "")
         self.assertEqual(self.written(), before)
@@ -133,10 +133,10 @@ class SuiteTest(StatusCase):
         self.write()
         before = record(self.written())
         head = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=str(REPO), check=True, capture_output=True, text=True
+            ["git", "rev-parse", "HEAD~1"], cwd=str(REPO), check=True, capture_output=True, text=True
         ).stdout.strip()
         result = self.write("--revision", head)
-        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.returncode, 10, result.stderr)
         self.assertEqual(record(self.written()), before)
 
     def test_the_previous_report_can_be_another_file(self):

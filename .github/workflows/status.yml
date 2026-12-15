@@ -52,7 +52,8 @@ jobs:
           tools/status/status --out docs/status.md | tee "$RUNNER_TEMP/account.txt"
           code=$?
           set -e
-          if [ "$code" -gt 1 ]; then exit "$code"; fi
+          # 0 moved, 10 unchanged; anything else, a crash (1) included, fails the job.
+          if [ "$code" -ne 0 ] && [ "$code" -ne 10 ]; then exit "$code"; fi
           echo "moved=$([ "$code" -eq 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
       - name: Commit the report

@@ -37,8 +37,6 @@ KIND = "iapyx-status"
 MARKER = "<!-- iapyx-status"
 CLOSE = "-->"
 TARGET = "{target}"
-# The stages of the suite in the order a run passes through them.
-STAGES = ("preprocessing", "parsing", "elaboration", "simulation")
 # A reference: the section of pins.toml that pins it, its name in a report
 # and the file its suite baseline is kept in.
 REFERENCES = {
@@ -53,7 +51,8 @@ NONE = "—"
 HEAD = ("format", "kind", "revision", "date", "suite", "references")
 VOLATILE = ("revision", "date")
 
-EXIT_UNCHANGED = 1
+# Outside the range an unhandled exception (1) or a usage error (2) can take.
+EXIT_UNCHANGED = 10
 EXIT_USAGE = 2
 EXIT_CONFIG = 3
 EXIT_FETCH = 4
@@ -83,6 +82,9 @@ def load(name, path):
 
 
 SUITE = load("conformance", CONFORMANCE)
+# The stages of the suite in the order a run passes through them, derived from
+# the runner's own tuple so that a stage added there is reported here.
+STAGES = tuple(reversed(SUITE.STAGES))
 CORPUS = load("corpus", ROOT / "tools" / "corpus" / "corpus")
 
 
@@ -340,14 +342,17 @@ def measure_corpus(config, timeout, work, manifest=None):
 
 
 def git(*arguments):
-    proc = subprocess.run(
-        ["git", *arguments],
-        cwd=str(ROOT),
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", *arguments],
+            cwd=str(ROOT),
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except OSError as err:
+        raise StatusError(EXIT_ENVIRONMENT, f"cannot run git: {err.strerror}") from err
     if proc.returncode != 0:
         raise StatusError(EXIT_ENVIRONMENT, f"git {' '.join(arguments)}: {proc.stderr.strip()}")
     return proc.stdout.strip()

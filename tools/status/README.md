@@ -30,8 +30,8 @@ tools/status/status --out docs/status.md
 ```
 
 The script prints an account of what it measured and whether the report
-moved, and exits `0` when it wrote the report and `1` when it found the
-report unchanged. `--previous FILE` names the report to compare with (default: the file
+moved, and exits `0` when it wrote the report and `10` when it found the
+report unchanged (never `1`, which is what a crash exits with). `--previous FILE` names the report to compare with (default: the file
 `--out` names), `--revision SHA` the commit measured (default: `HEAD`; its
 date is the report's), `--config PATH` the commands (`IAPYX_STATUS_CONFIG`,
 else `status.toml` next to the script), `--manifest PATH` the corpus manifest
@@ -91,11 +91,11 @@ lists.
 | Code | Meaning |
 |---|---|
 | 0 | The report moved and was written |
-| 1 | Nothing moved: the previous report stands and nothing was written |
 | 2 | Usage error, or a revision that is not a full commit id |
 | 3 | `status.toml` or the previous report is malformed (the message names the entry or the line) |
 | 4 | The suite or a design could not be fetched |
 | 5 | The environment lacks something: `git`, a command's executable, or the suite runner failed |
+| 10 | Nothing moved: the previous report stands and nothing was written |
 
 ## CI
 
