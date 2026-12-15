@@ -16,7 +16,10 @@ build and run the same pair.
 
 Python 3.8 or newer, `make`, a C++ compiler, `bison`, `flex`, `gperf` (Icarus
 Verilog) and `autoconf` (the Verilator release archive carries no `configure`
-script). Verilator calls the compiler again whenever it builds a model.
+script). Verilator's source also includes `FlexLexer.h`, which on Debian and
+Ubuntu is not in the `flex` package: install `libfl-dev`. Its build calls
+`help2man` for its manual pages. Verilator calls the compiler again whenever
+it builds a model.
 
 ## Usage
 
