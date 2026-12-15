@@ -10,6 +10,7 @@ simulators.
 | [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
 | [`cocotb_run.py`](cocotb_run.py) | Runs one cocotb bench through `cocotb_tools.runner`, unchanged; writes a dump when the recipe asks |
 | [`requirements.txt`](requirements.txt) | What the cocotb benches need, at the versions the manifest was measured with |
+| [`../corpus_fixture.py`](../corpus_fixture.py) | The corpus fixtures that the tools' tests share: a design's archive, a manifest entry, a manifest and the fake-simulator install; [`tools/bench`](../bench/README.md)'s tests load it too |
 | `tests/` | Unit and end-to-end tests for the script; they need no network and no real simulator |
 
 ## Requirements
