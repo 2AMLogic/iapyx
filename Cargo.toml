@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["iapyx", "iapyx-value", "tools/timing-census"]
+members = [
+    "iapyx",
+    "iapyx-value",
+    "iapyx-preproc",
+    "tools/preproc-fuzz",
+    "tools/timing-census",
+]
 exclude = [".loom", ".claude", ".codex", ".agents"]
 
 [workspace.package]

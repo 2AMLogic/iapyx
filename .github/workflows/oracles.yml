@@ -77,6 +77,13 @@ jobs:
           tools/conformance/conformance run --simulator iverilog --chapter 12 --strict --out /tmp/iverilog-results.json
           tools/conformance/conformance run --simulator verilator --chapter 12 --strict --out /tmp/verilator-results.json
 
+      - name: Run the preprocessor's tests of the suite through iapyx-preproc
+        run: |
+          cargo build -p iapyx-preproc
+          tools/conformance/conformance run --type preprocessing --name iapyx-preproc --strict \
+            --run "target/debug/iapyx-preproc -o {work}/pp.v -I{include} -D{defines} {file}" \
+            --out /tmp/iapyx-preproc-results.json
+
       - name: Show the build logs
         if: failure()
         run: tail -n 200 ~/.cache/iapyx/oracle/logs/*.log
