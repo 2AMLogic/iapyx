@@ -7,7 +7,9 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt;
 use core::mem;
 
 use crate::syntax_kind::SyntaxKind;
@@ -59,7 +61,6 @@ impl GreenElement {
 
 /// A node of the green tree: its kind, its children and where each child
 /// starts, relative to the node.
-#[derive(Debug)]
 pub struct GreenNode {
     kind: SyntaxKind,
     text_len: TextSize,
@@ -122,6 +123,57 @@ impl Drop for GreenNode {
             }
         }
     }
+}
+
+impl fmt::Debug for GreenNode {
+    /// Prints the subtree in the layout a derived `Debug` gives `{:?}`,
+    /// walking it with a stack of the nodes still open: each is closed with
+    /// its `offsets` once its children are printed. The derived impl recursed
+    /// once per nesting level, and a left-associative binary chain is one
+    /// level per operator, so formatting a long valid expression overflowed
+    /// the stack. `{:#?}` prints the same line: an indented layout would have
+    /// to continue the indentation of whatever value encloses this node,
+    /// which the walk cannot see.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Each entry is a node whose children are still being printed, and
+        // how many of them are printed.
+        let mut open = vec![(self, 0)];
+        write_head(f, self)?;
+        while let Some(&(node, printed)) = open.last() {
+            if printed == node.children.len() {
+                write!(f, "], offsets: {:?} }}", node.offsets)?;
+                open.pop();
+                // Every node but the root is printed inside a `Node(`.
+                if !open.is_empty() {
+                    f.write_str(")")?;
+                }
+                continue;
+            }
+            open.last_mut().unwrap().1 += 1;
+            if printed > 0 {
+                f.write_str(", ")?;
+            }
+            match &node.children[printed] {
+                GreenElement::Token(token) => write!(f, "Token({token:?})")?,
+                GreenElement::Node(child) => {
+                    f.write_str("Node(")?;
+                    open.push((child.as_ref(), 0));
+                    write_head(f, child)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The fields of a node up to the bracket that opens its children; the
+/// `Debug` for `GreenNode` closes them once the children are printed.
+fn write_head(f: &mut fmt::Formatter<'_>, node: &GreenNode) -> fmt::Result {
+    write!(
+        f,
+        "GreenNode {{ kind: {:?}, text_len: {:?}, children: [",
+        node.kind, node.text_len
+    )
 }
 
 /// The events a parser emits in the order it reads the text: open a node,
