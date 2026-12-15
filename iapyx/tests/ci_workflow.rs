@@ -8,6 +8,8 @@ const LINTERS: [&str; 3] = [
     "cargo test --workspace",
 ];
 
+const SKIP_ENV: &str = "IAPYX_SKIP_CI_WORKFLOW_TESTS";
+
 fn repository_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -15,13 +17,26 @@ fn repository_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn in_repository_checkout() -> bool {
-    repository_root().join(".git").exists()
+fn skipped() -> bool {
+    if std::env::var_os(SKIP_ENV).is_none() {
+        return false;
+    }
+    eprintln!(
+        "skipped: `{SKIP_ENV}` is set, so nothing under {} was checked",
+        repository_root().display()
+    );
+    true
 }
 
 fn read(relative: &str) -> String {
     let path = repository_root().join(relative);
-    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+    fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!(
+            "{}: {error}; a packaged crate has none of the files these tests pin, \
+             and `{SKIP_ENV}` skips them there, never under CI",
+            path.display()
+        )
+    })
 }
 
 fn fields(text: &str, separator: char) -> Vec<(String, String)> {
@@ -94,7 +109,7 @@ fn workflow() -> Vec<(String, String)> {
 
 #[test]
 fn ci_runs_on_pull_requests_and_on_pushes_to_main() {
-    if !in_repository_checkout() {
+    if skipped() {
         return;
     }
     let ci = workflow();
@@ -105,7 +120,7 @@ fn ci_runs_on_pull_requests_and_on_pushes_to_main() {
 
 #[test]
 fn ci_cancels_superseded_runs_on_pull_requests_and_never_on_main() {
-    if !in_repository_checkout() {
+    if skipped() {
         return;
     }
     let ci = workflow();
@@ -120,7 +135,7 @@ fn ci_cancels_superseded_runs_on_pull_requests_and_never_on_main() {
 
 #[test]
 fn ci_runs_every_linter_on_x86_64_and_arm64() {
-    if !in_repository_checkout() {
+    if skipped() {
         return;
     }
     let ci = workflow();
@@ -154,7 +169,7 @@ fn ci_runs_every_linter_on_x86_64_and_arm64() {
 
 #[test]
 fn toolchain_is_pinned_to_stable_with_rustfmt_and_clippy() {
-    if !in_repository_checkout() {
+    if skipped() {
         return;
     }
     let toolchain = fields(&read("rust-toolchain.toml"), '=');
@@ -164,9 +179,19 @@ fn toolchain_is_pinned_to_stable_with_rustfmt_and_clippy() {
 
 #[test]
 fn cargo_linters_exclude_the_vendored_trees() {
-    if !in_repository_checkout() {
+    if skipped() {
         return;
     }
     let cargo = fields(&read("Cargo.toml"), '=');
     assert_eq!(list(&cargo, "exclude"), VENDORED_TREES);
+}
+
+#[test]
+fn ci_never_skips_the_tests_that_pin_it() {
+    let under_ci = std::env::var_os("CI").is_some();
+    let skip_requested = std::env::var_os(SKIP_ENV).is_some();
+    assert!(
+        !(under_ci && skip_requested),
+        "`{SKIP_ENV}` is set under CI, where every other test in this file would report `ok` without checking anything"
+    );
 }
