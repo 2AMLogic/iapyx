@@ -56,7 +56,7 @@ results table.
 |---|---|
 | Design | The 19 cocotb benches of the corpus that complete under both references: cocotb's adder, simple_dff, first_steps and matrix_multiplier examples (BSD-3-Clause), and 15 AXI and Ethernet modules of `alexforencich/verilog-axi` at `516bd5d` (MIT); each at the pin and revision of [`corpus/manifest.toml`](../corpus/manifest.toml) |
 | Stimulus | Each design's own cocotb bench, unmodified: `tools/corpus/requirements.txt` pins cocotb 2.1.0, pytest 9.2.0, cocotbext-axi 0.1.28 and cocotb-test 0.3.0 |
-| Hardware | Intel Xeon Platinum 8488C, 8 cores and 16 hardware threads shared with other jobs (a KVM guest), 61 GiB, Ubuntu 24.04.4 on Linux 7.0.0-1018-aws; no CPU frequency governor is exposed to the job, and the load average was 3 to 4 before the runs |
+| Hardware | Intel Xeon Platinum 8488C, 8 cores and 16 hardware threads shared with other jobs (a KVM guest), 61 GiB, Ubuntu 24.04.4 on Linux 7.0.0-1018-aws, the kind of machine behind the B1 records of `docs/benchmarks.md`; no CPU frequency governor is exposed to the job, and the load average was 3 to 4 before the runs |
 | Toolchain | No iapyx code. The profiler: C compiled by `cc` 13.3.0 with `-O2`; its Python half and the benches on CPython 3.12.12 |
 | Reference | Icarus Verilog: `Icarus Verilog version 13.0 (stable) (v13_0)`; Verilator: `Verilator 5.054 2026-11-01 rev vUNKNOWN-built20261215`; both built by `tools/oracle/oracle ensure` from `tools/oracle/pins.toml`, with the options each entry's recipe and `cocotb_tools.runner` give |
 | Threads | One thread for every simulation; the Verilator model is built with `-j 2` |
