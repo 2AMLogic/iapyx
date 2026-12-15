@@ -456,6 +456,24 @@ class TemplateTest(SuiteTestCase):
             build[-1], str(self.tmp / "suite" / "tests" / "chapter-5" / "5.4--flags.sv")
         )
 
+    def test_timeout_limits_the_run_phase_of_a_test_that_names_none(self):
+        # No build step, so only the run phase can hit the limit; the fake
+        # vvp hangs for 5s, far past --timeout and well under the old 30s.
+        doc = self.outcomes(
+            "--run",
+            f"{self.bin}/vvp {{sources}}",
+            "--match",
+            "hang",
+            "--timeout",
+            "1",
+        )
+        (hang,) = doc["tests"]
+        self.assertEqual(hang["path"], "chapter-9/9.2--hang.sv")
+        self.assertEqual((hang["outcome"], hang["observed"]), ("timeout", "timeout"))
+        self.assertTrue(hang["run"]["timed_out"])
+        self.assertLess(hang["run"]["seconds"], 4)
+        self.assertEqual(doc["options"]["timeout"], 1)
+
     def test_a_run_template_alone_is_a_single_step_simulator(self):
         doc = self.outcomes(
             "--run",

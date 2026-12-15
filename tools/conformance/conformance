@@ -313,7 +313,7 @@ def load_libraries(suite):
     return libraries
 
 
-def make_test(suite, path, libraries):
+def make_test(suite, path, libraries, default_timeout=DEFAULT_TIMEOUT):
     tests_dir = suite / TESTS
     relative = path.relative_to(tests_dir)
     text = path.read_text(encoding="utf-8", errors="replace")
@@ -326,9 +326,9 @@ def make_test(suite, path, libraries):
     )
     chapter = int(clause.split(".")[0]) if clause else (int(directory) if directory else None)
     try:
-        timeout = int(meta.get("timeout", DEFAULT_TIMEOUT))
+        timeout = int(meta["timeout"]) if "timeout" in meta else default_timeout
     except ValueError:
-        timeout = DEFAULT_TIMEOUT
+        timeout = default_timeout
     files = [tests_dir / name for name in meta.get("files", "").split()] or [path]
     incdirs = [tests_dir / name for name in meta.get("incdirs", "").split()] or [path.parent]
     needed = [tag for tag in tags if tag in libraries]
@@ -367,13 +367,13 @@ def make_test(suite, path, libraries):
     }
 
 
-def discover(suite):
+def discover(suite, default_timeout=DEFAULT_TIMEOUT):
     tests_dir = suite / TESTS
     if not tests_dir.is_dir():
         raise ConformanceError(EXIT_USAGE, f"{suite} has no {TESTS}/ directory")
     libraries = load_libraries(suite)
     paths = sorted(tests_dir.rglob("*.sv"), key=lambda p: p.relative_to(tests_dir).as_posix())
-    return [make_test(suite, path, libraries) for path in paths]
+    return [make_test(suite, path, libraries, default_timeout) for path in paths]
 
 
 def selection(types=None, tags=(), chapters=(), match=None, shard=None):
@@ -450,8 +450,8 @@ def resolve_suite(args):
     }
 
 
-def selected_tests(suite, sel):
-    tests = discover(suite)
+def selected_tests(suite, sel, default_timeout=DEFAULT_TIMEOUT):
+    tests = discover(suite, default_timeout)
     picked, counts = select(tests, sel)
     lacking = sorted({tag for test in tests if test["missing"] and wants_type(test, sel) for tag in test["missing"]})
     message = f"selected {len(picked)} of {len(tests)} tests"
@@ -1233,7 +1233,7 @@ def cmd_run(args):
     started = time.monotonic()
     suite, suite_record = resolve_suite(args)
     sel = selection_of(args)
-    picked, counts = selected_tests(suite, sel)
+    picked, counts = selected_tests(suite, sel, args.timeout)
     simulator = make_simulator(args)
     check_simulator(simulator)
     version = reported_version(simulator)
