@@ -56,8 +56,9 @@ project's working practice, not as legal advice.
 
 - Rust stable; `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test`
   green.
-- A new dependency must be permissively licensed (MIT, Apache-2.0, BSD,
-  ISC, Zlib, Unicode-3.0) and come from crates.io.
+- A new dependency must be permissively licensed (MIT, Apache-2.0,
+  BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, Unlicense; the list
+  `deny.toml` enforces) and come from crates.io.
 - A performance claim in the README or docs names the design, the
   hardware, the thread count, the reference version and the command that
   reproduces it.

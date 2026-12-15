@@ -10,10 +10,12 @@ on:
 permissions:
   contents: read
 
-# A new push to the same pull request or branch supersedes the run in flight.
+# A new push to a pull request supersedes the run in flight. A push to main
+# never cancels a started run: every main commit is distinct work and keeps its
+# own verdict.
 concurrency:
   group: licence-gate-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   licence-gate:
