@@ -460,7 +460,7 @@ const CHECKS: &[(&str, usize, bool)] = &[
     ("$removal", 3, false),
     ("$recrem", 4, true),
     ("$skew", 3, false),
-    ("$timeskew", 4, false),
+    ("$timeskew", 3, false),
     ("$fullskew", 4, false),
     ("$width", 3, false),
     ("$period", 2, false),
@@ -746,6 +746,59 @@ fn count_keyword(text: &str, kw: &str) -> usize {
     keyword_positions(text, kw).len()
 }
 
+/// Whether the text after a gate keyword has the shape of a gate instantiation
+/// (`[strength] [#delay] [name[range]] (`), as opposed to the `or` separator in
+/// an event control (`@(a or b)`), which shares the keyword (§9.7.5 vs §7.1).
+fn gate_instance_follows(b: &[u8], from: usize) -> bool {
+    let at = |i: usize| b.get(i).copied();
+    let mut i = skip_ws(b, from);
+    if at(i) == Some(b'(') {
+        let Some(close) = close_paren(b, i + 1) else {
+            return false;
+        };
+        let j = skip_ws(b, close + 1);
+        if matches!(at(j), Some(b';') | Some(b',')) {
+            return true;
+        }
+        i = j;
+    }
+    if at(i) == Some(b'#') {
+        i = skip_ws(b, i + 1);
+        if at(i) == Some(b'(') {
+            let Some(close) = close_paren(b, i + 1) else {
+                return false;
+            };
+            i = skip_ws(b, close + 1);
+        } else {
+            while i < b.len() && (is_ident_char(b[i]) || b[i] == b'.') {
+                i += 1;
+            }
+            i = skip_ws(b, i);
+        }
+    }
+    if at(i).is_some_and(|c| c.is_ascii_alphabetic() || c == b'_' || c == b'\\') {
+        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'[' && b[i] != b'(' {
+            i += 1;
+        }
+        i = skip_ws(b, i);
+        if at(i) == Some(b'[') {
+            match b[i..].iter().position(|&c| c == b']') {
+                Some(r) => i = skip_ws(b, i + r + 1),
+                None => return false,
+            }
+        }
+    }
+    at(i) == Some(b'(')
+}
+
+fn count_gate_instances(text: &str, kw: &str) -> usize {
+    let b = text.as_bytes();
+    keyword_positions(text, kw)
+        .into_iter()
+        .filter(|&p| gate_instance_follows(b, p + kw.len()))
+        .count()
+}
+
 fn count_followed_by(text: &str, kws: &[&str], ch: u8) -> usize {
     let b = text.as_bytes();
     let mut n = 0;
@@ -1027,8 +1080,8 @@ pub fn scan_verilog(src: &str, census: &mut Census) {
                 notifiers += 1;
             }
             if *has_delayed
-                && args.len() > 7
-                && (!args[6].trim().is_empty() || !args[7].trim().is_empty())
+                && args.len() > 8
+                && (!args[7].trim().is_empty() || !args[8].trim().is_empty())
             {
                 delayed += 1;
             }
@@ -1051,7 +1104,7 @@ pub fn scan_verilog(src: &str, census: &mut Census) {
 
     census.hit(
         "v.gate",
-        GATES.iter().map(|g| count_keyword(&text, g)).sum(),
+        GATES.iter().map(|g| count_gate_instances(&text, g)).sum(),
     );
     census.hit("v.gate_delay", count_followed_by(&text, GATES, b'#'));
     census.hit(
@@ -1329,6 +1382,29 @@ endprimitive
     fn strip_comments_keeps_strings_and_lines() {
         let out = strip_comments("a // x => y\nb /* p\n q */ c \"s // t\" d");
         assert_eq!(out, "a          \nb     \n      c \"s // t\" d");
+    }
+
+    #[test]
+    fn or_in_event_control_is_not_a_gate() {
+        let src = "module m (input clk, d, rst, output reg q);\n  always @(posedge clk or negedge rst) q <= d;\n  always @(a or b[3] or (c)) q <= d;\nendmodule";
+        assert_eq!(census_of(src, Kind::Verilog).get("v.gate"), 0);
+        let gates = "or g1 (y, a, b); or (y, a, b); and #3 (strong0, weak1) x[1:0] (y, a, b); nor (strong0, weak1) #2 (y, a, b);";
+        assert_eq!(census_of(gates, Kind::Verilog).get("v.gate"), 4);
+    }
+
+    #[test]
+    fn timing_check_arguments_use_the_standard_positions() {
+        let v = |s: &str, id: &str| census_of(s, Kind::Verilog).get(id);
+        // delayed data only: argument 8
+        let d = "module m; specify $setuphold (posedge clk, posedge d, 1, 1, notif,,,, delayed_d); endspecify endmodule";
+        assert_eq!(v(d, "v.delayed_sig"), 1);
+        assert_eq!(v(d, "v.notifier"), 1);
+        // timecheck_cond only: no delayed signal
+        let c = "module m; specify $setuphold (posedge clk, posedge d, 1, 1, notif,, en, ); endspecify endmodule";
+        assert_eq!(v(c, "v.delayed_sig"), 0);
+        // $timeskew has one limit, so its notifier is argument 3
+        let t = "module m; specify $timeskew (posedge clk, posedge d, 1, notif); endspecify endmodule";
+        assert_eq!(v(t, "v.notifier"), 1);
     }
 
     #[test]

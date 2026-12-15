@@ -227,8 +227,11 @@ entries listed under Liberty in the census.
 Counts are occurrences, with the number of files containing each construct
 in parentheses. Verilog counts are lexical: a construct is counted when its
 keyword or operator appears outside comments, after no preprocessing, so a
-block guarded by `ifdef FUNCTIONAL` counts. The Liberty rows count one
-typical corner per library. Liberty keyword rows (`related_pin`, `when`,
+block guarded by `ifdef FUNCTIONAL` counts.
+Gate primitives are counted only where the keyword is followed by an
+instantiation (optional strength, delay and instance name, then `(`), so the
+`or` of an event control is not counted. The Liberty rows count one typical
+corner per library. Liberty keyword rows (`related_pin`, `when`,
 `three_state`) are whole-file counts: Liberty also uses `related_pin` and
 `when` in `internal_power()` and `leakage_power()` groups, so these rows
 are upper bounds on the `timing()` arc counts, not the counts themselves.
@@ -302,7 +305,7 @@ the pinned revisions.
 | `edge [ ]` edge-control specifiers | 1364-2001 §15.4 | 0 | 0 | 0 | 0 |
 | delayed reference or data arguments | 1364-2001 §15.8 | 150 (33 files) | 0 | 0 | 69 (1 file) |
 | **Gate, switch, net and UDP constructs (IEEE 1364-2001 clauses 3, 6, 7, 8)** | | | | | |
-| logic gate primitives (`and` ... `notif1`) | 1364-2001 §7.2-7.4 | 1693 (613 files) | 10267 (648 files) | 10267 (648 files) | 240 (1 file) |
+| logic gate primitives (`and` ... `notif1`) | 1364-2001 §7.2-7.4 | 1693 (613 files) | 10267 (648 files) | 10267 (648 files) | 238 (1 file) |
 | gate primitives with a `#` delay | 1364-2001 §7.1.3, 7.14 | 0 | 0 | 0 | 0 |
 | MOS, CMOS and bidirectional switch primitives | 1364-2001 §7.5-7.7 | 0 | 0 | 0 | 0 |
 | `pullup` / `pulldown` sources | 1364-2001 §7.8 | 9 (5 files) | 0 | 0 | 0 |
