@@ -57,12 +57,58 @@ operator runs.
 
 ## Net resolution
 
-[`strength::resolve`] resolves the drivers of a net bit by bit: the strongest
-0 side against the strongest 1 side, the higher strength wins, equal
-strengths give `x`, and nothing driving gives `z` (IEEE 1364-2005 §7.10). A
-[`Drive`] carries one strength per side so a driver can pull harder in one
-direction than the other, and an `x` from such a driver is what the standard
-calls an ambiguous strength (§7.10.4).
+[`strength::resolve`] resolves the drivers of a net bit by bit (IEEE
+1364-2005 §7.10). A [`Drive`] carries one strength per side, so a driver can
+pull harder in one direction than the other: its 0 side strength applies while
+it drives `0` or `x`, its 1 side while it drives `1` or `x`, and `z` drives
+nothing. Decided drivers follow §7.10.2 and §7.10.3: the strongest 0 side
+against the strongest 1 side, the higher strength wins, equal strengths give
+`x`, and nothing driving gives `z`.
+
+### Ambiguous strengths (§7.10.4)
+
+An `x` from a driver whose two side strengths differ has an *ambiguous
+strength*: `(strong1, weak0) w = 1'bx` is a strong `1` or a weak `0`, and the
+standard makes its strength a range of levels rather than one. The reading
+this crate follows is paraphrased from §7.10.3, strength reduction in the
+presence of multiple drivers, and §7.10.4, ambiguous strengths:
+
+1. Such a driver stands for two possibilities: a `0` at its 0 side strength
+   and a `1` at its 1 side strength (§7.10.2 gives an `x` one strength per
+   side). A side at `highz` drives nothing, so `(highz1, weak0)` driving `x`
+   is a weak `0` or `z`.
+2. The net is resolved for every choice of one possibility per driver with
+   the decided rule (§7.10.3), and takes a value only when every choice gives
+   the same one; otherwise it is `x`.
+3. The strength of the result is the range of levels those resolutions land
+   on (§7.10.4): one level unless an ambiguous driver took part. The `%v`
+   strength format of the display tasks (§17.1.1) prints such a range as two
+   digits in place of the keyword.
+
+So `(strong1, weak0)` driving `x`, which alone is `36X`, resolves to:
+
+| other driver | net | why |
+|---|---|---|
+| `pull0` | `x`, `56X` | the weak `0` loses to pull `0` and the strong `1` wins: `0` or `1` |
+| `pull1` | `1`, `651` | pull `1` or strong `1`, a `1` either way |
+| `weak0` | `x`, `36X` | the weak `0` ties: `x` at weak, or a strong `1` |
+| `strong0` | `x`, `StX` | the strong `1` conflicts at strong |
+| `strong1` | `1`, `St1` | strong `1` whatever the `x` is |
+
+Icarus Verilog 13.0 prints exactly these five for `%v`. Taking the strongest
+side alone, the rule this crate had before issue #49, resolves the first and
+third rows to `1`.
+
+**Is a range required?** For the strength, yes: `651` is a `1` at pull *or*
+strong, and no single level says so. [`Resolved`] therefore carries the
+weakest and the strongest level of every bit. For the value, no: a driver's
+`x` is exactly its two sides, so a [`Drive`] with one strength per side
+describes every driver a continuous assignment or a gate of fixed strength can
+produce, and the value follows from the strongest decided pull of each value
+and the strongest side of each `x` on the net. What the model does not yet
+represent is a driver whose own strength is already a range, the output of a
+gate fed by an ambiguous signal, which §7.10.4 makes ambiguous in turn; no
+such output is handed to a net resolution yet, and that is left as a gap.
 
 ## Measured throughput
 
@@ -109,15 +155,48 @@ the expression set that `tests/differential.rs` generates:
 - 1500 four-state expressions against Icarus Verilog: 0 mismatches.
 - 1464 two-state expressions against both references: 0 mismatches, and the
   two references agreed with each other on every case.
-- 400 strength-resolution cases against Icarus Verilog: 0 mismatches.
+- 9216 strength-resolution bits against Icarus Verilog, 0 mismatches: every
+  pair of continuous-assignment drivers, 24 `(strength1, strength0)` pairs by
+  four values each, with nothing skipped. 3440 of the bits have a driver with
+  an ambiguous strength and 5120 a driver that drives nothing (its value is
+  `z` or falls on a `highz` side). A drive with both sides `highz` cannot be
+  written as an assignment strength; the bit-at-a-time model of
+  `tests/property.rs` covers it, with the charge strengths.
+- 56 strength-resolution cases against Verilator, 0 mismatches: the pairs
+  whose sides are equal and whose values are decided, which is all a
+  two-state simulator can check of strength (below).
 
-Recorded disagreements with Icarus Verilog, kept out of the comparison:
+Recorded disagreements with the references, kept out of the comparison:
 
-- Ambiguous strengths. A driver whose value is `x` under two different side
-  strengths (IEEE 1364-2005 §7.10.4) resolves differently: this crate takes
-  the strongest side, Icarus Verilog often gives `x` instead. 6427 generated
-  combinations were skipped for this reason; the standard's rule for the
-  ambiguous case needs a reading of its own before the crate follows either.
+- Icarus Verilog resolves three or more drivers with ambiguous strengths in
+  the order the assignments are written, so it is an oracle for two drivers
+  only. With these three drivers on one wire, Icarus Verilog 13.0 prints
+  `751`, a `1`, as written and `57X`, an `x`, once the third line is moved
+  between the first two:
+
+  ```verilog
+  assign (supply1, weak0) w = 1'bx;  // weak 0, or supply 1
+  assign (pull1, pull0)   w = 1'b1;  // pull 1
+  assign (highz1, pull0)  w = 1'b0;  // pull 0
+  ```
+
+  Drivers of a net resolve together, in no order (§7.10.3), and the net can
+  be `x` at pull: a weak `0` from the first with the pull `0` of the third
+  ties the pull `1` of the second. This crate gives `x`, from pull to supply.
+  Icarus Verilog's `%v` strengths agree with this crate for every two-driver
+  combination whose value is decided (a sweep of all 9216 combinations the
+  test generates found none that differ). They differ only on an `x` result:
+  `StX` for `(strong1, weak0)` with `(weak1, strong0)` both driving `x`,
+  where a weak `x` is also possible (`36X` here).
+- Verilator 5.050 does not model ambiguous strengths. It accepts a drive
+  strength whose two sides are equal and resolves decided values by strength,
+  strongest first; it also accepts an unequal pair such as `(strong1, weak0)`
+  on a net with two drivers when the values are decided, but rejects it when
+  a driver's value is `x` (`Unable to resolve unequal strength specifier`),
+  rejects every `highz` strength, and being two-state gives `1` where the
+  standard gives `x` on a tie. The Verilator case set is kept to equal-sided
+  drives. So the ambiguous strengths are checked against
+  Icarus Verilog alone.
 - Unsigned all-ones base with a negative exponent. `8'hFF ** -3` evaluated
   at the base width: this crate and Verilator 5.050 give `00000000`, Icarus
   Verilog 13.0 gives `11111111` (and `0` when the same operands are assigned
