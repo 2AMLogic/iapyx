@@ -535,7 +535,10 @@ impl<'a> Engine<'a> {
                 }
             }
             b'/' if scan::comment_len(rest).is_some() => {
-                let (length, _) = scan::comment_len(rest).expect("a comment");
+                let (length, terminated) = scan::comment_len(rest).expect("a comment");
+                if !terminated {
+                    self.error(origin, "a block comment that starts here is never closed");
+                }
                 let lines = scan::count_newlines(&rest[..length]);
                 self.stack.last_mut().expect("a level").pos = start + length;
                 self.emit_newlines(lines, origin);

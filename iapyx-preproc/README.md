@@ -39,10 +39,9 @@ b */ module m; endmodule
 is a timescale followed by a module. A block comment that never closes on a
 directive's line is the error `a block comment that starts here is never
 closed`, where the comment starts. The text of a `` `define `` reads a block
-comment whole, whatever lines it spans, as Verilator does.
-In conditional text that is skipped, a comment that never closes on a
-nested directive's line is reported the same way; one in skipped plain text
-is not.
+comment whole, whatever lines it spans, as Verilator does. In conditional
+text that is skipped a comment is still a comment: one that never closes, on
+a nested directive's line or in the skipped text, is reported the same way.
 
 Macros follow §19.3.1 and the `define` clause of IEEE 1800: a formal
 argument is substituted where it stands as a whole word, in ordinary text
@@ -112,11 +111,11 @@ came from.
 `tests/preprocess.rs` runs every directive on in-memory sources and checks
 the map and the diagnostics. `tests/differential.rs` preprocesses twenty-two
 programs this crate, `iverilog -E` and `verilator -E` all accept, and
-compares the token sequences; four more, each with a block comment on a
-directive line that never closes, both references refuse to compile, and
-this crate reports each one. Run on 2026-12-15 against Icarus Verilog 13.0
-(stable) and Verilator 5.054: every program matches both references except
-where recorded below.
+compares the token sequences; five more, each with a block comment that
+never closes, on a directive line or in skipped conditional text, both
+references refuse to compile, and this crate reports each one. Run on
+2026-12-15 against Icarus Verilog 13.0 (stable) and Verilator 5.054: every
+program matches both references except where recorded below.
 
 The conformance suite's tests tagged `preprocessing` (100 of them at the
 pinned revision) pass 100 for 100 through `iapyx-preproc`, where the same
@@ -169,6 +168,13 @@ Recorded disagreements with the references:
   until a module is missing, Verilator and this crate report an error. For
   such a program `iverilog -E` alone succeeds, so the differential test has
   both references compile it instead.
+- A block comment that never closes in conditional text that is skipped, so
+  that the group's `` `endif `` falls inside it: all three refuse the
+  program, and each names something else. Icarus Verilog reports the group's
+  missing `` `endif ``, at the `` `ifdef ``; Verilator reports the comment
+  and the `` `ifdef `` left open, both at the end of the file; this crate
+  reports the comment where it starts, as for a directive line, and the
+  missing `` `endif `` as a warning.
 - Icarus Verilog does not read `` `` `` as a paste outside its own narrow
   cases (`` `W``_x `` becomes `` 8"" ``) and does not accept `` `include
   <file> ``; Verilator and this crate do.
