@@ -344,8 +344,9 @@ active region of the next round. Icarus resumes them in the order the
 updates ran, which is the order the non-blocking assignments were
 executed. Verilator resumes them in its compile-time order, which is
 not the order of the updates and can change with the contents of the
-processes: in this example it is the reverse of Icarus, and with the
-`s <= 1;` removed it is the same as Icarus.
+processes: in this example it is the reverse of Icarus, and it stays
+the reverse with the `s <= 1;` removed. Only with `s` removed from both
+processes is the order the same as Icarus (S15).
 
 ```verilog
 reg [3:0] q, r, s;
@@ -429,8 +430,8 @@ always @(r) $display("after r: q=%b", q);
 
 Observed, both: after the NBA round, `after q: r=0001` and
 `after r: q=0001` (Verilator prints two start-up lines with `0000`
-first, and in this example resumes the two processes in the other
-order, S12).
+first, and in this example resumes the two processes in the same
+order as Icarus).
 
 ### S16. Non-blocking assignment with event control — differs
 
@@ -516,10 +517,10 @@ always @(t) $display("woken by t: u=%b y=%b", u, y);
 initial begin b = 1; #1 a = 1; #1 $finish; end
 ```
 
-| | Output at t=1 |
+| | Output |
 |---|---|
-| Icarus | `woken by t: u=x y=x` |
-| Verilator | `woken by t: u=1 y=1` (after a start-up line `woken by t: u=0 y=0` at time zero, S23) |
+| Icarus | `woken by t: u=x y=x` at t=1 |
+| Verilator | `woken by t: u=1 y=1` at t=0 (the start-up line, S23), then `woken by t: u=0 y=0` at t=1 |
 
 Consequences in Icarus:
 
@@ -772,7 +773,7 @@ references handle the three forms differently.
 |---|---|---|
 | `always #0 clk = ~clk;`, `always clk = #0 ~clk;` | Rejected at compile time: an `always` process whose only delays are zero is reported before simulation starts. | Runs and aborts with a fatal error after 10000 passes through the inactive region. |
 | `always begin @(a) b = ~b; end` with `always @(b) a = ~a;` | Neither process ever runs: nothing starts the cycle (S8). | The start-up trigger (S23) starts the cycle; aborts with a fatal error after 10000 passes through the NBA region. |
-| `assign y = ~y;`, `always_comb y = ~y;` | Terminates normally. The first form stabilises because `x` is a fixed point of `~`; in the second the process's own change does not re-trigger it (S8). | Terminates normally in these probes. |
+| `assign y = ~y;`, `always_comb y = ~y;` | Terminates normally. The first form leaves `y` at `z`; in the second the process's own change does not re-trigger it (S8) and `y` settles at `x`. | Aborts with a fatal error after 10000 passes through the settle region, for both forms, before any time step runs. |
 
 Verilator's limit is `--converge-limit` (default 10000), applied to each
 of its region loops; the error names the region that failed. A process
