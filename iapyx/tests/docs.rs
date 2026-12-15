@@ -15,15 +15,17 @@ use std::path::{Component, Path, PathBuf};
 
 const README: &str = "README.md";
 const CONTRIBUTING: &str = "CONTRIBUTING.md";
+const CHANGELOG: &str = "CHANGELOG.md";
 const CLAUDE: &str = "CLAUDE.md";
 const CARGO_MANIFEST: &str = "Cargo.toml";
 const ARCHITECTURE: &str = "docs/architecture.md";
 const BENCHMARKS: &str = "docs/benchmarks.md";
 const SOURCES: &str = "docs/sources.md";
 const SKELETON: [&str; 3] = [ARCHITECTURE, BENCHMARKS, SOURCES];
-const LINKED_DOCS: [&str; 6] = [
+const LINKED_DOCS: [&str; 7] = [
     README,
     CONTRIBUTING,
+    CHANGELOG,
     ARCHITECTURE,
     BENCHMARKS,
     SOURCES,
@@ -494,6 +496,61 @@ fn licence_boundary_problems(md: &str) -> Vec<String> {
     }
 }
 
+/// A version is `X.Y.Z`, optionally followed by a pre-release or build part.
+fn is_version(text: &str) -> bool {
+    let core = text
+        .split(['-', '+'])
+        .next()
+        .unwrap_or_default()
+        .split('.')
+        .map(str::parse::<u32>)
+        .collect::<Vec<_>>();
+    core.len() == 3 && core.iter().all(|part| part.is_ok())
+}
+
+/// Entries the changelog format does not allow (CONTRIBUTING.md, "Releases"):
+/// `## [Unreleased]` must come first and every other entry must be
+/// `## [X.Y.Z] - YYYY-MM-DD`, with or without a link after the bracket.
+fn changelog_problems(md: &str) -> Vec<String> {
+    let headings: Vec<&str> = unfenced(md)
+        .into_iter()
+        .filter(|line| line.starts_with("## ["))
+        .collect();
+    let mut problems = Vec::new();
+    match headings.first() {
+        Some(heading) if heading.starts_with("## [Unreleased") => {}
+        Some(_) => problems.push("the first entry is not `## [Unreleased]`".to_string()),
+        None => problems.push("no `## [` entry heading".to_string()),
+    }
+    for heading in headings
+        .iter()
+        .filter(|heading| !heading.starts_with("## [Unreleased"))
+    {
+        let Some((entry, rest)) = heading[4..].split_once(']') else {
+            problems.push(format!("{heading}: the bracket never closes"));
+            continue;
+        };
+        if !is_version(entry) {
+            problems.push(format!("{heading}: the entry is not X.Y.Z"));
+        }
+        let rest = match rest.trim_start().strip_prefix('(') {
+            Some(link) => link.split_once(')').map_or("", |(_, after)| after),
+            None => rest,
+        };
+        if !rest
+            .trim()
+            .strip_prefix('-')
+            .map(str::trim)
+            .is_some_and(is_date)
+        {
+            problems.push(format!(
+                "{heading}: a released entry is `## [X.Y.Z] - YYYY-MM-DD`"
+            ));
+        }
+    }
+    problems
+}
+
 #[test]
 fn the_skeleton_documents_exist_and_the_readme_links_to_them() {
     let linked = link_targets(&read(README));
@@ -579,6 +636,12 @@ fn every_stage_names_a_listed_crate() {
 #[test]
 fn every_result_carries_every_listed_field() {
     let problems = results_problems(&read(BENCHMARKS));
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn the_changelog_opens_with_unreleased_and_dates_every_release() {
+    let problems = changelog_problems(&read(CHANGELOG));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
@@ -704,6 +767,42 @@ fn a_result_with_an_empty_field_is_reported() {
     assert_eq!(
         results_problems(md),
         ["result row 1 (A core): Hardware is empty"]
+    );
+}
+
+#[test]
+fn a_changelog_entry_out_of_form_is_reported() {
+    let md = "\
+# Changelog
+
+## [0.1.0] - 2026-12-15
+
+## [Unreleased]
+
+## [next] - 2026-12-15
+
+## [0.0.1]
+
+## [0.0.2](https://example.invalid/compare) - 2026-13-40
+
+## [0.0.3 - never closed
+
+## [0.0.4-rc.1](https://example.invalid/compare) - 2026-02-28
+";
+    assert_eq!(
+        changelog_problems(md),
+        [
+            "the first entry is not `## [Unreleased]`",
+            "## [next] - 2026-12-15: the entry is not X.Y.Z",
+            "## [0.0.1]: a released entry is `## [X.Y.Z] - YYYY-MM-DD`",
+            "## [0.0.2](https://example.invalid/compare) - 2026-13-40: a released entry is `## [X.Y.Z] - YYYY-MM-DD`",
+            "## [0.0.3 - never closed: the bracket never closes",
+        ]
+    );
+    assert!(changelog_problems("# Changelog\n\n## [Unreleased]\n").is_empty());
+    assert_eq!(
+        changelog_problems("# Changelog\n"),
+        ["no `## [` entry heading"]
     );
 }
 
