@@ -956,10 +956,18 @@ fn strength_resolution_matches_icarus_verilog() {
 /// rejects every `highz` strength, and gives `1` where the standard gives `x`
 /// on a tie. This case set is kept to decided pairs with equal sides, and the
 /// ambiguous strengths are checked against Icarus alone.
+///
+/// 5.054 is the version `tools/oracle/pins.toml` pins. A run under
+/// `IAPYX_REQUIRE_ORACLES` fails unless the Verilator on `PATH` reports it;
+/// without the variable the run takes whatever Verilator is there and only
+/// prints its version, so only a required run measures the build described
+/// here.
 #[test]
 fn strength_resolution_matches_verilator() {
-    if find_tool("verilator").is_none() {
-        eprintln!("SKIP: verilator is not on PATH");
+    if !have_reference(
+        "verilator",
+        "the decided strength cases are compared with Verilator",
+    ) {
         return;
     }
     const LEVELS: [Strength; 4] = [
