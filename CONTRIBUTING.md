@@ -60,8 +60,8 @@ project's working practice, not as legal advice.
 
 ## Everything else
 
-- Rust stable; `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test`
-  green.
+- Rust stable, pinned by `rust-toolchain.toml`; the CI commands below are
+  green before you open a pull request.
 - A new dependency must be permissively licensed (MIT, Apache-2.0, BSD,
   ISC, Zlib, Unicode-3.0) and come from crates.io.
 - A performance claim in the README or docs names the design, the
@@ -69,3 +69,20 @@ project's working practice, not as legal advice.
   reproduces it. The protocol is in [`docs/benchmarks.md`](docs/benchmarks.md).
 - A language feature lands with its conformance tests and a differential
   test against the references.
+
+## Continuous integration
+
+[CI](.github/workflows/ci.yml) runs on every pull request and on every push
+to `main`, on Linux x86-64 (`ubuntu-24.04`) and arm64 (`ubuntu-24.04-arm`),
+with the toolchain `rust-toolchain.toml` pins:
+
+- `cargo fmt --all --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace`
+
+A newer push to an open pull request cancels the run it supersedes. Every
+linter and scanner excludes the vendored tool trees `.loom/`, `.claude/`,
+`.codex/` and `.agents/`: they are outside the Cargo workspace
+(`workspace.exclude` in `Cargo.toml`), and a new check skips them too.
+`iapyx/tests/ci_workflow.rs` pins this contract and runs as part of
+`cargo test --workspace`.
