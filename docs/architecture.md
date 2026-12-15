@@ -11,8 +11,10 @@ below says so.
 
 ## Crate layout
 
-One Cargo workspace at the repository root. A crate is named `iapyx` or
-`iapyx-<stage>`.
+One Cargo workspace at the repository root. A crate that takes part in a
+run is named `iapyx` or `iapyx-<stage>`; a tool that supports the work
+without taking part in a run lives under `tools/`. The table lists every
+workspace member as `Cargo.toml` names it.
 
 | Crate | Stage | Status | What it does |
 |---|---|---|---|
