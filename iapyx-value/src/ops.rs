@@ -579,7 +579,7 @@ impl Vec4 {
         let width = eval;
         // The exponent is self-determined and keeps its own width, so every
         // one of its bits takes part, not only those below the base width.
-        let exp_bits = eval.max(exp.width());
+        let exp_bits = exp.width();
         let base = self.resized(eval, sign);
         // The exponent is self-determined: it keeps its own width.
         let e = exp.clone();

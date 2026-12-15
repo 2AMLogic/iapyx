@@ -701,7 +701,8 @@ fn two_state_expressions_match_both_references() {
 /// ambiguous strength (IEEE 1364-2005 §7.10.4). Icarus resolves those to `x`
 /// where this crate's strongest-side rule resolves to `0` or `1`, so those
 /// combinations are counted and left out of the comparison; see
-/// `docs/values.md` for the recorded disagreement.
+/// the "Differential record" section of `iapyx-value/README.md` for the
+/// recorded disagreement.
 #[test]
 fn strength_resolution_matches_icarus_verilog() {
     if find_tool("iverilog").is_none() {

@@ -76,7 +76,9 @@ impl Vec2 {
             width,
             words: alloc::vec![0u64; lanes].into_boxed_slice(),
         };
-        v.words.copy_from_slice(&words[..words.len().min(lanes)]);
+        for (dst, src) in v.words.iter_mut().zip(words) {
+            *dst = *src;
+        }
         v.canonicalize();
         v
     }
@@ -158,6 +160,16 @@ impl Vec2 {
         Some(lo | hi << 64)
     }
 
+    /// The value as a `u128` when its high lanes are zero, whatever the width.
+    fn known_value(&self) -> Option<u128> {
+        if self.words.iter().skip(2).any(|&w| w != 0) {
+            return None;
+        }
+        let lo = self.words.first().copied().unwrap_or(0) as u128;
+        let hi = self.words.get(1).copied().unwrap_or(0) as u128;
+        Some(lo | hi << 64)
+    }
+
     #[must_use]
     pub fn is_zero(&self) -> bool {
         limbs::is_zero(&self.words)
@@ -190,7 +202,8 @@ impl Vec2 {
         let mut words = vec![0u64; lanes];
         let n = self.lanes().min(lanes);
         words[..n].copy_from_slice(&self.words[..n]);
-        if width > self.width && sign == Sign::Signed && self.bit(self.width - 1) {
+        if width > self.width && sign == Sign::Signed && self.width > 0 && self.bit(self.width - 1)
+        {
             if !self.width.is_multiple_of(64) {
                 words[n - 1] |= !tail_mask(self.width);
             }
@@ -352,7 +365,7 @@ impl Vec2 {
         }
         let mut result = one;
         // The exponent keeps its own width: every one of its bits takes part.
-        for i in (0..width.max(e.width())).rev() {
+        for i in (0..e.width()).rev() {
             let mut t = vec![0u64; lanes];
             limbs::mul(&result.words, &result.words, &mut t);
             result = Vec2::from_words(width, t);
@@ -523,7 +536,7 @@ impl Vec2 {
     #[must_use]
     pub fn part_select_indexed(&self, base: &Vec2, sign: Sign, len: u32, ascending: bool) -> Vec2 {
         if sign == Sign::Signed && base.width() > 0 && base.bit(base.width() - 1) {
-            let k = base.neg(base.width(), Sign::Unsigned).to_u128();
+            let k = base.neg(base.width(), Sign::Unsigned).known_value();
             return match k {
                 Some(k) if ascending && k < len as u128 => {
                     let k = k as u32;
@@ -533,7 +546,7 @@ impl Vec2 {
                 _ => Vec2::zero(len),
             };
         }
-        let Some(b) = base.to_u128() else {
+        let Some(b) = base.known_value() else {
             return Vec2::zero(len);
         };
         if !ascending && b + 1 < len as u128 {

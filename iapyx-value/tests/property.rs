@@ -2,6 +2,7 @@
 
 use iapyx_value::reference::Ref;
 use iapyx_value::strength::{resolve, Drive, Driver, Strength};
+use iapyx_value::vec2::bit_of;
 use iapyx_value::{Bit, Sign, Vec2, Vec4};
 use proptest::prelude::*;
 use std::string::ToString;
@@ -204,6 +205,65 @@ proptest! {
         assert_same(a2.shr_arithmetic(&amt2, w, s).to_vec4(), from(&ra.shr_arithmetic(&amt, w, s)), ">>> 2-state")?;
         assert_same(a2.resized(w + 5, s).to_vec4(), from(&ra.resized(w + 5, s)), "resize 2-state")?;
     }
+
+    #[test]
+    fn two_state_remaining_operators_match_four_state(
+        a in known_vector(200), b in known_vector(200), e in known_vector(9),
+        s in sign(), es in sign(), extra in 0..70u32, count in 1..4u32,
+        len in 1..40u32, asc in any::<bool>(),
+    ) {
+        let (ra, rb, re) = (of(&a), of(&b), of(&e));
+        let two = |v: &Vec4| Vec2::from_vec4(v).unwrap();
+        let (a2, b2, e2) = (two(&ra), two(&rb), two(&re));
+        let w = ra.width().max(rb.width()) + extra;
+        assert_same(a2.or(&b2, w, s).to_vec4(), from(&ra.or(&rb, w, s)), "| 2-state")?;
+        assert_same(a2.not(w, s).to_vec4(), from(&ra.not(w, s)), "~ 2-state")?;
+        assert_same(a2.neg(w, s).to_vec4(), from(&ra.neg(w, s)), "neg 2-state")?;
+        assert_same(a2.shr(&e2, w).to_vec4(), from(&ra.shr(&re, w, Sign::Unsigned)), ">> 2-state")?;
+        assert_bit(bit_of(a2.reduce_and()), ra.reduce_and(), "&a 2-state")?;
+        assert_bit(bit_of(a2.reduce_or()), ra.reduce_or(), "|a 2-state")?;
+        assert_bit(bit_of(a2.reduce_xor()), ra.reduce_xor(), "^a 2-state")?;
+        assert_bit(bit_of(a2.equals(&b2)), ra.eq(&rb, Sign::Unsigned), "== 2-state")?;
+        assert_bit(bit_of(a2.le(&b2, s)), ra.le(&rb, s), "<= 2-state")?;
+        assert_bit(bit_of(a2.gt(&b2, s)), ra.gt(&rb, s), "> 2-state")?;
+        assert_bit(bit_of(a2.ge(&b2, s)), ra.ge(&rb, s), ">= 2-state")?;
+        assert_same(Vec2::concat(&[&a2, &b2]).to_vec4(), from(&Vec4::concat(&[&ra, &rb])), "{,} 2-state")?;
+        assert_same(a2.replicate(count).to_vec4(), from(&ra.replicate(count)), "{n{}} 2-state")?;
+        let msb = ra.width() - 1;
+        let lsb = msb / 2;
+        assert_same(a2.part_select(msb, lsb).unwrap().to_vec4(), from(&ra.part_select(msb, lsb).unwrap()), "[:] 2-state")?;
+        // Positions outside the vector read `x` in four-state and `0` in
+        // two-state, so compare only when the four-state answer is known.
+        let wide = Vec4::from_u64(200, 5);
+        for (b2, b4) in [(&e2, &re), (&two(&wide), &wide)] {
+            let want = ra.part_select_indexed(b4, es, len, asc);
+            if want.is_two_state() {
+                assert_same(a2.part_select_indexed(b2, es, len, asc).to_vec4(), from(&want), "[+:] 2-state")?;
+            }
+        }
+        let pw = w.max(70);
+        let got = a2.pow(&e2, pw, s, es).map(|v| v.to_vec4());
+        let want = ra.pow(&re, pw, s, es);
+        match got {
+            Some(v) => assert_same(v, from(&want), "** 2-state")?,
+            None => prop_assert!(!want.is_two_state(), "** 2-state: None only for x"),
+        }
+    }
+}
+
+#[test]
+fn two_state_short_lane_slices_zero_extend() {
+    assert_eq!(Vec2::from_u64(128, 5).to_u128(), Some(5));
+    assert_eq!(Vec2::from_planes(200, &[1, 2]).plane(), &[1, 2, 0, 0]);
+    assert_eq!(Vec2::from_u128(150, 7).plane(), &[7, 0, 0]);
+    let base = Vec2::from_u64(64, 3).resized(128, Sign::Unsigned);
+    let p = base.pow(&Vec2::from_u64(8, 5), 128, Sign::Unsigned, Sign::Unsigned);
+    assert_eq!(p.unwrap().to_u128(), Some(243));
+}
+
+#[test]
+fn two_state_signed_resize_from_zero_width() {
+    assert_eq!(Vec2::zero(0).resized(8, Sign::Signed), Vec2::zero(8));
 }
 
 fn resolve_bit_by_bit(drivers: &[(Drive, &Ref)]) -> Ref {
