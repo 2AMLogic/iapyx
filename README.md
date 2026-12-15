@@ -4,9 +4,10 @@ A from-scratch, MIT-licensed Rust simulator for Verilog and SystemVerilog:
 four-state, event-accurate, compiled, and built to run a whole regression
 as one job. Named for the brother of Icarus who kept flying.
 
-**Status: nothing runs yet.** This repository holds the plan and the rules.
-No performance claim is made until one is measured and committed with its
-method.
+**Status: nothing simulates yet.** This repository holds the plan, the
+rules, and the first kernel building block: `iapyx-value`, the four-state
+value layer. No performance claim is made until one is measured and committed
+with its method.
 
 ## Why another simulator
 
