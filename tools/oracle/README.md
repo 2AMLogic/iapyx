@@ -125,7 +125,8 @@ requires `iverilog` and the fetched suite, so a missing one fails the step,
 and, as in the two tests above, an `iverilog` that reports another version
 than the pinned one fails it too; the test prints the version it finds, so
 a recorded run names it. `IAPYX_CONFORMANCE_IVERILOG` overrides the lookup
-of the binary that is measured, not of the one that is checked. Without
+of the binary that is measured, and the version check reads that same
+binary. Without
 the variable a missing `iverilog` or suite prints `skipped: ...` and the
 test passes. To run the value and preprocessor tests against the pinned
 builds:

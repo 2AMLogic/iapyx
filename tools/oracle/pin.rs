@@ -8,12 +8,13 @@
 //! every includer is a workspace member at the root of the workspace.
 
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::process::Command;
 
 /// The version `tools/oracle/pins.toml` pins for a simulator: the quoted
 /// `version` of its section, read as `tools/oracle/oracle` reads the file.
-fn pinned_version(name: &str) -> String {
+pub fn pinned_version(name: &str) -> String {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/oracle/pins.toml");
     let text = fs::read_to_string(path).unwrap_or_else(|error| panic!("{path}: {error}"));
     let mut section = "";
@@ -40,10 +41,24 @@ fn pinned_version(name: &str) -> String {
 /// reports the version `pins.toml` pins: the same token `tools/oracle/oracle`
 /// compares, so a required run never measures another build. Without the
 /// variable any version runs and its banner is only printed.
+#[allow(dead_code)] // the conformance test names its binary: `require_pin_of`
 pub fn require_pin(name: &str) {
+    require_pin_of(name, OsStr::new(name));
+}
+
+/// [`require_pin`] for the binary a test actually runs: `program` is what
+/// the test executes for the simulator `name`, a path or a name for `PATH`,
+/// so the version checked is the version measured.
+pub fn require_pin_of(name: &str, program: &OsStr) {
     if env::var_os("IAPYX_REQUIRE_ORACLES").is_none() {
         return;
     }
+    check_pin(name, program);
+}
+
+/// Fail unless `program` reports the version `pins.toml` pins for `name`,
+/// whether or not `IAPYX_REQUIRE_ORACLES` is set.
+pub fn check_pin(name: &str, program: &OsStr) {
     let flag = if name == "iverilog" {
         "-V"
     } else {
@@ -54,21 +69,22 @@ pub fn require_pin(name: &str) {
     } else {
         "Verilator "
     };
-    let stdout = Command::new(name)
+    let stdout = Command::new(program)
         .arg(flag)
         .output()
         .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
         .unwrap_or_default();
+    let shown = program.to_string_lossy();
     let Some(reported) = stdout
         .find(label)
         .and_then(|at| stdout[at + label.len()..].split_whitespace().next())
     else {
-        panic!("{name} {flag} prints no version banner: {stdout:?}")
+        panic!("{shown} {flag} prints no version banner: {stdout:?}")
     };
     let pinned = pinned_version(name);
     assert_eq!(
         reported, pinned,
-        "{name} on PATH reports {reported}; tools/oracle/pins.toml pins {pinned}. \
+        "{name} ({shown}) reports {reported}; tools/oracle/pins.toml pins {pinned}. \
          Put the pinned wrappers first on PATH (tools/oracle/README.md)"
     );
 }

@@ -23,8 +23,9 @@
 //! test instead, and the version the `iverilog` on `PATH` reports must
 //! then equal the one `tools/oracle/pins.toml` pins, by the check the two
 //! differential suites share: `tools/oracle/pin.rs`, included here with
-//! `#[path]` as they include it. `IAPYX_CONFORMANCE_IVERILOG` names
-//! another binary to measure; the version check reads the one on `PATH`.
+//! `#[path]` as they include it. The check runs the binary the test
+//! measures, the one `IAPYX_CONFORMANCE_IVERILOG` names or else the first
+//! `iverilog` on `PATH`.
 //! The files of [`MISREAD`] are the exception in the elaboration bucket:
 //! SystemVerilog that the oracle reads as Verilog-2005 and this parser
 //! rejects.
@@ -222,7 +223,7 @@ fn every_verilog_2005_test_of_the_suite_parses() {
         assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
         return;
     };
-    oracle_pin::require_pin("iverilog");
+    oracle_pin::require_pin_of("iverilog", iverilog.as_os_str());
     let version = Command::new(&iverilog)
         .arg("-V")
         .output()
@@ -374,4 +375,48 @@ fn every_verilog_2005_test_of_the_suite_parses() {
         silently,
         syntax.len()
     );
+}
+
+/// The pin check reads the binary it is given, not whichever `iverilog` is
+/// on `PATH`: the two directions of `IAPYX_CONFORMANCE_IVERILOG`.
+#[cfg(unix)]
+mod pin_of_the_selected_binary {
+    use super::oracle_pin;
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::panic::catch_unwind;
+    use std::path::PathBuf;
+
+    /// An executable that reports `version` the way `iverilog -V` does.
+    fn stub(tag: &str, version: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("pin-{tag}"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("iverilog");
+        let script = format!("#!/bin/sh\necho 'Icarus Verilog version {version} (stable)'\n");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_selected_binary_at_the_pinned_version_passes() {
+        let pinned = oracle_pin::pinned_version("iverilog");
+        let binary = stub("pinned", &pinned);
+        oracle_pin::check_pin("iverilog", binary.as_os_str());
+    }
+
+    #[test]
+    fn a_selected_binary_at_another_version_fails() {
+        let pinned = oracle_pin::pinned_version("iverilog");
+        let binary = stub("other", &format!("{pinned}.1"));
+        let result = catch_unwind(|| oracle_pin::check_pin("iverilog", binary.as_os_str()));
+        assert!(result.is_err(), "another version passed the pin check");
+    }
+
+    #[test]
+    fn a_selected_binary_that_prints_no_banner_fails() {
+        let result = catch_unwind(|| oracle_pin::check_pin("iverilog", OsStr::new("/bin/true")));
+        assert!(result.is_err(), "a binary without a banner passed");
+    }
 }
