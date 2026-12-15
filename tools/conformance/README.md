@@ -61,6 +61,10 @@ Every option below applies to `list` and `run` alike.
 | `--match REGEX` | Tests whose name matches. |
 | `--shard I/N` | The I-th of N equal parts of the selection, in path order, so a long run spreads over jobs. |
 
+A test with no `:type:` line is treated as `parsing` and `elaboration`, so
+it is not in the default `simulation` selection; `--type all`, `--type
+parsing` or `--type elaboration` selects it.
+
 Tests that need a library the suite archive does not carry are not run; the
 selection line on stderr says how many and which library. At the pinned
 revision that is the UVM library, which the suite keeps in a submodule: those
@@ -163,8 +167,8 @@ revision, so a committed baseline diffs cleanly.
 
 [`baselines/iverilog.json`](baselines/iverilog.json) and
 [`baselines/verilator.json`](baselines/verilator.json) are the summaries of
-the default selection against each pinned reference, produced from the
-repository root with:
+the default `simulation` selection (`selection.types` is `["simulation"]` in
+each) against each pinned reference, produced from the repository root with:
 
 ```sh
 tools/conformance/conformance run --simulator iverilog --summary tools/conformance/baselines/iverilog.json
