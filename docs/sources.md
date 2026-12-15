@@ -48,16 +48,24 @@ and the new row names the revision read and the specification it produced.
 | [Yosys](https://github.com/YosysHQ/yosys) | An open synthesis suite for Verilog | ISC | open to all | 2026-12-15 | — | — |
 | [sv-tests](https://github.com/chipsalliance/sv-tests) | A test suite that checks compliance with the SystemVerilog standard | ISC | open to all | 2026-12-15 | — | — |
 | [capsaicin](https://github.com/2AMLogic/capsaicin) | The sibling circuit simulator; the netlist, waveform and results layers are shared with it where they overlap | MIT | open to all | 2026-12-15 | — | — |
-| [Icarus Verilog](https://github.com/steveicarus/iverilog) | An open-source Verilog simulator; a reference oracle | GPL-2.0 | spec route only | 2026-12-15 | — | — |
+| Open-PDK standard-cell libraries: sky130, gf180mcu, IHP SG13G2 | Verilog models and Liberty views of open process design kits; counted for constructs, never copied into this repository | Apache-2.0 | open to all | 2026-12-15 | — | — |
+| [Icarus Verilog](https://github.com/steveicarus/iverilog) | An open-source Verilog simulator; a reference oracle | GPL-2.0-or-later | spec route only | 2026-12-15 | — | — |
 | [ivtest](https://github.com/steveicarus/ivtest) | Icarus Verilog's regression test suite; the repository is archived and calls itself obsolete | GPL-2.0 | spec route only | 2026-12-15 | — | — |
 | [GTKWave](https://github.com/gtkwave/gtkwave) | A waveform viewer for VCD, FST and other dump formats | GPL-2.0 | spec route only | 2026-12-15 | — | — |
 | [Verilator](https://github.com/verilator/verilator) | An open-source SystemVerilog simulator and lint system; a reference oracle | LGPL-3.0 or Artistic-2.0, per its own notice | spec route only | 2026-12-14 | — | — |
+| [Icarus Verilog](https://github.com/steveicarus/iverilog) | Read for the scheduling specification: the four-state, event-driven oracle | GPL-2.0-or-later | spec route only | 2026-12-15 | `v13_0`, commit `dfeee909ed9f20b4870dd93423156c0170c0e1ff` | [scheduling.md](specs/scheduling.md) |
+| [Verilator](https://github.com/verilator/verilator) | Read for the scheduling specification: the compiled, two-state oracle | LGPL-3.0 or Artistic-2.0, per its own notice | spec route only | 2026-12-15 | `v5.050`, commit `848d926ebd4addacacd294dc84e35d9d4ae8078c` | [scheduling.md](specs/scheduling.md) |
 
 The rows dated 2026-12-14 carry the day their facts were first written
 down in `CONTRIBUTING.md`: the four with no licence to read, and Verilator,
 whose dual licence comes from its own notice. The rows dated 2026-12-15 were
 checked that day against GitHub's licence detection for the repository
-linked.
+linked. The two rows with a revision record the day their source's licence
+notice was read for the scheduling specification; Icarus Verilog's notice
+offers version 2 of the GNU General Public License or, at the option, any
+later version, so its row carries the identifier with that option. The
+oracle binaries were the ones reporting `Icarus Verilog version 13.0
+(stable) (v13_0)` and `Verilator 5.050 2026-07-01`.
 
 ## Checking a row
 
