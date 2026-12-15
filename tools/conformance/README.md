@@ -216,9 +216,16 @@ digest is still checked before anything is unpacked.
 
 [`.github/workflows/oracles.yml`](../../.github/workflows/oracles.yml) runs
 on every pull request and on `main`. After building the references it runs
-the tests above, fetches the pinned suite and runs one small chapter through
-both references with `--strict`, so a change to the runner, a pin or a
-reference that breaks the path from fetch to classification fails there.
+the tests above, fetches the pinned suite, runs the syntax parser's
+conformance test and then runs one small chapter through both references
+with `--strict`, so a change to the runner, a pin or a reference that breaks
+the path from fetch to classification fails there. The conformance test is
+the step `Run the syntax parser's conformance test against the pinned suite`:
+`cargo test -p iapyx-syntax --test conformance -- --nocapture` with
+`IAPYX_REQUIRE_ORACLES=1`, so a missing `iverilog` or an unfetched suite
+fails the test instead of skipping it. `WorkflowTest` in
+[`tests/test_baselines.py`](tests/test_baselines.py) fails when that step
+leaves the workflow or loses the variable.
 
 ## Licence boundary
 

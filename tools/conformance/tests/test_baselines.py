@@ -151,14 +151,45 @@ class DocumentationTest(unittest.TestCase):
 
 
 class WorkflowTest(unittest.TestCase):
-    def test_ci_tests_the_runner_and_runs_a_slice_through_both_references(self):
-        text = (REPO / ".github" / "workflows" / "oracles.yml").read_text(
+    @staticmethod
+    def workflow():
+        return (REPO / ".github" / "workflows" / "oracles.yml").read_text(
             encoding="utf-8"
         )
+
+    @staticmethod
+    def steps(text, job):
+        lines = text.splitlines(keepends=True)
+        header = next(i for i, line in enumerate(lines) if line.strip() == f"{job}:")
+        items = [i for i, line in enumerate(lines) if line.lstrip().startswith("- ")]
+        first = next(i for i in items if i > header)
+        indent = len(lines[first]) - len(lines[first].lstrip())
+        steps = []
+        for line in lines[first:]:
+            if line.strip() and len(line) - len(line.lstrip()) < indent:
+                break
+            if line.startswith(" " * indent + "- "):
+                steps.append("")
+            steps[-1] += line
+        return steps
+
+    def test_ci_tests_the_runner_and_runs_a_slice_through_both_references(self):
+        text = WorkflowTest.workflow()
         self.assertIn("python3 -m unittest discover -s tools/conformance/tests", text)
         self.assertIn("tools/conformance/conformance fetch", text)
         self.assertIn("tools/conformance/conformance run --simulator iverilog", text)
         self.assertIn("tools/conformance/conformance run --simulator verilator", text)
+
+    def test_ci_runs_the_syntax_conformance_test_against_the_pinned_suite(self):
+        steps = WorkflowTest.steps(WorkflowTest.workflow(), "pinned-oracles")
+        syntax = [
+            step
+            for step in steps
+            if "cargo test -p iapyx-syntax --test conformance" in step
+        ]
+        self.assertTrue(syntax, "the job runs the syntax parser's conformance test")
+        for step in syntax:
+            self.assertIn('IAPYX_REQUIRE_ORACLES: "1"', step)
 
 
 if __name__ == "__main__":
