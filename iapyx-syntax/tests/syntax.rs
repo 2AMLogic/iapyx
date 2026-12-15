@@ -1089,13 +1089,85 @@ fn a_deeply_nested_expression_is_reported_not_a_crash() {
     assert_eq!(parse.syntax().text(), source);
 }
 
-/// Parses `source` and asserts a diagnostic about nesting and an exact round
-/// trip, with a file after the deep construct still parsed.
+/// The depth of the deepest node, walked iteratively so the check itself
+/// cannot overflow the stack.
+fn tree_depth(root: &SyntaxNode) -> usize {
+    let mut stack = vec![root.children()];
+    let mut deepest = 1;
+    while let Some(top) = stack.last_mut() {
+        match top.next() {
+            Some(child) => {
+                stack.push(child.children());
+                deepest = deepest.max(stack.len());
+            }
+            None => {
+                stack.pop();
+            }
+        }
+    }
+    deepest
+}
+
+/// Parses `source` on a 1 MiB thread and asserts a diagnostic about nesting,
+/// an exact round trip, a bounded tree and that the following module still
+/// parses. The `Parse` is dropped on that thread, which is where an unbounded
+/// tree aborts the process.
 fn assert_nesting_reported(source: String) {
-    let parse = parse(&source);
-    assert!(!parse.is_ok());
-    assert!(parse.diagnostics()[0].message.contains("too deeply"));
-    assert_eq!(parse.syntax().text(), source);
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || {
+            let parse = parse(&source);
+            assert!(!parse.is_ok());
+            assert!(parse.diagnostics()[0].message.contains("too deeply"));
+            assert_eq!(parse.syntax().text(), source);
+            assert!(tree_depth(&parse.syntax()) < 2_000);
+            let modules = parse.syntax().child_nodes(MODULE_DECL).count();
+            assert_eq!(modules, 2, "the module after the deep construct parses");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A module with `open`×50 000, an operand, then `close`×50 000 in a
+/// continuous assignment, followed by a second module.
+fn deep_assign(open: &str, close: &str) -> String {
+    let n = 50_000;
+    format!(
+        "module m; assign w = {}a{}; endmodule\nmodule n; endmodule\n",
+        open.repeat(n),
+        close.repeat(n)
+    )
+}
+
+#[test]
+fn a_deep_chain_of_bitwise_not_is_reported_not_a_crash() {
+    assert_nesting_reported(deep_assign("~", ""));
+}
+
+#[test]
+fn a_deep_chain_of_logical_not_is_reported_not_a_crash() {
+    assert_nesting_reported(deep_assign("!", ""));
+}
+
+#[test]
+fn a_deep_chain_of_negation_is_reported_not_a_crash() {
+    assert_nesting_reported(deep_assign("-", ""));
+}
+
+#[test]
+fn a_deep_chain_of_reduction_xor_is_reported_not_a_crash() {
+    assert_nesting_reported(deep_assign("^", ""));
+}
+
+#[test]
+fn deeply_nested_concatenations_are_reported_not_a_crash() {
+    assert_nesting_reported(deep_assign("{", "}"));
+}
+
+#[test]
+fn deeply_nested_replications_are_reported_not_a_crash() {
+    assert_nesting_reported(deep_assign("{2", "}"));
 }
 
 #[test]

@@ -2617,10 +2617,17 @@ impl<'s> Parser<'s> {
     fn operand(&mut self) {
         self.attributes();
         if self.at_unary() {
+            // A chain of unary operators recurses here without passing
+            // through `expr()`, so it carries its own guard.
+            if !self.enter() {
+                self.error("expression nested too deeply");
+                return;
+            }
             let mark = self.start(UNARY_EXPR);
             self.bump();
             self.operand();
             self.complete(mark);
+            self.leave();
         } else {
             self.primary();
         }
@@ -2756,6 +2763,13 @@ impl<'s> Parser<'s> {
     /// `{a, b}` or `{n{a}}`: a concatenation or a replication (§5.1.10,
     /// §5.1.11).
     fn concat(&mut self) {
+        // The replication branch below recurses without passing through
+        // `expr()` (which returns having consumed nothing at its limit), so
+        // a concatenation carries its own guard.
+        if !self.enter() {
+            self.error("expression nested too deeply");
+            return;
+        }
         let mark = self.start(CONCAT);
         self.expect(LBRACE);
         self.expr();
@@ -2769,6 +2783,7 @@ impl<'s> Parser<'s> {
         }
         self.expect(RBRACE);
         self.complete(mark);
+        self.leave();
     }
 
     /// The `( args )` of a call; an empty argument is allowed where the
