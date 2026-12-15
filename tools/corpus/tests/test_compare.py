@@ -1,12 +1,13 @@
-"""`compare` against the fake simulators and a stand-in for result-compare."""
+"""`compare` against the fake simulators, a stand-in for result-compare and a stand-in for the cocotb runner."""
 
 import json
+import sys
 import unittest
 
-from support import CorpusCase, design
+from support import CorpusCase
 
 FAKE_COMPARE = """#!/bin/sh
-echo "$@" > "$FAKE_ARGS"
+printf '%s\\n' "$@" > "$FAKE_ARGS"
 if [ -n "$FAKE_DIFFER" ]; then
     echo '{"equal": false, "divergences": [{"aspect": "waveform", "message": "tb.q at time 5 (1ps): reference 1, actual 0"}], "waveform": {"signals": 3, "time_steps": 4, "first_time_fs": 0, "last_time_fs": 5000, "only_in_reference": [], "only_in_actual": []}, "lines": 1, "finish": ["5 (1ps)", "5ps"], "exit": [0, 0]}'
     exit 1
@@ -30,7 +31,7 @@ class Compare(CorpusCase):
         )
 
     def arguments_seen(self):
-        return self.args.read_text(encoding="utf-8").split()
+        return self.args.read_text(encoding="utf-8").splitlines()
 
     def test_both_references_run_under_the_dump_wrapper_and_are_compared(self):
         path = self.fetched()
@@ -86,13 +87,81 @@ class Compare(CorpusCase):
         self.assertEqual(record["verilator"]["status"], "fails")
         self.assertFalse(self.args.exists())
 
-    def test_a_cocotb_design_is_named_and_skipped(self):
-        entry = design(testbench="cocotb", test_module="test_module")
-        path = self.fetched(entry)
+    def compare_cocotb(self, path, *arguments, env=None):
+        return self.compare_designs(
+            path, "--python", sys.executable, *arguments, env={**self.cocotb_env, **(env or {})}
+        )
+
+    def call(self, sim, name):
+        return json.loads((self.home / "build" / "tiny" / "compare" / sim / name).read_text())
+
+    def test_a_cocotb_bench_is_compared_from_the_dump_each_reference_writes(self):
+        path = self.fetched_cocotb()
+        result = self.compare_cocotb(path, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["tiny"]["equal"])
+        build = self.home / "build" / "tiny" / "compare"
+        for sim in ("icarus", "verilator"):
+            self.assertTrue((build / sim / "dump.vcd").is_file(), sim)
+            self.assertEqual(
+                (build / sim / "output.log").read_text(), "hello from the bench\n"
+            )
+            recipe = self.call(sim, "recipe.json")
+            self.assertTrue(recipe["dump"])
+            self.assertEqual(recipe["extra_env"]["COCOTB_RANDOM_SEED"], "0")
+            self.assertEqual(recipe["repeat"], 1)
+        seen = self.arguments_seen()
+        self.assertEqual(
+            seen[1:3],
+            [str(build / "icarus" / "dump.vcd"), str(build / "verilator" / "dump.vcd")],
+        )
+        at = seen.index("--log")
+        self.assertEqual(
+            seen[at + 1 : at + 3],
+            [
+                str(build / "icarus" / "output.log"),
+                str(build / "verilator" / "output.log"),
+            ],
+        )
+        ignores = [seen[i + 1] for i, a in enumerate(seen) if a == "--ignore-line"]
+        self.assertEqual(ignores, ["Running on ", "  **"])
+        self.assertIn("--known-only", seen)
+
+    def test_icarus_dumps_from_a_dump_root_and_verilator_from_the_waves_option(self):
+        path = self.fetched_cocotb()
+        self.compare_cocotb(path, "--json")
+        build = self.home / "build" / "tiny" / "compare"
+        root = (build / "icarus" / "iapyx_dump.v").read_text()
+        self.assertIn(f'$dumpfile("{build / "icarus" / "dump.vcd"}");', root)
+        self.assertIn("$dumpvars(0, tb);", root)
+        self.assertNotIn("timescale", root)
+        icarus = self.call("icarus", "build-call.json")
+        self.assertEqual(icarus["sources"][-1], str(build / "icarus" / "iapyx_dump.v"))
+        self.assertEqual(icarus["build_args"][-2:], ["-s", "iapyx_dump"])
+        self.assertFalse(icarus["waves"])
+        self.assertFalse(self.call("icarus", "test-call.json")["waves"])
+        self.assertEqual(self.call("icarus", "test-call.json")["suffix"], "-vcd")
+        verilator = self.call("verilator", "build-call.json")
+        self.assertTrue(verilator["waves"])
+        self.assertIn("--timing", verilator["build_args"])
+        self.assertFalse((build / "verilator" / "iapyx_dump.v").exists())
+        self.assertTrue(self.call("verilator", "test-call.json")["waves"])
+        self.assertIsNone(self.call("verilator", "test-call.json")["suffix"])
+
+    def test_a_verilog_testbench_logs_are_compared_without_the_cocotb_normalisations(self):
+        path = self.fetched()
         result = self.compare_designs(path, "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {})
-        self.assertIn("tiny: not compared, a cocotb bench gives no dump", result.stderr)
+        self.assertNotIn("--ignore-line", self.arguments_seen())
+
+    def test_a_cocotb_bench_that_does_not_complete_is_not_compared(self):
+        path = self.fetched_cocotb()
+        result = self.compare_cocotb(path, "--json", env={"FAKE_COCOTB_FAIL": "1"})
+        self.assertEqual(result.returncode, 1)
+        record = json.loads(result.stdout)["tiny"]
+        self.assertEqual(record["icarus"]["status"], "fails")
+        self.assertIn("a reference did not complete", result.stderr)
+        self.assertFalse(self.args.exists())
 
     def test_a_compare_command_that_prints_no_report_is_an_environment_error(self):
         path = self.fetched()
