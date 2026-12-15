@@ -182,7 +182,9 @@ each simulator returned.
 
 **The `$finish` time** is read from both logs when `--log` is given.
 Icarus Verilog 13.0 prints `<file>:<line>: $finish called at <time>
-(<unit>)` and Verilator 5.x prints `- Verilator: $finish at
+(<multiplier><unit>)`, the time counted in the simulation's precision
+(`1100 (10ps)` and `110 (100ps)` are both 11 ns, and the multiplier is
+part of the reading), and Verilator 5.x prints `- Verilator: $finish at
 <time><unit>;`; the two are compared as times, so `82000 (1ps)` and
 `82ns` agree. A log that prints it in one run and not the other is a
 divergence; when neither prints it, the time is not compared. The end

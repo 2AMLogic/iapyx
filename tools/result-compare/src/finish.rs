@@ -44,17 +44,21 @@ fn femtoseconds(text: &str) -> Option<(u128, u128, String)> {
         Some(after) => (after, true),
         None => (bare, false),
     };
-    let scale_word: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
+    let scale_word: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     let rest = &rest[scale_word.len()..];
     let unit_word: String = rest
         .chars()
         .take_while(|c| c.is_ascii_alphabetic())
         .collect();
     let unit = TimeUnit::parse(&unit_word)?;
-    let per_unit = u128::from(unit.femtoseconds());
+    // Icarus prints the simulation precision as `(<multiplier><unit>)`, e.g.
+    // `(10ps)`, and the time in multiples of it; a bare unit is a multiplier of 1.
+    let multiplier: u128 = if scale_word.is_empty() {
+        1
+    } else {
+        scale_word.parse().ok()?
+    };
+    let per_unit = u128::from(unit.femtoseconds()) * multiplier;
     let whole: u128 = digits.parse().ok()?;
     let scale = 10_u128.pow(u32::try_from(fraction.len()).ok()?);
     let part: u128 = if fraction.is_empty() {

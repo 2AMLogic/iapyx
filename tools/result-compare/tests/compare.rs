@@ -383,6 +383,18 @@ fn the_finish_time_is_read_from_what_the_simulators_print() {
     assert_eq!(icarus.slack, 0);
     assert_eq!(verilator.femtoseconds, 82_000_000);
     assert_eq!(verilator.slack, 500_000);
+    // A scaled precision is a multiplier on the unit: 1100 (10ps) is 11 ns.
+    let scaled = finish::from_log("tb.v:9: $finish called at 1100 (10ps)\n").expect("a time");
+    assert_eq!(scaled.femtoseconds, 11_000_000);
+    assert_eq!(scaled.slack, 0);
+    let coarse = finish::from_log("tb.v:9: $finish called at 110 (100ps)\n").expect("a time");
+    assert_eq!(coarse.femtoseconds, 11_000_000);
+    assert_eq!(
+        finish::from_log("tb.v:9: $finish called at 11000 (1ps)\n")
+            .expect("a time")
+            .femtoseconds,
+        11_000_000
+    );
     assert_eq!(finish::from_log("start t=0\n"), None);
     let half = finish::from_log("- Verilator: $finish at 1.5ns;\n").expect("a time");
     assert_eq!(half.femtoseconds, 1_500_000);
