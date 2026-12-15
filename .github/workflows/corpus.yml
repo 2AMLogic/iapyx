@@ -67,6 +67,9 @@ jobs:
       - name: Test the corpus script
         run: python -m unittest discover -s tools/corpus/tests -v
 
+      - name: Test the benchmark runner
+        run: python -m unittest discover -s tools/bench/tests -v
+
       - name: Build and verify the pinned references
         run: tools/oracle/oracle ensure
 

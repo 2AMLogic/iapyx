@@ -3,9 +3,11 @@
 Open designs with testbenches, pinned. Every feature of iapyx is
 differentially tested against Icarus Verilog and Verilator
 ([README](../README.md#correctness)); this corpus is what they run. It holds
-small cores, peripherals, bus interface modules, cocotb's own examples and
-three gate-level netlists with SDF files, each at a recorded commit with its
-licence, its size and what the two reference simulators do with it.
+small cores, peripherals, bus interface modules, cocotb's own examples, four
+gate-level netlists with SDF files and two seeded designs written for the
+benchmark set ([`docs/benchmarks.md`](../docs/benchmarks.md)), each at a
+recorded commit with its licence, its size and what the two reference
+simulators do with it.
 
 Nothing from the corpus is committed. [`tools/corpus/corpus`](../tools/corpus/corpus)
 fetches every design at its pin into `IAPYX_CORPUS_HOME`
