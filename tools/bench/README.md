@@ -25,7 +25,7 @@ so nothing is downloaded for them.
 tools/oracle/oracle ensure                                   # the pinned references, if not built yet
 tools/bench/bench list                                       # the benchmarks, their designs and what runs them
 tools/bench/bench run rtl-run                                 # both references, five samples after one warm-up
-tools/bench/bench run gate-level-sdf --design gate-bank       # one design of a benchmark
+tools/bench/bench run gate-level-sdf gate-bank              # one design of a benchmark
 tools/bench/bench run regression --jobs 8                     # one process per test, eight at a time
 tools/bench/bench run rtl-run --md                            # rows for the results table of docs/benchmarks.md
 ```

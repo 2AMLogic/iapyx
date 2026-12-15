@@ -352,14 +352,14 @@ def reference_text(sim, design, jobs, env):
     return f"{first_line(['verilator', '--version'], env)}; " + " ".join(["verilator", "--binary", "--timing", f"-j {jobs}", *args, "then the model"])
 
 
-def threads_text(benchmark, jobs, build_jobs):
+def threads_text(benchmark, jobs, compile_jobs):
     text = "1 for every simulation"
     if benchmark == REGRESSION:
         text += f"; {jobs} processes at a time, one per test"
-    return text + f"; Verilator models built with -j {build_jobs}"
+    return text + f"; Verilator models built with -j {compile_jobs}"
 
 
-def conditions(args, jobs, designs_by_sim, build_jobs):
+def conditions(args, jobs, designs, chosen, sims, compile_jobs):
     commit = subprocess.run(
         ["git", "rev-parse", "--short", "HEAD"], cwd=str(ROOT), check=False, stdout=subprocess.PIPE, text=True
     ).stdout.strip()
@@ -371,8 +371,10 @@ def conditions(args, jobs, designs_by_sim, build_jobs):
         "host": host(),
         "toolchain": f"iapyx {commit or 'unknown'}; runner {PROGRAM} recipe {RECIPE}; no iapyx build runs in a reference baseline",
         "rustc": first_line(["rustc", "-Vv"], None),
-        "references": {sim: reference_text(sim, design, build_jobs, args.env) for sim, design in designs_by_sim.items()},
-        "threads": threads_text(args.benchmark, jobs, build_jobs),
+        "references": {
+            name: {sim: reference_text(sim, designs[name], compile_jobs, args.env) for sim in sims} for name in chosen
+        },
+        "threads": threads_text(args.benchmark, jobs, compile_jobs),
         "command": f"{PROGRAM} {' '.join(args.command_line)}",
         "samples": f"{args.repeat} sample(s) after {args.warmup} warm-up run(s), discarded; the median with the smallest and the largest",
         "load": load,
@@ -431,6 +433,10 @@ def cmd_run(args):
     jobs = args.jobs or os.cpu_count() or 1
     args.env = corpus.simulator_environment(corpus.oracle_paths())
     build_jobs = corpus.build_jobs()
+    # The regression builds its model with as many jobs as it runs processes
+    # (`regression` passes `jobs` to the compile), so that is the count the
+    # record names; the other benchmarks build with the corpus's own count.
+    compile_jobs = jobs if benchmark["name"] == REGRESSION else build_jobs
     home = corpus.corpus_home()
     args.load_before = list(os.getloadavg()) if hasattr(os, "getloadavg") else None
     report = {"benchmark": benchmark["name"], "runs": {}}
@@ -459,7 +465,7 @@ def cmd_run(args):
                     problems.append(f"{name}: {sim} disagrees with {seen[1]} on the results")
             report["runs"].setdefault(name, {})[sim] = record
             note(f"{name} [{sim}]: {summarise(benchmark['name'], record)}")
-    report["conditions"] = conditions(args, jobs, {sim: designs[chosen[0]] for sim in sims}, build_jobs)
+    report["conditions"] = conditions(args, jobs, designs, chosen, sims, compile_jobs)
     print_report(args, report)
     if problems:
         for problem in problems:
@@ -510,7 +516,7 @@ def row(report, name, sim, record):
         stimulus,
         found["host"],
         found["toolchain"],
-        found["references"][sim],
+        found["references"][name][sim],
         found["threads"],
         found["command"],
         "; ".join(spans),

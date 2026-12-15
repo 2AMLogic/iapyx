@@ -124,7 +124,52 @@ class Spans(BenchCase):
         for field in ("date", "host", "toolchain", "references", "threads", "command", "samples"):
             self.assertTrue(found[field], field)
         self.assertIn("tools/bench/bench run rtl-run", found["command"])
-        self.assertIn("iverilog", found["references"]["icarus"])
+        self.assertIn("iverilog", found["references"]["tiny"]["icarus"])
+
+    def two_designs(self):
+        """Two designs of one benchmark whose options differ."""
+        first = design(build_args={"icarus": ["-FIRST"], "verilator": ["-Wno-lint"]})
+        second = design(name="second", build_args={"icarus": ["-SECOND"], "verilator": ["-Wno-fatal"]})
+        self.table.write_text(
+            '[[benchmark]]\nname = "rtl-run"\ndescription = "d"\ndesigns = ["tiny", "second"]\n'
+            'sims = ["icarus", "verilator"]\n\n'
+            '[[benchmark]]\nname = "regression"\ndescription = "d"\ndesigns = ["tiny"]\n'
+            'sims = ["icarus", "verilator"]\ntests = 4\n',
+            encoding="utf-8",
+        )
+        return self.fetched(first, second)
+
+    def test_each_design_records_its_own_reference_options(self):
+        path = self.two_designs()
+        result = self.run_bench(path, "rtl-run", "--repeat", "1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        references = json.loads(result.stdout)["conditions"]["references"]
+        self.assertIn("-FIRST", references["tiny"]["icarus"])
+        self.assertIn("-Wno-lint", references["tiny"]["verilator"])
+        self.assertIn("-SECOND", references["second"]["icarus"])
+        self.assertIn("-Wno-fatal", references["second"]["verilator"])
+        self.assertNotIn("-FIRST", references["second"]["icarus"])
+        rows = self.run_bench(path, "rtl-run", "--repeat", "1", "--md").stdout.splitlines()[2:]
+        for row in rows:
+            name = row.strip("|").split("|")[0].strip()
+            mine, other = ("-SECOND", "-FIRST") if name.endswith("second") else ("-FIRST", "-SECOND")
+            if "iverilog" in row:
+                self.assertIn(mine, row, row)
+                self.assertNotIn(other, row, row)
+
+    def test_the_regression_records_the_build_thread_count_it_used(self):
+        path = self.two_designs()
+        result = self.run_bench(
+            path, "regression", "--repeat", "1", "--jobs", "3", env={"IAPYX_CORPUS_JOBS": "2"}
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        found = json.loads(result.stdout)["conditions"]
+        self.assertIn("3 processes at a time", found["threads"])
+        self.assertIn("built with -j 3", found["threads"])
+        self.assertIn("-j 3", found["references"]["tiny"]["verilator"])
+        single = json.loads(self.run_bench(path, "rtl-run", "--repeat", "1", env={"IAPYX_CORPUS_JOBS": "2"}).stdout)
+        self.assertIn("built with -j 2", single["conditions"]["threads"])
+        self.assertIn("-j 2", single["conditions"]["references"]["tiny"]["verilator"])
 
 
 class Refusals(BenchCase):
