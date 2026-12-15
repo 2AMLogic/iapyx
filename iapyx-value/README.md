@@ -149,8 +149,9 @@ operators, not the arithmetic.
 
 ## Differential record
 
-Run on 2026-12-15 with Icarus Verilog 13.0 (stable) and Verilator 5.050 on
-the expression set that `tests/differential.rs` generates:
+Run on 2026-12-15 with Icarus Verilog 13.0 (stable) and Verilator 5.054, the
+versions `tools/oracle/pins.toml` pins, on the expression set that
+`tests/differential.rs` generates:
 
 - 1500 four-state expressions against Icarus Verilog: 0 mismatches.
 - 1464 two-state expressions against both references: 0 mismatches, and the
@@ -188,7 +189,7 @@ Recorded disagreements with the references, kept out of the comparison:
   test generates found none that differ). They differ only on an `x` result:
   `StX` for `(strong1, weak0)` with `(weak1, strong0)` both driving `x`,
   where a weak `x` is also possible (`36X` here).
-- Verilator 5.050 does not model ambiguous strengths. It accepts a drive
+- Verilator 5.054 does not model ambiguous strengths. It accepts a drive
   strength whose two sides are equal and resolves decided values by strength,
   strongest first; it also accepts an unequal pair such as `(strong1, weak0)`
   on a net with two drivers when the values are decided, but rejects it when
@@ -197,13 +198,15 @@ Recorded disagreements with the references, kept out of the comparison:
   standard gives `x` on a tie. The Verilator case set is kept to equal-sided
   drives. So the ambiguous strengths are checked against
   Icarus Verilog alone.
-- Unsigned all-ones base with a negative exponent. `8'hFF ** -3` evaluated
-  at the base width: this crate and Verilator 5.050 give `00000000`, Icarus
+- Unsigned all-ones base with a negative exponent. `b ** e` for an unsigned
+  8-bit `b` holding `8'hFF` and a signed 8-bit `e` holding `-3`, evaluated at
+  the base width: this crate and Verilator 5.054 give `00000000`, Icarus
   Verilog 13.0 gives `11111111` (and `0` when the same operands are assigned
-  to a wider target, so its answer depends on the target width). IEEE
-  1364-2005 §5.1.6, Table 5-6 keys the `-1` row on the value `-1`, which an
-  unsigned operand cannot hold: an all-ones unsigned base is `2^w - 1`, "any
-  other", and the result is `0`. The crate follows the standard.
+  to a wider target, so its answer depends on the target width; written with
+  two literals, `8'hFF ** -3`, it gives `0` too). IEEE 1364-2005 §5.1.6,
+  Table 5-6 keys the `-1` row on the value `-1`, which an unsigned operand
+  cannot hold: an all-ones unsigned base is `2^w - 1`, "any other", and the
+  result is `0`. The crate follows the standard.
 
 ## Tests
 

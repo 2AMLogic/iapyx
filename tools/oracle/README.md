@@ -128,6 +128,13 @@ with the previous pin; regenerate both with the commands in
 [`tools/conformance/README.md`](../conformance/README.md#baselines) when the
 pin moves.
 
+The tests also fail while the register, [`docs/sources.md`](../../docs/sources.md),
+or a README still names the previous version as a run of a simulator, written
+beside its name. Re-run what those records describe on the new pin and update
+them with what it gives: a record names the version that was actually run. A
+row of the register whose Revision records the revision of a source read for
+a specification is not a run, and is left as it is.
+
 If the archives behind a tag are ever regenerated upstream, `ensure` fails
 with a digest mismatch instead of building something new. Confirm the tag
 still points at the same commit (`git ls-remote --tags <repository url> <tag>`)

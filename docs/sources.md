@@ -29,7 +29,7 @@ row before opening a source that is not here.
 | Licence | The SPDX identifier read from the source's own licence notice. `n/a` for a copyrighted text that is not software. |
 | Access | `open to all` or `spec route only`. |
 | Read on | The date the row's licence was last read from the source. Read it again before relying on a row, and update the date when you do. |
-| Revision | The revision that was read for a specification. `—` when nothing was read. |
+| Revision | The revision of the source that was read for a specification. The oracle binaries the tests run are pinned separately, in [`tools/oracle/pins.toml`](../tools/oracle/pins.toml), and a row says when the two differ. `—` when nothing was read. |
 | Spec | The specification a read produced, as a link. Filled together with Revision. |
 
 A read for a specification gets a row of its own: the source's row stays,
@@ -54,7 +54,7 @@ and the new row names the revision read and the specification it produced.
 | [GTKWave](https://github.com/gtkwave/gtkwave) | A waveform viewer for VCD, FST and other dump formats | GPL-2.0 | spec route only | 2026-12-15 | — | — |
 | [Verilator](https://github.com/verilator/verilator) | An open-source SystemVerilog simulator and lint system; a reference oracle | LGPL-3.0 or Artistic-2.0, per its own notice | spec route only | 2026-12-14 | — | — |
 | [Icarus Verilog](https://github.com/steveicarus/iverilog) | Read for the scheduling specification: the four-state, event-driven oracle | GPL-2.0-or-later | spec route only | 2026-12-15 | `v13_0`, commit `dfeee909ed9f20b4870dd93423156c0170c0e1ff` | [scheduling.md](specs/scheduling.md) |
-| [Verilator](https://github.com/verilator/verilator) | Read for the scheduling specification: the compiled, two-state oracle | LGPL-3.0 or Artistic-2.0, per its own notice | spec route only | 2026-12-15 | `v5.050`, commit `848d926ebd4addacacd294dc84e35d9d4ae8078c` | [scheduling.md](specs/scheduling.md) |
+| [Verilator](https://github.com/verilator/verilator) | Read for the scheduling specification: the compiled, two-state oracle, observed at the revision read, which is earlier than the pinned Verilator 5.054 | LGPL-3.0 or Artistic-2.0, per its own notice | spec route only | 2026-12-15 | `v5.050`, commit `848d926ebd4addacacd294dc84e35d9d4ae8078c` | [scheduling.md](specs/scheduling.md) |
 
 The rows dated 2026-12-14 carry the day their facts were first written
 down in `CONTRIBUTING.md`: the four with no licence to read, and Verilator,
@@ -64,8 +64,11 @@ linked. The two rows with a revision record the day their source's licence
 notice was read for the scheduling specification; Icarus Verilog's notice
 offers version 2 of the GNU General Public License or, at the option, any
 later version, so its row carries the identifier with that option. The
-oracle binaries were the ones reporting `Icarus Verilog version 13.0
-(stable) (v13_0)` and `Verilator 5.050 2026-07-01`.
+oracle binaries are the ones [`tools/oracle/pins.toml`](../tools/oracle/pins.toml)
+pins, which on 2026-12-15 reported `Icarus Verilog version 13.0 (stable)
+(v13_0)` and `Verilator 5.054 2026-11-01`. A version named in this register
+or in a README as a run of a simulator is checked against the pin by the
+tests under `tools/oracle/tests`.
 
 ## Checking a row
 
