@@ -579,7 +579,10 @@ impl<'s> Parser<'s> {
     /// the node being built.
     fn recover_to_description(&mut self) {
         while !self.at(EOF) {
-            if self.at_end_of_description() || self.kind_after_attributes() == KW_primitive {
+            let next = self.kind_after_attributes();
+            if matches!(next, KW_module | KW_macromodule | KW_primitive | KW_config)
+                || self.is_sv() && matches!(next, KW_interface | KW_package | KW_program)
+            {
                 return;
             }
             self.bump();
@@ -638,7 +641,7 @@ impl<'s> Parser<'s> {
         if self.at_any(&[IDENT, ESCAPED_IDENT]) {
             self.name();
         } else {
-            self.error("expected a name");
+            self.error("expected a module name");
         }
         if self.is_sv() {
             self.opt_import_decls();
