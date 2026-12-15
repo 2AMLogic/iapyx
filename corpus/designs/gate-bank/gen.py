@@ -174,7 +174,7 @@ module bank_gate_tb;
         $timeformat(-12, 0, " ps", 0);
         if (!$value$plusargs("seed=%d", seed))
             seed = 1;
-        rng = {{seed, ~seed, 32'h9e3779b9}} | 64'h1;
+        rng = {{seed, ~seed}} ^ 64'h9e3779b97f4a7c15;
         $sdf_annotate("bank_gate.sdf", uut);
         repeat (3) @(posedge clk);
         rst_n <= 1;

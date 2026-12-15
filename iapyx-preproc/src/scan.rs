@@ -73,6 +73,21 @@ pub fn comment_len(text: &str) -> Option<(usize, bool)> {
     }
 }
 
+/// The block comment at the start of `text` when it is not closed on its own
+/// line: `None` for no block comment or for one that closes before the line
+/// ends, otherwise its length and whether it closes at all. A directive is
+/// read to the end of its line (IEEE 1364-2005 §19), so its arguments end at
+/// the first line break inside such a comment, while the comment is still a
+/// comment up to its `*/`.
+pub fn block_comment_past_line(text: &str) -> Option<(usize, bool)> {
+    if !text.starts_with("/*") {
+        return None;
+    }
+    let (length, terminated) = comment_len(text).expect("a block comment");
+    let line = text.find('\n').unwrap_or(text.len());
+    (!(terminated && length <= line)).then_some((length, terminated))
+}
+
 /// The string literal at the start of `text`, which begins with `"`: its
 /// length, and whether a closing quote ends it before the line ends.
 pub fn string_len(text: &str) -> (usize, bool) {
@@ -111,6 +126,8 @@ pub struct Cursor<'a> {
     pub pos: usize,
     /// Line breaks consumed inside comments and continuations.
     pub lines: u32,
+    /// Where the first block comment it skipped that never closes starts.
+    pub unclosed: Option<usize>,
 }
 
 impl<'a> Cursor<'a> {
@@ -119,6 +136,7 @@ impl<'a> Cursor<'a> {
             text,
             pos,
             lines: 0,
+            unclosed: None,
         }
     }
 
@@ -134,9 +152,20 @@ impl<'a> Cursor<'a> {
         self.pos >= self.text.len()
     }
 
-    /// At a line break or the end of the text.
+    /// At a line break, the end of the text, or a block comment that is not
+    /// closed on this line: a directive ends at any of them.
     pub fn at_line_end(&self) -> bool {
-        matches!(self.peek(), None | Some(b'\n'))
+        matches!(self.peek(), None | Some(b'\n')) || self.comment_past_line().is_some()
+    }
+
+    /// The block comment at the cursor when it is not closed on its line, as
+    /// `block_comment_past_line`. Safe at any byte offset, which is where
+    /// `to_line_end` stops on its way through a multi-byte character.
+    fn comment_past_line(&self) -> Option<(usize, bool)> {
+        if !matches!((self.peek(), self.peek_at(1)), (Some(b'/'), Some(b'*'))) {
+            return None;
+        }
+        block_comment_past_line(&self.text[self.pos..])
     }
 
     pub fn starts_with(&self, prefix: &str) -> bool {
@@ -175,8 +204,19 @@ impl<'a> Cursor<'a> {
     }
 
     /// Skips whitespace, comments and line continuations, stopping before a
-    /// line break.
+    /// line break or a block comment that is not closed on this line.
     pub fn skip_blank(&mut self) {
+        self.skip_blank_if(|rest| block_comment_past_line(rest).is_none());
+    }
+
+    /// Skips whitespace, comments and line continuations, stopping before a
+    /// line break: a block comment is skipped whole, whatever lines it
+    /// spans, as the text of a `define and a macro use read one.
+    pub fn skip_blank_whole_comments(&mut self) {
+        self.skip_blank_if(|_| true);
+    }
+
+    fn skip_blank_if(&mut self, comment_skipped: impl Fn(&str) -> bool) {
         loop {
             let rest = &self.text[self.pos..];
             if rest.starts_with('\n') {
@@ -186,7 +226,13 @@ impl<'a> Cursor<'a> {
                 self.pos += length;
                 self.lines += 1;
             } else if rest.starts_with("//") || rest.starts_with("/*") {
-                let (length, _) = comment_len(rest).expect("a comment");
+                if !comment_skipped(rest) {
+                    return;
+                }
+                let (length, terminated) = comment_len(rest).expect("a comment");
+                if !terminated {
+                    self.unclosed.get_or_insert(self.pos);
+                }
                 self.lines += count_newlines(&rest[..length]);
                 self.pos += length;
             } else if rest.starts_with([' ', '\t', '\r', '\u{0b}', '\u{0c}']) {
@@ -197,10 +243,38 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// Skips the comment at the cursor, counting its line breaks, and
+    /// remembers a block comment that never closes.
+    pub fn skip_comment(&mut self) {
+        let rest = &self.text[self.pos..];
+        let (length, terminated) = comment_len(rest).expect("a comment");
+        if !terminated {
+            self.unclosed.get_or_insert(self.pos);
+        }
+        self.lines += count_newlines(&rest[..length]);
+        self.pos += length;
+    }
+
+    /// Skips the block comment at the cursor when it is not closed on its
+    /// line, counting its line breaks and remembering one that never
+    /// closes. Returns whether the comment is closed, and so true when no
+    /// such comment stands here.
+    pub fn skip_comment_past_line(&mut self) -> bool {
+        let Some((length, terminated)) = self.comment_past_line() else {
+            return true;
+        };
+        if !terminated {
+            self.unclosed.get_or_insert(self.pos);
+        }
+        self.lines += count_newlines(&self.text[self.pos..self.pos + length]);
+        self.pos += length;
+        terminated
+    }
+
     /// Skips whitespace of every kind, comments and continuations.
     pub fn skip_blank_lines(&mut self) {
         loop {
-            self.skip_blank();
+            self.skip_blank_whole_comments();
             if self.eat(b'\n') {
                 self.lines += 1;
             } else {
@@ -293,5 +367,53 @@ mod tests {
         cursor.skip_blank();
         assert_eq!(cursor.pos, 5);
         assert_eq!(cursor.lines, 1);
+    }
+
+    #[test]
+    fn a_block_comment_that_runs_past_the_line_ends_the_line_for_a_directive() {
+        assert_eq!(block_comment_past_line("/* a */ b"), None);
+        assert_eq!(block_comment_past_line("// a\n"), None);
+        assert_eq!(block_comment_past_line("b /* a\n"), None);
+        assert_eq!(block_comment_past_line("/* a\nb */ c"), Some((9, true)));
+        assert_eq!(block_comment_past_line("/* a\n"), Some((5, false)));
+
+        let mut cursor = Cursor::new("  /* a\n   b */ c // d\ne", 0);
+        cursor.skip_blank();
+        assert_eq!(cursor.pos, 2);
+        assert!(cursor.at_line_end());
+        assert!(cursor.skip_comment_past_line());
+        assert_eq!(cursor.peek(), Some(b' '));
+        assert_eq!(cursor.lines, 1);
+        assert!(!cursor.at_line_end());
+        assert_eq!(cursor.unclosed, None);
+
+        let mut cursor = Cursor::new("  /* a", 0);
+        cursor.skip_blank();
+        assert!(cursor.at_line_end());
+        assert!(!cursor.skip_comment_past_line());
+        assert!(cursor.at_end());
+
+        let mut cursor = Cursor::new("  /* a\n   b */ c", 0);
+        cursor.skip_blank_whole_comments();
+        assert_eq!(cursor.peek(), Some(b'c'));
+        assert_eq!(cursor.lines, 1);
+        let mut cursor = Cursor::new("  /* a", 0);
+        cursor.skip_blank_whole_comments();
+        assert!(cursor.at_end());
+        assert_eq!(cursor.unclosed, Some(2));
+
+        let mut cursor = Cursor::new("/* a\nb */ x", 0);
+        cursor.skip_comment();
+        assert_eq!(cursor.peek(), Some(b' '));
+        assert_eq!(cursor.lines, 1);
+        let mut cursor = Cursor::new("/* a", 0);
+        cursor.skip_comment();
+        assert_eq!(cursor.unclosed, Some(0));
+
+        let mut cursor = Cursor::new("wire \u{3c0} /* a\nb */ x;\n", 0);
+        while !cursor.at_line_end() {
+            cursor.pos += 1;
+        }
+        assert!(cursor.starts_with("/*"), "{}", &cursor.text[cursor.pos..]);
     }
 }

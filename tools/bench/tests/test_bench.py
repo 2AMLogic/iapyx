@@ -81,6 +81,20 @@ class Spans(BenchCase):
         self.assertIn("does not complete", result.stderr)
         self.assertIn("icarus.log", result.stderr)
 
+    def test_a_design_whose_checksum_changes_between_samples_fails_the_run(self):
+        path = self.fetched(design())
+        drift = str(self.tmp / "drift")
+        result = self.run_bench(
+            path, "rtl-run", "--repeat", "2", "--warmup", "1", "--sim", "icarus", env={"FAKE_DRIFT_CHECKSUM": drift}
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("tiny [icarus] changed its checksum", result.stderr)
+        self.assertIn("icarus.log", result.stderr)
+        self.assertEqual(result.stdout, "")
+        stable = self.run_bench(path, "rtl-run", "--repeat", "2", "--sim", "icarus")
+        self.assertEqual(stable.returncode, 0, stable.stderr)
+        self.assertEqual(json.loads(stable.stdout)["runs"]["tiny"]["icarus"]["checksum"], "00000001")
+
     def test_a_crashing_simulator_does_not_count(self):
         path = self.fetched(design())
         result = self.run_bench(path, "regression", "--tests", "2", "--jobs", "1", env={"FAKE_EXIT": "3"})

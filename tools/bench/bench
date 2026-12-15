@@ -238,27 +238,31 @@ def startup(corpus, home, sim, env, jobs, args):
 def single_run(corpus, design, path, sim, env, jobs, args, seed):
     """One design, one process per sample: the spans of the single-run
     benchmarks. `simulate` is each run less the start-up median and
-    `end_to_end` the compile added to each run."""
+    `end_to_end` the compile added to each run. Every sample must complete
+    and keep the checksum of the one before it."""
     build = corpus.corpus_home() / "build" / design["name"] / sim
     compile_seconds, program = compile_design(corpus, design, path, sim, build, env, jobs, args.timeout)
     plusargs = [f"+seed={seed}"] if seed is not None else []
-    runs, checksums = [], set()
-    for _ in range(args.warmup + args.repeat):
+    runs, checksum = [], None
+    for sample in range(args.warmup + args.repeat):
         seconds, code, output = execute(corpus, program, plusargs, path, env, args.timeout)
-        done, found_seed, checksum = outcome(corpus, design, sim, code, output)
+        done, found_seed, found = outcome(corpus, design, sim, code, output)
         if not done or (seed is not None and found_seed != seed):
             log = write_log(build.parent / f"{sim}.log", output)
             raise BenchError(
                 EXIT_INCOMPLETE,
                 f"{design['name']} [{sim}] does not complete (exit {code}); last lines in {log}",
             )
+        if sample and found != checksum:
+            log = write_log(build.parent / f"{sim}.log", output)
+            raise BenchError(EXIT_INCOMPLETE, f"{design['name']} [{sim}] changed its checksum; last lines in {log}")
         runs.append(seconds)
-        checksums.add(checksum)
+        checksum = found
     return {
         "compile": compile_seconds,
         "run": spread(runs[args.warmup:]),
         "seed": seed,
-        "checksum": next(iter(checksums), None),
+        "checksum": checksum,
     }
 
 
