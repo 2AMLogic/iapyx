@@ -12,6 +12,26 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-15
 
+- **PR #123**: feat(corpus): compare cocotb benches from a dump each reference writes
+- **PR #122**: test(cocotb-profile): check table delimiter rows against their headers
+- **PR #120**: test: pin the syntax conformance CI step and name it in both READMEs
+- **PR #97**: fix(preproc): end directives at a line break inside a block comment
+- **PR #109**: feat: add cocotb bench profiler and publish where bench time goes
+- **PR #119**: test(corpus): check gen.py's committed outputs against what it writes
+- **PR #112**: fix(bench): fail a drifting checksum and seed gate-bank fully
+- **PR #115**: refactor: share one pinned-download helper across the fetching tools
+- **PR #113**: fix: install the VPI tracer by rename so uv's cache stays intact
+- **PR #110**: test: run the syntax conformance test in CI and assert its buckets
+- **Issue #10** (closed): [Epic #7] Result comparator: waveforms, output text and exit status
+- **Issue #118** (closed): Test that the profiler's generated markdown tables are well-formed, not just equal to the data
+- **Issue #114** (closed): Record and pin the syntax conformance step added to the pinned-oracles job
+- **Issue #91** (closed): iapyx-preproc: a directive's arguments should end at the first newline inside a block comment, and an unterminated one should be reported
+- **Issue #23** (closed): [Epic #21] Profile: where cocotb benches spend their time
+- **Issue #117** (closed): corpus: nothing pins gate-bank's committed files to gen.py's output
+- **Issue #104** (closed): bench: single_run hides a checksum that varies across samples; gate-bank truncates seed out of its generator
+- **Issue #107** (closed): Share one pinned-download helper across tools/oracle, tools/corpus and tools/conformance
+- **Issue #108** (closed): trace.sh writes the patched cocotb shim through uv's cache and breaks later venvs
+- **Issue #105** (closed): The syntax conformance test is not run by any CI job
 - **PR #103**: fix(syntax): parse parenthesised path output lists and PATHPULSE$
 - **Issue #84** (closed): iapyx-syntax rejects two legal specify productions: the parenthesised path-output list (A.7.4) and PATHPULSE$ pulse control specparams (A.2.4)
 - **PR #106**: test: hold the Verilator strength run to the pinned-oracle gate
