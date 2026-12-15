@@ -856,6 +856,28 @@ fn directed_cases() -> Vec<Case> {
             extra,
         );
     }
+    // A negative signed base: positions below bit 0 read `x`, the rest is selected
+    // (IEEE 1364-2005 §5.2.1). Bases `-1 ..= -(len-1)`, `-len` and beyond, `+:` and `-:`.
+    for (base, extra) in [
+        (0b1111u128, 8u32), // [-1 +: 4]
+        (0b1101, 8),        // [-3 +: 4]
+        (0b1100, 8),        // [-4 +: 4]: wholly below bit 0
+        (0b1111, 4),        // [-1 +: 5]
+        (0b1011, 4),        // [-5 +: 5]
+        (0b1000, 4),        // [-8 +: 5]
+        (0b1111, 9),        // [-1 -: 2]: wholly below bit 0
+    ] {
+        push(
+            Kind::IndexedPart,
+            vec![
+                operand(8, false, 0b1010_1100, 0),
+                operand(4, true, base, 1),
+                operand(1, false, 0, 2),
+            ],
+            None,
+            extra,
+        );
+    }
     cases
 }
 

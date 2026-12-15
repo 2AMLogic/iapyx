@@ -710,12 +710,38 @@ impl Ref {
     }
 
     /// `[base+:len]` (`ascending`) or `[base-:len]` with the base read as a
-    /// `sign`-ed integer; an unknown or negative base reads all `x`.
+    /// `sign`-ed integer; an unknown base reads all `x`, and positions outside
+    /// the vector, below bit 0 included, read `x` for a negative base too.
     #[must_use]
     pub fn part_select_indexed(&self, base: &Ref, sign: Sign, len: usize, ascending: bool) -> Ref {
+        if base.has_unknown() {
+            return Ref::filled(len, Bit::X);
+        }
         let negative =
             sign == Sign::Signed && base.width() > 0 && base.bit(base.width() - 1) == Bit::One;
-        if base.has_unknown() || negative || base.width() > usize::BITS as usize {
+        if negative {
+            // Bit `k` of the result is index `base + k`; a negative index reads `x`.
+            let magnitude = base.neg(base.width(), Sign::Unsigned);
+            if base.width() > usize::BITS as usize {
+                return Ref::filled(len, Bit::X);
+            }
+            let m: usize = (0..magnitude.width())
+                .filter(|&i| magnitude.bit(i) == Bit::One)
+                .map(|i| 1usize << i)
+                .sum();
+            let out: Vec<Bit> = (0..len)
+                .rev()
+                .map(|k| {
+                    if !ascending {
+                        return Bit::X;
+                    }
+                    k.checked_sub(m)
+                        .map_or(Bit::X, |index| self.part_select(index, index).bit(0))
+                })
+                .collect();
+            return Ref::from_msb(&out);
+        }
+        if base.width() > usize::BITS as usize {
             return Ref::filled(len, Bit::X);
         }
         let acc: usize = (0..base.width())

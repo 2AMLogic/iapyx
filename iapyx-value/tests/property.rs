@@ -293,6 +293,69 @@ fn power_uses_every_exponent_bit() {
     );
 }
 
+/// A negative signed base keeps the in-range positions (IEEE 1364-2005 §5.2.1).
+/// Values are written out by hand and checked against Icarus Verilog 13.0.
+#[test]
+fn negative_base_indexed_select_keeps_in_range_bits() {
+    let v = Vec4::from_u64(8, 0b1010_1100);
+    let base = |value: i64| Vec4::from_u64(8, value as u64 & 0xff);
+    let sel = |value: i64, len: u32, up: bool| {
+        v.part_select_indexed(&base(value), Sign::Signed, len, up)
+            .to_string()
+    };
+    assert_eq!(sel(-1, 8, true), "0101100x");
+    assert_eq!(sel(-3, 8, true), "01100xxx");
+    assert_eq!(sel(-8, 8, true), "xxxxxxxx");
+    assert_eq!(sel(-1, 8, false), "xxxxxxxx");
+    // the same bits read as an unsigned base are a large positive index
+    assert_eq!(
+        v.part_select_indexed(&base(-1), Sign::Unsigned, 8, true)
+            .to_string(),
+        "xxxxxxxx"
+    );
+    // two-state path and the bit-at-a-time model agree
+    let v2 = Vec2::from_vec4(&v).unwrap();
+    let b2 = Vec2::from_vec4(&base(-1)).unwrap();
+    assert_eq!(
+        v2.part_select_indexed(&b2, Sign::Signed, 8, true)
+            .to_string(),
+        "01011000"
+    );
+    let r = Ref::from_msb(
+        &v.to_string()
+            .chars()
+            .map(|c| if c == '1' { Bit::One } else { Bit::Zero })
+            .collect::<Vec<_>>(),
+    );
+    let rb = from(&base(-1));
+    assert_eq!(
+        r.part_select_indexed(&rb, Sign::Signed, 8, true)
+            .to_msb()
+            .iter()
+            .map(|b| b.as_char())
+            .collect::<String>(),
+        "0101100x"
+    );
+}
+
+/// An unsigned all-ones base is `2^w - 1`, not `-1` (IEEE 1364-2005 §5.1.6, Table 5-6).
+#[test]
+fn unsigned_all_ones_base_with_negative_exponent_is_zero() {
+    let base = Vec4::from_u64(8, 0xff);
+    let exp = Vec4::from_u64(8, (-3i64) as u64 & 0xff);
+    let at = |sign: Sign| base.pow(&exp, 8, sign, Sign::Signed).to_string();
+    assert_eq!(at(Sign::Unsigned), "00000000");
+    assert_eq!(at(Sign::Signed), "11111111");
+    let b2 = Vec2::from_vec4(&base).unwrap();
+    let e2 = Vec2::from_vec4(&exp).unwrap();
+    assert_eq!(
+        b2.pow(&e2, 8, Sign::Unsigned, Sign::Signed)
+            .unwrap()
+            .to_string(),
+        "00000000"
+    );
+}
+
 #[test]
 fn descending_indexed_select_keeps_in_range_bits() {
     let v = Vec4::from_bits(&[

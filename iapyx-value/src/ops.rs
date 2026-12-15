@@ -595,7 +595,9 @@ impl Vec4 {
             }
             let one_at_width = from_value(&one, width);
             let minus_one_at_width = from_value(&limbs::negated(&one), width);
-            if base == one_at_width || base == minus_one_at_width {
+            // Only a signed base can hold `-1`; an unsigned all-ones base is `2^w - 1`
+            // (IEEE 1364-2005 §5.1.6, Table 5-6: "any other").
+            if base == one_at_width || (sign == Sign::Signed && base == minus_one_at_width) {
                 let odd = e.bit(0) == Bit::One;
                 return if odd { base } else { one_at_width }.resized(context, Sign::Unsigned);
             }
@@ -854,15 +856,27 @@ impl Vec4 {
     }
 
     /// Indexed part select `[base+:len]` (`ascending`) or `[base-:len]`. The
-    /// base is read with its own `sign`, so a negative signed base selects
-    /// nothing. An unknown base gives all `x`; positions outside the vector,
-    /// above the top or below bit 0, read `x`.
+    /// base is read with its own `sign`. An unknown base gives all `x`;
+    /// positions outside the vector, above the top or below bit 0, read `x`,
+    /// and the rest is selected (IEEE 1364-2005 §5.2.1), also for a negative
+    /// signed base.
     pub fn part_select_indexed(&self, base: &Vec4, sign: Sign, len: u32, ascending: bool) -> Vec4 {
         let all_x = || Vec4::unknown(len);
-        if !base.is_two_state()
-            || (sign == Sign::Signed && base.width() > 0 && base.bit(base.width() - 1) == Bit::One)
-        {
+        if !base.is_two_state() {
             return all_x();
+        }
+        let negative =
+            sign == Sign::Signed && base.width() > 0 && base.bit(base.width() - 1) == Bit::One;
+        if negative {
+            // `[-k +: len]`: the lowest `k` positions are below bit 0 and read
+            // `x`; a descending select from a negative base is entirely below.
+            let magnitude = base.neg(base.width(), Sign::Unsigned);
+            let k = match known_value(&magnitude) {
+                Some(k) if ascending && k < len as u128 => k as u32,
+                _ => return all_x(),
+            };
+            let kept = self.part_select(len - k - 1, 0).expect("msb >= lsb");
+            return Vec4::concat(&[&kept, &Vec4::unknown(k)]);
         }
         let Some(b) = known_value(base) else {
             return all_x();

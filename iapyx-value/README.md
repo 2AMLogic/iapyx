@@ -118,6 +118,13 @@ Recorded disagreements with Icarus Verilog, kept out of the comparison:
   the strongest side, Icarus Verilog often gives `x` instead. 6427 generated
   combinations were skipped for this reason; the standard's rule for the
   ambiguous case needs a reading of its own before the crate follows either.
+- Unsigned all-ones base with a negative exponent. `8'hFF ** -3` evaluated
+  at the base width: this crate and Verilator 5.050 give `00000000`, Icarus
+  Verilog 13.0 gives `11111111` (and `0` when the same operands are assigned
+  to a wider target, so its answer depends on the target width). IEEE
+  1364-2005 §5.1.6, Table 5-6 keys the `-1` row on the value `-1`, which an
+  unsigned operand cannot hold: an all-ones unsigned base is `2^w - 1`, "any
+  other", and the result is `0`. The crate follows the standard.
 
 ## Tests
 

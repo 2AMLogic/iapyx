@@ -345,7 +345,7 @@ impl Vec2 {
                 return None;
             }
             let minus_one = one.neg(width, Sign::Unsigned);
-            if base == minus_one || base == one {
+            if base == one || (sign == Sign::Signed && base == minus_one) {
                 return Some(if e.bit(0) { base } else { one });
             }
             return Some(Vec2::zero(width));
@@ -518,16 +518,24 @@ impl Vec2 {
         Some(Vec2::from_words(len, out))
     }
 
-    /// Indexed part select with the base read as a `sign`-ed integer; a
-    /// negative or out-of-range base reads `0`.
+    /// Indexed part select with the base read as a `sign`-ed integer;
+    /// positions outside the vector read `0`, also for a negative base.
     #[must_use]
     pub fn part_select_indexed(&self, base: &Vec2, sign: Sign, len: u32, ascending: bool) -> Vec2 {
+        if sign == Sign::Signed && base.width() > 0 && base.bit(base.width() - 1) {
+            let k = base.neg(base.width(), Sign::Unsigned).to_u128();
+            return match k {
+                Some(k) if ascending && k < len as u128 => {
+                    let k = k as u32;
+                    let kept = self.part_select(len - k - 1, 0).expect("msb >= lsb");
+                    Vec2::concat(&[&kept, &Vec2::zero(k)])
+                }
+                _ => Vec2::zero(len),
+            };
+        }
         let Some(b) = base.to_u128() else {
             return Vec2::zero(len);
         };
-        if sign == Sign::Signed && base.width() > 0 && base.bit(base.width() - 1) {
-            return Vec2::zero(len);
-        }
         if !ascending && b + 1 < len as u128 {
             // Reaches below bit 0: those positions read `0`, the rest is selected.
             let below = len - (b as u32 + 1);
