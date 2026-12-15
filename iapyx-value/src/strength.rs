@@ -30,9 +30,9 @@ pub enum Strength {
     /// The middle charge strength.
     Medium = 2,
     /// The strongest charge strength.
-    Large = 3,
+    Large = 4,
     /// A weak gate or resistor pull.
-    Weak = 4,
+    Weak = 3,
     /// The strength of `pullup` and `pulldown`.
     Pull = 5,
     /// The default strength of gates and continuous assignments.
@@ -47,8 +47,8 @@ impl Strength {
         Strength::HighZ,
         Strength::Small,
         Strength::Medium,
-        Strength::Large,
         Strength::Weak,
+        Strength::Large,
         Strength::Pull,
         Strength::Strong,
         Strength::Supply,
@@ -183,7 +183,7 @@ pub fn resolve(drivers: &[Driver<'_>]) -> Resolved {
             zero_bits[lane] |= low | both;
             one_bits[lane] |= high | both;
             undecided[lane] &= !(c0[lane] | c1[lane]);
-            for (bits, side) in [(c0[lane], 0), (c1[lane], 1)] {
+            for (bits, side) in [(c0[lane] & open, 0), (c1[lane] & open, 1)] {
                 let mut rest = bits;
                 while rest != 0 {
                     let bit = rest.trailing_zeros() as usize;
@@ -226,6 +226,58 @@ mod tests {
         }
         assert_eq!(one("0", Drive::SUPPLY0).strength0, vec![7]);
         assert_eq!(one("1", Drive::SUPPLY0).value.to_string(), "z");
+    }
+
+    #[test]
+    fn levels_follow_the_standards_table() {
+        // IEEE 1364-2005 §7.10-7.11: supply 7, strong 6, pull 5, large 4,
+        // weak 3, medium 2, small 1, highz 0. Written out, not read back
+        // through `from_level`.
+        let table = [
+            (Strength::Supply, 7),
+            (Strength::Strong, 6),
+            (Strength::Pull, 5),
+            (Strength::Large, 4),
+            (Strength::Weak, 3),
+            (Strength::Medium, 2),
+            (Strength::Small, 1),
+            (Strength::HighZ, 0),
+        ];
+        for (strength, level) in table {
+            assert_eq!(strength.level(), level, "{}", strength.as_str());
+            assert_eq!(Strength::from_level(level), Some(strength));
+        }
+        assert!(Strength::Large > Strength::Weak);
+        let (zero, one) = (Vec4::parse("0").unwrap(), Vec4::parse("1").unwrap());
+        let r = resolve(&[
+            Driver {
+                drive: Drive::new(Strength::Large, Strength::Large),
+                value: &zero,
+            },
+            Driver {
+                drive: Drive::WEAK,
+                value: &one,
+            },
+        ]);
+        assert_eq!(r.value.to_string(), "0");
+    }
+
+    #[test]
+    fn reported_strength_is_the_winning_one() {
+        let zero = Vec4::parse("0").unwrap();
+        let r = resolve(&[
+            Driver {
+                drive: Drive::STRONG,
+                value: &zero,
+            },
+            Driver {
+                drive: Drive::WEAK,
+                value: &zero,
+            },
+        ]);
+        assert_eq!(r.value.to_string(), "0");
+        assert_eq!(r.strength0, vec![6]);
+        assert_eq!(r.strength1, vec![0]);
     }
 
     #[test]

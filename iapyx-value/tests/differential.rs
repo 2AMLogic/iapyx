@@ -719,7 +719,7 @@ fn strength_resolution_matches_icarus_verilog() {
     let mut id = 0;
     // Drive strengths only: the charge strengths small, medium and large
     // belong to capacitive networks and are not legal on an assignment.
-    const DRIVE_LEVELS: [u8; 5] = [0, 4, 5, 6, 7];
+    const DRIVE_LEVELS: [u8; 5] = [0, 3, 5, 6, 7];
     while expected.len() < 400 {
         let levels: Vec<Strength> = (0..4)
             .map(|_| Strength::from_level(DRIVE_LEVELS[rng.below(5) as usize]).unwrap())
