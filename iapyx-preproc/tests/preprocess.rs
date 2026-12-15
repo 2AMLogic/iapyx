@@ -681,6 +681,50 @@ fn a_conditional_in_skipped_text_keeps_its_nesting_across_such_a_comment() {
         .errors("`ifdef NOPE\n`ifdef\n`endif\n`endif\nmodule m; endmodule\n")
         .iter()
         .any(|e| e.contains("`endif` without a matching")));
+
+    let out = memory.one("`ifdef NOPE\n/* never closed\n`endif\nmodule m; endmodule\n");
+    let rendered: Vec<String> = out.diagnostics.iter().map(ToString::to_string).collect();
+    assert!(
+        rendered
+            .iter()
+            .any(|d| d == "top.v:2:1: error: a block comment that starts here is never closed"),
+        "{rendered:?}"
+    );
+    assert!(
+        rendered.iter().any(|d| d.contains("has no `endif`")),
+        "the `endif` inside the comment must not end the group: {rendered:?}"
+    );
+    assert_eq!(out.text, "\n\n\n\n", "{rendered:?}");
+    assert!(out.map.check().is_ok());
+
+    for (text, at) in [
+        (
+            "`ifdef NOPE\nwire x; /* never closed\n`endif\nmodule m; endmodule\n",
+            "top.v:2:9",
+        ),
+        (
+            "`define FOO\n`ifdef FOO\n`elsif BAR /* never closed\n`endif\nmodule m; endmodule\n",
+            "top.v:3:12",
+        ),
+        (
+            "`ifdef NOPE\n`ifdef NOPE2\n`else /* never closed\n`endif\n`endif\nmodule m; endmodule\n",
+            "top.v:3:7",
+        ),
+        (
+            "`ifdef NOPE\n`ifdef NOPE2\n`endif /* never closed\n`endif\nmodule m; endmodule\n",
+            "top.v:3:8",
+        ),
+    ] {
+        let out = memory.one(text);
+        let rendered: Vec<String> = out.diagnostics.iter().map(ToString::to_string).collect();
+        assert!(
+            rendered.iter().any(|d| d
+                == &format!("{at}: error: a block comment that starts here is never closed")),
+            "{text:?}: {rendered:?}"
+        );
+        assert!(!out.text.contains("module m"), "{text:?}: {:?}", out.text);
+        assert!(out.map.check().is_ok(), "{text:?}");
+    }
 }
 
 #[test]
