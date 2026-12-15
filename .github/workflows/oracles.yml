@@ -53,6 +53,17 @@ jobs:
       - name: Run the counter design through both references
         run: tools/oracle/oracle smoke
 
+      - name: Show the Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Put the pinned wrappers on PATH
+        run: echo "$GITHUB_WORKSPACE/tools/oracle" >> "$GITHUB_PATH"
+
+      - name: Run the value library's differential tests against the pinned references
+        run: cargo test -p iapyx-value --test differential -- --nocapture
+        env:
+          IAPYX_REQUIRE_ORACLES: "1"
+
       - name: Show the build logs
         if: failure()
         run: tail -n 200 ~/.cache/iapyx/oracle/logs/*.log

@@ -556,14 +556,11 @@ impl Vec2 {
             return Vec2::concat(&[&kept, &Vec2::zero(below)]);
         }
         let lsb = if ascending { b } else { b + 1 - len as u128 };
-        if lsb > u32::MAX as u128 {
+        if lsb > u32::MAX as u128 || lsb + len as u128 - 1 > u32::MAX as u128 {
             return Vec2::zero(len);
         }
-        self.part_select(
-            ((lsb + len as u128 - 1).min(u32::MAX as u128)) as u32,
-            lsb as u32,
-        )
-        .unwrap_or_else(|| Vec2::zero(len))
+        self.part_select((lsb + len as u128 - 1) as u32, lsb as u32)
+            .unwrap_or_else(|| Vec2::zero(len))
     }
 }
 

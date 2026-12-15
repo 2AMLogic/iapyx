@@ -132,4 +132,7 @@ Recorded disagreements with Icarus Verilog, kept out of the comparison:
   the `Vec2` path against `Vec4` on known operands.
 - `tests/differential.rs`: the generated expression set against the
   reference simulators. A simulator missing from `PATH` is reported and
-  skipped, so the test runs wherever either is installed.
+  skipped, so the test runs wherever either is installed. The `pinned-oracles`
+  CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a missing simulator fail the
+  test instead; see the CI section of
+  [`tools/oracle/README.md`](../tools/oracle/README.md).
