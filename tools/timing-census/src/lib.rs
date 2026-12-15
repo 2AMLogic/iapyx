@@ -433,24 +433,32 @@ pub const CONSTRUCTS: &[Construct] = &[
     ),
     c("lib.files", "Liberty files scanned", "-", Group::Liberty),
     c(
-        "lib.arc",
-        "`related_pin` attributes, whole file",
-        "Liberty, whole file",
+        "lib.timing",
+        "`timing()` groups",
+        "Liberty `timing()` group",
         Group::Liberty,
     ),
     c(
-        "lib.when",
-        "`when` attributes, whole file",
-        "Liberty, whole file",
+        "lib.related_pin.timing",
+        "`related_pin` in `timing()` groups",
+        "Liberty `timing()` group",
         Group::Liberty,
     ),
     c(
-        "lib.three_state",
-        "`three_state` attributes, whole file",
-        "Liberty, whole file",
+        "lib.when.timing",
+        "`when` in `timing()` groups",
+        "Liberty `timing()` group",
+        Group::Liberty,
+    ),
+    c(
+        "lib.three_state.pin",
+        "`three_state` in `pin()` groups",
+        "Liberty `pin()` group",
         Group::Liberty,
     ),
 ];
+
+const SCOPED_ATTRIBUTES: &[&str] = &["related_pin", "when", "three_state"];
 
 const CHECKS: &[(&str, usize, bool)] = &[
     ("$setup", 3, false),
@@ -1204,17 +1212,181 @@ fn classify_path(text: &str, op_pos: usize, op_len: usize, census: &mut Census) 
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LibertyHit<'a> {
+    Group(&'a str),
+    Attribute {
+        name: &'a str,
+        group: Option<&'a str>,
+        after: usize,
+    },
+}
+
+struct LibertyFrame<'a> {
+    name: Option<&'a str>,
+    list: bool,
+}
+
+fn string_end(b: &[u8], open: usize) -> usize {
+    let mut i = open + 1;
+    while i < b.len() && b[i] != b'"' && b[i] != b'\n' {
+        i += if b[i] == b'\\' { 2 } else { 1 };
+    }
+    (i + 1).min(b.len())
+}
+
+fn paren_end(b: &[u8], open: usize) -> usize {
+    let mut i = open + 1;
+    let mut depth = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'"' => i = string_end(b, i),
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if depth == 0 {
+                    return i + 1;
+                }
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    b.len()
+}
+
+fn word_end(b: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < b.len() && is_ident_char(b[i]) {
+        i += 1;
+    }
+    i
+}
+
+fn enclosing<'a>(frames: &[LibertyFrame<'a>]) -> Option<&'a str> {
+    frames.iter().rev().find_map(|f| f.name)
+}
+
+fn liberty_hits(text: &str) -> Vec<LibertyHit<'_>> {
+    let b = text.as_bytes();
+    let at = |i: usize| b.get(i).copied();
+    let mut hits = Vec::new();
+    let mut frames: Vec<LibertyFrame> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                let end = string_end(b, i);
+                let colon = skip_ws(b, end);
+                if at(colon) != Some(b':') {
+                    i = end;
+                    continue;
+                }
+                let close = end.saturating_sub(1);
+                let key = &text[(i + 1).min(close)..close];
+                let value = skip_ws(b, colon + 1);
+                match at(value) {
+                    Some(b'{') | Some(b'[') => {
+                        let list = at(value) == Some(b'[');
+                        let name = key.split_once(',').map_or(key, |(name, _)| name);
+                        frames.push(LibertyFrame {
+                            name: Some(name),
+                            list,
+                        });
+                        if !list {
+                            hits.push(LibertyHit::Group(name));
+                        }
+                        i = value + 1;
+                    }
+                    _ => {
+                        hits.push(LibertyHit::Attribute {
+                            name: key,
+                            group: enclosing(&frames),
+                            after: close,
+                        });
+                        i = value;
+                    }
+                }
+            }
+            b'{' => {
+                let name = frames.last().filter(|f| f.list).and_then(|f| f.name);
+                if let Some(name) = name {
+                    hits.push(LibertyHit::Group(name));
+                }
+                frames.push(LibertyFrame { name, list: false });
+                i += 1;
+            }
+            b'[' => {
+                frames.push(LibertyFrame {
+                    name: None,
+                    list: true,
+                });
+                i += 1;
+            }
+            b'}' | b']' => {
+                frames.pop();
+                i += 1;
+            }
+            c if is_ident_char(c) => {
+                let end = word_end(b, i);
+                let name = &text[i..end];
+                let after = skip_ws(b, end);
+                match at(after) {
+                    Some(b'(') => {
+                        let close = paren_end(b, after);
+                        let brace = skip_ws(b, close);
+                        if at(brace) == Some(b'{') {
+                            hits.push(LibertyHit::Group(name));
+                            frames.push(LibertyFrame {
+                                name: Some(name),
+                                list: false,
+                            });
+                            i = brace + 1;
+                        } else {
+                            i = close;
+                        }
+                    }
+                    Some(b':') => {
+                        hits.push(LibertyHit::Attribute {
+                            name,
+                            group: enclosing(&frames),
+                            after: end,
+                        });
+                        i = after + 1;
+                    }
+                    _ => i = end,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    hits
+}
+
 pub fn scan_liberty(src: &str, census: &mut Census) {
     let text = strip_comments(src);
     census.hit("lib.files", 1);
-    census.hit("lib.arc", count_keyword(&text, "related_pin"));
-    census.hit("lib.when", count_keyword(&text, "when"));
-    census.hit("lib.three_state", count_keyword(&text, "three_state"));
-    for attr in ["timing_type", "timing_sense"] {
-        for pos in keyword_positions(&text, attr) {
-            if let Some(value) = attribute_value(&text, pos + attr.len()) {
-                census.hit(&format!("lib.{attr}.{value}"), 1);
+    for hit in liberty_hits(&text) {
+        match hit {
+            LibertyHit::Group("timing") => census.hit("lib.timing", 1),
+            LibertyHit::Attribute { name, after, .. }
+                if matches!(name, "timing_type" | "timing_sense") =>
+            {
+                if let Some(value) = attribute_value(&text, after) {
+                    census.hit(&format!("lib.{name}.{value}"), 1);
+                }
             }
+            LibertyHit::Attribute {
+                name,
+                group: Some(group),
+                ..
+            } if SCOPED_ATTRIBUTES.contains(&name) => {
+                census.hit(&format!("lib.{name}.{group}"), 1);
+            }
+            _ => {}
         }
     }
 }
@@ -1239,16 +1411,36 @@ pub fn scan_sdf(src: &str, census: &mut Census) {
     }
 }
 
-fn dynamic_label(id: &str) -> (String, &'static str) {
+fn dynamic_label(id: &str) -> (String, String) {
     if let Some(rest) = id.strip_prefix("lib.") {
         if let Some((attr, value)) = rest.split_once('.') {
-            return (format!("`{attr}` = `{value}`"), "Liberty `timing()` group");
+            if SCOPED_ATTRIBUTES.contains(&attr) {
+                return (
+                    format!("`{attr}` in `{value}()` groups"),
+                    format!("Liberty `{value}()` group"),
+                );
+            }
+            return (
+                format!("`{attr}` = `{value}`"),
+                "Liberty `timing()` group".to_string(),
+            );
         }
     }
     if let Some(rest) = id.strip_prefix("sdf.") {
-        return (format!("`{rest}`"), "SDF 3.0 ch. 3, 4");
+        return (format!("`{rest}`"), "SDF 3.0 ch. 3, 4".to_string());
     }
-    (id.to_string(), "-")
+    (id.to_string(), "-".to_string())
+}
+
+fn dynamic_rank(id: &str) -> u8 {
+    match id
+        .strip_prefix("lib.")
+        .and_then(|rest| rest.split_once('.'))
+    {
+        Some((attr, _)) if SCOPED_ATTRIBUTES.contains(&attr) => 0,
+        Some(_) => 1,
+        None => 2,
+    }
 }
 
 fn dynamic_group(id: &str) -> Option<Group> {
@@ -1300,7 +1492,7 @@ pub fn render_table(libs: &[(String, Census)]) -> String {
         .flat_map(|(_, census)| census.occurrences.keys().cloned())
         .filter(|id| dynamic_group(id).is_some() && !CONSTRUCTS.iter().any(|c| c.id == id))
         .collect();
-    dynamic.sort();
+    dynamic.sort_by_key(|id| (dynamic_rank(id), id.clone()));
     dynamic.dedup();
     for group in GROUP_ORDER {
         let mut line = format!("| **{}** | |", group.title());
@@ -1317,7 +1509,7 @@ pub fn render_table(libs: &[(String, Census)]) -> String {
             .filter(|id| dynamic_group(id) == Some(*group))
         {
             let (label, reference) = dynamic_label(id);
-            out.push_str(&render_row(&label, reference, id, libs));
+            out.push_str(&render_row(&label, &reference, id, libs));
         }
     }
     out
@@ -1480,33 +1672,149 @@ endprimitive
         assert_eq!(c.get("v.path_if"), 0);
     }
 
-    #[test]
-    fn liberty_fixture_reads_both_syntaxes() {
-        let src = r#"
+    const FIXTURE_LIB: &str = r#"
 library (demo) {
+  /* timing () { related_pin : "A"; when : "x"; } */
   cell (inv) {
-    pin (A) { direction : input; }
-    pin (Y) { direction : output;
+    function : "(A) { when } related_pin";
+    leakage_power () { related_pin : "A"; when : "!A"; value : "1"; }
+    leakage_power () { when : "A"; value : "2"; }
+    pin (A) { direction : input;
+      internal_power () { related_pin : "Y"; when : "!Y";
+        fall_power (scalar) { values ("1"); } }
+    }
+    pin (Y) { direction : output; three_state : "EN";
       timing () { related_pin : "A"; timing_sense : negative_unate;
                    when : "!EN"; cell_rise (scalar) { values ("1"); } }
       timing () { related_pin : "A"; timing_type : setup_rising; }
+      internal_power () { related_pin : "A"; when : "A";
+        rise_power (scalar) { values ("1"); } }
     }
   }
 }
-{"timing_type": "min_pulse_width", "related_pin": "CLK", "timing_sense": "positive_unate"}
 "#;
-        let c = census_of(src, Kind::Liberty);
-        for (id, want) in [
-            ("lib.files", 1),
-            ("lib.arc", 3),
-            ("lib.when", 1),
-            ("lib.timing_sense.negative_unate", 1),
-            ("lib.timing_sense.positive_unate", 1),
-            ("lib.timing_type.setup_rising", 1),
-            ("lib.timing_type.min_pulse_width", 1),
-        ] {
-            assert_eq!(c.get(id), want, "{id}");
-        }
+
+    const FIXTURE_LIB_JSON: &str = r#"
+{ "area": 1.0,
+  "leakage_power": [ { "value": 0.1, "when": "!A1" }, { "value": 0.2, "when": "A1" } ],
+  "pin,A": { "direction": "input", "function": "(A1) { when } related_pin",
+    "internal_power": [ { "related_pin": "Y", "when": "!Y",
+      "fall_power,pwr_tin": { "values": [ [ 1 ] ] } } ] },
+  "pin,Y": { "three_state": "EN", "direction": "output",
+    "timing": [ { "related_pin": "A", "timing_sense": "positive_unate" },
+                { "related_pin": "B", "when": "!EN",
+                  "cell_rise,del_1_7_7": { "values": [ [ 1 ] ] } } ],
+    "internal_power": [ { "related_pin": "A", "when": "A" } ] }
+}
+"#;
+
+    fn assert_occurrences(c: &Census, want: &[(&str, u64)]) {
+        let want: BTreeMap<String, u64> = want.iter().map(|(id, n)| (id.to_string(), *n)).collect();
+        assert_eq!(c.occurrences, want);
+    }
+
+    #[test]
+    fn liberty_fixture_attributes_each_hit_to_its_group() {
+        assert_occurrences(
+            &census_of(FIXTURE_LIB, Kind::Liberty),
+            &[
+                ("lib.files", 1),
+                ("lib.timing", 2),
+                ("lib.related_pin.timing", 2),
+                ("lib.related_pin.internal_power", 2),
+                ("lib.related_pin.leakage_power", 1),
+                ("lib.when.timing", 1),
+                ("lib.when.internal_power", 2),
+                ("lib.when.leakage_power", 2),
+                ("lib.three_state.pin", 1),
+                ("lib.timing_sense.negative_unate", 1),
+                ("lib.timing_type.setup_rising", 1),
+            ],
+        );
+    }
+
+    #[test]
+    fn json_fixture_attributes_each_hit_to_its_group() {
+        assert_occurrences(
+            &census_of(FIXTURE_LIB_JSON, Kind::Liberty),
+            &[
+                ("lib.files", 1),
+                ("lib.timing", 2),
+                ("lib.related_pin.timing", 2),
+                ("lib.related_pin.internal_power", 2),
+                ("lib.when.timing", 1),
+                ("lib.when.internal_power", 2),
+                ("lib.when.leakage_power", 2),
+                ("lib.three_state.pin", 1),
+                ("lib.timing_sense.positive_unate", 1),
+            ],
+        );
+    }
+
+    #[test]
+    fn liberty_hits_name_the_enclosing_group() {
+        let src = r#"
+when : "top";
+library (demo) {
+  pin (A[3:0]) { three_state : "EN"; }
+  cell (x) { area : 1; related_pin : "A"; values (1); }
+  bundle (a, b) { timing () { related_pin : "B"; when : "!(A[0])"; } }
+}
+"#;
+        let shape: Vec<String> = liberty_hits(&strip_comments(src))
+            .into_iter()
+            .map(|hit| match hit {
+                LibertyHit::Group(name) => format!("{name} () {{"),
+                LibertyHit::Attribute { name, group, .. } => {
+                    format!("{name} in {}", group.unwrap_or("no group"))
+                }
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "when in no group",
+                "library () {",
+                "pin () {",
+                "three_state in pin",
+                "cell () {",
+                "area in cell",
+                "related_pin in cell",
+                "bundle () {",
+                "timing () {",
+                "related_pin in timing",
+                "when in timing",
+            ]
+        );
+    }
+
+    #[test]
+    fn table_renders_scoped_liberty_rows_before_the_remainder() {
+        let a = census_of(FIXTURE_LIB, Kind::Liberty);
+        let b = Census::default();
+        let table = render_table(&[("lib-a".to_string(), a), ("lib-b".to_string(), b)]);
+        let lines: Vec<&str> = table.lines().collect();
+        let row = |label: &str| {
+            lines
+                .iter()
+                .position(|l| l.starts_with(&format!("| {label} |")))
+                .unwrap_or_else(|| panic!("no {label} row"))
+        };
+        assert_eq!(
+            lines[row("`when` in `timing()` groups")],
+            "| `when` in `timing()` groups | Liberty `timing()` group | 1 (1 file) | 0 |"
+        );
+        assert_eq!(
+            lines[row("`three_state` in `pin()` groups")],
+            "| `three_state` in `pin()` groups | Liberty `pin()` group | 1 (1 file) | 0 |"
+        );
+        assert_eq!(
+            lines[row("`when` in `leakage_power()` groups")],
+            "| `when` in `leakage_power()` groups | Liberty `leakage_power()` group | 2 (1 file) | 0 |"
+        );
+        assert!(row("`timing()` groups") < row("`when` in `timing()` groups"));
+        assert!(row("`when` in `timing()` groups") < row("`when` in `leakage_power()` groups"));
+        assert!(row("`when` in `leakage_power()` groups") < row("`timing_type` = `setup_rising`"));
     }
 
     #[test]

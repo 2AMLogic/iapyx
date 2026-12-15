@@ -231,12 +231,16 @@ block guarded by `ifdef FUNCTIONAL` counts.
 Gate primitives are counted only where the keyword is followed by an
 instantiation (optional strength, delay and instance name, then `(`), so the
 `or` of an event control is not counted. The Liberty rows count one typical
-corner per library. Liberty keyword rows (`related_pin`, `when`,
-`three_state`) are whole-file counts: Liberty also uses `related_pin` and
-`when` in `internal_power()` and `leakage_power()` groups, so these rows
-are upper bounds on the `timing()` arc counts, not the counts themselves.
-The `timing_type` and `timing_sense` rows are attributes of `timing()`
-groups only. The edge-sensitive UDP row counts parenthesised edge pairs such
+corner per library, read in the Liberty text of gf180mcu and IHP and in the
+JSON form of the sky130 views. The `related_pin`, `when` and `three_state`
+rows are scoped to the group that encloses each occurrence: `related_pin`
+and `when` inside `timing()` groups, where they describe an arc,
+`three_state` inside `pin()` groups, and the remaining `related_pin` and
+`when`, which Liberty also writes in `internal_power()` and
+`leakage_power()` groups, in rows of their own. The `timing()` groups row
+counts arcs; every arc in these libraries names one `related_pin`. The
+`timing_type` and `timing_sense` rows are attributes of `timing()` groups
+only. The edge-sensitive UDP row counts parenthesised edge pairs such
 as `(01)`; the single-symbol shorthands `r f p n *` (§8.4) are not counted,
 so it is a floor. Recorded on 2026-12-15 with
 `tools/timing-census`, which scans the four checkouts laid out as
@@ -349,9 +353,13 @@ the pinned revisions.
 | min:typ:max value triples | SDF 3.0 ch. 3 | 0 | 0 | 0 | 0 |
 | **Liberty timing views, the source of generated SDF** | | | | | |
 | Liberty files scanned | - | 428 | 229 | 229 | 1 |
-| `related_pin` attributes, whole file | Liberty, whole file | 3138 (414 files) | 5507 (211 files) | 5507 (211 files) | 647 (1 file) |
-| `when` attributes, whole file | Liberty, whole file | 6270 (416 files) | 12245 (213 files) | 12245 (213 files) | 939 (1 file) |
-| `three_state` attributes, whole file | Liberty, whole file | 13 (13 files) | 15 (15 files) | 15 (15 files) | 6 (1 file) |
+| `timing()` groups | Liberty `timing()` group | 1842 (414 files) | 3596 (211 files) | 3596 (211 files) | 384 (1 file) |
+| `related_pin` in `timing()` groups | Liberty `timing()` group | 1842 (414 files) | 3596 (211 files) | 3596 (211 files) | 384 (1 file) |
+| `when` in `timing()` groups | Liberty `timing()` group | 0 | 2892 (108 files) | 2892 (108 files) | 70 (1 file) |
+| `three_state` in `pin()` groups | Liberty `pin()` group | 13 (13 files) | 15 (15 files) | 15 (15 files) | 6 (1 file) |
+| `related_pin` in `internal_power()` groups | Liberty `internal_power()` group | 1296 (414 files) | 1911 (211 files) | 1911 (211 files) | 263 (1 file) |
+| `when` in `internal_power()` groups | Liberty `internal_power()` group | 26 (13 files) | 6587 (167 files) | 6587 (167 files) | 232 (1 file) |
+| `when` in `leakage_power()` groups | Liberty `leakage_power()` group | 6244 (416 files) | 2766 (213 files) | 2766 (213 files) | 637 (1 file) |
 | `timing_sense` = `negative_unate` | Liberty `timing()` group | 604 (251 files) | 1414 (135 files) | 1414 (135 files) | 117 (1 file) |
 | `timing_sense` = `non_unate` | Liberty `timing()` group | 91 (63 files) | 0 | 0 | 39 (1 file) |
 | `timing_sense` = `positive_unate` | Liberty `timing()` group | 668 (292 files) | 718 (120 files) | 718 (120 files) | 114 (1 file) |
@@ -408,13 +416,12 @@ the pinned revisions.
   `VDD`/`VSS` under `USE_POWER_PINS`, a conditional outside the standard's
   timing constructs.
 - **SDF and annotation.** No SDF file and no `$sdf_annotate` in any
-  repository. The whole-file `when` counts cannot say how many arcs are
-  conditional. For `ihp-sg13g2` alone, classifying each hit by its enclosing
-  group (an `awk` pass over the pinned `sg13g2_stdcell_typ_1p20V_25C.lib`,
-  not recorded by the tool) gives 384 `timing()` groups of which 70 carry a
-  `when`, so `COND` entries cover about 18% of arcs there; the other
-  libraries are not classified. Three-state arcs appear in all three, per
-  the `three_state_enable` and `three_state_disable` rows.
+  repository. Conditional arcs differ widely between the libraries: a
+  `when` guards 2892 of the 3596 `timing()` arcs of gf180mcu (80%), 70 of
+  the 384 of `ihp-sg13g2` (18%) and none of the 1842 of sky130, so `COND`
+  entries are the common case in one library, a minority in another and
+  absent from the third. Three-state arcs appear in all three, per the
+  `three_state_enable` and `three_state_disable` rows.
 
 ## What this fixes for the engine
 
@@ -430,8 +437,8 @@ Ordered by what the libraries exercise, not by what the standards allow:
 3. UDPs with edge-sensitive rows and a notifier column, the gate primitives
    `and` to `notif1`, `supply0` / `supply1` nets and `pullup`.
 4. An SDF reader for `DELAYFILE` / `CELL` / `DELAY` with `ABSOLUTE` and
-   `INCREMENT` `IOPATH` under `COND` (present on a minority of arcs in the one
-   library measured, so required but not dominant), `TIMINGCHECK` with the eight entries
+   `INCREMENT` `IOPATH` under `COND` (on 80% of gf180mcu's arcs, 18% of
+   IHP's and none of sky130's, so required and common), `TIMINGCHECK` with the eight entries
    above, `INTERCONNECT` on nets, and the matching rules of §16.2; it
    warns on what it cannot annotate and ignores `TIMINGENV` and `RETAIN`.
 5. Everything else in clauses 14 to 16 stays in scope under the
