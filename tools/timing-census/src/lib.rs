@@ -1,0 +1,1509 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const TABLE_BEGIN: &str = "<!-- timing-census:begin -->";
+pub const TABLE_END: &str = "<!-- timing-census:end -->";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Verilog,
+    Liberty,
+    Sdf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Group {
+    Verilog,
+    Specify,
+    Checks,
+    Primitives,
+    Annotation,
+    Liberty,
+}
+
+impl Group {
+    pub fn title(self) -> &'static str {
+        match self {
+            Group::Verilog => "Verilog models scanned",
+            Group::Specify => "Specify blocks and module paths (IEEE 1364-2001 clause 14)",
+            Group::Checks => "Timing checks (IEEE 1364-2001 clause 15)",
+            Group::Primitives => {
+                "Gate, switch, net and UDP constructs (IEEE 1364-2001 clauses 3, 6, 7, 8)"
+            }
+            Group::Annotation => "SDF annotation (IEEE 1364-2001 clauses 16 and 17.2.9; IEEE 1497)",
+            Group::Liberty => "Liberty timing views, the source of generated SDF",
+        }
+    }
+}
+
+pub struct Construct {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub reference: &'static str,
+    pub group: Group,
+}
+
+const fn c(
+    id: &'static str,
+    label: &'static str,
+    reference: &'static str,
+    group: Group,
+) -> Construct {
+    Construct {
+        id,
+        label,
+        reference,
+        group,
+    }
+}
+
+pub const CONSTRUCTS: &[Construct] = &[
+    c("v.files", "Verilog files scanned", "-", Group::Verilog),
+    c(
+        "v.modules",
+        "`module` definitions",
+        "1364-2001 §12.1",
+        Group::Verilog,
+    ),
+    c(
+        "v.specify",
+        "`specify` blocks",
+        "1364-2001 §14.1",
+        Group::Specify,
+    ),
+    c(
+        "v.specparam",
+        "`specparam` declarations",
+        "1364-2001 §3.11.3",
+        Group::Specify,
+    ),
+    c(
+        "v.path",
+        "module paths, all kinds",
+        "1364-2001 §14.2",
+        Group::Specify,
+    ),
+    c(
+        "v.path_parallel",
+        "parallel connection paths (`=>`)",
+        "1364-2001 §14.2.5",
+        Group::Specify,
+    ),
+    c(
+        "v.path_full",
+        "full connection paths (`*>`)",
+        "1364-2001 §14.2.5",
+        Group::Specify,
+    ),
+    c(
+        "v.path_edge",
+        "edge-sensitive paths",
+        "1364-2001 §14.2.3",
+        Group::Specify,
+    ),
+    c(
+        "v.path_datasrc",
+        "data-source suffix (`out : data`, `+:`, `-:`)",
+        "1364-2001 §14.2.3",
+        Group::Specify,
+    ),
+    c(
+        "v.path_polarity",
+        "polarity-sensitive paths (`+=>`, `-=>`, `+:`, `-:`)",
+        "1364-2001 §14.2.7",
+        Group::Specify,
+    ),
+    c(
+        "v.path_if",
+        "state-dependent paths (`if`)",
+        "1364-2001 §14.2.4",
+        Group::Specify,
+    ),
+    c(
+        "v.ifnone",
+        "`ifnone` paths",
+        "1364-2001 §14.2.4",
+        Group::Specify,
+    ),
+    c(
+        "v.delay_1",
+        "path delays with one value",
+        "1364-2001 §14.3.1",
+        Group::Specify,
+    ),
+    c(
+        "v.delay_2",
+        "path delays with two values (rise, fall)",
+        "1364-2001 §14.3.1",
+        Group::Specify,
+    ),
+    c(
+        "v.delay_3",
+        "path delays with three values (rise, fall, turn-off)",
+        "1364-2001 §14.3.1",
+        Group::Specify,
+    ),
+    c(
+        "v.delay_6_12",
+        "path delays with six or twelve values",
+        "1364-2001 §14.3.1",
+        Group::Specify,
+    ),
+    c(
+        "v.mintypmax",
+        "min:typ:max delay triples",
+        "1364-2001 §14.3.1, 4.3",
+        Group::Specify,
+    ),
+    c(
+        "v.pathpulse",
+        "`PATHPULSE$` specparams",
+        "1364-2001 §14.6.1",
+        Group::Specify,
+    ),
+    c(
+        "v.pulsestyle",
+        "`pulsestyle_ondetect` / `pulsestyle_onevent`",
+        "1364-2001 §14.6.4.1",
+        Group::Specify,
+    ),
+    c(
+        "v.showcancelled",
+        "`showcancelled` / `noshowcancelled`",
+        "1364-2001 §14.6.4.2",
+        Group::Specify,
+    ),
+    c("v.setup", "`$setup`", "1364-2001 §15.2.1", Group::Checks),
+    c("v.hold", "`$hold`", "1364-2001 §15.2.2", Group::Checks),
+    c(
+        "v.setuphold",
+        "`$setuphold`",
+        "1364-2001 §15.2.3",
+        Group::Checks,
+    ),
+    c(
+        "v.removal",
+        "`$removal`",
+        "1364-2001 §15.2.4",
+        Group::Checks,
+    ),
+    c(
+        "v.recovery",
+        "`$recovery`",
+        "1364-2001 §15.2.5",
+        Group::Checks,
+    ),
+    c("v.recrem", "`$recrem`", "1364-2001 §15.2.6", Group::Checks),
+    c("v.skew", "`$skew`", "1364-2001 §15.3.1", Group::Checks),
+    c(
+        "v.timeskew",
+        "`$timeskew`",
+        "1364-2001 §15.3.2",
+        Group::Checks,
+    ),
+    c(
+        "v.fullskew",
+        "`$fullskew`",
+        "1364-2001 §15.3.3",
+        Group::Checks,
+    ),
+    c("v.width", "`$width`", "1364-2001 §15.3.4", Group::Checks),
+    c("v.period", "`$period`", "1364-2001 §15.3.5", Group::Checks),
+    c(
+        "v.nochange",
+        "`$nochange`",
+        "1364-2001 §15.3.6",
+        Group::Checks,
+    ),
+    c(
+        "v.notifier",
+        "timing checks with a notifier argument",
+        "1364-2001 §15.5",
+        Group::Checks,
+    ),
+    c(
+        "v.cond_event",
+        "conditioned events (`&&&`)",
+        "1364-2001 §15.6",
+        Group::Checks,
+    ),
+    c(
+        "v.edge_spec",
+        "`edge [ ]` edge-control specifiers",
+        "1364-2001 §15.4",
+        Group::Checks,
+    ),
+    c(
+        "v.delayed_sig",
+        "delayed reference or data arguments",
+        "1364-2001 §15.8",
+        Group::Checks,
+    ),
+    c(
+        "v.gate",
+        "logic gate primitives (`and` ... `notif1`)",
+        "1364-2001 §7.2-7.4",
+        Group::Primitives,
+    ),
+    c(
+        "v.gate_delay",
+        "gate primitives with a `#` delay",
+        "1364-2001 §7.1.3, 7.14",
+        Group::Primitives,
+    ),
+    c(
+        "v.switch",
+        "MOS, CMOS and bidirectional switch primitives",
+        "1364-2001 §7.5-7.7",
+        Group::Primitives,
+    ),
+    c(
+        "v.pull",
+        "`pullup` / `pulldown` sources",
+        "1364-2001 §7.8",
+        Group::Primitives,
+    ),
+    c(
+        "v.strength",
+        "drive strength specifications",
+        "1364-2001 §7.1.2, 7.9",
+        Group::Primitives,
+    ),
+    c(
+        "v.assign_delay",
+        "continuous assignments with a `#` delay",
+        "1364-2001 §6.1.3",
+        Group::Primitives,
+    ),
+    c(
+        "v.net_delay",
+        "net declarations with a `#` delay",
+        "1364-2001 §6.1.3, 7.14",
+        Group::Primitives,
+    ),
+    c(
+        "v.supply",
+        "`supply0` / `supply1` nets",
+        "1364-2001 §3.7.5",
+        Group::Primitives,
+    ),
+    c(
+        "v.tri",
+        "`tri0` / `tri1` / `trireg` nets",
+        "1364-2001 §3.7.3, 3.7.4",
+        Group::Primitives,
+    ),
+    c(
+        "v.wired",
+        "`wand` / `wor` / `triand` / `trior` nets",
+        "1364-2001 §3.7.2",
+        Group::Primitives,
+    ),
+    c(
+        "v.udp",
+        "user-defined primitives",
+        "1364-2001 §8.1",
+        Group::Primitives,
+    ),
+    c(
+        "v.udp_edge",
+        "edge-sensitive UDP table rows",
+        "1364-2001 §8.4",
+        Group::Primitives,
+    ),
+    c(
+        "v.sdf_annotate",
+        "`$sdf_annotate` calls",
+        "1364-2001 §17.2.9",
+        Group::Annotation,
+    ),
+    c("sdf.files", "SDF files scanned", "-", Group::Annotation),
+    c(
+        "sdf.DELAYFILE",
+        "`DELAYFILE`",
+        "SDF 3.0 ch. 3, 4",
+        Group::Annotation,
+    ),
+    c(
+        "sdf.ABSOLUTE",
+        "`ABSOLUTE` delays",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c(
+        "sdf.INCREMENT",
+        "`INCREMENT` delays",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c("sdf.IOPATH", "`IOPATH`", "SDF 3.0 ch. 3", Group::Annotation),
+    c("sdf.COND", "`COND`", "SDF 3.0 ch. 3", Group::Annotation),
+    c(
+        "sdf.CONDELSE",
+        "`CONDELSE`",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c(
+        "sdf.RETAIN",
+        "`RETAIN` output retain delays",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c(
+        "sdf.INTERCONNECT",
+        "`INTERCONNECT`",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c("sdf.PORT", "`PORT`", "SDF 3.0 ch. 3", Group::Annotation),
+    c(
+        "sdf.NETDELAY",
+        "`NETDELAY`",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c("sdf.DEVICE", "`DEVICE`", "SDF 3.0 ch. 3", Group::Annotation),
+    c(
+        "sdf.PATHPULSE",
+        "`PATHPULSE`",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c(
+        "sdf.PATHPULSEPERCENT",
+        "`PATHPULSEPERCENT`",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c(
+        "sdf.TIMINGCHECK",
+        "`TIMINGCHECK`",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c("sdf.SETUP", "`SETUP`", "SDF 3.0 ch. 3", Group::Annotation),
+    c("sdf.HOLD", "`HOLD`", "SDF 3.0 ch. 3", Group::Annotation),
+    c(
+        "sdf.SETUPHOLD",
+        "`SETUPHOLD`",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c(
+        "sdf.RECOVERY",
+        "`RECOVERY`",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c(
+        "sdf.REMOVAL",
+        "`REMOVAL`",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c("sdf.RECREM", "`RECREM`", "SDF 3.0 ch. 3", Group::Annotation),
+    c("sdf.WIDTH", "`WIDTH`", "SDF 3.0 ch. 3", Group::Annotation),
+    c("sdf.PERIOD", "`PERIOD`", "SDF 3.0 ch. 3", Group::Annotation),
+    c("sdf.SKEW", "`SKEW`", "SDF 3.0 ch. 3", Group::Annotation),
+    c(
+        "sdf.NOCHANGE",
+        "`NOCHANGE`",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c(
+        "sdf.TIMINGENV",
+        "`TIMINGENV`",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c(
+        "sdf.PATHCONSTRAINT",
+        "`PATHCONSTRAINT`",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c(
+        "sdf.mintypmax",
+        "min:typ:max value triples",
+        "SDF 3.0 ch. 3",
+        Group::Annotation,
+    ),
+    c("lib.files", "Liberty files scanned", "-", Group::Liberty),
+    c(
+        "lib.arc",
+        "`timing()` groups (`related_pin`)",
+        "Liberty `timing()` group",
+        Group::Liberty,
+    ),
+    c(
+        "lib.when",
+        "`when` conditions",
+        "Liberty `timing()` group",
+        Group::Liberty,
+    ),
+    c(
+        "lib.three_state",
+        "`three_state` conditions",
+        "Liberty `timing()` group",
+        Group::Liberty,
+    ),
+];
+
+const CHECKS: &[(&str, usize, bool)] = &[
+    ("$setup", 3, false),
+    ("$hold", 3, false),
+    ("$setuphold", 4, true),
+    ("$recovery", 3, false),
+    ("$removal", 3, false),
+    ("$recrem", 4, true),
+    ("$skew", 3, false),
+    ("$timeskew", 4, false),
+    ("$fullskew", 4, false),
+    ("$width", 3, false),
+    ("$period", 2, false),
+    ("$nochange", 4, false),
+];
+
+const GATES: &[&str] = &[
+    "and", "or", "xor", "nand", "nor", "xnor", "buf", "not", "bufif0", "bufif1", "notif0", "notif1",
+];
+
+const SWITCHES: &[&str] = &[
+    "tran", "tranif0", "tranif1", "rtran", "rtranif0", "rtranif1", "cmos", "rcmos", "pmos", "nmos",
+    "rpmos", "rnmos",
+];
+
+const STRENGTHS: &[&str] = &[
+    "strong0", "strong1", "pull0", "pull1", "weak0", "weak1", "highz0", "highz1",
+];
+
+const NET_TYPES: &[&str] = &[
+    "wire", "tri", "wand", "wor", "tri0", "tri1", "trireg", "triand", "trior", "supply0",
+    "supply1", "uwire",
+];
+
+const GROUP_ORDER: &[Group] = &[
+    Group::Verilog,
+    Group::Specify,
+    Group::Checks,
+    Group::Primitives,
+    Group::Annotation,
+    Group::Liberty,
+];
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Census {
+    pub occurrences: BTreeMap<String, u64>,
+    pub files_with: BTreeMap<String, u64>,
+}
+
+impl Census {
+    fn hit(&mut self, id: &str, n: usize) {
+        if n > 0 {
+            *self.occurrences.entry(id.to_string()).or_insert(0) += n as u64;
+        }
+    }
+
+    pub fn absorb(&mut self, file: Census) {
+        for (id, n) in file.occurrences {
+            if n > 0 {
+                *self.occurrences.entry(id.clone()).or_insert(0) += n;
+                *self.files_with.entry(id).or_insert(0) += 1;
+            }
+        }
+    }
+
+    pub fn get(&self, id: &str) -> u64 {
+        self.occurrences.get(id).copied().unwrap_or(0)
+    }
+}
+
+pub fn kind_of(path: &Path) -> Option<Kind> {
+    let name = path.file_name()?.to_str()?;
+    if name.ends_with(".lib.json") || name.ends_with(".lib") {
+        Some(Kind::Liberty)
+    } else if name.ends_with(".sdf") {
+        Some(Kind::Sdf)
+    } else if name.ends_with(".v") {
+        Some(Kind::Verilog)
+    } else {
+        None
+    }
+}
+
+pub fn scan_source(src: &str, kind: Kind, census: &mut Census) {
+    match kind {
+        Kind::Verilog => scan_verilog(src, census),
+        Kind::Liberty => scan_liberty(src, census),
+        Kind::Sdf => scan_sdf(src, census),
+    }
+}
+
+pub fn scan_path(root: &Path) -> Result<Census, String> {
+    scan_selected(root, None, None)
+}
+
+pub const RECORDED_RECIPE: &[(&str, &str, &str)] = &[
+    ("sky130_fd_sc_hd", "sky130/cells", "v"),
+    ("sky130_fd_sc_hd", "sky130/models", "v"),
+    (
+        "sky130_fd_sc_hd",
+        "sky130/cells",
+        "lib:tt_025C_1v80.lib.json",
+    ),
+    ("gf180mcu_fd_sc_mcu7t5v0", "gf7/cells", "v"),
+    ("gf180mcu_fd_sc_mcu7t5v0", "gf7/models", "v"),
+    (
+        "gf180mcu_fd_sc_mcu7t5v0",
+        "gf7/cells",
+        "lib:tt_025C_5v00.lib",
+    ),
+    ("gf180mcu_fd_sc_mcu9t5v0", "gf9/cells", "v"),
+    ("gf180mcu_fd_sc_mcu9t5v0", "gf9/models", "v"),
+    (
+        "gf180mcu_fd_sc_mcu9t5v0",
+        "gf9/cells",
+        "lib:tt_025C_5v00.lib",
+    ),
+    (
+        "ihp-sg13g2",
+        "ihp/ihp-sg13g2/libs.ref/sg13g2_stdcell/verilog",
+        "v",
+    ),
+    (
+        "ihp-sg13g2",
+        "ihp/ihp-sg13g2/libs.ref/sg13g2_stdcell/lib",
+        "lib:typ_1p20V_25C.lib",
+    ),
+];
+
+pub fn recorded_census(root: &Path) -> Result<Vec<(String, Census)>, String> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut censuses: Vec<Census> = Vec::new();
+    for (label, relative, filter) in RECORDED_RECIPE {
+        let (kind_name, suffix) = match filter.split_once(':') {
+            Some((kind, suffix)) => (kind, Some(suffix)),
+            None => (*filter, None),
+        };
+        let kind = match kind_name {
+            "v" => Kind::Verilog,
+            "lib" => Kind::Liberty,
+            _ => Kind::Sdf,
+        };
+        let scanned = scan_selected_files(&root.join(relative), Some(kind), suffix)?;
+        let i = match labels.iter().position(|l| l == label) {
+            Some(i) => i,
+            None => {
+                labels.push(label.to_string());
+                censuses.push(Census::default());
+                labels.len() - 1
+            }
+        };
+        for (_, one) in scanned {
+            censuses[i].absorb(one);
+        }
+    }
+    Ok(labels.into_iter().zip(censuses).collect())
+}
+
+pub fn scan_selected(
+    root: &Path,
+    kind: Option<Kind>,
+    suffix: Option<&str>,
+) -> Result<Census, String> {
+    let mut total = Census::default();
+    for (_, one) in scan_selected_files(root, kind, suffix)? {
+        total.absorb(one);
+    }
+    Ok(total)
+}
+
+pub fn scan_selected_files(
+    root: &Path,
+    kind: Option<Kind>,
+    suffix: Option<&str>,
+) -> Result<Vec<(PathBuf, Census)>, String> {
+    let mut files = Vec::new();
+    collect_files(root, &mut files).map_err(|e| format!("{}: {e}", root.display()))?;
+    files.sort();
+    let mut scanned = Vec::new();
+    for path in files {
+        let selected = match kind_of(&path) {
+            Some(found) if kind.is_none_or(|k| k == found) => Some(found),
+            _ => None,
+        };
+        let name_matches = suffix.is_none_or(|s| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(s))
+        });
+        if let (Some(found), true) = (selected, name_matches) {
+            let src = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut one = Census::default();
+            scan_source(&src, found, &mut one);
+            scanned.push((path, one));
+        }
+    }
+    Ok(scanned)
+}
+
+fn collect_files(root: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    if root.is_dir() {
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            collect_files(&entry.path(), out)?;
+        }
+    } else if root.is_file() {
+        out.push(root.to_path_buf());
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no such file or directory",
+        ));
+    }
+    Ok(())
+}
+
+fn strip_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                out.push(b' ');
+                i += 1;
+            }
+        } else if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            out.push(b' ');
+            out.push(b' ');
+            i += 2;
+            while i < b.len() {
+                if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    out.push(b' ');
+                    out.push(b' ');
+                    i += 2;
+                    break;
+                }
+                out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                i += 1;
+            }
+        } else if b[i] == b'"' {
+            out.push(b[i]);
+            i += 1;
+            while i < b.len() && b[i] != b'"' && b[i] != b'\n' {
+                if b[i] == b'\\' && i + 1 < b.len() {
+                    out.push(b[i]);
+                    i += 1;
+                }
+                out.push(b[i]);
+                i += 1;
+            }
+            if i < b.len() && b[i] == b'"' {
+                out.push(b[i]);
+                i += 1;
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_ident_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c == b'$'
+}
+
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn keyword_positions(text: &str, kw: &str) -> Vec<usize> {
+    let b = text.as_bytes();
+    let mut positions = Vec::new();
+    let mut start = 0;
+    while let Some(rel) = text[start..].find(kw) {
+        let pos = start + rel;
+        let end = pos + kw.len();
+        let before_ok = pos == 0 || !is_ident_char(b[pos - 1]);
+        let after_ok = end >= b.len() || !is_ident_char(b[end]);
+        if before_ok && after_ok {
+            positions.push(pos);
+        }
+        start = end;
+    }
+    positions
+}
+
+fn count_keyword(text: &str, kw: &str) -> usize {
+    keyword_positions(text, kw).len()
+}
+
+fn count_followed_by(text: &str, kws: &[&str], ch: u8) -> usize {
+    let b = text.as_bytes();
+    let mut n = 0;
+    for kw in kws {
+        for pos in keyword_positions(text, kw) {
+            let mut i = skip_ws(b, pos + kw.len());
+            if i < b.len() && b[i] == b'(' {
+                match close_paren(b, i + 1) {
+                    Some(close) => i = skip_ws(b, close + 1),
+                    None => continue,
+                }
+            }
+            if i < b.len() && b[i] == ch {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn keyword_spans(text: &str, open_kw: &str, close_kw: &str) -> Vec<(usize, usize)> {
+    let closes = keyword_positions(text, close_kw);
+    let mut spans = Vec::new();
+    for open in keyword_positions(text, open_kw) {
+        match closes.iter().find(|c| **c > open) {
+            Some(close) => spans.push((open, close + close_kw.len())),
+            None => spans.push((open, text.len())),
+        }
+    }
+    spans
+}
+
+fn close_paren(b: &[u8], from: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, &c) in b.iter().enumerate().skip(from) {
+        match c {
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn open_paren(b: &[u8], before: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = before;
+    while i > 0 {
+        i -= 1;
+        match b[i] {
+            b')' => depth += 1,
+            b'(' => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_args(text: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut current = String::new();
+    for ch in text.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                current.push(ch);
+            }
+            ',' if depth == 0 => args.push(std::mem::take(&mut current)),
+            _ => current.push(ch),
+        }
+    }
+    args.push(current);
+    args
+}
+
+fn ends_with_digit(s: &[u8]) -> bool {
+    s.iter()
+        .rev()
+        .find(|c| !c.is_ascii_whitespace())
+        .is_some_and(|c| c.is_ascii_digit())
+}
+
+fn starts_with_digit(b: &[u8], mut i: usize) -> Option<usize> {
+    i = skip_ws(b, i);
+    if i < b.len() && b[i].is_ascii_digit() {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+fn has_mintypmax(s: &str) -> bool {
+    count_mintypmax(s) > 0
+}
+
+fn count_mintypmax(s: &str) -> usize {
+    let b = s.as_bytes();
+    let mut n = 0;
+    for i in 0..b.len() {
+        if b[i] == b':' && ends_with_digit(&b[..i]) {
+            let second = match starts_with_digit(b, i + 1) {
+                Some(j) => {
+                    let mut k = j;
+                    while k < b.len() && (b[k].is_ascii_digit() || b[k] == b'.') {
+                        k += 1;
+                    }
+                    k
+                }
+                None => continue,
+            };
+            let mut l = skip_ws(b, second);
+            if l < b.len() && b[l] == b':' {
+                l += 1;
+                if starts_with_digit(b, l).is_some() {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+fn delay_arity(delay: &str) -> usize {
+    let b = delay.as_bytes();
+    match delay.find('(') {
+        Some(open) => match close_paren(b, open + 1) {
+            Some(close) => {
+                let inner = &delay[open + 1..close];
+                split_args(inner).len()
+            }
+            None => 1,
+        },
+        None => 1,
+    }
+}
+
+fn starts_with_edge(lhs: &str) -> bool {
+    let lhs = lhs.trim_start();
+    ["posedge", "negedge", "edge"]
+        .iter()
+        .any(|e| lhs.starts_with(e) && !lhs[e.len()..].starts_with(is_ident_char_str))
+}
+
+fn is_ident_char_str(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$'
+}
+
+fn is_udp_symbol(c: u8) -> bool {
+    matches!(
+        c,
+        b'0' | b'1' | b'x' | b'X' | b'z' | b'Z' | b'?' | b'b' | b'B' | b'*'
+    )
+}
+
+fn count_udp_edges(text: &str, spans: &[(usize, usize)]) -> usize {
+    let b = text.as_bytes();
+    let mut n = 0;
+    for &(a, z) in spans {
+        let mut i = a;
+        while i + 2 < z {
+            if b[i] == b'(' {
+                let j = skip_ws(b, i + 1);
+                if j + 1 < z && is_udp_symbol(b[j]) && is_udp_symbol(b[j + 1]) {
+                    let k = skip_ws(b, j + 2);
+                    if k < z && b[k] == b')' {
+                        n += 1;
+                        i = k + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    n
+}
+
+fn attribute_value(text: &str, from: usize) -> Option<String> {
+    let b = text.as_bytes();
+    let mut i = skip_ws(b, from);
+    if i < b.len() && b[i] == b'"' {
+        i += 1;
+    }
+    i = skip_ws(b, i);
+    if i >= b.len() || b[i] != b':' {
+        return None;
+    }
+    i = skip_ws(b, i + 1);
+    if i < b.len() && b[i] == b'"' {
+        i += 1;
+    }
+    let start = i;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+        i += 1;
+    }
+    if i == start {
+        None
+    } else {
+        Some(text[start..i].to_string())
+    }
+}
+
+pub fn scan_verilog(src: &str, census: &mut Census) {
+    let text = strip_comments(src);
+    let b = text.as_bytes();
+    census.hit("v.files", 1);
+    census.hit("v.modules", count_keyword(&text, "module"));
+
+    let specify = keyword_spans(&text, "specify", "endspecify");
+    census.hit("v.specify", specify.len());
+    let in_specify = |pos: usize| specify.iter().any(|&(a, z)| pos >= a && pos < z);
+    for (kw, id) in [
+        ("if", "v.path_if"),
+        ("ifnone", "v.ifnone"),
+        ("specparam", "v.specparam"),
+        ("pulsestyle_ondetect", "v.pulsestyle"),
+        ("pulsestyle_onevent", "v.pulsestyle"),
+        ("showcancelled", "v.showcancelled"),
+        ("noshowcancelled", "v.showcancelled"),
+    ] {
+        census.hit(
+            id,
+            keyword_positions(&text, kw)
+                .into_iter()
+                .filter(|&p| in_specify(p))
+                .count(),
+        );
+    }
+    let mut start = 0;
+    while let Some(rel) = text[start..].find("PATHPULSE$") {
+        let pos = start + rel;
+        if pos == 0 || !is_ident_char(b[pos - 1]) {
+            census.hit("v.pathpulse", 1);
+        }
+        start = pos + "PATHPULSE$".len();
+    }
+
+    for op in ["=>", "*>"] {
+        let mut start = 0;
+        while let Some(rel) = text[start..].find(op) {
+            let pos = start + rel;
+            classify_path(&text, pos, op.len(), census);
+            start = pos + op.len();
+        }
+    }
+
+    for (name, notifier_idx, has_delayed) in CHECKS {
+        let id = format!("v.{}", &name[1..]);
+        let positions = keyword_positions(&text, name);
+        census.hit(&id, positions.len());
+        let mut notifiers = 0;
+        let mut delayed = 0;
+        for pos in positions {
+            let open = skip_ws(b, pos + name.len());
+            if open >= b.len() || b[open] != b'(' {
+                continue;
+            }
+            let close = match close_paren(b, open + 1) {
+                Some(x) => x,
+                None => continue,
+            };
+            let args = split_args(&text[open + 1..close]);
+            if args.len() > *notifier_idx && !args[*notifier_idx].trim().is_empty() {
+                notifiers += 1;
+            }
+            if *has_delayed
+                && args.len() > 7
+                && (!args[6].trim().is_empty() || !args[7].trim().is_empty())
+            {
+                delayed += 1;
+            }
+        }
+        census.hit("v.notifier", notifiers);
+        census.hit("v.delayed_sig", delayed);
+    }
+    census.hit("v.cond_event", text.matches("&&&").count());
+    census.hit(
+        "v.edge_spec",
+        keyword_positions(&text, "edge")
+            .into_iter()
+            .filter(|&p| {
+                let i = skip_ws(b, p + "edge".len());
+                i < b.len() && b[i] == b'['
+            })
+            .count(),
+    );
+    census.hit("v.sdf_annotate", count_keyword(&text, "$sdf_annotate"));
+
+    census.hit(
+        "v.gate",
+        GATES.iter().map(|g| count_keyword(&text, g)).sum(),
+    );
+    census.hit("v.gate_delay", count_followed_by(&text, GATES, b'#'));
+    census.hit(
+        "v.switch",
+        SWITCHES.iter().map(|g| count_keyword(&text, g)).sum(),
+    );
+    census.hit(
+        "v.pull",
+        ["pullup", "pulldown"]
+            .iter()
+            .map(|g| count_keyword(&text, g))
+            .sum(),
+    );
+    census.hit(
+        "v.strength",
+        STRENGTHS.iter().map(|g| count_keyword(&text, g)).sum(),
+    );
+    census.hit(
+        "v.assign_delay",
+        count_followed_by(&text, &["assign"], b'#'),
+    );
+    census.hit("v.net_delay", count_followed_by(&text, NET_TYPES, b'#'));
+    census.hit(
+        "v.supply",
+        ["supply0", "supply1"]
+            .iter()
+            .map(|g| count_keyword(&text, g))
+            .sum(),
+    );
+    census.hit(
+        "v.tri",
+        ["tri0", "tri1", "trireg"]
+            .iter()
+            .map(|g| count_keyword(&text, g))
+            .sum(),
+    );
+    census.hit(
+        "v.wired",
+        ["wand", "wor", "triand", "trior"]
+            .iter()
+            .map(|g| count_keyword(&text, g))
+            .sum(),
+    );
+    let primitives = keyword_spans(&text, "primitive", "endprimitive");
+    census.hit("v.udp", primitives.len());
+    census.hit("v.udp_edge", count_udp_edges(&text, &primitives));
+}
+
+fn classify_path(text: &str, op_pos: usize, op_len: usize, census: &mut Census) {
+    let b = text.as_bytes();
+    census.hit("v.path", 1);
+    census.hit(
+        if b[op_pos] == b'*' {
+            "v.path_full"
+        } else {
+            "v.path_parallel"
+        },
+        1,
+    );
+    let open = match open_paren(b, op_pos) {
+        Some(x) => x,
+        None => return,
+    };
+    let close = match close_paren(b, op_pos + op_len - 1) {
+        Some(x) => x,
+        None => return,
+    };
+    let lhs = text[open + 1..op_pos].trim();
+    let rhs = text[op_pos + op_len..close].trim();
+    if starts_with_edge(lhs) {
+        census.hit("v.path_edge", 1);
+    }
+    let mut polarity = lhs.ends_with('+') || lhs.ends_with('-');
+    if let Some(colon) = rhs.find(':') {
+        census.hit("v.path_datasrc", 1);
+        let head = rhs[..colon].trim_end();
+        polarity |= head.ends_with('+') || head.ends_with('-');
+    }
+    census.hit("v.path_polarity", usize::from(polarity));
+    let after = text[close + 1..].trim_start();
+    if let Some(rest) = after.strip_prefix('=') {
+        let end = rest.find(';').unwrap_or(rest.len());
+        let delay = &rest[..end];
+        let arity = delay_arity(delay);
+        census.hit(
+            match arity {
+                1 => "v.delay_1",
+                2 => "v.delay_2",
+                3 => "v.delay_3",
+                _ => "v.delay_6_12",
+            },
+            1,
+        );
+        if has_mintypmax(delay) {
+            census.hit("v.mintypmax", 1);
+        }
+    }
+}
+
+pub fn scan_liberty(src: &str, census: &mut Census) {
+    let text = strip_comments(src);
+    census.hit("lib.files", 1);
+    census.hit("lib.arc", count_keyword(&text, "related_pin"));
+    census.hit("lib.when", count_keyword(&text, "when"));
+    census.hit("lib.three_state", count_keyword(&text, "three_state"));
+    for attr in ["timing_type", "timing_sense"] {
+        for pos in keyword_positions(&text, attr) {
+            if let Some(value) = attribute_value(&text, pos + attr.len()) {
+                census.hit(&format!("lib.{attr}.{value}"), 1);
+            }
+        }
+    }
+}
+
+pub fn scan_sdf(src: &str, census: &mut Census) {
+    let text = strip_comments(src);
+    let b = text.as_bytes();
+    census.hit("sdf.files", 1);
+    census.hit("sdf.mintypmax", count_mintypmax(&text));
+    for i in 0..b.len() {
+        if b[i] != b'(' {
+            continue;
+        }
+        let start = skip_ws(b, i + 1);
+        let mut j = start;
+        while j < b.len() && (b[j].is_ascii_uppercase() || b[j].is_ascii_digit() || b[j] == b'_') {
+            j += 1;
+        }
+        if j > start {
+            census.hit(&format!("sdf.{}", &text[start..j]), 1);
+        }
+    }
+}
+
+fn dynamic_label(id: &str) -> (String, &'static str) {
+    if let Some(rest) = id.strip_prefix("lib.") {
+        if let Some((attr, value)) = rest.split_once('.') {
+            return (format!("`{attr}` = `{value}`"), "Liberty `timing()` group");
+        }
+    }
+    if let Some(rest) = id.strip_prefix("sdf.") {
+        return (format!("`{rest}`"), "SDF 3.0 ch. 3, 4");
+    }
+    (id.to_string(), "-")
+}
+
+fn dynamic_group(id: &str) -> Option<Group> {
+    if id.starts_with("lib.") {
+        Some(Group::Liberty)
+    } else if id.starts_with("sdf.") {
+        Some(Group::Annotation)
+    } else {
+        None
+    }
+}
+
+fn cell(id: &str, census: &Census) -> String {
+    let n = census.get(id);
+    if id.ends_with(".files") || n == 0 {
+        return n.to_string();
+    }
+    let files = census.files_with.get(id).copied().unwrap_or(0);
+    if files <= 1 {
+        format!("{n} (1 file)")
+    } else {
+        format!("{n} ({files} files)")
+    }
+}
+
+pub fn render_row(label: &str, reference: &str, id: &str, libs: &[(String, Census)]) -> String {
+    let mut line = format!("| {label} | {reference} |");
+    for (_, census) in libs {
+        line.push_str(&format!(" {} |", cell(id, census)));
+    }
+    line.push('\n');
+    line
+}
+
+pub fn render_table(libs: &[(String, Census)]) -> String {
+    let mut out = String::new();
+    out.push_str("| Construct | Reference |");
+    for (label, _) in libs {
+        out.push_str(&format!(" {label} |"));
+    }
+    out.push('\n');
+    out.push_str("|---|---|");
+    for _ in libs {
+        out.push_str("---:|");
+    }
+    out.push('\n');
+    let mut dynamic: Vec<String> = libs
+        .iter()
+        .flat_map(|(_, census)| census.occurrences.keys().cloned())
+        .filter(|id| dynamic_group(id).is_some() && !CONSTRUCTS.iter().any(|c| c.id == id))
+        .collect();
+    dynamic.sort();
+    dynamic.dedup();
+    for group in GROUP_ORDER {
+        let mut line = format!("| **{}** | |", group.title());
+        for _ in libs {
+            line.push_str(" |");
+        }
+        out.push_str(&line);
+        out.push('\n');
+        for c in CONSTRUCTS.iter().filter(|c| c.group == *group) {
+            out.push_str(&render_row(c.label, c.reference, c.id, libs));
+        }
+        for id in dynamic
+            .iter()
+            .filter(|id| dynamic_group(id) == Some(*group))
+        {
+            let (label, reference) = dynamic_label(id);
+            out.push_str(&render_row(&label, reference, id, libs));
+        }
+    }
+    out
+}
+
+pub fn extract_table(doc: &str) -> Option<&str> {
+    let begin = doc.find(TABLE_BEGIN)? + TABLE_BEGIN.len();
+    let end = doc[begin..].find(TABLE_END)? + begin;
+    Some(doc[begin..end].trim_matches('\n'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE_V: &str = r#"
+`timescale 1ns/1ps
+// comment with => $setup specify
+/* block $hold */
+module demo (input a, b, clk, output y /* => */);
+  supply1 vdd;
+  wire (supply1) #1 p;
+  assign #2 w = a & b;
+  and #3 g1 (n1, a, b);
+  bufif0 (strong0, weak1) #4 t1 (y, n1, b);
+  pullup (p);
+  reg notifier;
+  specify
+    specparam t_r = 1:2:3;
+    if (b) (a => y) = (t_r, 2:3:4);
+    ifnone (a => y) = 1;
+    (b +=> y) = (1, 2);
+    (posedge clk => (y : a)) = (1:2:3, 4:5:6);
+    (negedge clk *> (y -: 1'b0)) = 0;
+    (clk, a *> y) = (1, 2, 3);
+    specparam PATHPULSE$a$y = (1, 2);
+    pulsestyle_ondetect y;
+    showcancelled y;
+    $setuphold (posedge clk, posedge a, 1:2:3, 4:5:6, notifier,,, delayed_clk, delayed_a);
+    $width (posedge clk &&& en, 1.0, 0, notifier);
+    $period (negedge clk, 2);
+  endspecify
+  initial $sdf_annotate("demo.sdf");
+endmodule
+primitive dff_udp (q, clk, d, notifier);
+  output q; reg q;
+  input clk, d, notifier;
+  table
+    (01) 0 : ? : 0 ;
+    r ? ? : ? : - ;
+  endtable
+endprimitive
+"#;
+
+    fn census_of(src: &str, kind: Kind) -> Census {
+        let mut census = Census::default();
+        scan_source(src, kind, &mut census);
+        census
+    }
+
+    #[test]
+    fn strip_comments_keeps_strings_and_lines() {
+        let out = strip_comments("a // x => y\nb /* p\n q */ c \"s // t\" d");
+        assert_eq!(out, "a          \nb     \n      c \"s // t\" d");
+    }
+
+    #[test]
+    fn count_keyword_respects_identifier_boundaries() {
+        assert_eq!(count_keyword("$setup $setuphold setup", "$setup"), 1);
+        assert_eq!(count_keyword("module endmodule modules", "module"), 1);
+    }
+
+    #[test]
+    fn verilog_fixture_counts_each_construct() {
+        let c = census_of(FIXTURE_V, Kind::Verilog);
+        for (id, want) in [
+            ("v.files", 1),
+            ("v.modules", 1),
+            ("v.specify", 1),
+            ("v.specparam", 2),
+            ("v.path", 6),
+            ("v.path_parallel", 4),
+            ("v.path_full", 2),
+            ("v.path_edge", 2),
+            ("v.path_datasrc", 2),
+            ("v.path_polarity", 2),
+            ("v.path_if", 1),
+            ("v.ifnone", 1),
+            ("v.delay_1", 2),
+            ("v.delay_2", 3),
+            ("v.delay_3", 1),
+            ("v.mintypmax", 2),
+            ("v.pathpulse", 1),
+            ("v.pulsestyle", 1),
+            ("v.showcancelled", 1),
+            ("v.setuphold", 1),
+            ("v.width", 1),
+            ("v.period", 1),
+            ("v.notifier", 2),
+            ("v.delayed_sig", 1),
+            ("v.cond_event", 1),
+            ("v.gate", 2),
+            ("v.gate_delay", 2),
+            ("v.switch", 0),
+            ("v.pull", 1),
+            ("v.strength", 2),
+            ("v.assign_delay", 1),
+            ("v.net_delay", 1),
+            ("v.supply", 2),
+            ("v.udp", 1),
+            ("v.udp_edge", 1),
+            ("v.sdf_annotate", 1),
+            ("v.edge_spec", 0),
+        ] {
+            assert_eq!(c.get(id), want, "{id}");
+        }
+    }
+
+    #[test]
+    fn comments_are_not_counted() {
+        let c = census_of(
+            "// (a => b) = 1; $setup(x, y, 1)\nmodule m; endmodule\n",
+            Kind::Verilog,
+        );
+        assert_eq!(c.get("v.path"), 0);
+        assert_eq!(c.get("v.setup"), 0);
+        assert_eq!(c.get("v.modules"), 1);
+    }
+
+    #[test]
+    fn behavioural_if_is_not_a_state_dependent_path() {
+        let c = census_of(
+            "module m; always @(*) if (a) y = b; endmodule",
+            Kind::Verilog,
+        );
+        assert_eq!(c.get("v.path_if"), 0);
+    }
+
+    #[test]
+    fn liberty_fixture_reads_both_syntaxes() {
+        let src = r#"
+library (demo) {
+  cell (inv) {
+    pin (A) { direction : input; }
+    pin (Y) { direction : output;
+      timing () { related_pin : "A"; timing_sense : negative_unate;
+                   when : "!EN"; cell_rise (scalar) { values ("1"); } }
+      timing () { related_pin : "A"; timing_type : setup_rising; }
+    }
+  }
+}
+{"timing_type": "min_pulse_width", "related_pin": "CLK", "timing_sense": "positive_unate"}
+"#;
+        let c = census_of(src, Kind::Liberty);
+        for (id, want) in [
+            ("lib.files", 1),
+            ("lib.arc", 3),
+            ("lib.when", 1),
+            ("lib.timing_sense.negative_unate", 1),
+            ("lib.timing_sense.positive_unate", 1),
+            ("lib.timing_type.setup_rising", 1),
+            ("lib.timing_type.min_pulse_width", 1),
+        ] {
+            assert_eq!(c.get(id), want, "{id}");
+        }
+    }
+
+    #[test]
+    fn sdf_fixture_counts_keywords_and_triples() {
+        let src = r#"
+(DELAYFILE
+  (SDFVERSION "3.0") ; header
+  (CELL (CELLTYPE "dff") (INSTANCE top/u1)
+    (DELAY (ABSOLUTE
+      (COND en (IOPATH CLK Q (1:2:3) (4:5:6)))
+      (INTERCONNECT a b (0.1))))
+    (TIMINGCHECK (SETUPHOLD D CLK (1) (2)))
+    (TIMINGENV (PATHCONSTRAINT a b (3))))))
+"#;
+        let c = census_of(src, Kind::Sdf);
+        for (id, want) in [
+            ("sdf.files", 1),
+            ("sdf.DELAYFILE", 1),
+            ("sdf.ABSOLUTE", 1),
+            ("sdf.IOPATH", 1),
+            ("sdf.COND", 1),
+            ("sdf.INTERCONNECT", 1),
+            ("sdf.TIMINGCHECK", 1),
+            ("sdf.SETUPHOLD", 1),
+            ("sdf.TIMINGCHECK", 1),
+            ("sdf.mintypmax", 2),
+            ("sdf.INCREMENT", 0),
+        ] {
+            assert_eq!(c.get(id), want, "{id}");
+        }
+    }
+
+    #[test]
+    fn scan_path_aggregates_files_and_walks_directories() {
+        let dir = std::env::temp_dir().join(format!("timing-census-test-{}", std::process::id()));
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(
+            dir.join("a.v"),
+            "module a; specify (x => y) = 1; endspecify endmodule",
+        )
+        .unwrap();
+        fs::write(
+            sub.join("b.v"),
+            "module b; specify (x => y) = 1; endspecify endmodule",
+        )
+        .unwrap();
+        fs::write(sub.join("ignore.txt"), FIXTURE_V).unwrap();
+        let c = scan_path(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(c.get("v.files"), 2);
+        assert_eq!(c.get("v.path"), 2);
+        assert_eq!(c.files_with["v.path"], 2);
+        assert_eq!(c.files_with.get("v.setuphold"), None);
+    }
+
+    #[test]
+    fn table_renders_counts_and_file_counts() {
+        let a = census_of(FIXTURE_V, Kind::Verilog);
+        let b = Census::default();
+        let table = render_table(&[("lib-a".to_string(), a), ("lib-b".to_string(), b)]);
+        assert!(table.starts_with("| Construct | Reference | lib-a | lib-b |\n"));
+        assert!(table.contains(
+            "| **Specify blocks and module paths (IEEE 1364-2001 clause 14)** | | | |\n"
+        ));
+        assert!(table.contains("| `$setuphold` | 1364-2001 §15.2.3 | 1 (1 file) | 0 |\n"));
+        assert!(table.contains("| SDF files scanned | - | 0 | 0 |\n"));
+        assert!(table.lines().all(|l| l.ends_with('|')));
+    }
+
+    #[test]
+    fn extract_table_reads_between_markers() {
+        let doc = format!("intro\n{TABLE_BEGIN}\n| a |\n{TABLE_END}\noutro");
+        assert_eq!(extract_table(&doc), Some("| a |"));
+        assert_eq!(extract_table("no markers"), None);
+    }
+}

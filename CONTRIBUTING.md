@@ -16,6 +16,7 @@ on the licence (read on 2026-12-14; check again before relying on a row):
 | slang, cocotb, Yosys, sv-tests | MIT, BSD-3-Clause, ISC, ISC | May be read for design ideas. Do not copy or transliterate. Running sv-tests against iapyx is the point of it |
 | Icarus Verilog and its `ivtest` suite, GTKWave | GPL-2.0 | Run as external programs. Source only through the spec route below |
 | Verilator | LGPL-3.0 or Artistic-2.0 (dual, per its own notice) | Run as an external program. Source only through the spec route below |
+| Open-PDK standard-cell libraries: sky130, gf180mcu, IHP SG13G2 (Verilog models, Liberty views) | Apache-2.0 (read on 2026-12-15) | Count constructs and cite the revision; do not copy model files or fragments into this repository |
 
 Running any of these as an external program is fine: the reference
 simulators are oracles, and a test suite executed against iapyx is not
