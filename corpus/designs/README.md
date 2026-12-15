@@ -30,10 +30,15 @@ zero without a warning. `tools/corpus/tests/test_gates.py` fails on that.
 - **Icarus Verilog 13.0**, compiled with `-gspecify -ginterconnect`, applies
   the `IOPATH` delays (for example the 80 ps clock-to-Q, visible as
   `35080 ps`), and the interconnect delays between whole nets. It reports
-  the timing checks as unsupported, and an `INTERCONNECT` whose end is a
-  bit-select of a vector net (`f2/q` onto `q[2]` in `gate-shift` and
-  `gate-johnson`) as `SDF ERROR: Could not find intermodpath!` and skips it;
-  the run still completes.
+  the timing checks as unsupported. It resolves an `INTERCONNECT` by its
+  destination port and does not check the named source, so an entry must
+  name the real driver anyway: SDF 3.0 keys it on the source-to-load pair,
+  and an implementation that does will annotate a different path from
+  Icarus if the file is wrong. An entry for a path the netlist does not
+  have, or one that ends on a net Icarus cannot resolve (a vector declared
+  wider than the bits driven), is reported as `SDF ERROR: Could not find
+  intermodpath!` on stdout, exits 0 and drops the delay. None of the three
+  designs has such an entry, and `test_gates.py` fails on that message.
 - **Verilator 5.054** ignores `$sdf_annotate` and the specify blocks
   (`SPECIFYIGN`); the entries pass `-Wno-fatal` so that it builds and runs
   the netlist without delays.

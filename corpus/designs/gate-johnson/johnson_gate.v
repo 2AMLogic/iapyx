@@ -8,12 +8,12 @@ module johnson_gate (
     output wire [3:0] q,
     output wire       any_low
 );
-    wire [3:0] d;
+    wire d0;
     wire low_pair;
 
-    g_inv  n0 (.y(d[0]),  .a(q[3]));
+    g_inv  n0 (.y(d0),  .a(q[3]));
 
-    g_dff  f0 (.q(q[0]), .qn(), .d(d[0]), .clk(clk), .rst_n(rst_n));
+    g_dff  f0 (.q(q[0]), .qn(), .d(d0), .clk(clk), .rst_n(rst_n));
     g_dff  f1 (.q(q[1]), .qn(), .d(q[0]), .clk(clk), .rst_n(rst_n));
     g_dff  f2 (.q(q[2]), .qn(), .d(q[1]), .clk(clk), .rst_n(rst_n));
     g_dff  f3 (.q(q[3]), .qn(), .d(q[2]), .clk(clk), .rst_n(rst_n));

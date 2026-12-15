@@ -58,6 +58,10 @@ class GateDelays(unittest.TestCase):
                 run = subprocess.run(
                     ["vvp", str(out)], cwd=sdf.parent, capture_output=True, text=True
                 )
+            self.assertEqual(run.returncode, 0, f"{name}: {run.stderr}")
+            self.assertNotIn(
+                "SDF ERROR", run.stdout, f"{name}: a declared delay was dropped"
+            )
             times = {int(m) for m in re.findall(r"^\s*(\d+) ps", run.stdout, re.M)}
             self.assertTrue(
                 any(t % CLOCK_PERIOD_PS for t in times),
