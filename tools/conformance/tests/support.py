@@ -18,6 +18,12 @@ REPO = TOOL_DIR.parent.parent
 PIN_KEYS = ("revision", "url", "sha256", "licence")
 REVISION = "c" * 40
 
+# The time limit every phase of a stub meant to finish gets. A stub needs a
+# few hundredths of that, so a loaded runner cannot turn its `fail` or
+# `unsupported` into a `timeout`. The hanging test names its own `:timeout:`
+# so no run waits this long for it.
+STUB_TIMEOUT = 30
+
 LICENSE = "Copyright (C) 2099 Nobody\nISC permission text.\n"
 
 LRM = (
@@ -138,11 +144,14 @@ def directive(path):
     return ""
 
 
-def behave(act):
+def behave(act, phase):
     if act == "crash":
         os.kill(os.getpid(), signal.SIGSEGV)
-    if act == "hang":
-        time.sleep(5)
+    # Only the simulation hangs: a build has no per-test limit to end it
+    # early, so every run would wait for --build-timeout. The sleep outlasts
+    # any limit the tests pass, so a hang is always recorded as a timeout.
+    if act == "hang" and phase == "run":
+        time.sleep(60)
 
 
 if name == "iverilog":
@@ -158,7 +167,7 @@ if name == "iverilog":
     if act == "sorry":
         print("sorry: fake construct not supported.")
         sys.exit(1)
-    behave(act)
+    behave(act, "build")
     out.write_text(text)
     sys.exit(0)
 
@@ -177,7 +186,7 @@ if name == "verilator":
     if act == "sorry":
         print("%Error-unsupported: fake construct")
         sys.exit(1)
-    behave(act)
+    behave(act, "build")
     mdir.mkdir(parents=True, exist_ok=True)
     model = mdir / ("V" + top)
     model.write_text(
@@ -207,7 +216,7 @@ if act == "runtime-sorry":
 if act == "load-error":
     print("top.vvp: Program not runnable, 1 errors.")
     sys.exit(1)
-behave(act)
+behave(act, "run")
 sys.exit(0)
 """
 
@@ -271,9 +280,8 @@ class ConformanceTestCase(unittest.TestCase):
         )
 
     def outcomes(self, *args, **overrides):
-        # The fake simulators hang for a while; every run gets short limits
-        # unless a test names its own.
-        args = ("--timeout", "0.5", "--build-timeout", "0.5", *args)
+        # Every run gets the stubs' limit unless a test names its own.
+        args = ("--timeout", STUB_TIMEOUT, "--build-timeout", STUB_TIMEOUT, *args)
         result = self.conformance(
             "run", "--out", self.tmp / "results.json", *args, **overrides
         )
