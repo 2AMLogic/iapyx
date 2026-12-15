@@ -93,6 +93,8 @@ pub enum SyntaxKind {
     PLUS_COLON,
     DASH_COLON,
     ARROW,
+    /// The logical equivalence operator `<->` of IEEE 1800 (§11.4.7).
+    EQUIV,
     TILDE_AMP,
     TILDE_PIPE,
     TILDE_CARET,
@@ -1309,6 +1311,7 @@ impl SyntaxKind {
             Self::PLUS_COLON => "`+:`",
             Self::DASH_COLON => "`-:`",
             Self::ARROW => "`->`",
+            Self::EQUIV => "`<->`",
             Self::TILDE_AMP => "`~&`",
             Self::TILDE_PIPE => "`~|`",
             Self::TILDE_CARET | Self::CARET_TILDE => "`~^`",

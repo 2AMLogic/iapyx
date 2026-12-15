@@ -1569,3 +1569,61 @@ fn a_modport_method_prototype_with_its_return_type() {
         "endinterface\n",
     ));
 }
+
+#[test]
+fn the_logical_implication_and_equivalence_operators() {
+    // §11.4.7, Table 11-5: `->` and `<->` are the lowest-precedence binary
+    // operators and group to the right.
+    assert_eq!(sv_kinds("a <-> b"), vec![IDENT, EQUIV, IDENT]);
+    // The Verilog-2005 reading has no such operator.
+    assert_eq!(
+        kinds("a<->b", Language::Verilog2005),
+        vec![IDENT, LT, ARROW, IDENT]
+    );
+    let parsed = ok(concat!(
+        "module top();\n",
+        "  wire a, b, c, d;\n",
+        "  assign c = a <-> b;\n",
+        "  assign d = a -> b;\n",
+        "  assign d = a -> b -> c;\n",
+        "  assign d = (a -> b) <-> c;\n",
+        "  assign d = a && b -> c || d;\n",
+        "  assign d = a ? b : c -> d;\n",
+        "  event ev;\n",
+        "  initial begin\n",
+        "    a = b -> c -> d;\n",
+        "    -> ev;\n",
+        "    #5 -> ev;\n",
+        "    if (a -> b) -> ev;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|n| n.kind() == EVENT_TRIGGER)
+            .count(),
+        3
+    );
+    // Implication binds looser than `?:` and than `&&` / `||`.
+    let parsed = ok("module m; wire a, b, c, d; assign d = a ? b : c -> d; endmodule\n");
+    let tree = dump(&parsed.syntax());
+    let binary = tree.find("BINARY_EXPR").expect("a binary expression");
+    let conditional = tree.find("CONDITIONAL_EXPR").expect("a conditional");
+    assert!(
+        binary < conditional,
+        "`->` must enclose the conditional:\n{tree}"
+    );
+    // Chains nest to the right: `a -> (b -> c)`.
+    let parsed = ok("module m; wire a, b, c, d; assign d = a -> b -> c; endmodule\n");
+    let outer = node(&parsed, BINARY_EXPR);
+    let inner: Vec<_> = outer
+        .descendants()
+        .filter(|n| n.kind() == BINARY_EXPR)
+        .collect();
+    assert_eq!(inner.len(), 1);
+    assert_eq!(inner[0].text(), "b -> c");
+    // Malformed input terminates with a diagnostic, not a hang.
+    assert!(!parse_systemverilog("module m; wire a; assign a = b <->; endmodule\n").is_ok());
+}

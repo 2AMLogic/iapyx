@@ -576,6 +576,7 @@ impl<'a> Lexer<'a> {
             b'!' if self.starts_with(b"!==") => (NE3, 3),
             b'!' if self.starts_with(b"!=") => (NE, 2),
             b'!' => (BANG, 1),
+            b'<' if self.language.is_systemverilog() && self.starts_with(b"<->") => (EQUIV, 3),
             b'<' if self.starts_with(b"<<<=") => (ASHL_EQ, 4),
             b'<' if self.starts_with(b"<<=") => (SHL_EQ, 3),
             b'<' if self.starts_with(b"<<<") => (ASHL, 3),

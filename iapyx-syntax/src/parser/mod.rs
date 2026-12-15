@@ -1411,7 +1411,7 @@ impl<'s> Parser<'s> {
             }
             self.expect(RPAREN);
         } else {
-            self.mintypmax();
+            self.cond_expr();
         }
         self.complete(mark);
     }
@@ -2856,8 +2856,30 @@ impl<'s> Parser<'s> {
 
     // ---- expressions ----------------------------------------------------------
 
-    /// An expression (§A.8.1): a binary chain, then a conditional.
+    /// An expression (§A.8.1): a conditional, then the logical implication
+    /// `->` and equivalence `<->` of IEEE 1800 (§11.4.7, Table 11-5), the
+    /// lowest-precedence operators, which group to the right.
     fn expr(&mut self) {
+        if !self.enter() {
+            self.error("expression nested too deeply");
+            return;
+        }
+        self.flush_trivia();
+        let start = self.events.len();
+        self.cond_expr();
+        if self.is_sv() && self.at_any(&[ARROW, EQUIV]) {
+            self.open_before(start, BINARY_EXPR);
+            self.bump();
+            self.expr();
+            self.events.push(Event::Finish);
+        }
+        self.leave();
+    }
+
+    /// A binary chain, then a conditional (§A.8.1, §5.1.13): an expression
+    /// without the implication operators. A delay value is read with it, so
+    /// that `#5 -> ev;` stays a delay and an event trigger.
+    fn cond_expr(&mut self) {
         if !self.enter() {
             self.error("expression nested too deeply");
             return;
@@ -2870,8 +2892,9 @@ impl<'s> Parser<'s> {
             self.expr();
             self.expect(COLON);
             // Right-associative (§5.1.13): the false branch is itself an
-            // expression, so `a ? b : c ? d : e` nests to the right.
-            self.expr();
+            // expression, so `a ? b : c ? d : e` nests to the right. It
+            // stops before `->`, which binds looser than `?:`.
+            self.cond_expr();
         }
         self.complete(mark);
         self.leave();
