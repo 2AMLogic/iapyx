@@ -16,4 +16,5 @@ Read on:   <date>
 Scope:     <what behaviour this covers>
 ```
 
-A pull request that changes this directory changes nothing outside it.
+A pull request that changes this directory changes nothing outside it except
+[`docs/sources.md`](../sources.md), where each spec records its provenance.
