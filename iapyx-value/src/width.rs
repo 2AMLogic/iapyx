@@ -86,7 +86,10 @@ pub const fn replication(width: u32, count: u32) -> Option<u32> {
 /// their expression. Pass only the context-determined operands.
 #[must_use]
 pub fn expression_sign(operands: impl IntoIterator<Item = Sign>) -> Sign {
-    if operands.into_iter().all(|s| s == Sign::Signed) {
+    let mut operands = operands.into_iter().peekable();
+    // No context-determined operand (every one is self-determined): nothing
+    // makes the expression signed, so it is unsigned.
+    if operands.peek().is_some() && operands.all(|s| s == Sign::Signed) {
         Sign::Signed
     } else {
         Sign::Unsigned

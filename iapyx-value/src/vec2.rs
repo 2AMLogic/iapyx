@@ -351,7 +351,8 @@ impl Vec2 {
             return Some(Vec2::zero(width));
         }
         let mut result = one;
-        for i in (0..width).rev() {
+        // The exponent keeps its own width: every one of its bits takes part.
+        for i in (0..width.max(e.width())).rev() {
             let mut t = vec![0u64; lanes];
             limbs::mul(&result.words, &result.words, &mut t);
             result = Vec2::from_words(width, t);
@@ -527,14 +528,13 @@ impl Vec2 {
         if sign == Sign::Signed && base.width() > 0 && base.bit(base.width() - 1) {
             return Vec2::zero(len);
         }
-        let lsb = if ascending {
-            b
-        } else {
-            if b + 1 < len as u128 {
-                return Vec2::zero(len);
-            }
-            b + 1 - len as u128
-        };
+        if !ascending && b + 1 < len as u128 {
+            // Reaches below bit 0: those positions read `0`, the rest is selected.
+            let below = len - (b as u32 + 1);
+            let kept = self.part_select(b as u32, 0).expect("msb >= lsb");
+            return Vec2::concat(&[&kept, &Vec2::zero(below)]);
+        }
+        let lsb = if ascending { b } else { b + 1 - len as u128 };
         if lsb > u32::MAX as u128 {
             return Vec2::zero(len);
         }

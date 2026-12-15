@@ -89,7 +89,6 @@ fn any_unknown(v: &Vec4) -> bool {
 
 /// Build a vector from a two's complement value held in `lanes_for(width)` limbs.
 fn from_value(value: &[u64], width: u32) -> Vec4 {
-    let _lanes = lanes_for(width);
     Vec4::from_value(width, value)
 }
 
@@ -492,10 +491,12 @@ impl Vec4 {
 
     /// Unary minus at `width`.
     pub fn neg(&self, width: u32, sign: Sign) -> Vec4 {
-        let a = self.resized(width, sign);
-        if !a.is_two_state() {
+        // An unknown bit anywhere in the operand gives all `x`, even in a part
+        // a narrower context would drop (see `binary_known`).
+        if !self.is_two_state() {
             return Vec4::unknown(width);
         }
+        let a = self.resized(width, sign);
         let mut out = vec![0u64; a.lanes()];
         limbs::neg(a.one_plane(), &mut out);
         from_value(&out, width)
@@ -576,6 +577,9 @@ impl Vec4 {
         let eval = width.max(self.width());
         let context = width;
         let width = eval;
+        // The exponent is self-determined and keeps its own width, so every
+        // one of its bits takes part, not only those below the base width.
+        let exp_bits = eval.max(exp.width());
         let base = self.resized(eval, sign);
         // The exponent is self-determined: it keeps its own width.
         let e = exp.clone();
@@ -587,7 +591,7 @@ impl Vec4 {
         };
         if exp_sign == Sign::Signed && limbs::is_negative(e.one_plane(), e.width()) {
             if limbs::is_zero(base.one_plane()) {
-                return Vec4::unknown(width);
+                return Vec4::unknown(context);
             }
             let one_at_width = from_value(&one, width);
             let minus_one_at_width = from_value(&limbs::negated(&one), width);
@@ -598,7 +602,7 @@ impl Vec4 {
             return Vec4::zero(context);
         }
         let mut result = one.clone();
-        for i in (0..width).rev() {
+        for i in (0..exp_bits).rev() {
             let mut t = vec![0u64; lanes];
             limbs::mul(&result, &result, &mut t);
             result = t;
@@ -677,7 +681,6 @@ impl Vec4 {
         v
     }
 
-    /// Logical shift right by `amount` bits at `width`, filling with zeros.
     /// Logical shift right by `amount` bits at `width`, filling with zeros.
     pub fn shr(&self, amount: &Vec4, width: u32, sign: Sign) -> Vec4 {
         self.shift_right_fill(amount, width, sign, false)
@@ -852,7 +855,8 @@ impl Vec4 {
 
     /// Indexed part select `[base+:len]` (`ascending`) or `[base-:len]`. The
     /// base is read with its own `sign`, so a negative signed base selects
-    /// nothing. An unknown base gives all `x`; positions outside the vector read `x`.
+    /// nothing. An unknown base gives all `x`; positions outside the vector,
+    /// above the top or below bit 0, read `x`.
     pub fn part_select_indexed(&self, base: &Vec4, sign: Sign, len: u32, ascending: bool) -> Vec4 {
         let all_x = || Vec4::unknown(len);
         if !base.is_two_state()
@@ -863,14 +867,14 @@ impl Vec4 {
         let Some(b) = known_value(base) else {
             return all_x();
         };
-        let lsb = if ascending {
-            b
-        } else {
-            if b + 1 < len as u128 {
-                return all_x();
-            }
-            b + 1 - len as u128
-        };
+        if !ascending && b + 1 < len as u128 {
+            // `[b -: len]` reaches below bit 0: only those positions read `x`
+            // (IEEE 1364-2005 §5.2.1); bits `b..=0` are still selected.
+            let below = len - (b as u32 + 1);
+            let kept = self.part_select(b as u32, 0).expect("msb >= lsb");
+            return Vec4::concat(&[&kept, &Vec4::unknown(below)]);
+        }
+        let lsb = if ascending { b } else { b + 1 - len as u128 };
         if lsb > u32::MAX as u128 {
             return all_x();
         }

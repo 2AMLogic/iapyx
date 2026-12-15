@@ -324,6 +324,11 @@ impl Ref {
     /// Two's complement negation at `width`, bit by bit.
     #[must_use]
     pub fn neg(&self, width: usize, sign: Sign) -> Ref {
+        // An unknown bit anywhere in the operand gives all `x`, even in a part
+        // a narrower context would drop: the operand is never narrowed.
+        if self.has_unknown() {
+            return Ref::filled(width, Bit::X);
+        }
         let zero = Ref::from_u64(0, width);
         zero.sub(&self.resized(width, sign), width, Sign::Unsigned)
     }
@@ -537,7 +542,8 @@ impl Ref {
         }
         let one = Ref::from_u64(1, width);
         let mut result = one;
-        for i in (0..width).rev() {
+        // The exponent keeps its own width: every one of its bits takes part.
+        for i in (0..width.max(e.width())).rev() {
             result = result.mul(&result, width, Sign::Unsigned);
             if e.bit(i) == Bit::One {
                 result = result.mul(&base, width, Sign::Unsigned);
@@ -716,8 +722,20 @@ impl Ref {
             .filter(|&i| base.bit(i) == Bit::One)
             .map(|i| 1usize << i)
             .sum();
-        let lsb = if ascending { acc } else { acc + 1 - len };
-        self.part_select(lsb + len - 1, lsb)
+        if ascending {
+            return self.part_select(acc + len - 1, acc);
+        }
+        // `[acc -: len]`: positions below bit 0 read `x`, the rest is selected.
+        let out: Vec<Bit> = (0..len)
+            .rev()
+            .map(|k| {
+                // bit `k` of the result is index `acc + 1 + k - len`
+                (acc + 1 + k)
+                    .checked_sub(len)
+                    .map_or(Bit::X, |index| self.part_select(index, index).bit(0))
+            })
+            .collect();
+        Ref::from_msb(&out)
     }
 
     /// Bits `lsb..=msb`, most significant first. Positions outside the vector read `x`.

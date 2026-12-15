@@ -180,8 +180,8 @@ proptest! {
         }
         let len = (msb % 9) + 1;
         let vbase = of(&base);
-        assert_same(va.part_select_indexed(&vbase, s, len, true), indexed(&a, &base, s, len as usize, true), "+:")?;
-        assert_same(va.part_select_indexed(&vbase, s, len, false), indexed(&a, &base, s, len as usize, false), "-:")?;
+        assert_same(va.part_select_indexed(&vbase, s, len, true), a.part_select_indexed(&base, s, len as usize, true), "+:")?;
+        assert_same(va.part_select_indexed(&vbase, s, len, false), a.part_select_indexed(&base, s, len as usize, false), "-:")?;
     }
 
     #[test]
@@ -204,42 +204,6 @@ proptest! {
         assert_same(a2.shr_arithmetic(&amt2, w, s).to_vec4(), from(&ra.shr_arithmetic(&amt, w, s)), ">>> 2-state")?;
         assert_same(a2.resized(w + 5, s).to_vec4(), from(&ra.resized(w + 5, s)), "resize 2-state")?;
     }
-}
-
-fn indexed(v: &Ref, base: &Ref, sign: Sign, len: usize, ascending: bool) -> Ref {
-    let w = v.width();
-    let mut out = vec![Bit::X; len];
-    let negative =
-        sign == Sign::Signed && base.width() > 0 && base.bit(base.width() - 1) == Bit::One;
-    if let Some(acc) = ref_to_usize(base).filter(|_| !negative) {
-        let lo = if ascending {
-            Some(acc)
-        } else {
-            acc.checked_sub(len - 1)
-        };
-        let Some(lo) = lo else {
-            return Ref::from_msb(&out);
-        };
-        for (k, slot) in out.iter_mut().enumerate() {
-            let index = lo + len - 1 - k;
-            if index < w {
-                *slot = v.bit(index);
-            }
-        }
-    }
-    Ref::from_msb(&out)
-}
-
-fn ref_to_usize(r: &Ref) -> Option<usize> {
-    if r.has_unknown() || r.width() > usize::BITS as usize {
-        return None;
-    }
-    Some(
-        (0..r.width())
-            .filter(|&i| r.bit(i) == Bit::One)
-            .map(|i| 1usize << i)
-            .sum(),
-    )
 }
 
 fn resolve_bit_by_bit(drivers: &[(Drive, &Ref)]) -> Ref {
@@ -278,4 +242,109 @@ proptest! {
         let expected = resolve_bit_by_bit(&[(drives[0], &a), (drives[1], &b), (drives[2], &c)]);
         prop_assert_eq!(resolve(&drivers).value.to_string(), expected.to_string(), "resolve");
     }
+}
+
+/// Expected values below are written out by hand (checked against Icarus
+/// Verilog 13.0 and Verilator 5.050), not derived from the reference model,
+/// so a defect the model shares with the library cannot hide.
+#[test]
+fn power_uses_every_exponent_bit() {
+    let at = |base: u64, bw: u32, exp: u64, ew: u32, width: u32| {
+        Vec4::from_u64(bw, base)
+            .pow(
+                &Vec4::from_u64(ew, exp),
+                width,
+                Sign::Unsigned,
+                Sign::Unsigned,
+            )
+            .to_string()
+    };
+    // 2**256 is 0 in eight bits, not 1: bit 8 of the exponent is above the base width.
+    assert_eq!(at(2, 8, 256, 32, 8), "00000000");
+    assert_eq!(at(6, 8, 1024, 32, 8), "00000000");
+    // an exponent wider than 64 bits, with its only set bit above bit 63
+    let mut wide = Vec4::from_u64(65, 0);
+    wide.set_bit(64, Bit::One);
+    assert_eq!(
+        Vec4::from_u64(8, 2)
+            .pow(&wide, 8, Sign::Unsigned, Sign::Unsigned)
+            .to_string(),
+        "00000000"
+    );
+    assert_eq!(at(2, 8, 512, 65, 8), "00000000");
+    // an odd base is unaffected by exponent bits above the width
+    assert_eq!(at(3, 8, 256, 32, 8), "00000001");
+    // the shorter-exponent case still works
+    assert_eq!(at(2, 8, 7, 3, 8), "10000000");
+    // the two-state path agrees
+    let two2 = |w: u32, v: u64| Vec2::from_vec4(&Vec4::from_u64(w, v)).unwrap();
+    let two = two2(8, 2).pow(&two2(32, 256), 8, Sign::Unsigned, Sign::Unsigned);
+    assert_eq!(two.unwrap().to_string(), "00000000");
+    // and so does the reference model
+    let r = from(&Vec4::from_u64(8, 2)).pow(
+        &from(&Vec4::from_u64(32, 256)),
+        8,
+        Sign::Unsigned,
+        Sign::Unsigned,
+    );
+    assert_eq!(
+        r.to_msb().iter().map(|b| b.as_char()).collect::<String>(),
+        "00000000"
+    );
+}
+
+#[test]
+fn descending_indexed_select_keeps_in_range_bits() {
+    let v = Vec4::from_bits(&[
+        Bit::One,
+        Bit::Zero,
+        Bit::One,
+        Bit::Zero,
+        Bit::One,
+        Bit::One,
+        Bit::Zero,
+        Bit::Zero,
+    ]); // 8'b1010_1100
+    let b = Vec4::from_u64(3, 2);
+    let s = Sign::Unsigned;
+    // v[b -: 8]: bits 2..0 selected, the five positions below bit 0 read x
+    assert_eq!(
+        v.part_select_indexed(&b, s, 8, false).to_string(),
+        "100xxxxx"
+    );
+    assert_eq!(
+        v.part_select_indexed(&b, s, 8, true).to_string(),
+        "xx101011"
+    );
+    // only reaching exactly bit 0 is fully in range
+    assert_eq!(v.part_select_indexed(&b, s, 3, false).to_string(), "100");
+    // the model and the two-state path agree
+    let r = Ref::from_msb(
+        &v.to_string()
+            .chars()
+            .map(|c| if c == '1' { Bit::One } else { Bit::Zero })
+            .collect::<Vec<_>>(),
+    );
+    let rb = from(&Vec4::from_u64(3, 2));
+    assert_eq!(
+        r.part_select_indexed(&rb, s, 8, false)
+            .to_msb()
+            .iter()
+            .map(|b| b.as_char())
+            .collect::<String>(),
+        "100xxxxx"
+    );
+    let v2 = Vec2::from_vec4(&Vec4::from_u64(8, 0b1010_1100)).unwrap();
+    let b2 = Vec2::from_vec4(&Vec4::from_u64(3, 2)).unwrap();
+    assert_eq!(
+        v2.part_select_indexed(&b2, s, 8, false).to_string(),
+        "10000000"
+    );
+}
+
+#[test]
+fn negation_of_an_unknown_operand_ignores_a_narrow_context() {
+    // the x is above the 2-bit context, but the operand is never narrowed
+    let a = Vec4::from_bits(&[Bit::X, Bit::One, Bit::Zero]);
+    assert_eq!(a.neg(2, Sign::Unsigned).to_string(), "xx");
 }

@@ -787,3 +787,104 @@ fn strength_resolution_matches_icarus_verilog() {
         mismatches.len()
     );
 }
+
+/// An operand holding `value` (two-state) at `width` bits.
+fn operand(width: u32, signed: bool, value: u128, slot: usize) -> Operand {
+    let bits = (0..width)
+        .map(|i| {
+            if (value >> i) & 1 == 1 {
+                Bit::One
+            } else {
+                Bit::Zero
+            }
+        })
+        .collect();
+    Operand {
+        width,
+        signed,
+        bits,
+        slot,
+    }
+}
+
+/// Directed corners the random generator reaches too rarely: an exponent
+/// wider than the base with a set bit above the base width (an even base is
+/// the only kind that shows it), and a descending indexed select that
+/// crosses bit 0.
+fn directed_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
+    let mut push = |kind: Kind, operands: Vec<Operand>, context: Option<u32>, extra: u32| {
+        cases.push(Case {
+            id: cases.len(),
+            kind,
+            operands,
+            context,
+            extra,
+        });
+    };
+    for (base, exp_width, exp) in [
+        (2u128, 32, 256u128),
+        (6, 32, 1024),
+        (2, 65, 512),
+        (4, 17, 1 << 16),
+        (2, 40, 1 << 39),
+        (3, 32, 256),
+        (2, 3, 7),
+    ] {
+        for context in [None, Some(8)] {
+            push(
+                Kind::Pow,
+                vec![
+                    operand(8, false, base, 0),
+                    operand(exp_width, false, exp, 1),
+                ],
+                context,
+                0,
+            );
+        }
+    }
+    // v = 8'b1010_1100; `extra` odd selects `-:`, and `% 5 + 1` is the length.
+    for (b, extra) in [(2u128, 9u32), (2, 7), (0, 9), (1, 3), (4, 9), (3, 9)] {
+        push(
+            Kind::IndexedPart,
+            vec![
+                operand(8, false, 0b1010_1100, 0),
+                operand(3, false, b, 1),
+                operand(1, false, 0, 2),
+            ],
+            None,
+            extra,
+        );
+    }
+    cases
+}
+
+#[test]
+fn directed_corners_match_both_references() {
+    let have_iverilog = find_tool("iverilog").is_some();
+    let have_verilator = find_tool("verilator").is_some();
+    if !have_iverilog && !have_verilator {
+        eprintln!("SKIP: neither iverilog nor verilator is on PATH");
+        return;
+    }
+    let cases = directed_cases();
+    let dir = Scratch::new("directed");
+    let mut mismatches = Vec::new();
+    if have_iverilog {
+        let output = run_iverilog(&dir, &module(&cases));
+        mismatches.extend(compare("iverilog", &cases, &output));
+    }
+    if have_verilator {
+        // A two-state simulator cannot print x, so only the cases whose result has none.
+        let known: Vec<Case> = directed_cases()
+            .into_iter()
+            .filter(|c| !c.expected().contains(['x', 'z']))
+            .collect();
+        let output = run_verilator(&dir, &module(&known));
+        mismatches.extend(compare("verilator", &known, &output));
+    }
+    for m in &mismatches {
+        eprintln!("{m}");
+    }
+    assert!(mismatches.is_empty(), "{} mismatches", mismatches.len());
+}
