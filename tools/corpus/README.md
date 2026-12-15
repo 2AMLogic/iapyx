@@ -7,6 +7,7 @@ simulators.
 | Path | What it is |
 |---|---|
 | [`corpus`](corpus) | The one script: `fetch`, `verify`, `list`, `sizes`, `run`, `ci`, `measure`, `compare` |
+| [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
 | [`cocotb_run.py`](cocotb_run.py) | Runs one cocotb bench through `cocotb_tools.runner`, unchanged |
 | [`requirements.txt`](requirements.txt) | What the cocotb benches need, at the versions the manifest was measured with |
 | `tests/` | Unit and end-to-end tests for the script; they need no network and no real simulator |

@@ -40,6 +40,9 @@ jobs:
       - name: Set the build parallelism to the runner's core count
         run: echo "IAPYX_ORACLE_JOBS=$(nproc)" >> "$GITHUB_ENV"
 
+      - name: Test the pinned-archive helper the fetching tools share
+        run: python3 -m unittest discover -s tools/tests -v
+
       - name: Test the oracle script
         run: python3 -m unittest discover -s tools/oracle/tests -v
 
