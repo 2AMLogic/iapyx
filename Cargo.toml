@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["iapyx", "tools/timing-census"]
+exclude = [".loom", ".claude", ".codex", ".agents"]
 
 [workspace.package]
 version = "0.0.0"
