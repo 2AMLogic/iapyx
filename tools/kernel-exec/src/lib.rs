@@ -1,0 +1,615 @@
+//! Measured prototype behind the execution-strategy comparison in
+//! `docs/kernel.md`.
+//!
+//! Not engine code. One design runs on one scheduler through an interpreter, a
+//! Cranelift just-in-time compiler (`jit` feature) and a C ahead-of-time path
+//! (`aot` feature), so that start-up time and run speed can be compared.
+
+use std::time::Duration;
+
+pub mod model;
+
+#[cfg(feature = "aot")]
+pub mod aot;
+#[cfg(feature = "jit")]
+pub mod jit;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lanes {
+    One,
+    SixtyFour,
+}
+
+impl Lanes {
+    pub fn count(self) -> usize {
+        match self {
+            Lanes::One => 1,
+            Lanes::SixtyFour => 64,
+        }
+    }
+
+    pub fn words(self, width: usize) -> usize {
+        match self {
+            Lanes::One => 1,
+            Lanes::SixtyFour => width,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reg(pub u16);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Var(pub u16);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    Const { dst: Reg, v: u64, x: u64 },
+    Load { dst: Reg, var: Var },
+    And { dst: Reg, a: Reg, b: Reg },
+    Or { dst: Reg, a: Reg, b: Reg },
+    Xor { dst: Reg, a: Reg, b: Reg },
+    Not { dst: Reg, a: Reg },
+    Add { dst: Reg, a: Reg, b: Reg },
+    Eq { dst: Reg, a: Reg, b: Reg },
+    Mux { dst: Reg, sel: Reg, a: Reg, b: Reg },
+    Store { var: Var, src: Reg },
+}
+
+#[derive(Clone, Debug)]
+pub struct Process {
+    pub sens: Vec<Var>,
+    pub nregs: usize,
+    pub outs: Vec<Var>,
+    pub body: Vec<Op>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Design {
+    pub width: usize,
+    pub nvars: usize,
+    pub processes: Vec<Process>,
+}
+
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Rng(seed ^ 0xD1B54A32D192ED03)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n as u64) as usize
+    }
+}
+
+pub fn mask(width: usize) -> u64 {
+    if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    }
+}
+
+pub fn spread(bit: u64) -> u64 {
+    0u64.wrapping_sub(bit & 1)
+}
+
+pub fn design(processes: usize, width: usize, seed: u64) -> Design {
+    assert!(processes >= 4 && processes.is_multiple_of(4));
+    assert!((1..=64).contains(&width));
+    let comb = processes / 4;
+    let nvars = 1 + processes + comb;
+    let clk = Var(0);
+    let q = |i: usize| Var(1 + i as u16);
+    let c = |j: usize| Var(1 + processes as u16 + j as u16);
+    let mut rng = Rng::new(seed);
+    let mut ps = Vec::with_capacity(processes + comb);
+    for i in 0..processes {
+        let a = q((i + 1) % processes);
+        let b = q((i * 7 + 3) % processes);
+        let k = rng.below(comb);
+        let body = vec![
+            Op::Load {
+                dst: Reg(0),
+                var: a,
+            },
+            Op::Load {
+                dst: Reg(1),
+                var: b,
+            },
+            Op::Load {
+                dst: Reg(2),
+                var: c(k),
+            },
+            Op::Const {
+                dst: Reg(3),
+                v: rng.next_u64() & mask(width),
+                x: 0,
+            },
+            Op::And {
+                dst: Reg(4),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            Op::Xor {
+                dst: Reg(5),
+                a: Reg(4),
+                b: Reg(2),
+            },
+            Op::Not {
+                dst: Reg(6),
+                a: Reg(1),
+            },
+            Op::Or {
+                dst: Reg(7),
+                a: Reg(6),
+                b: Reg(3),
+            },
+            Op::Add {
+                dst: Reg(8),
+                a: Reg(5),
+                b: Reg(7),
+            },
+            Op::Eq {
+                dst: Reg(9),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            Op::Mux {
+                dst: Reg(10),
+                sel: Reg(9),
+                a: Reg(8),
+                b: Reg(5),
+            },
+            Op::Store {
+                var: q(i),
+                src: Reg(10),
+            },
+        ];
+        ps.push(Process {
+            sens: vec![clk],
+            nregs: 11,
+            outs: vec![q(i)],
+            body,
+        });
+    }
+    for j in 0..comb {
+        let body = vec![
+            Op::Load {
+                dst: Reg(0),
+                var: q(4 * j),
+            },
+            Op::Load {
+                dst: Reg(1),
+                var: q(4 * j + 1),
+            },
+            Op::Load {
+                dst: Reg(2),
+                var: q(4 * j + 2),
+            },
+            Op::Load {
+                dst: Reg(3),
+                var: q(4 * j + 3),
+            },
+            Op::And {
+                dst: Reg(4),
+                a: Reg(0),
+                b: Reg(1),
+            },
+            Op::Or {
+                dst: Reg(5),
+                a: Reg(2),
+                b: Reg(3),
+            },
+            Op::Xor {
+                dst: Reg(6),
+                a: Reg(4),
+                b: Reg(5),
+            },
+            Op::Not {
+                dst: Reg(7),
+                a: Reg(6),
+            },
+            Op::Eq {
+                dst: Reg(8),
+                a: Reg(6),
+                b: Reg(7),
+            },
+            Op::Store {
+                var: c(j),
+                src: Reg(8),
+            },
+        ];
+        ps.push(Process {
+            sens: vec![q(4 * j), q(4 * j + 1), q(4 * j + 2), q(4 * j + 3)],
+            nregs: 9,
+            outs: vec![c(j)],
+            body,
+        });
+    }
+    Design {
+        width,
+        nvars,
+        processes: ps,
+    }
+}
+
+pub fn and_planes(xa: u64, va: u64, xb: u64, vb: u64) -> (u64, u64) {
+    let k0a = !xa & !va;
+    let k0b = !xb & !vb;
+    let x = (xa | xb) & !(k0a | k0b);
+    (x, (va & vb) | x)
+}
+
+pub fn or_planes(xa: u64, va: u64, xb: u64, vb: u64) -> (u64, u64) {
+    let k1a = !xa & va;
+    let k1b = !xb & vb;
+    let x = (xa | xb) & !(k1a | k1b);
+    (x, (va | vb) | x)
+}
+
+pub fn xor_planes(xa: u64, va: u64, xb: u64, vb: u64) -> (u64, u64) {
+    let x = xa | xb;
+    (x, (va ^ vb) | x)
+}
+
+pub fn not_planes(xa: u64, va: u64, valid: u64) -> (u64, u64) {
+    (xa, (!va | xa) & valid)
+}
+
+pub fn mux_planes(xa: u64, va: u64, xb: u64, vb: u64, sx: u64, sv: u64) -> (u64, u64) {
+    let ka = !sx & sv;
+    let kb = !sx & !sv;
+    let conflict = (xa ^ xb) | (va ^ vb);
+    let x = (ka & xa) | (kb & xb) | (sx & ((xa | xb) | conflict));
+    let v = (ka & va) | (kb & vb) | (sx & va & vb) | x;
+    (x, v)
+}
+
+fn at(r: Reg, w: usize, nwords: usize) -> usize {
+    r.0 as usize * nwords + w
+}
+
+fn ripple_add(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let sum = a ^ b ^ carry;
+    let out = (a & b) | (a & carry) | (b & carry);
+    (sum, out)
+}
+
+pub fn exec_body(
+    body: &[Op],
+    lanes: Lanes,
+    width: usize,
+    nvars: usize,
+    state: &[u64],
+    regs: &mut [u64],
+    out: &mut [u64],
+) {
+    let nwords = lanes.words(width);
+    let valid = if lanes == Lanes::One {
+        mask(width)
+    } else {
+        u64::MAX
+    };
+    let (rx, rv) = regs.split_at_mut(regs.len() / 2);
+    let mut store_idx = 0usize;
+    for op in body {
+        match *op {
+            Op::Const { dst, v, x } => match lanes {
+                Lanes::One => {
+                    rx[at(dst, 0, nwords)] = x;
+                    rv[at(dst, 0, nwords)] = v;
+                }
+                Lanes::SixtyFour => {
+                    for w in 0..nwords {
+                        rx[at(dst, w, nwords)] = spread(x >> w);
+                        rv[at(dst, w, nwords)] = spread(v >> w);
+                    }
+                }
+            },
+            Op::Load { dst, var } => {
+                for w in 0..nwords {
+                    rx[at(dst, w, nwords)] = state[var.0 as usize * nwords + w];
+                    rv[at(dst, w, nwords)] = state[(nvars + var.0 as usize) * nwords + w];
+                }
+            }
+            Op::And { dst, a, b } => {
+                for w in 0..nwords {
+                    let (x, v) = and_planes(
+                        rx[at(a, w, nwords)],
+                        rv[at(a, w, nwords)],
+                        rx[at(b, w, nwords)],
+                        rv[at(b, w, nwords)],
+                    );
+                    rx[at(dst, w, nwords)] = x;
+                    rv[at(dst, w, nwords)] = v;
+                }
+            }
+            Op::Or { dst, a, b } => {
+                for w in 0..nwords {
+                    let (x, v) = or_planes(
+                        rx[at(a, w, nwords)],
+                        rv[at(a, w, nwords)],
+                        rx[at(b, w, nwords)],
+                        rv[at(b, w, nwords)],
+                    );
+                    rx[at(dst, w, nwords)] = x;
+                    rv[at(dst, w, nwords)] = v;
+                }
+            }
+            Op::Xor { dst, a, b } => {
+                for w in 0..nwords {
+                    let (x, v) = xor_planes(
+                        rx[at(a, w, nwords)],
+                        rv[at(a, w, nwords)],
+                        rx[at(b, w, nwords)],
+                        rv[at(b, w, nwords)],
+                    );
+                    rx[at(dst, w, nwords)] = x;
+                    rv[at(dst, w, nwords)] = v;
+                }
+            }
+            Op::Not { dst, a } => {
+                for w in 0..nwords {
+                    let (x, v) = not_planes(rx[at(a, w, nwords)], rv[at(a, w, nwords)], valid);
+                    rx[at(dst, w, nwords)] = x;
+                    rv[at(dst, w, nwords)] = v;
+                }
+            }
+            Op::Add { dst, a, b } => {
+                let mut any_x = 0u64;
+                for w in 0..nwords {
+                    any_x |= rx[at(a, w, nwords)] | rx[at(b, w, nwords)];
+                }
+                if lanes == Lanes::One {
+                    let known = any_x == 0;
+                    rx[at(dst, 0, nwords)] = if known { 0 } else { valid };
+                    rv[at(dst, 0, nwords)] = if known {
+                        rv[at(a, 0, nwords)].wrapping_add(rv[at(b, 0, nwords)]) & valid
+                    } else {
+                        valid
+                    };
+                } else {
+                    let hx = any_x;
+                    let mut carry = 0u64;
+                    for w in 0..nwords {
+                        let (sum, out) =
+                            ripple_add(rv[at(a, w, nwords)], rv[at(b, w, nwords)], carry);
+                        rx[at(dst, w, nwords)] = hx;
+                        rv[at(dst, w, nwords)] = sum | hx;
+                        carry = out;
+                    }
+                }
+            }
+            Op::Eq { dst, a, b } => {
+                let mut any_x = 0u64;
+                let mut diff = 0u64;
+                for w in 0..nwords {
+                    any_x |= rx[at(a, w, nwords)] | rx[at(b, w, nwords)];
+                    diff |= rv[at(a, w, nwords)] ^ rv[at(b, w, nwords)];
+                }
+                for w in 0..nwords {
+                    rx[at(dst, w, nwords)] = 0;
+                    rv[at(dst, w, nwords)] = 0;
+                }
+                let x = if lanes == Lanes::One {
+                    u64::from(any_x != 0)
+                } else {
+                    any_x
+                };
+                let eq = if lanes == Lanes::One {
+                    u64::from(diff == 0)
+                } else {
+                    !diff
+                };
+                rx[at(dst, 0, nwords)] = x;
+                rv[at(dst, 0, nwords)] = eq | x;
+            }
+            Op::Mux { dst, sel, a, b } => {
+                let (sx, sv) = match lanes {
+                    Lanes::One => (
+                        spread(rx[at(sel, 0, nwords)]),
+                        spread(rv[at(sel, 0, nwords)]),
+                    ),
+                    Lanes::SixtyFour => (rx[at(sel, 0, nwords)], rv[at(sel, 0, nwords)]),
+                };
+                for w in 0..nwords {
+                    let (x, v) = mux_planes(
+                        rx[at(a, w, nwords)],
+                        rv[at(a, w, nwords)],
+                        rx[at(b, w, nwords)],
+                        rv[at(b, w, nwords)],
+                        sx,
+                        sv,
+                    );
+                    rx[at(dst, w, nwords)] = x;
+                    rv[at(dst, w, nwords)] = v;
+                }
+            }
+            Op::Store { var: _, src } => {
+                let base = store_idx * 2 * nwords;
+                for w in 0..nwords {
+                    out[base + w] = rx[at(src, w, nwords)];
+                    out[base + nwords + w] = rv[at(src, w, nwords)];
+                }
+                store_idx += 1;
+            }
+        }
+    }
+}
+
+pub type NativeFn = unsafe extern "C" fn(*const u64, *mut u64);
+
+pub enum Body {
+    Interp { body: Vec<Op>, regs: Vec<u64> },
+    Native(NativeFn),
+}
+
+pub struct Engine {
+    lanes: Lanes,
+    width: usize,
+    nwords: usize,
+    nvars: usize,
+    pub state: Vec<u64>,
+    bodies: Vec<Body>,
+    outs: Vec<(Vec<Var>, Vec<u64>)>,
+    fanout: Vec<Vec<u32>>,
+    active: Vec<u32>,
+    queued: Vec<bool>,
+    nba_vars: Vec<Var>,
+    nba_vals: Vec<u64>,
+    pub evaluations: u64,
+    pub rounds: u64,
+}
+
+impl Engine {
+    pub fn new(design: &Design, lanes: Lanes) -> Self {
+        let nwords = lanes.words(design.width);
+        let n = design.processes.len();
+        let mut fanout = vec![Vec::new(); design.nvars];
+        let mut outs = Vec::with_capacity(n);
+        for (p, proc) in design.processes.iter().enumerate() {
+            for v in &proc.sens {
+                fanout[v.0 as usize].push(p as u32);
+            }
+            let mut o = Vec::with_capacity(proc.outs.len());
+            for op in &proc.body {
+                if let Op::Store { var, .. } = *op {
+                    o.push(var);
+                }
+            }
+            outs.push((o, vec![0; proc.outs.len() * 2 * nwords]));
+        }
+        Engine {
+            lanes,
+            width: design.width,
+            nwords,
+            nvars: design.nvars,
+            state: vec![0; 2 * design.nvars * nwords],
+            bodies: Vec::new(),
+            outs,
+            fanout,
+            active: Vec::with_capacity(n),
+            queued: vec![false; n],
+            nba_vars: Vec::new(),
+            nba_vals: Vec::new(),
+            evaluations: 0,
+            rounds: 0,
+        }
+    }
+
+    pub fn interpreter(design: &Design, lanes: Lanes) -> (Self, Duration) {
+        let start = std::time::Instant::now();
+        let mut engine = Engine::new(design, lanes);
+        let nwords = engine.nwords;
+        let bodies = design
+            .processes
+            .iter()
+            .map(|p| Body::Interp {
+                body: p.body.clone(),
+                regs: vec![0; 2 * p.nregs * nwords],
+            })
+            .collect();
+        engine.install(bodies);
+        (engine, start.elapsed())
+    }
+
+    pub fn install(&mut self, bodies: Vec<Body>) {
+        assert_eq!(bodies.len(), self.outs.len());
+        self.bodies = bodies;
+    }
+
+    pub fn set_state(&mut self, state: &[u64]) {
+        assert_eq!(state.len(), self.state.len());
+        self.state.copy_from_slice(state);
+    }
+
+    pub fn clock(&mut self) {
+        let base = self.nvars * self.nwords;
+        let toggle = if self.lanes == Lanes::One {
+            mask(self.width)
+        } else {
+            u64::MAX
+        };
+        for w in 0..self.nwords {
+            self.state[base + w] ^= toggle;
+        }
+        self.wake(Var(0));
+    }
+
+    pub fn run(&mut self, cycles: u64) {
+        for _ in 0..cycles {
+            self.clock();
+            self.drain();
+        }
+    }
+
+    fn wake(&mut self, var: Var) {
+        for &p in &self.fanout[var.0 as usize] {
+            if !self.queued[p as usize] {
+                self.queued[p as usize] = true;
+                self.active.push(p);
+            }
+        }
+    }
+
+    fn eval(&mut self, p: usize) {
+        if let Body::Native(f) = self.bodies[p] {
+            let out = self.outs[p].1.as_mut_ptr();
+            unsafe { f(self.state.as_ptr(), out) };
+        } else if let Body::Interp { body, regs } = &mut self.bodies[p] {
+            let (state, out) = (&self.state, &mut self.outs[p].1);
+            exec_body(body, self.lanes, self.width, self.nvars, state, regs, out);
+        }
+        self.evaluations += 1;
+        let nwords = self.nwords;
+        let (vars, buf) = &self.outs[p];
+        for (k, var) in vars.iter().enumerate() {
+            self.nba_vars.push(*var);
+            let planes = &buf[k * 2 * nwords..(k + 1) * 2 * nwords];
+            self.nba_vals.extend_from_slice(planes);
+        }
+    }
+
+    fn drain(&mut self) {
+        loop {
+            while let Some(p) = self.active.pop() {
+                self.queued[p as usize] = false;
+                self.eval(p as usize);
+            }
+            if self.nba_vars.is_empty() {
+                break;
+            }
+            self.rounds += 1;
+            assert!(self.rounds < 1_000_000, "zero-delay loop");
+            let vars = std::mem::take(&mut self.nba_vars);
+            let vals = std::mem::take(&mut self.nba_vals);
+            let stride = 2 * self.nwords;
+            for (k, var) in vars.iter().enumerate() {
+                let new = &vals[k * stride..(k + 1) * stride];
+                let (x, v) = new.split_at(self.nwords);
+                let bx = var.0 as usize * self.nwords;
+                let bv = self.nvars * self.nwords + bx;
+                let n = self.nwords;
+                let current = &mut self.state[bx..bx + n];
+                let changed_x = current != x;
+                current.copy_from_slice(x);
+                let current = &mut self.state[bv..bv + n];
+                let changed_v = current != v;
+                current.copy_from_slice(v);
+                if changed_x || changed_v {
+                    self.wake(*var);
+                }
+            }
+        }
+    }
+}

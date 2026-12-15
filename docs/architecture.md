@@ -23,6 +23,7 @@ workspace member as `Cargo.toml` names it.
 | `iapyx-preproc` | preprocessing | planned | Macro expansion, includes and conditional directives, with a source map back to the original text. |
 | `iapyx-syntax` | parsing | planned | A hand-written lexer and parser producing a lossless syntax tree, and a typed view over it. |
 | `iapyx-value` | kernel values | planned | Four-state vectors as two bit-planes, the operators of the standard, and net strengths. |
+| `tools/kernel-exec` | none (tool) | built | The measured prototype behind the execution-strategy comparison in [`kernel.md`](kernel.md): one generated design on one scheduler through an interpreter, a Cranelift JIT and a C ahead-of-time back end. Not engine code, and it takes part in no run. |
 
 *Built* means the crate is a workspace member today. *Planned* means a
 roadmap issue names the crate and no code exists yet. A crate moves from
