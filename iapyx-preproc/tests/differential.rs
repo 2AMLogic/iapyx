@@ -22,6 +22,9 @@ use std::process::Command;
 
 use iapyx_preproc::{preprocess, Options};
 
+#[path = "../../tools/oracle/pin.rs"]
+mod oracle_pin;
+
 const PROGRAMS: &[&str] = &[
     concat!(
         "`define W 8\n",
@@ -283,68 +286,6 @@ fn simulator(name: &str) -> Option<(PathBuf, String)> {
     Some((PathBuf::from(name), version))
 }
 
-/// The version `tools/oracle/pins.toml` pins for a simulator: the quoted
-/// `version` of its section, read as `tools/oracle/oracle` reads the file.
-fn pinned_version(name: &str) -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/oracle/pins.toml");
-    let text = fs::read_to_string(path).unwrap_or_else(|error| panic!("{path}: {error}"));
-    let mut section = "";
-    for line in text.lines().map(str::trim) {
-        if let Some(header) = line.strip_prefix('[') {
-            section = header.trim_end_matches(']');
-        } else if section == name {
-            if let Some((key, value)) = line.split_once('=') {
-                if key.trim() == "version" {
-                    let value = value.trim();
-                    return value
-                        .strip_prefix('"')
-                        .and_then(|quoted| quoted.split('"').next())
-                        .unwrap_or(value)
-                        .to_owned();
-                }
-            }
-        }
-    }
-    panic!("{path} pins no version for {name}")
-}
-
-/// With `IAPYX_REQUIRE_ORACLES` set, fail unless the simulator on `PATH`
-/// reports the version `pins.toml` pins: the same token `tools/oracle/oracle`
-/// compares, so a required run never measures another build. Without the
-/// variable any version runs and its banner is only printed.
-fn require_pin(name: &str) {
-    if env::var_os("IAPYX_REQUIRE_ORACLES").is_none() {
-        return;
-    }
-    let flag = if name == "iverilog" {
-        "-V"
-    } else {
-        "--version"
-    };
-    let label = if name == "iverilog" {
-        "Icarus Verilog version "
-    } else {
-        "Verilator "
-    };
-    let stdout = Command::new(name)
-        .arg(flag)
-        .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default();
-    let Some(reported) = stdout
-        .find(label)
-        .and_then(|at| stdout[at + label.len()..].split_whitespace().next())
-    else {
-        panic!("{name} {flag} prints no version banner: {stdout:?}")
-    };
-    let pinned = pinned_version(name);
-    assert_eq!(
-        reported, pinned,
-        "{name} on PATH reports {reported}; tools/oracle/pins.toml pins {pinned}. \
-         Put the pinned wrappers first on PATH (tools/oracle/README.md)"
-    );
-}
-
 /// The tokens of preprocessed text: names, numbers, strings, compiler
 /// directives, and every other character on its own. Comments, and the
 /// `` `line `` markers Verilator writes, are not tokens.
@@ -469,7 +410,7 @@ fn references() -> Vec<(&'static str, PathBuf, String)> {
         .into_iter()
         .filter_map(|name| match simulator(name) {
             Some((path, version)) => {
-                require_pin(name);
+                oracle_pin::require_pin(name);
                 Some((name, path, version))
             }
             None => {
