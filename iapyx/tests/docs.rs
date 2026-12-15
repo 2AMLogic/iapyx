@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf};
 
 const README: &str = "README.md";
 const CONTRIBUTING: &str = "CONTRIBUTING.md";
+const CLAUDE: &str = "CLAUDE.md";
 const CARGO_MANIFEST: &str = "Cargo.toml";
 const ARCHITECTURE: &str = "docs/architecture.md";
 const BENCHMARKS: &str = "docs/benchmarks.md";
@@ -476,6 +477,35 @@ fn results_problems(benchmarks: &str) -> Vec<String> {
     problems
 }
 
+fn item_lead(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    trimmed
+        .strip_prefix(['-', '*', '+'])
+        .unwrap_or(trimmed)
+        .trim_start()
+}
+
+fn licence_boundary_problems(md: &str) -> Vec<String> {
+    let mut lines = unfenced(md)
+        .into_iter()
+        .skip_while(|line| !item_lead(line).starts_with("**Licence boundary.**"));
+    let Some(first) = lines.next() else {
+        return vec!["no list item opens with \"**Licence boundary.**\"".to_string()];
+    };
+    let mut rule = first.to_string();
+    for line in lines.take_while(|line| line.starts_with([' ', '\t'])) {
+        rule.push('\n');
+        rule.push_str(line);
+    }
+    if rule.contains(SOURCES) {
+        Vec::new()
+    } else {
+        vec![format!(
+            "the licence-boundary rule neither links to nor names {SOURCES}"
+        )]
+    }
+}
+
 #[test]
 fn the_skeleton_documents_exist_and_the_readme_links_to_them() {
     let linked = link_targets(&read(README));
@@ -522,6 +552,12 @@ fn contributing_keeps_the_rule_and_links_the_register() {
 }
 
 #[test]
+fn claude_keeps_the_rule_and_links_the_register() {
+    let problems = licence_boundary_problems(&read(CLAUDE));
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
 fn the_register_is_complete() {
     let problems = register_problems(&read(SOURCES));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -556,6 +592,26 @@ fn every_stage_names_a_listed_crate() {
 fn every_result_carries_every_listed_field() {
     let problems = results_problems(&read(BENCHMARKS));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_licence_boundary_rule_without_the_register_is_reported() {
+    let md = "\
+- **Licence boundary.** Never copy or translate code or test files from
+  another simulator. When a source is not in the table there, check its
+  licence and add the row in the same PR.
+- **Siblings first.** Netlist, waveform and results layers are shared with
+  `capsaicin` where they overlap; check docs/sources.md before building
+  a second one.
+";
+    assert_eq!(
+        licence_boundary_problems(md),
+        ["the licence-boundary rule neither links to nor names docs/sources.md"]
+    );
+    assert_eq!(
+        licence_boundary_problems("- **Public repo.** Nothing private.\n"),
+        ["no list item opens with \"**Licence boundary.**\""]
+    );
 }
 
 #[test]

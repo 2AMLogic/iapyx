@@ -89,9 +89,11 @@ git -C "$REPO" add -A
 expect 'a vendored tree (.loom) is outside the scan' 0
 expect 'a vendored tree (.agents) is outside the scan' 0
 
-write CONTRIBUTING.md <<'EOF'
-| Icarus Verilog and its `ivtest` suite, GTKWave | GPL-2.0 | Run as external programs |
-| Verilator | LGPL-3.0 or Artistic-2.0 (dual, per its own notice) | Run as an external program |
+write docs/sources.md <<'EOF'
+| Source | What it is | Licence | Access | Read on | Revision | Spec |
+|---|---|---|---|---|---|---|
+| Icarus Verilog and its `ivtest` suite, GTKWave | Simulators | GPL-2.0 | spec route only | 2026-12-15 | v12_0 | — |
+| Verilator | A simulator | LGPL-3.0 or Artistic-2.0 (dual, per its own notice) | spec route only | 2026-12-15 | v5.0 | — |
 EOF
 git -C "$REPO" add -A
 expect 'an exempt file may name the licences' 0
