@@ -3,15 +3,16 @@
 Nothing here needs the network or a real simulator. A design's archive is a
 tar.gz built on the spot and reached through file://, and the simulators are
 three shell scripts that stand where `tools/oracle/oracle path` would put the
-pinned binaries.
+pinned binaries. The archive, the manifest entry and the manifest are
+tools/corpus_fixture.py's; only the fake simulator scripts are the corpus's
+own.
 """
 
-import hashlib
-import io
+import importlib.machinery
+import importlib.util
 import os
 import subprocess
 import sys
-import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,19 +21,6 @@ TOOLS = Path(__file__).resolve().parent.parent
 SCRIPT = TOOLS / "corpus"
 REPO = TOOLS.parent.parent
 ROOT_MANIFEST = REPO / "corpus" / "manifest.toml"
-
-MEASUREMENT = """
-[measurement]
-date = "2026-01-01"
-host = "a test host"
-threads = "1"
-icarus = "13.0"
-verilator = "5.054"
-cocotb = "2.1.0"
-command = "tools/corpus/corpus run"
-span = "wall clock"
-samples = "one run"
-"""
 
 FAKE_IVERILOG = """#!/bin/sh
 while [ $# -gt 0 ]; do
@@ -68,85 +56,24 @@ chmod +x "$mdir/V$top"
 """
 
 TINY = {"rtl/tiny.v": "module tiny;\nendmodule\n", "tb/tb.v": "module tb;\nendmodule\n"}
-REFERENCES = ("icarus", "verilator")
 
 
-def archive(directory, files, root="repo-abc123"):
-    """A .tar.gz of one top-level directory holding `files`."""
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "design.tar.gz"
-    with tarfile.open(path, "w:gz") as tar:
-        for name, text in files.items():
-            data = text.encode()
-            info = tarfile.TarInfo(f"{root}/{name}")
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+def load_fixture():
+    """tools/corpus_fixture.py, loaded as a module: the corpus fixtures the
+    tools' tests share."""
+    loader = importlib.machinery.SourceFileLoader("corpus_fixture", str(TOOLS.parent / "corpus_fixture.py"))
+    spec = importlib.util.spec_from_loader("corpus_fixture", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
 
 
-def design(name="tiny", **overrides):
-    """A fetched Verilog design that completes under both references."""
-    entry = {
-        "name": name,
-        "description": "a design built by a test",
-        "category": "test",
-        "level": "rtl",
-        "testbench": "verilog",
-        "language": "Verilog-2005",
-        "source": "https://github.com/example/tiny",
-        "revision": "abcdef0123456789abcdef0123456789abcdef01",
-        "url": "file:///nowhere/design.tar.gz",
-        "sha256": "a" * 64,
-        "licence": "MIT",
-        "paths": ["rtl/tiny.v", "tb/tb.v"],
-        "rtl": ["rtl/tiny.v"],
-        "lines": 2,
-        "top": "tb",
-        "sources": ["rtl/tiny.v", "tb/tb.v"],
-        "ci": True,
-        "icarus": {"status": "completes"},
-        "verilator": {"status": "completes"},
-    }
-    entry.update(overrides)
-    return entry
-
-
-def toml_value(value):
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, list):
-        return "[" + ", ".join(toml_value(v) for v in value) + "]"
-    if isinstance(value, dict):
-        return "{ " + ", ".join(f"{k} = {toml_value(v)}" for k, v in value.items()) + " }"
-    return '"' + value.replace('"', '\\"') + '"'
-
-
-def manifest(path, designs, measurement=MEASUREMENT):
-    """Write a manifest of `designs` (each a dict of keys) and return its path."""
-    text = "schema = 1\n" + measurement
-    for entry in designs:
-        text += "\n[[design]]\n"
-        tables = {k: v for k, v in entry.items() if k in REFERENCES}
-        for key, value in entry.items():
-            if key not in tables:
-                text += f"{key} = {toml_value(value)}\n"
-        for key, value in tables.items():
-            text += f"\n[design.{key}]\n"
-            text += "".join(f"{k} = {toml_value(v)}\n" for k, v in value.items())
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    return path
-
-
-def fake_simulators(directory):
-    directory.mkdir(parents=True, exist_ok=True)
-    for name, body in (("iverilog", FAKE_IVERILOG), ("vvp", FAKE_VVP), ("verilator", FAKE_VERILATOR)):
-        script = directory / name
-        script.write_text(body, encoding="utf-8")
-        script.chmod(0o755)
-    return directory
+FIXTURE = load_fixture()
+MEASUREMENT = FIXTURE.MEASUREMENT
+archive = FIXTURE.archive
+design = FIXTURE.design
+manifest = FIXTURE.manifest
+fake_simulators = FIXTURE.fake_simulators
 
 
 def corpus(home, *arguments, env=None, sim_bin=None):
@@ -181,7 +108,7 @@ class CorpusCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
         self.home = self.tmp / "home"
-        self.sims = fake_simulators(self.tmp / "bin")
+        self.sims = fake_simulators(self.tmp / "bin", iverilog=FAKE_IVERILOG, vvp=FAKE_VVP, verilator=FAKE_VERILATOR)
 
     def tearDown(self):
         self._tmp.cleanup()
