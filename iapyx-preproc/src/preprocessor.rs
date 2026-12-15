@@ -666,7 +666,26 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn finish(&mut self, cursor: &Cursor, origin: Origin) {
+    /// Ends a directive whose arguments the cursor has read. A block comment
+    /// that is not closed on the directive's line ends the directive at its
+    /// first line break: the comment is skipped, so the text after its `*/`
+    /// is read as source on the line it was written on. A block comment that
+    /// never closes is an error naming where it starts. Returns the line
+    /// breaks inside the comment skipped here.
+    fn end_directive(&mut self, cursor: &mut Cursor) -> u32 {
+        let before = cursor.lines;
+        cursor.skip_comment_past_line();
+        if let Some(at) = cursor.unclosed.take() {
+            self.error(
+                self.tick_origin(at),
+                "a block comment that starts here is never closed",
+            );
+        }
+        cursor.lines - before
+    }
+
+    fn finish(&mut self, cursor: &mut Cursor, origin: Origin) {
+        self.end_directive(cursor);
         self.emit_newlines(cursor.lines, origin);
         self.pending = Some(origin);
         self.set_pos(cursor);
@@ -680,7 +699,7 @@ impl<'a> Engine<'a> {
             "undef" => self.undefine(&mut cursor, origin),
             "undefineall" => {
                 self.macros.clear();
-                self.finish(&cursor, origin);
+                self.finish(&mut cursor, origin);
             }
             "ifdef" | "ifndef" => self.conditional(name, &mut cursor, origin),
             "elsif" => self.conditional(name, &mut cursor, origin),
@@ -708,8 +727,13 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// A `define reads a block comment whole, whatever lines it spans, and
+    /// it becomes one space, as Verilator does. IEEE 1364-2005 §19.3.1 does
+    /// not say whether such a comment ends the text; Icarus Verilog ends it
+    /// at the comment's first line, a disagreement recorded in the README.
+    /// A block comment that never closes is still an error.
     fn define(&mut self, cursor: &mut Cursor, origin: Origin) {
-        cursor.skip_blank();
+        cursor.skip_blank_whole_comments();
         let Some(name) = cursor.identifier() else {
             self.error(origin, "`define` needs a macro name");
             Self::to_line_end(cursor);
@@ -729,7 +753,7 @@ impl<'a> Engine<'a> {
             cursor.bump();
             let mut list: Vec<Param> = Vec::new();
             loop {
-                cursor.skip_blank();
+                cursor.skip_blank_whole_comments();
                 let Some(param) = cursor.identifier() else {
                     self.error(
                         self.tick_origin(cursor.pos),
@@ -744,7 +768,7 @@ impl<'a> Engine<'a> {
                         format!("`{param}` is a formal argument twice"),
                     );
                 }
-                cursor.skip_blank();
+                cursor.skip_blank_whole_comments();
                 let default = if cursor.eat(b'=') {
                     cursor.skip_space();
                     Some(self.default_text(cursor))
@@ -755,7 +779,7 @@ impl<'a> Engine<'a> {
                     name: param.to_owned(),
                     default,
                 });
-                cursor.skip_blank();
+                cursor.skip_blank_whole_comments();
                 match cursor.peek() {
                     Some(b',') => {
                         cursor.bump();
@@ -823,9 +847,7 @@ impl<'a> Engine<'a> {
                     " "
                 }
                 b'/' if scan::comment_len(rest).is_some() => {
-                    let (length, _) = scan::comment_len(rest).expect("a comment");
-                    cursor.lines += scan::count_newlines(&rest[..length]);
-                    cursor.pos += length;
+                    cursor.skip_comment();
                     " "
                 }
                 _ if scan::is_space(byte) => {
@@ -882,7 +904,10 @@ impl<'a> Engine<'a> {
                         cursor.pos += length;
                         break;
                     }
-                    Some((length, _)) => {
+                    Some((length, terminated)) => {
+                        if !terminated {
+                            cursor.unclosed.get_or_insert(start);
+                        }
                         lines += scan::count_newlines(&rest[..length]);
                         cursor.pos += length;
                         self.push_traced(&mut traced, &text, start, start, " ");
@@ -971,7 +996,17 @@ impl<'a> Engine<'a> {
         let active_before = !self.skipping();
         match name {
             "ifdef" | "ifndef" => {
-                cursor.skip_blank();
+                // In skipped text only the nesting of the group matters, and
+                // a block comment there is skipped whole, as the text around
+                // it is: both references keep the group either way.
+                let skip = |cursor: &mut Cursor<'_>| {
+                    if active_before {
+                        cursor.skip_blank();
+                    } else {
+                        cursor.skip_blank_whole_comments();
+                    }
+                };
+                skip(cursor);
                 match cursor.identifier() {
                     None => {
                         if active_before {
@@ -993,6 +1028,9 @@ impl<'a> Engine<'a> {
                         }
                     }
                 }
+                skip(cursor);
+                self.end_directive(cursor);
+                self.emit_newlines(cursor.lines, origin);
                 self.set_pos(cursor);
             }
             "elsif" => {
@@ -1001,6 +1039,8 @@ impl<'a> Engine<'a> {
                         self.error(origin, "`elsif` without a matching `ifdef` or `ifndef`");
                         Self::to_line_end(cursor);
                     }
+                    self.end_directive(cursor);
+                    self.emit_newlines(cursor.lines, origin);
                     self.set_pos(cursor);
                     return;
                 };
@@ -1008,9 +1048,10 @@ impl<'a> Engine<'a> {
                     self.error(origin, "`elsif` after `else`");
                 }
                 if top.parent_active && !top.taken {
-                    let (raw, lines) = self.expression(cursor);
+                    let raw = self.expression(cursor);
+                    self.end_directive(cursor);
                     self.set_pos(cursor);
-                    self.emit_newlines(lines, origin);
+                    self.emit_newlines(cursor.lines, origin);
                     let value = self
                         .expand_captured(raw)
                         .and_then(|text| expr::evaluate(&text, &|name| self.defined(name)));
@@ -1068,8 +1109,10 @@ impl<'a> Engine<'a> {
     }
 
     /// Reads the constant expression of an `elsif` as written, up to the
-    /// first text that cannot continue it.
-    fn expression(&mut self, cursor: &mut Cursor) -> (Traced, u32) {
+    /// first text that cannot continue it, which is a block comment that is
+    /// not closed on the directive's line. The cursor's line breaks are the
+    /// caller's to emit.
+    fn expression(&mut self, cursor: &mut Cursor) -> Traced {
         let text = cursor.text.to_owned();
         let mut raw = Traced::default();
         cursor.skip_blank();
@@ -1084,12 +1127,12 @@ impl<'a> Engine<'a> {
                 cursor.pos += 1;
                 continue;
             }
-            if byte == b'/' {
-                if let Some((length, _)) = scan::comment_len(rest) {
-                    cursor.lines += scan::count_newlines(&rest[..length]);
-                    cursor.pos += length;
-                    continue;
+            if scan::comment_len(rest).is_some() {
+                if scan::block_comment_past_line(rest).is_some() {
+                    break;
                 }
+                cursor.skip_comment();
+                continue;
             }
             let length = match byte {
                 b'`' => {
@@ -1129,7 +1172,7 @@ impl<'a> Engine<'a> {
                 raw.push(&text[range], origin);
             }
         }
-        (raw, cursor.lines)
+        raw
     }
 
     fn expand_captured(&mut self, raw: Traced) -> Result<String, String> {
@@ -1659,6 +1702,9 @@ impl<'a> Engine<'a> {
             self.error(origin, "`resetall` is not allowed inside a design element");
         }
         self.copy(tick, cursor.pos);
+        let lines = self.end_directive(cursor);
+        self.emit_newlines(lines, origin);
+        self.set_pos(cursor);
     }
 }
 
