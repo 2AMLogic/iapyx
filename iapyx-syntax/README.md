@@ -7,9 +7,13 @@ typed view over it. The design is in [`docs/syntax.md`](../docs/syntax.md).
 
 ## What it does
 
-- **The whole of Verilog-2005**: every token of clause 2, every keyword of
-  Annex B and every production of Annex A, from a module header's ANSI
-  ports to specify blocks, user-defined primitives and configurations.
+- **Verilog-2005, aimed at the whole of it**: every token of clause 2 and
+  every keyword of Annex B, and the productions of Annex A from a module
+  header's ANSI ports to specify blocks, user-defined primitives and
+  configurations. Coverage is measured, not proved: it is the set of
+  files the conformance test requires (see below), plus the forms listed
+  in [`docs/syntax.md`](../docs/syntax.md). A production outside both may
+  still be missing, and is reported as a diagnostic, not skipped.
 - **A lossless tree.** Every byte of the source is in exactly one token,
   white space, comments and compiler directives included; `tree.text()`
   is the source again.

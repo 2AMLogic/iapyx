@@ -874,7 +874,28 @@ impl<'s> Parser<'s> {
     /// mode.
     fn at_typed_declaration(&self) -> bool {
         match self.nth(1) {
-            IDENT | ESCAPED_IDENT => self.nth(2) != LPAREN,
+            IDENT | ESCAPED_IDENT => {
+                // `DFF u[7:0] (...)` is an instance array (A.4.1), while
+                // `logic b [3:0];` is a declaration: the token after the
+                // balanced ranges tells them apart.
+                let mut n = 2;
+                while self.nth(n) == LBRACKET {
+                    let mut depth = 0usize;
+                    loop {
+                        match self.nth(n) {
+                            LBRACKET => depth += 1,
+                            RBRACKET => depth -= 1,
+                            EOF => return true,
+                            _ => {}
+                        }
+                        n += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                self.nth(n) != LPAREN
+            }
             KW_signed | KW_unsigned | LBRACKET | COMMA | SEMI | EQ => true,
             _ => false,
         }
@@ -1684,6 +1705,10 @@ impl<'s> Parser<'s> {
                 KW_if | KW_ifnone => self.state_dependent_path(),
                 SYSTEM_IDENT => self.timing_check(),
                 LPAREN => self.path_decl(),
+                KW_pulsestyle_onevent
+                | KW_pulsestyle_ondetect
+                | KW_showcancelled
+                | KW_noshowcancelled => self.pulse_declaration(),
                 _ => {
                     self.error(format!("expected a specify item, found {}", self.found()));
                     self.recover_items();
@@ -1694,6 +1719,22 @@ impl<'s> Parser<'s> {
         }
         self.expect(KW_endspecify);
         self.complete(mark);
+    }
+
+    /// `pulsestyle_onevent outputs ;` and the three like it (A.7.1): a
+    /// comma-separated list of specify output terminals.
+    fn pulse_declaration(&mut self) {
+        self.bump();
+        loop {
+            self.name();
+            if self.at(LBRACKET) {
+                self.select();
+            }
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+        self.expect(SEMI);
     }
 
     /// `if (expr) path = delay ;` or `ifnone path = delay ;` (§13.3.3).
@@ -1758,7 +1799,9 @@ impl<'s> Parser<'s> {
         if self.at_paren_expr() {
             self.bump();
             self.path_terminal();
-            if self.eat(COLON) {
+            // `( out [+|-] : source )`: the polarity operator fuses with
+            // the colon into the `+:` or `-:` token (A.7.4, A.8.3).
+            if self.eat(COLON) || self.eat(PLUS_COLON) || self.eat(DASH_COLON) {
                 self.expr();
             }
             self.expect(RPAREN);

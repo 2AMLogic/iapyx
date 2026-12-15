@@ -83,6 +83,25 @@ expression nested deeper than 200 levels is reported, not followed.
   colon (`use lib.cell:config`, A.1.5), never a name after it. `cell` is a
   keyword (Annex B), so `use lib.cell` names no cell and is reported.
 
+- A module instance array needs no parameter override: `DFF u[7:0] (...)`
+  is an instance (A.4.1 `name_of_instance`), while `logic b [3:0];` stays
+  a declaration; the token after the balanced ranges decides.
+- `pulsestyle_onevent`, `pulsestyle_ondetect`, `showcancelled` and
+  `noshowcancelled` are specify items (A.7.1) over a list of output
+  terminals.
+- The polarity operator of an edge-sensitive path is read as the single
+  `+:` or `-:` token (A.7.4). The grammar spells it as two tokens, but
+  `+:` and `-:` are tokens of the language (A.8.3), so maximal munch makes
+  the spaced `+ :` unlexable as written. Icarus Verilog 13.0 accepts `+:`
+  and rejects `+ :` ("Invalid simple path"); this parser does the same.
+
+## Known gap in the evidence
+
+The conformance test treats any non-zero `iverilog` exit as a rejection, so
+a file that is valid syntax but does not elaborate is never required to
+parse. Productions that appear only in such files are not covered by the
+test; the forms above were found by probing, not by the suite.
+
 ## Growing into SystemVerilog
 
 - Every token and keyword is a variant of `SyntaxKind`, and the keyword

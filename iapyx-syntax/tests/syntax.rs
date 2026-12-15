@@ -1145,3 +1145,57 @@ fn expressions_as_typed_values() {
     assert!(matches!(args[1], Expr::Node(ast::ExprKind::Number(_))));
     assert!(matches!(args[2], Expr::Node(ast::ExprKind::Path(_))));
 }
+
+// Differentially checked against `iverilog -g2005` (Icarus Verilog 13.0):
+// each source below compiles there with exit 0.
+
+#[test]
+fn a_module_instance_array_parses_with_and_without_a_parameter_override() {
+    for source in [
+        "module top; wire [7:0] d, q; DFF u_reg[7:0] (.D(d), .Q(q), .CK(clk)); endmodule",
+        "module top; DFF #() u_reg[7:0] (.D(d), .Q(q)); endmodule",
+        "module top; and g[3:0] (y, a, b); endmodule",
+    ] {
+        let parse = ok(source);
+        assert_eq!(parse.syntax().text(), source);
+        assert!(dump(&parse.syntax()).contains("INSTANCE"), "{source}");
+    }
+}
+
+#[test]
+fn a_typed_declaration_with_an_unpacked_range_is_still_a_declaration() {
+    for source in [
+        "module m; logic b [3:0]; endmodule",
+        "module m; logic b [3:0][1:0], c; endmodule",
+    ] {
+        let parse = ok(source);
+        assert!(dump(&parse.syntax()).contains("VAR_DECL"), "{source}");
+    }
+}
+
+#[test]
+fn pulse_style_and_show_cancelled_declarations_are_specify_items() {
+    let source = "module m (input a, output b, output [1:0] c);\n  specify\n    \
+        pulsestyle_onevent b;\n    pulsestyle_ondetect b, c[0];\n    showcancelled b;\n    \
+        noshowcancelled b, c;\n    (a => b) = 1;\n  endspecify\nendmodule\n";
+    let parse = ok(source);
+    assert_eq!(parse.syntax().text(), source);
+}
+
+#[test]
+fn an_edge_sensitive_path_takes_the_polarity_operator() {
+    for source in [
+        "module m (input a, b, c); specify (posedge a => (b +: c)) = (1, 2); endspecify endmodule",
+        "module m (input a, b, c); specify (negedge a => (b -: c)) = (1, 2); endspecify endmodule",
+        "module m (input a, b, c); specify (posedge a => (b : c)) = (1, 2); endspecify endmodule",
+    ] {
+        let parse = ok(source);
+        assert_eq!(parse.syntax().text(), source);
+    }
+    // `+ :` is two tokens and Icarus rejects it ("Invalid simple path"):
+    // `+:` is one token of the language (A.8.3), so the spaced form is
+    // not a polarity operator.
+    let spaced =
+        "module m (input a, b, c); specify (posedge a => (b + : c)) = (1, 2); endspecify endmodule";
+    assert!(!parse(spaced).is_ok());
+}
