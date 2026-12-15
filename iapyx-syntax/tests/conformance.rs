@@ -510,14 +510,17 @@ fn strip_comments(text: &str) -> String {
     clean
 }
 
-/// The directory of a test, relative to the suite's `tests`.
+/// The group of a test, relative to the suite's `tests`: its chapter, or
+/// one of the `generic` directories.
 fn sv_directory(file: &Path, tests: &Path) -> String {
-    file.strip_prefix(tests)
-        .unwrap_or(file)
-        .parent()
-        .unwrap_or(Path::new(""))
-        .to_string_lossy()
-        .into_owned()
+    let relative = file.strip_prefix(tests).unwrap_or(file);
+    let mut parts = relative.iter().map(|part| part.to_string_lossy());
+    let first = parts.next().unwrap_or_default();
+    let second = parts.next();
+    match (first.as_ref(), second) {
+        ("generic", Some(second)) => format!("generic/{second}"),
+        _ => first.into_owned(),
+    }
 }
 
 /// What Icarus Verilog does with a file as IEEE 1800, in the mode the
@@ -609,15 +612,16 @@ fn every_systemverilog_test_of_the_covered_directories_parses() {
             })
             .output()
             .map(|output| {
-                String::from_utf8_lossy(if name == "Verilator" {
-                    &output.stdout
-                } else {
-                    &output.stderr
-                })
-                .into_owned()
+                let text = [output.stdout, output.stderr].concat();
+                String::from_utf8_lossy(&text).into_owned()
             })
             .unwrap_or_default();
-        eprintln!("oracle: {}", version.lines().next().unwrap_or("").trim());
+        let first = version
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        eprintln!("oracle: {first}");
     }
     let tests = suite.join("tests");
     let mut files = Vec::new();
@@ -742,7 +746,12 @@ fn every_systemverilog_test_of_the_covered_directories_parses() {
             Some(true) => counts.1 += 1,
             Some(false) => {
                 counts.1 += 1;
-                preprocessed.push(file.display().to_string());
+                preprocessed.push(
+                    file.strip_prefix(&tests)
+                        .unwrap_or(file)
+                        .display()
+                        .to_string(),
+                );
             }
             None => failures.push(format!("{}: {}", file.display(), first_diagnostic(&source))),
         }

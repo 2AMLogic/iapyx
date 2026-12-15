@@ -70,13 +70,18 @@ jobs:
         env:
           IAPYX_REQUIRE_ORACLES: "1"
 
-      - name: Test the conformance runner
-        run: python3 -m unittest discover -s tools/conformance/tests -v
-
       - name: Fetch the pinned conformance suite
         run: |
           tools/conformance/conformance pin
           tools/conformance/conformance fetch
+
+      - name: Run the parser's conformance tests against the pinned references
+        run: cargo test -p iapyx-syntax --test conformance -- --nocapture --test-threads=1
+        env:
+          IAPYX_REQUIRE_ORACLES: "1"
+
+      - name: Test the conformance runner
+        run: python3 -m unittest discover -s tools/conformance/tests -v
 
       - name: Run one chapter of the suite through both references
         run: |

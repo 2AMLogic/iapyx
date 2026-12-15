@@ -1,9 +1,12 @@
 # iapyx-syntax
 
 The parsing stage of [iapyx](https://github.com/2AMLogic/iapyx): a
-hand-written lexer and recursive-descent parser for IEEE 1364-2005 Verilog,
-written from the standard, that produces a lossless syntax tree with a
-typed view over it. The design is in [`docs/syntax.md`](../docs/syntax.md).
+hand-written lexer and recursive-descent parser for IEEE 1364-2005 Verilog
+and for the synthesizable half of IEEE 1800 SystemVerilog, written from
+the standards, that produces a lossless syntax tree with a typed view
+over it. The design is in [`docs/syntax.md`](../docs/syntax.md), and
+which productions are read is in
+[`docs/grammar-coverage.md`](../docs/grammar-coverage.md).
 
 ## What it does
 
@@ -14,6 +17,21 @@ typed view over it. The design is in [`docs/syntax.md`](../docs/syntax.md).
   files the conformance test requires (see below), plus the forms listed
   in [`docs/syntax.md`](../docs/syntax.md). A production outside both may
   still be missing, and is reported as a diagnostic, not skipped.
+- **SystemVerilog, the synthesizable half**: read by `parse_systemverilog`,
+  with every keyword of IEEE 1800 and the productions it adds to Annex A
+  for data types (the integer and real types, enums, structs, unions,
+  typedefs, packed, unpacked, dynamic, associative and queue arrays),
+  packages and imports, interfaces and modports, `always_comb`,
+  `always_ff`, `always_latch` and `final`, the extended operators and
+  assignment forms (`inside`, `matches`, casts, streaming concatenation,
+  assignment patterns, `++` and `--`, the compound assignments), the new
+  statements (`do`, `foreach`, `return`, `break`, `continue`), tasks and
+  functions with their new argument forms, and generate constructs in a
+  body or a region. The verification half, classes, assertions,
+  constraints and coverage, is not read yet: each construct is reported
+  by name and skipped whole, and the rest of the file is parsed.
+  [`docs/grammar-coverage.md`](../docs/grammar-coverage.md) lists every
+  section as done, partial or not started.
 - **A lossless tree.** Every byte of the source is in exactly one token,
   white space, comments and compiler directives included; `tree.text()`
   is the source again.
@@ -32,7 +50,15 @@ typed view over it. The design is in [`docs/syntax.md`](../docs/syntax.md).
 let parse = iapyx_syntax::parse("module m; wire w; endmodule\n");
 assert!(parse.is_ok());
 assert_eq!(parse.syntax().text(), "module m; wire w; endmodule\n");
+let source = "module m; always_comb begin a = ~b; end endmodule";
+assert!(!iapyx_syntax::parse(source).is_ok());
+assert!(iapyx_syntax::parse_systemverilog(source).is_ok());
 ```
+
+The language is chosen per call: `parse` and `lex` read Verilog-2005,
+`parse_systemverilog` reads IEEE 1800, and `parse_in` and `lex_in` take
+a `Language`. `cargo run -p iapyx-syntax --example sv -- FILE` parses a
+file as SystemVerilog and prints each diagnostic.
 
 ## The tree
 
@@ -45,14 +71,20 @@ holds none of the white space before its first token: `NAME` is the name.
 The tree is laid out so the SystemVerilog grammar of IEEE 1800 extends it
 without a change of shape: every token and keyword is a variant, a new
 keyword is a new variant, and a SystemVerilog production that matches a
-Verilog-2005 one reuses its node kind. Icarus Verilog reads a few
-SystemVerilog constructs in its Verilog-2005 mode and the conformance set
-below contains them; the parser reads them into the same tree a
-SystemVerilog parser would give: a variable type named by an identifier
-(`logic a;`), the unbased literals `'0` `'1` `'x` `'z`, the compound
-assignments, the `.*` port connection and a `parameter` inside a block.
+Verilog-2005 one reuses its node kind, so an interface's header is a
+`MODULE_HEADER` and its items are `MODULE_ITEM`s. A type that is one
+keyword, `logic` or `int`, is laid out in a declaration as `reg` is; every
+other type is a `DATA_TYPE` node, and the typed view finds both. Icarus
+Verilog reads a few SystemVerilog constructs in its Verilog-2005 mode and
+the Verilog-2005 conformance set below contains them; read as
+Verilog-2005, the parser reads them into the same tree a SystemVerilog
+parser would give: a variable type named by an identifier (`logic a;`),
+the unbased literals `'0` `'1` `'x` `'z`, the compound assignments, the
+`.*` port connection and a `parameter` inside a block.
 
 ## Conformance record
+
+### IEEE 1364-2005
 
 Run on 2026-12-15 by `cargo test -p iapyx-syntax --test conformance`,
 which needs the pinned suite fetched (`tools/conformance/conformance
@@ -80,12 +112,44 @@ stage from stderr.
   misreading, and this parser rejects each of them.
 - Every one of the 1016 files round-trips through the tree, including the
   829 the oracle rejects.
-- 124 of the 753 files refused for syntax parse without a diagnostic:
+- 126 of the 753 files refused for syntax parse without a diagnostic:
   SystemVerilog that happens to fit the grammar, which a parse does not
-  decide.
+  decide. Two more than the first record: an attribute instance before a
+  statement in a block (`(* full_case *) case`) is now read as the
+  statement's, where recovery used to skip it.
 - Verilator was not used to select the set: in its `1364-2005` mode it
   rejects legal Verilog-2005 such as `==?` (§5.1.4), so it would define a
   smaller set than the standard's.
+
+### IEEE 1800
+
+Run on 2026-12-15 by
+`cargo test -p iapyx-syntax --test conformance systemverilog -- --nocapture`,
+with the suite fetched and both pinned references on `PATH`
+(`tools/oracle`):
+
+- Icarus Verilog 13.0 (stable) (v13_0) with `-g2012`, and Verilator
+  5.054 with `--lint-only --timing -Wno-fatal`, the versions
+  `tools/oracle/pins.toml` pins.
+- 620 tests in the covered directories (the thirteen `chapter`
+  directories whose subject the parser reads and seven `generic`
+  directories): 536 parsed by both references, 77 by Verilator alone, 0
+  by Icarus Verilog alone, 7 by neither. The 7 are five tests that
+  declare themselves illegal and two whose text uses macros the file
+  does not define.
+- 584 are required to parse, every test a reference parses that does not
+  declare itself illegal; 584 parsed, 0 failures. Two parse only after
+  the oracle's preprocessor: one opens a text macro in an `ifdef`, one
+  includes a file. Every directory parsed whole: chapter-5 43, chapter-6
+  70, chapter-7 101, chapter-9 44, chapter-10 9, chapter-11 84,
+  chapter-12 27, chapter-13 13, chapter-20 47, chapter-21 29, chapter-23
+  3, chapter-25 1, chapter-26 2, `generic` 111.
+- 4 files that a reference parses are rejected, the test's `SV_DEFERRED`:
+  two declare a `class`, one a `sequence`, one an `assert` statement,
+  all of the verification half of the language. The test reports an
+  entry whose file no longer needs it.
+- Every one of the 1016 files of the suite round-trips through the tree
+  read as IEEE 1800, the directories not read yet included.
 
 ## Measured throughput
 
@@ -122,9 +186,18 @@ is made for it beyond these numbers.
 ## Tests
 
 - `tests/syntax.rs`: the tokens, the keywords, the round trip, the shape
-  of every construct through the typed view, and the recovery, with the
-  line and column of each diagnostic.
+  of every construct of Verilog-2005 through the typed view, and the
+  recovery, with the line and column of each diagnostic.
+- `tests/systemverilog.rs`: the same for IEEE 1800: its keywords and
+  tokens, the constructs it adds through the typed view, what is reported
+  as not read yet, and the same text read as both languages.
+- `tests/grammar_coverage.rs`: `docs/grammar-coverage.md` names a reader
+  and a test for every row that reads something, and its totals agree
+  with its rows.
 - `tests/conformance.rs`: the Verilog-2005 set of the conformance suite
-  against Icarus Verilog, and the round trip of every file of the suite.
-  A simulator missing from `PATH`, or a suite not fetched, is reported and
-  skipped; `IAPYX_REQUIRE_ORACLES` makes either fail instead.
+  against Icarus Verilog, the SystemVerilog set of the covered directories
+  against both references, and the round trip of every file of the suite
+  in each language. A simulator missing from `PATH`, or a suite not
+  fetched, is reported and skipped; `IAPYX_REQUIRE_ORACLES` makes either
+  fail instead. `IAPYX_CONFORMANCE_IVERILOG` and
+  `IAPYX_CONFORMANCE_VERILATOR` name the binaries.

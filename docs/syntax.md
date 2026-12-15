@@ -1,21 +1,61 @@
 # The syntax tree
 
 The design note for `iapyx-syntax`: how source text becomes a tree, what
-the tree keeps, how it is read, and how it grows into SystemVerilog. The
-crate's own README holds the measurements; this note holds the design.
+the tree keeps, how it is read, and how it reads two languages. The
+crate's own README holds the measurements and the conformance records;
+this note holds the design. Which productions are read is in
+[grammar-coverage.md](grammar-coverage.md).
 
 ## Layers
 
 | Layer | Module | What it does |
 |---|---|---|
 | Text | `text` | Byte offsets, ranges, and the line and column of an offset. |
-| Kinds | `syntax_kind` | One variant per token, keyword, trivia and node of IEEE 1364-2005. |
-| Lexer | `lexer` | Source text to tokens and trivia, losslessly (clause 2). |
+| Kinds | `syntax_kind` | One variant per token, keyword, trivia and node of IEEE 1364-2005, and per token, keyword and node of the productions of IEEE 1800 that the parser reads. |
+| Lexer | `lexer` | Source text to tokens and trivia, losslessly (clause 2, and the lexical conventions IEEE 1800 adds). |
 | Green tree | `green` | The immutable, position-independent tree: kinds and lengths. |
 | Cursor | `syntax` | `SyntaxNode`, `SyntaxToken` and their iterators over a green tree. |
-| Parser | `parser` | Recursive descent over the grammar of Annex A, with recovery. |
+| Parser | `parser` | Recursive descent over the grammar of Annex A, with recovery; the productions of IEEE 1800 are in `parser/sv.rs`. |
 | Typed view | `ast` | Wrappers that cast a node of one kind and give its parts by role. |
 | Diagnostics | `diagnostics` | A message with a range, rendered with file, line and column. |
+
+## Two languages
+
+A text is read as Verilog-2005 or as SystemVerilog, and the call decides
+which: `parse` and `lex` read Verilog-2005, `parse_systemverilog` reads
+IEEE 1800, and `parse_in` and `lex_in` name either with a `Language`. The
+two are not two parsers. The lexer chooses its keyword set, the parser
+branches at the places a construct of either language may appear, and a
+production the two share, a module header or a continuous assignment, is
+parsed by one function for both. Everything a tree is built from is a
+variant of `SyntaxKind`, so no shape changes between the languages: a
+SystemVerilog keyword is a new variant that Verilog-2005 never produces,
+because there the word spells an identifier.
+
+The keywords are the difference that decides the most. The words IEEE
+1800 reserves in Annex B, `logic`, `bit`, `always_comb` and the rest, are
+plain identifiers to Verilog-2005, as IEEE 1364-2005 requires, and the
+same text reads differently in the two languages: `logic a;` is a
+variable of a type named `logic` in one and of the type `logic` in the
+other. `` `begin_keywords "1364-2001" `` switches the keyword set back
+for a stretch of the text, `` `end_keywords `` restores it, nested as the
+standard allows (§22.14); the keywords of 1364-2005 stand for every
+generation of 1364 the directive may name. Read as Verilog-2005, the
+directive has no effect.
+
+IEEE 1800 adds four tokens besides its keywords: the apostrophe that
+opens an assignment pattern `'{ ... }` or a cast `int'(x)`, which
+Verilog-2005 reports as a stray `'`; the scope operator `::`; `++` and
+`--`, which Verilog-2005 reads as two signs; and the time literal, a
+number and its unit standing directly after it, `1ns`, `2.1ms` (§5.8).
+
+A production of the verification half of IEEE 1800, a class, a program
+block, a sequence, an assertion, a clocking block or a covergroup, is
+not read yet ([grammar-coverage.md](grammar-coverage.md)). It is not
+skipped silently either: the parser reports it by name, `class` is a
+SystemVerilog declaration this parser does not read yet, and skips it
+whole, to the keyword that closes it, so the rest of the file is parsed
+and one file reports one such diagnostic per construct.
 
 ## Lossless by construction
 
@@ -65,8 +105,11 @@ until the next boundary, so one mistake reports once and a file with ten
 mistakes reports ten diagnostics, each with its file, line and column.
 
 The boundaries are the tokens that may start an item or a statement, so
-the parser never skips a good item while recovering from a bad one. A
-statement header that fails (`if (a = 1;`) does not parse a body. An
+the parser never skips a good item while recovering from a bad one; they
+include the statements of IEEE 1800 (`foreach`, `do`, `return`, `++`) and
+an attribute instance, so `(* attr *)` before a statement is never
+skipped as part of the one before it. A statement header that fails
+(`if (a = 1;`) does not parse a body. An
 expression nested deeper than 200 levels is reported, not followed, whatever its
 form (parentheses, a chain of unary operators, a concatenation or a
 replication); so
@@ -119,6 +162,56 @@ the file still parses.
   it. This parser accepts it, as Verilator does, rather than reject input a
   reference takes; the standard's text on macro bodies does not settle it,
   and the case is recorded here as an open disagreement.
+- Every directive is trivia but one that changes the language:
+  `` `begin_keywords `` and `` `end_keywords `` are read by the lexer for
+  the keyword set they open and close, and stay in the tree as trivia.
+
+## Forms of IEEE 1800 that look like gaps
+
+- A type that is one keyword, `logic`, `int` or `string`, is laid out in a
+  declaration as Verilog-2005 lays out `reg`: the keyword, its signing
+  and its packed dimensions directly in the declaration, so the view that
+  reads a `reg` declaration reads it too. Every other type, a struct, a
+  union, an enum, a type named by an identifier or `type ( expression )`,
+  is a `DATA_TYPE` node with its packed dimensions, and the view looks
+  through it: `VarDecl::range` finds a range in either layout.
+- The dimensions after a declared name are `UNPACKED_DIMENSION` nodes,
+  `[3:0]`, `[4]`, the `[]` of a dynamic array, the `[$]` and `[$:n]` of a
+  queue and the `[*]` or `[type]` of an associative array, where
+  Verilog-2005 has a `SELECT`. The declaration of each parses; what the
+  arrays do is a later stage.
+- An identifier at the start of an item names a declaration, a statement
+  or an instantiation, and the token after its name and its balanced
+  brackets decides: a name makes a declaration (`my_t [3:0] x;`,
+  `pkg::t x;`), a `#` or a `(` an instantiation (`mod u (a)`,
+  `pkg::mod #(.W(1)) u ()`), an operator a statement (`x[3] = 1;`). In
+  a port list an identifier followed by a name is an interface's port
+  (`bus.slave p`) or a port declared by its type (`my_t [3:0] p`), as
+  `interface p` and `if (bus) p` are too (§A.1.3).
+- `inside` and `matches` bind with the relational operators (Table 11-5),
+  and what follows `matches` is a pattern, which binds as one operand:
+  `a matches b ? x : y` is `(a matches b) ? x : y`. A pattern that is a
+  constant expression ends at the `:` of its case arm.
+- The key of an assignment pattern's element is found by a bounded look
+  ahead: a `:` before the next `,` or `}` at the element's depth that is
+  not the `:` of a conditional operator. The look ahead stops after 256
+  tokens, so an element never scans the rest of the file.
+- A member or a method may be named by a keyword, `arr.unique`,
+  `arr.sum`: the names of the built-in array methods are reserved words
+  (§7.12), and after a `.` any keyword is read as a name.
+- A `;` alone is an item of a body, as tools read a `;` after `end`
+  (`initial begin ... end;`).
+- `typedef name;` and `typedef struct name;` are forward declarations
+  (§6.18): the first a `TYPEDEF_DECL` with a name and no type, the second
+  a type whose struct has no members.
+- A concatenation may carry a part select, `{b, c}[9:6]` (§11.4.12), and
+  an empty concatenation `{}` is the empty queue or string (§5.11).
+- `(lvalue = expression)` and `(lvalue += expression)` are assignments
+  within an expression, in parentheses (§11.3.6).
+- A construct the verification half defines in the middle of a file is
+  skipped to its end keyword, `class` to `endclass`, counting the nested
+  ones; a statement of that half is skipped to its `;`, or to the end of
+  a block it opened.
 
 ## Evidence from the suite
 
@@ -133,21 +226,50 @@ operator of an edge-sensitive path outside the directories the test
 excludes, so those forms above are covered by `tests/syntax.rs` alone: they
 were found by probing, not by the suite.
 
+Read as IEEE 1800, the measure is the same with both references. The
+test `every_systemverilog_test_of_the_covered_directories_parses` takes
+the directories of the suite whose subject the parser reads (its
+`SV_SCOPE`: the chapters on lexical conventions, data types, aggregate
+data types, processes, assignment statements, expressions, procedural
+statements, tasks and functions, the system tasks, module definitions,
+interfaces and packages, and the `generic` directories that are not
+about classes) and runs two references on each test: Icarus Verilog with
+`-g2012`, the mode `tools/conformance/conformance` runs it in, and
+Verilator with `--lint-only --timing -Wno-fatal`, the preset's flags
+without the build. A file is parsed by a reference when that reference
+reports no syntax error in it; an elaboration error, an unsupported
+construct or a type error comes after a parse that succeeded. Icarus
+Verilog refuses many legal constructs of IEEE 1800 for their syntax, so
+a file either reference parses is required, and a test that declares
+itself illegal (`:should_fail_because:`) is not. The four files that a
+reference parses and this parser rejects are the test's `SV_DEFERRED`,
+each with the keyword of the verification half it uses, and the test
+reports an entry whose file no longer needs it. The numbers are in the
+crate's README.
+
 ## Growing into SystemVerilog
 
 - Every token and keyword is a variant of `SyntaxKind`, and the keyword
-  table is one function, so a SystemVerilog keyword is a new variant and
-  never a change of shape. The SystemVerilog keywords are plain
-  identifiers here, as Verilog-2005 requires.
+  tables are two functions, one per standard, so a SystemVerilog keyword
+  is a new variant and never a change of shape. The SystemVerilog
+  keywords are plain identifiers to the Verilog-2005 lexer, as
+  Verilog-2005 requires.
 - Nodes follow the productions of Annex A; a SystemVerilog production
-  that matches a Verilog-2005 one reuses its node kind, and a new
-  production gets a new one.
+  that matches a Verilog-2005 one reuses its node kind, an interface's
+  header is a `MODULE_HEADER` and its body's items are `MODULE_ITEM`s,
+  and a new production gets a new one, listed in `syntax_kind.rs` after
+  the Verilog-2005 ones.
 - Icarus Verilog reads a few SystemVerilog constructs in its
   Verilog-2005 mode, and the conformance set defined by it contains them.
   The parser reads them too, as the same tree a SystemVerilog parser
   would give: a variable type named by an identifier (`logic a;`), the
   unbased literals `'0` `'1` `'x` `'z`, the compound assignments, the
   `.*` port connection, and a `parameter` inside a block.
+- What is read of IEEE 1800 and what is not is tracked by grammar
+  section in [grammar-coverage.md](grammar-coverage.md), with a test
+  that keeps the table true. The verification half of the language, the
+  classes, the assertions, the constraints, the coverage and the
+  testbench constructs, is the part not read yet.
 
 ## Measuring
 

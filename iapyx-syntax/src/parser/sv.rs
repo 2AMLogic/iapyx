@@ -183,7 +183,7 @@ impl<'s> Parser<'s> {
 
     /// Skips to the end of the statement at the current token: its `;`, or
     /// the keyword that closes a block it opened, blocks counted so a `;`
-    /// inside one does not end it (§A.6.3).
+    /// inside one does not end it (§9.3).
     fn skip_to_statement_end(&mut self) {
         let mut depth = 0usize;
         while !self.at(EOF) {
@@ -208,7 +208,7 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `package name ; { item } endpackage [: name]` (§A.1.4, §26.1).
+    /// `package name ; { item } endpackage [: name]` (§A.1.1, §26.1).
     fn package_decl(&mut self) {
         let mark = self.start(PACKAGE_DECL);
         self.attributes();
@@ -329,7 +329,7 @@ impl<'s> Parser<'s> {
     }
 
     /// A name with the scope that may qualify it: `pkg::item`
-    /// (§A.1.9 `ps_or_hierarchical_identifier`).
+    /// (§6.20.2 `ps_or_hierarchical_identifier`).
     fn scoped_name(&mut self) {
         let path = self.start(PATH_EXPR);
         loop {
@@ -601,7 +601,7 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `typedef data_type name {dimension} ;` (§A.2.3, §6.18), or the
+    /// `typedef data_type name {dimension} ;` (§A.2.1.3, §6.18), or the
     /// forward declaration of a type by its name alone (§6.18).
     fn typedef_decl(&mut self) {
         let mark = self.start(TYPEDEF_DECL);
@@ -631,7 +631,7 @@ impl<'s> Parser<'s> {
     }
 
     /// The data declaration without the `;` that ends it, for the header
-    /// of a `for` (§A.6.1 `for_variable_declaration`).
+    /// of a `for` (§12.7.1 `for_variable_declaration`).
     fn sv_data_declaration_body(&mut self) {
         while self.at_any(&[KW_const, KW_var]) || self.kind().is_lifetime() {
             self.bump();
@@ -657,13 +657,13 @@ impl<'s> Parser<'s> {
     }
 
     /// The type after `parameter` or `localparam`, then one assignment
-    /// (§A.2.1.2, §6.20): a `type` parameter's value is a data type.
+    /// (§A.2.1.1, §6.20): a `type` parameter's value is a data type.
     pub(super) fn sv_param_type_and_assigns(&mut self) {
         self.sv_param_type_assign();
     }
 
     /// The assignments after the first of a parameter declaration, each
-    /// opening its own `type` or data type, as IEEE 1800 allows (§A.2.1.2).
+    /// opening its own `type` or data type, as IEEE 1800 allows (§A.2.1.1).
     pub(super) fn sv_param_assigns_rest(&mut self) {
         while self.eat(COMMA) && !self.at_any(&[SEMI, EOF, RPAREN]) {
             self.sv_param_type_assign();
@@ -715,7 +715,7 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `let name ( ports ) = expression ;` (§A.2.9, §11.12).
+    /// `let name ( ports ) = expression ;` (§11.12).
     fn let_decl(&mut self) {
         let mark = self.start(LET_DECL);
         self.bump();
@@ -730,7 +730,7 @@ impl<'s> Parser<'s> {
     }
 
     /// `bind scope [ : instance [range] ] target [ ( connections ) ] {, instance} ;`
-    /// (§A.4.3, §23.11).
+    /// (§23.11).
     fn bind_decl(&mut self) {
         let mark = self.start(BIND_DECL);
         self.bump();
@@ -976,7 +976,7 @@ impl<'s> Parser<'s> {
     // ---- functions and tasks --------------------------------------------------
 
     /// The return type of a function: a data type, the implicit data type
-    /// of Verilog-2005, or `void` (§A.2.1.3, §13.4).
+    /// of Verilog-2005, or `void` (§A.2.3, §13.4).
     pub(super) fn function_return_type(&mut self) {
         if self.at(KW_void) {
             self.bump();
@@ -985,7 +985,7 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// One port of a task or function (§A.2.1.3 `tf_port_item`):
+    /// One port of a task or function (§A.2.3 `tf_port_item`):
     /// `[input | output | inout | ref | const ref] [var] [data_type_or_implicit]
     /// name {dimension} [= constant_expression]`.
     pub(super) fn sv_tf_port(&mut self, in_header: bool) {
@@ -1015,7 +1015,7 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// The declarations at the start of a task or function body (§A.6.4
+    /// The declarations at the start of a task or function body (§9.8.1
     /// `block_item_declaration`), after the ports declared as statements
     /// when the header named none (§13.3, §13.4).
     pub(super) fn sv_tf_items(&mut self) {
@@ -1036,7 +1036,7 @@ impl<'s> Parser<'s> {
         self.sv_block_items();
     }
 
-    /// The declarations at the start of a block (§A.6.4): a parameter, a
+    /// The declarations at the start of a block (§9.8.1): a parameter, a
     /// localparam, a data declaration, a typedef, an import or a `let`.
     /// A name that begins a statement is not one.
     pub(super) fn sv_block_items(&mut self) {
@@ -1296,7 +1296,7 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// The optional label before a statement, `name :` (§A.6.3).
+    /// The optional label before a statement, `name :` (§9.3.5).
     pub(super) fn opt_statement_label(&mut self) {
         if self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == COLON {
             self.name();
@@ -1673,7 +1673,7 @@ impl<'s> Parser<'s> {
     }
 
     /// The `iff ( expression )` after an expression of an event control
-    /// (§A.6.3, §9.4.2).
+    /// (§9.4.2).
     pub(super) fn opt_iff(&mut self) {
         if self.eat(KW_iff) {
             self.expr();

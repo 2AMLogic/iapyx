@@ -655,7 +655,7 @@ pub enum SyntaxKind {
     /// The `[a:b]`, `[n]`, `[]`, `[$]`, `[$:n]`, `[*]` or `[type]` after a
     /// declared name (§A.2.2.1 `variable_dimension`).
     UNPACKED_DIMENSION,
-    /// `typedef data_type name {dimension} ;` (§A.2.3, §6.18).
+    /// `typedef data_type name {dimension} ;` (§A.2.1.3, §6.18).
     TYPEDEF_DECL,
     /// `struct [packed [signing]] { member }` (§A.2.2.1, §7.2).
     STRUCT_DECL,
@@ -667,13 +667,13 @@ pub enum SyntaxKind {
     ENUM_DECL,
     /// One `name [range] [= value]` of an enum.
     ENUM_NAME,
-    /// `import pkg::* , pkg::item ;` (§A.2.1.1, §26.3).
+    /// `import pkg::* , pkg::item ;` (§A.1.1, §26.3).
     IMPORT_DECL,
     /// One `pkg::*` or `pkg::item` of an import.
     IMPORT_ITEM,
     /// `export *::export ;` or `export pkg::* ;` of a package (§26.3).
     EXPORT_DECL,
-    /// `package name ; { item } endpackage [: name]` (§A.1.4, §26.1).
+    /// `package name ; { item } endpackage [: name]` (§A.1.1, §26.1).
     PACKAGE_DECL,
     /// `interface name ... endinterface` (§A.1.2, §25).
     INTERFACE_DECL,
@@ -736,9 +736,9 @@ pub enum SyntaxKind {
     /// `with ( expression )` after a call or `with [ range ]` after an
     /// expression of a streaming concatenation (§A.8.1, §7.12.2).
     WITH_CLAUSE,
-    /// `let name ( ports ) = expression ;` (§A.2.9, §11.12).
+    /// `let name ( ports ) = expression ;` (§11.12).
     LET_DECL,
-    /// `bind scope [ : instance ] target instances ;` (§A.4.3, §23.11).
+    /// `bind scope [ : instance [range] ] target [ ( connections ) ] ;` (§23.11).
     BIND_DECL,
 }
 
