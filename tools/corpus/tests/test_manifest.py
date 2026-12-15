@@ -83,6 +83,13 @@ class ABrokenManifest(CorpusCase):
                 self.assertEqual(result.returncode, 3, result.stderr)
                 self.assertIn(key, result.stderr)
 
+    def test_defines_have_the_shape_their_bench_reads(self):
+        cocotb = dict(testbench="cocotb", test_module="t", sources=["rtl/tiny.v"])
+        self.assertEqual(self.rejects([design(defines="X")]).returncode, 3)
+        self.assertEqual(self.rejects([design(defines=["X"])]).returncode, 0)
+        self.assertEqual(self.rejects([design(defines=["X"], **cocotb)]).returncode, 3)
+        self.assertEqual(self.rejects([design(defines={"X": "1"}, **cocotb)]).returncode, 0)
+
     def test_short_revisions_and_odd_digests_are_refused(self):
         self.assertEqual(self.rejects([design(revision="abc123")]).returncode, 3)
         self.assertEqual(self.rejects([design(sha256="abc")]).returncode, 3)

@@ -131,6 +131,11 @@ def validate_design(design, names):
     if not isinstance(design.get("ci"), bool):
         raise CorpusError(EXIT_MANIFEST, f"{where}: ci must be true or false")
     string_list(design, "rtl", True)
+    defines = design.get("defines")
+    if design["testbench"] == "verilog":
+        string_list(design, "defines", False)
+    elif defines is not None and not isinstance(defines, dict):
+        raise CorpusError(EXIT_MANIFEST, f"{where}: defines of a cocotb bench must be a table")
     sizes = [key for key in ("lines", "cells") if key in design]
     if len(sizes) != 1 or not isinstance(design[sizes[0]], int) or design[sizes[0]] < 1:
         raise CorpusError(
@@ -435,7 +440,18 @@ def cmd_verify(args):
 def cmd_sizes(args):
     data = read_manifest(args)
     home = corpus_home()
-    for design in select(data, args.designs):
+    designs = select(data, args.designs)
+    missing = [
+        f"{d['name']}: missing {f}"
+        for d in designs
+        for f in design_files(d)
+        if not (design_dir(home, d) / f).is_file()
+    ]
+    if missing:
+        for problem in missing:
+            note(problem)
+        raise CorpusError(EXIT_FETCH, f"{len(missing)} file(s) missing; run `fetch`")
+    for design in designs:
         path = design_dir(home, design)
         if design["level"] == "rtl":
             lines = sum(
@@ -852,6 +868,7 @@ def cmd_measure(args):
     args.sim = "both"
     args.json = True
     args.ci = False
+    args.designs = []
     try:
         cmd_run(args)
     except CorpusError as err:

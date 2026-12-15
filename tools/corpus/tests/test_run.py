@@ -59,6 +59,19 @@ class Run(CorpusCase):
         result = self.corpus("ci", "--manifest", str(both), "--min", "2", sim_bin=self.sims)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_measure_prints_the_whole_report_as_json(self):
+        path = self.fetched()
+        result = self.corpus("measure", "--manifest", str(path), sim_bin=self.sims)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["tiny"]["icarus"]["status"], "completes")
+
+    def test_sizes_on_an_unfetched_corpus_names_the_missing_files(self):
+        path = self.fetched()
+        result = self.corpus("sizes", "--manifest", str(path))
+        self.assertEqual(result.returncode, 4)
+        self.assertIn("tiny: missing", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
     def test_ci_fails_when_a_ci_design_does_not_complete(self):
         path = self.fetched()
         result = self.corpus("ci", "--manifest", str(path), "--min", "1", sim_bin=self.sims, env={"FAKE_STOP": "1"})

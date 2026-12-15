@@ -53,7 +53,7 @@ One `[[design]]` table per design. The fields:
 | `licence` | The SPDX identifier read from the design's own licence notice. |
 | `rtl`, `lines` or `cells` | The design's own sources and its size: lines of RTL, or for a gate-level design the number of cell instances in the netlist. `verify` measures both. |
 | `top`, `sources`, `defines`, `includes`, `build_args` | How the testbench is compiled: the top module, every file, and what the design's own recipe passes to each simulator. |
-| `test_module`, `python_path`, `parameters`, `testcase` | For a cocotb bench: the test module, where it imports its helpers from, the parameters its Makefile sets, and optionally one test to select. |
+| `test_module`, `python_path`, `parameters`, `extra_env`, `testcase` | For a cocotb bench: the test module, where it imports its helpers from, the parameters its Makefile sets, the environment variables set for the run, and optionally one test to select. The `cocotbext` benches read their parameters from `PARAM_*` variables, so `extra_env` repeats them. |
 | `sdf`, `gate_library` | For a gate-level design: the SDF file the testbench annotates, and the gate library whose cells the netlist instantiates (so `cells` can be counted). |
 | `ci` | `true` when CI runs the design under both references. |
 | `[design.icarus]`, `[design.verilator]` | What the pinned reference does with it: `status`, `reason` when it does not complete, and for a completed run `build` and `run` in seconds. |
@@ -123,7 +123,10 @@ this repository.
    identifier. Never from memory, and never from this table.
 3. Add a `[[design]]` entry with the paths the design needs, its recipe and
    both statuses as `not run` with a reason. `tools/corpus/corpus fetch
-   <name>` then `tools/corpus/corpus sizes <name>` give `lines`.
+   <name>` then `tools/corpus/corpus sizes <name>` give `lines`. A cocotb
+   bench that reads its parameters from `PARAM_*` in the environment needs
+   them in `extra_env` as well as in `parameters`, or it runs at the wrong
+   widths without saying so.
 4. Run it under both references with `--repeat 3`, record what happened
    and the times, and set `ci = true` only when it completes under both.
 5. Run `python3 -m unittest discover -s tools/corpus/tests`: the tests
