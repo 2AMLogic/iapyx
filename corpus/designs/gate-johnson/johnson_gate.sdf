@@ -1,0 +1,79 @@
+(DELAYFILE
+  (SDFVERSION "3.0")
+  (DESIGN "johnson_gate")
+  (DATE "2026-12-15")
+  (VENDOR "iapyx design corpus")
+  (PROGRAM "hand written")
+  (DIVIDER /)
+  (TIMESCALE 1ps)
+  (CELL
+    (CELLTYPE "johnson_gate")
+    (INSTANCE)
+    (DELAY (ABSOLUTE
+      (INTERCONNECT f3/q n0/a (0.020) (0.025))
+      (INTERCONNECT n0/y f0/d (0.020) (0.025))
+      (INTERCONNECT f0/q f1/d (0.020) (0.025))
+      (INTERCONNECT f1/q f2/d (0.020) (0.025))
+      (INTERCONNECT f2/q f3/d (0.020) (0.025))
+      (INTERCONNECT f0/q o1/b (0.020) (0.025))
+      (INTERCONNECT f1/q o1/a (0.020) (0.025))
+      (INTERCONNECT f2/q o0/a (0.020) (0.025))
+      (INTERCONNECT o1/y o0/b (0.020) (0.025))
+    ))
+  )
+  (CELL
+    (CELLTYPE "g_inv")
+    (INSTANCE n0)
+    (DELAY (ABSOLUTE (IOPATH a y (0.020) (0.025))))
+  )
+  (CELL
+    (CELLTYPE "g_or2")
+    (INSTANCE o0)
+    (DELAY (ABSOLUTE (IOPATH a y (0.030) (0.035)) (IOPATH b y (0.030) (0.035))))
+  )
+  (CELL
+    (CELLTYPE "g_or2")
+    (INSTANCE o1)
+    (DELAY (ABSOLUTE (IOPATH a y (0.030) (0.035)) (IOPATH b y (0.030) (0.035))))
+  )
+  (CELL
+    (CELLTYPE "g_dff")
+    (INSTANCE f0)
+    (DELAY (ABSOLUTE
+      (IOPATH (posedge clk) q (0.080) (0.090))
+      (IOPATH (negedge rst_n) q (0.050) (0.060))))
+    (TIMINGCHECK
+      (SETUP d (posedge clk) (0.020))
+      (WIDTH (posedge clk) (0.100)))
+  )
+  (CELL
+    (CELLTYPE "g_dff")
+    (INSTANCE f1)
+    (DELAY (ABSOLUTE
+      (IOPATH (posedge clk) q (0.080) (0.090))
+      (IOPATH (negedge rst_n) q (0.050) (0.060))))
+    (TIMINGCHECK
+      (SETUP d (posedge clk) (0.020))
+      (WIDTH (posedge clk) (0.100)))
+  )
+  (CELL
+    (CELLTYPE "g_dff")
+    (INSTANCE f2)
+    (DELAY (ABSOLUTE
+      (IOPATH (posedge clk) q (0.080) (0.090))
+      (IOPATH (negedge rst_n) q (0.050) (0.060))))
+    (TIMINGCHECK
+      (SETUP d (posedge clk) (0.020))
+      (WIDTH (posedge clk) (0.100)))
+  )
+  (CELL
+    (CELLTYPE "g_dff")
+    (INSTANCE f3)
+    (DELAY (ABSOLUTE
+      (IOPATH (posedge clk) q (0.080) (0.090))
+      (IOPATH (negedge rst_n) q (0.050) (0.060))))
+    (TIMINGCHECK
+      (SETUP d (posedge clk) (0.020))
+      (WIDTH (posedge clk) (0.100)))
+  )
+)

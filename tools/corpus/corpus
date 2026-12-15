@@ -1,0 +1,873 @@
+#!/usr/bin/env python3
+"""The design corpus: open designs with testbenches, pinned.
+
+corpus/manifest.toml records every design: its source, the pinned revision,
+the SHA-256 of its archive, its licence, its size and how its testbench runs
+under the two reference simulators. `fetch` reproduces the corpus from a
+clean checkout into IAPYX_CORPUS_HOME and never writes into the repository,
+`run` runs a design under Icarus Verilog or Verilator, and `ci` runs the
+subset both references complete. See corpus/README.md.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import tomllib
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+PROGRAM = "tools/corpus/corpus"
+RECIPE = 1
+STAMP = ".iapyx-corpus"
+ORACLE = ROOT / "tools" / "oracle" / "oracle"
+COCOTB_RUNNER = HERE / "cocotb_run.py"
+SIMS = ("icarus", "verilator")
+STATUSES = ("completes", "fails", "not run")
+LEVELS = ("rtl", "gate")
+BENCHES = ("verilog", "cocotb")
+MIN_CI_DESIGNS = 10
+MEASUREMENT_FIELDS = (
+    "date",
+    "host",
+    "threads",
+    "icarus",
+    "verilator",
+    "cocotb",
+    "command",
+    "span",
+    "samples",
+)
+FETCHED_FIELDS = ("source", "revision", "url", "sha256", "licence", "paths")
+NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]*")
+SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+REVISION_PATTERN = re.compile(r"[0-9a-f]{40}")
+SPDX_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]*")
+FINISH_PATTERN = re.compile(r"\$finish")
+MODULE_PATTERN = re.compile(r"^\s*module\s+(\w+)", re.M)
+
+EXIT_INCOMPLETE = 1
+EXIT_USAGE = 2
+EXIT_MANIFEST = 3
+EXIT_FETCH = 4
+EXIT_ENVIRONMENT = 5
+
+
+class CorpusError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def note(message):
+    print(f"{PROGRAM}: {message}", file=sys.stderr)
+
+
+def load_manifest(text):
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as err:
+        raise CorpusError(EXIT_MANIFEST, f"manifest.toml: {err}") from err
+    return validate(data)
+
+
+def validate(data):
+    if data.get("schema") != 1:
+        raise CorpusError(EXIT_MANIFEST, "manifest.toml: schema must be 1")
+    measurement = data.get("measurement")
+    if not isinstance(measurement, dict):
+        raise CorpusError(EXIT_MANIFEST, "manifest.toml: no [measurement] table")
+    for field in MEASUREMENT_FIELDS:
+        if not isinstance(measurement.get(field), str) or not measurement[field]:
+            raise CorpusError(
+                EXIT_MANIFEST, f"manifest.toml: [measurement] has no {field}"
+            )
+    designs = data.get("design")
+    if not isinstance(designs, list) or not designs:
+        raise CorpusError(EXIT_MANIFEST, "manifest.toml: no [[design]] entries")
+    names = set()
+    for design in designs:
+        validate_design(design, names)
+    return data
+
+
+def string_list(design, key, required):
+    where = f"[[design]] {design.get('name')!r}"
+    value = design.get(key, [] if not required else None)
+    if not isinstance(value, list) or (required and not value):
+        raise CorpusError(EXIT_MANIFEST, f"{where}: {key} must be a non-empty list")
+    for item in value:
+        if not isinstance(item, str) or not item:
+            raise CorpusError(EXIT_MANIFEST, f"{where}: {key} holds an empty item")
+    return value
+
+
+def validate_design(design, names):
+    where = f"[[design]] {design.get('name')!r}"
+    name = design.get("name")
+    if not isinstance(name, str) or not NAME_PATTERN.fullmatch(name):
+        raise CorpusError(EXIT_MANIFEST, f"{where}: name must match {NAME_PATTERN}")
+    if name in names:
+        raise CorpusError(EXIT_MANIFEST, f"{where}: duplicate name")
+    names.add(name)
+    for key in ("description", "category", "language", "top", "licence"):
+        if not isinstance(design.get(key), str) or not design[key].strip():
+            raise CorpusError(EXIT_MANIFEST, f"{where}: no {key}")
+    for key, allowed in (("level", LEVELS), ("testbench", BENCHES)):
+        if design.get(key) not in allowed:
+            raise CorpusError(EXIT_MANIFEST, f"{where}: {key} must be one of {allowed}")
+    if not isinstance(design.get("ci"), bool):
+        raise CorpusError(EXIT_MANIFEST, f"{where}: ci must be true or false")
+    string_list(design, "rtl", True)
+    sizes = [key for key in ("lines", "cells") if key in design]
+    if len(sizes) != 1 or not isinstance(design[sizes[0]], int) or design[sizes[0]] < 1:
+        raise CorpusError(
+            EXIT_MANIFEST,
+            f"{where}: exactly one of lines or cells, a positive integer",
+        )
+    if (design["level"] == "gate") != (sizes[0] == "cells"):
+        raise CorpusError(
+            EXIT_MANIFEST,
+            f"{where}: a gate-level design counts cells, an RTL one lines",
+        )
+    vendored = design.get("vendored", False)
+    if not isinstance(vendored, bool):
+        raise CorpusError(EXIT_MANIFEST, f"{where}: vendored must be true or false")
+    if vendored:
+        path = design.get("path")
+        if not isinstance(path, str) or not path.startswith("designs/"):
+            raise CorpusError(
+                EXIT_MANIFEST,
+                f"{where}: a vendored design lives under corpus/designs/",
+            )
+    else:
+        for key in FETCHED_FIELDS:
+            if key not in design:
+                raise CorpusError(EXIT_MANIFEST, f"{where}: no {key}")
+        if not design["source"].startswith("https://"):
+            raise CorpusError(EXIT_MANIFEST, f"{where}: source must be an https URL")
+        if not REVISION_PATTERN.fullmatch(design["revision"]):
+            raise CorpusError(EXIT_MANIFEST, f"{where}: revision must be a full commit id")
+        if not design["url"].startswith(("https://", "file://")):
+            raise CorpusError(EXIT_MANIFEST, f"{where}: url must be https:// or file://")
+        if not SHA256_PATTERN.fullmatch(design["sha256"]):
+            raise CorpusError(
+                EXIT_MANIFEST, f"{where}: sha256 must be 64 lowercase hex digits"
+            )
+        string_list(design, "paths", True)
+    if not SPDX_PATTERN.fullmatch(design["licence"]):
+        raise CorpusError(EXIT_MANIFEST, f"{where}: licence must be an SPDX id")
+    if design["testbench"] == "verilog":
+        string_list(design, "sources", True)
+    elif not isinstance(design.get("test_module"), str) or not design["test_module"]:
+        raise CorpusError(EXIT_MANIFEST, f"{where}: no test_module")
+    for sim in SIMS:
+        reference = design.get(sim)
+        if not isinstance(reference, dict) or reference.get("status") not in STATUSES:
+            raise CorpusError(
+                EXIT_MANIFEST,
+                f"{where}: [{sim}] must record a status of {STATUSES}",
+            )
+        if reference["status"] != "completes" and not reference.get("reason"):
+            raise CorpusError(
+                EXIT_MANIFEST, f"{where}: [{sim}] does not complete and gives no reason"
+            )
+    if design["ci"] and not completes_under_both(design):
+        raise CorpusError(
+            EXIT_MANIFEST, f"{where}: ci is true but a reference does not complete it"
+        )
+
+
+def completes_under_both(design):
+    return all(design[sim]["status"] == "completes" for sim in SIMS)
+
+
+def manifest_path(args):
+    chosen = getattr(args, "manifest", None) or os.environ.get("IAPYX_CORPUS_MANIFEST")
+    return Path(chosen) if chosen else ROOT / "corpus" / "manifest.toml"
+
+
+def read_manifest(args):
+    path = manifest_path(args)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as err:
+        raise CorpusError(EXIT_MANIFEST, f"cannot read {path}: {err.strerror}") from err
+    try:
+        return load_manifest(text)
+    except CorpusError as err:
+        raise CorpusError(EXIT_MANIFEST, f"{path}: {err.message}") from err
+
+
+def corpus_home():
+    env = os.environ.get("IAPYX_CORPUS_HOME")
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = (
+        Path(xdg).expanduser() if xdg and os.path.isabs(xdg) else Path.home() / ".cache"
+    )
+    return base / "iapyx" / "corpus"
+
+
+def design_dir(home, design):
+    if design.get("vendored"):
+        return ROOT / "corpus" / design["path"]
+    return home / "designs" / design["name"]
+
+
+def design_files(design):
+    files = list(design["rtl"])
+    if design["testbench"] == "verilog":
+        files += [s for s in design["sources"] if s not in files]
+    for key in ("sdf", "gate_library"):
+        if design.get(key) and design[key] not in files:
+            files.append(design[key])
+    return files
+
+
+def design_digest(design):
+    digest = hashlib.sha256()
+    digest.update(f"recipe={RECIPE}\n".encode())
+    if design.get("vendored"):
+        return digest.hexdigest()
+    for key in FETCHED_FIELDS:
+        digest.update(f"{key}={json.dumps(design[key], sort_keys=True)}\n".encode())
+    return digest.hexdigest()
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def select(data, names):
+    designs = {design["name"]: design for design in data["design"]}
+    if not names:
+        return list(designs.values())
+    selected = []
+    for name in names:
+        if name not in designs:
+            raise CorpusError(
+                EXIT_USAGE, f"unknown design {name!r}; `list` prints the manifest"
+            )
+        selected.append(designs[name])
+    return selected
+
+
+def fetch_archive(dist, design):
+    dist.mkdir(parents=True, exist_ok=True)
+    target = dist / f"{design['sha256']}.tar.gz"
+    if target.is_file() and sha256_file(target) == design["sha256"]:
+        return target
+    note(f"downloading {design['url']}")
+    partial = target.with_name(target.name + ".part")
+    try:
+        with urllib.request.urlopen(design["url"], timeout=60) as response, open(
+            partial, "wb"
+        ) as out:
+            shutil.copyfileobj(response, out)
+    except (urllib.error.URLError, OSError) as err:
+        raise CorpusError(EXIT_FETCH, f"cannot download {design['url']}: {err}") from err
+    digest = sha256_file(partial)
+    if digest != design["sha256"]:
+        partial.unlink()
+        raise CorpusError(
+            EXIT_FETCH,
+            f"{design['url']} has sha256 {digest}; manifest.toml says {design['sha256']}",
+        )
+    os.replace(partial, target)
+    return target
+
+
+def extract(archive, into, paths):
+    """Extract the files under `paths` (relative to the archive's one root)."""
+    prefixes = [Path(p) for p in paths]
+    with tarfile.open(archive) as tar:
+        members = tar.getmembers()
+        roots = {Path(m.name).parts[0] for m in members}
+        if len(roots) != 1:
+            raise CorpusError(
+                EXIT_FETCH, f"{archive}: expected exactly one top-level directory"
+            )
+        wanted = []
+        relatives = []
+        for member in members:
+            parts = Path(member.name).parts[1:]
+            if not parts or member.isdir():
+                continue
+            if Path(member.name).is_absolute() or ".." in parts:
+                raise CorpusError(EXIT_FETCH, f"{archive}: unsafe member {member.name}")
+            relative = Path(*parts)
+            if any(relative == prefix or prefix in relative.parents for prefix in prefixes):
+                wanted.append(member)
+                relatives.append(relative)
+        for prefix in prefixes:
+            if not any(r == prefix or prefix in r.parents for r in relatives):
+                raise CorpusError(EXIT_FETCH, f"{archive}: no {prefix} under {next(iter(roots))}")
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(into, members=wanted, filter="data")
+        else:
+            tar.extractall(into, members=wanted)
+    return next(into.iterdir())
+
+
+def fetch_design(home, design):
+    target = design_dir(home, design)
+    missing = [f for f in design_files(design) if not (target / f).is_file()]
+    if design.get("vendored"):
+        if missing:
+            raise CorpusError(EXIT_FETCH, f"{design['name']}: missing {missing}")
+        return target
+    stamp = target / STAMP
+    fresh = (
+        not missing
+        and stamp.is_file()
+        and stamp.read_text(encoding="utf-8").strip() == design_digest(design)
+    )
+    if fresh:
+        return target
+    archive = fetch_archive(home / "dist", design)
+    home.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=".extract-", dir=str(home)))
+    try:
+        source = extract(archive, work, design["paths"])
+        if target.exists():
+            shutil.rmtree(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(source, target)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    stamp.write_text(design_digest(design) + "\n", encoding="utf-8")
+    return target
+
+
+def print_report(args, report, fallback):
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        for name, value in report.items():
+            print(f"{name:<32} {value if value is not None else fallback}")
+
+
+def cmd_fetch(args):
+    data = read_manifest(args)
+    home = corpus_home()
+    report = {}
+    for design in select(data, args.designs):
+        path = fetch_design(home, design)
+        report[design["name"]] = str(path)
+        note(f"{design['name']}: {path}")
+    print_report(args, report, None)
+    return 0
+
+
+def design_problems(home, design):
+    path = design_dir(home, design)
+    problems = []
+    if not design.get("vendored"):
+        stamp = path / STAMP
+        pinned = stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == design_digest(
+            design
+        )
+        if not pinned:
+            problems.append(f"{design['name']}: not fetched at its pin")
+    for f in design_files(design):
+        if not (path / f).is_file():
+            problems.append(f"{design['name']}: missing {f}")
+    if not problems and design["level"] == "rtl" and not design.get("vendored"):
+        lines = sum(
+            len(
+                path.joinpath(f)
+                .read_text(encoding="utf-8", errors="replace")
+                .splitlines()
+            )
+            for f in design["rtl"]
+        )
+        if lines != design["lines"]:
+            problems.append(
+                f"{design['name']}: manifest says {design['lines']} lines, the files have {lines}"
+            )
+    if not problems and design["level"] == "gate" and design.get("gate_library"):
+        cells = count_cells(path, design)
+        if cells != design["cells"]:
+            problems.append(
+                f"{design['name']}: manifest says {design['cells']} cells, "
+                f"the netlist has {cells}"
+            )
+    return problems
+
+
+def count_cells(path, design):
+    library = path / design["gate_library"]
+    cells = set(MODULE_PATTERN.findall(library.read_text(encoding="utf-8")))
+    text = (path / design["rtl"][0]).read_text(encoding="utf-8")
+    return sum(len(re.findall(rf"^\s*{cell}\s+\w+", text, re.M)) for cell in cells)
+
+
+def cmd_verify(args):
+    data = read_manifest(args)
+    home = corpus_home()
+    problems = [p for d in select(data, args.designs) for p in design_problems(home, d)]
+    if problems:
+        for problem in problems:
+            note(problem)
+        raise CorpusError(EXIT_FETCH, f"{len(problems)} problem(s); run `fetch`")
+    print_report(args, {d["name"]: "ok" for d in select(data, args.designs)}, None)
+    return 0
+
+
+def cmd_sizes(args):
+    data = read_manifest(args)
+    home = corpus_home()
+    for design in select(data, args.designs):
+        path = design_dir(home, design)
+        if design["level"] == "rtl":
+            lines = sum(
+                len(path.joinpath(f).read_text(encoding="utf-8", errors="replace").splitlines())
+                for f in design["rtl"]
+            )
+            print(f"{design['name']}: lines = {lines}")
+        elif design.get("gate_library"):
+            print(f"{design['name']}: cells = {count_cells(path, design)}")
+    return 0
+
+
+def cmd_list(args):
+    data = read_manifest(args)
+    rows = [
+        d
+        for d in data["design"]
+        if (not args.ci or d["ci"])
+        and (not args.testbench or d["testbench"] == args.testbench)
+        and (not args.level or d["level"] == args.level)
+        and (not args.completes or completes_under_both(d))
+    ]
+    if args.json:
+        keys = ("name", "category", "level", "testbench", "language", "licence", "revision", "ci")
+        print(json.dumps([{k: v for k, v in d.items() if k in keys} for d in rows], indent=2))
+        return 0
+    width = max([len(d["name"]) for d in rows] + [len("design")])
+    print(f"{'design'.ljust(width)}  level    testbench  licence        ci  icarus     verilator")
+    for d in rows:
+        print(
+            f"{d['name'].ljust(width)}  {d['level']:<8}  {d['testbench']:<9}  "
+            f"{d['licence']:<13}  {'yes' if d['ci'] else 'no ':<3} "
+            f"{d['icarus']['status']:<10}  {d['verilator']['status']}"
+        )
+    print(f"{len(rows)} design(s)")
+    return 0
+
+
+def oracle_paths():
+    env = os.environ.get("IAPYX_CORPUS_SIM_BIN")
+    if env:
+        return [env]
+    if not ORACLE.is_file():
+        raise CorpusError(EXIT_ENVIRONMENT, f"no oracle script at {ORACLE}")
+    try:
+        proc = subprocess.run(
+            [str(ORACLE), "ensure", "--json"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except OSError as err:
+        raise CorpusError(EXIT_ENVIRONMENT, f"cannot run {ORACLE}: {err.strerror}") from err
+    if proc.returncode != 0:
+        raise CorpusError(
+            EXIT_ENVIRONMENT,
+            f"`{ORACLE} ensure` exited {proc.returncode}:\n{proc.stderr}",
+        )
+    resolved = json.loads(proc.stdout)
+    binaries = {"icarus": "iverilog", "verilator": "verilator"}
+    return list(dict.fromkeys(str(Path(resolved[binaries[sim]]["path"]).parent) for sim in SIMS))
+
+
+def simulator_environment(paths):
+    env = dict(os.environ)
+    env["PATH"] = os.pathsep.join(paths) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def build_jobs():
+    value = os.environ.get("IAPYX_CORPUS_JOBS") or "2"
+    if not value.isdigit() or int(value) < 1:
+        raise CorpusError(
+            EXIT_USAGE, f"IAPYX_CORPUS_JOBS must be a positive integer, got {value!r}"
+        )
+    return int(value)
+
+
+def timed_run(cmd, cwd, env, timeout):
+    start = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            cwd=str(cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as err:
+        output = err.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode(errors="replace")
+        return time.monotonic() - start, None, output
+    return time.monotonic() - start, proc.returncode, proc.stdout
+
+
+def run_verilog(design, path, sim, build, env, jobs, timeout, repeat):
+    sources = [str(path / s) for s in design["sources"]]
+    defines = [f"-D{d}" for d in design.get("defines", [])]
+    includes = [f"-I{path / i}" for i in design.get("includes", [])]
+    build.mkdir(parents=True, exist_ok=True)
+    if sim == "icarus":
+        program = build / f"{design['top']}.vvp"
+        cmd = [
+            "iverilog",
+            "-g2012",
+            "-o",
+            str(program),
+            "-s",
+            design["top"],
+            *defines,
+            *includes,
+            *design.get("build_args", {}).get("icarus", []),
+            *sources,
+        ]
+        build_seconds, code, output = timed_run(cmd, path, env, timeout)
+        run_cmd = ["vvp", str(program), *design.get("plusargs", [])]
+    else:
+        cmd = [
+            "verilator",
+            "--binary",
+            "--timing",
+            "-j",
+            str(jobs),
+            "--Mdir",
+            str(build),
+            "--top-module",
+            design["top"],
+            *defines,
+            *includes,
+            *design.get("build_args", {}).get("verilator", []),
+            *sources,
+        ]
+        build_seconds, code, output = timed_run(cmd, path, env, timeout)
+        run_cmd = [str(build / f"V{design['top']}")]
+    if code != 0:
+        return {"build": build_seconds, "runs": [], "code": code, "output": output}
+    runs = []
+    for _ in range(repeat):
+        seconds, code, output = timed_run(run_cmd, path, env, timeout)
+        runs.append(seconds)
+        if code != 0:
+            break
+    return {"build": build_seconds, "runs": runs, "code": code, "output": output}
+
+
+def run_cocotb(design, path, sim, build, env, jobs, timeout, repeat, python):
+    recipe = {
+        "sim": sim,
+        "sources": [str(path / s) for s in design["sources"]],
+        "includes": [str(path / i) for i in design.get("includes", [])],
+        "defines": design.get("defines", {}),
+        "parameters": design.get("parameters", {}),
+        "build_args": list(design.get("build_args", {}).get(sim, [])),
+        "top": design["top"],
+        "test_module": design["test_module"],
+        "testcase": design.get("testcase", ""),
+        "python_search": [str(path / p) for p in design.get("python_path", [])],
+        "repeat": repeat,
+        "timeout": timeout,
+        "jobs": jobs,
+        "extra_env": design.get("extra_env", {}),
+    }
+    build.mkdir(parents=True, exist_ok=True)
+    recipe_path = build / "recipe.json"
+    recipe_path.write_text(json.dumps(recipe), encoding="utf-8")
+    result_path = build / "result.json"
+    log_path = build / "runner.log"
+    _, code, output = timed_run(
+        [python, str(COCOTB_RUNNER), str(recipe_path)],
+        build,
+        env,
+        timeout * (repeat + 2),
+    )
+    log_path.write_text(output, encoding="utf-8")
+    if not result_path.is_file():
+        return {"build": 0.0, "runs": [], "code": code, "output": output}
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    result["build"] = result.pop("build_seconds", 0.0)
+    result["output"] = result.pop("log", "") + output
+    return result
+
+
+def cmd_run(args):
+    data = read_manifest(args)
+    home = corpus_home()
+    designs = select(data, args.designs)
+    if args.ci:
+        designs = [d for d in designs if d["ci"]]
+    sims = SIMS if args.sim == "both" else (args.sim,)
+    python = None
+    if any(d["testbench"] == "cocotb" for d in designs):
+        python = cocotb_python(args)
+    env = simulator_environment(oracle_paths())
+    jobs = build_jobs()
+    report = {}
+    incomplete = []
+    for design in designs:
+        path = fetch_design(home, design)
+        for sim in sims:
+            build = home / "build" / design["name"] / sim
+            shutil.rmtree(build, ignore_errors=True)
+            if design["testbench"] == "verilog":
+                result = run_verilog(
+                    design, path, sim, build, env, jobs, args.timeout, args.repeat
+                )
+            else:
+                result = run_cocotb(
+                    design, path, sim, build, env, jobs, args.timeout, args.repeat, python
+                )
+            record = summarise(design, result)
+            report.setdefault(design["name"], {})[sim] = record
+            log = build.parent / f"{sim}.log"
+            log.write_text(result.get("output") or "", encoding="utf-8")
+            if record["status"] != "completes":
+                incomplete.append(
+                    f"{design['name']} ({sim}): {record['reason']}; last lines in {log}"
+                )
+            note(
+                f"{design['name']} [{sim}]: {record['status']}, "
+                f"build {fmt(record['build'])}, run {fmt_runs(record.get('run'))}"
+            )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        for name, sims_report in report.items():
+            for sim, record in sims_report.items():
+                print(
+                    f"{name:<32} {sim:<9} {record['status']:<10} "
+                    f"build {fmt(record['build']):>9}  run {fmt_runs(record.get('run'))}"
+                )
+    if incomplete:
+        for line in incomplete:
+            note(line)
+        raise CorpusError(EXIT_INCOMPLETE, f"{len(incomplete)} run(s) did not complete")
+    return 0
+
+
+def cocotb_python(args):
+    python = args.python or os.environ.get("IAPYX_CORPUS_PYTHON") or "python3"
+    try:
+        proc = subprocess.run(
+            [python, "-c", "import cocotb, cocotb_tools.runner, sys; print(cocotb.__version__)"],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except OSError as err:
+        raise CorpusError(EXIT_ENVIRONMENT, f"cannot run {python}: {err.strerror}") from err
+    if proc.returncode != 0:
+        raise CorpusError(
+            EXIT_ENVIRONMENT,
+            f"{python} cannot import cocotb and cocotb_tools.runner; "
+            "install tools/corpus/requirements.txt into it",
+        )
+    return python
+
+
+def summarise(design, result):
+    code = result.get("code")
+    output = result.get("output") or ""
+    if design["testbench"] == "verilog":
+        done = code == 0 and bool(FINISH_PATTERN.search(output))
+    else:
+        passed = result.get("tests", 0) > 0
+        clean = not (result.get("failures") or result.get("errors"))
+        done = code == 0 and passed and clean
+    record = {
+        "status": "completes" if done else "fails",
+        "build": round(result.get("build") or 0.0, 3),
+    }
+    runs = result.get("runs") or []
+    if runs:
+        record["run"] = {
+            "median": round(statistics.median(runs), 3),
+            "min": round(min(runs), 3),
+            "max": round(max(runs), 3),
+        }
+    if not done:
+        record["reason"] = f"exit {code}" if code is not None else "timed out or crashed"
+        record["tail"] = output.strip().splitlines()[-5:]
+    for key in ("tests", "failures", "errors"):
+        if key in result:
+            record[key] = result[key]
+    return record
+
+
+def fmt(seconds):
+    return "n/a" if seconds is None else f"{seconds:.2f} s"
+
+
+def fmt_runs(runs):
+    if not runs:
+        return "n/a"
+    return f"median {fmt(runs['median'])} (min {fmt(runs['min'])}, max {fmt(runs['max'])})"
+
+
+def cmd_ci(args):
+    args.sim = "both"
+    args.ci = True
+    args.designs = []
+    try:
+        cmd_run(args)
+    except CorpusError as err:
+        if err.code != EXIT_INCOMPLETE:
+            raise
+        incomplete = True
+    else:
+        incomplete = False
+    data = read_manifest(args)
+    both = sum(1 for d in data["design"] if d["ci"])
+    if incomplete:
+        raise CorpusError(EXIT_INCOMPLETE, "a CI design did not complete under both references")
+    if both < args.min:
+        raise CorpusError(
+            EXIT_INCOMPLETE,
+            f"{both} designs complete under both references; "
+            f"the acceptance criterion asks for {args.min}",
+        )
+    note(f"{both} designs run to completion under both references")
+    return 0
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog=PROGRAM,
+        description="Fetch, list and run the pinned design corpus.",
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"iapyx corpus recipe {RECIPE}"
+    )
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--manifest", metavar="PATH", help="manifest to use instead of corpus/manifest.toml"
+    )
+    common.add_argument("--json", action="store_true", help="print the report as JSON")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    fetch = sub.add_parser(
+        "fetch", parents=[common], help="download and verify every design at its pin"
+    )
+    fetch.add_argument("designs", nargs="*", metavar="DESIGN", help="only these designs")
+    fetch.set_defaults(func=cmd_fetch)
+    verify = sub.add_parser(
+        "verify", parents=[common], help="check the fetched designs against the pins"
+    )
+    verify.add_argument("designs", nargs="*", metavar="DESIGN")
+    verify.set_defaults(func=cmd_verify)
+    lst = sub.add_parser("list", parents=[common], help="print the manifest")
+    lst.add_argument("--ci", action="store_true", help="only the designs CI runs")
+    lst.add_argument("--testbench", choices=BENCHES)
+    lst.add_argument("--level", choices=LEVELS)
+    lst.add_argument(
+        "--completes", action="store_true", help="only the designs both references complete"
+    )
+    lst.set_defaults(func=cmd_list)
+    sizes = sub.add_parser(
+        "sizes", parents=[common], help="print each design's measured size"
+    )
+    sizes.add_argument("designs", nargs="*", metavar="DESIGN")
+    sizes.set_defaults(func=cmd_sizes)
+    run_common = argparse.ArgumentParser(add_help=False)
+    run_common.add_argument(
+        "--manifest", metavar="PATH", help="manifest to use instead of corpus/manifest.toml"
+    )
+    run_common.add_argument("--json", action="store_true", help="print the report as JSON")
+    run_common.add_argument(
+        "--timeout",
+        type=int,
+        default=600,
+        metavar="SECONDS",
+        help="kill a simulator process after this long (default: 600)",
+    )
+    run_common.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        metavar="N",
+        help="simulate N times and report the median",
+    )
+    run_common.add_argument(
+        "--python", metavar="PATH", help="Python with cocotb for the cocotb benches"
+    )
+    run = sub.add_parser("run", parents=[run_common], help="run designs under the references")
+    run.add_argument(
+        "designs", nargs="*", metavar="DESIGN", help="the designs to run (default: all)"
+    )
+    run.add_argument("--sim", choices=("icarus", "verilator", "both"), default="both")
+    run.add_argument("--ci", action="store_true", help="only the designs marked ci")
+    run.set_defaults(func=cmd_run)
+    ci = sub.add_parser(
+        "ci", parents=[run_common], help="run the CI subset under both references"
+    )
+    ci.add_argument(
+        "--min",
+        type=int,
+        default=MIN_CI_DESIGNS,
+        metavar="N",
+        help="designs that must complete under both (default: 10)",
+    )
+    ci.set_defaults(func=cmd_ci)
+    sub.add_parser(
+        "measure", parents=[run_common], help="run everything and print the report as JSON"
+    ).set_defaults(func=cmd_measure)
+    return parser.parse_args(argv)
+
+
+def cmd_measure(args):
+    args.sim = "both"
+    args.json = True
+    args.ci = False
+    try:
+        cmd_run(args)
+    except CorpusError as err:
+        if err.code != EXIT_INCOMPLETE:
+            raise
+    return 0
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        return args.func(args)
+    except CorpusError as err:
+        note(err.message)
+        return err.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
