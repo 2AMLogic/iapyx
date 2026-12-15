@@ -147,9 +147,16 @@ pub fn compare(inputs: &Inputs) -> Result<Report, Failure> {
         }
         let finishes = [finish::from_log(&reference), finish::from_log(&actual)];
         if finishes.iter().any(Option::is_some) {
-            let femtoseconds =
-                |finish: &Option<FinishTime>| finish.as_ref().map(|finish| finish.femtoseconds);
-            if femtoseconds(&finishes[0]) != femtoseconds(&finishes[1]) {
+            let time = |finish: &Option<FinishTime>| {
+                finish
+                    .as_ref()
+                    .map(|finish| (finish.femtoseconds, finish.slack))
+            };
+            let within_slack = |a: Option<(u128, u128)>, b: Option<(u128, u128)>| match (a, b) {
+                (Some((x, tx)), Some((y, ty))) => x.abs_diff(y) <= tx + ty,
+                _ => false,
+            };
+            if !within_slack(time(&finishes[0]), time(&finishes[1])) {
                 let shown = |finish: &Option<FinishTime>| {
                     finish
                         .as_ref()

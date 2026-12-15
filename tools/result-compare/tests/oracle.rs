@@ -138,7 +138,7 @@ fn the_references_compare_equal_on_the_counter() {
     let (icarus, verilator) = runs();
     let options = waveform::Options {
         intersection: false,
-        known_start: true,
+        known_only: true,
     };
     for run in [icarus, verilator] {
         let report =

@@ -26,6 +26,7 @@ uv venv venv -p 3.12 && uv pip install --python venv/bin/python -r tools/corpus/
 tools/corpus/corpus run picorv32-ez --python venv/bin/python     # one design, both references
 tools/corpus/corpus run --ci --python venv/bin/python            # the CI subset
 tools/corpus/corpus ci --python venv/bin/python                  # the CI subset, requiring ten under both
+tools/corpus/corpus compare picorv32-ez                          # the two references on one design, compared
 ```
 
 `fetch` needs only the network; `run` and `ci` also need the pinned
@@ -117,10 +118,12 @@ the first measurement already found differences worth a record:
   `axi-dma-wr` has a port named `abort`, a C++ common word
   (`SYMRSVDWORD`). Icarus runs all three.
 
-A difference is not resolved here. The result comparator, the next issue
-of the epic, compares the logs and waveforms the corpus produces, and
-where the references disagree the standard decides, as everywhere else in
-this repository.
+A difference is not resolved here. The result comparator,
+[`tools/result-compare`](../tools/result-compare/README.md), compares
+the logs and waveforms the corpus produces (`tools/corpus/corpus
+compare`), records what it finds in
+[`docs/comparison.md`](../docs/comparison.md), and where the references
+disagree the standard decides, as everywhere else in this repository.
 
 ## Adding a design
 

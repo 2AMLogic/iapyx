@@ -207,6 +207,36 @@ $end
 }
 
 #[test]
+fn a_value_written_before_the_first_time_is_read_at_time_zero() {
+    let text = "\
+$timescale 1ns $end
+$scope module m $end
+$var wire 1 ! a $end
+$var parameter 32 $ width $end
+$upscope $end
+$enddefinitions $end
+$comment Show the parameter values. $end
+$dumpall
+b10100 $
+$end
+#0
+$dumpvars
+0!
+$end
+#5
+1!
+";
+    let dump = vcd::parse(text).expect("the dump parses");
+    assert_eq!(dump.steps.len(), 2);
+    assert_eq!(
+        change(&dump, 0, "m.width"),
+        bits("00000000000000000000000000010100")
+    );
+    assert_eq!(change(&dump, 0, "m.a"), bits("0"));
+    assert_eq!(change(&dump, 1, "m.a"), bits("1"));
+}
+
+#[test]
 fn extra_tokens_after_a_name_and_tokens_beside_keywords_are_skipped() {
     let text = "\
 $date

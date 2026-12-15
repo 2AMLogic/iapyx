@@ -210,9 +210,11 @@ impl Reader {
     }
 }
 
+/// The declared range after a name (`q [3:0]`) is not part of the name;
+/// the word index of an array (`cpuregs[3]`) is.
 fn strip_index(name: &str) -> &str {
     match (name.rfind('['), name.ends_with(']')) {
-        (Some(open), true) => &name[..open],
+        (Some(open), true) if name[open..].contains(':') => &name[..open],
         _ => name,
     }
 }
@@ -283,11 +285,11 @@ impl Parser {
     }
 
     fn record(&mut self, reader: &Reader, code: &str, value: Value) -> Result<(), Error> {
-        let Some(indices) = self.codes.get(code) else {
-            return Err(reader.error(format!(
+        let indices = self.codes.get(code).cloned().ok_or_else(|| {
+            reader.error(format!(
                 "value change for undeclared identifier code `{code}`"
-            )));
-        };
+            ))
+        })?;
         let value = match (&value, &self.variables[indices[0]]) {
             (
                 Value::Bits(bits),
@@ -299,10 +301,11 @@ impl Parser {
             ) => Value::Bits(pad(bits.clone(), *width).map_err(|message| reader.error(message))?),
             _ => value,
         };
-        let Some(step) = self.steps.last_mut() else {
-            return Err(reader.error("a value change before the first time"));
-        };
-        for &index in indices {
+        if self.steps.is_empty() {
+            self.open_step(0);
+        }
+        let step = self.steps.last_mut().expect("a step was just opened");
+        for index in indices {
             step.changes.push((index, value.clone()));
         }
         Ok(())

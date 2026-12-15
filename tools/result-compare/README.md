@@ -40,8 +40,8 @@ usage: result-compare [options] --vcd <reference.vcd> <actual.vcd>
   --exit <reference> <actual>         the exit statuses of the two runs
   --intersection                      compare only the signals both dumps declare, instead of
                                       requiring every signal of either dump in the other
-  --known-start                       start comparing a signal once the reference holds a known
-                                      bit in it: an all-x and z reference value is not compared
+  --known-only                        compare a signal only at the times the reference value has
+                                      no x or z bit, for a two-state run beside a four-state one
   --no-normalise                      compare the logs byte for byte
   --no-simulator-lines                keep the lines the simulators print themselves
   --ignore-line <text>                drop the log lines that contain <text> (repeatable)

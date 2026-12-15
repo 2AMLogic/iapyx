@@ -74,18 +74,20 @@ combinational logic propagates per active event, and glitches within
 one pass. All of them are differences the rule above compares away when
 the end of the time step agrees, and none when it does not.
 
-### The start of a two-state run
+### A two-state run beside a four-state one
 
-The standard gives a variable that nothing has assigned the value `x`.
-A two-state simulator has no `x`: Verilator reads the initial value of
-such a variable as `0`, so every design starts with a difference at
-time 0 between it and a four-state simulator. `--known-start` starts
-comparing a signal at the first time the reference dump holds a known
-bit, `0` or `1`, in it; while the reference value is all `x` and `z`,
-the actual is not compared. Once the reference knows one bit, every
-later time step is compared strictly. The option is for a two-state
-run against a four-state one; a comparison of two four-state runs
-leaves it off, and the start-up values are compared like any other.
+The standard gives a variable that nothing has assigned the value `x`,
+and an `x` that reaches a gate output stays `x`. A two-state simulator
+has no `x`: Verilator reads every unknown bit as `0`, so each design
+starts with a difference at time 0 between it and a four-state
+simulator, and a bus that settles bit by bit differs again while any
+bit is unknown. `--known-only` compares a signal only at the times the
+reference value has no `x` or `z` bit; at a time when the reference
+holds an unknown bit, the actual is not compared. It is the option for
+a two-state run against a four-state one, and `tools/corpus/corpus
+compare` passes it unless asked to be strict. A comparison of two
+four-state runs leaves it off, and unknown values are compared like any
+other.
 
 ### Time units
 
@@ -125,8 +127,9 @@ the pinned versions:
   `4'b00x1` as `b0x1`, `4'b0001` as `b1`); Verilator writes the full
   width. A vector wider than its declaration is refused.
 - **Dump blocks.** `$dumpvars`, `$dumpall`, `$dumpon` and `$dumpoff`
-  are read as the value changes they contain; a value written before
-  the first time is refused.
+  are read as the value changes they contain. Icarus writes the
+  parameters in a `$dumpall` before its first time marker; a value
+  written before the first time is read at time 0.
 - **Reals and strings.** A real is compared by its value, so `r1.50`
   and `r1.5` agree; a string by its text.
 
@@ -160,6 +163,7 @@ print around a dump file and a `$finish`:
 | `VCD info:` | Icarus | The dump file was opened |
 | `$finish called at ` | Icarus | Its `$finish` message, with the time |
 | `: Verilog $finish` | Verilator | Its `$finish` message, with the file and line |
+| `SDF WARNING:` | Icarus | A part of an SDF file it did not apply, or a file it could not open |
 | `- Verilator:` | Verilator | The lines of its simulation report |
 | `- S i m u l a t i o n` | Verilator | The report's banner |
 
@@ -187,17 +191,46 @@ changes is a time like any other.
 
 ## What the references do with the corpus designs
 
-The record of comparing the two references on the designs of
-[`corpus/manifest.toml`](../corpus/README.md) is produced by
-`tools/corpus/corpus compare` ([`tools/corpus`](../tools/corpus/README.md)),
-which runs a design under both references with a dump wrapper written
-in this repository and compares the results with the rules above. Each
-difference it finds is explained here or the design does not count as
-compared.
+[`tools/corpus/corpus compare`](../tools/corpus/README.md) runs a design
+of [`corpus/manifest.toml`](../corpus/README.md) under both references
+with a dump wrapper written in this repository, and compares the two
+runs with the rules above: `--known-only` unless `--strict`, every
+artifact, every divergence. A design **compares equal** when the
+comparator finds no divergence; with `--intersection` it says so for the
+signals both dumps declare. The first record:
+
+| | |
+|---|---|
+| Date | 2026-12-15 |
+| Host | Intel Xeon Platinum 8488C, 16 hardware threads shared with other jobs, 61 GiB, Ubuntu 24.04.4 on Linux 7.0.0-1018-aws |
+| Threads | 1 for every simulation; the Verilator model builds with `-j 2` |
+| References | Icarus Verilog 13.0 and Verilator 5.054, the pinned builds of `tools/oracle/pins.toml` |
+| Command | `tools/corpus/corpus compare picorv32-ez sqrt-pipelined gate-counter gate-shift gate-johnson --json`, once plain and once with `--intersection` |
+
+Five designs were compared: the five with a Verilog testbench that
+complete under both references. The 19 cocotb designs that complete
+under both are not in the record: a cocotb bench names the design as
+the top module, so the wrapper cannot be its root, and a Verilator
+model built with `--binary` writes no dump unless the design calls
+`$dumpvars`. They need a trace main for Verilator before they can be
+compared, and the criterion that asks for ten designs is not met by
+this record.
 
 | Design | Outcome | The difference, and why |
 |---|---|---|
-| | | |
+| `picorv32-ez` | differs; **equal** with `--intersection` (275 signals, 2201 time steps, 0 to 11000000 ps, 272 log lines, `$finish` at 11 us) | Only the signal set differs: Verilator declares the 32 words of the `cpuregs` array and three more signals that Icarus's dump does not carry. Icarus does not write unpacked arrays; nothing simulated differs. |
+| `sqrt-pipelined` | differs | Icarus declares three integers of generate loops (`mask_4[0].i`, `mask_4[1].i`, `pipeline[0].i`) that Verilator does not; with `--intersection`, the parameter `OUTPUT_BITS` is 33 bits in the Icarus dump and 32 in Verilator's. Both dumps end at 10060000 ps; the `$finish` time prints as `10060000 (1ps)` and as `10us`, which agrees within the rounding of Verilator's print. |
+| `gate-counter` | differs | `iapyx_top.tb_i.uut.d` at 30000 ps: Icarus `0000`, Verilator `0001`; the first log line is `180 ps q=xxxx tc=0` against `35000 ps q=0001 tc=0`. Verilator 5.054 does not annotate SDF ([`corpus/README.md`](../corpus/README.md)), so its outputs change at the clock edge where Icarus's change a delay later; and its two-state start reads `xxxx` as `0000`. |
+| `gate-shift` | differs | `iapyx_top.tb_i.uut.d` at 30000 ps: `0000` against `1010`; `5090 ps q=0000 ends=x q0n=x` against `35000 ps q=1010 ends=1 q0n=1`. The same two causes. |
+| `gate-johnson` | differs | `iapyx_top.tb_i.q` at 35000 ps: `0000` against `0001`; `5090 ps q=0000 any_low=x` against `35000 ps q=0001 any_low=1`. The same two causes. |
+
+No divergence in the record is a same-time ordering difference: at
+every time step the end-of-time-step rule found either agreement or a
+value that one reference reaches at another time, and each of those is
+one of the two causes above (dump coverage, and SDF annotation with the
+two-state start). The gate-level differences are the ones the corpus
+was built to show; iapyx's own SDF annotation is measured against the
+Icarus log.
 
 ## Licence boundary
 

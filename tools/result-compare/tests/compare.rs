@@ -5,6 +5,7 @@
 
 use result_compare::value::{Bit, Value};
 use result_compare::{finish, text, vcd, waveform, Inputs};
+use std::path::PathBuf;
 
 const HEAD: &str = "\
 $timescale 1ps $end
@@ -22,10 +23,10 @@ fn dump(changes: &str) -> vcd::Dump {
     vcd::parse(&format!("{HEAD}{changes}")).expect("the dump parses")
 }
 
-fn options(intersection: bool, known_start: bool) -> waveform::Options {
+fn options(intersection: bool, known_only: bool) -> waveform::Options {
     waveform::Options {
         intersection,
-        known_start,
+        known_only,
     }
 }
 
@@ -226,7 +227,7 @@ fn a_different_timescale_is_compared_in_one_time() {
 }
 
 #[test]
-fn known_start_skips_a_signal_while_the_reference_knows_nothing_of_it() {
+fn known_only_skips_a_signal_while_the_reference_holds_an_unknown_bit() {
     let reference = dump(COUNTER);
     let two_state = dump(&COUNTER.replace("bx %", "b0 %").replace("bx \"", "b0 \""));
     match value_divergence(waveform::compare(
@@ -379,7 +380,9 @@ fn the_finish_time_is_read_from_what_the_simulators_print() {
     let verilator =
         finish::from_log("- Verilator: $finish at 82ns; walltime 0.000 s\n").expect("a time");
     assert_eq!(icarus.femtoseconds, 82_000_000);
+    assert_eq!(icarus.slack, 0);
     assert_eq!(verilator.femtoseconds, 82_000_000);
+    assert_eq!(verilator.slack, 500_000);
     assert_eq!(finish::from_log("start t=0\n"), None);
     let half = finish::from_log("- Verilator: $finish at 1.5ns;\n").expect("a time");
     assert_eq!(half.femtoseconds, 1_500_000);
@@ -441,5 +444,37 @@ fn a_run_compares_all_three_artifacts() {
         ..Default::default()
     });
     assert!(missing.is_err());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_rounded_finish_print_is_compared_to_within_its_unit() {
+    let icarus = finish::from_log("tb.v:50: $finish called at 10060000 (1ps)\n").expect("a time");
+    assert_eq!((icarus.femtoseconds, icarus.slack), (10_060_000_000, 0));
+    let verilator =
+        finish::from_log("- Verilator: $finish at 10us; walltime 0.001 s\n").expect("a time");
+    assert_eq!(verilator.slack, 500_000_000);
+    let dir = std::env::temp_dir().join(format!("result-compare-finish-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("a scratch directory");
+    let write = |name: &str, body: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("the log is written");
+        path
+    };
+    let reference = write(
+        "reference.log",
+        "tb.v:50: $finish called at 10060000 (1ps)\n",
+    );
+    let rounded = write("rounded.log", "- Verilator: $finish at 10us;\n");
+    let later = write("later.log", "tb.v:50: $finish called at 10200000 (1ps)\n");
+    let inputs = |actual: PathBuf| Inputs {
+        log: Some((reference.clone(), actual)),
+        ..Default::default()
+    };
+    assert!(result_compare::compare(&inputs(rounded))
+        .expect("read")
+        .equal());
+    let report = result_compare::compare(&inputs(later)).expect("read");
+    assert_eq!(report.divergences[0].aspect, "$finish time");
     std::fs::remove_dir_all(&dir).ok();
 }

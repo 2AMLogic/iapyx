@@ -21,8 +21,8 @@ Compares two simulation runs and exits non-zero naming the first divergence.
   --exit <reference> <actual>         the exit statuses of the two runs
   --intersection                      compare only the signals both dumps declare, instead of
                                       requiring every signal of either dump in the other
-  --known-start                       start comparing a signal once the reference holds a known
-                                      bit in it: an all-x and z reference value is not compared
+  --known-only                        compare a signal only at the times the reference value has
+                                      no x or z bit, for a two-state run beside a four-state one
   --no-normalise                      compare the logs byte for byte
   --no-simulator-lines                keep the lines the simulators print themselves
   --ignore-line <text>                drop the log lines that contain <text> (repeatable)
@@ -95,7 +95,7 @@ fn parse_args(argv: Vec<String>) -> Result<Arguments, String> {
             }
             "--exit" => arguments.inputs.exit = pair(&mut args, "--exit", "an exit status")?,
             "--intersection" => arguments.inputs.waveform.intersection = true,
-            "--known-start" => arguments.inputs.waveform.known_start = true,
+            "--known-only" => arguments.inputs.waveform.known_only = true,
             "--no-normalise" => arguments.inputs.text.normalisations.clear(),
             "--no-simulator-lines" => {
                 arguments

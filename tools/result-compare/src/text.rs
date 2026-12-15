@@ -24,9 +24,10 @@ pub const ALL: [Normalisation; 4] = [
 
 /// The lines Icarus Verilog 13.0 and Verilator 5.x print around a dump file
 /// and a `$finish`, observed under the pinned versions.
-const SIMULATOR_LINES: [&str; 5] = [
+const SIMULATOR_LINES: [&str; 6] = [
     "VCD info:",
     "$finish called at ",
+    "SDF WARNING:",
     "- Verilator:",
     "- S i m u l a t i o n",
     ": Verilog $finish",

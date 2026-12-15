@@ -6,6 +6,11 @@ use crate::vcd::TimeUnit;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FinishTime {
     pub femtoseconds: u128,
+    /// Half the unit the log prints the time in: Verilator rounds its
+    /// `$finish` time to a whole number of that unit, so the time is
+    /// known to within it. Icarus prints the time in the simulation's
+    /// precision, and the slack is 0.
+    pub slack: u128,
     /// The time as the log prints it, for the divergence message.
     pub text: String,
 }
@@ -19,7 +24,7 @@ fn after_anchor<'a>(text: &'a str, anchor: &str) -> Option<&'a str> {
     Some(&text[start..])
 }
 
-fn femtoseconds(text: &str) -> Option<(u128, String)> {
+fn femtoseconds(text: &str) -> Option<(u128, u128, String)> {
     let rest = text.trim_start();
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
@@ -61,18 +66,22 @@ fn femtoseconds(text: &str) -> Option<(u128, String)> {
         true => digits,
         false => format!("{digits}.{fraction}"),
     };
-    let written = match parenthesised {
-        true => format!("{amount} ({scale_word}{unit_word})"),
-        false => format!("{amount}{unit_word}"),
+    let (written, slack) = match parenthesised {
+        true => (format!("{amount} ({scale_word}{unit_word})"), 0),
+        false => (
+            format!("{amount}{unit_word}"),
+            u128::from(unit.femtoseconds()) / 2,
+        ),
     };
-    Some((whole * per_unit + part, written))
+    Some((whole * per_unit + part, slack, written))
 }
 
 pub fn from_log(text: &str) -> Option<FinishTime> {
     let anchor = ANCHORS.iter().find(|anchor| text.contains(**anchor))?;
-    let (femtoseconds, written) = femtoseconds(after_anchor(text, anchor)?)?;
+    let (femtoseconds, slack, written) = femtoseconds(after_anchor(text, anchor)?)?;
     Some(FinishTime {
         femtoseconds,
+        slack,
         text: written,
     })
 }

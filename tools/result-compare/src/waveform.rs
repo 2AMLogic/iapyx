@@ -13,11 +13,10 @@ pub struct Options {
     /// Compare only the signals both dumps declare, instead of requiring
     /// every signal of either dump in the other.
     pub intersection: bool,
-    /// Start comparing a signal at the first time the reference holds a
-    /// known bit in it: while the reference value is all `x` and `z`, the
-    /// actual is not compared. For a two-state simulator beside a
-    /// four-state one, which read a design's initial `x` as `0`.
-    pub known_start: bool,
+    /// Compare a signal only at the times the reference value has no `x`
+    /// or `z` bit. For a two-state simulator beside a four-state one,
+    /// which reads every unknown bit as `0`.
+    pub known_only: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,7 +50,7 @@ pub enum Divergence {
 
 fn unknown(value: &Value) -> bool {
     match value {
-        Value::Bits(bits) => bits.iter().all(|bit| matches!(bit, Bit::X | Bit::Z)),
+        Value::Bits(bits) => bits.iter().any(|bit| matches!(bit, Bit::X | Bit::Z)),
         Value::Real(_) | Value::Text(_) => false,
     }
 }
@@ -198,9 +197,9 @@ pub fn compare(reference: &Dump, actual: &Dump, options: Options) -> Result<Summ
             let Some(other) = reference_to_actual[index] else {
                 continue;
             };
-            let unknown_start =
-                options.known_start && reference_values[index].as_ref().is_some_and(unknown);
-            let differs = !unknown_start
+            let unknown_value =
+                options.known_only && reference_values[index].as_ref().is_some_and(unknown);
+            let differs = !unknown_value
                 && match (
                     reference_values[index].as_ref(),
                     actual_values[other].as_ref(),
