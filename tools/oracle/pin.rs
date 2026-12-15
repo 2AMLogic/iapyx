@@ -1,0 +1,73 @@
+//! The pin check of the reference simulators, shared by the differential test
+//! suites: `iapyx-value/tests/differential.rs` and
+//! `iapyx-preproc/tests/differential.rs` include this file with `#[path]`.
+//!
+//! Each including test crate compiles its own copy, so `CARGO_MANIFEST_DIR`
+//! names that crate and the pins file is its `../tools/oracle/pins.toml`:
+//! every includer is a workspace member at the root of the workspace.
+
+use std::env;
+use std::fs;
+use std::process::Command;
+
+/// The version `tools/oracle/pins.toml` pins for a simulator: the quoted
+/// `version` of its section, read as `tools/oracle/oracle` reads the file.
+fn pinned_version(name: &str) -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/oracle/pins.toml");
+    let text = fs::read_to_string(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+    let mut section = "";
+    for line in text.lines().map(str::trim) {
+        if let Some(header) = line.strip_prefix('[') {
+            section = header.trim_end_matches(']');
+        } else if section == name {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim() == "version" {
+                    let value = value.trim();
+                    return value
+                        .strip_prefix('"')
+                        .and_then(|quoted| quoted.split('"').next())
+                        .unwrap_or(value)
+                        .to_owned();
+                }
+            }
+        }
+    }
+    panic!("{path} pins no version for {name}")
+}
+
+/// With `IAPYX_REQUIRE_ORACLES` set, fail unless the simulator on `PATH`
+/// reports the version `pins.toml` pins: the same token `tools/oracle/oracle`
+/// compares, so a required run never measures another build. Without the
+/// variable any version runs and its banner is only printed.
+pub fn require_pin(name: &str) {
+    if env::var_os("IAPYX_REQUIRE_ORACLES").is_none() {
+        return;
+    }
+    let flag = if name == "iverilog" {
+        "-V"
+    } else {
+        "--version"
+    };
+    let label = if name == "iverilog" {
+        "Icarus Verilog version "
+    } else {
+        "Verilator "
+    };
+    let stdout = Command::new(name)
+        .arg(flag)
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    let Some(reported) = stdout
+        .find(label)
+        .and_then(|at| stdout[at + label.len()..].split_whitespace().next())
+    else {
+        panic!("{name} {flag} prints no version banner: {stdout:?}")
+    };
+    let pinned = pinned_version(name);
+    assert_eq!(
+        reported, pinned,
+        "{name} on PATH reports {reported}; tools/oracle/pins.toml pins {pinned}. \
+         Put the pinned wrappers first on PATH (tools/oracle/README.md)"
+    );
+}
