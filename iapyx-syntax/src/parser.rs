@@ -1,0 +1,2649 @@
+//! The recursive-descent parser: tokens to a lossless tree (IEEE 1364-2005,
+//! Annex A).
+//!
+//! The parser reads the token stream the lexer produces, keeping trivia in
+//! the tree, and builds one node per production of Annex A. It never
+//! panics and never fails: when a token is not what a production expects,
+//! it records a diagnostic, skips to the next statement or item boundary
+//! inside an [`ERROR`] node, and carries on, so one run reports one
+//! diagnostic per bad construct. After the first diagnostic inside a
+//! construct, further diagnostics for the same construct are suppressed
+//! until the next boundary, so a single mistake reports once.
+//!
+//! A compiler directive is trivia and a text macro substitution is an
+//! opaque item, so a file that has not been preprocessed still parses.
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use crate::diagnostics::Diagnostic;
+use crate::green::{Event, TreeBuilder};
+use crate::lexer::{lex, RawToken};
+use crate::syntax_kind::SyntaxKind::{self, *};
+use crate::text::{TextRange, TextSize};
+
+use crate::{LineIndex, Parse};
+
+/// The deepest nesting of expressions the parser follows before it stops
+/// and reports, so a pathological input cannot overflow the stack.
+const MAX_DEPTH: usize = 200;
+
+/// A mark the parser opens a node with; `complete` closes it.
+type Mark = usize;
+
+/// Parses the text of one file.
+pub fn parse(source: &str) -> Parse {
+    let lexed = lex(source);
+    let mut tokens = lexed.tokens;
+    tokens.push(RawToken {
+        kind: EOF,
+        range: TextRange::empty(TextSize::of(source.len())),
+    });
+    let diagnostics: Vec<Diagnostic> = lexed
+        .errors
+        .iter()
+        .map(|error| Diagnostic::error(error.range, error.message))
+        .collect();
+    let lines = LineIndex::new(source);
+    let mut parser = Parser {
+        source,
+        tokens,
+        pos: 0,
+        events: Vec::new(),
+        diagnostics,
+        suppress: false,
+        depth: 0,
+    };
+    parser.source_text();
+    let mut builder = TreeBuilder::new();
+    for event in &parser.events {
+        match *event {
+            Event::Start(kind) => builder.start(kind),
+            Event::Token(kind, len) => builder.token(kind, len),
+            Event::Finish => builder.finish(),
+        }
+    }
+    let green = builder.finish_tree();
+    Parse {
+        source: Arc::from(source),
+        green,
+        diagnostics: parser.diagnostics,
+        lines,
+    }
+}
+
+struct Parser<'s> {
+    source: &'s str,
+    /// Every token, trivia included, ending with a zero-length `EOF`.
+    tokens: Vec<RawToken>,
+    /// The index into `tokens` of the next token, which may be trivia.
+    pos: usize,
+    events: Vec<Event>,
+    diagnostics: Vec<Diagnostic>,
+    /// Whether a diagnostic was already recorded for the construct being
+    /// parsed; set by `error`, cleared at each statement or item boundary.
+    suppress: bool,
+    /// Nesting depth of expressions, bounded by `MAX_DEPTH`.
+    depth: usize,
+}
+
+// ---- tokens and events ----------------------------------------------------
+
+impl<'s> Parser<'s> {
+    /// The index of the first non-trivia token at or after `pos`.
+    fn raw(&self) -> usize {
+        let mut index = self.pos;
+        while self.tokens[index].kind.is_trivia() {
+            index += 1;
+        }
+        index
+    }
+
+    fn kind(&self) -> SyntaxKind {
+        self.tokens[self.raw()].kind
+    }
+
+    /// The kind of the `n`-th non-trivia token ahead.
+    fn nth(&self, n: usize) -> SyntaxKind {
+        let mut index = self.raw();
+        for _ in 0..n {
+            index += 1;
+            while self.tokens[index].kind.is_trivia() {
+                index += 1;
+            }
+        }
+        self.tokens[index].kind
+    }
+
+    fn at(&self, kind: SyntaxKind) -> bool {
+        self.kind() == kind
+    }
+
+    fn at_any(&self, kinds: &[SyntaxKind]) -> bool {
+        kinds.contains(&self.kind())
+    }
+
+    /// The range of the current token; the end of the text at `EOF`.
+    fn range(&self) -> TextRange {
+        self.tokens[self.raw()].range
+    }
+
+    fn text(&self) -> &str {
+        let (start, end) = self.range().as_usize();
+        &self.source[start..end]
+    }
+
+    /// Emits the trivia before the current token, then the token.
+    fn bump(&mut self) {
+        let raw = self.raw();
+        while self.pos < raw {
+            let token = self.tokens[self.pos];
+            self.events
+                .push(Event::Token(token.kind, TextSize::of(token.range.len())));
+            self.pos += 1;
+        }
+        let token = self.tokens[self.pos];
+        if token.kind == EOF {
+            return;
+        }
+        self.events
+            .push(Event::Token(token.kind, TextSize::of(token.range.len())));
+        self.pos += 1;
+    }
+
+    /// Emits the trivia before the current token and leaves the token.
+    fn flush_trivia(&mut self) {
+        let raw = self.raw();
+        while self.pos < raw {
+            let token = self.tokens[self.pos];
+            self.events
+                .push(Event::Token(token.kind, TextSize::of(token.range.len())));
+            self.pos += 1;
+        }
+    }
+
+    /// Opens a node. The trivia before the current token is emitted
+    /// first, into the node still open, so a node holds none of the white
+    /// space or comments that precede its first token.
+    fn start(&mut self, kind: SyntaxKind) -> Mark {
+        self.flush_trivia();
+        self.events.push(Event::Start(kind));
+        self.events.len() - 1
+    }
+
+    fn complete(&mut self, _mark: Mark) {
+        self.events.push(Event::Finish);
+    }
+
+    /// Gives an open node another kind, once a later token says which.
+    fn retype(&mut self, mark: Mark, kind: SyntaxKind) {
+        self.events[mark] = Event::Start(kind);
+    }
+
+    /// Whether the current token is followed by `kind` with no trivia
+    /// between.
+    fn followed_adjacent(&self, kind: SyntaxKind) -> bool {
+        self.tokens
+            .get(self.raw() + 1)
+            .is_some_and(|next| next.kind == kind)
+    }
+
+    /// Whether an attribute instance `(* ... *)` opens here.
+    fn at_attribute(&self) -> bool {
+        self.at(LPAREN) && self.followed_adjacent(STAR)
+    }
+
+    /// Consumes the current token when it is `kind`.
+    fn eat(&mut self, kind: SyntaxKind) -> bool {
+        if self.at(kind) {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Consumes the current token when it is `kind`; otherwise records a
+    /// diagnostic and leaves the token.
+    fn expect(&mut self, kind: SyntaxKind) -> bool {
+        if self.eat(kind) {
+            return true;
+        }
+        let expected = if kind.is_keyword() {
+            format!("`{}`", kind.name())
+        } else {
+            kind.name().to_string()
+        };
+        self.error(format!("expected {expected}, found {}", self.found()));
+        false
+    }
+
+    /// The current token as a diagnostic names it.
+    fn found(&self) -> String {
+        let kind = self.kind();
+        if kind == EOF {
+            return "the end of the file".into();
+        }
+        let text: String = self.text().chars().take(24).collect();
+        match kind {
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT | INT_NUMBER | REAL_NUMBER | BASED_DIGITS
+            | STRING => format!("`{text}`"),
+            _ => format!("`{text}`"),
+        }
+    }
+
+    /// Records a diagnostic for the current token unless this construct
+    /// already has one.
+    fn error(&mut self, message: impl Into<String>) {
+        let range = self.range();
+        self.error_at(range, message);
+    }
+
+    fn error_at(&mut self, range: TextRange, message: impl Into<String>) {
+        if self.suppress {
+            return;
+        }
+        self.suppress = true;
+        self.diagnostics
+            .push(Diagnostic::error(range, message.into()));
+    }
+
+    fn reset_suppress(&mut self) {
+        self.suppress = false;
+    }
+
+    /// Enters a nested expression, reporting once at the depth limit.
+    fn enter(&mut self) -> bool {
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            self.error("expression nested too deeply");
+            self.depth -= 1;
+            return false;
+        }
+        true
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    /// Whether a token may start a module item (§A.1.4).
+    fn at_item_start(&self) -> bool {
+        match self.kind() {
+            SEMI | KW_endmodule | KW_endprimitive | KW_endgenerate | KW_endspecify | KW_end
+            | KW_module | KW_macromodule | KW_primitive | KW_config | KW_always | KW_initial
+            | KW_assign | KW_defparam | KW_parameter | KW_localparam | KW_specparam
+            | KW_specify | KW_generate | KW_if | KW_case | KW_casez | KW_casex | KW_for
+            | KW_input | KW_output | KW_inout | KW_reg | KW_integer | KW_real | KW_time
+            | KW_realtime | KW_event | KW_genvar | KW_function | KW_task | IDENT
+            | ESCAPED_IDENT | MACRO_CALL | LPAREN | EOF => true,
+            kind => kind.is_net_type() || kind.is_gate_type(),
+        }
+    }
+
+    /// Skips to the next item boundary inside an `ERROR` node, eating a
+    /// `;` that ends the bad item.
+    fn recover_items(&mut self) {
+        if self.at_item_start() {
+            return;
+        }
+        let mark = self.start(ERROR);
+        while !self.at_item_start() {
+            self.bump();
+        }
+        self.eat(SEMI);
+        self.complete(mark);
+    }
+
+    /// Whether the current token ends a statement or starts the next one.
+    fn at_stmt_boundary(&self) -> bool {
+        matches!(
+            self.kind(),
+            SEMI | KW_end
+                | KW_join
+                | KW_else
+                | KW_endcase
+                | KW_begin
+                | KW_fork
+                | KW_if
+                | KW_case
+                | KW_casez
+                | KW_casex
+                | KW_for
+                | KW_while
+                | KW_repeat
+                | KW_forever
+                | KW_wait
+                | KW_disable
+                | KW_assign
+                | KW_deassign
+                | KW_force
+                | KW_release
+                | HASH
+                | AT
+                | ARROW
+                | KW_endmodule
+                | KW_endfunction
+                | KW_endtask
+                | KW_endgenerate
+                | KW_endspecify
+                | KW_endtable
+                | KW_endprimitive
+                | KW_endconfig
+                | IDENT
+                | ESCAPED_IDENT
+                | SYSTEM_IDENT
+                | LBRACE
+                | MACRO_CALL
+                | EOF
+        )
+    }
+
+    /// Skips to the next statement boundary inside an `ERROR` node, eating
+    /// a `;` that ends the bad statement.
+    fn recover_stmts(&mut self) {
+        if self.at_stmt_boundary() {
+            return;
+        }
+        let mark = self.start(ERROR);
+        while !self.at_stmt_boundary() {
+            self.bump();
+        }
+        self.eat(SEMI);
+        self.complete(mark);
+    }
+
+    /// Whether a token may start an expression (§A.8.1).
+    fn at_expr_start(&self) -> bool {
+        match self.kind() {
+            IDENT | ESCAPED_IDENT | SYSTEM_IDENT | INT_NUMBER | REAL_NUMBER | STRING | BASE
+            | LBRACE | MACRO_CALL | BASED_DIGITS => true,
+            LPAREN => !self.at_attribute() || self.nth(1) == STAR && self.nth(2) != RPAREN,
+            kind => self.at_unary() || is_unary_keyword(kind),
+        }
+    }
+
+    /// Whether an opening parenthesis begins a parenthesised expression
+    /// rather than an attribute instance.
+    fn at_paren_expr(&self) -> bool {
+        self.at(LPAREN) && !self.at_attribute()
+    }
+
+    /// Whether the current token is a unary operator (§5.1.1). A `*`
+    /// before `)` closes an attribute instance and is no operator.
+    fn at_unary(&self) -> bool {
+        matches!(
+            self.kind(),
+            PLUS | DASH
+                | BANG
+                | TILDE
+                | AMP
+                | PIPE
+                | CARET
+                | TILDE_AMP
+                | TILDE_PIPE
+                | TILDE_CARET
+                | CARET_TILDE
+        )
+    }
+
+    /// Whether the next non-trivia token is `)`.
+    fn nth_is_rparen(&self) -> bool {
+        self.nth(1) == RPAREN
+    }
+
+    /// Whether the current token is a binary operator at this point: a
+    /// `*` that closes an attribute is not one.
+    fn at_binary(&self) -> Option<u8> {
+        if self.at(STAR) && self.nth_is_rparen() {
+            return None;
+        }
+        binary_precedence(self.kind())
+    }
+}
+
+fn is_unary_keyword(kind: SyntaxKind) -> bool {
+    matches!(kind, KW_posedge | KW_negedge)
+}
+
+/// Whether a token is a compound assignment operator.
+fn is_compound_assignment(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        PLUS_EQ
+            | DASH_EQ
+            | STAR_EQ
+            | SLASH_EQ
+            | PERCENT_EQ
+            | AMP_EQ
+            | PIPE_EQ
+            | CARET_EQ
+            | SHL_EQ
+            | SHR_EQ
+            | ASHL_EQ
+            | ASHR_EQ
+    )
+}
+
+/// The precedence of a binary operator: a larger number binds tighter
+/// (§5.1, Table 5-4). `None` when the token is no binary operator here.
+fn binary_precedence(kind: SyntaxKind) -> Option<u8> {
+    Some(match kind {
+        POW => 12,
+        STAR | SLASH | PERCENT => 11,
+        PLUS | DASH => 10,
+        SHL | SHR | ASHL | ASHR => 9,
+        LT | LE | GT | GE => 8,
+        EQ2 | NE | EQ3 | NE3 | EQ_QUESTION | NE_QUESTION => 7,
+        AMP => 6,
+        CARET | CARET_TILDE | TILDE_CARET => 5,
+        PIPE => 4,
+        AND2 => 3,
+        OR2 => 2,
+        _ => return None,
+    })
+}
+
+// ---- source text and descriptions ----------------------------------------
+
+impl<'s> Parser<'s> {
+    fn source_text(&mut self) {
+        // The root opens before any trivia is emitted, so trailing trivia
+        // at the end of the file stays inside it.
+        self.events.push(Event::Start(SOURCE_FILE));
+        let mark = self.events.len() - 1;
+        while !self.at(EOF) {
+            let before = self.pos;
+            match self.kind_after_attributes() {
+                KW_module | KW_macromodule => {
+                    self.reset_suppress();
+                    self.module_decl();
+                }
+                KW_primitive => {
+                    self.reset_suppress();
+                    self.udp_decl();
+                }
+                KW_config => {
+                    self.reset_suppress();
+                    self.config_decl();
+                }
+                _ => {
+                    self.error(format!(
+                        "expected a module, a primitive or a configuration, found {}",
+                        self.found()
+                    ));
+                    let error = self.start(ERROR);
+                    self.recover_to_description();
+                    self.complete(error);
+                }
+            }
+            if self.pos == before {
+                let error = self.start(ERROR);
+                self.bump();
+                self.complete(error);
+            }
+        }
+        self.flush_trivia();
+        self.complete(mark);
+    }
+
+    /// Skips to the next description, or to the end of the file, inside
+    /// the node being built.
+    fn recover_to_description(&mut self) {
+        while !self.at(EOF) {
+            let next = self.kind_after_attributes();
+            if matches!(next, KW_module | KW_macromodule | KW_primitive | KW_config) {
+                return;
+            }
+            self.bump();
+        }
+    }
+
+    /// The first token after any attribute instances that open a
+    /// description, so an attribute before `module` stays inside the
+    /// module's node (§12.1.1).
+    fn kind_after_attributes(&self) -> SyntaxKind {
+        let mut index = self.raw();
+        loop {
+            if self.tokens[index].kind == LPAREN
+                && self.tokens.get(index + 1).is_some_and(|t| t.kind == STAR)
+            {
+                index += 2;
+                while index + 1 < self.tokens.len()
+                    && !(self.tokens[index].kind == STAR && self.tokens[index + 1].kind == RPAREN)
+                {
+                    index += 1;
+                }
+                index += 2;
+                while self.tokens[index].kind.is_trivia() {
+                    index += 1;
+                }
+            } else {
+                return self.tokens[index].kind;
+            }
+        }
+    }
+
+    /// `attribute_instance* module_keyword [name] [#(params)] [(ports)] ;`
+    /// `{ item } endmodule` (§12.1).
+    fn module_decl(&mut self) {
+        let mark = self.start(MODULE_DECL);
+        self.attributes();
+        self.bump(); // module or macromodule
+        let header = self.start(MODULE_HEADER);
+        self.attributes();
+        if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            self.name();
+        } else {
+            self.error("expected a module name");
+        }
+        if self.at(HASH) {
+            self.param_list_paren();
+        }
+        if self.at(LPAREN) {
+            self.port_list();
+        }
+        self.expect(SEMI);
+        self.complete(header);
+        while !self.at_any(&[KW_endmodule, EOF]) {
+            let before = self.pos;
+            self.module_item();
+            self.recover_items();
+            if self.pos == before {
+                let error = self.start(ERROR);
+                self.bump();
+                self.complete(error);
+            }
+        }
+        self.expect(KW_endmodule);
+        self.eat(SEMI);
+        self.complete(mark);
+    }
+
+    /// Whether a new description starts at the current token.
+    fn at_end_of_description(&self) -> bool {
+        matches!(
+            self.kind(),
+            KW_module | KW_macromodule | KW_primitive | KW_config
+        )
+    }
+
+    /// A name: a simple or an escaped identifier.
+    fn name(&mut self) {
+        if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            let mark = self.start(NAME);
+            self.bump();
+            self.complete(mark);
+        } else {
+            self.error("expected a name");
+        }
+    }
+
+    /// `#( parameter ... )` of a module header (§12.2.1).
+    fn param_list_paren(&mut self) {
+        let mark = self.start(PARAM_DECL);
+        self.expect(HASH);
+        self.expect(LPAREN);
+        while !self.at_any(&[RPAREN, EOF]) {
+            let before = self.pos;
+            self.param_decl_or_assign();
+            if !self.eat(COMMA) || self.pos == before {
+                break;
+            }
+        }
+        self.expect(RPAREN);
+        self.complete(mark);
+    }
+
+    /// One element of a module header's parameter list: `parameter A = 1`,
+    /// or `B = 2` continuing the previous keyword.
+    fn param_decl_or_assign(&mut self) {
+        let mark = self.start(PARAM_DECL);
+        self.attributes();
+        if self.eat(KW_parameter) {
+            self.param_type_and_assigns();
+        } else if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            self.param_assign();
+        } else {
+            self.error("expected a parameter name or `parameter`");
+            self.recover_until_comma_or_close();
+        }
+        self.complete(mark);
+    }
+
+    /// `parameter [signed] [range] | parameter_type`, then the assignment.
+    fn param_type_and_assigns(&mut self) {
+        self.opt_type();
+        self.opt_type_name();
+        self.opt_signing();
+        self.opt_dimension();
+        self.param_assign();
+    }
+
+    /// `name = expression`.
+    fn param_assign(&mut self) {
+        let mark = self.start(PARAM_ASSIGN);
+        self.name();
+        self.expect(EQ);
+        self.expr();
+        self.complete(mark);
+    }
+
+    /// The optional `integer`, `real`, `time` or `realtime` of a parameter.
+    fn opt_type(&mut self) {
+        if self.at_any(&[KW_integer, KW_real, KW_time, KW_realtime]) {
+            self.bump();
+        }
+    }
+
+    /// A type named by an identifier in a parameter declaration
+    /// (`localparam logic [7:0] x = 1`), which Icarus Verilog reads in its
+    /// Verilog-2005 mode.
+    fn opt_type_name(&mut self) {
+        if self.at_any(&[IDENT, ESCAPED_IDENT])
+            && matches!(self.nth(1), LBRACKET | KW_signed | IDENT | ESCAPED_IDENT)
+        {
+            let path = self.start(PATH_EXPR);
+            let part = self.start(PATH_NAME);
+            self.bump();
+            self.complete(part);
+            self.complete(path);
+        }
+    }
+
+    /// The optional `signed` or `unsigned` of a declaration.
+    fn opt_signing(&mut self) {
+        if self.at_any(&[KW_signed, KW_unsigned]) {
+            let mark = self.start(SIGNING);
+            self.bump();
+            self.complete(mark);
+        }
+    }
+
+    /// The optional `[msb:lsb]` of a declaration.
+    fn opt_dimension(&mut self) {
+        if self.at(LBRACKET) {
+            self.dimension();
+        }
+    }
+
+    /// A dimension `[msb:lsb]`.
+    fn dimension(&mut self) {
+        let mark = self.start(DIMENSION);
+        self.expect(LBRACKET);
+        self.expr();
+        if self.eat(COLON) {
+            self.expr();
+        }
+        self.expect(RBRACKET);
+        self.complete(mark);
+    }
+
+    /// A select after a name: `[a]`, `[a:b]`, `[a+:b]`, `[a-:b]`.
+    fn select(&mut self) {
+        let mark = self.start(SELECT);
+        self.expect(LBRACKET);
+        self.expr();
+        if self.at_any(&[COLON, PLUS_COLON, DASH_COLON]) {
+            self.bump();
+            self.expr();
+        }
+        self.expect(RBRACKET);
+        self.complete(mark);
+    }
+
+    /// The `( ... )` of a module header: non-ANSI ports or ANSI
+    /// declarations (§12.3).
+    fn port_list(&mut self) {
+        let mark = self.start(PORT_LIST);
+        self.expect(LPAREN);
+        while !self.at_any(&[RPAREN, EOF]) {
+            let before = self.pos;
+            self.reset_suppress();
+            self.port_or_decl();
+            if !self.eat(COMMA) || self.pos == before {
+                break;
+            }
+        }
+        self.expect(RPAREN);
+        self.complete(mark);
+    }
+
+    fn port_or_decl(&mut self) {
+        self.attributes();
+        if self.at_any(&[KW_input, KW_output, KW_inout]) {
+            let mark = self.start(PORT_DECL);
+            self.bump();
+            if self.at(KW_reg) || self.kind().is_net_type() {
+                let net = self.start(NET_TYPE);
+                self.bump();
+                self.complete(net);
+            }
+            self.opt_type_name();
+            self.opt_signing();
+            self.opt_dimension();
+            let item = self.start(DECL_ITEM);
+            self.name();
+            if self.at(LBRACKET) {
+                self.select();
+            }
+            if self.eat(EQ) {
+                self.expr();
+            }
+            self.complete(item);
+            self.complete(mark);
+        } else if self.at(DOT) {
+            let mark = self.start(PORT);
+            self.bump();
+            self.port_name_and_value();
+            self.complete(mark);
+        } else if self.at(LBRACE) {
+            let mark = self.start(PORT);
+            self.concat();
+            self.complete(mark);
+        } else if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            let mark = self.start(PORT);
+            self.path_or_call();
+            self.complete(mark);
+        } else {
+            self.error(format!("expected a port, found {}", self.found()));
+            self.recover_until_comma_or_close();
+        }
+    }
+
+    /// `.name ( [expr] )` or `.name`, after the dot.
+    fn port_name_and_value(&mut self) {
+        self.name();
+        if self.at_paren_expr() {
+            let args = self.start(ARG_LIST);
+            self.bump();
+            while !self.at_any(&[RPAREN, EOF]) {
+                if self.at(COMMA) {
+                    self.error("expected an expression");
+                    break;
+                }
+                let arg = self.start(ARG);
+                self.attributes();
+                self.expr();
+                self.complete(arg);
+                if !self.eat(COMMA) {
+                    break;
+                }
+            }
+            self.expect(RPAREN);
+            self.complete(args);
+        }
+    }
+
+    /// Skips to a `,` or a closing bracket inside an `ERROR` node.
+    fn recover_until_comma_or_close(&mut self) {
+        if self.at_any(&[COMMA, RPAREN, RBRACKET, RBRACE, SEMI, EOF]) {
+            return;
+        }
+        let mark = self.start(ERROR);
+        while !self.at_any(&[COMMA, RPAREN, RBRACKET, RBRACE, SEMI, EOF]) {
+            self.bump();
+        }
+        self.complete(mark);
+    }
+
+    /// `attribute_instance*`, kept as nodes of the tree.
+    fn attributes(&mut self) {
+        while self.at_attribute() {
+            let mark = self.start(ATTRIBUTE);
+            self.bump(); // (
+            self.bump(); // *
+            while !self.at_any(&[RPAREN, EOF]) && !self.closing_attribute() {
+                let assign = self.start(PARAM_ASSIGN);
+                self.name();
+                if self.eat(EQ) {
+                    self.expr();
+                }
+                self.complete(assign);
+                if !self.eat(COMMA) {
+                    break;
+                }
+            }
+            self.expect(STAR);
+            self.expect(RPAREN);
+            self.complete(mark);
+        }
+    }
+
+    /// Whether `*)` closes the attribute instance being parsed.
+    fn closing_attribute(&self) -> bool {
+        self.at(STAR) && self.nth_is_rparen()
+    }
+}
+
+// ---- module items -----------------------------------------------------------
+
+impl<'s> Parser<'s> {
+    /// One item of a module body (§A.1.4 `module_item`).
+    fn module_item(&mut self) {
+        self.reset_suppress();
+        let mark = self.start(MODULE_ITEM);
+        self.attributes();
+        self.item_content();
+        self.complete(mark);
+    }
+
+    /// A `module_or_generate_item` (§A.4.1) after its attributes.
+    fn item_content(&mut self) {
+        match self.kind() {
+            KW_input | KW_output | KW_inout => self.port_decl(),
+            kind if kind.is_net_type() => self.net_decl(),
+            KW_reg | KW_integer | KW_real | KW_time | KW_realtime => self.var_decl(),
+            KW_event => self.simple_decl(EVENT_DECL),
+            KW_genvar => self.simple_decl(GENVAR_DECL),
+            KW_parameter | KW_localparam => self.param_decl(),
+            KW_specparam => self.specparam_decl(),
+            KW_assign => self.cont_assign(),
+            KW_defparam => self.defparam(),
+            KW_always | KW_initial => self.process(),
+            KW_function => self.function_decl(),
+            KW_task => self.task_decl(),
+            KW_generate => self.generate_region(),
+            KW_specify => self.specify_block(),
+            kind if kind.is_gate_type() => self.gate_instantiation(),
+            IDENT | ESCAPED_IDENT if self.at_typed_declaration() => self.typed_decl(),
+            IDENT | ESCAPED_IDENT => self.instantiation(),
+            MACRO_CALL => self.macro_stmt(),
+            _ => {
+                self.error(format!("expected a module item, found {}", self.found()));
+                self.recover_items();
+            }
+        }
+    }
+
+    /// Whether an identifier opens a declaration whose type is named by an
+    /// identifier (`logic a;`), rather than an instantiation (`foo u1();`).
+    /// Verilog-2005 names its types by keywords; a later grammar adds
+    /// types by name, and Icarus Verilog reads them in its Verilog-2005
+    /// mode.
+    fn at_typed_declaration(&self) -> bool {
+        match self.nth(1) {
+            IDENT | ESCAPED_IDENT => self.nth(2) != LPAREN,
+            KW_signed | KW_unsigned | LBRACKET | COMMA | SEMI | EQ => true,
+            _ => false,
+        }
+    }
+
+    /// A declaration whose type is an identifier: `type [signed] [range]
+    /// names ;`, laid out like a `reg` declaration.
+    fn typed_decl(&mut self) {
+        let mark = self.start(VAR_DECL);
+        let path = self.start(PATH_EXPR);
+        let part = self.start(PATH_NAME);
+        self.bump();
+        self.complete(part);
+        self.complete(path);
+        self.opt_signing();
+        self.opt_dimension();
+        self.decl_items();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// `input [net_type | reg] [signed] [range] names ;` in a module body
+    /// (§12.3.3).
+    fn port_decl(&mut self) {
+        let mark = self.start(PORT_DECL);
+        self.bump(); // input, output or inout
+        if self.at(KW_reg) || self.kind().is_net_type() {
+            let net = self.start(NET_TYPE);
+            self.bump();
+            self.complete(net);
+        }
+        self.opt_signing();
+        self.opt_dimension();
+        self.decl_items();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// A net declaration (§A.2.1.1), with its strength, kind, range and
+    /// delay.
+    fn net_decl(&mut self) {
+        let mark = self.start(NET_DECL);
+        let net = self.start(NET_TYPE);
+        self.bump();
+        self.complete(net);
+        while self.at(LPAREN) && self.at_strength_keyword(self.nth(1)) {
+            if matches!(self.nth(1), KW_small | KW_medium | KW_large) {
+                self.charge_strength();
+            } else {
+                self.drive_strength();
+            }
+        }
+        if self.at(KW_vectored) || self.at(KW_scalared) {
+            let kind = self.start(VECTOR_KIND);
+            self.bump();
+            self.complete(kind);
+        }
+        self.opt_signing();
+        self.opt_dimension();
+        if self.at(HASH) {
+            self.delay();
+        }
+        self.decl_items();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// Whether a keyword names a drive strength (§7.10).
+    fn at_strength_keyword(&self, kind: SyntaxKind) -> bool {
+        matches!(
+            kind,
+            KW_supply0
+                | KW_strong0
+                | KW_pull0
+                | KW_weak0
+                | KW_highz0
+                | KW_supply1
+                | KW_strong1
+                | KW_pull1
+                | KW_weak1
+                | KW_highz1
+                | KW_small
+                | KW_medium
+                | KW_large
+        )
+    }
+
+    /// `(strong0, weak1)` (§A.2.1.1... §7.10).
+    fn drive_strength(&mut self) {
+        let mark = self.start(DRIVE_STRENGTH);
+        self.expect(LPAREN);
+        self.bump();
+        self.expect(COMMA);
+        self.bump();
+        self.expect(RPAREN);
+        self.complete(mark);
+    }
+
+    /// `(small)`, `(medium)` or `(large)` on a net.
+    fn charge_strength(&mut self) {
+        let mark = self.start(CHARGE_STRENGTH);
+        self.expect(LPAREN);
+        self.bump();
+        self.expect(RPAREN);
+        self.complete(mark);
+    }
+
+    /// `reg [signed] [range] names ;`, and the `integer`, `real`, `time`
+    /// and `realtime` declarations (§A.2.1.2).
+    fn var_decl(&mut self) {
+        let mark = self.start(VAR_DECL);
+        self.bump();
+        self.opt_signing();
+        self.opt_dimension();
+        self.decl_items();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// `event names ;` or `genvar names ;` (§A.2.1.3).
+    fn simple_decl(&mut self, kind: SyntaxKind) {
+        let mark = self.start(kind);
+        self.bump();
+        self.decl_items();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// `parameter [type] [signed] [range] name = expr {, ...} ;` (§12.2.1).
+    fn param_decl(&mut self) {
+        let mark = self.start(PARAM_DECL);
+        self.bump();
+        self.opt_type();
+        self.opt_type_name();
+        self.opt_signing();
+        self.opt_dimension();
+        self.param_assigns();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// `name = expression {, name = expression}`.
+    fn param_assigns(&mut self) {
+        loop {
+            let before = self.pos;
+            self.param_assign();
+            if !self.eat(COMMA) || self.pos == before {
+                break;
+            }
+            if self.at_any(&[SEMI, EOF]) {
+                break;
+            }
+        }
+    }
+
+    /// `specparam [range] name = expr {, ...} ;` (§13.2).
+    fn specparam_decl(&mut self) {
+        let mark = self.start(SPECPARAM_DECL);
+        self.bump();
+        self.opt_dimension();
+        loop {
+            let assign = self.start(SPECPARAM_ASSIGN);
+            self.name();
+            self.expect(EQ);
+            self.mintypmax();
+            self.complete(assign);
+            if !self.eat(COMMA) {
+                break;
+            }
+            if self.at_any(&[SEMI, EOF]) {
+                break;
+            }
+        }
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// `name [range] [= expression] {, ...}`: a declaration's name list
+    /// (§A.2.1.2 `list_of_variable_identifiers`).
+    fn decl_items(&mut self) {
+        loop {
+            let before = self.pos;
+            let item = self.start(DECL_ITEM);
+            self.attributes();
+            if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                self.name();
+                while self.at(LBRACKET) {
+                    self.select();
+                }
+                if self.eat(EQ) {
+                    self.expr();
+                }
+                self.complete(item);
+            } else {
+                self.error("expected a name");
+                self.complete(item);
+                break;
+            }
+            if !self.eat(COMMA) {
+                break;
+            }
+            if self.pos == before || self.at(SEMI) {
+                break;
+            }
+        }
+    }
+
+    /// `#5`, `#name`, `#(1)`, `#(1,2)`, `#(1,2,3)`, `#(1:2:3)`: a delay
+    /// (§A.2.1.1... §7.12), after a net, a gate, an instance or an
+    /// assignment.
+    fn delay(&mut self) {
+        let mark = self.start(DELAY);
+        self.expect(HASH);
+        if self.at_paren_expr() {
+            self.bump();
+            while !self.at_any(&[RPAREN, EOF]) {
+                self.mintypmax();
+                if !self.eat(COMMA) {
+                    break;
+                }
+                if self.at(RPAREN) {
+                    break;
+                }
+            }
+            self.expect(RPAREN);
+        } else {
+            self.mintypmax();
+        }
+        self.complete(mark);
+    }
+
+    /// `assign [drive_strength] [delay3] lvalue = expr {, ...} ;` (§6.1).
+    fn cont_assign(&mut self) {
+        let mark = self.start(CONT_ASSIGN);
+        self.bump();
+        if self.at(LPAREN) && self.at_strength_keyword(self.nth(1)) {
+            self.drive_strength();
+        }
+        if self.at(HASH) {
+            self.delay();
+        }
+        loop {
+            let assign = self.start(NET_ASSIGN);
+            self.lvalue();
+            self.expect(EQ);
+            self.expr();
+            self.complete(assign);
+            if !self.eat(COMMA) {
+                break;
+            }
+            if self.at_any(&[SEMI, EOF]) {
+                break;
+            }
+        }
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// A left-hand side: a hierarchical identifier with selects, or a
+    /// concatenation (§A.4.2... §5.1).
+    fn lvalue(&mut self) {
+        let mark = self.start(LVALUE);
+        self.lvalue_expr();
+        self.complete(mark);
+    }
+
+    /// `defparam path = expr {, ...} ;` (§12.2.1).
+    fn defparam(&mut self) {
+        let mark = self.start(DEFPARAM);
+        self.bump();
+        loop {
+            let item = self.start(DEFPARAM_ITEM);
+            self.lvalue();
+            self.expect(EQ);
+            self.mintypmax();
+            self.complete(item);
+            if !self.eat(COMMA) {
+                break;
+            }
+            if self.at_any(&[SEMI, EOF]) {
+                break;
+            }
+        }
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// `always statement` or `initial statement` (§9.9).
+    fn process(&mut self) {
+        let kind = if self.at(KW_always) { ALWAYS } else { INITIAL };
+        let mark = self.start(kind);
+        self.bump();
+        if self.at(HASH) || self.at(AT) {
+            self.delay_or_event_control();
+        }
+        self.statement();
+        self.complete(mark);
+    }
+
+    /// `#delay`, `@event` or `repeat (expr) @event` before a statement or
+    /// after `=` (§9.2, §9.7).
+    fn delay_or_event_control(&mut self) {
+        if self.at(HASH) {
+            self.delay_control();
+        } else if self.at(AT) {
+            self.event_control();
+        } else if self.at(KW_repeat) {
+            let mark = self.start(EVENT_CONTROL);
+            self.bump();
+            self.expect(LPAREN);
+            self.expr();
+            self.expect(RPAREN);
+            self.event_control();
+            self.complete(mark);
+        }
+    }
+
+    /// `#delay` or `#(min:typ:max)`: a delay control (§9.7.1... §9.7.3).
+    fn delay_control(&mut self) {
+        let mark = self.start(DELAY_CONTROL);
+        self.expect(HASH);
+        if self.at_paren_expr() {
+            self.bump();
+            self.mintypmax();
+            if self.eat(COMMA) {
+                self.mintypmax();
+                if self.eat(COMMA) {
+                    self.mintypmax();
+                }
+            }
+            self.expect(RPAREN);
+        } else {
+            self.mintypmax();
+        }
+        self.complete(mark);
+    }
+
+    /// `@expr`, `@*`, `@(*)` or `@(a or b)`: an event control (§9.7).
+    fn event_control(&mut self) {
+        let mark = self.start(EVENT_CONTROL);
+        self.expect(AT);
+        if self.at(STAR) {
+            self.bump();
+        } else if self.at(LPAREN) && self.nth(1) == STAR && self.nth(2) == RPAREN {
+            self.bump();
+            self.bump();
+            self.bump();
+        } else if self.at_paren_expr() {
+            self.bump();
+            self.event_expr();
+            self.expect(RPAREN);
+        } else {
+            self.event_expr();
+        }
+        self.complete(mark);
+    }
+
+    /// `a [or a ...]`, `posedge a`, `negedge a`, `a, b` (§9.7.3).
+    fn event_expr(&mut self) {
+        let mark = self.start(EVENT_EXPR);
+        loop {
+            let before = self.pos;
+            if self.at(KW_posedge) || self.at(KW_negedge) {
+                self.bump();
+            }
+            self.expr();
+            if self.pos == before {
+                break;
+            }
+            if !self.eat(KW_or) && !self.eat(COMMA) {
+                break;
+            }
+        }
+        self.complete(mark);
+    }
+
+    /// A text macro substitution in item or statement position: `` `name ``
+    /// with optional arguments, and an optional `;`.
+    fn macro_stmt(&mut self) {
+        let mark = self.start(MACRO_ITEM);
+        self.bump();
+        if self.at_paren_expr() {
+            self.macro_args();
+        }
+        self.eat(SEMI);
+        self.complete(mark);
+    }
+
+    /// The `( ... )` after a text macro name: arguments parsed as
+    /// expressions, each possibly empty.
+    fn macro_args(&mut self) {
+        let mark = self.start(MACRO_ARGS);
+        self.bump();
+        while !self.at_any(&[RPAREN, EOF]) {
+            if self.at(COMMA) {
+                let arg = self.start(ARG);
+                self.complete(arg);
+            } else {
+                let arg = self.start(ARG);
+                self.expr();
+                self.complete(arg);
+            }
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+        self.expect(RPAREN);
+        self.complete(mark);
+    }
+
+    // ---- instantiations -----------------------------------------------------
+
+    /// `gate_type [drive_strength] [delay] instance {, instance} ;` (§7.1).
+    fn gate_instantiation(&mut self) {
+        let mark = self.start(INSTANTIATION);
+        self.bump();
+        if self.at(LPAREN) && self.at_strength_keyword(self.nth(1)) {
+            self.drive_strength();
+        }
+        if self.at(HASH) {
+            self.delay();
+        }
+        self.instances();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// `name [#(params)] instance {, instance} ;` (§A.4.1.1... §12.1.2).
+    fn instantiation(&mut self) {
+        let mark = self.start(INSTANTIATION);
+        let module = self.start(PATH_EXPR);
+        let part = self.start(PATH_NAME);
+        self.bump();
+        self.complete(part);
+        self.complete(module);
+        if self.at(HASH) {
+            self.param_value_assignment();
+        }
+        self.instances();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// `#( ordered )` or `#( .name(value), ... )` (§12.2.1).
+    fn param_value_assignment(&mut self) {
+        let mark = self.start(PARAM_VALUE_ASSIGNMENT);
+        let list = self.start(PARAM_VALUE_LIST);
+        self.expect(HASH);
+        self.expect(LPAREN);
+        while !self.at_any(&[RPAREN, EOF]) {
+            let value = self.start(PARAM_VALUE);
+            if self.at(DOT) {
+                self.bump();
+                self.name();
+                if self.at_paren_expr() {
+                    let args = self.start(ARG_LIST);
+                    self.bump();
+                    if !self.at(RPAREN) {
+                        let arg = self.start(ARG);
+                        self.expr();
+                        self.complete(arg);
+                    }
+                    self.expect(RPAREN);
+                    self.complete(args);
+                }
+            } else {
+                self.expr();
+            }
+            self.complete(value);
+            if !self.eat(COMMA) {
+                break;
+            }
+            if self.at(RPAREN) {
+                break;
+            }
+        }
+        self.expect(RPAREN);
+        self.complete(list);
+        self.complete(mark);
+    }
+
+    /// `instance {, instance}`, each `[name [range]] ( connections )`.
+    fn instances(&mut self) {
+        loop {
+            let before = self.pos;
+            self.instance();
+            if !self.eat(COMMA) {
+                break;
+            }
+            if self.pos == before || self.at(SEMI) {
+                break;
+            }
+        }
+    }
+
+    fn instance(&mut self) {
+        let mark = self.start(INSTANCE);
+        self.attributes();
+        if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            self.name();
+            if self.at(LBRACKET) {
+                self.dimension();
+            }
+        }
+        if self.at_paren_expr() {
+            self.port_connections(false);
+        } else {
+            self.error("expected `(` after the instance name");
+        }
+        self.complete(mark);
+    }
+
+    /// `( [connections] )`: ordered expressions, which may be empty, or
+    /// `.name(expr)` (§12.2.2). Gates take terminals only.
+    fn port_connections(&mut self, _named: bool) {
+        let mark = self.start(PORT_CONNECTIONS);
+        self.expect(LPAREN);
+        while !self.at_any(&[RPAREN, EOF]) {
+            let connection = self.start(PORT_CONNECTION);
+            if self.at(COMMA) {
+                self.complete(connection);
+                self.bump();
+                continue;
+            }
+            if self.at(DOT) && self.nth(1) == STAR {
+                // `.*` connects every port of the instance by name (IEEE
+                // 1800), which Icarus Verilog reads in its Verilog-2005 mode.
+                self.bump();
+                self.bump();
+            } else if self.at(DOT) {
+                self.bump();
+                self.name();
+                if self.at_paren_expr() {
+                    let args = self.start(ARG_LIST);
+                    self.bump();
+                    if !self.at(RPAREN) {
+                        let arg = self.start(ARG);
+                        self.expr();
+                        self.complete(arg);
+                    }
+                    self.expect(RPAREN);
+                    self.complete(args);
+                }
+            } else {
+                self.attributes();
+                self.expr();
+            }
+            self.complete(connection);
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+        self.expect(RPAREN);
+        self.complete(mark);
+    }
+
+    // ---- tasks and functions ------------------------------------------------
+
+    /// A function declaration (§A.1.4, §10.2).
+    fn function_decl(&mut self) {
+        let mark = self.start(FUNCTION_DECL);
+        self.bump();
+        self.eat(KW_automatic);
+        self.opt_type();
+        self.opt_type_name();
+        self.opt_signing();
+        self.opt_dimension();
+        self.name();
+        if self.at_paren_expr() {
+            self.tf_header_ports();
+        }
+        self.expect(SEMI);
+        self.tf_items();
+        while !self.at_any(&[KW_endfunction, EOF]) {
+            let before = self.pos;
+            self.statement();
+            self.recover_stmts();
+            if self.pos == before {
+                let error = self.start(ERROR);
+                self.bump();
+                self.complete(error);
+            }
+        }
+        self.expect(KW_endfunction);
+        self.complete(mark);
+    }
+
+    /// A task declaration (§A.1.4, §10.1).
+    fn task_decl(&mut self) {
+        let mark = self.start(TASK_DECL);
+        self.bump();
+        self.eat(KW_automatic);
+        self.name();
+        if self.at_paren_expr() {
+            self.tf_header_ports();
+        }
+        self.expect(SEMI);
+        self.tf_items();
+        while !self.at_any(&[KW_endtask, EOF]) {
+            let before = self.pos;
+            self.statement();
+            self.recover_stmts();
+            if self.pos == before {
+                let error = self.start(ERROR);
+                self.bump();
+                self.complete(error);
+            }
+        }
+        self.expect(KW_endtask);
+        self.complete(mark);
+    }
+
+    /// The `( input a, output reg b, ... )` of a task or function header
+    /// (§A.1.4, §10.1).
+    fn tf_header_ports(&mut self) {
+        let list = self.start(ARG_LIST);
+        self.expect(LPAREN);
+        while !self.at_any(&[RPAREN, EOF]) {
+            let before = self.pos;
+            self.reset_suppress();
+            self.tf_port(true);
+            if !self.eat(COMMA) || self.pos == before {
+                break;
+            }
+        }
+        self.expect(RPAREN);
+        self.complete(list);
+    }
+
+    /// One port of a task or function: `[input | output | inout] [reg]
+    /// [signed] [range] name [= expr]` (§A.2.1.1). In a header the
+    /// direction may be left out to continue the previous one.
+    fn tf_port(&mut self, in_header: bool) {
+        let mark = self.start(TF_PORT);
+        self.attributes();
+        if self.at_any(&[KW_input, KW_output, KW_inout]) {
+            self.bump();
+        } else if !in_header {
+            self.error("expected `input`, `output` or `inout`");
+        }
+        if self.at(KW_reg) || self.kind().is_net_type() {
+            let net = self.start(NET_TYPE);
+            self.bump();
+            self.complete(net);
+        }
+        self.opt_type_name();
+        self.opt_signing();
+        self.opt_dimension();
+        self.name();
+        if self.eat(EQ) {
+            self.expr();
+        }
+        self.complete(mark);
+    }
+
+    /// The declarations at the start of a task or function body: `input`
+    /// and `output` ports, then block items (§10.1.1).
+    fn tf_items(&mut self) {
+        loop {
+            let before = self.pos;
+            self.reset_suppress();
+            match self.kind() {
+                KW_input | KW_output | KW_inout => {
+                    let item = self.start(BLOCK_ITEM);
+                    self.tf_port(false);
+                    while self.eat(COMMA) {
+                        self.tf_port(false);
+                    }
+                    self.expect(SEMI);
+                    self.complete(item);
+                }
+                KW_reg | KW_integer | KW_real | KW_time | KW_realtime | KW_event => {
+                    let item = self.start(BLOCK_ITEM);
+                    if self.at(KW_event) {
+                        self.simple_decl(EVENT_DECL);
+                    } else {
+                        self.var_decl();
+                    }
+                    self.complete(item);
+                }
+                _ => break,
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+    }
+
+    // ---- generate ------------------------------------------------------------
+
+    /// `generate { generate_item } endgenerate` (§12.4).
+    fn generate_region(&mut self) {
+        let mark = self.start(GENERATE_REGION);
+        self.bump();
+        while !self.at_any(&[KW_endgenerate, EOF]) {
+            let before = self.pos;
+            self.reset_suppress();
+            self.generate_item();
+            self.recover_stuck(before);
+        }
+        self.expect(KW_endgenerate);
+        self.complete(mark);
+    }
+
+    /// One item of a generate region (§A.4.2).
+    fn generate_item(&mut self) {
+        let mark = self.start(GENERATE_ITEM);
+        self.attributes();
+        match self.kind() {
+            KW_if => self.generate_if(),
+            KW_case | KW_casez | KW_casex => self.generate_case(),
+            KW_for => self.generate_for(),
+            KW_begin => self.generate_block(),
+            _ => self.item_content(),
+        }
+        self.complete(mark);
+    }
+
+    /// `if (expr) generate_item [else generate_item]` (§12.4.3).
+    fn generate_if(&mut self) {
+        let mark = self.start(GENERATE_IF);
+        self.bump();
+        self.expect(LPAREN);
+        self.expr();
+        self.expect(RPAREN);
+        self.generate_item();
+        if self.eat(KW_else) {
+            self.generate_item();
+        }
+        self.complete(mark);
+    }
+
+    /// `case (expr) expr : generate_item ... endcase` (§12.4.4).
+    fn generate_case(&mut self) {
+        let mark = self.start(GENERATE_CASE);
+        self.bump();
+        self.expect(LPAREN);
+        self.expr();
+        self.expect(RPAREN);
+        self.case_items(true);
+        self.expect(KW_endcase);
+        self.complete(mark);
+    }
+
+    /// `for (genvar = expr; expr; genvar = expr) generate_block`
+    /// (§12.4.2).
+    fn generate_for(&mut self) {
+        let mark = self.start(GENERATE_FOR);
+        self.bump();
+        self.expect(LPAREN);
+        let spec = self.start(GENERATE_FOR_SPEC);
+        self.for_clause();
+        self.expect(SEMI);
+        self.expr();
+        self.expect(SEMI);
+        self.for_clause();
+        self.complete(spec);
+        self.expect(RPAREN);
+        self.generate_block();
+        self.complete(mark);
+    }
+
+    /// `begin [: name] { generate_item } end`, or one generate item on
+    /// its own (§12.4.1).
+    fn generate_block(&mut self) {
+        if !self.at(KW_begin) {
+            self.generate_item();
+            return;
+        }
+        let mark = self.start(GENERATE_BLOCK);
+        self.bump();
+        if self.eat(COLON) {
+            self.name();
+        }
+        while !self.at_any(&[KW_end, EOF]) {
+            let before = self.pos;
+            self.reset_suppress();
+            self.generate_item();
+            self.recover_stuck(before);
+        }
+        self.expect(KW_end);
+        self.complete(mark);
+    }
+
+    // ---- specify blocks ------------------------------------------------------
+
+    /// `specify { specify_item } endspecify` (§13).
+    fn specify_block(&mut self) {
+        let mark = self.start(SPECIFY_BLOCK);
+        self.bump();
+        while !self.at_any(&[KW_endspecify, EOF]) {
+            let before = self.pos;
+            self.reset_suppress();
+            let item = self.start(SPECIFY_ITEM);
+            self.attributes();
+            match self.kind() {
+                KW_specparam => self.specparam_decl(),
+                KW_if | KW_ifnone => self.state_dependent_path(),
+                SYSTEM_IDENT => self.timing_check(),
+                LPAREN => self.path_decl(),
+                _ => {
+                    self.error(format!("expected a specify item, found {}", self.found()));
+                    self.recover_items();
+                }
+            }
+            self.complete(item);
+            self.recover_stuck(before);
+        }
+        self.expect(KW_endspecify);
+        self.complete(mark);
+    }
+
+    /// `if (expr) path = delay ;` or `ifnone path = delay ;` (§13.3.3).
+    fn state_dependent_path(&mut self) {
+        let condition = self.start(SDP_CONDITION);
+        let conditional = self.at(KW_if);
+        self.bump(); // if or ifnone
+        if conditional && self.at_paren_expr() {
+            self.bump();
+            self.expr();
+            self.expect(RPAREN);
+        }
+        self.complete(condition);
+        self.path_decl();
+    }
+
+    /// `(a => b) = delay ;` and `(a, b *> c, d) = delay ;` (§13.3).
+    fn path_decl(&mut self) {
+        let mark = self.start(PATH_DECL);
+        self.path_desc();
+        self.expect(EQ);
+        self.path_delay_value();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// A path description: its ends, its polarity and its optional edge.
+    fn path_desc(&mut self) {
+        let mark = self.start(PATH_DESC);
+        self.expect(LPAREN);
+        if self.at(KW_posedge) || self.at(KW_negedge) {
+            let edge = self.start(PATH_EDGE);
+            self.bump();
+            self.complete(edge);
+        }
+        self.path_terminal();
+        while self.eat(COMMA) {
+            self.path_terminal();
+        }
+        if self.at(PLUS) || self.at(DASH) {
+            self.bump();
+        }
+        if self.eat(EQ_GT) {
+            self.path_terminal();
+        } else if self.eat(STAR_GT) {
+            self.path_terminal();
+            while self.eat(COMMA) {
+                self.path_terminal();
+            }
+        } else {
+            self.error("expected `=>` or `*>` in a path description");
+        }
+        if self.eat(COLON) {
+            self.expr();
+        }
+        self.expect(RPAREN);
+        self.complete(mark);
+    }
+
+    /// One end of a path: a name with an optional select.
+    fn path_terminal(&mut self) {
+        if self.at_paren_expr() {
+            self.bump();
+            self.path_terminal();
+            if self.eat(COLON) {
+                self.expr();
+            }
+            self.expect(RPAREN);
+        } else {
+            self.name();
+            if self.at(LBRACKET) {
+                self.select();
+            }
+        }
+    }
+
+    /// The delay of a path: one value, or a parenthesised list of two or
+    /// three, each possibly `min:typ:max` (§13.4).
+    fn path_delay_value(&mut self) {
+        let mark = self.start(PATH_DELAY_VALUE);
+        if self.at_paren_expr() {
+            self.bump();
+            loop {
+                self.mintypmax();
+                if !self.eat(COMMA) {
+                    break;
+                }
+            }
+            self.expect(RPAREN);
+        } else {
+            self.mintypmax();
+        }
+        self.complete(mark);
+    }
+
+    /// `$setup(...) ;` and the other system timing checks (§13.5).
+    fn timing_check(&mut self) {
+        let mark = self.start(TIMING_CHECK);
+        self.bump();
+        let list = self.start(ARG_LIST);
+        self.expect(LPAREN);
+        while !self.at_any(&[RPAREN, EOF]) {
+            let arg = self.start(ARG);
+            if self.at(COMMA) {
+                self.complete(arg);
+                self.bump();
+                continue;
+            }
+            // A timing check argument may name an edge (§13.5).
+            if self.at(KW_posedge) || self.at(KW_negedge) {
+                self.bump();
+            }
+            self.expr();
+            self.complete(arg);
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+        self.expect(RPAREN);
+        self.complete(list);
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    // ---- user-defined primitives ---------------------------------------------
+
+    /// `primitive name ( ports ) ; body endprimitive` (§8).
+    fn udp_decl(&mut self) {
+        let mark = self.start(UDP_DECL);
+        self.attributes();
+        self.bump();
+        self.name();
+        self.expect(LPAREN);
+        while !self.at_any(&[RPAREN, EOF]) {
+            let before = self.pos;
+            self.reset_suppress();
+            self.udp_port_decl();
+            if !self.eat(COMMA) || self.pos == before {
+                break;
+            }
+        }
+        self.expect(RPAREN);
+        self.expect(SEMI);
+        let body = self.start(UDP_BODY);
+        if self.at(KW_initial) {
+            let initial = self.start(UDP_INITIAL);
+            self.bump();
+            self.name();
+            self.expect(EQ);
+            self.number_or_symbol();
+            self.expect(SEMI);
+            self.complete(initial);
+        }
+        self.udp_table();
+        self.complete(body);
+        self.expect(KW_endprimitive);
+        self.eat(SEMI);
+        self.complete(mark);
+    }
+
+    /// `output [reg] name` or `input name` of a primitive (§8.1).
+    fn udp_port_decl(&mut self) {
+        let mark = self.start(UDP_PORT_DECL);
+        self.attributes();
+        if self.at(KW_output) || self.at(KW_input) {
+            self.bump();
+        } else {
+            self.error("expected `output` or `input`");
+        }
+        self.eat(KW_reg);
+        self.name();
+        self.complete(mark);
+    }
+
+    /// The value of a primitive's initial statement: a number or `x`.
+    fn number_or_symbol(&mut self) {
+        if self.at_any(&[INT_NUMBER, REAL_NUMBER, BASE]) {
+            self.number();
+        } else {
+            self.name();
+        }
+    }
+
+    /// `table { entry } endtable` (§8.1.4).
+    fn udp_table(&mut self) {
+        let mark = self.start(UDP_TABLE);
+        self.expect(KW_table);
+        while !self.at_any(&[KW_endtable, EOF]) {
+            let before = self.pos;
+            self.reset_suppress();
+            self.udp_entry();
+            self.recover_stuck(before);
+        }
+        self.expect(KW_endtable);
+        self.complete(mark);
+    }
+
+    /// One row of a primitive table: symbol groups separated by `:` and
+    /// ended by `;` (§8.1.4, §8.2.2).
+    fn udp_entry(&mut self) {
+        let mark = self.start(UDP_ENTRY);
+        let mut group = self.start(UDP_SYMBOLS);
+        loop {
+            match self.kind() {
+                SEMI | EOF | KW_endtable => break,
+                COLON => {
+                    self.complete(group);
+                    self.bump();
+                    group = self.start(UDP_SYMBOLS);
+                }
+                INT_NUMBER | IDENT | QUESTION | STAR | DASH | LPAREN | RPAREN => self.bump(),
+                _ => {
+                    self.error(format!("expected a table symbol, found {}", self.found()));
+                    break;
+                }
+            }
+        }
+        self.complete(group);
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    // ---- configurations --------------------------------------------------------
+
+    /// `config name ; design ... ; { rule } endconfig` (§13).
+    fn config_decl(&mut self) {
+        let mark = self.start(CONFIG_DECL);
+        self.attributes();
+        self.bump();
+        if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            self.name();
+        }
+        self.expect(SEMI);
+        while !self.at_any(&[KW_endconfig, EOF]) {
+            let before = self.pos;
+            self.reset_suppress();
+            match self.kind() {
+                KW_design => {
+                    let item = self.start(CONFIG_DESIGN);
+                    self.bump();
+                    while self.cell_ref() {
+                        if !self.eat(COMMA) {
+                            break;
+                        }
+                    }
+                    self.expect(SEMI);
+                    self.complete(item);
+                }
+                KW_default => {
+                    let item = self.start(CONFIG_INSTANCE);
+                    self.bump();
+                    self.config_rule_body();
+                    self.expect(SEMI);
+                    self.complete(item);
+                }
+                KW_instance => {
+                    let item = self.start(CONFIG_INSTANCE);
+                    self.bump();
+                    self.cell_ref();
+                    self.config_rule_body();
+                    self.expect(SEMI);
+                    self.complete(item);
+                }
+                KW_cell => {
+                    let item = self.start(CONFIG_CELL);
+                    self.bump();
+                    self.cell_ref();
+                    self.config_rule_body();
+                    self.expect(SEMI);
+                    self.complete(item);
+                }
+                _ => {
+                    self.error(format!(
+                        "expected a configuration clause, found {}",
+                        self.found()
+                    ));
+                    self.recover_items();
+                }
+            }
+            self.recover_stuck(before);
+        }
+        self.expect(KW_endconfig);
+        self.eat(SEMI);
+        self.complete(mark);
+    }
+
+    /// The `liblist ...` or `use ...` of a configuration rule.
+    fn config_rule_body(&mut self) {
+        if self.eat(KW_liblist) {
+            let list = self.start(CONFIG_LIBLIST);
+            while self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                self.name();
+            }
+            self.complete(list);
+        } else if self.eat(KW_use) {
+            let clause = self.start(CONFIG_USE);
+            self.cell_ref();
+            if self.eat(COLON) {
+                self.name();
+            }
+            self.complete(clause);
+        } else {
+            self.error("expected `liblist` or `use`");
+        }
+    }
+
+    /// `[library .] cell` in a configuration, with `*` and `.` as a path.
+    fn cell_ref(&mut self) -> bool {
+        let mark = self.start(CELL_REF);
+        let mut any = false;
+        loop {
+            if self.at_any(&[IDENT, ESCAPED_IDENT, STAR]) {
+                self.bump();
+                any = true;
+            } else if !any {
+                self.complete(mark);
+                return false;
+            } else {
+                break;
+            }
+            if !self.eat(DOT) {
+                break;
+            }
+        }
+        self.complete(mark);
+        any
+    }
+}
+
+// ---- statements -------------------------------------------------------------
+
+impl<'s> Parser<'s> {
+    /// A statement, or a lone `;` (§A.6.1).
+    fn statement_or_null(&mut self) {
+        if self.at(SEMI) {
+            let mark = self.start(NULL_STMT);
+            self.bump();
+            self.complete(mark);
+        } else {
+            self.statement();
+        }
+    }
+
+    /// One statement (§9), each construct in a node of its own inside.
+    fn statement(&mut self) {
+        self.reset_suppress();
+        let mark = self.start(STMT);
+        self.attributes();
+        self.stmt_content();
+        self.complete(mark);
+    }
+
+    fn stmt_content(&mut self) {
+        match self.kind() {
+            SEMI => {
+                let null = self.start(NULL_STMT);
+                self.bump();
+                self.complete(null);
+            }
+            KW_begin => self.seq_block(),
+            KW_fork => self.par_block(),
+            KW_if => self.if_stmt(),
+            KW_case | KW_casez | KW_casex => self.case_stmt(),
+            KW_for => self.for_stmt(),
+            KW_while => {
+                let mark = self.start(WHILE_STMT);
+                self.bump();
+                if self.paren_expr() {
+                    self.statement_or_null();
+                }
+                self.complete(mark);
+            }
+            KW_repeat => {
+                let mark = self.start(REPEAT_STMT);
+                self.bump();
+                if self.paren_expr() {
+                    self.statement_or_null();
+                }
+                self.complete(mark);
+            }
+            KW_forever => {
+                let mark = self.start(FOREVER_STMT);
+                self.bump();
+                self.statement();
+                self.complete(mark);
+            }
+            HASH | AT => {
+                self.delay_or_event_control();
+                self.statement_or_null();
+            }
+            KW_wait => {
+                let mark = self.start(WAIT_STMT);
+                self.bump();
+                if self.paren_expr() {
+                    self.statement_or_null();
+                }
+                self.complete(mark);
+            }
+            KW_disable => {
+                let mark = self.start(DISABLE_STMT);
+                self.bump();
+                self.hier_name();
+                self.expect(SEMI);
+                self.complete(mark);
+            }
+            ARROW => {
+                let mark = self.start(EVENT_TRIGGER);
+                self.bump();
+                self.hier_name();
+                self.expect(SEMI);
+                self.complete(mark);
+            }
+            KW_assign | KW_force => {
+                let mark = self.start(PROCD_ASSIGN);
+                self.bump();
+                self.lvalue();
+                self.expect(EQ);
+                self.expr();
+                self.expect(SEMI);
+                self.complete(mark);
+            }
+            KW_deassign | KW_release => {
+                let mark = self.start(PROCD_ASSIGN);
+                self.bump();
+                self.lvalue();
+                self.expect(SEMI);
+                self.complete(mark);
+            }
+            SYSTEM_IDENT => self.system_task_enable(),
+            MACRO_CALL => self.macro_stmt(),
+            IDENT | ESCAPED_IDENT | LBRACE => self.assignment_or_enable(),
+            _ => {
+                self.error(format!("expected a statement, found {}", self.found()));
+                self.recover_stmts();
+            }
+        }
+    }
+
+    /// `begin [: name] { declaration } { statement } end` (§9.8.1).
+    fn seq_block(&mut self) {
+        let mark = self.start(SEQ_BLOCK);
+        self.bump();
+        self.block_header();
+        self.block_items();
+        self.block_statements(KW_end);
+        self.expect(KW_end);
+        self.complete(mark);
+    }
+
+    /// `fork [: name] { declaration } { statement } join` (§9.8.2).
+    fn par_block(&mut self) {
+        let mark = self.start(PAR_BLOCK);
+        self.bump();
+        self.block_header();
+        self.block_items();
+        self.block_statements(KW_join);
+        self.expect(KW_join);
+        self.complete(mark);
+    }
+
+    /// `: name` after `begin` or `fork`.
+    fn block_header(&mut self) {
+        if self.eat(COLON) {
+            self.name();
+        }
+    }
+
+    /// The declarations at the start of a block (§9.8.1).
+    fn block_items(&mut self) {
+        while self.at_any(&[
+            KW_reg,
+            KW_integer,
+            KW_real,
+            KW_time,
+            KW_realtime,
+            KW_event,
+            KW_parameter,
+            KW_localparam,
+        ]) {
+            let before = self.pos;
+            self.reset_suppress();
+            let item = self.start(BLOCK_ITEM);
+            if self.at(KW_event) {
+                self.simple_decl(EVENT_DECL);
+            } else if self.at_any(&[KW_parameter, KW_localparam]) {
+                self.param_decl();
+            } else {
+                self.var_decl();
+            }
+            self.complete(item);
+            if self.pos == before {
+                break;
+            }
+        }
+    }
+
+    /// Statements until `end` or `join`.
+    fn block_statements(&mut self, end: SyntaxKind) {
+        while !self.at_any(&[end, EOF]) && !self.at_end_of_description() {
+            let before = self.pos;
+            self.statement();
+            self.recover_stmts();
+            if self.pos == before {
+                let error = self.start(ERROR);
+                self.bump();
+                self.complete(error);
+            }
+        }
+    }
+
+    /// `if (expr) statement [else statement]` (§9.4).
+    fn if_stmt(&mut self) {
+        let mark = self.start(IF_STMT);
+        self.bump();
+        if self.paren_expr() {
+            self.statement_or_null();
+            if self.eat(KW_else) {
+                self.statement_or_null();
+            }
+        }
+        self.complete(mark);
+    }
+
+    /// `case (expr) { expr : statement } [default [:] statement] endcase`
+    /// (§9.5).
+    fn case_stmt(&mut self) {
+        let mark = self.start(CASE_STMT);
+        self.bump();
+        self.paren_expr();
+        self.case_items(false);
+        self.expect(KW_endcase);
+        self.complete(mark);
+    }
+
+    /// The arms of a case statement or a generate case (§9.5, §12.4.4).
+    fn case_items(&mut self, generate: bool) {
+        while !self.at_any(&[KW_endcase, EOF]) && !self.at_end_of_description() {
+            let before = self.pos;
+            self.reset_suppress();
+            if self.at(KW_default) {
+                let mark = self.start(CASE_DEFAULT);
+                self.bump();
+                self.eat(COLON);
+                self.case_body(generate);
+                self.complete(mark);
+            } else if self.at_expr_start() {
+                let mark = self.start(CASE_ITEM);
+                loop {
+                    self.expr();
+                    if !self.eat(COMMA) {
+                        break;
+                    }
+                    if self.at(COLON) {
+                        break;
+                    }
+                }
+                self.expect(COLON);
+                self.case_body(generate);
+                self.complete(mark);
+            } else {
+                self.error(format!("expected a case item, found {}", self.found()));
+                let error = self.start(ERROR);
+                self.recover_stmts();
+                self.complete(error);
+            }
+            if self.pos == before {
+                let error = self.start(ERROR);
+                self.bump();
+                self.complete(error);
+            }
+        }
+    }
+
+    /// What follows a case arm's colon: a statement, or a generate item.
+    fn case_body(&mut self, generate: bool) {
+        if generate {
+            self.generate_item();
+        } else {
+            self.statement_or_null();
+        }
+    }
+
+    /// `for ( assignment ; expr ; assignment ) statement` (§9.6).
+    fn for_stmt(&mut self) {
+        let mark = self.start(FOR_STMT);
+        self.bump();
+        self.expect(LPAREN);
+        let spec = self.start(FOR_SPEC);
+        if !self.at(SEMI) {
+            self.for_clause();
+        }
+        self.expect(SEMI);
+        if !self.at(SEMI) {
+            self.expr();
+        }
+        self.expect(SEMI);
+        if !self.at(RPAREN) {
+            self.for_clause();
+        }
+        self.complete(spec);
+        self.expect(RPAREN);
+        self.statement_or_null();
+        self.complete(mark);
+    }
+
+    /// After an item that read nothing, skips to the next boundary inside
+    /// an `ERROR` node so the loop that called it makes progress.
+    fn recover_stuck(&mut self, before: usize) {
+        if self.pos != before {
+            return;
+        }
+        let error = self.start(ERROR);
+        self.recover_items();
+        if self.pos == before {
+            self.bump();
+        }
+        self.complete(error);
+    }
+
+    /// One assignment of a `for` header, `name = expr {, name = expr}`.
+    fn for_clause(&mut self) {
+        loop {
+            let assign = self.start(BLOCKING_ASSIGN);
+            self.lvalue();
+            self.expect(EQ);
+            self.expr();
+            self.complete(assign);
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+    }
+
+    /// `( expr )` of a statement header; `false` when the header is
+    /// malformed, in which case the statement's body is left to recover.
+    fn paren_expr(&mut self) -> bool {
+        self.expect(LPAREN);
+        self.expr();
+        self.expect(RPAREN)
+    }
+
+    /// A hierarchical identifier without selects: `top.u1.block`.
+    fn hier_name(&mut self) {
+        let mark = self.start(PATH_EXPR);
+        loop {
+            let part = self.start(PATH_NAME);
+            if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                self.bump();
+            } else {
+                self.error("expected a name");
+            }
+            self.complete(part);
+            if !self.eat(DOT) {
+                break;
+            }
+        }
+        self.complete(mark);
+    }
+
+    /// `$task(args) ;` (§A.6.1 `system_task_enable`).
+    fn system_task_enable(&mut self) {
+        let mark = self.start(TASK_ENABLE);
+        let call = self.start(CALL);
+        let path = self.start(PATH_EXPR);
+        let part = self.start(PATH_NAME);
+        self.bump();
+        self.complete(part);
+        self.complete(path);
+        if self.at_paren_expr() {
+            self.call_args(true);
+        }
+        self.complete(call);
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// A statement that starts with a name or a `{`: a blocking or a
+    /// nonblocking assignment, or a call of a task (§9.2).
+    fn assignment_or_enable(&mut self) {
+        let mark = self.start(TASK_ENABLE);
+        self.flush_trivia();
+        let start = self.events.len();
+        self.lvalue_expr();
+        let end = self.events.len();
+        match self.kind() {
+            EQ => {
+                self.retype(mark, BLOCKING_ASSIGN);
+                self.wrap_range(start, end, LVALUE);
+                self.bump();
+                self.delay_or_event_control();
+                self.expr();
+                self.expect(SEMI);
+            }
+            kind if is_compound_assignment(kind) => {
+                self.retype(mark, BLOCKING_ASSIGN);
+                self.wrap_range(start, end, LVALUE);
+                self.bump();
+                self.expr();
+                self.expect(SEMI);
+            }
+            LE => {
+                self.retype(mark, NONBLOCKING_ASSIGN);
+                self.wrap_range(start, end, LVALUE);
+                self.bump();
+                self.delay_or_event_control();
+                self.expr();
+                self.expect(SEMI);
+            }
+            _ => {
+                self.expect(SEMI);
+            }
+        }
+        self.complete(mark);
+    }
+
+    /// The expression of a left-hand side: a hierarchical identifier with
+    /// selects, or a concatenation (§A.4.2). A `<=` after it is the
+    /// nonblocking assignment, never the operator.
+    fn lvalue_expr(&mut self) {
+        if self.at(LBRACE) {
+            self.concat();
+        } else {
+            self.path_or_call();
+        }
+    }
+
+    /// Wraps the events from `start` to `end` in a node of `kind`.
+    fn wrap_range(&mut self, start: usize, end: usize, kind: SyntaxKind) {
+        self.events.insert(end, Event::Finish);
+        self.events.insert(start, Event::Start(kind));
+    }
+
+    // ---- expressions ----------------------------------------------------------
+
+    /// An expression (§A.8.1): a binary chain, then a conditional.
+    fn expr(&mut self) {
+        if !self.enter() {
+            self.error("expression nested too deeply");
+            return;
+        }
+        let mark = self.start(EXPR);
+        self.expr_bp(0);
+        if self.at(QUESTION) {
+            self.retype(mark, CONDITIONAL_EXPR);
+            self.bump();
+            self.expr();
+            self.expect(COLON);
+            self.expr_bp(0);
+        }
+        self.complete(mark);
+        self.leave();
+    }
+
+    /// The binary operators above `min_bp`, left-associative (§5.1).
+    fn expr_bp(&mut self, min_bp: u8) {
+        self.flush_trivia();
+        let lhs_start = self.events.len();
+        self.operand();
+        while let Some(bp) = self.at_binary() {
+            if bp < min_bp {
+                break;
+            }
+            self.events.insert(lhs_start, Event::Start(BINARY_EXPR));
+            self.bump();
+            self.expr_bp(bp + 1);
+            self.events.push(Event::Finish);
+        }
+    }
+
+    /// A unary operator with its operand, or a primary (§5.1.1).
+    fn operand(&mut self) {
+        self.attributes();
+        if self.at_unary() {
+            let mark = self.start(UNARY_EXPR);
+            self.bump();
+            self.operand();
+            self.complete(mark);
+        } else {
+            self.primary();
+        }
+    }
+
+    /// The primaries of §A.8.1.
+    fn primary(&mut self) {
+        match self.kind() {
+            INT_NUMBER | REAL_NUMBER | BASE | BASED_DIGITS | UNBASED => self.number(),
+            STRING => self.bump(),
+            SYSTEM_IDENT => self.system_call(),
+            IDENT | ESCAPED_IDENT => self.path_or_call(),
+            MACRO_CALL => {
+                let mark = self.start(MACRO_ITEM);
+                self.bump();
+                if self.at_paren_expr() {
+                    self.macro_args();
+                }
+                self.complete(mark);
+            }
+            LBRACE => self.concat(),
+            LPAREN if self.at_paren_expr() => {
+                let mark = self.start(PAREN_EXPR);
+                self.bump();
+                self.flush_trivia();
+                let inner = self.events.len();
+                self.expr();
+                if self.at(COLON) {
+                    self.open_before(inner, MIN_TYP_MAX);
+                    self.bump();
+                    self.expr();
+                    self.expect(COLON);
+                    self.expr();
+                    self.complete(inner);
+                }
+                self.expect(RPAREN);
+                self.complete(mark);
+            }
+            _ => {
+                self.error(format!("expected an expression, found {}", self.found()));
+                self.skip_unexpected();
+            }
+        }
+    }
+
+    /// Consumes an unexpected token into an `ERROR` node, so the parser
+    /// always advances; a token that ends a construct is left in place.
+    fn skip_unexpected(&mut self) {
+        if self.at(EOF)
+            || self.at_stmt_boundary()
+            || self.at_any(&[RPAREN, RBRACKET, RBRACE, COMMA, COLON, QUESTION])
+        {
+            return;
+        }
+        let mark = self.start(ERROR);
+        self.bump();
+        self.complete(mark);
+    }
+
+    /// A number: a decimal or real literal, or a based number with its
+    /// size (§2.5).
+    fn number(&mut self) {
+        let mark = self.start(NUMBER);
+        if self.at(INT_NUMBER) && self.nth(1) == BASE {
+            let size = self.start(NUMBER_SIZE);
+            self.bump();
+            self.complete(size);
+            self.based_value();
+        } else if self.at(BASE) {
+            self.based_value();
+        } else {
+            self.bump();
+        }
+        self.complete(mark);
+    }
+
+    /// The base and digits of a based number, whose digits may stand
+    /// apart from the base (§2.5.1).
+    fn based_value(&mut self) {
+        self.bump(); // the base
+        if self.at(BASED_DIGITS) {
+            let value = self.start(NUMBER_VALUE);
+            self.bump();
+            self.complete(value);
+        } else {
+            self.error("expected the digits of a based number");
+        }
+    }
+
+    /// `$name(args)`: a system function call (§A.8.1).
+    fn system_call(&mut self) {
+        let mark = self.start(CALL);
+        let path = self.start(PATH_EXPR);
+        let part = self.start(PATH_NAME);
+        self.bump();
+        self.complete(part);
+        self.complete(path);
+        if self.at_paren_expr() {
+            self.call_args(true);
+        }
+        self.complete(mark);
+    }
+
+    /// A hierarchical identifier with selects, or a call of it (§4.3,
+    /// §10.2).
+    fn path_or_call(&mut self) {
+        let call = self.start(CALL);
+        let mark = self.start(PATH_EXPR);
+        loop {
+            let part = self.start(PATH_NAME);
+            if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                self.bump();
+            } else {
+                self.error("expected a name");
+            }
+            self.complete(part);
+            while self.at(LBRACKET) {
+                self.select();
+            }
+            if !self.eat(DOT) {
+                break;
+            }
+        }
+        self.complete(mark);
+        if self.at_paren_expr() {
+            self.call_args(false);
+            self.complete(call);
+        } else {
+            self.events.remove(call);
+        }
+    }
+
+    /// `{a, b}` or `{n{a}}`: a concatenation or a replication (§5.1.10,
+    /// §5.1.11).
+    fn concat(&mut self) {
+        let mark = self.start(CONCAT);
+        self.expect(LBRACE);
+        self.expr();
+        if self.at(LBRACE) {
+            self.retype(mark, REPLICATION);
+            self.concat();
+        } else {
+            while self.eat(COMMA) {
+                self.expr();
+            }
+        }
+        self.expect(RBRACE);
+        self.complete(mark);
+    }
+
+    /// The `( args )` of a call; an empty argument is allowed where the
+    /// grammar permits one.
+    fn call_args(&mut self, allow_empty: bool) {
+        let mark = self.start(ARG_LIST);
+        self.expect(LPAREN);
+        while !self.at_any(&[RPAREN, EOF]) {
+            let arg = self.start(ARG);
+            self.attributes();
+            if allow_empty && self.at(COMMA) {
+                self.complete(arg);
+                self.bump();
+                continue;
+            }
+            self.expr();
+            self.complete(arg);
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+        self.expect(RPAREN);
+        self.complete(mark);
+    }
+
+    /// `expr` or `min:typ:max` (§7.12).
+    fn mintypmax(&mut self) {
+        self.flush_trivia();
+        let start = self.events.len();
+        self.expr();
+        if self.at(COLON) {
+            self.open_before(start, MIN_TYP_MAX);
+            self.bump();
+            self.expr();
+            self.expect(COLON);
+            self.expr();
+            self.complete(start);
+        }
+    }
+
+    /// Opens a node of `kind` before events already emitted, without
+    /// closing it; `complete` closes it later.
+    fn open_before(&mut self, start: usize, kind: SyntaxKind) {
+        self.events.insert(start, Event::Start(kind));
+    }
+}

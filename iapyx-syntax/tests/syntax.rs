@@ -1,0 +1,1071 @@
+//! The lexer, the lossless tree, the parser's shapes and its recovery.
+
+use iapyx_syntax::ast::{self, AstNode, Expr, Item, Stmt, StmtKind};
+use iapyx_syntax::{
+    dump, lex, parse,
+    SyntaxKind::{self, *},
+    SyntaxNode, TextRange,
+};
+
+fn kinds(source: &str) -> Vec<SyntaxKind> {
+    lex(source)
+        .tokens
+        .iter()
+        .map(|token| token.kind)
+        .filter(|kind| !kind.is_trivia())
+        .collect()
+}
+
+fn trivia_kinds(source: &str) -> Vec<SyntaxKind> {
+    lex(source)
+        .tokens
+        .iter()
+        .map(|token| token.kind)
+        .filter(|kind| kind.is_trivia())
+        .collect()
+}
+
+fn ok(source: &str) -> iapyx_syntax::Parse {
+    let parse = parse(source);
+    eprintln!("{}", parse.render("test.v"));
+    assert!(
+        parse.is_ok(),
+        "unexpected diagnostics:\n{}",
+        parse.render("test.v")
+    );
+    parse
+}
+
+#[test]
+fn every_operator_of_the_standard_is_one_token() {
+    let source = "+ - * / % ** << >> <<< >>> < <= > >= == != === !== ==? !=? \
+                  && || ! ~ & | ^ ~& ~| ~^ ^~ = ? : +: -: -> => *>";
+    assert_eq!(
+        kinds(source),
+        vec![
+            PLUS,
+            DASH,
+            STAR,
+            SLASH,
+            PERCENT,
+            POW,
+            SHL,
+            SHR,
+            ASHL,
+            ASHR,
+            LT,
+            LE,
+            GT,
+            GE,
+            EQ2,
+            NE,
+            EQ3,
+            NE3,
+            EQ_QUESTION,
+            NE_QUESTION,
+            AND2,
+            OR2,
+            BANG,
+            TILDE,
+            AMP,
+            PIPE,
+            CARET,
+            TILDE_AMP,
+            TILDE_PIPE,
+            TILDE_CARET,
+            CARET_TILDE,
+            EQ,
+            QUESTION,
+            COLON,
+            PLUS_COLON,
+            DASH_COLON,
+            ARROW,
+            EQ_GT,
+            STAR_GT
+        ]
+    );
+    assert_eq!(
+        kinds("(){}[];,.@#$"),
+        vec![
+            LPAREN, RPAREN, LBRACE, RBRACE, LBRACKET, RBRACKET, SEMI, COMMA, DOT, AT, HASH, DOLLAR
+        ]
+    );
+}
+
+#[test]
+fn a_based_number_is_three_tokens_with_white_space_between() {
+    // IEEE 1364-2005 §2.5.1 lets white space stand between the size, the
+    // base and the digits, which Icarus Verilog also reads.
+    for text in [
+        "8'hFF",
+        "8 'h FF",
+        "8'h FF",
+        "8 'hFF",
+        "'h3f",
+        "32'hdead_beef",
+        "4'sd15",
+        "5'bxx_?z1",
+    ] {
+        let tokens = kinds(text);
+        assert!(tokens.contains(&BASE), "{text}: {tokens:?}");
+        assert_eq!(tokens.last(), Some(&BASED_DIGITS), "{text}: {tokens:?}");
+        let parse = ok(&format!("module m; assign a = {text}; endmodule"));
+        let number = ast::Number::cast(parse.syntax().descendant(NUMBER).unwrap()).unwrap();
+        assert!(number.is_based(), "{text}");
+        assert_eq!(number.text(), text);
+    }
+    assert_eq!(kinds("8'd 5"), vec![INT_NUMBER, BASE, BASED_DIGITS]);
+    assert_eq!(kinds("'h3f 5"), vec![BASE, BASED_DIGITS, INT_NUMBER]);
+    assert_eq!(
+        kinds("1_000 1.5e-3 2e10 3.5E+2 1_000.5 '0 '1 'x 'z"),
+        vec![
+            INT_NUMBER,
+            REAL_NUMBER,
+            REAL_NUMBER,
+            REAL_NUMBER,
+            REAL_NUMBER,
+            UNBASED,
+            UNBASED,
+            UNBASED,
+            UNBASED
+        ]
+    );
+}
+
+#[test]
+fn every_keyword_of_annex_b_is_a_keyword_and_no_other_word_is() {
+    for keyword in [
+        "always",
+        "and",
+        "assign",
+        "automatic",
+        "begin",
+        "buf",
+        "bufif0",
+        "bufif1",
+        "case",
+        "casex",
+        "casez",
+        "cell",
+        "cmos",
+        "config",
+        "deassign",
+        "default",
+        "defparam",
+        "design",
+        "disable",
+        "edge",
+        "else",
+        "end",
+        "endcase",
+        "endconfig",
+        "endfunction",
+        "endgenerate",
+        "endmodule",
+        "endprimitive",
+        "endspecify",
+        "endtable",
+        "endtask",
+        "event",
+        "for",
+        "force",
+        "forever",
+        "fork",
+        "function",
+        "generate",
+        "genvar",
+        "highz0",
+        "highz1",
+        "if",
+        "ifnone",
+        "incdir",
+        "include",
+        "initial",
+        "inout",
+        "input",
+        "instance",
+        "integer",
+        "join",
+        "large",
+        "liblist",
+        "library",
+        "localparam",
+        "macromodule",
+        "medium",
+        "module",
+        "nand",
+        "negedge",
+        "nmos",
+        "nor",
+        "noshowcancelled",
+        "not",
+        "notif0",
+        "notif1",
+        "or",
+        "output",
+        "parameter",
+        "pmos",
+        "posedge",
+        "primitive",
+        "pull0",
+        "pull1",
+        "pulldown",
+        "pullup",
+        "pulsestyle_ondetect",
+        "pulsestyle_onevent",
+        "rcmos",
+        "real",
+        "realtime",
+        "reg",
+        "release",
+        "repeat",
+        "rnmos",
+        "rpmos",
+        "rtran",
+        "rtranif0",
+        "rtranif1",
+        "scalared",
+        "showcancelled",
+        "signed",
+        "small",
+        "specify",
+        "specparam",
+        "strong0",
+        "strong1",
+        "supply0",
+        "supply1",
+        "table",
+        "task",
+        "time",
+        "tran",
+        "tranif0",
+        "tranif1",
+        "tri",
+        "tri0",
+        "tri1",
+        "triand",
+        "trior",
+        "trireg",
+        "unsigned",
+        "use",
+        "uwire",
+        "vectored",
+        "wait",
+        "wand",
+        "weak0",
+        "weak1",
+        "while",
+        "wire",
+        "wor",
+        "xnor",
+        "xor",
+    ] {
+        assert!(kinds(keyword)[0].is_keyword(), "{keyword}");
+        assert!(SyntaxKind::from_keyword(keyword).is_some());
+    }
+    // SystemVerilog keywords are plain identifiers in Verilog-2005.
+    for identifier in [
+        "logic",
+        "bit",
+        "int",
+        "string",
+        "class",
+        "do",
+        "typedef",
+        "enum",
+        "struct",
+        "packed",
+        "final",
+        "var",
+        "return",
+        "void",
+        "assert",
+        "property",
+        "cover",
+        "import",
+        "program",
+        "interface",
+        "package",
+        "always_ff",
+        "unique",
+        "priority",
+        "inside",
+        "this",
+    ] {
+        assert_eq!(kinds(identifier), vec![IDENT], "{identifier}");
+    }
+}
+
+#[test]
+fn comments_strings_and_directives_are_trivia() {
+    assert_eq!(
+        trivia_kinds("// line\n/* block */\n`timescale 1ns/1ps\n`resetall\n"),
+        vec![COMMENT, NEWLINE, COMMENT, NEWLINE, DIRECTIVE, NEWLINE, DIRECTIVE, NEWLINE]
+    );
+    assert_eq!(
+        kinds("\"a \\\"b\\\" c\" $display \\bus+name a_b$x"),
+        vec![STRING, SYSTEM_IDENT, ESCAPED_IDENT, IDENT]
+    );
+    // A text macro substitution is a token, not a directive.
+    assert_eq!(
+        lex("`WIDTH `define X 1\n`undef X\n`ifdef A\n`else\n`endif\n")
+            .tokens
+            .iter()
+            .map(|t| t.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            MACRO_CALL, WHITESPACE, DIRECTIVE, NEWLINE, DIRECTIVE, NEWLINE, DIRECTIVE, NEWLINE,
+            DIRECTIVE, NEWLINE, DIRECTIVE, NEWLINE
+        ]
+    );
+    // A `define` body keeps its line continuations.
+    assert_eq!(
+        lex("`define M(x) \\\n  (x + 1)\nmodule")
+            .tokens
+            .iter()
+            .map(|t| t.kind)
+            .collect::<Vec<_>>(),
+        vec![DIRECTIVE, NEWLINE, KW_module]
+    );
+    // An attribute's `(*` is not a comment.
+    assert_eq!(kinds("(* keep *)"), vec![LPAREN, STAR, IDENT, STAR, RPAREN]);
+}
+
+#[test]
+fn the_tree_round_trips_the_source_exactly() {
+    let sources = [
+        "",
+        "\n",
+        "module m;\nendmodule\n",
+        "  module\tm ; // comment\n\twire w ; /* block\n comment */ endmodule\r\n",
+        "`timescale 1 ns / 1 ps\nmodule m #(parameter W = 8, parameter integer N = 2) (input [W-1:0] a, output logic y);\nendmodule",
+        "module m; reg \\a signal with spaces ; initial $display(\"s\\\"t\", \\n 1'b0); endmodule",
+        "module m; wire x = 'h ff; endmodule // trailing comment without newline",
+        "module µ; // non-ASCII in a comment\nendmodule\n",
+        "module m; reg a; initial a <= #5 b[3:0]; always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; endmodule",
+    ];
+    for source in sources {
+        let parse = parse(source);
+        assert_eq!(parse.syntax().text(), source, "{source:?}");
+        let tokens: Vec<String> = parse
+            .syntax()
+            .descendant_tokens()
+            .map(|token| token.text().to_string())
+            .collect();
+        assert_eq!(tokens.concat(), source, "{source:?}");
+    }
+}
+
+#[test]
+fn a_module_header_its_ports_and_parameters_read_through_the_typed_view() {
+    let parsed = ok(
+        "module counter #(parameter WIDTH = 8, DEPTH = 4, parameter integer T = 3) \
+         (input wire clk, input rst_n, output reg [WIDTH-1:0] count, inout [7:0] bus, .named(x), {a, b});\n\
+         endmodule",
+    );
+    let file = ast::SourceFile::cast(parsed.syntax()).unwrap();
+    let modules: Vec<_> = file.descriptions().collect();
+    assert_eq!(modules.len(), 1);
+    assert_eq!(modules[0].name(), Some("counter"));
+    let module = ast::ModuleDecl::cast(parsed.syntax().child_node(MODULE_DECL).unwrap()).unwrap();
+    let header = module.header().unwrap();
+    let params: Vec<_> = header.params().unwrap().assignments().collect();
+    assert_eq!(
+        params.iter().filter_map(|p| p.name()).collect::<Vec<_>>(),
+        ["WIDTH", "DEPTH", "T"]
+    );
+    let ports: Vec<_> = header.ports().unwrap().ports().collect();
+    assert_eq!(ports.len(), 6);
+    let decl = ast::PortDecl::cast(ports[0].clone()).unwrap();
+    assert_eq!(decl.direction(), Some("input"));
+    assert_eq!(decl.net_type(), Some("wire"));
+    assert_eq!(decl.names()[0].name(), Some("clk"));
+    let count = ast::PortDecl::cast(ports[2].clone()).unwrap();
+    assert_eq!(count.net_type(), Some("reg"));
+    assert_eq!(count.range().unwrap().text(), "[WIDTH-1:0]");
+    assert_eq!(
+        ast::Port::cast(ports[4].clone()).unwrap().name(),
+        Some("named")
+    );
+    assert_eq!(ports[4].text(), ".named(x)");
+    assert_eq!(ports[5].text(), "{a, b}");
+    assert!(dump(&parsed.syntax()).contains("PORT_DECL@"));
+}
+
+#[test]
+fn items_of_a_module_body_and_their_parts() {
+    let source = "\
+module m;
+  input [7:0] a;
+  wire w1, w2;
+  wire [3:0] v = 4'hF;
+  trireg (small) #5 t;
+  wand (strong0, weak1) w = x;
+  reg signed [31:0] r = -1, mem [0:255];
+  integer i = 0;
+  real x;
+  time t;
+  event e;
+  genvar g;
+  parameter P = 1;
+  localparam integer Q = 2;
+  assign #1 y = a & b, z = c;
+  defparam top.u.P = 1;
+  counter #(.W(4), X) u0 (.clk(clk), .d(d), q), u1 (clk, d, q);
+  and (supply0, strong1) #2 g1 (a, , c), g2 (y);
+  always @(posedge clk) q <= d;
+  initial #10 $display(\"hi\");
+  generate
+    if (P) begin : blk
+      wire w;
+    end else
+      reg r;
+    for (i = 0; i < 4; i = i + 1)
+      begin : loop
+        wire w;
+      end
+    case (P)
+      1, 2: wire w;
+      default: reg r;
+    endcase
+  endgenerate
+  function automatic [7:0] f(input [3:0] a, b);
+    reg c;
+    f = a + b;
+  endfunction
+  task t(output x);
+    input y;
+    x = y;
+  endtask
+  specify
+    specparam tRise = 1:2:3;
+    (a => b) = (1, 2, 3);
+    (a, b *> c, d) = (1:2:3, 4:5:6, 7:8:9);
+    (posedge clk => (q : d)) = 1;
+    if (a) (a +=> b) = 1;
+    ifnone (a => b) = 1;
+    $setup(a, posedge clk, 1);
+  endspecify
+  (* keep *) wire k;
+  `MACRO(x)
+endmodule";
+    let parse = ok(source);
+    let module = ast::ModuleDecl::cast(parse.syntax().child_node(MODULE_DECL).unwrap()).unwrap();
+    let items: Vec<Item> = module.items().collect();
+    let kinds: Vec<SyntaxKind> = items.iter().map(|item| item.kind()).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            PORT_DECL,
+            NET_DECL,
+            NET_DECL,
+            NET_DECL,
+            NET_DECL,
+            VAR_DECL,
+            VAR_DECL,
+            VAR_DECL,
+            VAR_DECL,
+            EVENT_DECL,
+            GENVAR_DECL,
+            PARAM_DECL,
+            PARAM_DECL,
+            CONT_ASSIGN,
+            DEFPARAM,
+            INSTANTIATION,
+            INSTANTIATION,
+            ALWAYS,
+            INITIAL,
+            GENERATE_REGION,
+            FUNCTION_DECL,
+            TASK_DECL,
+            SPECIFY_BLOCK,
+            NET_DECL,
+            MACRO_ITEM
+        ]
+    );
+    let Item::Net(trireg) = &items[3] else {
+        panic!("a trireg")
+    };
+    assert_eq!(trireg.net_type(), Some("trireg"));
+    assert_eq!(trireg.charge_strength().unwrap().text(), "(small)");
+    assert_eq!(trireg.delay().unwrap().values().count(), 1);
+    let Item::Net(wand) = &items[4] else {
+        panic!("a wand")
+    };
+    assert_eq!(wand.drive_strength().unwrap().text(), "(strong0, weak1)");
+    let Item::Var(reg) = &items[5] else {
+        panic!("a reg")
+    };
+    assert!(reg.is_signed());
+    let names = reg.names();
+    assert_eq!(names.len(), 2);
+    assert_eq!(names[0].name(), Some("r"));
+    assert_eq!(names[0].value().unwrap().text(), "-1");
+    assert_eq!(names[1].select().unwrap().text(), "[0:255]");
+    let Item::Param(local) = &items[12] else {
+        panic!("a localparam")
+    };
+    assert_eq!(local.keyword(), Some("localparam"));
+    assert_eq!(local.param_type(), Some("integer"));
+    let Item::Assign(assign) = &items[13] else {
+        panic!("an assign")
+    };
+    assert_eq!(assign.assignments().count(), 2);
+    let Item::Instantiation(counter) = &items[15] else {
+        panic!("a counter")
+    };
+    assert!(!counter.is_gate());
+    assert_eq!(counter.target(), Some("counter"));
+    let instances: Vec<_> = counter.instances().collect();
+    assert_eq!(instances.len(), 2);
+    assert_eq!(instances[0].name(), Some("u0"));
+    let connections: Vec<_> = instances[0].connections().unwrap().connections().collect();
+    assert_eq!(connections.len(), 3);
+    assert!(connections[0].is_named());
+    assert_eq!(connections[0].name(), Some("clk"));
+    assert_eq!(connections[0].expr().unwrap().text(), "clk");
+    assert!(!connections[2].is_named());
+    assert_eq!(connections[2].expr().unwrap().text(), "q");
+    let Item::Instantiation(gate) = &items[16] else {
+        panic!("a gate")
+    };
+    assert!(gate.is_gate());
+    assert_eq!(gate.target(), Some("and"));
+    assert_eq!(gate.instances().count(), 2);
+    let Item::Process(process) = &items[17] else {
+        panic!("an always")
+    };
+    let always = ast::Always::cast(process.clone()).unwrap();
+    let statement = always.statement().unwrap();
+    let StmtKind::Nonblocking(assign) = statement.kind() else {
+        panic!("a nonblocking assignment")
+    };
+    assert_eq!(assign.lvalue().unwrap().text(), "q");
+    assert_eq!(assign.value().unwrap().text(), "d");
+    assert!(always.sensitivity().is_some());
+    let Item::Generate(region) = &items[19] else {
+        panic!("a generate region")
+    };
+    let generated: Vec<_> = region.items().collect();
+    assert_eq!(generated.len(), 3);
+    let ast::GenerateKind::If(cond) = generated[0].kind() else {
+        panic!("an if")
+    };
+    assert_eq!(cond.condition().unwrap().text(), "P");
+    assert!(cond.then_item().is_some() && cond.else_item().is_some());
+    let Item::Function(function) = &items[20] else {
+        panic!("a function")
+    };
+    assert!(function.is_automatic());
+    assert_eq!(function.name(), Some("f"));
+    assert_eq!(function.ports().count(), 2);
+    assert_eq!(function.statements().count(), 1);
+    let Item::Task(task) = &items[21] else {
+        panic!("a task")
+    };
+    assert_eq!(task.ports().count(), 2);
+    let Item::Specify(specify) = &items[22] else {
+        panic!("a specify block")
+    };
+    let specified: Vec<_> = specify.items().collect();
+    assert_eq!(specified.len(), 7);
+    assert!(matches!(
+        specified[0].kind(),
+        ast::SpecifyKind::Specparam(_)
+    ));
+    for item in &specified[1..6] {
+        assert!(matches!(item.kind(), ast::SpecifyKind::Path(_)), "{item:?}");
+    }
+    assert!(matches!(specified[6].kind(), ast::SpecifyKind::Check(_)));
+    let attributes = parse.syntax().descendant(ATTRIBUTE).unwrap();
+    assert_eq!(attributes.text(), "(* keep *)");
+    assert_eq!(parse.syntax().descendant(MACRO_ARGS).unwrap().text(), "(x)");
+}
+
+#[test]
+fn expressions_follow_the_precedence_of_the_standard() {
+    let source = "module m; assign a = b ? c + d * e : f ** g ** h && i | j ^ k & l == m < n << o[3:0] >>> p, q = {r, {2{s}}}, t = -(u[1]), v = $signed(w) % x[base+:4]; endmodule";
+    let parse = ok(source);
+    let assigns: Vec<SyntaxNode> = parse
+        .syntax()
+        .descendant(CONT_ASSIGN)
+        .unwrap()
+        .child_nodes(NET_ASSIGN)
+        .collect();
+    assert_eq!(assigns.len(), 4);
+    // The first assignment: every operator nests by precedence.
+    let first = assigns[0].clone();
+    let conditional = first.descendant(CONDITIONAL_EXPR).unwrap();
+    assert_eq!(
+        conditional.text(),
+        "b ? c + d * e : f ** g ** h && i | j ^ k & l == m < n << o[3:0] >>> p"
+    );
+    let binary = |node: &SyntaxNode, op: &str| {
+        node.descendants()
+            .find(|n| {
+                n.kind() == BINARY_EXPR
+                    && ast::BinaryExpr::cast(n.clone()).unwrap().op() == Some(op)
+            })
+            .unwrap()
+    };
+    let times = binary(&conditional, "*");
+    assert_eq!(times.text(), "d * e");
+    let power = binary(&conditional, "**");
+    // `**` binds tighter than `&&` and looser than nothing else here.
+    assert_eq!(power.text(), "f ** g ** h");
+    let and = binary(&conditional, "&&");
+    assert_eq!(and.lhs_text(), "f ** g ** h");
+    // `|` binds tighter than `&&`, and looser than `^`.
+    let pipe = binary(&conditional, "|");
+    assert_eq!(pipe.text(), "i | j ^ k & l == m < n << o[3:0] >>> p");
+    let xor = binary(&conditional, "^");
+    assert_eq!(xor.text(), "j ^ k & l == m < n << o[3:0] >>> p");
+    let amp = binary(&conditional, "&");
+    assert_eq!(amp.text(), "k & l == m < n << o[3:0] >>> p");
+    let eq = binary(&conditional, "==");
+    assert_eq!(eq.text(), "l == m < n << o[3:0] >>> p");
+    let lt = binary(&conditional, "<");
+    assert_eq!(lt.text(), "m < n << o[3:0] >>> p");
+    // Shifts share a precedence and associate to the left.
+    let shl = binary(&conditional, "<<");
+    assert_eq!(shl.text(), "n << o[3:0]");
+    let ashr = binary(&conditional, ">>>");
+    assert_eq!(ashr.text(), "n << o[3:0] >>> p");
+    // Concatenation, replication, calls and part selects.
+    let concat = assigns[1].descendant(CONCAT).unwrap();
+    assert_eq!(concat.text(), "{r, {2{s}}}");
+    let replication = assigns[1].descendant(REPLICATION).unwrap();
+    assert_eq!(replication.text(), "{2{s}}");
+    assert_eq!(
+        ast::Replication::cast(replication)
+            .unwrap()
+            .count()
+            .unwrap()
+            .text(),
+        "2"
+    );
+    let unary = assigns[2].descendant(UNARY_EXPR).unwrap();
+    assert_eq!(unary.text(), "-(u[1])");
+    let call = ast::Call::cast(assigns[3].descendant(CALL).unwrap()).unwrap();
+    assert_eq!(call.callee().unwrap().text(), "$signed");
+    assert!(call.callee().unwrap().is_system());
+    assert_eq!(call.args().unwrap().exprs().count(), 1);
+    let select = assigns[3]
+        .descendants()
+        .find(|n| n.kind() == SELECT && n.text().contains("+:"))
+        .unwrap();
+    assert_eq!(select.text(), "[base+:4]");
+}
+
+trait LhsText {
+    fn lhs_text(&self) -> String;
+}
+
+impl LhsText for SyntaxNode {
+    fn lhs_text(&self) -> String {
+        ast::BinaryExpr::cast(self.clone())
+            .unwrap()
+            .lhs()
+            .unwrap()
+            .text()
+            .to_string()
+    }
+}
+
+#[test]
+fn statements_of_every_kind_read_through_the_typed_view() {
+    let source = "\
+module m;
+  initial begin : name
+    integer i;
+    a = 1; b <= c; d = #1 e; f <= @(posedge clk) g; h = repeat (2) @* i;
+    assign j = 1; deassign j; force k = 0; release k;
+    if (a) x = 1; else if (b) y = 2; else z = 3;
+    casez (a) 1, 2: p = 1; default: q = 2; endcase
+    casex (a) default q = 2; endcase
+    for (i = 0; i < 10; i = i + 1) r = i;
+    for (; a; ) ;
+    while (a) s = 1;
+    repeat (3) t = 1;
+    forever u = 1;
+    wait (a) v = 1;
+    disable blk;
+    -> ev;
+    #5 w = 1;
+    @(*) x = 1;
+    @(a or b, posedge c) y = 1;
+    my_task(1, 2);
+    $finish(0);
+    ;
+    `MACRO
+    fork : par
+      a = 1;
+    join
+  end
+endmodule";
+    let parse = ok(source);
+    let block = ast::SeqBlock::cast(parse.syntax().descendant(SEQ_BLOCK).unwrap()).unwrap();
+    assert_eq!(block.name(), Some("name"));
+    assert_eq!(block.items().count(), 1);
+    let statements: Vec<Stmt> = block.statements().collect();
+    let shapes: Vec<&str> = statements
+        .iter()
+        .map(|stmt| match stmt.kind() {
+            StmtKind::Null => "null",
+            StmtKind::Seq(_) => "seq",
+            StmtKind::Par(_) => "par",
+            StmtKind::If(_) => "if",
+            StmtKind::Case(_) => "case",
+            StmtKind::For(_) => "for",
+            StmtKind::While(_) => "while",
+            StmtKind::Repeat(_) => "repeat",
+            StmtKind::Forever(_) => "forever",
+            StmtKind::Delay(..) => "delay",
+            StmtKind::Event(..) => "event",
+            StmtKind::Wait(_) => "wait",
+            StmtKind::Disable(_) => "disable",
+            StmtKind::Trigger(_) => "trigger",
+            StmtKind::ProcdAssign(_) => "procd",
+            StmtKind::Blocking(_) => "blocking",
+            StmtKind::Nonblocking(_) => "nonblocking",
+            StmtKind::Task(_) => "task",
+            StmtKind::Macro(_) => "macro",
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        vec![
+            "blocking",
+            "nonblocking",
+            "blocking",
+            "nonblocking",
+            "blocking",
+            "procd",
+            "procd",
+            "procd",
+            "procd",
+            "if",
+            "case",
+            "case",
+            "for",
+            "for",
+            "while",
+            "repeat",
+            "forever",
+            "wait",
+            "disable",
+            "trigger",
+            "delay",
+            "event",
+            "event",
+            "task",
+            "task",
+            "null",
+            "macro",
+            "par"
+        ]
+    );
+    let StmtKind::Blocking(assign) = statements[2].kind() else {
+        panic!()
+    };
+    assert_eq!(assign.control().unwrap().text(), "#1");
+    let StmtKind::Blocking(assign) = statements[4].kind() else {
+        panic!()
+    };
+    assert_eq!(assign.control().unwrap().text(), "repeat (2) @*");
+    let StmtKind::If(then_if) = statements[9].kind() else {
+        panic!()
+    };
+    assert_eq!(then_if.condition().unwrap().text(), "a");
+    let else_if = match then_if.else_branch().unwrap().kind() {
+        StmtKind::If(inner) => inner.clone(),
+        _ => panic!("else if"),
+    };
+    assert_eq!(else_if.condition().unwrap().text(), "b");
+    let StmtKind::Case(case) = statements[10].kind() else {
+        panic!()
+    };
+    assert_eq!(case.keyword(), Some("casez"));
+    let arms: Vec<_> = case.arms().collect();
+    assert_eq!(arms.len(), 2);
+    let item = ast::CaseItem::cast(arms[0].clone()).unwrap();
+    assert_eq!(item.patterns().count(), 2);
+    let StmtKind::For(first_for) = statements[12].kind() else {
+        panic!()
+    };
+    assert_eq!(first_for.spec().unwrap().text(), "i = 0; i < 10; i = i + 1");
+    let StmtKind::Delay(control, _) = statements[20].kind() else {
+        panic!()
+    };
+    assert_eq!(control.text(), "#5");
+    let StmtKind::Event(control, _) = statements[21].kind() else {
+        panic!()
+    };
+    assert!(control.is_implicit());
+    let StmtKind::Event(control, _) = statements[22].kind() else {
+        panic!()
+    };
+    let edges: Vec<_> = control.expression().unwrap().edges().collect();
+    assert_eq!(edges, vec![None, None, Some("posedge")]);
+    let StmtKind::Task(task) = statements[23].kind() else {
+        panic!()
+    };
+    assert_eq!(task.call().unwrap().args().unwrap().exprs().count(), 2);
+    let StmtKind::Task(task) = statements[24].kind() else {
+        panic!()
+    };
+    assert!(task.call().unwrap().callee().unwrap().is_system());
+    let par = ast::ParBlock::cast(parse.syntax().descendant(PAR_BLOCK).unwrap()).unwrap();
+    assert_eq!(par.name(), Some("par"));
+    assert_eq!(par.statements().count(), 1);
+}
+
+#[test]
+fn primitives_configurations_and_delays() {
+    let udp = "\
+primitive udp1 (output reg q, input a, input b);
+  initial q = 1'b0;
+  table
+    0 0 : ? : - ;
+    1 ? : 0 : 1 ;
+    (01) 1 : 1 : x ;
+  endtable
+endprimitive";
+    let parse = ok(udp);
+    let primitive = ast::UdpDecl::cast(parse.syntax().child_node(UDP_DECL).unwrap()).unwrap();
+    assert_eq!(primitive.name(), Some("udp1"));
+    assert_eq!(primitive.ports().count(), 3);
+    assert!(primitive.initial().is_some());
+    let entries: Vec<_> = primitive.entries().collect();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[2].groups().count(), 3);
+    assert_eq!(entries[2].groups().next().unwrap().text(), "(01) 1");
+    assert_eq!(entries[2].groups().nth(2).unwrap().text(), "x");
+
+    let config = "\
+config cfg;
+  design lib1.top1, top2;
+  default liblist lib1 lib2;
+  instance top.u1 liblist lib1;
+  instance top.u2 use lib2.cell2;
+  cell lib1.cell1 liblist lib1;
+  cell cell3 use lib3.cell4:cfg4;
+endconfig";
+    let parse = ok(config);
+    let config = ast::ConfigDecl::cast(parse.syntax().child_node(CONFIG_DECL).unwrap()).unwrap();
+    assert_eq!(config.name(), Some("cfg"));
+    assert_eq!(config.clauses().count(), 6);
+
+    let delays = "module m; wire #5 w; wire #(1) x; wire #(1, 2) y; wire #(1:2:3, 4, 5:6:7) z; and #(1,2) g (a, b, c); endmodule";
+    let parse = ok(delays);
+    let delays: Vec<_> = parse
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == DELAY)
+        .collect();
+    assert_eq!(
+        delays.iter().map(|d| d.text()).collect::<Vec<_>>(),
+        ["#5", "#(1)", "#(1, 2)", "#(1:2:3, 4, 5:6:7)", "#(1,2)"]
+    );
+    assert_eq!(
+        ast::Delay::cast(delays[3].clone())
+            .unwrap()
+            .values()
+            .count(),
+        3
+    );
+    assert_eq!(delays[3].descendant(MIN_TYP_MAX).unwrap().text(), "1:2:3");
+}
+
+/// The one-based line and column of `needle` in `source`.
+fn position(source: &str, needle: &str) -> (u32, u32) {
+    let offset = source.find(needle).expect("the needle is in the source");
+    let before = &source[..offset];
+    let line = before.matches('\n').count() as u32 + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1;
+    (line, column)
+}
+
+#[test]
+fn errors_are_reported_for_each_bad_construct_with_line_and_column() {
+    let source = "\
+module m;
+  wire [7:0 a;
+  reg b
+  assign c = ;
+  wire d;
+  always @ begin x = 1; end
+endmodule";
+    let parse = parse(source);
+    let diagnostics = parse.diagnostics();
+    assert_eq!(diagnostics.len(), 4, "{}", parse.render("m.v"));
+    let rendered = parse.render("m.v");
+    let lines: Vec<&str> = rendered.lines().collect();
+    // A missing `;` is reported at the token that follows it.
+    for (index, needle) in ["a;", "assign c", "= ;", "begin"].iter().enumerate() {
+        let (line, column) = position(source, needle);
+        let column = column + if *needle == "= ;" { 2 } else { 0 };
+        assert!(
+            lines[index].starts_with(&format!("m.v:{line}:{column}: error: ")),
+            "{rendered}"
+        );
+    }
+    assert_eq!(parse.syntax().text(), source);
+    // The good items are still parsed whole.
+    let module = ast::ModuleDecl::cast(parse.syntax().child_node(MODULE_DECL).unwrap()).unwrap();
+    let items: Vec<Item> = module.items().collect();
+    assert!(items
+        .iter()
+        .any(|item| matches!(item, Item::Net(n) if n.names()[0].name() == Some("d"))));
+    assert!(items
+        .iter()
+        .any(|item| matches!(item, Item::Process(node) if node.kind() == ALWAYS)));
+    // A diagnostic points at the caret of the offending text.
+    let with_caret = diagnostics[2].render_with_caret("m.v", source, parse.line_index());
+    assert!(
+        with_caret.ends_with("  assign c = ;\n             ^"),
+        "{with_caret}"
+    );
+}
+
+#[test]
+fn recovery_continues_past_bad_constructs_at_every_level() {
+    let cases: [(&str, Vec<&str>); 8] = [
+        (
+            "module m; endmodule\nwire w;\nmodule n; endmodule",
+            vec!["wire"],
+        ),
+        ("module m; reg ; wire w; endmodule", vec!["; wire"]),
+        (
+            "module m; initial begin x = ; y = 1; end endmodule",
+            vec!["; y"],
+        ),
+        (
+            "module m; initial begin if ( x = 1; end endmodule",
+            vec!["= 1;"],
+        ),
+        (
+            "module m; function f; input ; endfunction endmodule",
+            vec!["; endfunction"],
+        ),
+        (
+            "module m; specify (a => ) = 1; endspecify endmodule",
+            vec![") ="],
+        ),
+        ("garbage\nmodule m; endmodule", vec!["garbage"]),
+        (
+            "module m; wire w; wire x; assign y = ; endmodule",
+            vec!["; endmodule"],
+        ),
+    ];
+    for (source, needles) in cases {
+        let parse = parse(source);
+        let expected: Vec<(u32, u32)> = needles.iter().map(|n| position(source, n)).collect();
+        let spans: Vec<(u32, u32)> = parse
+            .diagnostics()
+            .iter()
+            .map(|d| {
+                let span = parse.line_index().span(source, d.range.start);
+                (span.line, span.column)
+            })
+            .collect();
+        assert_eq!(spans, expected, "{source}\n{}", parse.render("t.v"));
+        assert_eq!(parse.syntax().text(), source);
+        assert!(!parse.is_ok());
+    }
+    // A missing `endmodule` is reported at the end of the file.
+    let parsed = parse("module m; wire w;");
+    assert_eq!(
+        parsed.render("t.v"),
+        "t.v:1:18: error: expected `endmodule`, found the end of the file\n"
+    );
+}
+
+#[test]
+fn a_lexical_error_is_a_diagnostic_and_the_text_is_kept() {
+    let parsed = parse("module m; /* never closed\nendmodule\n");
+    assert!(parsed.diagnostics()[0].message.contains("unterminated"));
+    assert!(parsed.render("t.v").starts_with("t.v:1:11: error: "));
+    assert_eq!(
+        parsed.syntax().text(),
+        "module m; /* never closed\nendmodule\n"
+    );
+    let parsed = parse("module m; initial $display(\"oops);\nendmodule");
+    assert!(!parsed.diagnostics().is_empty());
+    assert_eq!(
+        parsed.diagnostics()[0].range,
+        TextRange::new(27.into(), 34.into())
+    );
+    assert!(parsed.diagnostics()[0].message.contains("unterminated"));
+}
+
+#[test]
+fn a_deeply_nested_expression_is_reported_not_a_crash() {
+    let depth = 5_000;
+    let source = format!(
+        "module m; assign x = {}1{}; endmodule",
+        "(".repeat(depth),
+        ")".repeat(depth)
+    );
+    let parse = parse(&source);
+    assert!(!parse.is_ok());
+    assert!(parse.diagnostics()[0].message.contains("deeply"));
+    assert_eq!(parse.syntax().text(), source);
+}
+
+#[test]
+fn a_file_that_round_trips_is_lossless_even_where_it_does_not_parse() {
+    let source = "module m; assign a = b + (* x *) ); wire ] [ ; endmodule\n\"unterminated";
+    let parse = parse(source);
+    assert_eq!(parse.syntax().text(), source);
+    let error_nodes = ast::SourceFile::cast(parse.syntax())
+        .unwrap()
+        .all_errors()
+        .count();
+    assert!(error_nodes >= 1);
+}
+
+#[test]
+fn a_parenthesised_min_typ_max_and_a_conditional_are_told_apart() {
+    let parse = ok(
+        "module m; assign a = (1 ? 2 : 3); assign b = c[(1:2:3)]; wire #(x ? y : z) w; endmodule",
+    );
+    let conditionals = parse
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == CONDITIONAL_EXPR)
+        .count();
+    assert_eq!(conditionals, 2);
+    assert_eq!(
+        parse.syntax().descendant(MIN_TYP_MAX).unwrap().text(),
+        "1:2:3"
+    );
+}
+
+#[test]
+fn an_empty_file_and_a_comment_only_file_parse_clean() {
+    assert!(ok("").is_ok());
+    assert!(ok("// just a comment\n").is_ok());
+    assert_eq!(ok("// just a comment\n").syntax().child_node(COMMENT), None);
+}
+
+#[test]
+fn expressions_as_typed_values() {
+    let parse = ok("module m; assign a = \"text\"; endmodule");
+    let argument = parse.syntax().descendant(ARG_LIST);
+    assert!(argument.is_none());
+    let source = "module m; initial $display(\"text\", 1'b0, x[3]); endmodule";
+    let parse = ok(source);
+    let call = ast::Call::cast(parse.syntax().descendant(CALL).unwrap()).unwrap();
+    let args: Vec<Expr> = call
+        .args()
+        .unwrap()
+        .args()
+        .filter_map(|arg| arg.expr())
+        .collect();
+    assert_eq!(args.len(), 3);
+    assert_eq!(args[0].string().unwrap().text(), "\"text\"");
+    assert!(args[0].node().is_none());
+    assert!(matches!(args[1], Expr::Node(ast::ExprKind::Number(_))));
+    assert!(matches!(args[2], Expr::Node(ast::ExprKind::Path(_))));
+}

@@ -152,6 +152,10 @@ name = "iapyx"
 version = "0.0.0"
 
 [[package]]
+name = "iapyx-syntax"
+version = "0.0.0"
+
+[[package]]
 name = "iapyx-value"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,94 @@
+# The syntax tree
+
+The design note for `iapyx-syntax`: how source text becomes a tree, what
+the tree keeps, how it is read, and how it grows into SystemVerilog. The
+crate's own README holds the measurements; this note holds the design.
+
+## Layers
+
+| Layer | Module | What it does |
+|---|---|---|
+| Text | `text` | Byte offsets, ranges, and the line and column of an offset. |
+| Kinds | `syntax_kind` | One variant per token, keyword, trivia and node of IEEE 1364-2005. |
+| Lexer | `lexer` | Source text to tokens and trivia, losslessly (clause 2). |
+| Green tree | `green` | The immutable, position-independent tree: kinds and lengths. |
+| Cursor | `syntax` | `SyntaxNode`, `SyntaxToken` and their iterators over a green tree. |
+| Parser | `parser` | Recursive descent over the grammar of Annex A, with recovery. |
+| Typed view | `ast` | Wrappers that cast a node of one kind and give its parts by role. |
+| Diagnostics | `diagnostics` | A message with a range, rendered with file, line and column. |
+
+## Lossless by construction
+
+Every byte of the source is in exactly one token of the tree, white space,
+comments and compiler directives included, so concatenating every token's
+text in order gives the source text again. A based number whose size, base
+and digits stand apart (`8 'h FF`, which the standard allows, §2.5.1) is
+three tokens inside one `NUMBER` node, and the white space between them
+stays in the node.
+
+Trivia is emitted into the node that is open before the token it precedes,
+so a node holds none of the white space or comments that come before its
+first token: `NAME` is the name and nothing else. The root opens before
+any trivia is emitted, so a trailing comment stays inside the file.
+
+A green tree stores kinds and lengths only, and the offsets at which each
+child starts, so a node's absolute range is a sum along its path and its
+text is one slice of the source. Nothing in it points at a parent, so a
+cursor is a pointer, an offset and a pointer to the source, and copying
+one is three pointer copies.
+
+## Directives and text macros
+
+The parser's input is preprocessed text (the preprocessor is the stage
+before it). A file that has not been preprocessed still parses, so the
+crate is useful on its own:
+
+- A compiler directive (§19) is trivia. `` `define `` keeps the rest of
+  its line, with the line continuations its body may carry.
+- A text macro substitution is a token, and an opaque item: as a primary
+  in an expression, as a statement, or with a parenthesised argument list
+  kept as `MACRO_ARGS`.
+
+A macro body that opens a string the file closes after the substitution
+cannot be lexed as written; such a file parses once preprocessed, and the
+conformance test hands the parser the oracle's preprocessor output for it.
+
+## Error recovery
+
+Parsing never fails and never panics. A production that does not find the
+token it expects records one diagnostic at the token it found and leaves
+the token in place; the construct's parser carries on, and at the next
+item or statement boundary whatever could not be placed is skipped inside
+an `ERROR` node up to the next boundary. After the first diagnostic inside
+a construct, further diagnostics for the same construct are suppressed
+until the next boundary, so one mistake reports once and a file with ten
+mistakes reports ten diagnostics, each with its file, line and column.
+
+The boundaries are the tokens that may start an item or a statement, so
+the parser never skips a good item while recovering from a bad one. A
+statement header that fails (`if (a = 1;`) does not parse a body. An
+expression nested deeper than 200 levels is reported, not followed.
+
+## Growing into SystemVerilog
+
+- Every token and keyword is a variant of `SyntaxKind`, and the keyword
+  table is one function, so a SystemVerilog keyword is a new variant and
+  never a change of shape. The SystemVerilog keywords are plain
+  identifiers here, as Verilog-2005 requires.
+- Nodes follow the productions of Annex A; a SystemVerilog production
+  that matches a Verilog-2005 one reuses its node kind, and a new
+  production gets a new one.
+- Icarus Verilog reads a few SystemVerilog constructs in its
+  Verilog-2005 mode, and the conformance set defined by it contains them.
+  The parser reads them too, as the same tree a SystemVerilog parser
+  would give: a variable type named by an identifier (`logic a;`), the
+  unbased literals `'0` `'1` `'x` `'z`, the compound assignments, the
+  `.*` port connection, and a `parameter` inside a block.
+
+## Measuring
+
+`cargo bench -p iapyx-syntax --bench throughput` parses a synthetic
+netlist the bench generates, 20 001 modules and 220 024 lines, and prints
+the lexer and the parser's throughput with the machine and the compiler.
+`IAPYX_SYNTAX_BENCH_MODULES` changes the size. The record is in the
+crate's README, under the rules of [benchmarks.md](benchmarks.md).
