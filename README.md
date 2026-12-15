@@ -90,6 +90,9 @@ keeps both references' baselines.
 - [`corpus/README.md`](corpus/README.md): the design corpus of open designs
   with testbenches, pinned in [`corpus/manifest.toml`](corpus/manifest.toml),
   and how it is fetched and run under the references.
+- [`docs/comparison.md`](docs/comparison.md): how two simulation runs are
+  compared, waveforms, output text and exit status, and the rule for the
+  ordering differences the standard leaves open.
 
 ## Licence
 
