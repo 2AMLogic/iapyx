@@ -810,16 +810,16 @@ fn a_specification_without_a_provenance_row_is_reported() {
 
 Source:    Icarus Verilog <https://github.com/steveicarus/iverilog>
 Revision:  v12_0
-Licence:   GPL-2.0
+Licence:   GPL
 Read on:   2026-12-15
 Scope:     Event order.
 ";
     let register = "\
 | Source | What it is | Licence | Access | Read on | Revision | Spec |
 |---|---|---|---|---|---|---|
-| [Icarus Verilog](https://github.com/steveicarus/iverilog) | A simulator | GPL-2.0 | spec route only | 2026-12-15 | — | — |
-| [Icarus Verilog](https://github.com/steveicarus/iverilog) | A simulator | GPL-2.0 | spec route only | 2026-12-15 | v12_0 | [scheduling.md](specs/scheduling.md) |
-| [Verilator](https://github.com/verilator/verilator) | A simulator | LGPL-3.0 | spec route only | 2026-12-15 | v5.0 | [timing.md](../docs/specs/timing.md) |
+| [Icarus Verilog](https://github.com/steveicarus/iverilog) | A simulator | GPL | spec route only | 2026-12-15 | — | — |
+| [Icarus Verilog](https://github.com/steveicarus/iverilog) | A simulator | GPL | spec route only | 2026-12-15 | v12_0 | [scheduling.md](specs/scheduling.md) |
+| [Verilator](https://github.com/verilator/verilator) | A simulator | GPL | spec route only | 2026-12-15 | v5.0 | [timing.md](../docs/specs/timing.md) |
 ";
     let specs: Vec<(String, String)> = ["scheduling", "missing", "timing"]
         .iter()
