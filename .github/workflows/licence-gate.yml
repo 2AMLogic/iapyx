@@ -4,6 +4,7 @@ name: Licence gate
 
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 
@@ -42,6 +43,17 @@ jobs:
           scripts/check-spec-route.sh \
             --base "${{ github.event.pull_request.base.sha }}" \
             --head "${{ github.event.pull_request.head.sha }}"
+
+      # A merge group has no pull request to read a base from, and can stack
+      # several pull requests on the queue's base. Each one is checked on its
+      # own diff, so the rule stays per pull request. Without this step the
+      # check above would be skipped on a queued commit and report nothing.
+      - name: Spec-route path check (merge group)
+        if: github.event_name == 'merge_group'
+        env:
+          GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: scripts/check-spec-route-group.sh --base "$GROUP_BASE_SHA" --head "$GROUP_HEAD_SHA"
 
       - name: Gate script tests
         run: scripts/tests/run.sh
