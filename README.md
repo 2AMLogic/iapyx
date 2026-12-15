@@ -78,6 +78,9 @@ disagreement is recorded.
   path from source text to results.
 - [`docs/benchmarks.md`](docs/benchmarks.md): the rules every published
   performance number follows.
+- [`docs/kernel.md`](docs/kernel.md): the simulation kernel's values,
+  strengths, event regions and execution strategy, with the measured
+  prototype behind it.
 - [`docs/sources.md`](docs/sources.md): the register of external sources,
   their licences and what may be opened from each.
 

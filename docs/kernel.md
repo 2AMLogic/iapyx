@@ -111,7 +111,7 @@ v_out = (ka & va) | (kb & vb) | (sx & va & vb) | x_out
 ```
 
 These formulas are the prototype's `*_planes` functions
-(`prototypes/kernel-exec/src/lib.rs`) and are checked there against a
+(`tools/kernel-exec/src/lib.rs`) and are checked there against a
 bit-at-a-time model over every digit pair, both single-lane and 64-lane.
 
 ### 1.3 Width, sign and the two-state fast path
@@ -398,7 +398,7 @@ interpreter, a just-in-time compiler through a permissively licensed code
 generator, or ahead-of-time compilation. They differ in two quantities:
 **start-up**, the time from "IR in hand" to "the first event can run",
 and **run speed**, the time per event. The prototype in
-`prototypes/kernel-exec/` measures both on the same design and the same
+`tools/kernel-exec/` measures both on the same design and the same
 scheduler.
 
 ### 5.1 The prototype
