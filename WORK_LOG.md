@@ -12,6 +12,18 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-15
 
+- **PR #58**: refactor: share one markdown-table reader between the docs tests
+- **PR #57**: fix: exempt a spec header's Licence: field from the copyleft scan
+- **PR #54**: docs: point the licence boundary at the sources register
+- **PR #46**: docs: scope the vendored-tree exclusion to the cargo linters
+- **PR #44**: docs: specify event scheduling in the reference simulators
+- **PR #37**: docs: add gate-level timing and SDF design note with construct census
+- **Issue #52** (closed): Share one markdown-table reader between the docs test files
+- **Issue #51** (closed): Licence gate: the copyleft scan rejects the spec header the spec route requires
+- **Issue #41** (closed): CLAUDE.md points at the licence table CONTRIBUTING.md no longer has
+- **Issue #35** (closed): CONTRIBUTING.md overstates the vendored-tree exclusion: CodeQL's Analyze (python) scans only those trees
+- **Issue #27** (closed): [Epic #25] SDF and gate-level semantics from the standards
+- **Issue #20** (closed): Spec: event scheduling and same-time ordering in the reference simulators
 - **PR #50**: test: skip the CI contract tests only on request, never under CI
 - **PR #45**: docs: add the VPI surface cocotb uses as a checked checklist
 - **PR #40**: docs: add architecture, benchmark protocol and sources register
