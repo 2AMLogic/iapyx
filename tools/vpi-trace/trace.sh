@@ -7,7 +7,11 @@
 # The venv must have cocotb installed at the version of the source checkout,
 # plus `patchelf`. The tracer is INSTALLED INTO that venv: cocotb's
 # libcocotbvpi_<sim>.so is replaced by a patched copy (the original is kept as
-# libcocotbvpi_<sim>.so.orig). Use a throwaway venv.
+# libcocotbvpi_<sim>.so.orig) and libvpi_shim.so is added beside it. Both are
+# installed with mv, which replaces the venv's directory entry instead of
+# writing through the file there: uv hardlinks a venv's files into its cache,
+# so a cp onto the venv's shim would patch the cache, and every venv later made
+# from it. The venv is still modified, so use one no untraced bench depends on.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -38,8 +42,8 @@ cp "$libs/$shimlib" "$work/$shimlib"
 "$pathe" --add-needed libvpi_shim.so --set-rpath '$ORIGIN' "$work/$shimlib"
 "$py" "$here/patch_undef.py" "$work/$shimlib"
 [ -f "$libs/$shimlib.orig" ] || cp "$libs/$shimlib" "$libs/$shimlib.orig"
-cp "$work/libvpi_shim.so" "$libs/"
-cp "$work/$shimlib" "$libs/$shimlib"
+mv -f "$work/libvpi_shim.so" "$libs/libvpi_shim.so"
+mv -f "$work/$shimlib" "$libs/$shimlib"
 
 "$py" "$here/run_bench.py" "$sim" "$bench" "$work/sim_build" "$module" "$top" "$work/trace.log"
 echo "--- distinct VPI call kinds under $sim ($work/trace.log) ---"
