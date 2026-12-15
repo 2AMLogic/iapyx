@@ -29,7 +29,7 @@ or the totals below disagree with the table.
 | Section | Productions | Status | What is not read | Read by | Tests |
 |---|---|---|---|---|---|
 | A.1 | `compilation_unit`, `description`, `timeunits_declaration`, and the items of the compilation-unit scope (`package_item` outside any description) | done | | `description`, `sv_description` | `tests/systemverilog.rs::nettype_bind_let_and_the_compilation_unit` |
-| A.1.1 | `package_declaration`, `package_item`, `package_import_declaration`, `package_export_declaration` | done | | `package_decl`, `import_decl` | `tests/systemverilog.rs::packages_interfaces_and_modports` |
+| A.1.1 | `package_declaration`, `package_item`, `package_import_declaration`, `package_export_declaration` | done | | `package_decl`, `import_decl`, `export_decl` | `tests/systemverilog.rs::packages_interfaces_and_modports`, `tests/systemverilog.rs::a_package_export_names_a_wildcard_or_items` |
 | A.1.2 | `interface_declaration`, `interface_item`, `modport_declaration` with its simple and task ports | partial | A `modport_clocking_declaration` keeps the name of the clocking block and nothing of the block; an `interface class` is not read. | `description`, `modport_decl` | `tests/systemverilog.rs::packages_interfaces_and_modports` |
 | A.1.3 | `module_declaration` with its lifetime, `package_import_declaration`, `module_parameter_port_list`, `list_of_port_declarations`, `ansi_port_declaration`, `interface_port_header` | done | | `description`, `sv_port_or_decl` | `tests/systemverilog.rs::a_module_header_in_systemverilog` |
 | A.1.3 | `module_declaration` without the forms IEEE 1800 adds | done | | `description`, `port_or_decl` | `tests/syntax.rs::a_module_header_its_ports_and_parameters_read_through_the_typed_view` |

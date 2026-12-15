@@ -282,17 +282,7 @@ impl<'s> Parser<'s> {
         let mark = self.start(IMPORT_DECL);
         self.bump();
         loop {
-            let item = self.start(IMPORT_ITEM);
-            self.package_name();
-            self.expect(COLON2);
-            if !self.eat(STAR) {
-                let path = self.start(PATH_EXPR);
-                let part = self.start(PATH_NAME);
-                self.name();
-                self.complete(part);
-                self.complete(path);
-            }
-            self.complete(item);
+            self.package_import_item();
             if !self.eat(COMMA) {
                 break;
             }
@@ -301,19 +291,37 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `export *::export ;` or `export pkg::* ;` of a package (§26.3).
+    /// `pkg::*` or `pkg::item`: one `package_import_item` (§A.2.1.1), read
+    /// by both an import and an export.
+    fn package_import_item(&mut self) {
+        let item = self.start(IMPORT_ITEM);
+        self.package_name();
+        self.expect(COLON2);
+        if !self.eat(STAR) {
+            let path = self.start(PATH_EXPR);
+            let part = self.start(PATH_NAME);
+            self.name();
+            self.complete(part);
+            self.complete(path);
+        }
+        self.complete(item);
+    }
+
+    /// `export *::* ;` or `export pkg::* , pkg::item ;` of a package
+    /// (§A.1.1 package_export_declaration, §26.6).
     fn export_decl(&mut self) {
         let mark = self.start(EXPORT_DECL);
         self.bump();
         if self.eat(STAR) {
             self.expect(COLON2);
-            self.expect(KW_export);
-        } else {
-            let item = self.start(IMPORT_ITEM);
-            self.package_name();
-            self.expect(COLON2);
             self.expect(STAR);
-            self.complete(item);
+        } else {
+            loop {
+                self.package_import_item();
+                if !self.eat(COMMA) {
+                    break;
+                }
+            }
         }
         self.expect(SEMI);
         self.complete(mark);

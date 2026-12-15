@@ -813,6 +813,23 @@ fn structs_unions_enums_and_typedefs() {
 }
 
 #[test]
+fn a_package_export_names_a_wildcard_or_items() {
+    // The three shapes of `package_export_declaration` (§26.6).
+    for source in [
+        "package p; typedef logic [7:0] byte_t; endpackage\npackage q; import p::*; export p::*; endpackage\n",
+        "package p; typedef logic [7:0] byte_t; endpackage\npackage r; import p::byte_t; export p::byte_t; endpackage\n",
+        "package p; typedef logic [7:0] byte_t; endpackage\npackage s; import p::*; export *::*; endpackage\n",
+        "package p; typedef int a_t; typedef int b_t; endpackage\npackage t; import p::*; export p::a_t, p::b_t; endpackage\n",
+    ] {
+        let parsed = ok(source);
+        assert!(parsed.syntax().descendant(EXPORT_DECL).is_some());
+    }
+    // The form the grammar does not have is reported.
+    assert!(!parse_systemverilog("package s; export *::export; endpackage\n").is_ok());
+    assert!(!parse_systemverilog("package s; export p::; endpackage\n").is_ok());
+}
+
+#[test]
 fn packages_interfaces_and_modports() {
     let parsed = ok(concat!(
         "package mypkg;\n",
@@ -822,7 +839,7 @@ fn packages_interfaces_and_modports() {
         "  function automatic int add(int a, input int b = 1);\n",
         "    return a + b;\n",
         "  endfunction : add\n",
-        "  export *::export;\n",
+        "  export *::*;\n",
         "endpackage : mypkg\n",
         "import mypkg::*;\n",
         "interface bus #(parameter W = 8) (input logic clk);\n",
