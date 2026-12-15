@@ -61,7 +61,8 @@ version and reproducing command, under the protocol in
 4. **Kernel.** Four-state values, the stratified event queue, a compiled
    intermediate representation.
 5. **cocotb compatibility** through VPI.
-6. **Gate-level and SDF.**
+6. **Gate-level and SDF**, from the semantics in
+   [`docs/gate-level.md`](docs/gate-level.md).
 7. **Batched regressions.**
 8. **GPU study** for gate-level and batched runs: measure, then build if
    justified.

@@ -1,0 +1,11 @@
+[package]
+name = "timing-census"
+description = "Lexical census of timing constructs in Verilog cell libraries, Liberty views and SDF files."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
