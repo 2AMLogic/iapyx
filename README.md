@@ -42,7 +42,8 @@ shapes the netlist and results layers now.
 ## Targets
 
 Each is published with its design, hardware, thread count, reference
-version and reproducing command:
+version and reproducing command, under the protocol in
+[`docs/benchmarks.md`](docs/benchmarks.md):
 
 - 10x Icarus Verilog on a single RTL run.
 - 10x Icarus Verilog on gate-level simulation with timing.
@@ -73,7 +74,17 @@ disagreement is recorded. The reference versions are pinned in
 [`tools/oracle/pins.toml`](tools/oracle/pins.toml), and [`tools/oracle`](tools/oracle/README.md)
 builds and verifies them for local runs and CI.
 
+## Documentation
+
+- [`docs/architecture.md`](docs/architecture.md): the crate layout and the
+  path from source text to results.
+- [`docs/benchmarks.md`](docs/benchmarks.md): the rules every published
+  performance number follows.
+- [`docs/sources.md`](docs/sources.md): the register of external sources,
+  their licences and what may be opened from each.
+
 ## Licence
 
 MIT. See [`LICENSE`](LICENSE) and the licence boundary in
-[`CONTRIBUTING.md`](CONTRIBUTING.md).
+[`CONTRIBUTING.md`](CONTRIBUTING.md). The licence of every external source
+is in the sources register, [`docs/sources.md`](docs/sources.md).
