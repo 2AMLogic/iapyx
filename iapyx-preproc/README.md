@@ -36,18 +36,20 @@ not; a macro is not expanded inside its own expansion. An actual argument is
 expanded before it is substituted, so `` `CAT(`ONE,2) `` pastes the
 expansion of `` `ONE ``.
 
-`` `elsif `` takes a constant expression (IEEE 1800-2017 clause 22), with
-text macros expanded in it first: integers in every base, reals, strings,
-the arithmetic, bitwise, shift, comparison and logical operators. A name
-that is not a macro stands for whether a macro of that name is defined, so
-`` `elsif FEATURE `` means what `` `ifdef FEATURE `` means. Parentheses and
-prefix operators nest at most 64 deep in an expression, and parentheses at
-most 256 deep in a `` `pragma `` expression; deeper is an error, not a
-crash. Macro uses, including uses nested in a macro's arguments, and
-`` `include `` files nest at most 256 levels (`MAX_DEPTH`); deeper is the
-error ``macros or files are nested too deeply``. Icarus Verilog and
-Verilator accept some programs nested deeper than that, so this is a limit
-of this crate, not of the language.
+`` `elsif `` takes a constant expression here, with text macros expanded in
+it first: integers in every base, reals, strings, the arithmetic, bitwise,
+shift, comparison and logical operators. The standard gives `` `elsif `` a
+text macro identifier and nothing more (IEEE 1800-2017 §22.6); the
+expression is an extension of this crate, and a name alone keeps the
+standard's reading: a name that is not a macro stands for whether a macro
+of that name is defined, so `` `elsif FEATURE `` means what `` `ifdef
+FEATURE `` means. Parentheses and prefix operators nest at most 64 deep in
+an expression, and parentheses at most 256 deep in a `` `pragma ``
+expression; deeper is an error, not a crash. Macro uses, including uses
+nested in a macro's arguments, and `` `include `` files nest at most 256
+levels (`MAX_DEPTH`); deeper is the error ``macros or files are nested too
+deeply``. Icarus Verilog and Verilator accept some programs nested deeper
+than that, so this is a limit of this crate, not of the language.
 
 The standard says an `` `include `` file is found by the tool's own search
 (IEEE 1364-2005 §19.6); this one searches, in order, the path as written,
@@ -89,7 +91,7 @@ came from.
 ## Tests and the differential record
 
 `tests/preprocess.rs` runs every directive on in-memory sources and checks
-the map and the diagnostics. `tests/differential.rs` preprocesses thirteen
+the map and the diagnostics. `tests/differential.rs` preprocesses fifteen
 programs this crate, `iverilog -E` and `verilator -E` all accept, and
 compares the token sequences. Run on 2026-12-15 against Icarus Verilog 13.0
 (stable) and Verilator 5.054: every program matches both references except
@@ -107,9 +109,25 @@ Recorded disagreements with the references:
 - Icarus Verilog substitutes a formal argument inside an ordinary string
   literal. The `` `" `` macro string is the standard's way to allow that;
   Verilator and this crate leave the literal as written.
-- Icarus Verilog treats `` `elsif `` as `` `ifdef ``: it reads one macro
-  name and never evaluates an expression, so `` `elsif `W > 4 `` is an
-  error there. This crate follows the constant expression of the standard.
+- Neither reference evaluates an `` `elsif `` condition; each reads one
+  macro name, so `` `elsif W > 4 `` is `` `ifdef W `` followed by the text
+  `` > 4 ``, which reaches the output when `W` is defined, while this crate
+  evaluates `` W > 4 ``. A macro use is not a name to either: for
+  `` `elsif `W > 4 ``, Icarus Verilog reports
+  `` `elsif without a macro name ``, and Verilator accepts the spelling but
+  takes the `` `else `` branch without evaluating anything; Verilator
+  rejects the parenthesized `` `elsif (`W > 4) `` with the message
+  `` Syntax error in `ifdef () expression ``. The standard's `` `elsif ``
+  takes a text macro identifier alone (IEEE 1800-2017 §22.6); the constant
+  expression is this crate's extension.
+- A backtick inside an escaped identifier: with `` `define FOO bar ``,
+  `` wire \x`FOO y `` gives `` wire \xbar y `` in Icarus Verilog and this
+  crate, while Verilator leaves `` \x`FOO `` as written.
+  IEEE 1364-2005 §3.7.1 ends an escaped identifier at whitespace and lets
+  it hold any printable character, which leaves whether a `` ` `` inside
+  one starts a macro use to the tool. A formal argument is substituted
+  inside one the same way in all three: `` `M(z) `` for
+  `` `define M(a) \a[0] = 1; `` gives `` \z[0] = 1; ``.
 - Icarus Verilog warns on an undefined macro and expands it to nothing; this
   crate reports an error, as Verilator does when it compiles.
 - A block comment that runs over several lines inside a `define`: Icarus
