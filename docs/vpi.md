@@ -9,7 +9,7 @@ implementation, not an implementation.
 |---|---|
 | cocotb read | tag `v2.1.0`, commit `e85fae957d5c93894740b164ea9cc6567015b954`, BSD-3-Clause, read 2026-12-15 |
 | cocotb measured | 2.1.0 from PyPI, Linux x86_64 |
-| Simulators run | Icarus Verilog 13.0 (stable), Verilator 5.050 |
+| Simulators run | Icarus Verilog 13.0 (stable), Verilator 5.054, the pair [`tools/oracle/pins.toml`](../tools/oracle/pins.toml) pins |
 | Standard | IEEE 1800-2017, clauses 35 to 39 (the same material is clauses 20 to 23 of IEEE 1364-2005) |
 | Rechecked by | `iapyx/tests/vpi_doc.rs` against `tools/vpi-trace/data/` |
 
@@ -428,7 +428,7 @@ has a NULL scope and a full hierarchical name that cocotb builds itself:
 returns NULL and nothing else is required; cocotb then tries the
 generate-block fallback of W11. **Oracle:** Icarus Verilog 13.0 does not
 find `string` variables by name this way, so a bench using them fails
-there; Verilator 5.050 was not measured for it.
+there; Verilator 5.054 was not measured for it.
 
 **W11. Generate loops without an array object.** Some simulators have no
 `vpiGenScopeArray` object for a loop. When a name lookup fails, cocotb
@@ -442,7 +442,7 @@ that called `vpi_free_object`.
 that returns NULL it falls back to `vpi_handle(vpiLeftRange)` and
 `vpi_handle(vpiRightRange)` on the vector itself; if those are NULL too it
 guesses `[0:size-1]`. Bounds are read with `vpi_get_value(vpiIntVal)` and
-are signed. **Oracle:** Verilator 5.050 returns the iterator; Icarus
+are signed. **Oracle:** Verilator 5.054 returns the iterator; Icarus
 13.0 returns NULL for every `vpi_iterate(vpiRange)` (212 of 212 measured),
 so the fallback is the path the Icarus reference exercises. iapyx should
 implement the iterator (the standard's route) and the fallback costs
@@ -497,9 +497,12 @@ a name for it, because cocotb formats that name into a log message.
 
 ## Measurements
 
-Environment: Linux x86_64, cocotb 2.1.0 from PyPI, Icarus Verilog 13.0
-(stable), Verilator 5.050, single thread; call counts, not timings. The
-tracer and the exact commands are in [`tools/vpi-trace`](../tools/vpi-trace).
+Environment: Linux x86_64 on an Intel Xeon Platinum 8488C, cocotb 2.1.0
+from PyPI, Icarus Verilog 13.0 (stable), Verilator 5.054 (the pinned pair,
+built by [`tools/oracle`](../tools/oracle/README.md)), single thread; call
+counts, not timings. The counts were taken on 2026-12-15 and none
+changed from the previous record. The tracer and the exact commands
+are in [`tools/vpi-trace`](../tools/vpi-trace).
 
 ### The first bench
 
@@ -565,7 +568,7 @@ variables, see W10), `vpi_iterate` over `vpiNetBit`, `vpiMemoryWord`,
 
 ### What the two oracles disagree on
 
-| | Icarus Verilog 13.0 | Verilator 5.050 |
+| | Icarus Verilog 13.0 | Verilator 5.054 |
 |---|---|---|
 | type reported for `wire` | `vpiNet` | `vpiReg` (the runner's `--public-flat-rw` turns nets into variables) |
 | `vpi_iterate(vpiRange)` on a vector | NULL (W12) | an iterator |
@@ -583,9 +586,12 @@ The last two are properties of cocotb's builds, not of the simulators.
 ```sh
 git clone https://github.com/cocotb/cocotb && git -C cocotb checkout v2.1.0
 uv venv venv -p 3.12 && uv pip install --python venv/bin/python cocotb==2.1.0 patchelf
+tools/oracle/oracle ensure                               # the pinned Icarus Verilog and Verilator
+export PATH="$PWD/tools/oracle:$PATH"                    # put them first on PATH
 tools/vpi-trace/inventory.py cocotb                       # the identifier inventory
 SIM=icarus    tools/vpi-trace/trace.sh cocotb venv /tmp/trace-icarus
 SIM=verilator tools/vpi-trace/trace.sh cocotb venv /tmp/trace-verilator
+tools/vpi-trace/aggregate.py --calls icarus=/tmp/trace-icarus/trace.log verilator=/tmp/trace-verilator/trace.log
 cargo test --test vpi_doc                                 # docs/vpi.md against both
 ```
 

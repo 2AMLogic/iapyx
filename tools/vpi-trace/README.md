@@ -25,7 +25,8 @@ tools/vpi-trace/aggregate.py --calls icarus=/tmp/vpi-trace-icarus/trace.log veri
 
 `trace.sh` replaces `libcocotbvpi_<sim>.so` inside the venv with a traced
 copy, so use a throwaway venv. It needs `cc`, `patchelf`, Icarus Verilog and
-Verilator on `PATH`.
+Verilator on `PATH`; put `tools/oracle` first so they are the pinned pair
+the records in `docs/vpi.md` name.
 
 ## How the tracer works
 

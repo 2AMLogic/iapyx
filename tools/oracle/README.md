@@ -101,15 +101,20 @@ commands and `smoke`.
 
 The `pinned-oracles` job then puts this directory on `PATH`, so `iverilog`,
 `vvp` and `verilator` resolve to the wrappers, sets `IAPYX_REQUIRE_ORACLES=1`
-and runs `cargo test -p iapyx-value --test differential -- --nocapture`: the
-value library's differential tests against the pinned pair. With that
-variable set a simulator missing from `PATH` fails the test, because in that
-job a missing wrapper is a defect and not a machine without the simulator.
-Locally, without the variable, the same tests print `SKIP` for each simulator
-that is not installed and pass. To run them against the pinned builds:
+and runs `cargo test -p iapyx-value --test differential -- --nocapture` and
+`cargo test -p iapyx-preproc --test differential -- --nocapture`: the value
+library's and the preprocessor's differential tests against the pinned pair.
+With that variable set a simulator missing from `PATH` fails the test,
+because in that job a missing wrapper is a defect and not a machine without
+the simulator, and a simulator that reports another version than the pinned
+one fails it too, so a required run never measures another build. Locally,
+without the variable, the same tests print `SKIP` for each simulator that is
+not installed and pass, whatever version they find. To run them against the
+pinned builds:
 
 ```sh
 PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx-value --test differential -- --nocapture
+PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx-preproc --test differential -- --nocapture
 ```
 
 ## Bumping a pin
@@ -129,11 +134,13 @@ with the previous pin; regenerate both with the commands in
 pin moves.
 
 The tests also fail while the register, [`docs/sources.md`](../../docs/sources.md),
-or a README still names the previous version as a run of a simulator, written
-beside its name. Re-run what those records describe on the new pin and update
-them with what it gives: a record names the version that was actually run. A
-row of the register whose Revision records the revision of a source read for
-a specification is not a run, and is left as it is.
+a README, or another document under `docs/` still names the previous version
+as a run of a simulator, written beside its name. Re-run what those records
+describe on the new pin and update them with what it gives: a record names
+the version that was actually run. A row of the register whose Revision
+records the revision of a source read for a specification is not a run, and
+is left as it is; so is a specification under `docs/specs/`, which the tests
+do not read.
 
 If the archives behind a tag are ever regenerated upstream, `ensure` fails
 with a digest mismatch instead of building something new. Confirm the tag
