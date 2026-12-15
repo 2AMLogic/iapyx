@@ -12,6 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-15
 
+- **PR #81**: fix: record oracle runs at the pinned Verilator and guard the pin
+- **PR #76**: feat: add Verilog preprocessor with a source map to the original text
+- **Issue #77** (closed): Verilator version skew: pins.toml says 5.054, docs/sources.md and iapyx-value/README.md say 5.050
 - **PR #80**: docs: clarify conformance untyped-test stages and baseline selection
 - **PR #69**: feat: pin a design corpus with fetch, run and CI under both references
 - **PR #73**: feat: add conformance runner over the pinned SystemVerilog suite
