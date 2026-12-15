@@ -7,6 +7,14 @@
 # pasted in rather than learned from. The scan covers the files git tracks,
 # so what it checks is what a commit would ship.
 #
+# One line is exempt in place. A specification under docs/specs/ opens with
+# a header block whose Licence: field names the licence of the source it was
+# read from (docs/specs/README.md), and the spec route exists only for
+# copyleft sources, so that field always names a GPL, LGPL or AGPL licence.
+# The specification itself is MIT like the rest of the repository, so the
+# field names a licence without carrying one. The field's lines are dropped
+# from the scan; the rest of the file, header block included, is scanned.
+#
 # Usage: scripts/check-copyleft-notice.sh    (from anywhere in the repository)
 # Exit: 0 no notice found, 1 a notice was found, 2 the scan could not run.
 set -euo pipefail
@@ -48,6 +56,33 @@ EXEMPT_FILES=(
   scripts/tests/test-copyleft-notice.sh # plants a header to prove the scan fails
 )
 
+# spec_licence_lines: prints "<path>:<line>" for every line of the Licence:
+# field in a specification's header block, one tracked file under docs/specs/
+# at a time. The header block is the run of "Field:  value" lines, each with
+# its indented continuation lines, that the file opens with; a title line,
+# blank lines and one opening code fence may come first. A blank line, a
+# closing fence or any line that is neither a field nor a continuation ends
+# it, so a Licence: line anywhere else in the file is not exempt.
+spec_licence_lines() {
+  git ls-files -z -- docs/specs/ |
+    while IFS= read -r -d '' path; do
+      [ -f "$path" ] || continue
+      awk -v path="$path" '
+        /^[ \t\r]*$/ { if (field) exit; next }
+        /^```/       { if (field || fenced) exit; fenced = 1; next }
+        /^#/        { if (field) exit; next }
+        /^[A-Za-z][A-Za-z ]*:/ {
+          field = 1
+          licence = /^Licence:/
+          if (licence) print path ":" NR
+          next
+        }
+        /^[ \t]/ { if (!field) exit; if (licence) print path ":" NR; next }
+        { exit }
+      ' "$path"
+    done
+}
+
 args=()
 for pattern in "${PATTERNS[@]}"; do
   args+=(-e "$pattern")
@@ -63,16 +98,35 @@ done
 # git grep exits 0 when it finds a match and 1 when it finds none.
 matches="$(git grep -n -i -E "${args[@]}" -- . "${excludes[@]}")" && rc=0 || rc=$?
 case $rc in
-  1)
-    echo "$ME: no GPL, AGPL or LGPL notice in tracked files"
-    exit 0
-    ;;
-  0) ;;
+  0 | 1) ;;
   *)
     echo "$ME: git grep exited $rc" >&2
     exit 2
     ;;
 esac
+
+if [ "$rc" -eq 0 ]; then
+  # git grep prints "<path>:<line>:<text>", and a spec's path carries no
+  # ":<digits>:" of its own, so the first one ends at the line number.
+  matches="$(
+    printf '%s\n' "$matches" |
+      SPEC_LICENCE_LINES="$(spec_licence_lines)" awk '
+        BEGIN {
+          n = split(ENVIRON["SPEC_LICENCE_LINES"], lines, "\n")
+          for (i = 1; i <= n; i++) exempt[lines[i]] = 1
+        }
+        {
+          if (match($0, /:[0-9]+:/) && substr($0, 1, RSTART + RLENGTH - 2) in exempt) next
+          print
+        }
+      '
+  )"
+fi
+
+if [ -z "$matches" ]; then
+  echo "$ME: no GPL, AGPL or LGPL notice in tracked files"
+  exit 0
+fi
 
 {
   echo "$ME: GPL, AGPL or LGPL notice text in tracked files:"
@@ -82,7 +136,10 @@ esac
 iapyx is MIT-licensed and written from scratch (CONTRIBUTING.md, "The one
 hard rule"). Remove the notice, or the file. A file that may name the
 licences without being under them belongs in EXEMPT_FILES in this script,
-with a reason a reviewer can check.
+with a reason a reviewer can check. A specification's header names its
+source's licence on the Licence: field of the block it opens with; that
+field alone is exempt, and a header line listed here does not follow
+docs/specs/README.md.
 EOF
 } >&2
 exit 1

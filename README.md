@@ -60,7 +60,8 @@ version and reproducing command, under the protocol in
 4. **Kernel.** Four-state values, the stratified event queue, a compiled
    intermediate representation.
 5. **cocotb compatibility** through VPI.
-6. **Gate-level and SDF.**
+6. **Gate-level and SDF**, from the semantics in
+   [`docs/gate-level.md`](docs/gate-level.md).
 7. **Batched regressions.**
 8. **GPU study** for gate-level and batched runs: measure, then build if
    justified.
@@ -70,7 +71,9 @@ version and reproducing command, under the protocol in
 Icarus Verilog and Verilator are the oracles. Every feature lands with
 differential tests against them and with the relevant conformance tests.
 Where the two references disagree, the standard decides and the
-disagreement is recorded.
+disagreement is recorded. The reference versions are pinned in
+[`tools/oracle/pins.toml`](tools/oracle/pins.toml), and [`tools/oracle`](tools/oracle/README.md)
+builds and verifies them for local runs and CI.
 
 ## Documentation
 

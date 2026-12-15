@@ -105,7 +105,10 @@ repository root. Their tests are in `scripts/tests/`, and
   (`.loom`, `.claude`, `.codex`, `.agents`) and the exempt files are lists in
   the script, each entry with its reason. Add an entry only with a reason a
   reviewer can check. A file is exempt because it names a licence, never
-  because it carries one.
+  because it carries one. One line is exempt in place rather than by file:
+  the `Licence:` field of a specification's header block under `docs/specs/`
+  names the licence of the copyleft source it was read from. The rest of the
+  specification, header block included, is scanned.
 - `scripts/check-spec-route.sh` fails a pull request that touches
   `docs/specs/` and anything outside it other than `docs/sources.md`, which
   is step 2 of the spec route above. Such a pull request is split, not

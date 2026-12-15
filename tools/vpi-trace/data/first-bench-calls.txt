@@ -1,0 +1,39 @@
+# Call kinds of the first bench (tools/vpi-trace/first-bench), traced with tools/vpi-trace/trace.sh
+# on 2026-12-15: Linux x86_64, cocotb 2.1.0 (PyPI wheel), Icarus Verilog 13.0 (stable) and Verilator 5.050.
+# Format: <count under Icarus>  <count under Verilator>  <routine> <argument constants...> (-: never called);
+# an `objtype <type>` line counts the object types the simulator reported through vpi_get(vpiType).
+# Checked against docs/vpi.md by iapyx/tests/vpi_doc.rs: the union of the kinds is the tier-0 checklist.
+     2      2  objtype vpiModule
+     9      -  objtype vpiNet
+     2      -  objtype vpiPackage
+     3     12  objtype vpiReg
+    17     17  vpi_register_cb cbAfterDelay vpiSimTime none null
+     1      1  vpi_register_cb cbEndOfSimulation vpiSimTime none null
+     1      1  vpi_register_cb cbReadOnlySynch vpiSimTime none null
+    19      -  vpi_register_cb cbReadWriteSynch vpiSimTime none null
+     1      1  vpi_register_cb cbStartOfSimulation vpiSimTime none null
+     5      5  vpi_register_cb cbValueChange vpiSuppressTime vpiIntVal h
+     6     23  vpi_remove_cb
+     1      1  vpi_iterate vpiInstance
+     1      1  vpi_iterate vpiModule
+     1      -  vpi_iterate vpiParameter
+     2      2  vpi_iterate vpiRange
+     5      6  vpi_scan
+     -      2  vpi_free_object
+     2      2  vpi_handle vpiLeftRange
+     2      2  vpi_handle vpiRightRange
+     4      4  vpi_handle_by_name full hierarchical name, scope NULL
+     8      8  vpi_get vpiSize
+     1      1  vpi_get vpiTimePrecision
+    16     14  vpi_get vpiType
+     8      8  vpi_get vpiVector
+     2      1  vpi_get_str vpiFullName
+     2      -  vpi_get_str vpiName
+     5      4  vpi_get_str vpiType
+    12     12  vpi_get_value format=vpiBinStrVal
+     4      4  vpi_get_value format=vpiIntVal
+    17      2  vpi_put_value format=vpiBinStrVal flags=vpiInertialDelay
+     5     20  vpi_put_value format=vpiIntVal flags=vpiInertialDelay
+    10     10  vpi_get_time time=vpiSimTime
+     1      1  vpi_get_vlog_info
+     1      1  vpi_control vpiFinish vpiDiagTimeLoc
