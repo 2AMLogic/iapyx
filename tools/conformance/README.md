@@ -176,6 +176,24 @@ Each records the suite revision, the simulator's version text, the command
 and the day it ran. `tests/test_baselines.py` fails when a baseline names
 another revision than `suite.toml`, so moving the pin regenerates both.
 
+### The preprocessor's tests
+
+The tests tagged `preprocessing` need no simulation: one passes when the
+simulator accepts it and, for a test that `:should_fail_because:` declares
+illegal, when it rejects it. `iapyx-preproc` runs that selection with its
+preprocessed text written to a file, never to stdout, where the runner would
+read the `:assert:` strings of the source as assertions:
+
+```sh
+cargo build -p iapyx-preproc
+tools/conformance/conformance run --type preprocessing --name iapyx-preproc --strict \
+    --run "target/debug/iapyx-preproc -o {work}/pp.v -I{include} -D{defines} {file}"
+```
+
+At the pinned revision all 100 pass; the `pinned-oracles` CI job runs this
+after fetching the suite. The same selection through `iverilog -E` and
+`verilator -E` passes 98 and 96.
+
 ## Moving the pin
 
 1. Pick the commit and download its archive:

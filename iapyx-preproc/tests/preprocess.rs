@@ -1,0 +1,661 @@
+//! What the preprocessor does with each directive, and where it says every
+//! byte of the result came from.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use iapyx_preproc::diagnostic::Severity;
+use iapyx_preproc::{preprocess_with, Loader, Options, Preprocessed};
+
+/// Sources held in memory, so a test needs no files on disk.
+#[derive(Default)]
+struct Memory(BTreeMap<String, String>);
+
+impl Memory {
+    fn new(sources: &[(&str, &str)]) -> Self {
+        Memory(
+            sources
+                .iter()
+                .map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
+                .collect(),
+        )
+    }
+
+    fn run(&self, options: Options, files: &[&str]) -> Preprocessed {
+        let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+        preprocess_with(self, &files, &options)
+    }
+
+    fn one(&self, text: &str) -> Preprocessed {
+        Memory::new(&[("top.v", text)]).run(Options::default(), &["top.v"])
+    }
+
+    fn errors(&self, text: &str) -> Vec<String> {
+        self.one(text)
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .map(ToString::to_string)
+            .collect()
+    }
+}
+
+impl Loader for Memory {
+    fn load(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.0
+            .get(path.to_string_lossy().as_ref())
+            .map(|text| text.as_bytes().to_vec())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.display().to_string()))
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.0.contains_key(path.to_string_lossy().as_ref())
+    }
+}
+
+/// The output with the blank lines a directive leaves removed, to compare
+/// with what a reader expects to see.
+fn squeezed(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(str::trim_start)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn sources(sources: &[(&str, &str)], options: Options, files: &[&str]) -> Preprocessed {
+    Memory::new(sources).run(options, files)
+}
+
+#[test]
+fn macros_expand_with_arguments_and_defaults() {
+    let out = sources(
+        &[(
+            "top.v",
+            concat!(
+                "`define FOUR 5\n",
+                "`define GREET(name, punct = \"!\") $display(\"hi\", name, punct);\n",
+                "`define TWICE(x) x x\n",
+                "module m;\n",
+                "`GREET(ann)\n",
+                "`GREET(ann, \"?\")\n",
+                "wire [`TWICE(7):0] w;\n",
+                "endmodule\n",
+            ),
+        )],
+        Options::default(),
+        &["top.v"],
+    );
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(
+        squeezed(&out.text),
+        "module m;\n$display(\"hi\", ann, \"!\");\n$display(\"hi\", ann, \"?\");\nwire [7 7:0] w;\nendmodule"
+    );
+    assert_eq!(out.macros, ["FOUR", "GREET", "TWICE"]);
+}
+
+#[test]
+fn an_omitted_or_empty_actual_argument_takes_its_default() {
+    let text = concat!(
+        "`define M(a = 5, b = \"B\", c = \"C\") [a][b][c]\n",
+        "wire `M(, 2, 3) x;\n",
+        "wire `M(1, , 3) y;\n",
+        "wire `M(1, 2) z;\n",
+        "wire `M(1) q;\n",
+    );
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(
+        squeezed(&out.text),
+        "wire [5][2][3] x;\nwire [1][\"B\"][3] y;\nwire [1][2][\"C\"] z;\nwire [1][\"B\"][\"C\"] q;"
+    );
+    let missing = Memory::default().one("`define N(a = 5, b) [a][b]\nwire `N(1) w;\n");
+    assert!(missing.has_errors());
+    assert!(missing
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("too few arguments")));
+    assert_eq!(squeezed(&missing.text), "wire  w;");
+}
+
+#[test]
+fn an_argument_count_that_does_not_match_is_an_error() {
+    let memory = Memory::default();
+    assert!(memory
+        .errors("`define D(x,y) x\n`D(1)\n")
+        .iter()
+        .any(|e| e.contains("too few arguments")));
+    assert!(memory
+        .errors("`define D(x,y) x\n`D(1,2,3)\n")
+        .iter()
+        .any(|e| e.contains("takes 2 arguments, not 3")));
+    assert!(memory
+        .errors("`define D(x = 1) x\n`D\n")
+        .iter()
+        .any(|e| e.contains("must be followed by")));
+    assert!(memory
+        .errors("`NOPE\n")
+        .iter()
+        .any(|e| e.contains("`NOPE` is not defined")));
+}
+
+#[test]
+fn macro_strings_pasting_and_nesting() {
+    let text = concat!(
+        "`define msg(x,y) `\"x: `\\`\"y`\\`\"`\"\n",
+        "`define append(f) f``_master\n",
+        "`define ONE 1\n",
+        "`define CAT(a,b) a``b\n",
+        "`define STR(x) `\"x`\"\n",
+        "`define LO `\"`ONE, world`\"\n",
+        "`define SELF SELF\n",
+        "module m;\n",
+        "initial $display(`msg(left side,right side), `append(clock), `CAT(`ONE,2), `STR(`ONE));\n",
+        "initial $display(`LO, `SELF, \"`ONE inside a string\");\n",
+        "endmodule\n",
+    );
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(
+        squeezed(&out.text),
+        concat!(
+            "module m;\n",
+            "initial $display(\"left side: \\\"right side\\\"\", clock_master, 12, \"1\");\n",
+            "initial $display(\"1, world\", SELF, \"`ONE inside a string\");\n",
+            "endmodule"
+        )
+    );
+}
+
+#[test]
+fn a_formal_argument_is_substituted_only_as_a_whole_word() {
+    let text = concat!(
+        "`define H(x) \"Hello, x\" + xx + x1 + x\n",
+        "wire `H(world);\n",
+    );
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    assert_eq!(squeezed(&out.text), "wire \"Hello, x\" + xx + x1 + world;");
+}
+
+#[test]
+fn a_use_that_spans_lines_keeps_the_line_numbers_that_follow() {
+    let text = "`define D(a,b) [a][b]\nwire `D(1,\n2) x; // line 3\nwire y; // line 4\n";
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    let lines: Vec<&str> = out.text.lines().collect();
+    assert_eq!(lines.len(), 4, "{:?}", lines);
+    assert!(lines[2].contains("[1][2] x;"), "{:?}", lines);
+    assert!(lines[3].contains("wire y; // line 4"), "{:?}", lines);
+}
+
+#[test]
+fn line_comments_are_dropped_from_macro_text_and_block_comments_become_spaces() {
+    let text = concat!(
+        "`define A 1 // not part of the text\n",
+        "`define B 2 /* a\n   block\n   comment */ 3\n",
+        "wire `A, `B;\n",
+    );
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let lines: Vec<&str> = out.text.lines().collect();
+    assert_eq!(lines.len(), 5);
+    assert!(lines[4].contains("wire 1, 2   3;"), "{:?}", lines[4]);
+}
+
+#[test]
+fn a_macro_defined_with_a_directive_name_or_a_split_string_is_rejected() {
+    let memory = Memory::default();
+    assert!(memory
+        .errors("`define define \"illegal\"\n")
+        .iter()
+        .any(|e| e.contains("compiler directive")));
+    assert!(memory
+        .errors("`define first_half \"start of string\nwire w;\n")
+        .iter()
+        .any(|e| e.contains("same line")));
+}
+
+#[test]
+fn macros_may_expand_to_directives_and_undefineall_clears_them() {
+    let text = concat!(
+        "`define DO_IT `define INNER 42\n",
+        "`define DO_INC `include \"inc.vh\"\n",
+        "module m;\n",
+        "`DO_IT\n",
+        "`DO_INC\n",
+        "initial $display(`INNER, `FROM_INC);\n",
+        "`undef INNER\n",
+        "`undefineall\n",
+        "initial $display(`INNER);\n",
+        "endmodule\n",
+    );
+    let out = sources(
+        &[("top.v", text), ("inc.vh", "`define FROM_INC 7\n")],
+        Options::default(),
+        &["top.v"],
+    );
+    assert_eq!(
+        squeezed(&out.text),
+        "module m;\ninitial $display(42, 7);\ninitial $display();\nendmodule"
+    );
+    assert_eq!(out.macros, Vec::<String>::new());
+    assert!(out
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("`INNER` is not defined")));
+}
+
+#[test]
+fn conditionals_keep_one_branch_and_track_nesting_through_skipped_text() {
+    let text = concat!(
+        "`define FEATURE\n",
+        "module m;\n",
+        "`ifdef MISSING\n",
+        "/* a comment with `else inside */\n",
+        "wire dropped;\n",
+        "`elsif OTHER == 0 && !FEATURE_D\n",
+        "wire kept1; // kept: OTHER is undefined, so 0\n",
+        "`else\n",
+        "wire dropped2;\n",
+        "`endif\n",
+        "`ifndef FEATURE\n",
+        "wire s = \"`else\";\n",
+        "wire dropped3;\n",
+        "`else\n",
+        "wire kept2;\n",
+        "`endif\n",
+        "wire a `ifdef FEATURE , b `endif ;\n",
+        "`ifdef A\n",
+        "`ifdef B\n",
+        "wire deep;\n",
+        "`endif\n",
+        "wire dropped4;\n",
+        "`endif\n",
+        "endmodule\n",
+    );
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let lines: Vec<&str> = out.text.lines().collect();
+    let kept: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.contains("wire") || line.contains(", b"))
+        .map(|(index, _)| index + 1)
+        .collect();
+    assert_eq!(kept, [7, 15, 17]);
+    assert!(lines[6].trim().starts_with("wire kept1;"), "{:?}", lines[6]);
+    assert!(
+        lines[16].starts_with("wire a  , b") && lines[16].ends_with(";"),
+        "{:?}",
+        lines[16]
+    );
+}
+
+#[test]
+fn an_unterminated_ifdef_warns_and_a_stray_endif_is_an_error() {
+    let memory = Memory::default();
+    let out = memory.one("`ifdef A\nwire w;\n");
+    assert!(!out.has_errors());
+    assert!(out
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("no `endif`")));
+    assert_eq!(out.text, "\n\n");
+    assert!(memory
+        .errors("`endif\n")
+        .iter()
+        .any(|e| e.contains("without a matching")));
+    assert!(memory
+        .errors("`ifdef A\n`else\n`else\n`endif\n")
+        .iter()
+        .any(|e| e.contains("after `else`")));
+    assert!(memory
+        .errors("`ifdef A\n`elsif 1 +\n`endif\n")
+        .iter()
+        .any(|e| e.contains("`elsif`")));
+    assert!(memory
+        .errors("`ifdef A\n`elsif (1\n`endif\n")
+        .iter()
+        .any(|e| e.contains("`elsif`")));
+}
+
+#[test]
+fn elsif_takes_a_constant_expression_with_macros_expanded() {
+    let text = concat!(
+        "`define W 8\n",
+        "`ifdef MISSING\n",
+        "`elsif `W > 4 && 8'h1F == 31 && \"a\" == \"a\"\n",
+        "wire taken;\n",
+        "`endif\n",
+        "`ifdef MISSING\n",
+        "`elsif W\n",
+        "wire a_bare_name_is_true_when_defined;\n",
+        "`endif\n",
+        "`ifdef MISSING\n",
+        "`elsif OTHER\n",
+        "wire dropped;\n",
+        "`elsif 2 + 2\n",
+        "wire number;\n",
+        "`endif\n",
+    );
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(
+        squeezed(&out.text),
+        "wire taken;\nwire a_bare_name_is_true_when_defined;\nwire number;"
+    );
+    let bad = Memory::default().one("`ifdef A\n`elsif 1 / 0\n`endif\n");
+    assert!(bad.has_errors());
+    assert!(bad.diagnostics[0].message.contains("division by zero"));
+}
+
+#[test]
+fn includes_are_inlined_and_found_by_the_search_order() {
+    let text = concat!(
+        "`include \"sub/a.vh\"\n",
+        "`include <b.vh>\n",
+        "`define DIR(name) `\"name`\"\n",
+        "`include `DIR(c.vh)\n",
+        "`include \"sub/a.vh\" // a comment after is fine\n",
+        "initial $display(`A, `B, `C);\n",
+    );
+    let options = Options {
+        include_paths: vec![PathBuf::from("lib")],
+        ..Options::default()
+    };
+    let out = sources(
+        &[
+            ("top.v", text),
+            ("sub/a.vh", "`define A 1\nwire a_wire;\n"),
+            ("lib/b.vh", "`define B 2\n"),
+            ("c.vh", "`define C 3\n"),
+        ],
+        options,
+        &["top.v"],
+    );
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(
+        squeezed(&out.text),
+        "wire a_wire;\nwire a_wire;\ninitial $display(1, 2, 3);"
+    );
+    let missing = sources(
+        &[("top.v", "`include \"nowhere.vh\"\n")],
+        Options::default(),
+        &["top.v"],
+    );
+    assert!(missing.has_errors());
+    assert!(missing.diagnostics[0]
+        .message
+        .contains("cannot find the include file"));
+}
+
+#[test]
+fn a_line_directive_renames_what_follows_and_the_built_in_macros_follow_it() {
+    let text = concat!(
+        "initial $display(`__LINE__, `__FILE__);\n",
+        "`line 100 \"other.v\" 0\n",
+        "initial $display(`__LINE__, `__FILE__); // reports other.v:100\n",
+        "initial $display(`__LINE__);\n",
+    );
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    assert_eq!(
+        squeezed(&out.text),
+        "initial $display(1, \"top.v\");\ninitial $display(100, \"other.v\"); // reports other.v:100\ninitial $display(101);"
+    );
+    let error = Memory::new(&[("top.v", "`line 100 \"other.v\" 0\nwire x = `NOPE;\n")])
+        .one("`line 100 \"other.v\" 0\nwire x = `NOPE;\n");
+    assert!(
+        error.diagnostics[0].primary.name == "other.v" && error.diagnostics[0].primary.line == 100
+    );
+    assert_eq!(
+        error.diagnostics[0].to_string().lines().next(),
+        Some("other.v:100:10: error: text macro `NOPE` is not defined")
+    );
+}
+
+#[test]
+fn line_directives_are_checked() {
+    let memory = Memory::default();
+    for bad in [
+        "`line 1 \"f\" 3\n",
+        "`line 1 f 2\n",
+        "`line -12 \"f\" 0\n",
+        "`line 1 \"f\"\n",
+        "`line 1\n",
+        "`line 1 \"f\" 0 extra\n",
+    ] {
+        assert!(memory.one(bad).has_errors(), "{bad}");
+    }
+    assert!(!memory.one("`line 1 \"f\" 0\n").has_errors());
+}
+
+#[test]
+fn directives_for_later_stages_pass_through_unchanged_and_are_checked() {
+    let text = concat!(
+        "`timescale 10 ns / 100 ps\n",
+        "`default_nettype none\n",
+        "`celldefine\n",
+        "`unconnected_drive pull1\n",
+        "`nounconnected_drive\n",
+        "`pragma foo a = 7, \"b\", (c, d)\n",
+        "`begin_keywords \"1364-2005\"\n",
+        "`end_keywords\n",
+        "`resetall\n",
+        "`default_decay_time infinite\n",
+        "`default_trireg_strength 36\n",
+        "module m;\n",
+        "endmodule\n",
+    );
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(out.text, text);
+    let memory = Memory::default();
+    for bad in [
+        "`timescale 9 ns / 1 ps\n",
+        "`timescale 1 ns / 10 ns\n",
+        "`default_nettype bogus\n",
+        "`unconnected_drive pull2\n",
+        "`nounconnected_drive pull0\n",
+        "`pragma\n",
+        "`begin_keywords 1364-2005\n",
+        "`resetall\nmodule m;\n`resetall\nendmodule\n",
+        "`default_trireg_strength many\n",
+    ] {
+        assert!(memory.one(bad).has_errors(), "{bad}");
+    }
+    assert!(!memory.one("module m; endmodule\n`resetall\n").has_errors());
+    assert!(!memory.one("`begin_keywords \"1800-2050\"\n").has_errors());
+}
+
+#[test]
+fn files_on_the_command_line_share_one_macro_table() {
+    let out = sources(
+        &[
+            ("a.v", "`define SHARED 1\n"),
+            ("b.v", "wire [`SHARED] w;\n"),
+        ],
+        Options::default(),
+        &["a.v", "b.v"],
+    );
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(squeezed(&out.text), "wire [1] w;");
+    let defines = Options {
+        defines: vec![
+            ("WIDTH".to_owned(), "8".to_owned()),
+            ("FLAG".to_owned(), String::new()),
+        ],
+        ..Options::default()
+    };
+    let out = Memory::new(&[(
+        "top.v",
+        "wire [`WIDTH-1:0] w;\n`ifdef FLAG\nwire f;\n`endif\n",
+    )])
+    .run(defines, &["top.v"]);
+    assert_eq!(squeezed(&out.text), "wire [8-1:0] w;\nwire f;");
+}
+
+#[test]
+fn every_output_byte_maps_to_a_file_position_through_the_expansion() {
+    let text = concat!("`define PAIR(a,b) [a..b]\n", "wire `PAIR(3,\n4) x;\n",);
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    assert!(out.map.check().is_ok());
+    assert_eq!(out.map.origin(0).map(|o| o.expansion), Some(None));
+    let wire = out.text.find("wire").unwrap();
+    let position = out.map.position(wire).unwrap();
+    assert_eq!(position.to_string(), "top.v:2:1");
+    let bracket = out.text.find('[').unwrap();
+    let origin = out.map.origin(bracket).unwrap();
+    assert!(origin.expansion.is_some());
+    let definition = out.map.position_at(origin);
+    assert_eq!(definition.to_string(), "top.v:1:19");
+    let three = out.text.find('3').unwrap();
+    let argument = out.map.position(three).unwrap();
+    assert_eq!(argument.to_string(), "top.v:2:12");
+    assert_eq!(
+        argument.span.start,
+        out.map.origin(three).unwrap().span.start
+    );
+    let expansion = out.map.expansion(origin.expansion.unwrap());
+    assert_eq!(expansion.name, "PAIR");
+    let use_site = out.map.sources().origin_position(expansion.use_site);
+    assert_eq!(use_site.to_string(), "top.v:2:6");
+    assert_eq!(
+        out.map.sources().position(expansion.definition).to_string(),
+        "top.v:1:9"
+    );
+}
+
+#[test]
+fn a_diagnostic_inside_an_expansion_names_the_use_and_the_definition() {
+    let text = concat!(
+        "`define BROKEN(x) `\"never closed: x\n",
+        "`define WRAPPER(x) `BROKEN(x)\n",
+        "module m;\n",
+        "initial `WRAPPER(1);\n",
+        "endmodule\n",
+    );
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    let rendered: Vec<String> = out.diagnostics.iter().map(ToString::to_string).collect();
+    assert_eq!(rendered.len(), 1, "{rendered:#?}");
+    let lines: Vec<&str> = rendered[0].lines().collect();
+    assert_eq!(
+        lines[0],
+        "top.v:1:19: error: a macro string that starts with `\" is never closed"
+    );
+    assert_eq!(
+        lines[1],
+        "top.v:2:20: note: in this expansion of macro `BROKEN'"
+    );
+    assert_eq!(lines[2], "top.v:1:9: note: macro `BROKEN' defined here");
+    assert_eq!(
+        lines[3],
+        "top.v:4:9: note: in this expansion of macro `WRAPPER'"
+    );
+    assert_eq!(lines[4], "top.v:2:9: note: macro `WRAPPER' defined here");
+
+    let nested = concat!(
+        "`define INNER `NOPE\n",
+        "`define OUTER `INNER\n",
+        "`define TOP `OUTER\n",
+        "`TOP\n",
+    );
+    let out = Memory::new(&[("top.v", nested)]).one(nested);
+    assert_eq!(
+        out.diagnostics[0].to_string(),
+        concat!(
+            "top.v:1:15: error: text macro `NOPE` is not defined\n",
+            "top.v:2:15: note: in this expansion of macro `INNER'\n",
+            "top.v:1:9: note: macro `INNER' defined here\n",
+            "top.v:3:13: note: in this expansion of macro `OUTER'\n",
+            "top.v:2:9: note: macro `OUTER' defined here\n",
+            "top.v:4:1: note: in this expansion of macro `TOP'\n",
+            "top.v:3:9: note: macro `TOP' defined here"
+        )
+    );
+}
+
+#[test]
+fn a_parser_error_at_an_output_offset_is_reported_through_the_map() {
+    let text = "`define BAD )\nmodule m;\nwire w = `BAD ;\nendmodule\n";
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    let offset = out.text.find(')').unwrap();
+    let diagnostic = out
+        .map
+        .diagnostic(Severity::Error, offset, "syntax error")
+        .unwrap();
+    assert_eq!(
+        diagnostic.to_string(),
+        "top.v:1:13: error: syntax error\ntop.v:3:10: note: in this expansion of macro `BAD'\ntop.v:1:9: note: macro `BAD' defined here"
+    );
+}
+
+#[test]
+fn a_macro_is_not_expanded_inside_its_own_expansion_and_nesting_is_bounded() {
+    let memory = Memory::default();
+    let self_reference = memory.one("`define SELF SELF\n`define G(x) `G(x)\nwire `SELF, `G(1);\n");
+    assert!(
+        !self_reference.has_errors(),
+        "{:?}",
+        self_reference.diagnostics
+    );
+    assert_eq!(squeezed(&self_reference.text), "wire SELF, G(1);");
+    let mutual = memory.one("`define A B\n`define B A\nwire `A, `B;\n");
+    assert!(!mutual.has_errors(), "{:?}", mutual.diagnostics);
+    let mut chain = String::new();
+    for index in 0..600 {
+        chain.push_str(&format!("`define M{index} `M{}\n", index + 1));
+    }
+    chain.push_str("`define M600 end\nwire `M0;\n");
+    let deep = memory.one(&chain);
+    assert!(deep.has_errors());
+    assert!(deep
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("nested too deeply")));
+    let options = Options {
+        max_output: 64,
+        ..Options::default()
+    };
+    let huge = Memory::new(&[(
+        "top.v",
+        "`define BIG aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nwire `BIG;\n",
+    )])
+    .run(options, &["top.v"]);
+    assert!(huge
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("grew past the limit")));
+    assert!(huge.text.len() <= 64);
+}
+
+#[test]
+fn comments_strings_and_unicode_pass_through_untouched() {
+    let text = "/* c */ module m /* `NOPE \" */ ; // `NOPE\ninitial $display(\"`NOPE /* \\\" */\");\nwire π;\nendmodule\n";
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(out.text, text);
+    assert!(out.map.check().is_ok());
+    let pi = out.text.find("π").unwrap();
+    assert_eq!(out.map.position(pi).unwrap().column, 6);
+}
+
+#[test]
+fn source_that_is_not_utf8_is_reported() {
+    struct Bytes;
+    impl Loader for Bytes {
+        fn load(&self, path: &Path) -> io::Result<Vec<u8>> {
+            Ok(if path.ends_with("bad.v") {
+                vec![b'w', 0xff]
+            } else {
+                b"ok".to_vec()
+            })
+        }
+    }
+    let files = vec![PathBuf::from("good.v"), PathBuf::from("bad.v")];
+    let out = preprocess_with(&Bytes, &files, &Options::default());
+    assert_eq!(out.text, "ok\n");
+    assert!(out
+        .diagnostics
+        .iter()
+        .any(|d| d.message.contains("not UTF-8")));
+}
