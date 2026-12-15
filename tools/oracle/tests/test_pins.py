@@ -18,6 +18,9 @@ REGISTER_HEADER = (
 )
 NONE = "—"
 INSTALLED = (".loom/", ".agents/", ".claude/", ".codex/")
+# A specification records the revision of the source it was read from, not a
+# run of the pinned binaries, so it may name any version.
+SPEC_DOCS = "docs/specs/"
 # A simulator's name and the version a run of it reported, as a document
 # names them: `Verilator 5.054`, `Icarus Verilog version 13.0 (stable)`,
 # `iverilog v13_0`. A name maps to the section of pins.toml that pins it.
@@ -77,19 +80,26 @@ def scan_files():
             yield REPO / name
 
 
-def recorded_documents():
-    """The register and every README the repository tracks, outside the
-    installed Loom directories, each by its path from the repository root."""
-    listed = subprocess.run(
-        ["git", "ls-files", "-z", "--", REGISTER, "*README.md"],
-        cwd=str(REPO),
-        check=True,
-        capture_output=True,
-    ).stdout
+def recorded_documents(tracked=None):
+    """The documents that record oracle runs and so are read for a version
+    other than the pin: the register, every README, and every document under
+    `docs/` outside `docs/specs/`, each tracked by the repository and outside
+    the installed Loom directories, by its path from the repository root.
+    `tracked` is what `git ls-files` lists; a test may pass its own."""
+    if tracked is None:
+        listed = subprocess.run(
+            ["git", "ls-files", "-z", "--", REGISTER, "*README.md", "docs/*.md"],
+            cwd=str(REPO),
+            check=True,
+            capture_output=True,
+        ).stdout
+        tracked = listed.decode("utf-8").split("\0")
     return [
         path
-        for path in listed.decode("utf-8").split("\0")
-        if path and not path.startswith(INSTALLED)
+        for path in tracked
+        if path
+        and not path.startswith(INSTALLED)
+        and not path.startswith(SPEC_DOCS)
     ]
 
 
@@ -146,6 +156,15 @@ def version_problems(relative, text, pins):
                     f"{relative}:{number}: names a run of {name} {version};"
                     f" pins.toml pins {tool} {pins[tool]['version']}"
                 )
+    return problems
+
+
+def recorded_problems(documents, text_of, pins):
+    """Where the documents, read through `text_of`, name a run of a
+    simulator at a version other than its pin."""
+    problems = []
+    for relative in documents:
+        problems.extend(version_problems(relative, text_of(relative), pins))
     return problems
 
 
@@ -357,17 +376,49 @@ class RecordedVersionTest(unittest.TestCase):
             [f"{REGISTER}: no table with the header {list(REGISTER_HEADER)}"],
         )
 
-    def test_the_register_and_every_readme_name_the_pinned_versions(self):
+    def test_a_document_under_docs_is_read_and_a_specification_is_not(self):
+        self.assertEqual(
+            recorded_documents(
+                [
+                    "README.md",
+                    "iapyx-value/README.md",
+                    "docs/sources.md",
+                    "docs/vpi.md",
+                    "docs/specs/README.md",
+                    "docs/specs/scheduling.md",
+                    ".loom/README.md",
+                    "",
+                ]
+            ),
+            ["README.md", "iapyx-value/README.md", "docs/sources.md", "docs/vpi.md"],
+        )
+        texts = {
+            "docs/vpi.md": "Verilator 5.050 returns the iterator.\n",
+            "docs/specs/scheduling.md": "Verilator 5.050 does not accept it.\n",
+        }
+        self.assertEqual(
+            recorded_problems(
+                recorded_documents(list(texts)), texts.__getitem__, self.PINS
+            ),
+            [
+                "docs/vpi.md:1: names a run of Verilator 5.050;"
+                " pins.toml pins verilator 5.054"
+            ],
+        )
+
+    def test_the_register_every_readme_and_every_doc_name_the_pinned_versions(self):
         pins = load_oracle().load_pins(
             (ORACLE_DIR / "pins.toml").read_text(encoding="utf-8")
         )
         documents = recorded_documents()
         self.assertIn(REGISTER, documents)
         self.assertIn("README.md", documents)
+        self.assertIn("docs/vpi.md", documents)
         self.assertNotIn(".loom/README.md", documents)
-        problems = []
-        for relative in documents:
-            problems.extend(
-                version_problems(relative, pinned_text(REPO / relative), pins)
-            )
-        self.assertEqual(problems, [])
+        self.assertNotIn("docs/specs/scheduling.md", documents)
+        self.assertEqual(
+            recorded_problems(
+                documents, lambda relative: pinned_text(REPO / relative), pins
+            ),
+            [],
+        )

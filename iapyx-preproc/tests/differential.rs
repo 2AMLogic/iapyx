@@ -12,7 +12,8 @@
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
-//! missing simulator fail the test there.
+//! missing simulator fail the test there, and the version each simulator
+//! reports must equal the one `tools/oracle/pins.toml` pins.
 
 use std::env;
 use std::fs;
@@ -178,6 +179,14 @@ const PROGRAMS: &[&str] = &[
         "`define FOO(x,y) (x + y)\n",
         "module m; assign w = `FOO(1,2); endmodule\n",
     ),
+    concat!(
+        "`define FOO bar\n",
+        "module top; wire \\x`FOO y; endmodule\n",
+    ),
+    concat!(
+        "`define M(a) \\a[0] = 1;\n",
+        "module top; wire z; initial `M(z); endmodule\n",
+    ),
     concat!("`timescale 1ns/1ps /* a\n", "b */ module m; endmodule\n",),
     concat!(
         "`include \"inc.vh\" /* a\n",
@@ -236,7 +245,13 @@ const DISAGREEMENTS: &[(usize, &str, &str)] = &[
          written",
     ),
     (
-        19,
+        13,
+        "verilator",
+        "Verilator keeps a macro use inside an escaped identifier as written; Icarus Verilog
+         and iapyx expand it there",
+    ),
+    (
+        21,
         "iverilog",
         "A block comment that runs over several lines inside a `define (IEEE 1364-2005
          §19.3.1): Icarus Verilog ends the macro text at the comment's first line, Verilator
@@ -260,6 +275,68 @@ fn simulator(name: &str) -> Option<(PathBuf, String)> {
         .unwrap_or_default()
         .to_owned();
     Some((PathBuf::from(name), version))
+}
+
+/// The version `tools/oracle/pins.toml` pins for a simulator: the quoted
+/// `version` of its section, read as `tools/oracle/oracle` reads the file.
+fn pinned_version(name: &str) -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/oracle/pins.toml");
+    let text = fs::read_to_string(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+    let mut section = "";
+    for line in text.lines().map(str::trim) {
+        if let Some(header) = line.strip_prefix('[') {
+            section = header.trim_end_matches(']');
+        } else if section == name {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim() == "version" {
+                    let value = value.trim();
+                    return value
+                        .strip_prefix('"')
+                        .and_then(|quoted| quoted.split('"').next())
+                        .unwrap_or(value)
+                        .to_owned();
+                }
+            }
+        }
+    }
+    panic!("{path} pins no version for {name}")
+}
+
+/// With `IAPYX_REQUIRE_ORACLES` set, fail unless the simulator on `PATH`
+/// reports the version `pins.toml` pins: the same token `tools/oracle/oracle`
+/// compares, so a required run never measures another build. Without the
+/// variable any version runs and its banner is only printed.
+fn require_pin(name: &str) {
+    if env::var_os("IAPYX_REQUIRE_ORACLES").is_none() {
+        return;
+    }
+    let flag = if name == "iverilog" {
+        "-V"
+    } else {
+        "--version"
+    };
+    let label = if name == "iverilog" {
+        "Icarus Verilog version "
+    } else {
+        "Verilator "
+    };
+    let stdout = Command::new(name)
+        .arg(flag)
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    let Some(reported) = stdout
+        .find(label)
+        .and_then(|at| stdout[at + label.len()..].split_whitespace().next())
+    else {
+        panic!("{name} {flag} prints no version banner: {stdout:?}")
+    };
+    let pinned = pinned_version(name);
+    assert_eq!(
+        reported, pinned,
+        "{name} on PATH reports {reported}; tools/oracle/pins.toml pins {pinned}. \
+         Put the pinned wrappers first on PATH (tools/oracle/README.md)"
+    );
 }
 
 /// The tokens of preprocessed text: names, numbers, strings, compiler
@@ -344,7 +421,8 @@ fn compile(name: &str, simulator: &Path, source: &Path, work: &Path) -> Result<(
     let mut command = Command::new(simulator);
     match name {
         "iverilog" => command
-            .args(["-g2012", "-o", "rejected.vvp", "-s", "m"])
+            .args(["-g2012", "-s", "m", "-o"])
+            .arg(work.join("rejected.vvp"))
             .arg("-I")
             .arg(work),
         _ => command
@@ -384,7 +462,10 @@ fn references() -> Vec<(&'static str, PathBuf, String)> {
     ["iverilog", "verilator"]
         .into_iter()
         .filter_map(|name| match simulator(name) {
-            Some((path, version)) => Some((name, path, version)),
+            Some((path, version)) => {
+                require_pin(name);
+                Some((name, path, version))
+            }
             None => {
                 assert!(
                     !required,
