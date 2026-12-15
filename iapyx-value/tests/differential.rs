@@ -11,8 +11,9 @@
 //! test still runs where only one or none is installed. The `pinned-oracles`
 //! CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a missing simulator fail
 //! the test: there the pinned wrappers are on `PATH`, so a skip would hide a
-//! broken job. The simulator versions are printed so a recorded run names
-//! them.
+//! broken job, and the version each simulator reports must equal the one
+//! `tools/oracle/pins.toml` pins. The simulator versions are printed so a
+//! recorded run names them.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -477,10 +478,14 @@ fn find_tool(name: &str) -> Option<PathBuf> {
 
 /// `true` when the reference simulator `name` is on `PATH`; otherwise the
 /// comparisons against it are dropped. With `IAPYX_REQUIRE_ORACLES` set the
-/// test panics instead, since that is where the simulators are guaranteed.
+/// test panics instead, since that is where the simulators are guaranteed,
+/// and the one found must report the pinned version.
 fn have_reference(name: &str, needs: &str) -> bool {
     match find_tool(name) {
-        Some(_) => true,
+        Some(_) => {
+            require_pin(name);
+            true
+        }
         None if env::var_os("IAPYX_REQUIRE_ORACLES").is_some() => {
             panic!("{name} is not on PATH and IAPYX_REQUIRE_ORACLES is set; {needs}")
         }
@@ -503,6 +508,68 @@ fn version(binary: &PathBuf, arg: &str) -> String {
                 .to_string()
         },
     )
+}
+
+/// The version `tools/oracle/pins.toml` pins for a simulator: the quoted
+/// `version` of its section, read as `tools/oracle/oracle` reads the file.
+fn pinned_version(name: &str) -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/oracle/pins.toml");
+    let text = fs::read_to_string(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+    let mut section = "";
+    for line in text.lines().map(str::trim) {
+        if let Some(header) = line.strip_prefix('[') {
+            section = header.trim_end_matches(']');
+        } else if section == name {
+            if let Some((key, value)) = line.split_once('=') {
+                if key.trim() == "version" {
+                    let value = value.trim();
+                    return value
+                        .strip_prefix('"')
+                        .and_then(|quoted| quoted.split('"').next())
+                        .unwrap_or(value)
+                        .to_owned();
+                }
+            }
+        }
+    }
+    panic!("{path} pins no version for {name}")
+}
+
+/// With `IAPYX_REQUIRE_ORACLES` set, fail unless the simulator on `PATH`
+/// reports the version `pins.toml` pins: the same token `tools/oracle/oracle`
+/// compares, so a required run never measures another build. Without the
+/// variable any version runs and its banner is only printed.
+fn require_pin(name: &str) {
+    if env::var_os("IAPYX_REQUIRE_ORACLES").is_none() {
+        return;
+    }
+    let flag = if name == "iverilog" {
+        "-V"
+    } else {
+        "--version"
+    };
+    let label = if name == "iverilog" {
+        "Icarus Verilog version "
+    } else {
+        "Verilator "
+    };
+    let stdout = Command::new(name)
+        .arg(flag)
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    let Some(reported) = stdout
+        .find(label)
+        .and_then(|at| stdout[at + label.len()..].split_whitespace().next())
+    else {
+        panic!("{name} {flag} prints no version banner: {stdout:?}")
+    };
+    let pinned = pinned_version(name);
+    assert_eq!(
+        reported, pinned,
+        "{name} on PATH reports {reported}; tools/oracle/pins.toml pins {pinned}. \
+         Put the pinned wrappers first on PATH (tools/oracle/README.md)"
+    );
 }
 
 struct Scratch(PathBuf);
@@ -882,17 +949,25 @@ fn strength_resolution_matches_icarus_verilog() {
     );
 }
 
-/// Verilator is two-state and models strength only partly. 5.050 accepts a
+/// Verilator is two-state and models strength only partly. 5.054 accepts a
 /// drive strength whose two sides are equal and resolves known values by
 /// strength; it also accepts an unequal pair such as `(strong1, weak0)` when
 /// the values are decided, but rejects it when a driver's value is `x`,
 /// rejects every `highz` strength, and gives `1` where the standard gives `x`
 /// on a tie. This case set is kept to decided pairs with equal sides, and the
 /// ambiguous strengths are checked against Icarus alone.
+///
+/// 5.054 is the version `tools/oracle/pins.toml` pins. A run under
+/// `IAPYX_REQUIRE_ORACLES` fails unless the Verilator on `PATH` reports it;
+/// without the variable the run takes whatever Verilator is there and only
+/// prints its version, so only a required run measures the build described
+/// here.
 #[test]
 fn strength_resolution_matches_verilator() {
-    if find_tool("verilator").is_none() {
-        eprintln!("SKIP: verilator is not on PATH");
+    if !have_reference(
+        "verilator",
+        "the decided strength cases are compared with Verilator",
+    ) {
         return;
     }
     const LEVELS: [Strength; 4] = [

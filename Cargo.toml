@@ -2,10 +2,12 @@
 resolver = "2"
 members = [
     "iapyx",
+    "iapyx-syntax",
     "iapyx-value",
     "iapyx-preproc",
     "tools/preproc-fuzz",
     "tools/timing-census",
+    "tools/result-compare",
 ]
 exclude = [".loom", ".claude", ".codex", ".agents"]
 

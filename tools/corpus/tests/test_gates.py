@@ -16,7 +16,7 @@ from pathlib import Path
 from support import REPO
 
 DESIGNS = REPO / "corpus" / "designs"
-GATES = ("gate-counter", "gate-shift", "gate-johnson")
+GATES = ("gate-counter", "gate-shift", "gate-johnson", "gate-bank")
 CLOCK_PERIOD_PS = 5000
 
 

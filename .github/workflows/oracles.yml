@@ -2,6 +2,7 @@ name: oracles
 
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
   workflow_dispatch:
@@ -61,6 +62,11 @@ jobs:
 
       - name: Run the value library's differential tests against the pinned references
         run: cargo test -p iapyx-value --test differential -- --nocapture
+        env:
+          IAPYX_REQUIRE_ORACLES: "1"
+
+      - name: Run the preprocessor's differential test against the pinned references
+        run: cargo test -p iapyx-preproc --test differential -- --nocapture
         env:
           IAPYX_REQUIRE_ORACLES: "1"
 

@@ -3,9 +3,11 @@
 Open designs with testbenches, pinned. Every feature of iapyx is
 differentially tested against Icarus Verilog and Verilator
 ([README](../README.md#correctness)); this corpus is what they run. It holds
-small cores, peripherals, bus interface modules, cocotb's own examples and
-three gate-level netlists with SDF files, each at a recorded commit with its
-licence, its size and what the two reference simulators do with it.
+small cores, peripherals, bus interface modules, cocotb's own examples, four
+gate-level netlists with SDF files and two seeded designs written for the
+benchmark set ([`docs/benchmarks.md`](../docs/benchmarks.md)), each at a
+recorded commit with its licence, its size and what the two reference
+simulators do with it.
 
 Nothing from the corpus is committed. [`tools/corpus/corpus`](../tools/corpus/corpus)
 fetches every design at its pin into `IAPYX_CORPUS_HOME`
@@ -26,6 +28,7 @@ uv venv venv -p 3.12 && uv pip install --python venv/bin/python -r tools/corpus/
 tools/corpus/corpus run picorv32-ez --python venv/bin/python     # one design, both references
 tools/corpus/corpus run --ci --python venv/bin/python            # the CI subset
 tools/corpus/corpus ci --python venv/bin/python                  # the CI subset, requiring ten under both
+tools/corpus/corpus compare picorv32-ez                          # the two references on one design, compared
 ```
 
 `fetch` needs only the network; `run` and `ci` also need the pinned
@@ -117,10 +120,12 @@ the first measurement already found differences worth a record:
   `axi-dma-wr` has a port named `abort`, a C++ common word
   (`SYMRSVDWORD`). Icarus runs all three.
 
-A difference is not resolved here. The result comparator, the next issue
-of the epic, compares the logs and waveforms the corpus produces, and
-where the references disagree the standard decides, as everywhere else in
-this repository.
+A difference is not resolved here. The result comparator,
+[`tools/result-compare`](../tools/result-compare/README.md), compares
+the logs and waveforms the corpus produces (`tools/corpus/corpus
+compare`), records what it finds in
+[`docs/comparison.md`](../docs/comparison.md), and where the references
+disagree the standard decides, as everywhere else in this repository.
 
 ## Adding a design
 

@@ -1,0 +1,351 @@
+//! Differential parse of the conformance suite against Icarus Verilog in
+//! its Verilog-2005 mode.
+//!
+//! The suite (`tools/conformance/README.md`) carries no Verilog-2005 tag,
+//! so the set is defined by the oracle: every test that Icarus Verilog
+//! accepts with `-g2005` is a Verilog-2005 test the references accept, and
+//! this crate must parse each of them without an error. A file the oracle
+//! parses and refuses later, at elaboration, is valid syntax as far as the
+//! oracle can tell and is required the same way: an unknown module type is
+//! the common case, and a production that occurs only in such files would
+//! otherwise never reach the parser. The oracle's exit status counts the
+//! errors of every stage alike, so the stage is read from its stderr: a
+//! `syntax error` line is the parser's, and the summary of a failed
+//! elaboration, a file with no top-level module or a `sorry` follows a
+//! parse that succeeded. A refusal with neither is a preprocessor failure
+//! or a construct the parser takes and refuses for the generation; such a
+//! file is not required to parse, and those it refuses for its syntax are
+//! parsed only to count the ones this parser takes without a diagnostic.
+//!
+//! Icarus Verilog that is not on `PATH` is reported and skipped, so the
+//! test still runs where none is installed. The `pinned-oracles` CI job
+//! sets `IAPYX_REQUIRE_ORACLES`, which makes a missing simulator fail the
+//! test instead. `IAPYX_CONFORMANCE_IVERILOG` names another binary. The
+//! files of [`MISREAD`] are the exception in the elaboration bucket:
+//! SystemVerilog that the oracle reads as Verilog-2005 and this parser
+//! rejects.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// Files Icarus Verilog reads as Verilog-2005 although they are
+/// SystemVerilog. It reads the constructs of the later language in this
+/// mode and refuses most of them with `requires SystemVerilog`, but a few
+/// pass without a refusal: a declaration of one of its types is read as an
+/// instantiation, `bit [7:0] a;` as an instance of a module type `bit`,
+/// and an assertion as an instance of `assert`. The elaborator then reports
+/// the unknown type, which looks like a valid file that does not elaborate
+/// but is no evidence that the text is Verilog-2005. Each entry is a file
+/// of the suite and the oracle's line that shows the misreading; this
+/// parser rejects every one of them, as the grammar of IEEE 1364-2005
+/// requires.
+const MISREAD: [(&str, &str); 10] = [
+    (
+        "chapter-16/16.2--assert0.sv",
+        "error: Unknown module type: assert",
+    ),
+    (
+        "chapter-16/16.2--assume0.sv",
+        "error: Unknown module type: assume",
+    ),
+    (
+        "chapter-16/16.2--cover0.sv",
+        "error: Unknown module type: cover",
+    ),
+    (
+        "chapter-7/arrays/associative/integral.sv",
+        "error: Unknown module type: int",
+    ),
+    (
+        "chapter-7/arrays/unpacked/equality.sv",
+        "error: Unknown module type: bit",
+    ),
+    (
+        "chapter-7/arrays/unpacked/onebit.sv",
+        "error: Unknown module type: bit",
+    ),
+    (
+        "chapter-7/arrays/unpacked/operations.sv",
+        "error: Unknown module type: bit",
+    ),
+    (
+        "chapter-7/arrays/unpacked/slice-equality.sv",
+        "error: Unknown module type: bit",
+    ),
+    (
+        "chapter-7/arrays/unpacked/slice.sv",
+        "error: Unknown module type: bit",
+    ),
+    (
+        "chapter-7/arrays/unpacked/variable-slice.sv",
+        "error: Unknown module type: bit",
+    ),
+];
+
+/// What Icarus Verilog does with a file in its Verilog-2005 mode.
+enum Outcome {
+    /// Accepted.
+    Parses,
+    /// Refused before elaboration: a `syntax error`, a construct the
+    /// generation refuses, or a preprocessor failure.
+    SyntaxError,
+    /// Parsed without an error, then refused by a later stage.
+    ElaborationFailure,
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crate sits inside the repository")
+        .to_path_buf()
+}
+
+/// Where the pinned suite was unpacked, or `None` when it was not fetched.
+fn suite_dir() -> Option<PathBuf> {
+    let script = repo_root().join("tools/conformance/conformance");
+    let output = Command::new("python3")
+        .arg(&script)
+        .arg("path")
+        .output()
+        .ok()?;
+    let path = String::from_utf8(output.stdout).ok()?;
+    let path = path.trim();
+    (!path.is_empty() && Path::new(path).is_dir()).then(|| PathBuf::from(path))
+}
+
+fn iverilog() -> Option<PathBuf> {
+    let named = env::var_os("IAPYX_CONFORMANCE_IVERILOG").map(PathBuf::from);
+    named.or_else(|| {
+        env::var_os("PATH").and_then(|paths| {
+            env::split_paths(&paths)
+                .map(|dir| dir.join("iverilog"))
+                .find(|binary| binary.is_file())
+        })
+    })
+}
+
+fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect(&path, files);
+        } else if path.extension().is_some_and(|ext| ext == "sv") {
+            files.push(path);
+        }
+    }
+}
+
+/// Runs Icarus Verilog on the file in its Verilog-2005 mode.
+fn run(binary: &Path, tests: &Path, file: &Path) -> std::io::Result<Output> {
+    Command::new(binary)
+        .args(["-g2005", "-o", "/dev/null", "-I", "include"])
+        .arg(file.strip_prefix(tests).unwrap_or(file))
+        .current_dir(tests)
+        .output()
+}
+
+/// What Icarus Verilog does with the file as Verilog-2005. Its exit status
+/// counts the errors of every stage alike, so a refusal is told apart by
+/// its stderr ([`Outcome::refused`]).
+fn accepts(binary: &Path, tests: &Path, file: &Path) -> Outcome {
+    match run(binary, tests, file) {
+        Ok(output) if output.status.success() => Outcome::Parses,
+        Ok(output) => Outcome::refused(&String::from_utf8_lossy(&output.stderr)),
+        Err(_) => Outcome::SyntaxError,
+    }
+}
+
+impl Outcome {
+    /// The outcome of a file the oracle did not accept, read from its
+    /// stderr: a line ending in `syntax error` is the parser's refusal, a
+    /// line of a later stage means the parse succeeded, and anything else
+    /// is a refusal before elaboration.
+    fn refused(stderr: &str) -> Outcome {
+        const LATER: [&str; 4] = [
+            "error(s) during elaboration",
+            "Elaboration failed",
+            "No top level modules",
+            "sorry:",
+        ];
+        if stderr.lines().any(|line| line.ends_with("syntax error")) {
+            return Outcome::SyntaxError;
+        }
+        let later = stderr
+            .lines()
+            .any(|line| LATER.iter().any(|text| line.contains(text)));
+        if later {
+            Outcome::ElaborationFailure
+        } else {
+            Outcome::SyntaxError
+        }
+    }
+}
+
+#[test]
+fn every_verilog_2005_test_of_the_suite_parses() {
+    let Some(suite) = suite_dir() else {
+        eprintln!("skipped: the conformance suite is not fetched");
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let Some(iverilog) = iverilog() else {
+        eprintln!("skipped: Icarus Verilog is not on PATH");
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    let version = Command::new(&iverilog)
+        .arg("-V")
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    let version = version.lines().next().unwrap_or("").to_string();
+    eprintln!("oracle: {version}");
+    let tests = suite.join("tests");
+    let mut files = Vec::new();
+    collect(&tests, &mut files);
+    files.retain(|path| {
+        !path
+            .strip_prefix(&tests)
+            .is_ok_and(|rel| rel.starts_with("uvm") || rel.starts_with("testbenches"))
+    });
+    let mut parsed = Vec::new();
+    let mut syntax = Vec::new();
+    let mut elaborated = Vec::new();
+    for file in &files {
+        match accepts(&iverilog, &tests, file) {
+            Outcome::Parses => parsed.push(file.clone()),
+            Outcome::SyntaxError => syntax.push(file.clone()),
+            Outcome::ElaborationFailure => elaborated.push(file.clone()),
+        }
+    }
+    eprintln!(
+        "{} tests in the suite: {} accepted by Icarus Verilog as Verilog-2005, {} refused for syntax, {} parsed and refused at elaboration",
+        files.len(),
+        parsed.len(),
+        syntax.len(),
+        elaborated.len()
+    );
+    // Every entry of MISREAD still holds: the oracle still reads the file
+    // as Verilog-2005 and reports the line that shows the misreading, and
+    // the parser still rejects it. A moved pin that changes any of the
+    // three is reported here, not left as a stale entry.
+    let mut misread = Vec::new();
+    let mut stale = Vec::new();
+    for (name, line) in MISREAD {
+        let file = tests.join(name);
+        if !elaborated.contains(&file) {
+            stale.push(format!(
+                "{name}: no longer parsed and refused at elaboration"
+            ));
+            continue;
+        }
+        let stderr = run(&iverilog, &tests, &file)
+            .map(|output| String::from_utf8_lossy(&output.stderr).into_owned())
+            .unwrap_or_default();
+        if !stderr.contains(line) {
+            stale.push(format!("{name}: the oracle no longer reports `{line}`"));
+        } else if fs::read_to_string(&file).is_ok_and(|source| iapyx_syntax::parse(&source).is_ok())
+        {
+            stale.push(format!("{name}: no longer rejected by the parser"));
+        } else {
+            misread.push(file);
+        }
+    }
+    assert!(
+        stale.is_empty(),
+        "entries of MISREAD that no longer hold:\n{}",
+        stale.join("\n")
+    );
+    eprintln!(
+        "{} of the files refused at elaboration are SystemVerilog that Icarus Verilog read as Verilog-2005 (MISREAD), which this parser rejects",
+        misread.len()
+    );
+    // A text macro can change the tokens of a file: a `define` body may
+    // open a string that the file closes after the substitution. The
+    // parser's input is preprocessed text (docs/architecture.md), so a
+    // file that uses a text macro and does not parse as written is parsed
+    // again after the oracle's preprocessor (`iverilog -E`), and that
+    // must be clean. Every file must still round-trip as written.
+    let scratch =
+        std::env::temp_dir().join(format!("iapyx-syntax-conformance-{}", std::process::id()));
+    fs::create_dir_all(&scratch).unwrap();
+    let mut failures = Vec::new();
+    let mut preprocessed = 0;
+    let required: Vec<&PathBuf> = parsed
+        .iter()
+        .chain(elaborated.iter().filter(|file| !misread.contains(*file)))
+        .collect();
+    for file in &required {
+        let source = fs::read_to_string(file).unwrap();
+        let parse = iapyx_syntax::parse(&source);
+        if parse.syntax().text() != source {
+            failures.push(format!("{}: the tree does not round-trip", file.display()));
+        }
+        if !parse.is_ok() {
+            let out = scratch.join(file.file_name().unwrap());
+            let status = Command::new(&iverilog)
+                .args(["-g2005", "-E", "-o"])
+                .arg(&out)
+                .arg(file.strip_prefix(&tests).unwrap_or(file))
+                .current_dir(&tests)
+                .output()
+                .map(|output| output.status.success())
+                .unwrap_or(false);
+            let text = fs::read_to_string(&out).unwrap_or_default();
+            let _ = fs::remove_file(&out);
+            let again = iapyx_syntax::parse(&text);
+            let clean = status && again.is_ok();
+            if clean {
+                preprocessed += 1;
+            } else {
+                failures.push(parse.render(&file.display().to_string()));
+            }
+        }
+    }
+    eprintln!("{preprocessed} of them parsed after the oracle's preprocessor");
+    assert!(
+        failures.is_empty(),
+        "{} of {} Verilog-2005 tests did not parse:\n{}",
+        failures.len(),
+        required.len(),
+        failures.join("\n")
+    );
+    // Every file of the suite, parsed or not, round-trips through the tree.
+    let not_round_tripping = files
+        .iter()
+        .filter(|file| {
+            fs::read_to_string(file)
+                .map(|source| iapyx_syntax::parse(&source).syntax().text() != source)
+                .unwrap_or(false)
+        })
+        .count();
+    assert_eq!(
+        not_round_tripping, 0,
+        "files of the suite that do not round-trip"
+    );
+    // A file the oracle refuses for syntax may be SystemVerilog the
+    // generation refuses; the parser must not accept it silently either.
+    // Such a file may still fit the grammar, so only a count is recorded.
+    let silently = syntax
+        .iter()
+        .filter(|file| {
+            fs::read_to_string(file)
+                .map(|source| iapyx_syntax::parse(&source).is_ok())
+                .unwrap_or(false)
+        })
+        .count();
+    eprintln!(
+        "{} of {} files Icarus Verilog refuses for syntax parse without a diagnostic",
+        silently,
+        syntax.len()
+    );
+}
