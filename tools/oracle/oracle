@@ -277,6 +277,7 @@ def build_tool(home, tool, block, prefix, jobs, verbose):
                         f"last lines of {log_path}:\n{tail(log_path)}",
                     )
         staged = stage / str(prefix).lstrip("/")
+        check_version(tool, staged / "bin" / tool, block["version"])
         if prefix.exists():
             shutil.rmtree(prefix)
         os.rename(staged, prefix)
@@ -323,6 +324,15 @@ def reported_version(tool, binary):
     return match.group(1)
 
 
+def check_version(tool, binary, pinned):
+    version = reported_version(tool, binary)
+    if version != pinned:
+        raise OracleError(
+            EXIT_MISMATCH,
+            f"{binary} reports {tool} version {version}; pins.toml pins {pinned}",
+        )
+
+
 def ensure_tool(home, tool, block, jobs, verbose):
     prefix = prefix_path(home, tool, block)
     binary = binary_path(home, tool, block)
@@ -334,12 +344,7 @@ def ensure_tool(home, tool, block, jobs, verbose):
     )
     if not fresh:
         build_tool(home, tool, block, prefix, jobs, verbose)
-    version = reported_version(tool, binary)
-    if version != block["version"]:
-        raise OracleError(
-            EXIT_MISMATCH,
-            f"{binary} reports {tool} version {version}; pins.toml pins {block['version']}",
-        )
+    check_version(tool, binary, block["version"])
     return binary
 
 
