@@ -1,0 +1,77 @@
+# iapyx
+
+A from-scratch, MIT-licensed Rust simulator for Verilog and SystemVerilog:
+four-state, event-accurate, compiled, and built to run a whole regression
+as one job. Named for the brother of Icarus who kept flying.
+
+**Status: nothing runs yet.** This repository holds the plan and the rules.
+No performance claim is made until one is measured and committed with its
+method.
+
+## Why another simulator
+
+The two open simulators split the problem. Icarus Verilog is four-state
+and event-accurate and runs as an interpreter. Verilator is fast and is
+two-state and cycle-based, with a slow compile step and limited support
+for gate-level simulation with timing. Sign-off work needs the first
+one's semantics at something near the second one's speed, and neither is
+built for how tests are run now. Five things are open to a new engine:
+
+1. **Regressions as one job.** A test suite runs one design under many
+   stimuli. Compile once, then run many tests in the lanes of a machine
+   word (bit-parallel simulation) and across cores.
+2. **Gate-level with timing.** Netlists with SDF delays are the slowest
+   workload in open tools and the one with the most published headroom,
+   including on GPUs.
+3. **Four-state at compiled speed.** X and Z propagation and standard
+   event ordering, without interpreting.
+4. **Fast turnaround.** Start simulating in seconds, not after a
+   minutes-long compile, so short benches in an edit loop are cheap.
+5. **Cheap waveforms.** A compact native trace format with selective
+   dumping, and VCD/FST for compatibility.
+
+## Scope
+
+The whole language from the start: IEEE 1364 Verilog and IEEE 1800
+SystemVerilog elaboration and simulation, the standard system tasks, SDF
+annotation, and the VPI surface cocotb needs so existing cocotb benches run
+unchanged. Mixed-signal simulation with
+[capsaicin](https://github.com/2AMLogic/capsaicin) is a later goal that
+shapes the netlist and results layers now.
+
+## Targets
+
+Each is published with its design, hardware, thread count, reference
+version and reproducing command:
+
+- 10x Icarus Verilog on a single RTL run.
+- 10x Icarus Verilog on gate-level simulation with timing.
+- 100x on a batched regression, against one reference process per test.
+
+## Roadmap
+
+1. **Conformance and differential infrastructure.** Pinned reference
+   simulators, the public conformance suites, a design corpus and a result
+   comparator. Everything else is paced by this.
+2. **Profile the reference.** Where time goes in real cocotb benches:
+   simulator kernel, interface crossings, Python, waveform dumping.
+3. **Front end.** Preprocessor, parser, elaboration.
+4. **Kernel.** Four-state values, the stratified event queue, a compiled
+   intermediate representation.
+5. **cocotb compatibility** through VPI.
+6. **Gate-level and SDF.**
+7. **Batched regressions.**
+8. **GPU study** for gate-level and batched runs: measure, then build if
+   justified.
+
+## Correctness
+
+Icarus Verilog and Verilator are the oracles. Every feature lands with
+differential tests against them and with the relevant conformance tests.
+Where the two references disagree, the standard decides and the
+disagreement is recorded.
+
+## Licence
+
+MIT. See [`LICENSE`](LICENSE) and the licence boundary in
+[`CONTRIBUTING.md`](CONTRIBUTING.md).

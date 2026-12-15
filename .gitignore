@@ -1,0 +1,26 @@
+# Rust
+target/
+*.rs.bk
+
+# Python (cocotb benches, harness)
+.venv/
+__pycache__/
+*.pyc
+
+# Simulator outputs
+*.vcd
+*.fst
+*.vvp
+sim_build/
+results.xml
+
+# Environment
+.env
+.env.local
+*.local
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store

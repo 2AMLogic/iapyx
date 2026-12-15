@@ -1,0 +1,12 @@
+[package]
+name = "iapyx"
+description = "A from-scratch Verilog and SystemVerilog simulator. Placeholder release: no functionality yet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["verilog", "systemverilog", "simulation", "eda", "hdl"]
+categories = ["science", "simulation"]
