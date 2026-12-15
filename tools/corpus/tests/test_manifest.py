@@ -90,6 +90,11 @@ class ABrokenManifest(CorpusCase):
         self.assertEqual(self.rejects([design(defines=["X"], **cocotb)]).returncode, 3)
         self.assertEqual(self.rejects([design(defines={"X": "1"}, **cocotb)]).returncode, 0)
 
+    def test_a_cocotb_entry_needs_sources_like_any_other(self):
+        entry = design(testbench="cocotb", test_module="t")
+        entry.pop("sources")
+        self.assertEqual(self.rejects([entry]).returncode, 3)
+
     def test_short_revisions_and_odd_digests_are_refused(self):
         self.assertEqual(self.rejects([design(revision="abc123")]).returncode, 3)
         self.assertEqual(self.rejects([design(sha256="abc")]).returncode, 3)

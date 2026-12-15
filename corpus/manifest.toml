@@ -289,11 +289,11 @@ ci = true
 [design.icarus]
 status = "completes"
 build = 0.006
-run = { median = 0.004, min = 0.004, max = 0.005 }
+run = { median = 0.004, min = 0.004, max = 0.004 }
 [design.verilator]
 status = "completes"
-build = 3.797
-run = { median = 0.001, min = 0.001, max = 0.002 }
+build = 3.406
+run = { median = 0.002, min = 0.001, max = 0.002 }
 [[design]]
 name = "gate-shift"
 description = "A 4-bit shift register with a synchronous load as a gate-level netlist over generic gates, with an SDF file the testbench annotates; written in this repository"
@@ -314,12 +314,12 @@ build_args = { icarus = ["-gspecify", "-ginterconnect"], verilator = ["-Wno-fata
 ci = true
 [design.icarus]
 status = "completes"
-build = 0.006
+build = 0.007
 run = { median = 0.004, min = 0.004, max = 0.004 }
 [design.verilator]
 status = "completes"
-build = 3.727
-run = { median = 0.002, min = 0.001, max = 0.002 }
+build = 3.523
+run = { median = 0.002, min = 0.001, max = 0.003 }
 [[design]]
 name = "gate-johnson"
 description = "A 4-bit Johnson counter as a gate-level netlist over generic gates, with an SDF file the testbench annotates; written in this repository"
@@ -340,12 +340,12 @@ build_args = { icarus = ["-gspecify", "-ginterconnect"], verilator = ["-Wno-fata
 ci = true
 [design.icarus]
 status = "completes"
-build = 0.005
+build = 0.006
 run = { median = 0.003, min = 0.003, max = 0.004 }
 [design.verilator]
 status = "completes"
-build = 3.945
-run = { median = 0.001, min = 0.001, max = 0.001 }
+build = 3.452
+run = { median = 0.002, min = 0.001, max = 0.002 }
 [[design]]
 name = "axil-ram"
 description = "AXI-Lite RAM"

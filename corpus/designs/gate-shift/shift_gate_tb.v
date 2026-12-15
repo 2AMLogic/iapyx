@@ -1,4 +1,4 @@
-`timescale 1ns/1ps
+`timescale 1ps/1ps
 
 // Drives the gate-level shift register and prints every change of its
 // outputs with the time it happened, so that the SDF delays show in the log.
@@ -14,7 +14,7 @@ module shift_gate_tb;
     shift_gate uut (.clk(clk), .rst_n(rst_n), .load(load), .sin(sin), .din(din),
                     .q(q), .ends(ends), .q0n(q0n));
 
-    always #5 clk = ~clk;
+    always #5000 clk = ~clk;
 
     always @(q or ends or q0n)
         $display("%0t q=%b ends=%b q0n=%b", $time, q, ends, q0n);

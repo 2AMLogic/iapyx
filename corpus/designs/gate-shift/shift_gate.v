@@ -1,4 +1,4 @@
-`timescale 1ns/1ps
+`timescale 1ps/1ps
 
 // A 4-bit shift register with a synchronous load as a gate-level netlist
 // over the generic gates.

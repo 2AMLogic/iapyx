@@ -1,4 +1,4 @@
-`timescale 1ns/1ps
+`timescale 1ps/1ps
 
 // Drives the gate-level counter and prints every change of its outputs with
 // the time it happened, so that the SDF delays show in the log.
@@ -11,7 +11,7 @@ module counter_gate_tb;
 
     counter_gate uut (.clk(clk), .rst_n(rst_n), .en(en), .q(q), .tc(tc));
 
-    always #5 clk = ~clk;
+    always #5000 clk = ~clk;
 
     always @(q or tc)
         $display("%0t q=%b tc=%b", $time, q, tc);

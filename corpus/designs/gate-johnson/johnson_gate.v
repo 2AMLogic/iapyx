@@ -1,4 +1,4 @@
-`timescale 1ns/1ps
+`timescale 1ps/1ps
 
 // A 4-bit Johnson counter as a gate-level netlist over the generic gates,
 // with an output that is high when any of its low three bits is set.

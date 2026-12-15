@@ -95,12 +95,20 @@ the first measurement already found differences worth a record:
 - **Verilator 5.054 has no SDF annotation.** It ignores `$sdf_annotate` and
   the specify blocks of the gate library (`SPECIFYIGN`), so the three
   gate-level designs run there without delays while Icarus, given
-  `-gspecify -ginterconnect`, applies the interconnect delays of the SDF
-  file and reports the timing checks as unsupported. The two logs differ in
-  every timestamp for this reason.
+  `-gspecify -ginterconnect`, applies the path delays of the SDF file and
+  reports the timing checks as unsupported. The logs differ in their
+  timestamps for this reason (`35080 ps` against `35000 ps`); see
+  [`designs/README.md`](designs/README.md) for the other two differences.
 - **A declaration after use.** The UART designs use a `localparam` before
-  declaring it. Icarus 13.0 refuses to elaborate them; Verilator 5.054
-  accepts them and runs the testbenches.
+  declaring it. Icarus 13.0 refuses to elaborate them (`Unable to bind parameter ...
+  Check for declaration after use`, reproduced with a four-line module under
+  both `-g2005` and `-g2012`); Verilator 5.054 accepts them and runs the
+  testbenches. The governing text is the definition of local parameters,
+  IEEE 1800-2017 clause 6.20.4 (IEEE 1364-2005 clause 4.10.2 for the
+  Verilog-2005 subset), which this repository's reading has not yet settled
+  as to whether a `localparam` may be used above its declaration; the
+  result comparator is the place to decide it, and until then neither
+  behaviour is called a bug.
 - **Warnings are errors.** Verilator stops at any warning unless told not
   to, so entries carry the `-Wno-...` options their own recipes use, or
   `-Wno-fatal` where the design has no Verilator recipe. Three designs fail

@@ -1,4 +1,4 @@
-`timescale 1ns/1ps
+`timescale 1ps/1ps
 
 // Generic gate library for the corpus's gate-level designs. Each cell names
 // its timing paths in a specify block (IEEE 1364-2005 clause 15) so that an

@@ -1,4 +1,4 @@
-`timescale 1ns/1ps
+`timescale 1ps/1ps
 
 // Drives the gate-level Johnson counter and prints every change of its
 // outputs with the time it happened, so that the SDF delays show in the log.
@@ -10,7 +10,7 @@ module johnson_gate_tb;
 
     johnson_gate uut (.clk(clk), .rst_n(rst_n), .q(q), .any_low(any_low));
 
-    always #5 clk = ~clk;
+    always #5000 clk = ~clk;
 
     always @(q or any_low)
         $display("%0t q=%b any_low=%b", $time, q, any_low);

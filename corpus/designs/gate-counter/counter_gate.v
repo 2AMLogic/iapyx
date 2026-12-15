@@ -1,4 +1,4 @@
-`timescale 1ns/1ps
+`timescale 1ps/1ps
 
 // A 4-bit enabling counter as a gate-level netlist over the generic gates.
 module counter_gate (

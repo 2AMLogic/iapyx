@@ -174,9 +174,10 @@ def validate_design(design, names):
         string_list(design, "paths", True)
     if not SPDX_PATTERN.fullmatch(design["licence"]):
         raise CorpusError(EXIT_MANIFEST, f"{where}: licence must be an SPDX id")
-    if design["testbench"] == "verilog":
-        string_list(design, "sources", True)
-    elif not isinstance(design.get("test_module"), str) or not design["test_module"]:
+    string_list(design, "sources", True)
+    if design["testbench"] != "verilog" and (
+        not isinstance(design.get("test_module"), str) or not design["test_module"]
+    ):
         raise CorpusError(EXIT_MANIFEST, f"{where}: no test_module")
     for sim in SIMS:
         reference = design.get(sim)
