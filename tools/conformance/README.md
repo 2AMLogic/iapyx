@@ -11,6 +11,7 @@ so a feature lands against a known pass rate per clause.
 | Path | What it is |
 |---|---|
 | [`conformance`](conformance) | The one script: fetch, select, run, summarise |
+| [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
 | [`suite.toml`](suite.toml) | The one file the suite's revision lives in: `revision`, `url`, `sha256` and `licence` |
 | [`baselines/`](baselines) | A summary per reference simulator, produced by the commands below |
 | `tests/` | Unit and end-to-end tests for the script; they need no network and no real simulator |
@@ -160,7 +161,7 @@ revision, so a committed baseline diffs cleanly.
 | 1 | `--strict` and a test did not pass |
 | 2 | Usage error: an unknown stage, simulator, placeholder or shard |
 | 3 | The pin file is missing or malformed (the message names the line) |
-| 4 | The archive could not be downloaded or its SHA-256 differs |
+| 4 | The archive could not be downloaded, its SHA-256 differs, or one of its members is unsafe to unpack |
 | 5 | The simulator cannot be run |
 
 ## Baselines

@@ -241,6 +241,17 @@ class FetchTest(ConformanceTestCase):
         self.assertIn("has sha256", result.stderr)
         self.assertFalse(self.installed().exists())
 
+    def test_a_hash_mismatch_leaves_no_final_file_and_exits_with_fetch(self):
+        pin = write_pin(self.pin, self.archive)
+        pin.write_text(pin.read_text().replace(self.archive["sha256"], "0" * 64))
+        result = self.conformance("fetch")
+        self.assertEqual(result.returncode, FETCH)
+        self.assertIn(f"suite.toml says {'0' * 64}", result.stderr)
+        self.assertEqual(list((self.home / "dist").iterdir()), [])
+        self.assertFalse(self.installed().exists())
+        write_pin(self.pin, self.archive)
+        self.assertEqual(self.conformance("fetch").returncode, OK)
+
     def test_fails_when_the_archive_cannot_be_fetched(self):
         Path(self.archive["url"][len("file://") :]).unlink()
         result = self.conformance("fetch")
