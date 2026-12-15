@@ -69,7 +69,12 @@ impl Diagnostic {
             let rest = &source[start.as_usize()..];
             let line_end = rest.find('\n').unwrap_or(rest.len());
             let text = &rest[..line_end].trim_end_matches('\r');
-            let width = self.range.len().max(1);
+            let (from, to) = self.range.as_usize();
+            // The caret counts characters, as the column does.
+            let width = source
+                .get(from..to)
+                .map_or(self.range.len(), |token| token.chars().count())
+                .max(1);
             let column = span.column as usize;
             let end_column = (column + width - 1).min(text.chars().count().max(column));
             out.push('\n');

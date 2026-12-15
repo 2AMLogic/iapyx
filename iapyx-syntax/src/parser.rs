@@ -109,6 +109,9 @@ impl<'s> Parser<'s> {
     fn nth(&self, n: usize) -> SyntaxKind {
         let mut index = self.raw();
         for _ in 0..n {
+            if self.tokens[index].kind == EOF {
+                break;
+            }
             index += 1;
             while self.tokens[index].kind.is_trivia() {
                 index += 1;
@@ -505,19 +508,25 @@ impl<'s> Parser<'s> {
     /// description, so an attribute before `module` stays inside the
     /// module's node (§12.1.1).
     fn kind_after_attributes(&self) -> SyntaxKind {
+        // The last token is the `EOF` sentinel; no scan may step past it.
+        let last = self.tokens.len() - 1;
         let mut index = self.raw();
         loop {
             if self.tokens[index].kind == LPAREN
                 && self.tokens.get(index + 1).is_some_and(|t| t.kind == STAR)
             {
                 index += 2;
-                while index + 1 < self.tokens.len()
+                while index < last
                     && !(self.tokens[index].kind == STAR && self.tokens[index + 1].kind == RPAREN)
                 {
                     index += 1;
                 }
+                if index >= last {
+                    // An unterminated attribute instance runs to the end.
+                    return self.tokens[last].kind;
+                }
                 index += 2;
-                while self.tokens[index].kind.is_trivia() {
+                while index < last && self.tokens[index].kind.is_trivia() {
                     index += 1;
                 }
             } else {
@@ -955,11 +964,19 @@ impl<'s> Parser<'s> {
 
     /// `(strong0, weak1)` (§A.2.1.1... §7.10).
     fn drive_strength(&mut self) {
+        self.strength_pair(false);
+    }
+
+    /// The strength of a `pullup` or `pulldown`, which may be one strength
+    /// alone: `(supply1)` (A.3.1).
+    fn strength_pair(&mut self, single_allowed: bool) {
         let mark = self.start(DRIVE_STRENGTH);
         self.expect(LPAREN);
         self.bump();
-        self.expect(COMMA);
-        self.bump();
+        if !(single_allowed && self.at(RPAREN)) {
+            self.expect(COMMA);
+            self.bump();
+        }
         self.expect(RPAREN);
         self.complete(mark);
     }
@@ -1281,9 +1298,10 @@ impl<'s> Parser<'s> {
     /// `gate_type [drive_strength] [delay] instance {, instance} ;` (§7.1).
     fn gate_instantiation(&mut self) {
         let mark = self.start(INSTANTIATION);
+        let pull = self.at_any(&[KW_pullup, KW_pulldown]);
         self.bump();
         if self.at(LPAREN) && self.at_strength_keyword(self.nth(1)) {
-            self.drive_strength();
+            self.strength_pair(pull);
         }
         if self.at(HASH) {
             self.delay();
@@ -1809,16 +1827,32 @@ impl<'s> Parser<'s> {
         self.bump();
         self.name();
         self.expect(LPAREN);
-        while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.pos;
-            self.reset_suppress();
-            self.udp_port_decl();
-            if !self.eat(COMMA) || self.pos == before {
-                break;
+        if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            // The first alternative of A.5.1: a list of port names, then a
+            // declaration of each port's direction.
+            loop {
+                self.name();
+                if !self.eat(COMMA) {
+                    break;
+                }
             }
+            self.expect(RPAREN);
+            self.expect(SEMI);
+            while matches!(self.kind_after_attributes(), KW_output | KW_input | KW_reg) {
+                self.udp_port_statement();
+            }
+        } else {
+            while !self.at_any(&[RPAREN, EOF]) {
+                let before = self.pos;
+                self.reset_suppress();
+                self.udp_port_decl();
+                if !self.eat(COMMA) || self.pos == before {
+                    break;
+                }
+            }
+            self.expect(RPAREN);
+            self.expect(SEMI);
         }
-        self.expect(RPAREN);
-        self.expect(SEMI);
         let body = self.start(UDP_BODY);
         if self.at(KW_initial) {
             let initial = self.start(UDP_INITIAL);
@@ -1847,6 +1881,27 @@ impl<'s> Parser<'s> {
         }
         self.eat(KW_reg);
         self.name();
+        self.complete(mark);
+    }
+
+    /// `output [reg] name ;`, `input name {, name} ;` or `reg name ;`, a
+    /// port declaration after a primitive's list of port names (A.5.2).
+    fn udp_port_statement(&mut self) {
+        let mark = self.start(UDP_PORT_DECL);
+        self.attributes();
+        if self.at(KW_output) {
+            self.bump();
+            self.eat(KW_reg);
+        } else {
+            self.bump(); // input or reg
+        }
+        loop {
+            self.name();
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+        self.expect(SEMI);
         self.complete(mark);
     }
 
@@ -1974,7 +2029,7 @@ impl<'s> Parser<'s> {
             let clause = self.start(CONFIG_USE);
             self.cell_ref();
             if self.eat(COLON) {
-                self.name();
+                self.expect(KW_config);
             }
             self.complete(clause);
         } else {

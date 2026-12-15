@@ -93,7 +93,7 @@ fn every_verilog_2005_test_of_the_suite_parses() {
     let version = Command::new(&iverilog)
         .arg("-V")
         .output()
-        .map(|output| String::from_utf8_lossy(&output.stderr).into_owned())
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
         .unwrap_or_default();
     let version = version.lines().next().unwrap_or("").to_string();
     eprintln!("oracle: {version}");

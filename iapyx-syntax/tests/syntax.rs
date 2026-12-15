@@ -849,7 +849,7 @@ config cfg;
   instance top.u1 liblist lib1;
   instance top.u2 use lib2.cell2;
   cell lib1.cell1 liblist lib1;
-  cell cell3 use lib3.cell4:cfg4;
+  cell cell3 use lib3.cell4:config;
 endconfig";
     let parse = ok(config);
     let config = ast::ConfigDecl::cast(parse.syntax().child_node(CONFIG_DECL).unwrap()).unwrap();
@@ -997,6 +997,82 @@ fn a_lexical_error_is_a_diagnostic_and_the_text_is_kept() {
         TextRange::new(27.into(), 34.into())
     );
     assert!(parsed.diagnostics()[0].message.contains("unterminated"));
+}
+
+#[test]
+fn a_primitive_with_a_list_of_port_names_and_separate_declarations_parses() {
+    let source = "\
+primitive p (q, a, b);
+  output q;
+  input a, b;
+  reg q;
+  initial q = 1'b0;
+  table
+    0 0 : ? : 0;
+  endtable
+endprimitive
+";
+    let parse = ok(source);
+    let primitive = ast::UdpDecl::cast(parse.syntax().child_node(UDP_DECL).unwrap()).unwrap();
+    assert_eq!(primitive.name(), Some("p"));
+    assert_eq!(primitive.ports().count(), 3);
+    assert!(primitive.initial().is_some());
+    assert_eq!(primitive.entries().count(), 1);
+    assert_eq!(parse.syntax().text(), source);
+    // `output reg` in the declaration, an attribute before one, and an
+    // escaped identifier in the list.
+    ok("primitive p (\\q$ , a); output reg \\q$ ; (* k *) input a; table 0 : 0; endtable endprimitive");
+}
+
+#[test]
+fn pullup_and_pulldown_take_one_strength_and_other_gates_need_two() {
+    ok("module m; wire w; pullup (supply1) p1 (w); pulldown (weak0) p2 (w); endmodule");
+    ok("module m; wire w; pullup (pull0, pull1) p1 (w); pullup p2 (w); endmodule");
+    let parse = parse("module m; wire a, b, y; and (strong0) g (y, a, b); endmodule");
+    assert!(!parse.diagnostics().is_empty());
+}
+
+#[test]
+fn a_configuration_use_clause_takes_a_library_and_the_config_suffix() {
+    ok("config c; design lib.top; instance top.sub use lib.mycell; endconfig");
+    ok("config c; design lib.top; cell mycell use other; endconfig");
+    ok("config c; design lib.top; cell mycell use lib.other:config; endconfig");
+    // `cell` is a keyword (Annex B), so it is not a cell identifier.
+    assert!(
+        !parse("config c; design lib.top; cell x use lib.cell; endconfig")
+            .diagnostics()
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_unterminated_attribute_instance_does_not_panic() {
+    for source in [
+        "module m;\n  wire w;\nendmodule\n(* keep\n",
+        "(* keep *\nmodule m; endmodule\n",
+        "(* full_case\nmodule m;\n  wire w;\nendmodule\n",
+        "(*",
+        "(* a *) (*",
+    ] {
+        let parsed = parse(source);
+        assert_eq!(parsed.syntax().text(), source, "round trip of {source:?}");
+    }
+}
+
+#[test]
+fn a_backslash_ending_a_string_at_the_end_of_the_file_round_trips() {
+    for source in [
+        "\"\\",
+        "module m; initial $display(\"abc\\",
+        "module m; initial $display(\"abc\\\n",
+    ] {
+        let lexed = lex(source);
+        let end = lexed.tokens.last().map(|token| token.range.end);
+        assert_eq!(end, Some((source.len() as u32).into()), "lex of {source:?}");
+        let parsed = parse(source);
+        assert!(!parsed.diagnostics().is_empty());
+        assert_eq!(parsed.syntax().text(), source, "round trip of {source:?}");
+    }
 }
 
 #[test]

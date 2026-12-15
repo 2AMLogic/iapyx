@@ -266,7 +266,8 @@ impl<'a> Lexer<'a> {
                     self.pos += 3;
                 }
                 Some(b'\\') => {
-                    self.pos += 2;
+                    // A backslash can be the last byte of the file.
+                    self.pos = (self.pos + 2).min(self.bytes.len());
                 }
                 Some(b'"') => {
                     self.pos += 1;

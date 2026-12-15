@@ -69,6 +69,20 @@ the parser never skips a good item while recovering from a bad one. A
 statement header that fails (`if (a = 1;`) does not parse a body. An
 expression nested deeper than 200 levels is reported, not followed.
 
+## Forms of Annex A that look like gaps
+
+- A user-defined primitive has both headers of A.5.1: the ANSI form
+  (`primitive p (output q, input a);`) and a list of port names followed
+  by `output`, `input` and `reg` declaration statements
+  (`primitive p (q, a); output q; input a; ...`). `UdpDecl::ports` yields
+  the declaration nodes of either; in the second form one node is a whole
+  statement and may name several ports.
+- `pullup` and `pulldown` take one strength or a pair (A.3.1); every
+  other gate needs a pair.
+- A configuration's `use` clause ends in the keyword `config` after a
+  colon (`use lib.cell:config`, A.1.5), never a name after it. `cell` is a
+  keyword (Annex B), so `use lib.cell` names no cell and is reported.
+
 ## Growing into SystemVerilog
 
 - Every token and keyword is a variant of `SyntaxKind`, and the keyword

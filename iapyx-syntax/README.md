@@ -65,7 +65,7 @@ accepts with `-g2005` is a Verilog-2005 test the references accept.
   that the file closes after the substitution.
 - Every one of the 1016 files round-trips through the tree, including the
   829 the oracle rejects.
-- 225 of the 829 rejected files parse without a diagnostic: Icarus rejects
+- 188 of the 829 rejected files parse without a diagnostic: Icarus rejects
   them for their semantics or for SystemVerilog that happens to fit the
   grammar, which a parse does not decide.
 - Verilator was not used to select the set: in its `1364-2005` mode it

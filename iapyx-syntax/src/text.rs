@@ -166,7 +166,8 @@ impl LineIndex {
 
     /// The byte offset at which a one-based line starts, or `None` past the end.
     pub fn line_start(&self, line: u32) -> Option<TextSize> {
-        self.line_starts.get(line as usize - 1).copied()
+        let index = (line as usize).checked_sub(1)?;
+        self.line_starts.get(index).copied()
     }
 }
 
@@ -174,5 +175,11 @@ impl LineIndex {
 /// on a character boundary.
 pub fn slice(source: &str, range: TextRange) -> &str {
     let (start, end) = range.as_usize();
-    source.get(start..end).unwrap_or("")
+    let text = source.get(start..end);
+    debug_assert!(
+        text.is_some(),
+        "token range {start}..{end} is not a slice of the {}-byte source",
+        source.len()
+    );
+    text.unwrap_or("")
 }

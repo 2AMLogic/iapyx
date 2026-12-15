@@ -728,19 +728,15 @@ pub enum GenerateKind {
 impl GenerateItem {
     /// What the item is.
     pub fn kind(&self) -> GenerateKind {
-        let inner = self.0.children().find(|child| child.kind() != ATTRIBUTE);
-        match inner.as_ref().map(SyntaxNode::kind) {
-            Some(GENERATE_IF) => GenerateKind::If(GenerateIf::from_syntax(inner.expect("an if"))),
-            Some(GENERATE_CASE) => {
-                GenerateKind::Case(GenerateCase::from_syntax(inner.expect("a case")))
-            }
-            Some(GENERATE_FOR) => {
-                GenerateKind::For(GenerateFor::from_syntax(inner.expect("a for")))
-            }
-            Some(GENERATE_BLOCK) => {
-                GenerateKind::Block(GenerateBlock::from_syntax(inner.expect("a block")))
-            }
-            Some(MODULE_ITEM) => GenerateKind::Item(Item::from_node(inner.expect("an item"))),
+        let Some(inner) = self.0.children().find(|child| child.kind() != ATTRIBUTE) else {
+            return GenerateKind::Item(Item::Error(self.0.clone()));
+        };
+        match inner.kind() {
+            GENERATE_IF => GenerateKind::If(GenerateIf::from_syntax(inner)),
+            GENERATE_CASE => GenerateKind::Case(GenerateCase::from_syntax(inner)),
+            GENERATE_FOR => GenerateKind::For(GenerateFor::from_syntax(inner)),
+            GENERATE_BLOCK => GenerateKind::Block(GenerateBlock::from_syntax(inner)),
+            MODULE_ITEM => GenerateKind::Item(Item::from_node(inner)),
             _ => GenerateKind::Item(Item::Error(self.0.clone())),
         }
     }
@@ -758,21 +754,19 @@ pub enum SpecifyKind {
 impl SpecifyItem {
     /// What the item is.
     pub fn kind(&self) -> SpecifyKind {
-        let inner = self.0.children().find(|child| child.kind() != ATTRIBUTE);
-        match inner.as_ref().map(SyntaxNode::kind) {
-            Some(SPECPARAM_DECL) => {
-                SpecifyKind::Specparam(SpecparamDecl::from_syntax(inner.expect("a specparam")))
-            }
-            Some(SDP_CONDITION) | Some(PATH_DECL) => {
+        let Some(inner) = self.0.children().find(|child| child.kind() != ATTRIBUTE) else {
+            return SpecifyKind::Error(self.0.clone());
+        };
+        match inner.kind() {
+            SPECPARAM_DECL => SpecifyKind::Specparam(SpecparamDecl::from_syntax(inner)),
+            SDP_CONDITION | PATH_DECL => {
                 let path = self
                     .0
                     .child_node(PATH_DECL)
                     .unwrap_or_else(|| self.0.clone());
                 SpecifyKind::Path(PathDecl::from_syntax(path))
             }
-            Some(TIMING_CHECK) => {
-                SpecifyKind::Check(TimingCheck::from_syntax(inner.expect("a check")))
-            }
+            TIMING_CHECK => SpecifyKind::Check(TimingCheck::from_syntax(inner)),
             _ => SpecifyKind::Error(self.0.clone()),
         }
     }
@@ -1383,8 +1377,10 @@ impl UdpDecl {
         name_of(&self.0)
     }
 
-    /// The ports of the header, each an `output [reg] name` or an
-    /// `input name`.
+    /// The port declarations: for the ANSI header, each an `output [reg]
+    /// name` or an `input name`; for a header that lists bare port names,
+    /// each an `output`, `input` or `reg` declaration statement after it
+    /// (A.5.1), which can name several ports.
     pub fn ports(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
         self.0.child_nodes(UDP_PORT_DECL)
     }
