@@ -376,24 +376,34 @@ impl Iterator for Descendants {
 /// a token, its text.
 pub fn dump(node: &SyntaxNode) -> String {
     let mut out = String::new();
-    dump_into(&mut out, node, 0);
+    dump_into(&mut out, node);
     out
 }
 
-fn dump_into(out: &mut String, node: &SyntaxNode, depth: usize) {
-    let (start, end) = node.text_range().as_usize();
-    for _ in 0..depth {
-        out.push_str("  ");
-    }
-    let _ = writeln!(out, "{:?}@{}..{}", node.kind(), start, end);
-    for element in node.children_with_tokens() {
+/// Walks the tree with a stack of the levels still being printed: a recursive
+/// walk went one level per nested node and overflowed the stack on a tree as
+/// deep as a long binary chain.
+fn dump_into(out: &mut String, root: &SyntaxNode) {
+    let (start, end) = root.text_range().as_usize();
+    let _ = writeln!(out, "{:?}@{}..{}", root.kind(), start, end);
+    let mut levels = vec![(root.children_with_tokens(), 0)];
+    while let Some((children, depth)) = levels.last_mut() {
+        let Some(element) = children.next() else {
+            levels.pop();
+            continue;
+        };
+        let depth = *depth + 1;
+        for _ in 0..depth {
+            out.push_str("  ");
+        }
         match element {
-            SyntaxElement::Node(child) => dump_into(out, &child, depth + 1),
+            SyntaxElement::Node(node) => {
+                let (start, end) = node.text_range().as_usize();
+                let _ = writeln!(out, "{:?}@{}..{}", node.kind(), start, end);
+                levels.push((node.children_with_tokens(), depth));
+            }
             SyntaxElement::Token(token) => {
                 let (start, end) = token.text_range().as_usize();
-                for _ in 0..=depth {
-                    out.push_str("  ");
-                }
                 let _ = writeln!(
                     out,
                     "{:?}@{}..{} {:?}",
