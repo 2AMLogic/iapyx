@@ -31,6 +31,7 @@
 //! rejects.
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -136,15 +137,30 @@ fn suite_dir() -> Option<PathBuf> {
     (!path.is_empty() && Path::new(path).is_dir()).then(|| PathBuf::from(path))
 }
 
-fn iverilog() -> Option<PathBuf> {
-    let named = env::var_os("IAPYX_CONFORMANCE_IVERILOG").map(PathBuf::from);
-    named.or_else(|| {
-        env::var_os("PATH").and_then(|paths| {
+/// The `iverilog` this run measures: `named` (`IAPYX_CONFORMANCE_IVERILOG`)
+/// or else the first `iverilog` in `path`, as an absolute path. The suite is
+/// run from its own directory, so a relative selection would name another
+/// file there than it does here; the filename is kept as given, not resolved
+/// through symlinks, because the pinned wrappers are launchers that read it.
+/// With `required` (`IAPYX_REQUIRE_ORACLES`) the selected binary, not
+/// whichever `iverilog` is on `PATH`, must report the pinned version.
+fn select_iverilog(
+    named: Option<OsString>,
+    path: Option<OsString>,
+    required: bool,
+) -> Option<PathBuf> {
+    let found = named.map(PathBuf::from).or_else(|| {
+        path.and_then(|paths| {
             env::split_paths(&paths)
                 .map(|dir| dir.join("iverilog"))
                 .find(|binary| binary.is_file())
         })
-    })
+    })?;
+    let found = std::path::absolute(&found).unwrap_or(found);
+    if required {
+        oracle_pin::check_pin("iverilog", found.as_os_str());
+    }
+    Some(found)
 }
 
 fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
@@ -218,12 +234,16 @@ fn every_verilog_2005_test_of_the_suite_parses() {
         assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
         return;
     };
-    let Some(iverilog) = iverilog() else {
+    let required = env::var_os("IAPYX_REQUIRE_ORACLES").is_some();
+    let Some(iverilog) = select_iverilog(
+        env::var_os("IAPYX_CONFORMANCE_IVERILOG"),
+        env::var_os("PATH"),
+        required,
+    ) else {
         eprintln!("skipped: Icarus Verilog is not on PATH");
         assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
         return;
     };
-    oracle_pin::require_pin_of("iverilog", iverilog.as_os_str());
     let version = Command::new(&iverilog)
         .arg("-V")
         .output()
@@ -377,46 +397,124 @@ fn every_verilog_2005_test_of_the_suite_parses() {
     );
 }
 
-/// The pin check reads the binary it is given, not whichever `iverilog` is
-/// on `PATH`: the two directions of `IAPYX_CONFORMANCE_IVERILOG`.
+/// The selection and the pin check of the test, through
+/// [`select_iverilog`] with the override and `PATH` given as arguments (the
+/// process environment is shared by the parallel tests): both directions of
+/// `IAPYX_CONFORMANCE_IVERILOG`, and a relative override.
 #[cfg(unix)]
-mod pin_of_the_selected_binary {
-    use super::oracle_pin;
-    use std::ffi::OsStr;
+mod selected_binary {
+    use super::{oracle_pin, select_iverilog};
+    use std::env;
+    use std::ffi::OsString;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::panic::catch_unwind;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
 
-    /// An executable that reports `version` the way `iverilog -V` does.
+    /// A directory holding an `iverilog` that reports `version` the way
+    /// `iverilog -V` does.
     fn stub(tag: &str, version: &str) -> PathBuf {
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("pin-{tag}"));
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("iverilog");
         let script = format!("#!/bin/sh\necho 'Icarus Verilog version {version} (stable)'\n");
+        let path = dir.join("iverilog");
         fs::write(&path, script).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    fn pinned() -> String {
+        oracle_pin::pinned_version("iverilog")
+    }
+
+    fn other() -> String {
+        format!("{}.1", pinned())
+    }
+
+    /// `target` as a path relative to the working directory of the test.
+    fn relative(target: &Path) -> PathBuf {
+        let cwd = env::current_dir().unwrap();
+        let mut common = 0;
+        let (a, b): (Vec<_>, Vec<_>) = (cwd.components().collect(), target.components().collect());
+        while common < a.len() && common < b.len() && a[common] == b[common] {
+            common += 1;
+        }
+        let mut path = PathBuf::new();
+        for _ in common..a.len() {
+            path.push("..");
+        }
+        b[common..].iter().for_each(|part| path.push(part));
         path
     }
 
-    #[test]
-    fn a_selected_binary_at_the_pinned_version_passes() {
-        let pinned = oracle_pin::pinned_version("iverilog");
-        let binary = stub("pinned", &pinned);
-        oracle_pin::check_pin("iverilog", binary.as_os_str());
+    fn run(
+        named: Option<&Path>,
+        path_dir: Option<&Path>,
+        required: bool,
+    ) -> std::thread::Result<Option<PathBuf>> {
+        let named = named.map(|path| OsString::from(path.as_os_str()));
+        let path = path_dir.map(|dir| OsString::from(dir.as_os_str()));
+        catch_unwind(|| select_iverilog(named, path, required))
     }
 
     #[test]
-    fn a_selected_binary_at_another_version_fails() {
-        let pinned = oracle_pin::pinned_version("iverilog");
-        let binary = stub("other", &format!("{pinned}.1"));
-        let result = catch_unwind(|| oracle_pin::check_pin("iverilog", binary.as_os_str()));
-        assert!(result.is_err(), "another version passed the pin check");
+    fn the_override_at_the_pin_passes_with_another_version_first_on_path() {
+        let good = stub("good", &pinned()).join("iverilog");
+        let bad = stub("bad-path", &other());
+        let selected = run(Some(&good), Some(&bad), true).unwrap();
+        assert_eq!(selected, Some(good));
     }
 
     #[test]
-    fn a_selected_binary_that_prints_no_banner_fails() {
-        let result = catch_unwind(|| oracle_pin::check_pin("iverilog", OsStr::new("/bin/true")));
+    fn the_override_at_another_version_fails_with_the_pin_first_on_path() {
+        let bad = stub("bad-override", &other()).join("iverilog");
+        let good = stub("good-path", &pinned());
+        assert!(run(Some(&bad), Some(&good), true).is_err());
+    }
+
+    #[test]
+    fn the_first_iverilog_on_path_is_checked_without_an_override() {
+        let bad = stub("bad-only", &other());
+        let good = stub("good-only", &pinned());
+        assert!(run(None, Some(&bad), true).is_err());
+        assert_eq!(
+            run(None, Some(&good), true).unwrap(),
+            Some(good.join("iverilog"))
+        );
+    }
+
+    #[test]
+    fn another_version_is_only_reported_when_oracles_are_not_required() {
+        let bad = stub("bad-optional", &other());
+        assert_eq!(
+            run(None, Some(&bad), false).unwrap(),
+            Some(bad.join("iverilog"))
+        );
+    }
+
+    #[test]
+    fn a_relative_override_is_made_absolute_and_runs_from_another_directory() {
+        let dir = stub("relative", &pinned());
+        let given = relative(&dir.join("iverilog"));
+        assert!(given.is_relative());
+        let selected = run(Some(&given), None, true).unwrap().unwrap();
+        assert!(selected.is_absolute());
+        // The suite runs the binary from its own directory.
+        let output = Command::new(&selected)
+            .arg("-V")
+            .current_dir("/")
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&pinned()));
+        // A relative override at another version is rejected too.
+        let bad = relative(&stub("relative-bad", &other()).join("iverilog"));
+        assert!(run(Some(&bad), None, true).is_err());
+    }
+
+    #[test]
+    fn a_binary_that_prints_no_banner_fails() {
+        let result = catch_unwind(|| oracle_pin::check_pin("iverilog", "/bin/true".as_ref()));
         assert!(result.is_err(), "a binary without a banner passed");
     }
 }

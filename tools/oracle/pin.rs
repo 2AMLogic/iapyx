@@ -41,7 +41,7 @@ pub fn pinned_version(name: &str) -> String {
 /// reports the version `pins.toml` pins: the same token `tools/oracle/oracle`
 /// compares, so a required run never measures another build. Without the
 /// variable any version runs and its banner is only printed.
-#[allow(dead_code)] // the conformance test names its binary: `require_pin_of`
+#[allow(dead_code)] // the conformance test checks the binary it selects: `check_pin`
 pub fn require_pin(name: &str) {
     require_pin_of(name, OsStr::new(name));
 }
