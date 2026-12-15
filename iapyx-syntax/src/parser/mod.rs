@@ -717,6 +717,10 @@ impl<'s> Parser<'s> {
         self.attributes();
         if self.eat(KW_parameter) || self.is_sv() && (self.eat(KW_localparam) || self.at(KW_type)) {
             self.param_type_and_assigns();
+        } else if self.is_sv() && self.sv_at_data_type() {
+            // `#(int N = 4)`: a parameter port led by its data type, with
+            // or without a `parameter` before an earlier element (§A.1.3).
+            self.sv_param_type_and_assigns();
         } else if self.at_any(&[IDENT, ESCAPED_IDENT]) {
             self.param_assign();
         } else {
@@ -1001,23 +1005,7 @@ impl<'s> Parser<'s> {
                 // `DFF u[7:0] (...)` is an instance array (A.4.1), while
                 // `logic b [3:0];` is a declaration: the token after the
                 // balanced ranges tells them apart.
-                let mut n = 2;
-                while self.nth(n) == LBRACKET {
-                    let mut depth = 0usize;
-                    loop {
-                        match self.nth(n) {
-                            LBRACKET => depth += 1,
-                            RBRACKET => depth -= 1,
-                            EOF => return true,
-                            _ => {}
-                        }
-                        n += 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                }
-                self.nth(n) != LPAREN
+                self.nth(self.after_balanced_brackets(2)) != LPAREN
             }
             KW_signed | KW_unsigned | LBRACKET | COMMA | SEMI | EQ => true,
             _ => false,

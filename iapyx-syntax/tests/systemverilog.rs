@@ -1537,3 +1537,35 @@ fn the_tree_round_trips_a_file_that_uses_every_added_construct() {
         3
     );
 }
+
+#[test]
+fn a_parameter_port_led_by_its_data_type() {
+    // §A.1.3 `parameter_port_declaration ::= data_type list_of_param_assignments`.
+    for source in [
+        "module b #(int N = 4) (input logic c); endmodule\n",
+        "module d #(parameter int N = 4, int M = 5) (input logic c); endmodule\n",
+        "module f #(parameter int N = 4, logic [3:0] M = 4'h2) (input logic c); endmodule\n",
+    ] {
+        ok(source);
+    }
+    let parsed =
+        ok("module f #(parameter int N = 4, logic [3:0] M = 4'h2) (input logic c); endmodule\n");
+    assert_eq!(
+        parsed
+            .syntax()
+            .descendants()
+            .filter(|n| n.kind() == PARAM_ASSIGN)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_modport_method_prototype_with_its_return_type() {
+    // §25.5.4 `modport_tf_port ::= method_prototype | tf_identifier`.
+    ok(concat!(
+        "interface i (input logic clk);\n",
+        "  modport mp (input clk, import function void f(), export function int g(int a), import task t(), import u);\n",
+        "endinterface\n",
+    ));
+}

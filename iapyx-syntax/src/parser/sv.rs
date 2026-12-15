@@ -934,8 +934,14 @@ impl<'s> Parser<'s> {
         self.attributes();
         if self.at(KW_import) || self.at(KW_export) {
             self.bump();
-            if self.at(KW_function) || self.at(KW_task) {
+            let is_function = self.at(KW_function);
+            if is_function || self.at(KW_task) {
                 self.bump();
+            }
+            // `import function void f()`: the return type of a method
+            // prototype (§25.5.4), before the name.
+            if is_function && (self.at(KW_void) || self.sv_at_data_type()) {
+                self.function_return_type();
             }
             if !self.at(COMMA) && !self.at(RPAREN) {
                 self.name();
@@ -1139,7 +1145,7 @@ impl<'s> Parser<'s> {
 
     /// The index of the first token after the balanced `[ ... ]` groups
     /// that start at `n`, or `n` itself when none does.
-    fn after_balanced_brackets(&self, n: usize) -> usize {
+    pub(super) fn after_balanced_brackets(&self, n: usize) -> usize {
         let mut n = n;
         while self.nth(n) == LBRACKET {
             let mut depth = 0usize;
