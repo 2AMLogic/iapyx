@@ -2,9 +2,11 @@
 
 use iapyx_syntax::ast::{self, AstNode, Expr, Item, Stmt, StmtKind};
 use iapyx_syntax::{
-    dump, lex, parse, GreenElement, GreenNode,
+    dump,
+    green::TreeBuilder,
+    lex, parse, GreenElement, GreenNode,
     SyntaxKind::{self, *},
-    SyntaxNode, TextRange,
+    SyntaxNode, TextRange, TextSize,
 };
 
 fn kinds(source: &str) -> Vec<SyntaxKind> {
@@ -1332,6 +1334,74 @@ fn a_deep_tree_dumps_without_recursing_per_level() {
             "Debug for Parse embeds the dump"
         );
     });
+}
+
+/// A `BINARY_EXPR` nested `n` deep around one `IDENT` token, built directly
+/// with `green::TreeBuilder`: a tree of any depth, without parsing it.
+fn deep_green_tree(n: usize) -> TreeBuilder {
+    let mut builder = TreeBuilder::new();
+    for _ in 0..n {
+        builder.start(BINARY_EXPR);
+    }
+    builder.token(IDENT, TextSize::from(1));
+    for _ in 0..n {
+        builder.finish();
+    }
+    builder
+}
+
+#[test]
+fn a_deep_green_node_debugs_on_a_small_stack() {
+    // The `TreeBuilder`, the `GreenNode` it finishes and the `GreenElement`
+    // holding it are formatted and dropped on the 1 MiB thread: a `Debug`
+    // that recursed once per level, as the derived one did, aborted the
+    // process with a stack overflow there.
+    let n = 50_000;
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || {
+            let level = "Node(GreenNode { kind: BINARY_EXPR, text_len: 1, children: [";
+            let builder = deep_green_tree(n);
+            let built = format!("{:?}", builder);
+            assert!(built.starts_with("TreeBuilder { parents: [], children: [Node(GreenNode {"));
+            assert_eq!(built.matches(level).count(), n, "every level is an element of the builder");
+
+            let tree = builder.finish_tree();
+            let debugged = format!("{:?}", tree);
+            assert!(debugged.starts_with("GreenNode { kind: BINARY_EXPR, text_len: 1, children: ["));
+            assert_eq!(debugged.matches(level).count(), n - 1, "every level but the root");
+            assert_eq!(debugged.matches("Token(GreenToken { kind: IDENT, len: 1 })").count(), 1);
+            assert_eq!(debugged.matches("offsets: [0, 1]").count(), n);
+            assert!(debugged.ends_with("] }"));
+
+            let element = GreenElement::Node(std::sync::Arc::clone(&tree));
+            assert!(format!("{:?}", element).starts_with("Node(GreenNode {"));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn a_green_node_debugs_in_the_layout_a_derived_impl_prints() {
+    // The walk is iterative, but the output of a public type is unchanged.
+    let mut builder = TreeBuilder::new();
+    builder.start(BINARY_EXPR);
+    builder.start(BINARY_EXPR);
+    builder.token(IDENT, TextSize::from(1));
+    builder.finish();
+    builder.token(WHITESPACE, TextSize::from(1));
+    builder.start(BINARY_EXPR);
+    builder.finish();
+    builder.finish();
+    let tree = builder.finish_tree();
+    let expected = "GreenNode { kind: BINARY_EXPR, text_len: 2, children: [Node(GreenNode { kind: BINARY_EXPR, text_len: 1, children: [Token(GreenToken { kind: IDENT, len: 1 })], offsets: [0, 1] }), Token(GreenToken { kind: WHITESPACE, len: 1 }), Node(GreenNode { kind: BINARY_EXPR, text_len: 0, children: [], offsets: [0] })], offsets: [0, 1, 2, 2] }";
+    assert_eq!(format!("{:?}", tree), expected);
+    assert_eq!(
+        format!("{:#?}", tree),
+        expected,
+        "the alternate form is the same line"
+    );
 }
 
 #[test]
