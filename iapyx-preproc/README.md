@@ -92,7 +92,7 @@ came from.
 the map and the diagnostics. `tests/differential.rs` preprocesses thirteen
 programs this crate, `iverilog -E` and `verilator -E` all accept, and
 compares the token sequences. Run on 2026-12-15 against Icarus Verilog 13.0
-(stable) and Verilator 5.050: every program matches both references except
+(stable) and Verilator 5.054: every program matches both references except
 where recorded below.
 
 The conformance suite's tests tagged `preprocessing` (100 of them at the

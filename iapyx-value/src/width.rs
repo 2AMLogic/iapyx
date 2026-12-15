@@ -35,7 +35,7 @@ pub const fn binary(a: u32, b: u32) -> u32 {
 
 /// Self-determined width of `a ** b`: the base's width. The exponent is
 /// self-determined. Both reference simulators use this width (Icarus Verilog
-/// 13.0, Verilator 5.050); in an assignment context the base is extended to
+/// 13.0, Verilator 5.054); in an assignment context the base is extended to
 /// the context width first, like any other context-determined operand.
 #[must_use]
 pub const fn power(base: u32) -> u32 {

@@ -882,7 +882,7 @@ fn strength_resolution_matches_icarus_verilog() {
     );
 }
 
-/// Verilator is two-state and models strength only partly. 5.050 accepts a
+/// Verilator is two-state and models strength only partly. 5.054 accepts a
 /// drive strength whose two sides are equal and resolves known values by
 /// strength; it also accepts an unequal pair such as `(strong1, weak0)` when
 /// the values are decided, but rejects it when a driver's value is `x`,
