@@ -149,7 +149,15 @@ fn begin_keywords(cursor: &mut Cursor) -> Result<Option<String>, String> {
     }
 }
 
-fn pragma_expression(cursor: &mut Cursor) -> Result<(), String> {
+/// The deepest nesting of parentheses accepted in a pragma expression.
+const MAX_PRAGMA_DEPTH: usize = 256;
+
+fn pragma_expression(cursor: &mut Cursor, depth: usize) -> Result<(), String> {
+    if depth > MAX_PRAGMA_DEPTH {
+        return Err(format!(
+            "a pragma expression nests deeper than {MAX_PRAGMA_DEPTH} levels"
+        ));
+    }
     cursor.skip_blank();
     match cursor.peek() {
         Some(b'(') => {
@@ -159,7 +167,7 @@ fn pragma_expression(cursor: &mut Cursor) -> Result<(), String> {
                 if cursor.eat(b')') {
                     return Ok(());
                 }
-                pragma_expression(cursor)?;
+                pragma_expression(cursor, depth + 1)?;
                 cursor.skip_blank();
                 if cursor.eat(b',') {
                     continue;
@@ -222,7 +230,7 @@ fn pragma(cursor: &mut Cursor) -> Result<Option<String>, String> {
             return Err("expected `,` or the end of the line after a pragma expression".into());
         }
         first = false;
-        pragma_expression(cursor)?;
+        pragma_expression(cursor, 0)?;
     }
 }
 

@@ -217,7 +217,12 @@ struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     defined: &'a dyn Fn(&str) -> bool,
+    depth: usize,
 }
+
+/// The deepest nesting of parentheses and prefix operators accepted, so a
+/// hostile expression is an error rather than a stack overflow.
+const MAX_DEPTH: usize = 64;
 
 type Level = fn(&mut Parser) -> Result<Value, String>;
 
@@ -251,12 +256,24 @@ impl<'a> Parser<'a> {
         Ok(left)
     }
 
+    fn nested(&mut self, parse: fn(&mut Self) -> Result<Value, String>) -> Result<Value, String> {
+        if self.depth >= MAX_DEPTH {
+            return Err(format!(
+                "the expression nests deeper than {MAX_DEPTH} levels"
+            ));
+        }
+        self.depth += 1;
+        let value = parse(self);
+        self.depth -= 1;
+        value
+    }
+
     fn unary(&mut self) -> Result<Value, String> {
         let Some(op) = self.peek_op().filter(|op| UNARY.contains(op)) else {
             return self.primary();
         };
         self.pos += 1;
-        let value = self.unary()?;
+        let value = self.nested(Self::unary)?;
         let Value::Int(bits) = value else {
             return match (op, value) {
                 ("!", value) => Ok(Value::Int((value.as_real()? == 0.0) as i128)),
@@ -281,7 +298,7 @@ impl<'a> Parser<'a> {
             Token::Value(value) => Ok(value),
             Token::Ident(name) => Ok(Value::Int((self.defined)(&name) as i128)),
             Token::Left => {
-                let value = self.expression()?;
+                let value = self.nested(Self::expression)?;
                 match self.next() {
                     Ok(Token::Right) => Ok(value),
                     _ => Err("missing `)`".into()),
@@ -400,6 +417,7 @@ pub fn evaluate(text: &str, defined: &dyn Fn(&str) -> bool) -> Result<bool, Stri
         tokens: tokenize(text)?,
         pos: 0,
         defined,
+        depth: 0,
     };
     let value = parser.expression()?;
     if parser.pos != parser.tokens.len() {
@@ -433,6 +451,20 @@ mod tests {
         assert_eq!(eval("1 ? 2 : 3"), Err("unexpected `?`".into()));
         assert_eq!(eval("1 +"), Err("the expression ends early".into()));
         assert_eq!(eval(""), Err("the expression ends early".into()));
+    }
+
+    #[test]
+    fn nesting_is_bounded() {
+        let deep =
+            |open: &str, close: &str| format!("{}1{}", open.repeat(100_000), close.repeat(100_000));
+        let error = Err(format!(
+            "the expression nests deeper than {MAX_DEPTH} levels"
+        ));
+        assert_eq!(eval(&deep("(", ")")), error);
+        assert_eq!(eval(&deep("!", "")), error);
+        assert_eq!(eval(&deep("-(", ")")), error);
+        let ok = |n: usize| format!("{}1{}", "(".repeat(n), ")".repeat(n));
+        assert_eq!(eval(&ok(MAX_DEPTH)), Ok(true));
     }
 
     #[test]

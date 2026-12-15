@@ -114,10 +114,12 @@ impl SourceFile {
     pub fn line_column(&self, offset: usize) -> (u32, u32) {
         let line = self.line_of(offset);
         let start = self.line_starts[line as usize - 1] as usize;
-        let column = self.text[start..offset.min(self.text.len())]
-            .chars()
-            .count()
-            + 1;
+        // An offset inside a multi-byte character reports that character.
+        let mut end = offset.min(self.text.len());
+        while !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let column = self.text[start..end].chars().count() + 1;
         (line, column as u32)
     }
 
@@ -463,6 +465,14 @@ mod tests {
         assert_eq!(file.line_column(6), (2, 3));
         assert_eq!(file.line_column(7), (3, 1));
         assert_eq!(file.line_text(2), "lé");
+    }
+
+    #[test]
+    fn an_offset_inside_a_character_reports_that_character() {
+        let file = file("w \u{3c0}x\n");
+        assert_eq!(file.line_column(2), (1, 3));
+        assert_eq!(file.line_column(3), (1, 3));
+        assert_eq!(file.line_column(4), (1, 4));
     }
 
     #[test]

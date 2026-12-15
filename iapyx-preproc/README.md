@@ -40,7 +40,10 @@ expansion of `` `ONE ``.
 text macros expanded in it first: integers in every base, reals, strings,
 the arithmetic, bitwise, shift, comparison and logical operators. A name
 that is not a macro stands for whether a macro of that name is defined, so
-`` `elsif FEATURE `` means what `` `ifdef FEATURE `` means.
+`` `elsif FEATURE `` means what `` `ifdef FEATURE `` means. Parentheses and
+prefix operators nest at most 64 deep in an expression, and parentheses at
+most 256 deep in a `` `pragma `` expression; deeper is an error, not a
+crash.
 
 The standard says an `` `include `` file is found by the tool's own search
 (IEEE 1364-2005 §19.6); this one searches, in order, the path as written,

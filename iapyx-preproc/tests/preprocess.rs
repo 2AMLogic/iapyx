@@ -659,3 +659,41 @@ fn source_that_is_not_utf8_is_reported() {
         .iter()
         .any(|d| d.message.contains("not UTF-8")));
 }
+
+#[test]
+fn deeply_nested_expressions_are_an_error_not_a_stack_overflow() {
+    let memory = Memory::default();
+    let depth = 100_000;
+    let parens = format!("{}1{}", "(".repeat(depth), ")".repeat(depth));
+    let bangs = format!("{}1", "!".repeat(depth));
+    for text in [
+        format!("`ifdef NOPE\n`elsif {parens}\n`endif\n"),
+        format!("`ifdef NOPE\n`elsif {bangs}\n`endif\n"),
+        format!("`pragma p {}\n", "(".repeat(depth)),
+    ] {
+        let out = memory.one(&text);
+        assert!(out.has_errors());
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.message.contains("nests deeper")),
+            "{:?}",
+            out.diagnostics
+        );
+    }
+    let fine = format!("`pragma p {}1{}\n", "(".repeat(50), ")".repeat(50));
+    assert!(!memory.one(&fine).has_errors());
+}
+
+#[test]
+fn an_offset_inside_a_multi_byte_character_is_mapped_to_that_character() {
+    let text = "wire \u{3c0}x;\n";
+    let out = Memory::default().one(text);
+    let pi = out.text.find('\u{3c0}').unwrap();
+    let at = out.map.position(pi).unwrap();
+    assert_eq!(
+        out.map.position(pi + 1).unwrap().to_string(),
+        at.to_string()
+    );
+    assert!(out.map.position(pi + 2).is_some());
+}
