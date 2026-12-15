@@ -509,7 +509,7 @@ def table_waves(results):
 def table_reasons(results):
     out = [
         "| Simulator | Reason | Callbacks out | Into Python | µs per callback |",
-        "|---|---|---|---|",
+        "|---|---|---|---|---|",
     ]
     sims = []
     for result in results:

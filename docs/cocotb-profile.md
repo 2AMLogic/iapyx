@@ -36,7 +36,7 @@ is claimed.
    entry into Python costs 8–23 µs under
    Icarus Verilog and 16–50 µs under Verilator.
 3. **A short bench is start-up.** The three cocotb examples spend
-   82–85% of their span in
+   82–85% of their span under Icarus Verilog and 79–87% under Verilator in
    the first entry into Python, where cocotb imports the test modules and
    discovers the tests, and 39–48 ms
    before that in starting the interpreter and importing cocotb. The AXI
@@ -214,7 +214,7 @@ Over every bench of this simulator. Into Python counts the callbacks during whic
 
 <!-- profile:reasons -->
 | Simulator | Reason | Callbacks out | Into Python | µs per callback |
-|---|---|---|---|
+|---|---|---|---|---|
 | **icarus** | | | |
 | | `cbValueChange` | 7743481 | 3874524 | 15.83 |
 | | `cbReadWriteSynch` | 7095796 | 7095796 | 3.60 |
@@ -352,7 +352,7 @@ Over every bench of this simulator. Into Python counts the callbacks during whic
 
 <!-- profile:reasons -->
 | Simulator | Reason | Callbacks out | Into Python | µs per callback |
-|---|---|---|---|
+|---|---|---|---|---|
 | **verilator** | | | |
 | | `cbValueChange` | 7739032 | 3872308 | 14.80 |
 | | `cbAfterDelay` | 4903062 | 6342 | 0.95 |
@@ -472,10 +472,17 @@ mostly Python and start-up, which is the reference's cost and not iapyx's.
 - **The measurer's own cost.** Each VPI call and callback carries two clock
   readings and a few counters; each entry into Python also a wrapper call and
   two calls into the profiler's library. A bench run with the profiler
-  installed but inactive, so counted and not timed in Python, took
-  16% of the wall on the bench with the cheapest entries (`eth-axis-tx` under Icarus Verilog: 17.8 s against 15.3 s, three samples each, interleaved) and a difference within the run-to-run noise on a bench with 21 µs entries (`axil-ram`), which puts it at about 1.5 µs an entry. The C half's cost is two clock readings and a few counters per VPI call and per callback, under 3% of the wall on any bench. of the wall time of the profiled run on the same samples, which
-  puts the cost at a few per cent of the Python time at most. That cost
-  falls on Python's share, so Python's share is, if anything, overstated.
+  installed but inactive, so counted and not timed in Python, ran
+  faster than the profiled run by 16% of the profiled wall on the bench with
+  the cheapest entries (`eth-axis-tx` under Icarus Verilog: 15.3 s inactive
+  against 17.8 s profiled, three samples each, interleaved) and by a
+  difference within the run-to-run noise on a bench with 21 µs entries
+  (`axil-ram`), which puts the Python half at about 1.5 µs an entry. The C
+  half's cost is two clock readings and a few counters per VPI call and per
+  callback, under 3% of the wall on any bench. The Python half's cost falls on
+  Python's share, so Python's share is, if anything, overstated; the C half's
+  cost falls on the kernel, because the value-change callback the profiler
+  registers on the clock runs with no cocotb code in progress.
 - **One clock, constant.** Crossings per clock need a clock, and the timers'
   simulation time is placed from a clock of constant period; the corpus
   benches have one, and a bench with several clocks or a changing period

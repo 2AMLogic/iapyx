@@ -551,10 +551,15 @@ static void write_json(void) {
 }
 
 static PLI_INT32 (*real_vpi_control)(PLI_INT32, ...);
+/* cocotb only calls vpi_control(vpiFinish, vpiDiagTimeLoc); one int argument. */
 PLI_INT32 vpi_control(PLI_INT32 operation, ...) {
     if (!real_vpi_control) {
         real_vpi_control = (PLI_INT32(*)(PLI_INT32, ...)) real("vpi_control");
     }
+    va_list ap;
+    va_start(ap, operation);
+    int diag = va_arg(ap, int);
+    va_end(ap);
     int finish = (operation == vpiFinish || operation == vpiStop) && !finish_seen;
     if (finish && r_get_time) {
         s_vpi_time t;
@@ -565,7 +570,7 @@ PLI_INT32 vpi_control(PLI_INT32 operation, ...) {
     }
     uint64_t t0 = now_ns();
     activity(t0);
-    PLI_INT32 v = real_vpi_control(operation);
+    PLI_INT32 v = real_vpi_control(operation, diag);
     uint64_t t1 = now_ns();
     account(R_vpi_control, t1 - t0);
     activity(t1);
