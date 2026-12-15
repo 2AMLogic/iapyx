@@ -55,13 +55,17 @@ status, so a test harness can call them where it would call `iverilog` or
 
 1. The source archive is downloaded and its SHA-256 compared with `sha256`
    before anything is extracted. A different archive stops the build.
-2. The tool is configured for its final path, built with `make`, installed into
-   a staging directory with `DESTDIR`, then moved into place. A half-finished
-   build is never left where a wrapper can find it.
-3. The installed binary is asked for its version (`-V` for `iverilog`,
-   `--version` for `verilator`) and the answer must equal `version`. This
-   check runs on every `ensure`, every wrapper call and every `smoke`, not
-   only after a build, so a binary that does not match its pin is never run.
+2. The tool is configured for its final path, built with `make` and installed
+   into a staging directory with `DESTDIR`. The staged binary is asked for its
+   version (`-V` for `iverilog`, `--version` for `verilator`) before it is
+   moved into place, and a build that reports anything other than `version`
+   fails there: no install directory and no stamp are left under the wrong
+   version's name. A half-finished build is never left where a wrapper can
+   find it.
+3. The installed binary is asked again for its version and the answer must
+   equal `version`. This check runs on every `ensure`, every wrapper call and
+   every `smoke`, not only after a build, so a binary that does not match its
+   pin is never run.
 4. A stamp inside the install directory records a digest of the tool's pins
    and of the build recipe. Changing either makes the next `ensure` rebuild.
 
