@@ -1279,11 +1279,51 @@ fn a_block_comment_spanning_lines_on_a_directive_line_stays_in_the_directive() {
         "`ifdef A",
         "`define FOO 1",
     ] {
-        let source = format!("{directive} /* note\nmore */\nmodule m; endmodule\n");
-        // Were any word of the comment lexed as code, it would be reported.
-        let parse = parse(&source);
-        assert!(parse.is_ok(), "{directive}: {}", parse.render("test.v"));
+        // Code may follow the closing `*/` on its line or on the next.
+        for tail in ["\n", " "] {
+            let source = format!("{directive} /* note\nmore */{tail}module m; endmodule\n");
+            let parse = parse(&source);
+            assert!(parse.is_ok(), "{directive}: {}", parse.render("test.v"));
+            assert_eq!(parse.syntax().text(), source);
+            // A module that silently vanishes passes the two checks above.
+            // A `define body continues after its comment, so it swallows the
+            // same-line tail by design (the macro's text, not source).
+            if !(directive.starts_with("`define") && tail == " ") {
+                assert_eq!(
+                    parse.syntax().child_nodes(MODULE_DECL).count(),
+                    1,
+                    "{directive} {tail:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_single_line_block_comment_on_a_directive_line_does_not_swallow_the_code_after_it() {
+    let source = "`timescale 1ns/1ps /* a */ module m; endmodule module n; endmodule\n";
+    let parse = parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("test.v"));
+    assert_eq!(parse.syntax().text(), source);
+    assert_eq!(parse.syntax().child_nodes(MODULE_DECL).count(), 2);
+}
+
+#[test]
+fn an_unterminated_block_comment_on_a_directive_line_is_reported() {
+    for source in [
+        "`timescale 1ns/1ps /* note\nmodule m; endmodule\n",
+        "`include \"a.v\" /* note\n",
+        "`define FOO 1 /* note\nmodule m; endmodule\n",
+    ] {
+        let parse = parse(source);
         assert_eq!(parse.syntax().text(), source);
+        assert_eq!(parse.diagnostics().len(), 1, "{source:?}");
+        assert!(
+            parse
+                .render("test.v")
+                .contains("unterminated block comment"),
+            "{source:?}"
+        );
     }
 }
 

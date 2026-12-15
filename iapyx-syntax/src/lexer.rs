@@ -335,15 +335,23 @@ impl<'a> Lexer<'a> {
                 {
                     self.pos += 3
                 }
+                // Outside a `define` body a block comment ends the directive's
+                // arguments: the comment is lexed on its own as trivia (so it
+                // may span lines and an unterminated one is reported) and the
+                // text after its `*/` is source, not part of the directive.
+                b'/' if !continued && self.peek_at(1) == Some(b'*') => return,
+                // In a `define` body a comment is replaced by a space and the
+                // body goes on after it, so the token covers the whole comment.
                 b'/' if self.peek_at(1) == Some(b'*') => {
+                    let start = self.pos;
                     self.pos += 2;
-                    // A block comment runs to its `*/` even across lines, so
-                    // the directive's token covers the whole comment.
                     while !self.starts_with(b"*/") && self.pos < self.bytes.len() {
                         self.pos += 1;
                     }
                     if self.starts_with(b"*/") {
                         self.pos += 2;
+                    } else {
+                        self.error(start, "unterminated block comment");
                     }
                 }
                 _ => self.pos += 1,

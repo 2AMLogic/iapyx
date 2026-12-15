@@ -100,15 +100,25 @@ the file still parses.
   `+:` and `-:` are tokens of the language (A.8.3), so maximal munch makes
   the spaced `+ :` unlexable as written. Icarus Verilog 13.0 accepts `+:`
   and rejects `+ :` ("Invalid simple path"); this parser does the same.
-- A block comment that starts on a compiler-directive line runs to its
-  `*/` even across lines, and the directive's trivia token covers all of
-  it, for `` `timescale ``, `` `include ``, `` `ifdef `` and the rest. Both
-  references accept those. They disagree only on `` `define `` (§19.3.1):
-  Icarus Verilog 13.0 rejects a macro body whose comment crosses a line
-  ("Unterminated comment in define") and Verilator accepts it. This parser
-  accepts it, as Verilator does, rather than reject input a reference
-  takes; the standard's text on macro bodies does not settle it, and
-  the case is recorded here as an open disagreement.
+- A block comment on a compiler-directive line ends the directive's
+  arguments for `` `timescale ``, `` `include ``, `` `ifdef `` and the rest
+  (§19.3.1). The comment is its own trivia token, so it may span lines, an
+  unterminated one is reported like any other, and the text after its `*/`
+  is source. Both references accept a multi-line comment there and find
+  the module that follows it. For a single-line comment before code on the
+  same line, `` `timescale 1ns/1ps /* a */ module m; endmodule ``, they
+  disagree: Icarus Verilog 13.0 accepts it and Verilator rejects it
+  ("`timescale timeprecision syntax error"). This parser accepts it, as
+  Icarus does, rather than swallow the module silently; the standard does
+  not settle it. A comment between a directive's own arguments
+  (`` `timescale 1ns/*c*/1ps ``) is therefore reported, not accepted.
+- A `` `define `` body is the exception: a comment in it is replaced by a
+  space and the body continues, so the token covers the whole comment, even
+  across lines. Icarus Verilog 13.0 rejects a macro body whose comment
+  crosses a line ("Unterminated comment in define") and Verilator accepts
+  it. This parser accepts it, as Verilator does, rather than reject input a
+  reference takes; the standard's text on macro bodies does not settle it,
+  and the case is recorded here as an open disagreement.
 
 ## Known gap in the evidence
 
