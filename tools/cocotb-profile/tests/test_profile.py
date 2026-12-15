@@ -2,9 +2,11 @@
 
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
+from itertools import pairwise
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -181,6 +183,28 @@ class Document(unittest.TestCase):
             blocks.append((title, "\n".join(lines).strip()))
         return blocks
 
+    def cells(self, row):
+        """The cells of a table row; the pipes around the first and the last cell are optional."""
+        return [cell.strip() for cell in row.strip().removeprefix("|").removesuffix("|").split("|")]
+
+    def is_delimiter(self, row):
+        """A GFM delimiter row: every cell is hyphens, with a colon allowed at either end."""
+        return all(re.fullmatch(r":?-+:?", cell) for cell in self.cells(row))
+
+    def tables(self, text):
+        """Every table in `text` as (header cells, delimiter cells), in order."""
+        return [(self.cells(header), self.cells(delimiter))
+                for header, delimiter in pairwise(text.splitlines()) if self.is_delimiter(delimiter)]
+
+    def assert_well_formed(self, text, where):
+        """Every table in `text` has a delimiter row with as many cells as its header."""
+        for header, delimiter in self.tables(text):
+            self.assertEqual(
+                len(delimiter), len(header),
+                f"{where}: the table of {' | '.join(header)} has a {len(delimiter)}-cell delimiter row "
+                f"under a {len(header)}-cell header",
+            )
+
     def test_the_tables_are_the_data(self):
         doc = self.blocks(support.DOC.read_text(encoding="utf-8"))
         for sim in ("icarus", "verilator"):
@@ -191,6 +215,15 @@ class Document(unittest.TestCase):
         titles = [title for title, _ in self.blocks(support.DOC.read_text(encoding="utf-8"))]
         for title in ("split", "crossings", "routines", "reasons", "waves", "answers"):
             self.assertEqual(titles.count(title), 2, title)
+
+    def test_the_tool_emits_well_formed_tables(self):
+        for sim in ("icarus", "verilator"):
+            for title, table in self.blocks(tool.report(data(sim))):
+                self.assertEqual(len(self.tables(table)), 1, f"{sim}: {title} is not one table")
+                self.assert_well_formed(table, f"{sim}: {title}")
+
+    def test_the_document_tables_are_well_formed(self):
+        self.assert_well_formed(support.DOC.read_text(encoding="utf-8"), "docs/cocotb-profile.md")
 
 
 if __name__ == "__main__":
