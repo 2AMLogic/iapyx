@@ -175,17 +175,33 @@ const PROGRAMS: &[&str] = &[
         "`define FOO(x,y) (x + y)\n",
         "module m; assign w = `FOO(1,2); endmodule\n",
     ),
+    concat!(
+        "`define FOO bar\n",
+        "module top; wire \\x`FOO y; endmodule\n",
+    ),
+    concat!(
+        "`define M(a) \\a[0] = 1;\n",
+        "module top; wire z; initial `M(z); endmodule\n",
+    ),
 ];
 
 /// The cases a reference decides its own way, with why. Each is recorded in
 /// the README under the differential record.
-const DISAGREEMENTS: &[(usize, &str, &str)] = &[(
-    3,
-    "iverilog",
-    "Icarus Verilog substitutes a formal argument inside a string literal; the macro string
+const DISAGREEMENTS: &[(usize, &str, &str)] = &[
+    (
+        3,
+        "iverilog",
+        "Icarus Verilog substitutes a formal argument inside a string literal; the macro string
          is the standard's way to allow that, and Verilator and iapyx leave the literal as
          written",
-)];
+    ),
+    (
+        13,
+        "verilator",
+        "Verilator keeps a macro use inside an escaped identifier as written; Icarus Verilog
+         and iapyx expand it there",
+    ),
+];
 
 fn simulator(name: &str) -> Option<(PathBuf, String)> {
     let flag = if name == "iverilog" {
