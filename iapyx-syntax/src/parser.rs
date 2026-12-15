@@ -1114,16 +1114,24 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// `specparam [range] name = expr {, ...} ;` (§13.2).
+    /// `specparam [range] name = expr {, ...} ;` (§13.2). A name that
+    /// begins `PATHPULSE$` followed by `= ( ... )` is a
+    /// `pulse_control_specparam` (A.2.4): a reject limit and an optional
+    /// error limit.
     fn specparam_decl(&mut self) {
         let mark = self.start(SPECPARAM_DECL);
         self.bump();
         self.opt_dimension();
         loop {
             let assign = self.start(SPECPARAM_ASSIGN);
+            let pulse = self.at_pulse_control();
             self.name();
             self.expect(EQ);
-            self.mintypmax();
+            if pulse {
+                self.pulse_control();
+            } else {
+                self.mintypmax();
+            }
             self.complete(assign);
             if !self.eat(COMMA) {
                 break;
@@ -1133,6 +1141,30 @@ impl<'s> Parser<'s> {
             }
         }
         self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// Whether a `pulse_control_specparam` (A.2.4) is assigned here: a
+    /// simple identifier beginning `PATHPULSE$`, then `= (`. Without the
+    /// parenthesis the name is that of an ordinary specparam, which the
+    /// grammar allows, so the value decides.
+    fn at_pulse_control(&self) -> bool {
+        self.at(IDENT)
+            && self.text().starts_with("PATHPULSE$")
+            && self.nth(1) == EQ
+            && self.nth(2) == LPAREN
+    }
+
+    /// `( reject [, error] )`: the limits of a `PATHPULSE$` specparam
+    /// (A.2.4). Each is a `constant_mintypmax_expression`.
+    fn pulse_control(&mut self) {
+        let mark = self.start(PULSE_CONTROL);
+        self.expect(LPAREN);
+        self.mintypmax();
+        if self.eat(COMMA) {
+            self.mintypmax();
+        }
+        self.expect(RPAREN);
         self.complete(mark);
     }
 
@@ -1839,40 +1871,66 @@ impl<'s> Parser<'s> {
         if self.at(PLUS) || self.at(DASH) {
             self.bump();
         }
-        if self.eat(EQ_GT) {
-            self.path_terminal();
+        let connection = if self.eat(EQ_GT) {
+            Some(false)
         } else if self.eat(STAR_GT) {
-            self.path_terminal();
-            while self.eat(COMMA) {
-                self.path_terminal();
-            }
+            Some(true)
         } else {
             self.error("expected `=>` or `*>` in a path description");
-        }
-        if self.eat(COLON) {
-            self.expr();
+            None
+        };
+        if let Some(full) = connection {
+            self.path_output(full);
         }
         self.expect(RPAREN);
         self.complete(mark);
     }
 
-    /// One end of a path: a name with an optional select.
-    fn path_terminal(&mut self) {
+    /// The output end of a path (§13.3): one terminal, or a comma list
+    /// for a full connection `*>`. A parenthesis opens the
+    /// `( out {, out} [+|-] : source )` of an edge-sensitive path, where
+    /// the polarity operator fuses with the colon into the `+:` or `-:`
+    /// token (A.7.4, A.8.3). The list of outputs belongs to that form
+    /// alone, so it needs the data source.
+    fn path_output(&mut self, full: bool) {
         if self.at_paren_expr() {
             self.bump();
             self.path_terminal();
-            // `( out [+|-] : source )`: the polarity operator fuses with
-            // the colon into the `+:` or `-:` token (A.7.4, A.8.3).
+            let listed = self.eat(COMMA);
+            if listed {
+                self.path_terminal();
+                while self.eat(COMMA) {
+                    self.path_terminal();
+                }
+            }
             if self.eat(COLON) || self.eat(PLUS_COLON) || self.eat(DASH_COLON) {
                 self.expr();
+            } else if listed {
+                self.error(format!(
+                    "expected `:` and a data source, found {}",
+                    self.found()
+                ));
             }
             self.expect(RPAREN);
         } else {
-            self.name();
-            if self.at(LBRACKET) {
-                self.select();
+            self.path_terminal();
+            while full && self.eat(COMMA) {
+                self.path_terminal();
             }
         }
+        if self.eat(COLON) {
+            self.expr();
+        }
+    }
+
+    /// One end of a path: a name with an optional select.
+    fn path_terminal(&mut self) {
+        let mark = self.start(PATH_TERMINAL);
+        self.name();
+        if self.at(LBRACKET) {
+            self.select();
+        }
+        self.complete(mark);
     }
 
     /// The delay of a path: one value, or a parenthesised list of two or
