@@ -780,52 +780,34 @@ impl<'s> Parser<'s> {
     /// interface port `bus.slave name`, `.name([expr])`, `{a, b}` or a name.
     pub(super) fn sv_port_or_decl(&mut self) {
         self.attributes();
-        if self.kind().is_port_direction() {
-            let mark = self.start(PORT_DECL);
-            self.bump();
-            if self.at(DOT) {
-                // `[dir] . name ( [expression] )`: a port of a non-ANSI
-                // list, declared elsewhere, with its direction.
-                self.bump();
-                self.port_name_and_value();
-                self.complete(mark);
-                return;
-            }
-            self.port_data_type();
-            let item = self.start(DECL_ITEM);
-            self.name();
-            self.unpacked_dimensions();
-            if self.eat(EQ) {
-                self.expr();
-            }
-            self.complete(item);
-            self.complete(mark);
-        } else if self.at(KW_interface)
-            || matches!(self.kind(), IDENT | ESCAPED_IDENT) && self.sv_at_interface_port()
+        let has_direction = self.kind().is_port_direction();
+        if has_direction
+            || self.kind().is_net_type()
+            || self.at_any(&[KW_var, KW_signed, KW_unsigned, LBRACKET])
+            || self.sv_at_data_type()
         {
             let mark = self.start(PORT_DECL);
-            if self.eat(KW_interface) {
-                // `interface [ . modport ] port`: no interface is named.
-                if self.eat(DOT) {
-                    self.name();
-                }
-            } else if self.sv_at_type_name() {
-                // `my_t [3:0] port`: a data type with its packed dimensions.
-                self.sv_data_type_or_implicit();
+            if has_direction {
+                self.bump();
+            }
+            if has_direction && self.eat(DOT) {
+                // `dir . name ( [expression] )`: the port is declared elsewhere.
+                self.port_name_and_value();
             } else {
-                // `bus port` or `bus.modport port`: an interface's instance.
+                self.port_data_type();
+                self.sv_header_port_item();
+            }
+            self.complete(mark);
+        } else if self.at(KW_interface) || self.sv_at_modport_name() {
+            let mark = self.start(PORT_DECL);
+            // `interface [.modport] port` or `bus.modport port`.
+            if !self.eat(KW_interface) {
                 self.name();
-                if self.eat(DOT) {
-                    self.name();
-                }
             }
-            let item = self.start(DECL_ITEM);
-            self.name();
-            self.unpacked_dimensions();
-            if self.eat(EQ) {
-                self.expr();
+            if self.eat(DOT) {
+                self.name();
             }
-            self.complete(item);
+            self.sv_header_port_item();
             self.complete(mark);
         } else if self.at(KW_if) && self.nth(1) == LPAREN {
             let mark = self.start(PORT_DECL);
@@ -857,22 +839,24 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// Whether an identifier opens a port declared by its type or by an
-    /// interface: `bus name`, `bus.modport name` or `my_t [3:0] name`
-    /// (§A.1.3 `interface_port_header`, `ansi_port_declaration`). A plain
-    /// port name is followed by a comma, a bracket or a close.
-    fn sv_at_interface_port(&self) -> bool {
-        match self.nth(1) {
-            IDENT | ESCAPED_IDENT => true,
-            DOT => matches!(self.nth(3), IDENT | ESCAPED_IDENT),
-            LBRACKET => {
-                matches!(
-                    self.nth(self.after_balanced_brackets(1)),
-                    IDENT | ESCAPED_IDENT
-                )
-            }
-            _ => false,
+    /// The name, dimensions and optional default of an ANSI port.
+    fn sv_header_port_item(&mut self) {
+        let item = self.start(DECL_ITEM);
+        self.name();
+        self.unpacked_dimensions();
+        if self.eat(EQ) {
+            self.expr();
         }
+        self.complete(item);
+    }
+
+    /// Whether an interface and modport precede the port name, as in
+    /// `bus.slave port` (§A.1.3).
+    fn sv_at_modport_name(&self) -> bool {
+        self.at_any(&[IDENT, ESCAPED_IDENT])
+            && self.nth(1) == DOT
+            && matches!(self.nth(2), IDENT | ESCAPED_IDENT)
+            && matches!(self.nth(3), IDENT | ESCAPED_IDENT)
     }
 
     /// Whether the `n`-th token ahead opens a port name: `.name` or a
@@ -881,9 +865,8 @@ impl<'s> Parser<'s> {
         matches!(self.nth(n), DOT | IDENT | ESCAPED_IDENT)
     }
 
-    /// The optional type of a port after its direction: a net type, `var`
-    /// with a data type, a data type, or the implicit data type
-    /// (§A.1.3 `port_direction` and what follows).
+    /// The type of a port: a net type, `var` with a data type, an explicit
+    /// data type, or an implicit data type (§A.1.3).
     pub(super) fn port_data_type(&mut self) {
         if self.kind().is_net_type() {
             let net = self.start(NET_TYPE);

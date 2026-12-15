@@ -526,25 +526,20 @@ pub fn exprs(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + use<> {
 /// The first expression among a node's direct children, a string
 /// literal included.
 pub fn first_expr(node: &SyntaxNode) -> Option<Expr> {
-    node.children_with_tokens()
-        .find_map(|element| match element {
-            crate::syntax::SyntaxElement::Node(node) => expr_of(node),
-            crate::syntax::SyntaxElement::Token(token) => {
-                (token.kind() == STRING).then_some(Expr::Str(token))
-            }
-        })
+    node.children_with_tokens().find_map(expr_from_element)
 }
 
 /// Every expression among a node's direct children, string literals
 /// included.
 pub fn all_exprs(node: SyntaxNode) -> impl Iterator<Item = Expr> + use<> {
-    node.children_with_tokens()
-        .filter_map(|element| match element {
-            crate::syntax::SyntaxElement::Node(node) => expr_of(node),
-            crate::syntax::SyntaxElement::Token(token) => {
-                (token.kind() == STRING).then_some(Expr::Str(token))
-            }
-        })
+    node.children_with_tokens().filter_map(expr_from_element)
+}
+
+fn expr_from_element(element: SyntaxElement) -> Option<Expr> {
+    match element {
+        SyntaxElement::Node(node) => expr_of(node),
+        SyntaxElement::Token(token) => (token.kind() == STRING).then_some(Expr::Str(token)),
+    }
 }
 
 /// The first token of a node, as text.
@@ -1013,9 +1008,9 @@ impl Port {
 }
 
 impl PortDecl {
-    /// The direction: `input`, `output` or `inout`.
+    /// The direction keyword, when written: `input`, `output` or `inout`.
     pub fn direction(&self) -> Option<&str> {
-        first_text(&self.0)
+        direct_token_text(&self.0, &[KW_input, KW_output, KW_inout])
     }
 
     /// The net type or `reg`, when the declaration names one.
@@ -2086,11 +2081,7 @@ impl ParBlock {
     /// The keyword that closes the block: `join`, `join_any` or
     /// `join_none` (IEEE 1800 §9.3.2).
     pub fn join_kind(&self) -> Option<&str> {
-        self.0
-            .descendant_tokens()
-            .filter(|token| !token.is_trivia())
-            .find(|token| token.kind().is_block_end())
-            .map(|token| self.0.text_at(token.text_range()))
+        direct_token_text(&self.0, &[KW_join, KW_join_any, KW_join_none])
     }
 }
 
@@ -2915,9 +2906,13 @@ impl AssignPattern {
             .filter_map(PatternItem::cast)
     }
 
-    /// The values of the elements, keys included where they are types.
+    /// The value expression nodes of the elements, in source order.
     pub fn values(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
-        exprs(&self.0)
+        self.items().filter_map(|item| {
+            item.value_elements()
+                .filter_map(SyntaxElement::into_node)
+                .find(|node| node.kind() == EXPR || expr_kind(node.clone()).is_some())
+        })
     }
 }
 
@@ -2927,34 +2922,10 @@ impl PatternItem {
     /// or an index. A `default` key and a type that is one keyword are
     /// tokens, and `None` here.
     pub fn key(&self) -> Option<SyntaxNode> {
-        let mut tokens = self.0.children_with_tokens().peekable();
-        if matches!(
-            tokens.peek().map(|element| match element {
-                crate::syntax::SyntaxElement::Token(token) => token.kind(),
-                crate::syntax::SyntaxElement::Node(_) => SyntaxKind::EOF,
-            }),
-            Some(DOT)
-        ) {
-            return self.0.children().next();
-        }
-        // A key that is a node stands before the `:`; a `default` key does
-        // not, so the first node is the value.
-        let mut colon = false;
-        for element in tokens {
-            match element {
-                crate::syntax::SyntaxElement::Token(token)
-                    if !token.is_trivia() && token.kind() == COLON =>
-                {
-                    colon = true;
-                }
-                crate::syntax::SyntaxElement::Node(_) => break,
-                _ => {}
-            }
-        }
-        if colon {
-            None
-        } else {
-            self.0.children().next()
+        let first = self.0.children().next()?;
+        match self.colon() {
+            Some(colon) => (first.text_range().end <= colon.text_range().start).then_some(first),
+            None => has_direct_token(&self.0, DOT).then_some(first),
         }
     }
 
@@ -2965,8 +2936,7 @@ impl PatternItem {
             .is_some_and(|token| token.kind() == KW_default)
     }
 
-    /// The key's text, when it has one: `default`, a type, a name or an
-    /// index.
+    /// The text of a key node or the `default` keyword.
     pub fn key_text(&self) -> Option<&str> {
         if self.is_default() {
             return Some("default");
@@ -2976,8 +2946,23 @@ impl PatternItem {
 
     /// The value of the element.
     pub fn value(&self) -> Option<Expr> {
-        let key = self.key();
-        all_exprs(self.0.clone()).find(|expr| expr.node() != key.as_ref())
+        self.value_elements().find_map(expr_from_element)
+    }
+
+    fn colon(&self) -> Option<SyntaxToken> {
+        direct_tokens(&self.0).find(|token| token.kind() == COLON)
+    }
+
+    fn value_elements(&self) -> impl Iterator<Item = SyntaxElement> {
+        let start = match self.colon() {
+            Some(colon) => colon.text_range().end,
+            // A shorthand `.name` pattern has no separate value.
+            None if has_direct_token(&self.0, DOT) => self.0.text_range().end,
+            None => self.0.text_range().start,
+        };
+        self.0
+            .children_with_tokens()
+            .skip_while(move |element| element.text_range().start < start)
     }
 }
 

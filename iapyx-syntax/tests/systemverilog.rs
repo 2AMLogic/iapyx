@@ -985,6 +985,41 @@ fn packages_interfaces_and_modports() {
 }
 
 #[test]
+fn ansi_port_types_do_not_require_a_direction() {
+    let parsed = ok(concat!(
+        "package p; typedef logic signal_t; endpackage\n",
+        "interface bus(input logic clk); modport slave(input clk); endinterface\n",
+        "module dut(logic clk, input logic enable, logic reset, p::signal_t signal, bus.slave b); endmodule\n",
+    ));
+    let module = ast::ModuleDecl::cast(node(&parsed, MODULE_DECL)).unwrap();
+    let ports: Vec<_> = module
+        .header()
+        .unwrap()
+        .ports()
+        .unwrap()
+        .ports()
+        .map(|port| ast::PortDecl::cast(port).unwrap())
+        .collect();
+    assert_eq!(
+        ports
+            .iter()
+            .map(ast::PortDecl::direction)
+            .collect::<Vec<_>>(),
+        [None, Some("input"), None, None, None]
+    );
+    let names: Vec<_> = ports.iter().flat_map(ast::PortDecl::names).collect();
+    assert_eq!(
+        names
+            .iter()
+            .map(|name| name.name().unwrap())
+            .collect::<Vec<_>>(),
+        ["clk", "enable", "reset", "signal", "b"]
+    );
+    assert_eq!(ports[3].data_type().unwrap().text(), "p::signal_t");
+    assert_eq!(ports[4].text(), "bus.slave b");
+}
+
+#[test]
 fn processes_and_statements_of_ieee_1800() {
     let parsed = ok(concat!(
         "module m;\n",
@@ -1126,6 +1161,57 @@ fn processes_and_statements_of_ieee_1800() {
             .collect::<Vec<_>>(),
         [(Some("++"), false), (Some("--"), true)]
     );
+}
+
+#[test]
+fn a_fork_reports_its_own_join_kind() {
+    let parsed = ok("module dut; initial fork begin end fork ; join_any join_none endmodule");
+    let block = ast::ParBlock::cast(node(&parsed, PAR_BLOCK)).unwrap();
+    assert_eq!(block.join_kind(), Some("join_none"));
+    let nested = block.statements().nth(1).unwrap();
+    let StmtKind::Par(nested) = nested.kind() else {
+        panic!("expected a nested fork");
+    };
+    assert_eq!(nested.join_kind(), Some("join_any"));
+}
+
+#[test]
+fn assignment_pattern_values_exclude_their_keys() {
+    for (pattern, keys, expected_values) in [
+        ("'{0:10, 1:20}", [Some("0"), Some("1")], ["10", "20"]),
+        ("'{10, 20}", [None, None], ["10", "20"]),
+        ("'{1 ? 10 : 0, 20}", [None, None], ["1 ? 10 : 0", "20"]),
+        (
+            "'{default:10, int:20}",
+            [Some("default"), None],
+            ["10", "20"],
+        ),
+    ] {
+        let parsed = ok(&format!(
+            "module dut; int a[2]; initial a = {pattern}; endmodule"
+        ));
+        let pattern = ast::AssignPattern::cast(node(&parsed, ASSIGN_PATTERN)).unwrap();
+        let items: Vec<_> = pattern.items().collect();
+        let values: Vec<_> = pattern.values().collect();
+        assert_eq!(
+            items
+                .iter()
+                .map(ast::PatternItem::key_text)
+                .collect::<Vec<_>>(),
+            keys
+        );
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.value().unwrap().text().to_owned())
+                .collect::<Vec<_>>(),
+            expected_values
+        );
+        assert_eq!(
+            values.iter().map(SyntaxNode::text).collect::<Vec<_>>(),
+            expected_values
+        );
+    }
 }
 
 #[test]
