@@ -694,15 +694,136 @@ fn two_state_expressions_match_both_references() {
     );
 }
 
-/// Net resolution with strengths, checked against Icarus: every case is one
-/// wire driven by two continuous assignments with explicit strengths.
-///
-/// Drivers whose value is `x` under two different side strengths have an
-/// ambiguous strength (IEEE 1364-2005 §7.10.4). Icarus resolves those to `x`
-/// where this crate's strongest-side rule resolves to `0` or `1`, so those
-/// combinations are counted and left out of the comparison; see
-/// the "Differential record" section of `iapyx-value/README.md` for the
-/// recorded disagreement.
+/// One net driven by two continuous assignments with explicit strengths.
+struct StrengthCase {
+    drive_a: Drive,
+    drive_b: Drive,
+    /// Most significant first, as Verilog writes them.
+    bits_a: Vec<Bit>,
+    bits_b: Vec<Bit>,
+}
+
+/// Every pair of continuous-assignment drivers Verilog can write: each is one
+/// of the 24 `(strength1, strength0)` pairs over highz, weak, pull, strong and
+/// supply, less the pair that drives nothing, driving one of `0`, `1`, `x`, `z`.
+/// The charge strengths belong to `trireg` nets and are not legal here. The 16
+/// value pairs of a strength pair share two 8-bit wires.
+fn all_strength_cases() -> Vec<StrengthCase> {
+    const LEVELS: [Strength; 5] = [
+        Strength::HighZ,
+        Strength::Weak,
+        Strength::Pull,
+        Strength::Strong,
+        Strength::Supply,
+    ];
+    const VALUES: [Bit; 4] = [Bit::Zero, Bit::One, Bit::X, Bit::Z];
+    let drives: Vec<Drive> = LEVELS
+        .iter()
+        .flat_map(|s1| LEVELS.iter().map(move |s0| Drive::new(*s0, *s1)))
+        .filter(|d| *d != Drive::new(Strength::HighZ, Strength::HighZ))
+        .collect();
+    let mut cases = Vec::new();
+    for drive_a in &drives {
+        for drive_b in &drives {
+            for half in 0..2 {
+                let bits_a: Vec<Bit> = (0..8).map(|k| VALUES[(8 * half + k) / 4]).collect();
+                let bits_b: Vec<Bit> = (0..8).map(|k| VALUES[(8 * half + k) % 4]).collect();
+                cases.push(StrengthCase {
+                    drive_a: *drive_a,
+                    drive_b: *drive_b,
+                    bits_a,
+                    bits_b,
+                });
+            }
+        }
+    }
+    cases
+}
+
+/// Whether a driver drives nothing for a bit: its value is `z`, or falls on a
+/// highz side.
+fn drives_nothing(bit: Bit, drive: Drive) -> bool {
+    let (s0, s1) = drive.sides(bit);
+    s0 == Strength::HighZ && s1 == Strength::HighZ
+}
+
+/// Whether a driver's bit is an ambiguous strength (IEEE 1364-2005 §7.10.4):
+/// `x` under two different side strengths.
+fn ambiguous_driver(bit: Bit, drive: Drive) -> bool {
+    bit == Bit::X && drive.strength0 != drive.strength1
+}
+
+fn strength_module(cases: &[StrengthCase]) -> String {
+    let mut decls = String::new();
+    let mut setup = String::new();
+    let mut body = String::new();
+    for (id, case) in cases.iter().enumerate() {
+        let width = case.bits_a.len();
+        let digits = |bits: &[Bit]| -> String { bits.iter().map(|b| b.as_char()).collect() };
+        decls.push_str(&format!(
+            "  wire [{}:0] w{id};\n  reg [{}:0] a{id}, b{id};\n  assign ({}1, {}0) w{id} = a{id};\n  assign ({}1, {}0) w{id} = b{id};\n",
+            width - 1,
+            width - 1,
+            case.drive_a.strength1.as_str(),
+            case.drive_a.strength0.as_str(),
+            case.drive_b.strength1.as_str(),
+            case.drive_b.strength0.as_str()
+        ));
+        setup.push_str(&format!(
+            "    a{id} = {width}'b{}; b{id} = {width}'b{};\n",
+            digits(&case.bits_a),
+            digits(&case.bits_b)
+        ));
+        body.push_str(&format!("    $display(\"%0d %b\", {id}, w{id});\n"));
+    }
+    format!("module top;\n{decls}  initial begin\n{setup}    #1;\n{body}    $finish;\n  end\nendmodule\n")
+}
+
+fn strength_expected(case: &StrengthCase) -> String {
+    let (a, b) = (Vec4::from_bits(&case.bits_a), Vec4::from_bits(&case.bits_b));
+    resolve(&[
+        Driver {
+            drive: case.drive_a,
+            value: &a,
+        },
+        Driver {
+            drive: case.drive_b,
+            value: &b,
+        },
+    ])
+    .value
+    .to_string()
+}
+
+fn strength_mismatches(name: &str, cases: &[StrengthCase], output: &str) -> Vec<String> {
+    let seen = parse_output(output);
+    cases
+        .iter()
+        .enumerate()
+        .filter_map(|(id, case)| {
+            let want = strength_expected(case);
+            let got = seen.get(&id);
+            (got != Some(&want)).then(|| {
+                format!(
+                    "{name}: ({}, {}) {} and ({}, {}) {}: expected {want}, got {got:?}",
+                    case.drive_a.strength1.as_str(),
+                    case.drive_a.strength0.as_str(),
+                    case.bits_a.iter().map(|b| b.as_char()).collect::<String>(),
+                    case.drive_b.strength1.as_str(),
+                    case.drive_b.strength0.as_str(),
+                    case.bits_b.iter().map(|b| b.as_char()).collect::<String>()
+                )
+            })
+        })
+        .collect()
+}
+
+/// Net resolution with strengths, checked against Icarus: every pair of
+/// continuous-assignment drivers, 9216 bits in all, including the ambiguous
+/// strengths of IEEE 1364-2005 §7.10.4, a driver whose `x` has two different
+/// side strengths. Two drivers only: Icarus resolves three or more drivers
+/// with ambiguous strengths in source order (see the "Differential record"
+/// section of `iapyx-value/README.md`), so it is no oracle for those.
 #[test]
 fn strength_resolution_matches_icarus_verilog() {
     if find_tool("iverilog").is_none() {
@@ -711,80 +832,91 @@ fn strength_resolution_matches_icarus_verilog() {
         );
         return;
     }
-    let mut rng = Rng(0x5eed_0003);
-    let mut decls = String::new();
-    let mut setup = String::new();
-    let mut body = String::new();
-    let mut expected: BTreeMap<usize, String> = BTreeMap::new();
-    let mut ambiguous = 0;
-    let mut id = 0;
-    // Drive strengths only: the charge strengths small, medium and large
-    // belong to capacitive networks and are not legal on an assignment.
-    const DRIVE_LEVELS: [u8; 5] = [0, 3, 5, 6, 7];
-    while expected.len() < 400 {
-        let levels: Vec<Strength> = (0..4)
-            .map(|_| Strength::from_level(DRIVE_LEVELS[rng.below(5) as usize]).unwrap())
-            .collect();
-        let a = Vec4::from_bits(
-            &(0..8)
-                .map(|_| Bit::ALL[rng.below(4) as usize])
-                .collect::<Vec<Bit>>(),
-        );
-        let b = Vec4::from_bits(
-            &(0..8)
-                .map(|_| Bit::ALL[rng.below(4) as usize])
-                .collect::<Vec<Bit>>(),
-        );
-        let (da, db) = (
-            Drive::new(levels[0], levels[1]),
-            Drive::new(levels[2], levels[3]),
-        );
-        let ambiguous_driver =
-            |v: &Vec4, d: Drive| v.to_string().contains('x') && d.strength0 != d.strength1;
-        let no_drive = |d: Drive| d.strength0 == Strength::HighZ && d.strength1 == Strength::HighZ;
-        let skip =
-            no_drive(da) || no_drive(db) || ambiguous_driver(&a, da) || ambiguous_driver(&b, db);
-        if skip {
-            ambiguous += 1;
-            continue;
+    let cases = all_strength_cases();
+    let (mut bits, mut ambiguous, mut undriven) = (0, 0, 0);
+    for case in &cases {
+        for (a, b) in case.bits_a.iter().zip(&case.bits_b) {
+            bits += 1;
+            ambiguous += usize::from(
+                ambiguous_driver(*a, case.drive_a) || ambiguous_driver(*b, case.drive_b),
+            );
+            undriven +=
+                usize::from(drives_nothing(*a, case.drive_a) || drives_nothing(*b, case.drive_b));
         }
-        decls.push_str(&format!(
-            "  wire [7:0] w{id};\n  reg [7:0] a{id}, b{id};\n  assign ({}1, {}0) w{id} = a{id};\n  assign ({}1, {}0) w{id} = b{id};\n",
-            da.strength1.as_str(), da.strength0.as_str(), db.strength1.as_str(), db.strength0.as_str()
-        ));
-        setup.push_str(&format!("    a{id} = 8'b{a}; b{id} = 8'b{b};\n"));
-        body.push_str(&format!("    $display(\"%0d %b\", {id}, w{id});\n"));
-        let resolved = resolve(&[
-            Driver {
-                drive: da,
-                value: &a,
-            },
-            Driver {
-                drive: db,
-                value: &b,
-            },
-        ]);
-        expected.insert(id, resolved.value.to_string());
-        id += 1;
     }
-    let source = format!("module top;\n{decls}  initial begin\n{setup}    #1;\n{body}    $finish;\n  end\nendmodule\n");
     let dir = Scratch::new("strength");
-    let output = run_iverilog(&dir, &source);
-    let seen = parse_output(&output);
-    let mismatches: Vec<String> = expected
-        .iter()
-        .filter_map(|(id, want)| {
-            let got = seen.get(id);
-            (got != Some(want)).then(|| format!("strength case {id}: expected {want}, got {got:?}"))
-        })
-        .collect();
-    eprintln!("{} strength cases checked against Icarus Verilog, {} mismatches, {ambiguous} ambiguous-strength combinations skipped", expected.len(), mismatches.len());
+    let output = run_iverilog(&dir, &strength_module(&cases));
+    let mismatches = strength_mismatches("iverilog", &cases, &output);
+    eprintln!("iverilog: {}", version(&PathBuf::from("iverilog"), "-V"));
+    eprintln!(
+        "{bits} strength bits on {} wires checked against Icarus Verilog, {ambiguous} with an ambiguous-strength driver, {undriven} with a driver that drives nothing: {} mismatches",
+        cases.len(),
+        mismatches.len()
+    );
     for m in mismatches.iter().take(10) {
         eprintln!("{m}");
     }
     assert!(
         mismatches.is_empty(),
         "{} strength mismatches against Icarus Verilog",
+        mismatches.len()
+    );
+}
+
+/// Verilator is two-state and models strength only partly. 5.050 accepts a
+/// drive strength whose two sides are equal and resolves known values by
+/// strength, but rejects an unequal pair such as `(strong1, weak0)` on a net
+/// with two drivers, rejects every `highz` strength, and gives `1` where the
+/// standard gives `x` on a tie. So it checks the decided pairs with equal
+/// sides, and the ambiguous strengths are checked against Icarus alone.
+#[test]
+fn strength_resolution_matches_verilator() {
+    if find_tool("verilator").is_none() {
+        eprintln!("SKIP: verilator is not on PATH");
+        return;
+    }
+    const LEVELS: [Strength; 4] = [
+        Strength::Weak,
+        Strength::Pull,
+        Strength::Strong,
+        Strength::Supply,
+    ];
+    let mut cases = Vec::new();
+    for s1 in LEVELS {
+        for s2 in LEVELS {
+            for va in [Bit::Zero, Bit::One] {
+                for vb in [Bit::Zero, Bit::One] {
+                    let case = StrengthCase {
+                        drive_a: Drive::new(s1, s1),
+                        drive_b: Drive::new(s2, s2),
+                        bits_a: vec![va],
+                        bits_b: vec![vb],
+                    };
+                    if !strength_expected(&case).contains(['x', 'z']) {
+                        cases.push(case);
+                    }
+                }
+            }
+        }
+    }
+    let dir = Scratch::new("strength-verilator");
+    let output = run_verilator(&dir, &strength_module(&cases));
+    let mismatches = strength_mismatches("verilator", &cases, &output);
+    eprintln!(
+        "verilator: {}",
+        version(&PathBuf::from("verilator"), "--version")
+    );
+    eprintln!(
+        "{} decided strength cases checked against Verilator, {} mismatches",
+        cases.len(),
+        mismatches.len()
+    );
+    for m in mismatches.iter().take(10) {
+        eprintln!("{m}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} strength mismatches against Verilator",
         mismatches.len()
     );
 }

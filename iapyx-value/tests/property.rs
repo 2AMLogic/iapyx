@@ -266,28 +266,84 @@ fn two_state_signed_resize_from_zero_width() {
     assert_eq!(Vec2::zero(0).resized(8, Sign::Signed), Vec2::zero(8));
 }
 
-fn resolve_bit_by_bit(drivers: &[(Drive, &Ref)]) -> Ref {
+/// The bit-at-a-time model of net resolution (IEEE 1364-2005 §7.10.3, §7.10.4).
+/// Every driver stands for what it might be driving on a bit: its value at
+/// its side strength, and for `x` either side, a highz side driving nothing.
+/// Each choice of one possibility per driver is resolved with the
+/// strongest-side rule; the bit takes a value only if every choice gives the
+/// same one, else `x`, and its strength ranges over the levels the choices
+/// resolve to.
+fn resolve_bit_by_bit(drivers: &[(Drive, &Ref)]) -> (Ref, Vec<(u8, u8)>) {
+    type Pulls = Vec<(u8, Bit)>;
+    fn strongest(pulls: &[(u8, Bit)]) -> (Bit, u8) {
+        let top = pulls.iter().map(|(level, _)| *level).max().unwrap_or(0);
+        let values: Vec<Bit> = pulls
+            .iter()
+            .filter(|(level, _)| *level == top)
+            .map(|(_, bit)| *bit)
+            .collect();
+        match values.first() {
+            None => (Bit::Z, 0),
+            Some(bit) if values.iter().all(|b| b == bit) => (*bit, top),
+            Some(_) => (Bit::X, top),
+        }
+    }
     let width = drivers.iter().map(|(_, v)| v.width()).max().unwrap_or(0);
     let mut out = vec![Bit::Z; width];
-    for (i, slot) in out.iter_mut().enumerate() {
-        let mut s0 = Strength::HighZ;
-        let mut s1 = Strength::HighZ;
+    let mut range = vec![(0u8, 0u8); width];
+    for i in 0..width {
+        let mut choices: Vec<Pulls> = vec![Vec::new()];
         for (drive, value) in drivers {
-            let (a, b) = drive.sides(value.bit(i));
-            s0 = s0.max(a);
-            s1 = s1.max(b);
+            let (s0, s1) = drive.sides(value.bit(i));
+            let pull = |strength: Strength, bit: Bit| -> Pulls {
+                if strength == Strength::HighZ {
+                    Vec::new()
+                } else {
+                    vec![(strength.level(), bit)]
+                }
+            };
+            let options = match value.bit(i) {
+                Bit::Zero => vec![pull(s0, Bit::Zero)],
+                Bit::One => vec![pull(s1, Bit::One)],
+                Bit::X => vec![pull(s0, Bit::Zero), pull(s1, Bit::One)],
+                Bit::Z => vec![Vec::new()],
+            };
+            choices = choices
+                .iter()
+                .flat_map(|choice| {
+                    options.iter().map(move |option| {
+                        let mut choice = choice.clone();
+                        choice.extend(option.iter().copied());
+                        choice
+                    })
+                })
+                .collect();
         }
-        *slot = if s0 == Strength::HighZ && s1 == Strength::HighZ {
-            Bit::Z
-        } else if s0 > s1 {
-            Bit::Zero
-        } else if s1 > s0 {
-            Bit::One
+        let outcomes: Vec<(Bit, u8)> = choices.iter().map(|c| strongest(c)).collect();
+        let first = outcomes[0];
+        out[i] = if outcomes.iter().all(|o| o.0 == first.0) {
+            first.0
         } else {
             Bit::X
         };
+        range[i] = (
+            outcomes.iter().map(|o| o.1).min().unwrap_or(0),
+            outcomes.iter().map(|o| o.1).max().unwrap_or(0),
+        );
     }
-    Ref::from_msb(&out.into_iter().rev().collect::<Vec<Bit>>())
+    (
+        Ref::from_msb(&out.into_iter().rev().collect::<Vec<Bit>>()),
+        range,
+    )
+}
+
+fn ambiguous_bit() -> impl Strategy<Value = Bit> {
+    prop_oneof![
+        6 => Just(Bit::X),
+        2 => Just(Bit::Zero),
+        2 => Just(Bit::One),
+        1 => Just(Bit::Z),
+    ]
 }
 
 proptest! {
@@ -300,7 +356,20 @@ proptest! {
         let values = [&va, &vb, &vc];
         let drivers: Vec<Driver<'_>> = drives.iter().zip(values.iter()).map(|(drive, value)| Driver { drive: *drive, value }).collect();
         let expected = resolve_bit_by_bit(&[(drives[0], &a), (drives[1], &b), (drives[2], &c)]);
-        prop_assert_eq!(resolve(&drivers).value.to_string(), expected.to_string(), "resolve");
+        prop_assert_eq!(resolve(&drivers).value.to_string(), expected.0.to_string(), "resolve");
+    }
+
+    #[test]
+    fn ambiguous_strength_resolution(a in vector(100, || ambiguous_bit().boxed()), b in vector(100, || ambiguous_bit().boxed()), c in vector(100, || ambiguous_bit().boxed()), d0 in 0u8..8, d1 in 0u8..8, d2 in 0u8..8, d3 in 0u8..8, d4 in 0u8..8, d5 in 0u8..8) {
+        let drives = [Drive::new(Strength::from_level(d0).unwrap(), Strength::from_level(d1).unwrap()), Drive::new(Strength::from_level(d2).unwrap(), Strength::from_level(d3).unwrap()), Drive::new(Strength::from_level(d4).unwrap(), Strength::from_level(d5).unwrap())];
+        let (va, vb, vc) = (of(&a), of(&b), of(&c));
+        let values = [&va, &vb, &vc];
+        let drivers: Vec<Driver<'_>> = drives.iter().zip(values.iter()).map(|(drive, value)| Driver { drive: *drive, value }).collect();
+        let expected = resolve_bit_by_bit(&[(drives[0], &a), (drives[1], &b), (drives[2], &c)]);
+        let got = resolve(&drivers);
+        prop_assert_eq!(got.value.to_string(), expected.0.to_string(), "resolve");
+        let bounds: Vec<(u8, u8)> = got.strength_low.iter().zip(&got.strength_high).map(|(low, high)| (*low, *high)).collect();
+        prop_assert_eq!(bounds, expected.1, "strength range");
     }
 }
 
