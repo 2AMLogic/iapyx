@@ -110,6 +110,11 @@ commands and `smoke`.
 4. Run `tools/oracle/oracle smoke` and `python3 -m unittest discover -s
    tools/oracle/tests`, then commit. CI rebuilds on its next run.
 
+The conformance baselines under `tools/conformance/baselines/` were measured
+with the previous pin; regenerate both with the commands in
+[`tools/conformance/README.md`](../conformance/README.md#baselines) when the
+pin moves.
+
 If the archives behind a tag are ever regenerated upstream, `ensure` fails
 with a digest mismatch instead of building something new. Confirm the tag
 still points at the same commit (`git ls-remote --tags <repository url> <tag>`)
