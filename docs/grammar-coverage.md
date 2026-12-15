@@ -18,8 +18,9 @@ names, which the standard's index lists.
 
 A status is a claim about parsing only. What a construct means, its type
 and its value, is the work of elaboration and later stages, and a row
-that is done here says nothing about them. A row is done when its tests
-pass: the `Tests` column names a test of this crate for each row, and
+that is done here says nothing about them. The `Tests` column names tests
+for the forms exercised in each implemented row. Other alternatives in
+the same production need their own evidence.
 [`tests/grammar_coverage.rs`](../iapyx-syntax/tests/grammar_coverage.rs)
 fails when a named test does not exist, a status is not one of the three,
 or the totals below disagree with the table.
@@ -61,11 +62,11 @@ or the totals below disagree with the table.
 | A.5 | `udp_declaration`, its `combinational_body` or `sequential_body`, its table and its entries | done | | `udp_decl`, `udp_table` | `tests/syntax.rs::a_primitive_with_a_list_of_port_names_and_separate_declarations_parses` |
 | A.6 | `statement` with its label, `seq_block`, `par_block` closing with `join`, `join_any` or `join_none` | done | | `statement`, `seq_block`, `par_block` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
 | A.6 | `blocking_assignment`, `nonblocking_assign`, `operator_assignment`, `inc_or_dec_assignment`, the procedural continuous assignments, `continuous_assign` | done | | `assignment_or_enable`, `inc_dec_stmt`, `cont_assign` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
-| A.6 | `if_statement` with `unique`, `unique0` or `priority`, `case_statement` with `inside`, `case ... matches` | done | | `if_stmt`, `case_stmt` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
+| A.6 | `if_statement` with `unique`, `unique0` or `priority`, `case_statement` with `inside`, `case ... matches` | partial | In an `if` predicate, the parser reads the pattern conjunction `&&&` as binary `&&` followed by unary `&`. | `if_stmt`, `case_stmt` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
 | A.8.4 | `pattern`: `tagged member [pattern]`, `.name`, `'{ ... }`, `*`, a constant expression, and `matches` | done | | `pattern`, `assign_pattern`, `tagged_pattern`, `opt_pattern_guard` | `tests/conformance.rs::every_systemverilog_test_of_the_covered_directories_parses`, `tests/systemverilog.rs::a_pattern_binds_a_name_or_a_wildcard_under_tagged_and_in_a_case_arm` |
 | A.6 | `loop_statement`: `for` with a declaration in its header, `foreach`, `while`, `do ... while`, `repeat`, `forever` | done | | `for_stmt`, `foreach_stmt`, `do_while_stmt` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
 | A.6 | `jump_statement`: `return`, `break`, `continue` | done | | `return_stmt`, `keyword_statement` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
-| A.6 | `procedural_timing_control`: a delay or a time literal, `event_control` with `posedge`, `negedge`, `edge [01xz]` and `iff`, `wait`, `wait fork`, `disable`, `disable fork`, `event_trigger` with `->` | partial | The nonblocking trigger `->>` and the cycle delay `##` belong to clocking blocks and are not read. | `delay_control`, `event_control`, `event_expr` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
+| A.6 | `procedural_timing_control`: a delay or a time literal, `event_control` with `posedge`, `negedge`, `edge [01xz]` and `iff`, `wait`, `wait fork`, `disable`, `disable fork`, `event_trigger` with `->` | partial | The parser does not read the nonblocking event trigger `->>` (§15.5.1), the ordered event wait `wait_order`, or the clock cycle delay `##`. | `delay_control`, `event_control`, `event_expr` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
 | A.6 | A `void` cast as a statement, a system task or function call as a statement | done | | `sv_statement`, `system_task_enable` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
 | A.6 | `randcase`, `randsequence`, `rand` and `randomize`, the immediate and concurrent assertions (§16) | not started | The whole statement. | | |
 | A.7 | `specify_block`, `path_declaration`, the pulse-style declarations, `system_timing_check`, `specparam_declaration` | done | | `specify_block`, `path_decl`, `timing_check` | `tests/syntax.rs::primitives_configurations_and_delays` |
@@ -74,15 +75,18 @@ or the totals below disagree with the table.
 | A.8.1 | `inc_or_dec_expression`, prefix and postfix | done | | `operand` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
 | A.8.1 | `assignment_pattern_expression` with its keys: `default`, a type, a member's name, an index, a replication | done | | `assign_pattern` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
 | A.8.1 | `streaming_concatenation` with its slice size and its `with [ range ]` | done | | `stream_concat` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
-| A.8.1 | A cast, `casting_type '( expression )` | done | | `cast_from` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
-| A.8.1 | `new` for a dynamic array and for a class, `tagged` union expressions, an assignment within parentheses | done | | `new_expr`, `tagged_expr` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
+| A.8.1 | A cast, `casting_type '( expression )` | partial | The parser rejects `const'(expr)` (§6.24). | `cast_from` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
+| A.8.1 | `new` for a dynamic array and for a class, `tagged` union expressions, an assignment within parentheses | partial | The parser accepts a parenthesized value or an assignment pattern after the member name. It rejects a bare value such as the `5` in `tagged Valid 5` (§11.9). | `new_expr`, `tagged_expr` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
 | A.8.1 | `this` and `super` as the start of a name | partial | The class member access they exist for is not read; the name parses. | `path_from` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
 | A.8 | `randomize ... with { }`, `dist`, and the operators of properties and sequences: `iff`, `implies`, the two implications, `##`, `throughout`, `within`, `intersect` | not started | The whole expression. | | |
 | A.9 | Identifiers, escaped identifiers, system identifiers, comments, string literals, `time_literal`, `` `begin_keywords `` | done | | `lexer` | `tests/systemverilog.rs::the_tokens_ieee_1800_adds` |
 
 ## Totals
 
-51 rows: 41 done, 4 partial, 6 not started.
+51 rows: 38 done, 7 partial, 6 not started.
+
+The remaining work on `const` casts, tagged expression payloads, `&&&`
+in predicates and `wait_order` is tracked in [issue #140](https://github.com/2AMLogic/iapyx/issues/140).
 
 ## How the table is kept true
 
