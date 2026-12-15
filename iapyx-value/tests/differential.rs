@@ -8,8 +8,11 @@
 //! both references are checked against each other.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped, so the
-//! test still runs where only one or none is installed. The simulator
-//! versions are printed so a recorded run names them.
+//! test still runs where only one or none is installed. The `pinned-oracles`
+//! CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a missing simulator fail
+//! the test: there the pinned wrappers are on `PATH`, so a skip would hide a
+//! broken job. The simulator versions are printed so a recorded run names
+//! them.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -472,6 +475,22 @@ fn find_tool(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// `true` when the reference simulator `name` is on `PATH`; otherwise the
+/// comparisons against it are dropped. With `IAPYX_REQUIRE_ORACLES` set the
+/// test panics instead, since that is where the simulators are guaranteed.
+fn have_reference(name: &str, needs: &str) -> bool {
+    match find_tool(name) {
+        Some(_) => true,
+        None if env::var_os("IAPYX_REQUIRE_ORACLES").is_some() => {
+            panic!("{name} is not on PATH and IAPYX_REQUIRE_ORACLES is set; {needs}")
+        }
+        None => {
+            eprintln!("SKIP: {name} is not on PATH; {needs}");
+            false
+        }
+    }
+}
+
 fn version(binary: &PathBuf, arg: &str) -> String {
     Command::new(binary).arg(arg).output().ok().map_or_else(
         || "unknown".to_string(),
@@ -589,10 +608,10 @@ fn compare(name: &str, cases: &[Case], output: &str) -> Vec<String> {
 
 #[test]
 fn expressions_match_icarus_verilog() {
-    if find_tool("iverilog").is_none() {
-        eprintln!(
-            "SKIP: iverilog is not on PATH; the four-state differential run needs Icarus Verilog"
-        );
+    if !have_reference(
+        "iverilog",
+        "the four-state differential run needs Icarus Verilog",
+    ) {
         return;
     }
     let cases = generate(1500, false, 0x5eed_0001);
@@ -629,10 +648,10 @@ fn expressions_match_icarus_verilog() {
 
 #[test]
 fn two_state_expressions_match_both_references() {
-    let have_iverilog = find_tool("iverilog").is_some();
-    let have_verilator = find_tool("verilator").is_some();
+    let needs_both = "the two-state differential run compares each case with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
     if !have_iverilog && !have_verilator {
-        eprintln!("SKIP: neither iverilog nor verilator is on PATH");
         return;
     }
     // Keep only cases whose expected result is free of x, since a two-state
@@ -705,10 +724,10 @@ fn two_state_expressions_match_both_references() {
 /// recorded disagreement.
 #[test]
 fn strength_resolution_matches_icarus_verilog() {
-    if find_tool("iverilog").is_none() {
-        eprintln!(
-            "SKIP: iverilog is not on PATH; the strength differential run needs Icarus Verilog"
-        );
+    if !have_reference(
+        "iverilog",
+        "the strength differential run needs Icarus Verilog",
+    ) {
         return;
     }
     let mut rng = Rng(0x5eed_0003);
@@ -884,10 +903,10 @@ fn directed_cases() -> Vec<Case> {
 
 #[test]
 fn directed_corners_match_both_references() {
-    let have_iverilog = find_tool("iverilog").is_some();
-    let have_verilator = find_tool("verilator").is_some();
+    let needs_both = "the directed corners are compared with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
     if !have_iverilog && !have_verilator {
-        eprintln!("SKIP: neither iverilog nor verilator is on PATH");
         return;
     }
     let cases = directed_cases();
