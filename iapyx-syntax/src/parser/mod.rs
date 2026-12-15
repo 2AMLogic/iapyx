@@ -33,6 +33,8 @@ use crate::text::{TextRange, TextSize};
 
 use crate::{Language, LineIndex, Parse};
 
+pub use crate::parse;
+
 /// The deepest nesting of expressions the parser follows before it stops
 /// and reports, so a pathological input cannot overflow the stack.
 const MAX_DEPTH: usize = 200;

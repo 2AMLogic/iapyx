@@ -39,6 +39,17 @@ fn ok(source: &str) -> iapyx_syntax::Parse {
 }
 
 #[test]
+fn the_public_parser_entry_point_reads_verilog_2005() {
+    use iapyx_syntax::parser::parse;
+
+    let source = "module m; wire logic; endmodule";
+    let parsed = parse(source);
+    assert!(parsed.is_ok());
+    assert_eq!(parsed.syntax().text(), source);
+    assert!(!iapyx_syntax::parse_systemverilog(source).is_ok());
+}
+
+#[test]
 fn every_operator_of_the_standard_is_one_token() {
     let source = "+ - * / % ** << >> <<< >>> < <= > >= == != === !== ==? !=? \
                   && || ! ~ & | ^ ~& ~| ~^ ^~ = ? : +: -: -> => *>";

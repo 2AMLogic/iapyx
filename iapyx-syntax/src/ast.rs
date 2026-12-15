@@ -12,7 +12,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::syntax::{SyntaxNode, SyntaxToken};
+use crate::syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
 use crate::syntax_kind::SyntaxKind::{self, *};
 
 /// A node of the tree with one kind, seen through a type.
@@ -552,6 +552,21 @@ fn first_text(node: &SyntaxNode) -> Option<&str> {
     node.first_token_text()
 }
 
+fn direct_tokens(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> {
+    node.children_with_tokens()
+        .filter_map(SyntaxElement::into_token)
+}
+
+fn has_direct_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
+    direct_tokens(node).any(|token| token.kind() == kind)
+}
+
+fn direct_token_text<'a>(node: &'a SyntaxNode, kinds: &[SyntaxKind]) -> Option<&'a str> {
+    direct_tokens(node)
+        .find(|token| kinds.contains(&token.kind()))
+        .map(|token| node.text_at(token.text_range()))
+}
+
 /// The name a `NAME` node spells.
 fn name_of(node: &SyntaxNode) -> Option<&str> {
     node.child_text(NAME)
@@ -1034,7 +1049,7 @@ impl PortDecl {
 
     /// Whether the port is `signed`.
     pub fn is_signed(&self) -> bool {
-        child_in_type(&self.0, SIGNING).is_some()
+        has_signed_keyword(&self.0)
     }
 
     /// The names declared.
@@ -1071,7 +1086,7 @@ impl ParamDecl {
 
     /// Whether the parameter is `signed`.
     pub fn is_signed(&self) -> bool {
-        child_in_type(&self.0, SIGNING).is_some()
+        has_signed_keyword(&self.0)
     }
 
     /// Whether the declaration is of a type parameter, `parameter type T`.
@@ -1139,7 +1154,7 @@ impl NetDecl {
 
     /// Whether the net is `signed`.
     pub fn is_signed(&self) -> bool {
-        self.0.child_node(SIGNING).is_some()
+        has_signed_keyword(&self.0)
     }
 
     /// The `[msb:lsb]` before the names.
@@ -1179,7 +1194,7 @@ impl VarDecl {
 
     /// Whether the variable is `signed`.
     pub fn is_signed(&self) -> bool {
-        child_in_type(&self.0, SIGNING).is_some()
+        has_signed_keyword(&self.0)
     }
 
     /// The first `[msb:lsb]` before the names.
@@ -1392,26 +1407,17 @@ impl FunctionDecl {
 
     /// Whether the function is `automatic`.
     pub fn is_automatic(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| token.kind() != NAME)
-            .any(|token| token.kind() == KW_automatic)
+        has_direct_token(&self.0, KW_automatic)
     }
 
-    /// The return type as written: the first type keyword before the
-    /// name, `void` included; `None` when the type is left out or named
-    /// by an identifier (IEEE 1800 §13.4).
+    /// The return type when written as a built-in type keyword, including
+    /// `void` (IEEE 1800 §13.4).
     pub fn return_type(&self) -> Option<&str> {
         self.0
-            .descendant_tokens()
-            .take_while(|token| token.kind() != NAME)
-            .find(|token| {
-                token.kind().is_data_type_keyword()
-                    || matches!(
-                        token.kind(),
-                        KW_void | KW_integer | KW_real | KW_time | KW_realtime | KW_reg
-                    )
-            })
+            .children_with_tokens()
+            .take_while(|element| element.kind() != NAME)
+            .filter_map(SyntaxElement::into_token)
+            .find(|token| token.kind().is_data_type_keyword() || token.kind() == KW_void)
             .map(|token| self.0.text_at(token.text_range()))
     }
 
@@ -1439,9 +1445,7 @@ impl TaskDecl {
 
     /// Whether the task is `automatic`.
     pub fn is_automatic(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .any(|token| token.kind() == KW_automatic)
+        has_direct_token(&self.0, KW_automatic)
     }
 
     /// The ports declared in the header or in the body.
@@ -2136,18 +2140,12 @@ impl CaseStmt {
 
     /// Whether the case is `case ... inside` (IEEE 1800 §12.5.2).
     pub fn is_inside(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| token.kind() != KW_endcase)
-            .any(|token| token.kind() == KW_inside)
+        has_direct_token(&self.0, KW_inside)
     }
 
     /// Whether the case is `case ... matches` (IEEE 1800 §12.6.1).
     pub fn is_matches(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| token.kind() != KW_endcase)
-            .any(|token| token.kind() == KW_matches)
+        has_direct_token(&self.0, KW_matches)
     }
 
     /// The selector expression.
@@ -2488,6 +2486,10 @@ fn child_in_type(node: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxNode> {
         .or_else(|| node.child_node(DATA_TYPE).and_then(|t| t.child_node(kind)))
 }
 
+fn has_signed_keyword(node: &SyntaxNode) -> bool {
+    child_in_type(node, SIGNING).is_some_and(|signing| has_direct_token(&signing, KW_signed))
+}
+
 /// Every child node of a kind, and those inside the node's [`DATA_TYPE`]
 /// when the declaration names its type that way.
 fn dims_in_type(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + use<> {
@@ -2559,17 +2561,17 @@ impl ModportItem {
 impl ModportPort {
     /// The direction: `input`, `output` or `inout`, when the port has one.
     pub fn direction(&self) -> Option<&str> {
-        self.token_text(&[KW_input, KW_output, KW_inout])
+        direct_token_text(&self.0, &[KW_input, KW_output, KW_inout])
     }
 
     /// Whether the port imports a task or function from the module.
     pub fn is_import(&self) -> bool {
-        self.token_text(&[KW_import]).is_some()
+        has_direct_token(&self.0, KW_import)
     }
 
     /// Whether the port exports a task or function to the module.
     pub fn is_export(&self) -> bool {
-        self.token_text(&[KW_export]).is_some()
+        has_direct_token(&self.0, KW_export)
     }
 
     /// The names the port declares, when it declares names.
@@ -2585,13 +2587,6 @@ impl ModportPort {
     /// name or a clocking block's.
     pub fn name(&self) -> Option<&str> {
         self.0.descendant_text(NAME)
-    }
-
-    fn token_text(&self, kinds: &[SyntaxKind]) -> Option<&str> {
-        self.0
-            .descendant_tokens()
-            .find(|token| !token.is_trivia() && kinds.contains(&token.kind()))
-            .map(|token| self.0.text_at(token.text_range()))
     }
 }
 
@@ -2668,21 +2663,15 @@ impl DataType {
     }
 }
 
-/// Whether a node holds a token of a kind, trivia aside.
-fn has_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
-    node.descendant_tokens()
-        .any(|token| !token.is_trivia() && token.kind() == kind)
-}
-
 impl StructDecl {
     /// Whether the struct is `packed`.
     pub fn is_packed(&self) -> bool {
-        has_token(&self.0, KW_packed)
+        has_direct_token(&self.0, KW_packed)
     }
 
     /// Whether the struct is `signed`.
     pub fn is_signed(&self) -> bool {
-        self.0.child_node(SIGNING).is_some()
+        has_signed_keyword(&self.0)
     }
 
     /// The members of the struct.
@@ -2696,17 +2685,17 @@ impl StructDecl {
 impl UnionDecl {
     /// Whether the union is `packed`.
     pub fn is_packed(&self) -> bool {
-        has_token(&self.0, KW_packed)
+        has_direct_token(&self.0, KW_packed)
     }
 
     /// Whether the union is `tagged`.
     pub fn is_tagged(&self) -> bool {
-        has_token(&self.0, KW_tagged)
+        has_direct_token(&self.0, KW_tagged)
     }
 
     /// Whether the union is `signed`.
     pub fn is_signed(&self) -> bool {
-        self.0.child_node(SIGNING).is_some()
+        has_signed_keyword(&self.0)
     }
 
     /// The members of the union.
@@ -2895,10 +2884,7 @@ impl IncDecStmt {
 
     /// The operator: `++` or `--`.
     pub fn operator(&self) -> Option<&str> {
-        self.0
-            .descendant_tokens()
-            .find(|token| matches!(token.kind(), PLUS2 | DASH2))
-            .map(|token| self.0.text_at(token.text_range()))
+        direct_token_text(&self.0, &[PLUS2, DASH2])
     }
 
     /// Whether the operator comes before the left-hand side.
@@ -2917,10 +2903,7 @@ impl PostfixExpr {
 
     /// The operator: `++` or `--`.
     pub fn operator(&self) -> Option<&str> {
-        self.0
-            .descendant_tokens()
-            .find(|token| matches!(token.kind(), PLUS2 | DASH2))
-            .map(|token| self.0.text_at(token.text_range()))
+        direct_token_text(&self.0, &[PLUS2, DASH2])
     }
 }
 
@@ -3125,40 +3108,38 @@ impl TaggedExpr {
 }
 
 impl UnpackedDimension {
-    /// The tokens of the dimension, trivia aside.
-    fn tokens(&self) -> Vec<SyntaxToken> {
+    /// The token following the opening bracket, if it starts no child node.
+    fn index_token(&self) -> Option<SyntaxKind> {
         self.0
-            .descendant_tokens()
-            .filter(|token| !token.is_trivia())
-            .collect()
+            .children_with_tokens()
+            .filter(|element| !element.is_trivia())
+            .nth(1)
+            .and_then(SyntaxElement::into_token)
+            .map(|token| token.kind())
     }
 
     /// Whether the dimension is `[]`, the empty range of a dynamic array
     /// (§7.5).
     pub fn is_unbounded(&self) -> bool {
-        let tokens = self.tokens();
-        tokens.len() == 2 && tokens[0].kind() == LBRACKET && tokens[1].kind() == RBRACKET
+        self.index_token() == Some(RBRACKET)
     }
 
     /// Whether the dimension is `[$]` or `[$:n]`, a queue (§7.10).
     pub fn is_queue(&self) -> bool {
-        has_token(&self.0, DOLLAR)
+        self.index_token() == Some(DOLLAR)
     }
 
     /// Whether the dimension is `[*]`, an associative array with any index
     /// (§7.8.1).
     pub fn is_wildcard(&self) -> bool {
-        has_token(&self.0, STAR)
+        self.index_token() == Some(STAR)
     }
 
-    /// Whether the dimension is an index type in brackets: `[*]`,
-    /// `[integer]`, `[string]` or a type named by an identifier (§7.8).
+    /// Whether the dimension has a wildcard or built-in index type (§7.8).
+    /// An identifier in brackets can name a type or a size.
     pub fn is_associative(&self) -> bool {
-        self.is_wildcard()
-            || self
-                .tokens()
-                .get(1)
-                .is_some_and(|token| token.kind().is_data_type_keyword())
+        self.index_token()
+            .is_some_and(|kind| kind == STAR || kind.is_data_type_keyword())
     }
 
     /// The size of the dimension, when it is one expression: `[n]`.

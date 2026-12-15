@@ -1629,11 +1629,161 @@ fn a_parameter_port_led_by_its_data_type() {
 #[test]
 fn a_modport_method_prototype_with_its_return_type() {
     // §25.5.4 `modport_tf_port ::= method_prototype | tf_identifier`.
-    ok(concat!(
+    let parsed = ok(concat!(
         "interface i (input logic clk);\n",
-        "  modport mp (input clk, import function void f(), export function int g(int a), import task t(), import u);\n",
+        "  modport mp (input clk, import function void f(input int a), export function int g(input int b), import task t(), import u);\n",
         "endinterface\n",
     ));
+    let modport = ast::ModportItem::cast(node(&parsed, MODPORT_ITEM)).unwrap();
+    let ports: Vec<_> = modport.ports().collect();
+    assert_eq!(ports.len(), 5);
+    assert_eq!(ports[0].direction(), Some("input"));
+    assert_eq!(ports[1].direction(), None);
+    assert!(ports[1].is_import());
+    assert_eq!(ports[2].direction(), None);
+    assert!(ports[2].is_export());
+}
+
+#[test]
+fn unpacked_dimensions_use_the_outer_index_tokens() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  localparam N = 3;\n",
+        "  logic fixed_size[2*N], any_index[ * ], pending[$:2*N], typed_index[logic [2*N:0]];\n",
+        "endmodule\n",
+    ));
+    let declaration = ast::VarDecl::cast(node(&parsed, VAR_DECL)).unwrap();
+    let names = declaration.names();
+    let dims: Vec<_> = names
+        .iter()
+        .map(|item| item.dimensions().next().unwrap())
+        .collect();
+    assert_eq!(dims[0].size().unwrap().text(), "2*N");
+    assert!(!dims[0].is_wildcard() && !dims[0].is_associative());
+    assert!(dims[1].is_wildcard() && dims[1].is_associative());
+    assert!(dims[2].is_queue() && !dims[2].is_associative());
+    assert_eq!(dims[2].queue_bound().unwrap().text(), "2*N");
+    assert!(dims[3].is_associative() && !dims[3].is_wildcard());
+}
+
+#[test]
+fn increment_accessors_read_the_outer_operator() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  int a[4], i, value;\n",
+        "  initial begin\n",
+        "    a[i++]--;\n",
+        "    value = a[i++]--;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let stmt = ast::IncDecStmt::cast(node(&parsed, INC_DEC_STMT)).unwrap();
+    assert_eq!(stmt.operator(), Some("--"));
+    assert!(!stmt.is_prefix());
+    let assignment = node(&parsed, BLOCKING_ASSIGN);
+    let postfix = ast::PostfixExpr::cast(assignment.descendant(POSTFIX_EXPR).unwrap()).unwrap();
+    assert_eq!(postfix.operator(), Some("--"));
+    assert_eq!(postfix.operand().unwrap().text(), "a[i++]");
+}
+
+#[test]
+fn subroutine_accessors_read_the_declaration_header() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  function implicit_result(input int i);\n",
+        "    implicit_result = i[0];\n",
+        "  endfunction\n",
+        "  function static void f();\n",
+        "    automatic int i;\n",
+        "  endfunction\n",
+        "  task static t();\n",
+        "    automatic int i;\n",
+        "  endtask\n",
+        "endmodule\n",
+    ));
+    let functions: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::FunctionDecl::cast)
+        .collect();
+    assert_eq!(functions[0].return_type(), None);
+    assert_eq!(functions[1].return_type(), Some("void"));
+    assert!(!functions[1].is_automatic());
+    let task = ast::TaskDecl::cast(node(&parsed, TASK_DECL)).unwrap();
+    assert!(!task.is_automatic());
+}
+
+#[test]
+fn case_accessors_read_the_outer_case_qualifier() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  int p, v;\n",
+        "  initial case (p)\n",
+        "    0: if (p inside {1, 2}) v = 0;\n",
+        "    1: case (v) matches 2: v = 3; endcase\n",
+        "    2: case (v) inside [1:2]: v = 4; endcase\n",
+        "  endcase\n",
+        "endmodule\n",
+    ));
+    let kinds: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::CaseStmt::cast)
+        .map(|case| (case.is_inside(), case.is_matches()))
+        .collect();
+    assert_eq!(kinds, [(false, false), (false, true), (true, false)]);
+}
+
+#[test]
+fn aggregate_accessors_read_their_own_modifiers() {
+    let parsed = ok(concat!(
+        "typedef struct { struct packed signed { logic x; } inner; } outer_s;\n",
+        "typedef union { union tagged packed signed { logic x; } inner; } outer_u;\n",
+        "typedef struct packed unsigned { logic x; } unsigned_s;\n",
+        "typedef union packed unsigned { logic x; } unsigned_u;\n",
+    ));
+    let structs: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::StructDecl::cast)
+        .map(|decl| (decl.is_packed(), decl.is_signed()))
+        .collect();
+    assert_eq!(structs, [(false, false), (true, true), (true, false)]);
+    let unions: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::UnionDecl::cast)
+        .map(|decl| (decl.is_packed(), decl.is_tagged(), decl.is_signed()))
+        .collect();
+    assert_eq!(
+        unions,
+        [
+            (false, false, false),
+            (true, true, true),
+            (true, false, false)
+        ]
+    );
+}
+
+#[test]
+fn declaration_signing_distinguishes_signed_unsigned_and_omitted() {
+    for (signing, expected) in [("signed", true), ("unsigned", false), ("", false)] {
+        let parsed = ok(&format!(
+            "module m (input logic {signing} a);\n\
+             parameter logic {signing} p = 0;\n\
+             wire logic {signing} w;\n\
+             logic {signing} v;\n\
+             endmodule\n"
+        ));
+        let port = ast::PortDecl::cast(node(&parsed, PORT_DECL)).unwrap();
+        assert_eq!(port.is_signed(), expected, "port with {signing:?}");
+        let param = ast::ParamDecl::cast(node(&parsed, PARAM_DECL)).unwrap();
+        assert_eq!(param.is_signed(), expected, "parameter with {signing:?}");
+        let net = ast::NetDecl::cast(node(&parsed, NET_DECL)).unwrap();
+        assert_eq!(net.is_signed(), expected, "net with {signing:?}");
+        let variable = ast::VarDecl::cast(node(&parsed, VAR_DECL)).unwrap();
+        assert_eq!(variable.is_signed(), expected, "variable with {signing:?}");
+    }
 }
 
 #[test]
