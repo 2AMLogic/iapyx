@@ -1089,6 +1089,52 @@ fn a_deeply_nested_expression_is_reported_not_a_crash() {
     assert_eq!(parse.syntax().text(), source);
 }
 
+/// Parses `source` and asserts a diagnostic about nesting and an exact round
+/// trip, with a file after the deep construct still parsed.
+fn assert_nesting_reported(source: String) {
+    let parse = parse(&source);
+    assert!(!parse.is_ok());
+    assert!(parse.diagnostics()[0].message.contains("too deeply"));
+    assert_eq!(parse.syntax().text(), source);
+}
+
+#[test]
+fn deeply_nested_statements_are_reported_not_a_crash() {
+    let n = 50_000;
+    let wrap = |open: &str, body: &str, close: &str| {
+        format!(
+            "module m; reg a, b; initial {}{body}{} endmodule\nmodule n; endmodule\n",
+            open.repeat(n),
+            close.repeat(n)
+        )
+    };
+    assert_nesting_reported(wrap("begin ", "b = 1;", " end"));
+    assert_nesting_reported(wrap("if (a) ", "b = 1;", ""));
+    assert_nesting_reported(wrap("fork ", "b = 1;", " join"));
+    assert_nesting_reported(wrap("case (a) 1: ", "b = 1;", " endcase"));
+}
+
+#[test]
+fn deeply_nested_generate_blocks_are_reported_not_a_crash() {
+    let n = 50_000;
+    assert_nesting_reported(format!(
+        "module m; genvar i; generate if (1) {}x{} endgenerate endmodule\nmodule n; endmodule\n",
+        "begin ".repeat(n),
+        " end".repeat(n)
+    ));
+}
+
+#[test]
+fn nesting_below_the_limit_still_parses() {
+    let n = 100;
+    let source = format!(
+        "module m; reg b; initial {}b = 1;{} endmodule\n",
+        "begin ".repeat(n),
+        " end".repeat(n)
+    );
+    assert!(parse(&source).is_ok());
+}
+
 #[test]
 fn a_file_that_round_trips_is_lossless_even_where_it_does_not_parse() {
     let source = "module m; assign a = b + (* x *) ); wire ] [ ; endmodule\n\"unterminated";

@@ -30,6 +30,13 @@ use crate::{LineIndex, Parse};
 /// and reports, so a pathological input cannot overflow the stack.
 const MAX_DEPTH: usize = 200;
 
+/// The deepest nesting of statements and generate items the parser follows
+/// before it reports the construct and skips it, so that recursion stays off
+/// the thread stack (it is separate from `MAX_DEPTH`, which bounds
+/// expressions; a parameterised library can nest generate blocks well past
+/// 200 levels, so this limit is higher).
+const MAX_NEST: usize = 500;
+
 /// A mark the parser opens a node with; `complete` closes it.
 type Mark = usize;
 
@@ -55,6 +62,7 @@ pub fn parse(source: &str) -> Parse {
         diagnostics,
         suppress: false,
         depth: 0,
+        nest: 0,
     };
     parser.source_text();
     let mut builder = TreeBuilder::new();
@@ -87,6 +95,8 @@ struct Parser<'s> {
     suppress: bool,
     /// Nesting depth of expressions, bounded by `MAX_DEPTH`.
     depth: usize,
+    /// Nesting depth of statements and generate items, bounded by `MAX_NEST`.
+    nest: usize,
 }
 
 // ---- tokens and events ----------------------------------------------------
@@ -270,6 +280,51 @@ impl<'s> Parser<'s> {
 
     fn leave(&mut self) {
         self.depth -= 1;
+    }
+
+    /// Enters a nested statement or generate item. At the limit it reports
+    /// once, wraps the rest of the construct in an error node (balanced
+    /// `begin`/`fork`/`case` groups are skipped whole) and returns `false`.
+    fn enter_nest(&mut self) -> bool {
+        if self.nest >= MAX_NEST {
+            self.error("statements or generate items nested too deeply");
+            self.skip_nested_construct();
+            return false;
+        }
+        self.nest += 1;
+        true
+    }
+
+    fn leave_nest(&mut self) {
+        self.nest -= 1;
+    }
+
+    /// Skips tokens up to and including the `;` that ends the current
+    /// construct, or up to the closer of the enclosing block, without
+    /// recursion. Always consumes at least one token unless at the end of
+    /// the file.
+    fn skip_nested_construct(&mut self) {
+        let mark = self.start(ERROR);
+        let mut level = 0usize;
+        while !self.at(EOF) {
+            match self.kind() {
+                KW_begin | KW_fork | KW_case | KW_casez | KW_casex => level += 1,
+                KW_end | KW_join | KW_endcase => {
+                    if level == 0 {
+                        break;
+                    }
+                    level -= 1;
+                }
+                KW_endgenerate | KW_endmodule if level == 0 => break,
+                SEMI if level == 0 => {
+                    self.bump();
+                    break;
+                }
+                _ => {}
+            }
+            self.bump();
+        }
+        self.complete(mark);
     }
 
     /// Whether a token may start a module item (§A.1.4).
@@ -1613,6 +1668,10 @@ impl<'s> Parser<'s> {
     fn generate_item(&mut self) {
         let mark = self.start(GENERATE_ITEM);
         self.attributes();
+        if !self.enter_nest() {
+            self.complete(mark);
+            return;
+        }
         match self.kind() {
             KW_if => self.generate_if(),
             KW_case | KW_casez | KW_casex => self.generate_case(),
@@ -1620,6 +1679,7 @@ impl<'s> Parser<'s> {
             KW_begin => self.generate_block(),
             _ => self.item_content(),
         }
+        self.leave_nest();
         self.complete(mark);
     }
 
@@ -2129,6 +2189,14 @@ impl<'s> Parser<'s> {
     }
 
     fn stmt_content(&mut self) {
+        if !self.enter_nest() {
+            return;
+        }
+        self.stmt_content_inner();
+        self.leave_nest();
+    }
+
+    fn stmt_content_inner(&mut self) {
         match self.kind() {
             SEMI => {
                 let null = self.start(NULL_STMT);

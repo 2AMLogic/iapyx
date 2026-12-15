@@ -67,7 +67,11 @@ mistakes reports ten diagnostics, each with its file, line and column.
 The boundaries are the tokens that may start an item or a statement, so
 the parser never skips a good item while recovering from a bad one. A
 statement header that fails (`if (a = 1;`) does not parse a body. An
-expression nested deeper than 200 levels is reported, not followed.
+expression nested deeper than 200 levels is reported, not followed; so
+is a statement or generate item nested deeper than 500 levels, which is
+skipped to the end of its construct (balanced `begin`/`fork`/`case`
+groups whole) so that recursion stays off the thread stack and the rest of
+the file still parses.
 
 ## Forms of Annex A that look like gaps
 
