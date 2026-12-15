@@ -95,7 +95,7 @@ impl<'s> Parser<'s> {
             }
             KW_timeunit | KW_timeprecision | KW_typedef | KW_import | KW_export | KW_parameter
             | KW_localparam | KW_genvar | KW_function | KW_task | KW_var | KW_const | KW_let
-            | KW_bind | KW_struct | KW_union | KW_enum | KW_event => {
+            | KW_bind | KW_struct | KW_union | KW_enum | KW_event | KW_nettype => {
                 self.reset_suppress();
                 self.unit_item();
                 true
@@ -1364,7 +1364,7 @@ impl<'s> Parser<'s> {
     /// `a matches b ? x : y`.
     pub(super) fn pattern(&mut self) {
         match self.kind() {
-            KW_tagged => self.tagged_expr(),
+            KW_tagged => self.tagged_pattern(),
             APOSTROPHE => self.assign_pattern(true),
             STAR => {
                 let mark = self.start(PATTERN);
@@ -1374,7 +1374,9 @@ impl<'s> Parser<'s> {
             DOT => {
                 let mark = self.start(PATTERN);
                 self.bump();
-                self.scoped_name();
+                if !self.eat(STAR) {
+                    self.scoped_name();
+                }
                 self.complete(mark);
             }
             _ => {
@@ -1386,6 +1388,41 @@ impl<'s> Parser<'s> {
                 self.leave();
             }
         }
+    }
+
+    /// Whether the current token starts a pattern that is not also the
+    /// start of an expression: `.name` or `.*` (§A.6.7.1).
+    pub(super) fn at_binding_pattern(&self) -> bool {
+        self.at(DOT) && (self.nth(1) == STAR || matches!(self.nth(1), IDENT | ESCAPED_IDENT))
+    }
+
+    /// The `&&& expression` after a case arm's pattern (§A.6.7.1). The lexer
+    /// reads `&&&` as `&&` then `&`.
+    pub(super) fn opt_pattern_guard(&mut self) {
+        if self.at(AND2) && self.nth(1) == AMP {
+            self.bump();
+            self.bump();
+            self.expr();
+        }
+    }
+
+    /// `tagged member [pattern]` as a pattern (§A.6.7.1): the member's own
+    /// pattern follows unless the arm, the guard or the enclosing
+    /// expression ends here.
+    fn tagged_pattern(&mut self) {
+        let mark = self.start(TAGGED_EXPR);
+        self.bump();
+        self.scoped_name();
+        if self.at_paren_expr() {
+            self.call_args(false);
+        } else if self.at(APOSTROPHE)
+            || self.at(STAR)
+            || self.at_binding_pattern()
+            || self.at_expr_start()
+        {
+            self.pattern();
+        }
+        self.complete(mark);
     }
 
     /// The first clause of a `for` header (§A.6.1, §12.7.1): a declaration

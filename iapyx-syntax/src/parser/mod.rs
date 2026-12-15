@@ -2635,11 +2635,15 @@ impl<'s> Parser<'s> {
                 self.eat(COLON);
                 self.case_body(generate);
                 self.complete(mark);
-            } else if self.at_expr_start() || (inside && self.at(LBRACKET)) {
+            } else if self.at_expr_start()
+                || (inside && self.at(LBRACKET))
+                || (matches && self.at_binding_pattern())
+            {
                 let mark = self.start(CASE_ITEM);
                 loop {
                     if matches {
                         self.pattern();
+                        self.opt_pattern_guard();
                     } else if inside {
                         self.case_inside_expr();
                     } else {

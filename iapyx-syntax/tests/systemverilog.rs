@@ -1693,3 +1693,31 @@ fn the_logical_implication_and_equivalence_operators() {
     // Malformed input terminates with a diagnostic, not a hang.
     assert!(!parse_systemverilog("module m; wire a; assign a = b <->; endmodule\n").is_ok());
 }
+
+#[test]
+fn a_nettype_declaration_at_the_compilation_unit() {
+    ok("nettype real rn;\nmodule top; endmodule\n");
+}
+
+#[test]
+fn a_pattern_binds_a_name_or_a_wildcard_under_tagged_and_in_a_case_arm() {
+    ok(concat!(
+        "module top;\n",
+        "  initial begin\n",
+        "    case (tu) matches\n",
+        "      tagged Valid .v : i = v;\n",
+        "      tagged Valid 5 : i = 0;\n",
+        "      tagged Valid .* : i = 1;\n",
+        "      .v : i = 1;\n",
+        "      tagged Invalid &&& (i > 0) : i = 0;\n",
+        "      default: ;\n",
+        "    endcase\n",
+        "    if (tu matches tagged Valid .v) i = v;\n",
+        "    if (tu matches tagged Valid 5) i = 0;\n",
+        "    if (tu matches tagged Valid .*) i = 0;\n",
+        "    if (tu matches .*) i = 0;\n",
+        "    if (tu matches tagged Invalid) i = 0;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+}
