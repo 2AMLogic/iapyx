@@ -7,6 +7,7 @@ members = [
     "iapyx-preproc",
     "tools/preproc-fuzz",
     "tools/timing-census",
+    "tools/result-compare",
 ]
 exclude = [".loom", ".claude", ".codex", ".agents"]
 
