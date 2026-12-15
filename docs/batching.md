@@ -320,7 +320,7 @@ precisely when event-driven evaluation is losing to divergence:
   divergence* (§4.4): with W uncorrelated lanes it can approach W times the
   work for one lane, so the slicing gain falls from W towards 1.
 - Oblivious work is per slot, whatever changed. It erodes only with *time
-  divergence*: with whether the lanes have their events in the same slots.
+  divergence*: whether the lanes have their events in the same slots.
   Tests that share a clock have little time divergence (§4.4), so the sweep
   keeps nearly the full W.
 
@@ -391,9 +391,10 @@ the number of lanes per shared evaluation, W/ρ_S, is:
 
 The lesson is that in event-driven mode **widening the word stops helping
 once W is large, and only f matters**: the lane gain W/ρ_S saturates at
-1 ÷ (1 − f), as the f = 0.99 row climbing toward 100 shows. The speedup
-saturates lower, because only the sliceable share of the kernel's time
-gains from lanes (§7.2).
+1 ÷ (1 − f), as the f = 0.99 row climbing toward 100 shows. The gain to
+the kernel's own time saturates lower still, at 1 ÷ (a·(1 − f) + b),
+because the share b that slicing cannot touch is paid per lane whatever
+the width (§7.2).
 In oblivious mode the erosion is ρ_T, which is near 1 for synchronous tests
 sharing a clock.
 
