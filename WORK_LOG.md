@@ -12,6 +12,28 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-15
 
+- **PR #80**: docs: clarify conformance untyped-test stages and baseline selection
+- **PR #69**: feat: pin a design corpus with fetch, run and CI under both references
+- **PR #73**: feat: add conformance runner over the pinned SystemVerilog suite
+- **PR #70**: fix: resolve ambiguous strengths by trying both sides of an x driver
+- **PR #72**: test: share the docs test helpers and one markdown table reader
+- **PR #68**: test: run iapyx-value's differential tests on pinned oracles in CI
+- **PR #67**: fix: keep indexed part select len bits wide past u32::MAX
+- **PR #66**: test: pin CLAUDE.md's licence-boundary rule to the sources register
+- **PR #61**: feat(timing-census): count Liberty attributes per enclosing group
+- **PR #43**: feat: add four-state value library with two-plane vectors
+- **PR #60**: docs: align the specs README scope rule with the spec route
+- **Issue #78** (closed): conformance: DEFAULT_TYPE is (parsing, elaboration) but the README and the committed baselines say simulation
+- **Issue #9** (closed): [Epic #7] Design corpus with a pinned manifest
+- **Issue #8** (closed): [Epic #7] Conformance runner over the public SystemVerilog test suites
+- **Issue #49** (closed): Resolve ambiguous strengths (IEEE 1364-2005 §7.10.4) and stop skipping them in the strength differential
+- **Issue #65** (closed): Finish sharing doc-test helpers: repo_root/read and the table reader in vpi_doc.rs
+- **Issue #63** (closed): Run iapyx-value's differential tests against the pinned oracles in CI, so AC "matches both reference simulators" stays met
+- **Issue #62** (closed): iapyx-value: indexed part select returns fewer than `len` bits when the base is within `len` of 2^32
+- **Issue #56** (closed): Two leftovers from the sources-register move: the copyleft gate's stale exempt reason and no pin on CLAUDE.md
+- **Issue #42** (closed): timing-census: scope the Liberty related_pin/when/three_state rows to timing() groups
+- **Issue #19** (closed): [Epic #17] Four-state value library with portable SIMD
+- **Issue #59** (closed): docs: specs README forbids the docs/sources.md change the spec route requires
 - **PR #58**: refactor: share one markdown-table reader between the docs tests
 - **PR #57**: fix: exempt a spec header's Licence: field from the copyleft scan
 - **PR #54**: docs: point the licence boundary at the sources register

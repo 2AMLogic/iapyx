@@ -7,12 +7,12 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-15T08:34:45Z (snapshot; compare against live labels)_
+_Generated: 2026-12-15T14:50:19Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
-_None._
+- **#74**: chore: add release workflow, changelog and version agreement check *(held: champion critical-file hold)*
 
 ## Very Important
 
@@ -24,7 +24,7 @@ _None._
 
 `loom:important`; taken before unlabelled work.
 
-- **#8**: [Epic #7] Conformance runner over the public SystemVerilog test suites *(building)*
+_None._
 
 ## Ready
 
@@ -42,47 +42,43 @@ _None._
 
 Issues currently being built (`loom:building`).
 
-- **#8**: [Epic #7] Conformance runner over the public SystemVerilog test suites
-- **#9**: [Epic #7] Design corpus with a pinned manifest
+- **#13**: [Epic #12] Preprocessor: macros, includes, conditionals and source maps
+- **#14**: [Epic #12] Lexer and parser for IEEE 1364-2005 Verilog with a lossless syntax tree
 - **#18**: [Epic #17] Architecture note: the kernel
-- **#19**: [Epic #17] Four-state value library with portable SIMD
-- **#20**: Spec: event scheduling and same-time ordering in the reference simulators
-- **#27**: [Epic #25] SDF and gate-level semantics from the standards
-- **#35**: CONTRIBUTING.md overstates the vendored-tree exclusion: CodeQL's Analyze (python) scans only those trees
-- **#41**: CLAUDE.md points at the licence table CONTRIBUTING.md no longer has
-- **#51**: Licence gate: the copyleft scan rejects the spec header the spec route requires
-- **#52**: Share one markdown-table reader between the docs test files
+- **#71**: [Epic #2] Release workflow and changelog for the first functional crate version
+- **#77**: Verilator version skew: pins.toml says 5.054, docs/sources.md and iapyx-value/README.md say 5.050
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#37**: docs: add gate-level timing and SDF design note with construct census
-- **#43**: feat: add four-state value library with two-plane vectors
-- **#54**: docs: point the licence boundary at the sources register
+- **#75**: feat: add Verilog-2005 lexer and parser with lossless syntax tree
+- **#76**: feat: add Verilog preprocessor with a source map to the original text
+- **#81**: fix: record oracle runs at the pinned Verilator and guard the pin
 
 ## Approved (Awaiting Merge)
 
 PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-merge, PRs marked `*(held …)*` are not (the hold decides).
 
-_None._
+- **#74**: chore: add release workflow, changelog and version agreement check — closes #71 *(held: champion critical-file hold)*
 
 ## Proposed
 
 Issues carrying `loom:curated`.
 
-_None._
+- **#77**: Verilator version skew: pins.toml says 5.054, docs/sources.md and iapyx-value/README.md say 5.050 *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#10**: [Epic #7] Result comparator: waveforms, output text and exit status *(architect)* *(held)*
+- **#10**: [Epic #7] Result comparator: waveforms, output text and exit status *(architect)*
 - **#11**: [Epic #7] Pass-rate report published on every merge *(architect)* *(held)*
-- **#13**: [Epic #12] Preprocessor: macros, includes, conditionals and source maps *(architect)* *(held)*
-- **#14**: [Epic #12] Lexer and parser for IEEE 1364-2005 Verilog with a lossless syntax tree *(architect)* *(held)*
+- **#13**: [Epic #12] Preprocessor: macros, includes, conditionals and source maps *(architect)*
+- **#14**: [Epic #12] Lexer and parser for IEEE 1364-2005 Verilog with a lossless syntax tree *(architect)*
 - **#15**: [Epic #12] SystemVerilog grammar: declarations, types and the synthesizable constructs *(architect)* *(held)*
 - **#16**: [Epic #12] SystemVerilog grammar: classes, assertions, constraints, coverage and the testbench constructs *(architect)* *(held)*
-- **#23**: [Epic #21] Profile: where cocotb benches spend their time *(architect)* *(held)*
-- **#26**: [Epic #25] Benchmark protocol and reference baselines *(architect)* *(held)*
+- **#23**: [Epic #21] Profile: where cocotb benches spend their time *(architect)*
+- **#26**: [Epic #25] Benchmark protocol and reference baselines *(architect)*
+- **#71**: [Epic #2] Release workflow and changelog for the first functional crate version *(architect)*
 
 ## Epics
 
@@ -97,15 +93,15 @@ _None._
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 0 |
+| Operator merge-risk holds | 1 |
 | Very important | 0 |
-| Important | 1 |
+| Important | 0 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 10 |
-| Held, no other bucket | 3 |
+| In Progress (`loom:building`) | 5 |
+| Held, no other bucket | 2 |
 | PRs awaiting review | 3 |
-| Approved PRs awaiting merge | 0 |
-| Curated | 0 |
-| Architect / Hermit proposals | 8 |
+| Approved PRs awaiting merge | 1 |
+| Curated | 1 |
+| Architect / Hermit proposals | 9 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
