@@ -1426,3 +1426,163 @@ fn an_edge_sensitive_path_takes_the_polarity_operator() {
         "module m (input a, b, c); specify (posedge a => (b + : c)) = (1, 2); endspecify endmodule";
     assert!(!parse(spaced).is_ok());
 }
+
+// Differentially checked against `iverilog -g2005` (Icarus Verilog 13.0)
+// and Verilator 5.054, the versions `tools/oracle/pins.toml` pins.
+
+#[test]
+fn an_edge_sensitive_path_takes_a_parenthesised_list_of_outputs() {
+    // Each path below compiles in both references with exit 0, in either
+    // spelling of the connection and with or without the edge.
+    let source = "module m (input a, output b, output [1:0] c, output [1:0] d);\n  specify\n    \
+        (posedge a *> (c, d +: b)) = (1, 2);\n    \
+        (posedge a => (c, d -: b)) = (1, 2);\n    \
+        (a *> (c, d : b)) = 1;\n    \
+        (a, a *> (c[1], d[0] +: b)) = (1, 2);\n    \
+        (posedge a *> (c +: b)) = (1, 2);\n  endspecify\nendmodule\n";
+    let parse = ok(source);
+    assert_eq!(parse.syntax().text(), source);
+    let paths: Vec<ast::PathDesc> = parse
+        .syntax()
+        .descendants()
+        .filter_map(ast::PathDesc::cast)
+        .collect();
+    assert_eq!(paths.len(), 5);
+    let inputs = |path: &ast::PathDesc| -> Vec<String> {
+        path.inputs()
+            .map(|terminal| terminal.name().unwrap().to_string())
+            .collect()
+    };
+    let outputs = |path: &ast::PathDesc| -> Vec<String> {
+        path.outputs()
+            .map(|terminal| terminal.name().unwrap().to_string())
+            .collect()
+    };
+
+    let full = &paths[0];
+    assert_eq!(full.edge(), Some("posedge"));
+    assert!(full.is_full());
+    assert_eq!(inputs(full), ["a"]);
+    assert_eq!(outputs(full), ["c", "d"]);
+    assert_eq!(full.data_source().unwrap().text(), "b");
+    assert_eq!(full.data_source_polarity(), Some("+"));
+
+    let parallel = &paths[1];
+    assert_eq!(parallel.edge(), Some("posedge"));
+    assert!(!parallel.is_full());
+    assert_eq!(outputs(parallel), ["c", "d"]);
+    assert_eq!(parallel.data_source().unwrap().text(), "b");
+    assert_eq!(parallel.data_source_polarity(), Some("-"));
+
+    let no_edge = &paths[2];
+    assert_eq!(no_edge.edge(), None);
+    assert_eq!(outputs(no_edge), ["c", "d"]);
+    assert_eq!(no_edge.data_source().unwrap().text(), "b");
+    assert_eq!(no_edge.data_source_polarity(), None);
+
+    let selected: Vec<(Option<String>, Option<String>)> = paths[3]
+        .outputs()
+        .map(|terminal| {
+            (
+                terminal.name().map(str::to_string),
+                terminal.select().map(|s| s.text().to_string()),
+            )
+        })
+        .collect();
+    assert_eq!(inputs(&paths[3]), ["a", "a"]);
+    assert_eq!(
+        selected,
+        [
+            (Some("c".to_string()), Some("[1]".to_string())),
+            (Some("d".to_string()), Some("[0]".to_string()))
+        ]
+    );
+
+    assert_eq!(outputs(&paths[4]), ["c"]);
+    assert_eq!(paths[4].data_source().unwrap().text(), "b");
+    assert_eq!(paths[4].data_source_polarity(), Some("+"));
+
+    // A list of outputs is the edge-sensitive form, which needs its data
+    // source. Icarus Verilog 13.0 rejects both paths below ("Invalid
+    // simple path"); Verilator 5.054 takes them.
+    for source in [
+        "module m (input a, output c, output d); specify (a *> (c, d)) = (1, 2); endspecify endmodule",
+        "module m (input a, output c, output d); specify (posedge a *> (c, d)) = (1, 2); endspecify endmodule",
+    ] {
+        let parse = iapyx_syntax::parse(source);
+        assert_eq!(parse.diagnostics().len(), 1, "{source}");
+        assert!(
+            parse
+                .render("test.v")
+                .contains("expected `:` and a data source"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn a_pathpulse_specparam_takes_a_reject_limit_and_an_error_limit() {
+    // The first two declarations compile in both references with exit 0.
+    // A limit is a `constant_mintypmax_expression` (A.2.4), so the third
+    // parses here as Verilator 5.054 takes it; Icarus Verilog 13.0 reports
+    // a syntax error for the `min:typ:max` form.
+    let source = "module m (input a, output b);\n  specify\n    \
+        specparam PATHPULSE$ = (1, 2);\n    \
+        specparam PATHPULSE$a$b = (3, 4), PATHPULSE$b$c = (5), tRise = 1:2:3;\n    \
+        specparam PATHPULSE$x$y = (1:2:3, 4:5:6);\n    \
+        (a => b) = 1;\n  endspecify\nendmodule\n";
+    let parse = ok(source);
+    assert_eq!(parse.syntax().text(), source);
+    let declared: Vec<ast::SpecparamDecl> = parse
+        .syntax()
+        .descendants()
+        .filter_map(ast::SpecparamDecl::cast)
+        .collect();
+    assert_eq!(declared.len(), 3);
+    let assigned: Vec<Vec<ast::SpecparamAssign>> = declared
+        .iter()
+        .map(|decl| decl.assignments().collect())
+        .collect();
+    assert_eq!(assigned.iter().map(Vec::len).collect::<Vec<_>>(), [1, 3, 1]);
+
+    let whole = &assigned[0][0];
+    assert_eq!(whole.name(), Some("PATHPULSE$"));
+    assert_eq!(whole.value(), None);
+    let limits = whole.pulse_control().unwrap();
+    assert_eq!(limits.reject_limit().unwrap().text(), "1");
+    assert_eq!(limits.error_limit().unwrap().text(), "2");
+
+    let between = &assigned[1][0];
+    assert_eq!(between.name(), Some("PATHPULSE$a$b"));
+    let limits = between.pulse_control().unwrap();
+    assert_eq!(limits.reject_limit().unwrap().text(), "3");
+    assert_eq!(limits.error_limit().unwrap().text(), "4");
+
+    let reject_only = &assigned[1][1];
+    assert_eq!(reject_only.name(), Some("PATHPULSE$b$c"));
+    let limits = reject_only.pulse_control().unwrap();
+    assert_eq!(limits.reject_limit().unwrap().text(), "5");
+    assert_eq!(limits.error_limit(), None);
+
+    let ordinary = &assigned[1][2];
+    assert_eq!(ordinary.name(), Some("tRise"));
+    assert_eq!(ordinary.pulse_control(), None);
+    assert_eq!(ordinary.value().unwrap().text(), "1:2:3");
+
+    let limits = assigned[2][0].pulse_control().unwrap();
+    assert_eq!(limits.reject_limit().unwrap().text(), "1:2:3");
+    assert_eq!(limits.error_limit().unwrap().text(), "4:5:6");
+
+    // A pulse control is a specparam too outside a specify block.
+    ok("module m; specparam PATHPULSE$ = (1, 2); endmodule");
+    // Two limits at most, and a list of two only behind `PATHPULSE$`,
+    // spelled exactly so: both references reject each of these.
+    for source in [
+        "module m; specify specparam PATHPULSE$ = (1, 2, 3); endspecify endmodule",
+        "module m; specify specparam PATHPULSE$ = (1, ); endspecify endmodule",
+        "module m; specify specparam foo = (1, 2); endspecify endmodule",
+        "module m; specify specparam pathpulse$ = (1, 2); endspecify endmodule",
+    ] {
+        assert!(!iapyx_syntax::parse(source).is_ok(), "{source}");
+    }
+}
