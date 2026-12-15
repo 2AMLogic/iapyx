@@ -70,6 +70,79 @@ chmod +x "$mdir/V$top"
 TINY = {"rtl/tiny.v": "module tiny;\nendmodule\n", "tb/tb.v": "module tb;\nendmodule\n"}
 REFERENCES = ("icarus", "verilator")
 
+# A stand-in for the cocotb runner: it records what it is asked to do and
+# writes what a bench that passed leaves behind, the dump when the recipe
+# asks for one.
+FAKE_COCOTB = {
+    "cocotb/__init__.py": "__version__ = '0.0.0'\n",
+    "cocotb_tools/__init__.py": "",
+    "cocotb_tools/runner.py": """\
+import json
+import os
+from pathlib import Path
+
+MAX_PARALLEL_BUILD_JOBS = 1
+
+
+def get_runner(sim):
+    return Runner(sim)
+
+
+class Runner:
+    def __init__(self, sim):
+        self.sim = sim
+
+    def build(self, **call):
+        sources = [str(s) for s in call["sources"]]
+        Path("build-call.json").write_text(
+            json.dumps(
+                {
+                    "sources": sources,
+                    "build_args": call["build_args"],
+                    "waves": call["waves"],
+                }
+            )
+        )
+        self.dump = call["waves"] or any(s.endswith("iapyx_dump.v") for s in sources)
+
+    def test(self, **call):
+        Path("test-call.json").write_text(
+            json.dumps(
+                {
+                    "waves": call["waves"],
+                    "suffix": os.environ.get("SIM_CMD_SUFFIX"),
+                    "extra_env": call["extra_env"],
+                }
+            )
+        )
+        Path("simulator.log").write_text("hello from the bench\\n")
+        if self.dump:
+            Path("dump.vcd").write_text("a dump")
+        failures = 1 if os.environ.get("FAKE_COCOTB_FAIL") else 0
+        Path("results.xml").write_text(
+            f'<testsuite tests="1" failures="{failures}" errors="0"/>'
+        )
+""",
+}
+
+
+def fake_cocotb(directory):
+    """Write the stand-in runner where PYTHONPATH finds it; return the directory."""
+    for name, text in FAKE_COCOTB.items():
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return directory
+
+
+def cocotb_design(name="tiny", **overrides):
+    """A fetched cocotb design; its bench runs through the stand-in runner."""
+    entry = design(
+        name, testbench="cocotb", test_module="test_module", sources=["rtl/tiny.v"]
+    )
+    entry.update(overrides)
+    return entry
+
 
 def archive(directory, files, root="repo-abc123"):
     """A .tar.gz of one top-level directory holding `files`."""
@@ -197,6 +270,11 @@ class CorpusCase(unittest.TestCase):
         """Write a manifest with one fetched design whose archive exists."""
         path, digest = archive(self.tmp / f"dist-{name}", files or TINY)
         return manifest(self.tmp / f"{name}-manifest.toml", [fetched_entry(entry or design(name), path, digest)])
+
+    def fetched_cocotb(self, entry=None, name="tiny"):
+        """`fetched` for a cocotb design; the stand-in runner is written where `self.cocotb_env` finds it."""
+        self.cocotb_env = {"PYTHONPATH": str(fake_cocotb(self.tmp / "fake"))}
+        return self.fetched(entry or cocotb_design(name), name=name)
 
     def fetched_entries(self, *entries):
         """The `entries`, each pointing at its own archive, for one manifest."""

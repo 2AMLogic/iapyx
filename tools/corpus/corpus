@@ -574,7 +574,9 @@ def run_verilog(design, path, sim, build, env, jobs, timeout, repeat):
     return {"build": build_seconds, "runs": runs, "code": code, "output": output}
 
 
-def run_cocotb(design, path, sim, build, env, jobs, timeout, repeat, python):
+def run_cocotb(
+    design, path, sim, build, env, jobs, timeout, repeat, python, dump=False, extra_env=None
+):
     recipe = {
         "sim": sim,
         "sources": [str(path / s) for s in design["sources"]],
@@ -589,7 +591,8 @@ def run_cocotb(design, path, sim, build, env, jobs, timeout, repeat, python):
         "repeat": repeat,
         "timeout": timeout,
         "jobs": jobs,
-        "extra_env": design.get("extra_env", {}),
+        "extra_env": {**design.get("extra_env", {}), **(extra_env or {})},
+        "dump": dump,
     }
     build.mkdir(parents=True, exist_ok=True)
     recipe_path = build / "recipe.json"
@@ -755,16 +758,44 @@ def run_with_dump(design, path, sim, build, env, jobs, timeout):
     return {"code": code, "output": output, "reason": "run"}
 
 
+COMPARE_SEED = "0"
+COCOTB_SIM_LOG = "simulator.log"
+COCOTB_LOG_IGNORES = ("Running on ", "  **")
+
+
+def run_cocotb_with_dump(design, path, sim, build, env, jobs, timeout, python):
+    """A cocotb bench under one reference with a dump, both references on one seed."""
+    result = run_cocotb(
+        design,
+        path,
+        sim,
+        build,
+        env,
+        jobs,
+        timeout,
+        1,
+        python,
+        dump=True,
+        extra_env={"COCOTB_RANDOM_SEED": COMPARE_SEED},
+    )
+    log_path = build / COCOTB_SIM_LOG
+    log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+    if summarise(design, result)["status"] != "completes":
+        return {"code": result.get("code") or 1, "output": log, "reason": "bench"}
+    if not (build / "dump.vcd").is_file():
+        return {"code": 1, "output": log, "reason": "no dump"}
+    return {"code": 0, "output": log, "reason": "run"}
+
+
 def cmd_compare(args):
     data = read_manifest(args)
     home = corpus_home()
     designs = select(data, args.designs)
     if args.ci:
         designs = [d for d in designs if d["ci"]]
-    skipped = [d["name"] for d in designs if d["testbench"] != "verilog"]
-    designs = [d for d in designs if d["testbench"] == "verilog"]
-    for name in skipped:
-        note(f"{name}: not compared, a cocotb bench gives no dump under Verilator")
+    python = None
+    if any(d["testbench"] == "cocotb" for d in designs):
+        python = cocotb_python(args)
     env = simulator_environment(oracle_paths())
     jobs = build_jobs()
     compare = compare_command()
@@ -773,7 +804,15 @@ def cmd_compare(args):
         path = fetch_design(home, design)
         build = home / "build" / design["name"] / "compare"
         shutil.rmtree(build, ignore_errors=True)
-        runs = {sim: run_with_dump(design, path, sim, build / sim, env, jobs, args.timeout) for sim in SIMS}
+        if design["testbench"] == "verilog":
+            runs = {sim: run_with_dump(design, path, sim, build / sim, env, jobs, args.timeout) for sim in SIMS}
+        else:
+            runs = {
+                sim: run_cocotb_with_dump(
+                    design, path, sim, build / sim, env, jobs, args.timeout, python
+                )
+                for sim in SIMS
+            }
         record = {}
         for sim, run in runs.items():
             (build / sim).mkdir(parents=True, exist_ok=True)
@@ -798,6 +837,9 @@ def cmd_compare(args):
             "--all",
             "--json",
         ]
+        if design["testbench"] == "cocotb":
+            for text in COCOTB_LOG_IGNORES:
+                cmd += ["--ignore-line", text]
         if not args.strict:
             cmd.append("--known-only")
         if args.intersection:
@@ -836,6 +878,9 @@ def cmd_compare(args):
 
 def cocotb_python(args):
     python = args.python or os.environ.get("IAPYX_CORPUS_PYTHON") or "python3"
+    found = shutil.which(python)
+    if found:
+        python = os.path.abspath(found)
     try:
         proc = subprocess.run(
             [python, "-c", "import cocotb, cocotb_tools.runner, sys; print(cocotb.__version__)"],

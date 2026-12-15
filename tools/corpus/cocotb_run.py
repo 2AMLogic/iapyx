@@ -7,10 +7,22 @@ JSON record: the build time, the simulation times, the counts results.xml
 reports and the simulator's log. The bench is never edited; only the
 environment around it is set.
 
+With "dump": true in the recipe the run also writes dump.vcd into the build
+directory. Verilator: the runner's waves option builds the model with
+--trace and starts it with --trace, so the trace main cocotb links into
+every model writes the dump. Icarus: the runner's waves option writes FST,
+not VCD, so a dump root written here is added to the design instead: a second
+top-level module that calls $dumpvars on the design's top. It declares no
+`timescale, so it cannot make the simulation's precision finer than the
+design's own. The runner ends its command with -fst or -none and vvp keeps
+the last of these it is given, so SIM_CMD_SUFFIX (a hook of the runner)
+appends -vcd.
+
 usage: cocotb_run.py <recipe.json>
 """
 
 import json
+import os
 import sys
 import time
 import xml.etree.ElementTree as ElementTree
@@ -19,6 +31,16 @@ from pathlib import Path
 BUILD_LOG = "build.log"
 SIM_LOG = "simulator.log"
 RESULTS = "results.xml"
+DUMP_FILE = "dump.vcd"
+DUMP_ROOT = "iapyx_dump.v"
+DUMP_MODULE = """\
+module iapyx_dump;
+  initial begin
+    $dumpfile("{dump}");
+    $dumpvars(0, {top});
+  end
+endmodule
+"""
 
 def counts(results):
     try:
@@ -38,15 +60,26 @@ def main():
 
     sim = recipe["sim"]
     build = Path.cwd()
+    dump = bool(recipe.get("dump"))
     cocotb_tools.runner.MAX_PARALLEL_BUILD_JOBS = recipe["jobs"]
     runner = cocotb_tools.runner.get_runner(sim)
     build_args = list(recipe["build_args"])
     if sim == "verilator" and "--timing" not in build_args:
         build_args.append("--timing")
+    sources = [Path(s) for s in recipe["sources"]]
+    waves = dump and sim == "verilator"
+    if dump and sim == "icarus":
+        root = build / DUMP_ROOT
+        root.write_text(
+            DUMP_MODULE.format(dump=build / DUMP_FILE, top=recipe["top"]), encoding="utf-8"
+        )
+        sources.append(root)
+        build_args += ["-s", "iapyx_dump"]
+        os.environ["SIM_CMD_SUFFIX"] = "-vcd"
     start = time.monotonic()
     try:
         runner.build(
-            sources=[Path(s) for s in recipe["sources"]],
+            sources=sources,
             includes=[Path(i) for i in recipe["includes"]],
             defines=recipe["defines"],
             parameters=recipe["parameters"],
@@ -54,6 +87,7 @@ def main():
             hdl_toplevel=recipe["top"],
             build_dir=build,
             always=True,
+            waves=waves,
             log_file=build / BUILD_LOG,
         )
     except Exception as err:
@@ -82,6 +116,7 @@ def main():
                 results_xml=results,
 
                 extra_env=extra_env,
+                waves=waves,
                 log_file=build / SIM_LOG,
             )
         except Exception as err:

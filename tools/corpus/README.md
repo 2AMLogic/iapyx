@@ -8,7 +8,7 @@ simulators.
 |---|---|
 | [`corpus`](corpus) | The one script: `fetch`, `verify`, `list`, `sizes`, `run`, `ci`, `measure`, `compare` |
 | [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
-| [`cocotb_run.py`](cocotb_run.py) | Runs one cocotb bench through `cocotb_tools.runner`, unchanged |
+| [`cocotb_run.py`](cocotb_run.py) | Runs one cocotb bench through `cocotb_tools.runner`, unchanged; writes a dump when the recipe asks |
 | [`requirements.txt`](requirements.txt) | What the cocotb benches need, at the versions the manifest was measured with |
 | `tests/` | Unit and end-to-end tests for the script; they need no network and no real simulator |
 
@@ -29,7 +29,7 @@ tools/corpus/corpus sizes [DESIGN...]              # lines or cells to write int
 tools/corpus/corpus run [DESIGN...] [--sim icarus|verilator|both] [--ci] [--repeat N] [--timeout S] [--json]
 tools/corpus/corpus ci [--min N]                   # the ci subset, requiring N under both
 tools/corpus/corpus measure                        # everything, as JSON
-tools/corpus/corpus compare [DESIGN...] [--ci] [--strict|--intersection] [--json]
+tools/corpus/corpus compare [DESIGN...] [--ci] [--strict|--intersection] [--python PATH] [--json]
                                                     # the two references on a design, compared
 ```
 
@@ -43,17 +43,26 @@ tests use it.
 `compare` runs a design under both references and compares the two runs
 with [`tools/result-compare`](../result-compare/README.md): the dumps
 signal by signal, the logs and the `$finish` time, under the rules of
-[`docs/comparison.md`](../../docs/comparison.md). Only a design with a
-Verilog testbench can be compared: a cocotb bench names the design as
-the top module, so the dump wrapper cannot be its root, and a Verilator
-model built with `--binary` writes no dump unless the design calls
-`$dumpvars`; such designs are named and skipped. The wrapper, written
-into `build/<name>/compare/<sim>/`, instantiates the testbench as
-`iapyx_top.tb_i` and dumps from it. `--known-only` is passed unless
-`--strict`, because Verilator's two-state start differs from Icarus's;
-`--intersection` compares only the signals both dumps declare. `compare`
-exits 1 when a reference did not complete or the runs differ, and
-prints every design first.
+[`docs/comparison.md`](../../docs/comparison.md). `--known-only` is
+passed unless `--strict`, because Verilator's two-state start differs
+from Icarus's; `--intersection` compares only the signals both dumps
+declare. `compare` exits 1 when a reference did not complete or the runs
+differ, and prints every design first.
+
+A Verilog testbench runs under the dump wrapper, written into
+`build/<name>/compare/<sim>/`: it instantiates the testbench as
+`iapyx_top.tb_i` and dumps from it. A cocotb bench names the design as
+the top module, so it runs unchanged through
+[`cocotb_run.py`](cocotb_run.py) with `"dump": true` in its recipe, and
+each reference writes `build/<name>/compare/<sim>/dump.vcd`: Verilator
+through the trace main cocotb links into every model (the runner's
+`waves` option), Icarus through a dump root added to the design. Both
+references run the bench with `COCOTB_RANDOM_SEED=0`, so they drive the
+same stimulus. The log compared is the simulator's own log
+(`simulator.log`, copied to `output.log`), with `--ignore-line` for the
+line that names the simulator and for the rows of the result table,
+which carry wall-clock times. The cocotb benches need the Python that
+`run` needs (`--python`).
 
 ## How a design is run
 
