@@ -230,7 +230,7 @@ fn the_pass_rate_report_is_regenerated_on_main_and_publishes_through_a_pull_requ
     assert_eq!(list(&status, "paths-ignore"), ["docs/status.md"]);
     assert_eq!(values(&status, "permissions"), ["", ""]);
     assert_eq!(values(&status, "contents"), ["read", "write"]);
-    assert_eq!(values(&status, "cancel-in-progress"), ["true"]);
+    assert_eq!(values(&status, "cancel-in-progress"), ["false"]);
     assert!(
         values(&status, "run").contains(&"cargo build --workspace"),
         "the workflow does not build iapyx"
