@@ -74,7 +74,10 @@ differential tests against them and with the relevant conformance tests.
 Where the two references disagree, the standard decides and the
 disagreement is recorded. The reference versions are pinned in
 [`tools/oracle/pins.toml`](tools/oracle/pins.toml), and [`tools/oracle`](tools/oracle/README.md)
-builds and verifies them for local runs and CI.
+builds and verifies them for local runs and CI. The public SystemVerilog
+conformance suite is run by [`tools/conformance`](tools/conformance/README.md),
+which records an outcome per test by IEEE clause against any simulator and
+keeps both references' baselines.
 
 ## Documentation
 

@@ -1,0 +1,1451 @@
+#!/usr/bin/env python3
+"""Conformance runner over the pinned SystemVerilog test suite.
+
+The suite's revision, archive URL and SHA-256 digest live in suite.toml next
+to this script. `fetch` downloads the archive, checks its digest and unpacks
+it under IAPYX_CONFORMANCE_HOME. `list` and `run` select the suite's tests by
+IEEE clause and run each through a simulator command line, recording pass,
+fail, unsupported or timeout per test; `summarize` groups a results file by
+clause. See README.md.
+"""
+
+import argparse
+import concurrent.futures
+import datetime
+import hashlib
+import json
+import os
+import platform
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROGRAM = "tools/conformance/conformance"
+SUITE = "sv-tests"
+FORMAT = 1
+RESULTS = "iapyx-conformance-results"
+SUMMARY = "iapyx-conformance-summary"
+STAMP = ".iapyx-suite"
+TESTS = "tests"
+THIRD_PARTY = "third_party"
+PIN_KEYS = ("revision", "url", "sha256", "licence")
+STAGES = ("simulation", "elaboration", "parsing", "preprocessing")
+DEFAULT_TYPE = ("parsing", "elaboration")
+OUTCOMES = ("pass", "fail", "unsupported", "timeout")
+PLACEHOLDERS = ("sources", "file", "include", "defines", "tool_flags", "top", "name", "work")
+TEST_FIELDS = (
+    "name",
+    "path",
+    "clause",
+    "chapter",
+    "tags",
+    "type",
+    "expected",
+    "should_fail_because",
+)
+RECORD_FIELDS = TEST_FIELDS + ("outcome", "observed")
+LOG_LINES = 20
+DEFAULT_TIMEOUT = 30
+DEFAULT_BUILD_TIMEOUT = 600
+DEFAULT_JOBS = 2
+DEFAULT_BUILD_JOBS = 1
+
+EXIT_STRICT = 1
+EXIT_USAGE = 2
+EXIT_PIN = 3
+EXIT_FETCH = 4
+EXIT_SIMULATOR = 5
+
+METADATA = re.compile(r"^:([A-Za-z_-]+):\s*(.*?)\s*$")
+CLAUSE = re.compile(r"^\d+(?:\.\d+)*$")
+CHAPTER_DIR = re.compile(r"^chapter-(\d+)$")
+MODULE = re.compile(r"^\s*(?:macromodule\s+)?module\s+([A-Za-z_][A-Za-z0-9_$]*)", re.M)
+UNSUPPORTED = (
+    re.compile(r"\bsorry\b", re.IGNORECASE),
+    re.compile(r"\bnot supported\b", re.IGNORECASE),
+    re.compile(r"\bunsupported\b", re.IGNORECASE),
+)
+STOP = re.compile(r"\$stop\b")
+ASSERT = ":assert:"
+PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
+PROBE = {
+    "sources": ["/probe/a.sv"],
+    "file": "/probe/a.sv",
+    "include": [],
+    "defines": [],
+    "tool_flags": [],
+    "top": "top",
+    "name": "probe",
+    "work": "/probe",
+}
+
+
+class ConformanceError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def note(message):
+    print(f"{PROGRAM}: {message}", file=sys.stderr)
+
+
+def load_pin(text):
+    pin = {}
+    section = False
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        header = re.fullmatch(r"\[([A-Za-z0-9_-]+)\]", line)
+        if header:
+            if header.group(1) != SUITE:
+                raise ConformanceError(
+                    EXIT_PIN,
+                    f"line {lineno}: unknown suite [{header.group(1)}]; expected [{SUITE}]",
+                )
+            if section:
+                raise ConformanceError(EXIT_PIN, f"line {lineno}: duplicate [{SUITE}]")
+            section = True
+            continue
+        entry = re.fullmatch(r'([A-Za-z0-9_-]+)\s*=\s*"([^"\\]*)"\s*(?:#.*)?', line)
+        if not entry or not section:
+            raise ConformanceError(
+                EXIT_PIN,
+                f'line {lineno}: expected `[{SUITE}]` or `key = "value"`, got {line!r}',
+            )
+        key, value = entry.group(1), entry.group(2)
+        if key not in PIN_KEYS:
+            raise ConformanceError(EXIT_PIN, f"line {lineno}: unknown key {key} in [{SUITE}]")
+        if key in pin:
+            raise ConformanceError(EXIT_PIN, f"line {lineno}: duplicate {key} in [{SUITE}]")
+        pin[key] = value
+    if not section:
+        raise ConformanceError(EXIT_PIN, f"missing [{SUITE}] section")
+    for key in PIN_KEYS:
+        if not pin.get(key):
+            raise ConformanceError(EXIT_PIN, f"[{SUITE}] has no {key}")
+    if not re.fullmatch(r"[0-9a-f]{40}", pin["revision"]):
+        raise ConformanceError(
+            EXIT_PIN, f"[{SUITE}] revision must be 40 lowercase hex digits, a commit"
+        )
+    if not pin["url"].startswith(("https://", "file://")):
+        raise ConformanceError(EXIT_PIN, f"[{SUITE}] url must start with https:// or file://")
+    if not re.fullmatch(r"[0-9a-f]{64}", pin["sha256"]):
+        raise ConformanceError(EXIT_PIN, f"[{SUITE}] sha256 must be 64 lowercase hex digits")
+    return pin
+
+
+def pin_path(args):
+    if args.pin:
+        return Path(args.pin)
+    env = os.environ.get("IAPYX_CONFORMANCE_PIN")
+    return Path(env) if env else HERE / "suite.toml"
+
+
+def load_pin_file(args):
+    path = pin_path(args)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as err:
+        raise ConformanceError(EXIT_PIN, f"cannot read {path}: {err.strerror}") from err
+    try:
+        return load_pin(text)
+    except ConformanceError as err:
+        raise ConformanceError(EXIT_PIN, f"{path}: {err.message}") from err
+
+
+def suite_home():
+    env = os.environ.get("IAPYX_CONFORMANCE_HOME")
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = (
+        Path(xdg).expanduser() if xdg and os.path.isabs(xdg) else Path.home() / ".cache"
+    )
+    return base / "iapyx" / "conformance"
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def fetch(dist, pin):
+    dist.mkdir(parents=True, exist_ok=True)
+    name = pin["url"].rstrip("/").rsplit("/", 1)[-1]
+    target = dist / name
+    if target.is_file() and sha256_file(target) == pin["sha256"]:
+        return target
+    note(f"downloading {pin['url']}")
+    partial = target.with_name(target.name + ".part")
+    try:
+        response = urllib.request.urlopen(pin["url"], timeout=60)
+        with response, open(partial, "wb") as out:
+            shutil.copyfileobj(response, out)
+    except (urllib.error.URLError, OSError) as err:
+        raise ConformanceError(EXIT_FETCH, f"cannot download {pin['url']}: {err}") from err
+    digest = sha256_file(partial)
+    if digest != pin["sha256"]:
+        partial.unlink()
+        raise ConformanceError(
+            EXIT_FETCH,
+            f"{pin['url']} has sha256 {digest}; suite.toml says {pin['sha256']}",
+        )
+    os.replace(partial, target)
+    return target
+
+
+def unpack(archive, into):
+    with tarfile.open(archive) as tar:
+        members = tar.getmembers()
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(into, members=members, filter="data")
+        else:
+            unsafe = [
+                m.name
+                for m in members
+                if Path(m.name).is_absolute() or ".." in Path(m.name).parts
+            ]
+            if unsafe:
+                raise ConformanceError(
+                    EXIT_FETCH, f"{archive}: unsafe archive members {unsafe[:3]}"
+                )
+            tar.extractall(into, members=members)
+    roots = list(into.iterdir())
+    if len(roots) != 1 or not roots[0].is_dir():
+        raise ConformanceError(
+            EXIT_FETCH, f"{archive}: expected exactly one top-level directory"
+        )
+    return roots[0]
+
+
+def installed_suite(pin):
+    return suite_home() / f"{SUITE}-{pin['revision']}"
+
+
+def ensure_suite(pin):
+    prefix = installed_suite(pin)
+    stamp = prefix / STAMP
+    if (
+        stamp.is_file()
+        and stamp.read_text(encoding="utf-8").strip() == pin["sha256"]
+        and (prefix / TESTS).is_dir()
+    ):
+        return prefix
+    home = prefix.parent
+    home.mkdir(parents=True, exist_ok=True)
+    archive = fetch(home / "dist", pin)
+    work = Path(tempfile.mkdtemp(prefix=".unpack-", dir=str(home)))
+    try:
+        root = unpack(archive, work)
+        if prefix.exists():
+            shutil.rmtree(prefix)
+        os.rename(root, prefix)
+        (prefix / STAMP).write_text(pin["sha256"] + "\n", encoding="utf-8")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    return prefix
+
+
+def read_metadata(text):
+    meta = {}
+    for line in text.splitlines():
+        found = METADATA.match(line)
+        if found:
+            meta.setdefault(found.group(1).lower(), found.group(2))
+    return meta
+
+
+def strip_comments(text):
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    return re.sub(r"//[^\n]*", "", text)
+
+
+def guess_top(text):
+    modules = MODULE.findall(strip_comments(text))
+    if "top" in modules:
+        return "top"
+    return modules[0] if modules else None
+
+
+def load_titles(suite):
+    try:
+        text = (suite / "conf" / "lrm.conf").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    titles = {}
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        parts = [part.strip() for part in line.split("\t")]
+        if len(parts) >= 2 and parts[0]:
+            titles.setdefault(parts[0], parts[1])
+    return titles
+
+
+def load_libraries(suite):
+    try:
+        data = json.loads((suite / "conf" / "runners" / "libs.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    libraries = {}
+    for tag, entry in data.items():
+        if isinstance(entry, dict):
+            libraries[tag] = {
+                "files": [str(name) for name in entry.get("files", [])],
+                "incdirs": [str(name) for name in entry.get("incdirs", [])],
+            }
+    return libraries
+
+
+def make_test(suite, path, libraries, default_timeout=DEFAULT_TIMEOUT):
+    tests_dir = suite / TESTS
+    relative = path.relative_to(tests_dir)
+    text = path.read_text(encoding="utf-8", errors="replace")
+    meta = read_metadata(text)
+    tags = meta.get("tags", "").split()
+    clause = next((tag for tag in tags if CLAUSE.match(tag)), None)
+    directory = next(
+        (match.group(1) for part in relative.parts[:-1] for match in [CHAPTER_DIR.match(part)] if match),
+        None,
+    )
+    chapter = int(clause.split(".")[0]) if clause else (int(directory) if directory else None)
+    try:
+        timeout = int(meta["timeout"]) if "timeout" in meta else default_timeout
+    except ValueError:
+        timeout = default_timeout
+    files = [tests_dir / name for name in meta.get("files", "").split()] or [path]
+    incdirs = [tests_dir / name for name in meta.get("incdirs", "").split()] or [path.parent]
+    needed = [tag for tag in tags if tag in libraries]
+    missing = []
+    for tag in needed:
+        library = libraries[tag]
+        present = [suite / THIRD_PARTY / name for name in library["files"]]
+        if all(item.is_file() for item in present):
+            files = present + files
+            incdirs = [suite / THIRD_PARTY / name for name in library["incdirs"]] + incdirs
+        else:
+            missing.append(tag)
+    tool_flags = {}
+    for key, value in meta.items():
+        found = re.fullmatch(r"runner_(.+)_flags", key)
+        if found:
+            tool_flags[found.group(1)] = value.split()
+    return {
+        "name": meta.get("name") or path.stem,
+        "path": relative.as_posix(),
+        "file": path,
+        "files": files,
+        "incdirs": incdirs,
+        "defines": meta.get("defines", "").split(),
+        "top": meta.get("top_module") or guess_top(text),
+        "tags": tags,
+        "clause": clause,
+        "chapter": chapter,
+        "type": meta.get("type", "").split() or list(DEFAULT_TYPE),
+        "expected": "fail" if "should_fail_because" in meta else "pass",
+        "should_fail_because": meta.get("should_fail_because"),
+        "timeout": timeout,
+        "tool_flags": tool_flags,
+        "libraries": needed,
+        "missing": sorted(set(missing)),
+    }
+
+
+def discover(suite, default_timeout=DEFAULT_TIMEOUT):
+    tests_dir = suite / TESTS
+    if not tests_dir.is_dir():
+        raise ConformanceError(EXIT_USAGE, f"{suite} has no {TESTS}/ directory")
+    libraries = load_libraries(suite)
+    paths = sorted(tests_dir.rglob("*.sv"), key=lambda p: p.relative_to(tests_dir).as_posix())
+    return [make_test(suite, path, libraries, default_timeout) for path in paths]
+
+
+def selection(types=None, tags=(), chapters=(), match=None, shard=None):
+    wanted = []
+    for word in [types] if isinstance(types, str) else (types or ["simulation"]):
+        for name in str(word).split(","):
+            if name == "all":
+                wanted = "all"
+            elif name not in STAGES:
+                raise ConformanceError(
+                    EXIT_USAGE,
+                    f"unknown stage {name!r}; expected one of {', '.join(STAGES)} or all",
+                )
+            elif wanted != "all":
+                wanted.append(name)
+    if shard is not None:
+        try:
+            index, count = (int(part) for part in shard)
+            if not 1 <= index <= count:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ConformanceError(
+                EXIT_USAGE, f"shard must be I/N with 1 <= I <= N, got {'/'.join(map(str, shard))}"
+            ) from None
+        shard = [index, count]
+    return {
+        "types": wanted,
+        "tags": list(tags),
+        "chapters": sorted(set(chapters)),
+        "match": match,
+        "shard": shard,
+    }
+
+
+def wants_type(test, sel):
+    return sel["types"] == "all" or set(test["type"]) & set(sel["types"])
+
+
+def select(tests, sel):
+    picked = []
+    counts = {"type": 0, "library": 0, "filter": 0}
+    for test in tests:
+        if not wants_type(test, sel):
+            counts["type"] += 1
+        elif test["missing"]:
+            counts["library"] += 1
+        elif sel["tags"] and not set(test["tags"]) & set(sel["tags"]):
+            counts["filter"] += 1
+        elif sel["chapters"] and test["chapter"] not in sel["chapters"]:
+            counts["filter"] += 1
+        elif sel["match"] and not re.search(sel["match"], test["name"]):
+            counts["filter"] += 1
+        else:
+            picked.append(test)
+    if sel["shard"]:
+        index, count = sel["shard"]
+        picked = picked[index - 1 :: count]
+    return picked, counts
+
+
+def resolve_suite(args):
+    """The suite to run against, and how a results file records it."""
+    if args.suite:
+        suite = Path(args.suite)
+        if not (suite / TESTS).is_dir():
+            raise ConformanceError(EXIT_USAGE, f"{suite} has no {TESTS}/ directory")
+        return suite, {"name": SUITE, "directory": str(suite)}
+    pin = load_pin_file(args)
+    return ensure_suite(pin), {
+        "name": SUITE,
+        "revision": pin["revision"],
+        "sha256": pin["sha256"],
+        "licence": pin["licence"],
+    }
+
+
+def selected_tests(suite, sel, default_timeout=DEFAULT_TIMEOUT):
+    tests = discover(suite, default_timeout)
+    picked, counts = select(tests, sel)
+    lacking = sorted({tag for test in tests if test["missing"] and wants_type(test, sel) for tag in test["missing"]})
+    message = f"selected {len(picked)} of {len(tests)} tests"
+    if lacking:
+        message += f"; {counts['library']} need a library the suite tree lacks ({', '.join(lacking)})"
+    note(message)
+    return picked, {"tests": len(tests), "selected": len(picked), "excluded": counts}
+
+
+def expand(template, values):
+    tokens = []
+    for token in shlex.split(template):
+        names = PLACEHOLDER.findall(token)
+        if not names:
+            tokens.append(token)
+            continue
+        if len(set(names)) != 1:
+            raise ConformanceError(EXIT_USAGE, f"{token!r} in a command template mixes placeholders")
+        name = names[0]
+        if name not in PLACEHOLDERS:
+            raise ConformanceError(
+                EXIT_USAGE,
+                f"unknown placeholder {{{name}}}; expected one of {', '.join(PLACEHOLDERS)}",
+            )
+        value = values[name]
+        if isinstance(value, list):
+            tokens.extend(token.replace("{" + name + "}", str(item)) for item in value)
+        else:
+            tokens.append(token.replace("{" + name + "}", str(value)))
+    return tokens
+
+
+def placeholder_values(test, work, name):
+    return {
+        "sources": [str(f) for f in test["files"]],
+        "file": str(test["file"]),
+        "include": [str(d) for d in test["incdirs"]],
+        "defines": list(test["defines"]),
+        "tool_flags": list(test["tool_flags"].get(name, [])),
+        "top": test["top"] or "top",
+        "name": test["name"],
+        "work": str(work),
+    }
+
+
+def resolve_executable(token):
+    """An executable named relative to where the runner was started, made
+    absolute for the per-test directory the commands run in. A symbolic link
+    is kept: tools/oracle dispatches on the name it was called by."""
+    if Path(token).exists():
+        return os.path.abspath(token)
+    return shutil.which(token) or token
+
+
+def pinned_binary(variable, wrapper):
+    env = os.environ.get(variable)
+    return Path(env) if env else HERE.parent / "oracle" / wrapper
+
+
+class Icarus:
+    """Icarus Verilog: compile to an assembly file, then run it with vvp.
+
+    vvp reports a design it could not load, for a missing system task or an
+    unresolved module, as a program that is not runnable: a rejection, not a
+    wrong simulation, so it counts as unsupported.
+    """
+
+    name = "iverilog"
+    build = "iverilog -g2012 -o {work}/top.vvp -I<incdir> -D<define> <runner flags> <files>"
+    run = "vvp {work}/top.vvp"
+    unsupported = (re.compile(r"Program not runnable, \d+ errors?"),)
+
+    def __init__(self, args):
+        self.iverilog = pinned_binary("IAPYX_CONFORMANCE_IVERILOG", "iverilog")
+        self.vvp = pinned_binary("IAPYX_CONFORMANCE_VVP", "vvp")
+
+    def executables(self):
+        return [self.iverilog, self.vvp]
+
+    def version_command(self):
+        return [str(self.iverilog), "-V"]
+
+    def build_command(self, test, work):
+        cmd = [str(self.iverilog), "-g2012", "-o", str(work / "top.vvp")]
+        cmd += [f"-I{d}" for d in test["incdirs"]]
+        cmd += [f"-D{d}" for d in test["defines"]]
+        cmd += test["tool_flags"].get(self.name, [])
+        return cmd + [str(f) for f in test["files"]]
+
+    def run_command(self, test, work):
+        return [str(self.vvp), str(work / "top.vvp")]
+
+
+class Verilator:
+    """Verilator: build a model binary, then run it."""
+
+    name = "verilator"
+    build = (
+        "verilator --binary --timing -Wno-fatal -j <build-jobs> --Mdir {work}/obj_dir "
+        "[--top-module <top>] -I<incdir> -D<define> <runner flags> <files>"
+    )
+    run = "{work}/obj_dir/V<top>"
+    unsupported = ()
+
+    def __init__(self, args):
+        self.verilator = pinned_binary("IAPYX_CONFORMANCE_VERILATOR", "verilator")
+        self.build_jobs = args.build_jobs
+
+    def executables(self):
+        return [self.verilator]
+
+    def version_command(self):
+        return [str(self.verilator), "--version"]
+
+    def build_command(self, test, work):
+        cmd = [
+            str(self.verilator),
+            "--binary",
+            "--timing",
+            "-Wno-fatal",
+            "-j",
+            str(int(self.build_jobs)),
+            "--Mdir",
+            str(work / "obj_dir"),
+        ]
+        if test["top"]:
+            cmd += ["--top-module", test["top"]]
+        cmd += [f"-I{d}" for d in test["incdirs"]]
+        cmd += [f"-D{d}" for d in test["defines"]]
+        cmd += test["tool_flags"].get(self.name, [])
+        return cmd + [str(f) for f in test["files"]]
+
+    def run_command(self, test, work):
+        mdir = work / "obj_dir"
+        if test["top"]:
+            return [str(mdir / f"V{test['top']}")]
+        models = sorted(p for p in mdir.glob("V*") if p.is_file() and os.access(p, os.X_OK))
+        if not models:
+            raise ConformanceError(EXIT_SIMULATOR, f"{mdir} holds no model to run")
+        return [str(models[0])]
+
+
+class Template:
+    """Any simulator, given as command templates with placeholders."""
+
+    unsupported = ()
+
+    def __init__(self, args):
+        self.name = args.name
+        self.build = args.build_template
+        self.run = args.run_template
+        self.version_template = args.version_command
+
+    def executables(self):
+        return [expand(template, PROBE)[0] for template in (self.build, self.run) if template]
+
+    def version_command(self):
+        return self.resolve(expand(self.version_template, PROBE)) if self.version_template else None
+
+    def build_command(self, test, work):
+        if not self.build:
+            return None
+        return self.resolve(expand(self.build, placeholder_values(test, work, self.name)))
+
+    def run_command(self, test, work):
+        return self.resolve(expand(self.run, placeholder_values(test, work, self.name)))
+
+    @staticmethod
+    def resolve(command):
+        return [resolve_executable(command[0]), *command[1:]]
+
+
+PRESETS = {"iverilog": Icarus, "verilator": Verilator}
+
+
+def make_simulator(args):
+    if args.simulator:
+        if args.simulator not in PRESETS:
+            raise ConformanceError(
+                EXIT_USAGE,
+                f"unknown simulator {args.simulator!r}; expected one of "
+                f"{', '.join(sorted(PRESETS))}, or --build and --run templates",
+            )
+        return PRESETS[args.simulator](args)
+    if not args.run_template:
+        raise ConformanceError(
+            EXIT_USAGE, "give --simulator NAME, or --run TEMPLATE with an optional --build TEMPLATE"
+        )
+    return Template(args)
+
+
+def check_simulator(simulator):
+    for token in simulator.executables():
+        if not (Path(token).exists() or shutil.which(token)):
+            raise ConformanceError(EXIT_SIMULATOR, f"cannot run {token}: no such file")
+
+
+def reported_version(simulator):
+    command = simulator.version_command()
+    if not command:
+        return None
+    try:
+        proc = subprocess.run(
+            command,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise ConformanceError(EXIT_SIMULATOR, f"cannot run {' '.join(command)}: {err}") from err
+    first = proc.stdout.strip().splitlines()[:1]
+    return first[0] if first else None
+
+
+class ExpressionError(ValueError):
+    """The text after an assertion marker is not an expression we can read."""
+
+
+UNREADABLE = object()
+
+
+TOKEN = re.compile(
+    r"""\s*(?:
+        ('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")            # a string
+      | (0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+            # an integer literal
+         |[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9]+)?)
+      | ([A-Za-z_][A-Za-z_0-9]*)                                # a name
+      | (<<|>>|<=|>=|==|!=|[()<>=+\-*/%&|^])                   # an operator
+    )""",
+    re.VERBOSE,
+)
+
+NOT = 2
+BINARY_LEVELS = (
+    ("or",),
+    ("and",),
+    ("==", "!=", "<", ">", "<=", ">=", "in"),
+    ("|",),
+    ("^",),
+    ("&",),
+    ("<<", ">>"),
+    ("+", "-"),
+    ("*", "/", "%"),
+)
+
+
+def tokenize(text):
+    tokens = []
+    position = 0
+    while position < len(text):
+        if text[position].isspace():
+            position += 1
+            continue
+        found = TOKEN.match(text, position)
+        if not found:
+            raise ExpressionError(text[position:])
+        tokens.append(found.group(0).strip())
+        position = found.end()
+    return tokens
+
+
+def number(token):
+    base = {"0x": 16, "0b": 2, "0o": 8}.get(token[:2].lower())
+    if base:
+        return int(token.replace("_", ""), base)
+    if "." in token or "e" in token.lower():
+        return float(token.replace("_", ""))
+    return int(token.replace("_", ""))
+
+
+def same_kind(left, right):
+    if isinstance(left, str) or isinstance(right, str):
+        return type(left) is type(right)
+    if isinstance(left, bool) or isinstance(right, bool):
+        return isinstance(left, bool) and isinstance(right, bool)
+    return True
+
+
+def compare(operator, left, right):
+    """A comparison as Python makes it, or an error when kinds mismatch."""
+    if operator == "in":
+        if not isinstance(right, str):
+            raise ExpressionError(left)
+        return left in right
+    if not same_kind(left, right):
+        if operator == "==":
+            return False
+        if operator == "!=":
+            return True
+        raise ExpressionError(left)
+    if isinstance(left, (int, float)) and not isinstance(left, bool):
+        left, right = float(left), float(right)
+    if operator == "==":
+        return left == right
+    if operator == "!=":
+        return left != right
+    if operator == "<":
+        return left < right
+    if operator == ">":
+        return left > right
+    if operator == "<=":
+        return left <= right
+    return left >= right
+
+
+def apply(operator, left, right):
+    if operator in BINARY_LEVELS[2]:
+        return compare(operator, left, right)
+    if not same_kind(left, right) or isinstance(left, (str, bool)):
+        raise ExpressionError(left)
+    if operator == "<<":
+        return int(left) << int(right)
+    if operator == ">>":
+        return int(left) >> int(right)
+    if operator == "+":
+        return left + right
+    if operator == "-":
+        return left - right
+    if operator == "*":
+        return left * right
+    if operator == "/":
+        return left / right
+    if operator == "%":
+        return left % right
+    if operator == "&":
+        return int(left) & int(right)
+    if operator == "|":
+        return int(left) | int(right)
+    return int(left) ^ int(right)
+
+
+def binding(token):
+    """The level an operator binds at, tightest for anything else."""
+    for depth, operators in enumerate(BINARY_LEVELS):
+        if token in operators:
+            return depth
+    return len(BINARY_LEVELS)
+
+
+def parse_expression(tokens):
+    """The expression grammar the suite's assertions use: literals, strings,
+    `not`/`and`/`or`, chained comparisons, `in`, and integer arithmetic.
+
+    BINARY_LEVELS binds from the loosest to the tightest, as Python does,
+    and `not` binds as loosely as the comparison level NOT names."""
+
+    position = 0
+
+    def peek():
+        return tokens[position] if position < len(tokens) else None
+
+    def take(expected=None):
+        nonlocal position
+        token = peek()
+        if token is None or (expected is not None and token != expected):
+            raise ExpressionError("unexpected end" if token is None else token)
+        position += 1
+        return token
+
+    def atom():
+        token = take()
+        if token == "(":
+            value = level(0)
+            take(")")
+            return value
+        if token[0] in "'\"":
+            return token[1:-1]
+        if token[0].isdigit():
+            return number(token)
+        if token in ("True", "False"):
+            return token == "True"
+        raise ExpressionError(token)
+
+    def unary():
+        if peek() in ("-", "+"):
+            operator = take()
+            value = unary()
+            if isinstance(value, (str, bool)):
+                raise ExpressionError(value)
+            return -value if operator == "-" else value
+        return atom()
+
+    def skip_operand(depth):
+        """Consume an operand that could not be read, up to its end."""
+        parentheses = 0
+        while True:
+            token = peek()
+            if token is None:
+                return
+            if token == "(":
+                parentheses += 1
+            elif token == ")":
+                if parentheses == 0:
+                    return
+                parentheses -= 1
+            elif parentheses == 0 and binding(token) <= depth:
+                return
+            take()
+
+    def operand(depth):
+        """One operand of a level-`depth` operator; `and` and `or` keep the
+        value the left side already settled when the right cannot be read."""
+        nonlocal position
+        start = position
+        try:
+            return level(depth + 1)
+        except ExpressionError:
+            position = start
+            skip_operand(depth)
+            return UNREADABLE
+
+    def level(depth):
+        if depth == len(BINARY_LEVELS):
+            return unary()
+        if depth == NOT and peek() == "not":
+            take()
+            negated = level(depth)
+            return UNREADABLE if negated is UNREADABLE else not negated
+        value = operand(depth)
+        while peek() in BINARY_LEVELS[depth]:
+            operator = take()
+            rhs = operand(depth)
+            if depth < NOT:
+                if value is UNREADABLE and rhs is UNREADABLE:
+                    value = UNREADABLE
+                elif value is UNREADABLE:
+                    value = bool(rhs) if bool(rhs) == (operator == "or") else UNREADABLE
+                elif rhs is UNREADABLE:
+                    value = bool(value) if bool(value) == (operator == "or") else UNREADABLE
+                else:
+                    value = (value or rhs) if operator == "or" else (value and rhs)
+            elif depth == NOT:
+                chain, left = True, value
+                while True:
+                    step = (
+                        UNREADABLE
+                        if left is UNREADABLE or rhs is UNREADABLE
+                        else apply(operator, left, rhs)
+                    )
+                    chain = chain and step is not False
+                    left = rhs
+                    if peek() not in BINARY_LEVELS[depth]:
+                        return chain if step is not UNREADABLE else UNREADABLE
+                    operator = take()
+                    rhs = operand(depth)
+            else:
+                value = (
+                    UNREADABLE
+                    if value is UNREADABLE or rhs is UNREADABLE
+                    else apply(operator, value, rhs)
+                )
+        return value
+
+    value = level(0)
+    if position != len(tokens) or value is UNREADABLE:
+        raise ExpressionError(tokens[position:])
+    return value
+
+
+def evaluate_assert(text):
+    """The expression a test printed after `:assert:`, or False if unreadable."""
+    try:
+        return bool(parse_expression(tokenize(text.strip())))
+    except ExpressionError:
+        return False
+
+
+def check_asserts(output):
+    """(assertions checked, those that failed) in a simulation's output."""
+    checked, failures = 0, []
+    for line in output.splitlines():
+        if ASSERT in line:
+            checked += 1
+            expression = line.split(ASSERT, 1)[1].strip()
+            if not evaluate_assert(expression):
+                failures.append(ASSERT + " " + expression)
+    return checked, failures
+
+
+def phase_state(phase, patterns, rejected_is_unsupported):
+    if phase["timed_out"]:
+        return "timeout"
+    if phase["returncode"] < 0:
+        return "crashed"
+    if phase["returncode"] == 0:
+        return "ok"
+    if rejected_is_unsupported or any(p.search(phase["output"]) for p in patterns):
+        return "unsupported"
+    return "rejected"
+
+
+def classify(expected, build, run, patterns=UNSUPPORTED):
+    """(outcome, observed) from the two phases and what the test expects.
+
+    A test that should pass passes only when the simulator accepts it and
+    the simulation ends cleanly. A test that should fail passes when the
+    simulator rejects it; a crash or a timeout is never a pass.
+    """
+    state = "accepted"
+    for phase, is_build in ((build, True), (run, False)):
+        if phase is None:
+            continue
+        state = phase_state(phase, patterns, is_build)
+        if state != "ok":
+            break
+    else:
+        state = "accepted"
+        if run:
+            _, failures = check_asserts(run["output"])
+            if failures:
+                state = "asserted-false"
+            elif STOP.search(run["output"]):
+                state = "stopped"
+    if state == "timeout":
+        return "timeout", state
+    if state == "crashed":
+        return "fail", state
+    if expected == "fail":
+        return ("pass" if state in ("unsupported", "rejected") else "fail"), state
+    if state == "accepted":
+        return "pass", state
+    return ("unsupported" if state == "unsupported" else "fail"), state
+
+
+def kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (AttributeError, OSError):
+        proc.kill()
+
+
+def run_phase(command, cwd, timeout):
+    started = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            command,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
+    except OSError as err:
+        raise ConformanceError(EXIT_SIMULATOR, f"cannot run {command[0]}: {err.strerror}") from err
+    timed_out = False
+    try:
+        output, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_group(proc)
+        output, _ = proc.communicate()
+        timed_out = True
+    return {
+        "command": [str(token) for token in command],
+        "returncode": proc.returncode,
+        "timed_out": timed_out,
+        "seconds": round(time.monotonic() - started, 3),
+        "output": output or "",
+    }
+
+
+def evidence(phase):
+    """A phase as a results file records it: the tail of its output, not all."""
+    if phase is None:
+        return None
+    recorded = {key: value for key, value in phase.items() if key != "output"}
+    recorded["log"] = "\n".join(phase["output"].splitlines()[-LOG_LINES:])
+    return recorded
+
+
+def succeeded(phase):
+    return phase is not None and phase["returncode"] == 0 and not phase["timed_out"]
+
+
+def execute(test, simulator, work, options, patterns):
+    started = time.monotonic()
+    work.mkdir(parents=True, exist_ok=True)
+    record = {key: test[key] for key in TEST_FIELDS}
+    build = run = None
+    build_command = simulator.build_command(test, work)
+    if build_command:
+        build = run_phase(build_command, work, options["build_timeout"])
+    if build_command is None or succeeded(build):
+        run = run_phase(simulator.run_command(test, work), work, test["timeout"])
+    outcome, observed = classify(test["expected"], build, run, patterns)
+    checked, failures = check_asserts(run["output"]) if run else (0, [])
+    decided = None
+    if build is not None and not succeeded(build):
+        decided = "build"
+    elif run is not None and observed != "accepted":
+        decided = "run"
+    record.update(
+        outcome=outcome,
+        observed=observed,
+        phase=decided,
+        returncode=(build if decided == "build" else run)["returncode"] if decided else None,
+        asserts=checked,
+        failures=failures,
+        seconds=round(time.monotonic() - started, 3),
+        build=evidence(build),
+        run=evidence(run),
+    )
+    if not options["keep"]:
+        shutil.rmtree(work, ignore_errors=True)
+    return record
+
+
+def prune(root):
+    """Remove the empty directories finished tests leave above their own."""
+    for directory in sorted((p for p in root.rglob("*") if p.is_dir()), key=lambda p: -len(p.parts)):
+        try:
+            directory.rmdir()
+        except OSError:
+            pass
+
+
+def work_directory(root, test):
+    relative = Path(test["path"]).with_suffix("")
+    return root.joinpath(*relative.parts).resolve()
+
+
+def run_tests(tests, simulator, root, options, patterns):
+    results = [None] * len(tests)
+    ready = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=options["jobs"]) as pool:
+        futures = {
+            pool.submit(execute, test, simulator, work_directory(root, test), options, patterns): index
+            for index, test in enumerate(tests)
+        }
+        for future in concurrent.futures.as_completed(futures):
+            results[futures[future]] = future.result()
+            while ready < len(results) and results[ready] is not None:
+                note(f"[{ready + 1}/{len(results)}] {results[ready]['outcome']:<11} {results[ready]['path']}")
+                ready += 1
+    return results
+
+
+def clause_key(clause):
+    return (1, ()) if clause is None else (0, tuple(int(part) for part in clause.split(".")))
+
+
+def chapter_key(chapter):
+    return (1, 0) if chapter is None else (0, chapter)
+
+
+def group(tests, key, titles, order):
+    groups = {}
+    for test in tests:
+        bucket = groups.setdefault(test[key], {"tests": 0, **{outcome: 0 for outcome in OUTCOMES}})
+        bucket["tests"] += 1
+        bucket[test["outcome"]] += 1
+    rows = []
+    for value in sorted(groups, key=order):
+        bucket = groups[value]
+        rows.append(
+            {
+                key: value,
+                "title": titles.get(str(value), ""),
+                "tests": bucket["tests"],
+                **{outcome: bucket[outcome] for outcome in OUTCOMES},
+                "pass_rate": round(100 * bucket["pass"] / bucket["tests"], 1),
+            }
+        )
+    return rows
+
+
+def report(tests, counts, titles):
+    outcomes = {outcome: 0 for outcome in OUTCOMES}
+    observed = {}
+    for test in tests:
+        outcomes[test["outcome"]] += 1
+        observed[test["observed"]] = observed.get(test["observed"], 0) + 1
+    return {
+        "counts": counts,
+        "outcomes": outcomes,
+        "observed": dict(sorted(observed.items())),
+        "chapters": group(tests, "chapter", titles, chapter_key),
+        "clauses": group(tests, "clause", titles, clause_key),
+    }
+
+
+def markdown(summary):
+    head = "| Chapter | Title | Tests | Pass | Fail | Unsupported | Timeout | Pass rate |"
+    rule = "|---|---|---|---|---|---|---|---|"
+    rows = []
+    for row in summary["chapters"]:
+        rows.append(
+            "| {} | {} | {} | {} | {} | {} | {} | {:.1f}% |".format(
+                row["chapter"] if row["chapter"] is not None else "—",
+                row["title"],
+                row["tests"],
+                row["pass"],
+                row["fail"],
+                row["unsupported"],
+                row["timeout"],
+                row["pass_rate"],
+            )
+        )
+    outcomes = summary["outcomes"]
+    total = len(summary["tests"])
+    rows.append(
+        "| All | | {} | {} | {} | {} | {} | {:.1f}% |".format(
+            total,
+            outcomes["pass"],
+            outcomes["fail"],
+            outcomes["unsupported"],
+            outcomes["timeout"],
+            100 * outcomes["pass"] / total if total else 0.0,
+        )
+    )
+    return "\n".join([head, rule, *rows, ""])
+
+
+def summarize(results):
+    summary = {
+        key: value
+        for key, value in results.items()
+        if key not in ("tests", "host", "elapsed_s", "kind")
+    }
+    summary["kind"] = SUMMARY
+    summary["tests"] = [{key: test.get(key) for key in RECORD_FIELDS} for test in results["tests"]]
+    return summary
+
+
+def dump(document):
+    """A results or summary document as text: every field on its own lines,
+    and one line per test so a changed outcome is a one-line diff."""
+    body = {key: value for key, value in document.items() if key != "tests"}
+    head = json.dumps(body, indent=2)[:-2] + ","
+    rows = ",\n".join("    " + json.dumps(test) for test in document["tests"])
+    return f'{head}\n  "tests": [\n{rows}\n  ]\n}}\n' if rows else f'{head}\n  "tests": []\n}}\n'
+
+
+def write(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def selection_of(args):
+    return selection(
+        types=args.type or None,
+        tags=args.tag,
+        chapters=[int(c) for c in args.chapter],
+        match=args.match,
+        shard=tuple(args.shard.split("/", 1)) if args.shard else None,
+    )
+
+
+def cmd_pin(args):
+    pin = load_pin_file(args)
+    print(f"{SUITE} {pin['revision']} {pin['licence']}")
+    return 0
+
+
+def cmd_fetch(args):
+    print(ensure_suite(load_pin_file(args)))
+    return 0
+
+
+def cmd_list(args):
+    suite, _ = resolve_suite(args)
+    picked, _ = selected_tests(suite, selection_of(args))
+    for test in picked:
+        print(
+            "{}\t{}\t{}\t{}".format(
+                test["path"], test["clause"] or "", " ".join(test["type"]), test["expected"]
+            )
+        )
+    return 0
+
+
+def cmd_run(args):
+    started = time.monotonic()
+    suite, suite_record = resolve_suite(args)
+    sel = selection_of(args)
+    picked, counts = selected_tests(suite, sel, args.timeout)
+    simulator = make_simulator(args)
+    check_simulator(simulator)
+    version = reported_version(simulator)
+    patterns = UNSUPPORTED + simulator.unsupported + tuple(re.compile(p) for p in args.unsupported_regex)
+    scratch = None
+    if args.work:
+        root = Path(args.work)
+        root.mkdir(parents=True, exist_ok=True)
+    else:
+        scratch = root = Path(tempfile.mkdtemp(prefix="iapyx-conformance-"))
+    root = root.resolve()
+    options = {
+        "jobs": int(args.jobs),
+        "build_timeout": args.build_timeout,
+        "keep": args.keep,
+    }
+    try:
+        tests = run_tests(picked, simulator, root, options, patterns)
+    finally:
+        if scratch is not None and not args.keep:
+            shutil.rmtree(scratch, ignore_errors=True)
+        elif not args.keep:
+            prune(root)
+    results = {
+        "format": FORMAT,
+        "kind": RESULTS,
+        "suite": suite_record,
+        "simulator": {
+            "name": simulator.name,
+            "version": version,
+            "build": simulator.build,
+            "run": simulator.run,
+        },
+        "command": [PROGRAM, *sys.argv[1:]],
+        "selection": sel,
+        "options": {
+            "jobs": int(args.jobs),
+            "build_jobs": int(args.build_jobs),
+            "timeout": args.timeout,
+            "build_timeout": args.build_timeout,
+            "unsupported": list(args.unsupported_regex),
+        },
+        "date": datetime.datetime.now(datetime.timezone.utc).date().isoformat(),
+        "host": {"platform": platform.platform(), "machine": platform.machine()},
+        **report(tests, counts, load_titles(suite)),
+        "tests": tests,
+    }
+    results["elapsed_s"] = round(time.monotonic() - started, 3)
+    summary = summarize(results)
+    if args.out:
+        write(args.out, dump(results))
+    if args.summary:
+        write(args.summary, dump(summary))
+    print(markdown(summary), end="")
+    if args.strict and any(test["outcome"] != "pass" for test in tests):
+        return EXIT_STRICT
+    return 0
+
+
+def cmd_summarize(args):
+    try:
+        document = json.loads(Path(args.results).read_text(encoding="utf-8"))
+    except OSError as err:
+        raise ConformanceError(EXIT_USAGE, f"cannot read {args.results}: {err.strerror}") from err
+    except ValueError as err:
+        raise ConformanceError(EXIT_USAGE, f"{args.results} is not JSON: {err}") from err
+    if not isinstance(document, dict) or document.get("kind") not in (RESULTS, SUMMARY):
+        raise ConformanceError(EXIT_USAGE, f"{args.results} is not a conformance results file")
+    summary = summarize(document) if document["kind"] == RESULTS else document
+    print(dump(summary) if args.json else markdown(summary), end="")
+    return 0
+
+
+def positive(value):
+    number = float(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"must be positive, got {value}")
+    return number
+
+
+def whole(value):
+    number = int(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {value}")
+    return number
+
+
+def parse_args(argv):
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--pin", metavar="PATH", help="pin file to use instead of suite.toml next to this script"
+    )
+    common.add_argument(
+        "--suite",
+        metavar="DIR",
+        help="a suite checkout to run against instead of the pinned fetch",
+    )
+    selecting = argparse.ArgumentParser(add_help=False)
+    selecting.add_argument(
+        "--type",
+        action="append",
+        metavar="STAGE",
+        help="run tests whose :type: names this stage (repeatable, or comma separated); "
+        f"default: simulation; all runs every test (stages: {', '.join(STAGES)})",
+    )
+    selecting.add_argument(
+        "--tag", action="append", default=[], metavar="TAG", help="only tests carrying this tag"
+    )
+    selecting.add_argument(
+        "--chapter",
+        type=whole,
+        action="append",
+        default=[],
+        metavar="N",
+        help="only tests of this IEEE chapter (repeatable)",
+    )
+    selecting.add_argument("--match", metavar="REGEX", help="only tests whose name matches")
+    selecting.add_argument(
+        "--shard", metavar="I/N", help="run the I-th of N equal parts of the selection"
+    )
+    parser = argparse.ArgumentParser(
+        prog=PROGRAM,
+        description="Fetch the pinned SystemVerilog conformance suite and run it against "
+        "a simulator, recording an outcome per test by IEEE clause.",
+    )
+    parser.add_argument("--version", action="version", version=f"iapyx conformance format {FORMAT}")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    pin = sub.add_parser("pin", parents=[common], help="print the pinned suite's revision")
+    pin.set_defaults(func=cmd_pin)
+    fetch = sub.add_parser("fetch", parents=[common], help="download, verify and unpack the pinned suite")
+    fetch.set_defaults(func=cmd_fetch)
+    where = sub.add_parser("path", parents=[common], help="print where the pinned suite is installed")
+    where.set_defaults(func=cmd_fetch)
+    listing = sub.add_parser("list", parents=[common, selecting], help="print the tests a run selects")
+    listing.set_defaults(func=cmd_list)
+    run = sub.add_parser("run", parents=[common, selecting], help="run the selected tests against a simulator")
+    run.add_argument(
+        "--simulator",
+        metavar="NAME",
+        help=f"a preset: {', '.join(sorted(PRESETS))}, the pinned references through tools/oracle",
+    )
+    run.add_argument(
+        "--build",
+        dest="build_template",
+        metavar="TEMPLATE",
+        help="command template that builds a test; omit it for a one-step simulator",
+    )
+    run.add_argument("--run", dest="run_template", metavar="TEMPLATE", help="command template that simulates")
+    run.add_argument("--name", default="command", metavar="NAME", help="simulator name recorded in the results")
+    run.add_argument(
+        "--version-command", metavar="COMMAND", help="a command whose first output line names the version"
+    )
+    run.add_argument(
+        "--unsupported-regex",
+        action="append",
+        default=[],
+        metavar="REGEX",
+        help="output of a failing step matching this also counts as unsupported (repeatable)",
+    )
+    run.add_argument(
+        "--jobs",
+        type=whole,
+        default=whole(os.environ.get("IAPYX_CONFORMANCE_JOBS", DEFAULT_JOBS)),
+        metavar="N",
+        help=f"tests run at once (default: IAPYX_CONFORMANCE_JOBS or {DEFAULT_JOBS})",
+    )
+    run.add_argument(
+        "--build-jobs",
+        type=whole,
+        default=DEFAULT_BUILD_JOBS,
+        metavar="N",
+        help=f"parallelism a preset passes to its own build (default: {DEFAULT_BUILD_JOBS})",
+    )
+    run.add_argument(
+        "--timeout",
+        type=positive,
+        default=DEFAULT_TIMEOUT,
+        metavar="SECONDS",
+        help=f"simulation time limit when a test names none (default: {DEFAULT_TIMEOUT})",
+    )
+    run.add_argument(
+        "--build-timeout",
+        type=positive,
+        default=DEFAULT_BUILD_TIMEOUT,
+        metavar="SECONDS",
+        help=f"build time limit per test (default: {DEFAULT_BUILD_TIMEOUT})",
+    )
+    run.add_argument("--out", metavar="FILE", help="write the full results document here")
+    run.add_argument("--summary", metavar="FILE", help="write the summary document here")
+    run.add_argument("--work", metavar="DIR", help="directory for per-test scratch files (default: temporary)")
+    run.add_argument("--keep", action="store_true", help="keep the scratch directories")
+    run.add_argument(
+        "--strict",
+        action="store_true",
+        help="exit 1 when any selected test did not pass (default: exit 0 once every test has a result)",
+    )
+    run.set_defaults(func=cmd_run)
+    summarizing = sub.add_parser("summarize", help="print the clause summary of a results or summary file")
+    summarizing.add_argument("results", metavar="FILE")
+    summarizing.add_argument("--json", action="store_true", help="print the summary as JSON")
+    summarizing.set_defaults(func=cmd_summarize)
+    return parser.parse_args(argv)
+
+
+def main(argv):
+    args = parse_args(argv[1:])
+    try:
+        return args.func(args)
+    except ConformanceError as err:
+        print(f"{PROGRAM}: error: {err.message}", file=sys.stderr)
+        return err.code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
