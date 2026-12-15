@@ -6,6 +6,9 @@
 //! check reads the committed files, so a change that breaks a rule fails
 //! `cargo test` instead of waiting for a reader to notice.
 
+mod common;
+
+use common::{prose, tables, unfenced};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -43,22 +46,6 @@ const STATUSES: [&str; 2] = ["built", "planned"];
 const ACCESS: [&str; 2] = ["open to all", "spec route only"];
 const NONE: &str = "—";
 
-struct Table {
-    header: Vec<String>,
-    rows: Vec<Vec<String>>,
-}
-
-impl Table {
-    fn has_header(&self, expected: &[&str]) -> bool {
-        self.header.len() == expected.len()
-            && self
-                .header
-                .iter()
-                .zip(expected)
-                .all(|(found, wanted)| found.as_str() == *wanted)
-    }
-}
-
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -69,46 +56,6 @@ fn repo_root() -> PathBuf {
 fn read(relative: &str) -> String {
     let path = repo_root().join(relative);
     fs::read_to_string(&path).unwrap_or_else(|error| panic!("{relative}: {error}"))
-}
-
-fn fence_marker(line: &str) -> Option<String> {
-    let marker: String = line
-        .trim_start()
-        .chars()
-        .take_while(|character| *character == '`' || *character == '~')
-        .collect();
-    let first = marker.chars().next()?;
-    (marker.len() >= 3 && marker.chars().all(|character| character == first)).then_some(marker)
-}
-
-/// The lines outside every fenced block.
-fn unfenced(md: &str) -> Vec<&str> {
-    let mut lines = Vec::new();
-    let mut fence: Option<String> = None;
-    for line in md.lines() {
-        if let Some(marker) = fence_marker(line) {
-            if fence.as_deref() == Some(marker.as_str()) {
-                fence = None;
-            } else if fence.is_none() {
-                fence = Some(marker);
-            }
-            continue;
-        }
-        if fence.is_none() {
-            lines.push(line);
-        }
-    }
-    lines
-}
-
-/// The unfenced lines without the backticks of inline code, so that a name
-/// in code reads like the name.
-fn prose(md: &str) -> String {
-    unfenced(md)
-        .iter()
-        .map(|line| line.replace('`', ""))
-        .collect::<Vec<String>>()
-        .join("\n")
 }
 
 fn without_code(line: &str) -> String {
@@ -122,55 +69,6 @@ fn without_code(line: &str) -> String {
         }
     }
     text
-}
-
-fn cells(line: &str) -> Vec<String> {
-    line.trim()
-        .trim_start_matches('|')
-        .trim_end_matches('|')
-        .split('|')
-        .map(|cell| cell.trim().to_string())
-        .collect()
-}
-
-fn is_separator(line: &str) -> bool {
-    let trimmed = line.trim();
-    if !trimmed.starts_with('|') {
-        return false;
-    }
-    let found = cells(trimmed);
-    !found.is_empty()
-        && found.iter().all(|cell| {
-            !cell.is_empty()
-                && cell
-                    .chars()
-                    .all(|character| character == '-' || character == ':')
-        })
-}
-
-fn tables(md: &str) -> Vec<Table> {
-    let text = prose(md);
-    let lines: Vec<&str> = text.lines().collect();
-    let mut found = Vec::new();
-    let mut index = 0;
-    while index + 1 < lines.len() {
-        if lines[index].trim_start().starts_with('|') && is_separator(lines[index + 1]) {
-            let mut rows = Vec::new();
-            let mut end = index + 2;
-            while end < lines.len() && lines[end].trim_start().starts_with('|') {
-                rows.push(cells(lines[end]));
-                end += 1;
-            }
-            found.push(Table {
-                header: cells(lines[index]),
-                rows,
-            });
-            index = end;
-        } else {
-            index += 1;
-        }
-    }
-    found
 }
 
 /// The destination of every markdown link outside code.

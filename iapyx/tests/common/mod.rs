@@ -1,0 +1,106 @@
+#![allow(dead_code)]
+
+pub struct Table {
+    pub header: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+impl Table {
+    pub fn has_header(&self, expected: &[&str]) -> bool {
+        self.header.len() == expected.len()
+            && self
+                .header
+                .iter()
+                .zip(expected)
+                .all(|(found, wanted)| found.as_str() == *wanted)
+    }
+}
+
+fn fence_marker(line: &str) -> Option<String> {
+    let marker: String = line
+        .trim_start()
+        .chars()
+        .take_while(|character| *character == '`' || *character == '~')
+        .collect();
+    let first = marker.chars().next()?;
+    (marker.len() >= 3 && marker.chars().all(|character| character == first)).then_some(marker)
+}
+
+/// The lines outside every fenced block.
+pub fn unfenced(md: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut fence: Option<String> = None;
+    for line in md.lines() {
+        if let Some(marker) = fence_marker(line) {
+            if fence.as_deref() == Some(marker.as_str()) {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some(marker);
+            }
+            continue;
+        }
+        if fence.is_none() {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// The unfenced lines without the backticks of inline code, so that a name
+/// in code reads like the name.
+pub fn prose(md: &str) -> String {
+    unfenced(md)
+        .iter()
+        .map(|line| line.replace('`', ""))
+        .collect::<Vec<String>>()
+        .join("\n")
+}
+
+fn cells(line: &str) -> Vec<String> {
+    line.trim()
+        .trim_start_matches('|')
+        .trim_end_matches('|')
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+fn is_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('|') {
+        return false;
+    }
+    let found = cells(trimmed);
+    !found.is_empty()
+        && found.iter().all(|cell| {
+            !cell.is_empty()
+                && cell
+                    .chars()
+                    .all(|character| character == '-' || character == ':')
+        })
+}
+
+pub fn tables(md: &str) -> Vec<Table> {
+    let text = prose(md);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index + 1 < lines.len() {
+        if lines[index].trim_start().starts_with('|') && is_separator(lines[index + 1]) {
+            let mut rows = Vec::new();
+            let mut end = index + 2;
+            while end < lines.len() && lines[end].trim_start().starts_with('|') {
+                rows.push(cells(lines[end]));
+                end += 1;
+            }
+            found.push(Table {
+                header: cells(lines[index]),
+                rows,
+            });
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    found
+}
