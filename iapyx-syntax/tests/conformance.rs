@@ -31,7 +31,7 @@
 //! rejects.
 
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -138,8 +138,10 @@ fn suite_dir() -> Option<PathBuf> {
 }
 
 /// The `iverilog` this run measures: `named` (`IAPYX_CONFORMANCE_IVERILOG`)
-/// or else the first `iverilog` in `path`, as an absolute path. The suite is
-/// run from its own directory, so a relative selection would name another
+/// or else the first `iverilog` in `path`, as an absolute path. A bare name
+/// (`iverilog`) is a command and is looked up in `path`; a name with a
+/// directory part (`./iverilog`) is a file relative to the caller. The suite
+/// is run from its own directory, so a relative selection would name another
 /// file there than it does here; the filename is kept as given, not resolved
 /// through symlinks, because the pinned wrappers are launchers that read it.
 /// With `required` (`IAPYX_REQUIRE_ORACLES`) the selected binary, not
@@ -149,13 +151,21 @@ fn select_iverilog(
     path: Option<OsString>,
     required: bool,
 ) -> Option<PathBuf> {
-    let found = named.map(PathBuf::from).or_else(|| {
-        path.and_then(|paths| {
-            env::split_paths(&paths)
-                .map(|dir| dir.join("iverilog"))
+    let on_path = |command: &OsStr| {
+        path.as_ref().and_then(|paths| {
+            env::split_paths(paths)
+                .map(|dir| dir.join(command))
                 .find(|binary| binary.is_file())
         })
-    })?;
+    };
+    let found = match named {
+        // A bare name is a command, looked up on `PATH` as a spawn would.
+        Some(name) if Path::new(&name).components().count() == 1 && !name.is_empty() => {
+            on_path(&name)?
+        }
+        Some(name) => PathBuf::from(name),
+        None => on_path(OsStr::new("iverilog"))?,
+    };
     let found = std::path::absolute(&found).unwrap_or(found);
     if required {
         oracle_pin::check_pin("iverilog", found.as_os_str());
@@ -510,6 +520,40 @@ mod selected_binary {
         // A relative override at another version is rejected too.
         let bad = relative(&stub("relative-bad", &other()).join("iverilog"));
         assert!(run(Some(&bad), None, true).is_err());
+    }
+
+    #[test]
+    fn a_bare_override_name_is_looked_up_on_path() {
+        let good = stub("bare-good", &pinned());
+        let bad = stub("bare-bad", &other());
+        // `iverilog` names a command, not a file next to the test: it is the
+        // first one on `PATH`, as before the override was made absolute.
+        let both = env::join_paths([&good, &bad]).unwrap();
+        let selected = run_with(Some("iverilog"), Some(&both), true).unwrap();
+        assert_eq!(selected, Some(good.join("iverilog")));
+        // The command found on `PATH` is the one checked.
+        let both = env::join_paths([&bad, &good]).unwrap();
+        assert!(run_with(Some("iverilog"), Some(&both), true).is_err());
+        // Not on `PATH` at all: nothing is selected.
+        let empty = env::join_paths([bad.join("missing")]).unwrap();
+        assert_eq!(
+            run_with(Some("iverilog"), Some(&empty), true).unwrap(),
+            None
+        );
+        // `./iverilog` stays a path relative to the caller's directory.
+        let cwd = env::current_dir().unwrap();
+        let selected = run_with(Some("./iverilog"), Some(&both), false).unwrap();
+        assert_eq!(selected, Some(cwd.join("iverilog")));
+    }
+
+    fn run_with(
+        named: Option<&str>,
+        path: Option<&OsString>,
+        required: bool,
+    ) -> std::thread::Result<Option<PathBuf>> {
+        let named = named.map(OsString::from);
+        let path = path.cloned();
+        catch_unwind(|| select_iverilog(named, path, required))
     }
 
     #[test]
