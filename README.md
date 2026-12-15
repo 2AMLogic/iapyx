@@ -5,9 +5,10 @@ four-state, event-accurate, compiled, and built to run a whole regression
 as one job. Named for the brother of Icarus who kept flying.
 
 **Status: nothing simulates yet.** This repository holds the plan, the
-rules, the kernel's four-state value layer (`iapyx-value`) and the
-preprocessor (`iapyx-preproc`). No performance claim is made until one is
-measured and committed with its method.
+rules, the kernel's four-state value layer (`iapyx-value`), the preprocessor
+(`iapyx-preproc`) and the first parsing stage, `iapyx-syntax` (the
+Verilog-2005 lexer and parser with a lossless syntax tree). No performance
+claim is made until one is measured and committed with its method.
 
 ## Why another simulator
 
@@ -83,6 +84,8 @@ keeps both references' baselines.
 
 - [`docs/architecture.md`](docs/architecture.md): the crate layout and the
   path from source text to results.
+- [`docs/syntax.md`](docs/syntax.md): the syntax tree, how it is built,
+  read and extended to SystemVerilog.
 - [`docs/benchmarks.md`](docs/benchmarks.md): the rules every published
   performance number follows.
 - [`docs/sources.md`](docs/sources.md): the register of external sources,

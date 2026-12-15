@@ -1,7 +1,8 @@
-//! The constant expression of an `elsif directive (IEEE 1800-2017 clause
-//! 22, `elsif`): integer and real arithmetic, comparisons, the bitwise and
-//! logical operators, string equality, and a plain name, which is true when a
-//! text macro of that name is defined.
+//! The constant expression of an `elsif` directive, an extension of this
+//! crate: IEEE 1800-2017 §22.6 gives `elsif` a text macro identifier alone.
+//! Integer and real arithmetic, comparisons, the bitwise and logical
+//! operators, string equality, and a plain name, which is true when a text
+//! macro of that name is defined.
 
 use std::fmt;
 
