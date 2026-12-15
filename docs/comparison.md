@@ -241,7 +241,7 @@ from it.
 | `gate-counter` | differs | `iapyx_top.tb_i.uut.d` at 30000 ps: Icarus `0000`, Verilator `0001`; the first log line is `180 ps q=xxxx tc=0` against `35000 ps q=0001 tc=0`. Verilator 5.054 does not annotate SDF ([`corpus/README.md`](../corpus/README.md)), so its outputs change at the clock edge where Icarus's change a delay later; and its two-state start reads `xxxx` as `0000`. |
 | `gate-shift` | differs | `iapyx_top.tb_i.uut.d` at 30000 ps: `0000` against `1010`; `5090 ps q=0000 ends=x q0n=x` against `35000 ps q=1010 ends=1 q0n=1`. The same two causes. |
 | `gate-johnson` | differs | `iapyx_top.tb_i.q` at 35000 ps: `0000` against `0001`; `5090 ps q=0000 any_low=x` against `35000 ps q=0001 any_low=1`. The same two causes. |
-| `gate-bank` | differs | With `--intersection`, `iapyx_top.tb_i.uut.d8` at 35200 ps: `0000` against `0001`; the first log line is `5090 ps q[3:0]=0000` against `45000 ps q[3:0]=0001`. The same two causes; the signal set differs as in `mulacc-pipelined`. |
+| `gate-bank` | differs | With `--intersection`, `iapyx_top.tb_i.uut.d9` at 35200 ps: `0000` against `0001`; the first log line is `5090 ps q[3:0]=0000` against `45000 ps q[3:0]=0001`. The same two causes; the signal set differs as in `mulacc-pipelined`. |
 
 No divergence among the eight is a same-time ordering difference: at
 every time step the end-of-time-step rule found either agreement or a
