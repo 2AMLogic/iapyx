@@ -1724,6 +1724,7 @@ impl<'s> Parser<'s> {
     /// `pulsestyle_onevent outputs ;` and the three like it (A.7.1): a
     /// comma-separated list of specify output terminals.
     fn pulse_declaration(&mut self) {
+        let mark = self.start(PULSE_DECL);
         self.bump();
         loop {
             self.name();
@@ -1735,6 +1736,7 @@ impl<'s> Parser<'s> {
             }
         }
         self.expect(SEMI);
+        self.complete(mark);
     }
 
     /// `if (expr) path = delay ;` or `ifnone path = delay ;` (§13.3.3).

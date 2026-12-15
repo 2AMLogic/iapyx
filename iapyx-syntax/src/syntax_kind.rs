@@ -467,6 +467,8 @@ pub enum SyntaxKind {
     SPECPARAM_ASSIGN,
     /// `path_description = path_delay_value ;` (§13.3, §13.4).
     PATH_DECL,
+    /// `pulsestyle_onevent outputs ;` and the three like it (§A.7.1).
+    PULSE_DECL,
     /// `(a => b)`, `(a *> b)`, `(posedge a => b)` and `a +> b`.
     PATH_DESC,
     /// The two ends of a path and its polarity.

@@ -1180,6 +1180,24 @@ fn pulse_style_and_show_cancelled_declarations_are_specify_items() {
         noshowcancelled b, c;\n    (a => b) = 1;\n  endspecify\nendmodule\n";
     let parse = ok(source);
     assert_eq!(parse.syntax().text(), source);
+    assert_eq!(dump(&parse.syntax()).matches("PULSE_DECL").count(), 4);
+    let module = ast::ModuleDecl::cast(parse.syntax().child_node(MODULE_DECL).unwrap()).unwrap();
+    let specify = module
+        .items()
+        .find_map(|item| match item {
+            Item::Specify(specify) => Some(specify),
+            _ => None,
+        })
+        .expect("a specify block");
+    let kinds: Vec<_> = specify.items().map(|item| item.kind()).collect();
+    assert_eq!(kinds.len(), 5);
+    assert!(
+        kinds[..4]
+            .iter()
+            .all(|k| matches!(k, ast::SpecifyKind::Pulse(_))),
+        "{kinds:?}"
+    );
+    assert!(matches!(kinds[4], ast::SpecifyKind::Path(_)), "{kinds:?}");
 }
 
 #[test]

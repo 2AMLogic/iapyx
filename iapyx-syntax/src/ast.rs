@@ -202,6 +202,10 @@ node_type!(
     PathDecl = PATH_DECL
 );
 node_type!(
+    /// A `pulsestyle_*` or `*showcancelled` declaration.
+    PulseDecl = PULSE_DECL
+);
+node_type!(
     /// A system timing check.
     TimingCheck = TIMING_CHECK
 );
@@ -742,11 +746,12 @@ impl GenerateItem {
     }
 }
 
-/// A specify item: a specparam, a path or a timing check.
+/// A specify item: a specparam, a path, a pulse declaration or a timing check.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SpecifyKind {
     Specparam(SpecparamDecl),
     Path(PathDecl),
+    Pulse(PulseDecl),
     Check(TimingCheck),
     Error(SyntaxNode),
 }
@@ -766,6 +771,7 @@ impl SpecifyItem {
                     .unwrap_or_else(|| self.0.clone());
                 SpecifyKind::Path(PathDecl::from_syntax(path))
             }
+            PULSE_DECL => SpecifyKind::Pulse(PulseDecl::from_syntax(inner)),
             TIMING_CHECK => SpecifyKind::Check(TimingCheck::from_syntax(inner)),
             _ => SpecifyKind::Error(self.0.clone()),
         }
