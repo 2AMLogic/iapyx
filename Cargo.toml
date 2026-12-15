@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["iapyx"]
+exclude = [".loom", ".claude", ".codex", ".agents"]
 
 [workspace.package]
 version = "0.0.0"
