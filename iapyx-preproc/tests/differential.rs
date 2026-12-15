@@ -7,6 +7,9 @@
 //! difference is a defect here; the places where the references disagree
 //! with each other or with the standard are recorded in the README.
 //!
+//! A second set, programs both references refuse to compile, must each make
+//! this crate report an error.
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there.
@@ -175,17 +178,71 @@ const PROGRAMS: &[&str] = &[
         "`define FOO(x,y) (x + y)\n",
         "module m; assign w = `FOO(1,2); endmodule\n",
     ),
+    concat!("`timescale 1ns/1ps /* a\n", "b */ module m; endmodule\n",),
+    concat!(
+        "`include \"inc.vh\" /* a\n",
+        "b */ module m; wire w = `INC; endmodule\n",
+    ),
+    concat!(
+        "`define FOO\n",
+        "`ifdef FOO /* a\n",
+        "b */ wire y;\n",
+        "`endif\n",
+        "module m; endmodule\n",
+    ),
+    concat!(
+        "`define FOO 1\n",
+        "`ifdef NOPE\n",
+        "`elsif FOO /* a\n",
+        "b */\n",
+        "wire y;\n",
+        "`endif\n",
+        "module m; endmodule\n",
+    ),
+    concat!("`celldefine /* a\n", "b */ module m; endmodule\n",),
+    concat!(
+        "`define M(/* a\n",
+        "b */ x) x\n",
+        "module m; wire w = `M(3); endmodule\n",
+    ),
+    concat!(
+        "`define M 1 /* a\n",
+        "b */ 2\n",
+        "module m; wire w = `M; endmodule\n",
+    ),
 ];
+
+/// Programs with a block comment on a directive line that never closes.
+/// Both references reject each one when they compile it, so this crate
+/// reports where the comment starts.
+const REJECTED: &[&str] = &[
+    concat!("`timescale 1ns/1ps /* note\n", "module m; endmodule\n",),
+    concat!("`default_nettype none /* note\n", "module m; endmodule\n",),
+    concat!("`celldefine /* note\n", "module m; endmodule\n",),
+    concat!("`include \"inc.vh\" /* note\n", "module m; endmodule\n",),
+];
+
+/// The file the programs that `include one name.
+const INCLUDED: &str = "`define INC 7\n";
 
 /// The cases a reference decides its own way, with why. Each is recorded in
 /// the README under the differential record.
-const DISAGREEMENTS: &[(usize, &str, &str)] = &[(
-    3,
-    "iverilog",
-    "Icarus Verilog substitutes a formal argument inside a string literal; the macro string
+const DISAGREEMENTS: &[(usize, &str, &str)] = &[
+    (
+        3,
+        "iverilog",
+        "Icarus Verilog substitutes a formal argument inside a string literal; the macro string
          is the standard's way to allow that, and Verilator and iapyx leave the literal as
          written",
-)];
+    ),
+    (
+        19,
+        "iverilog",
+        "A block comment that runs over several lines inside a `define (IEEE 1364-2005
+         §19.3.1): Icarus Verilog ends the macro text at the comment's first line, Verilator
+         and iapyx replace the whole comment with one space",
+    ),
+];
 
 fn simulator(name: &str) -> Option<(PathBuf, String)> {
     let flag = if name == "iverilog" {
@@ -254,8 +311,14 @@ fn run(name: &str, simulator: &Path, source: &Path, work: &Path) -> Result<Strin
     command.arg("-E");
     let file = work.join("pp.v");
     match name {
-        "iverilog" => command.args(["-g2012", "-o"]).arg(&file),
-        _ => command.args(["--default-language", "1800-2017", "-Wno-fatal"]),
+        "iverilog" => command
+            .args(["-g2012", "-o"])
+            .arg(&file)
+            .arg("-I")
+            .arg(work),
+        _ => command
+            .args(["--default-language", "1800-2017", "-Wno-fatal"])
+            .arg(format!("+incdir+{}", work.display())),
     };
     let output = command
         .arg(source)
@@ -275,6 +338,36 @@ fn run(name: &str, simulator: &Path, source: &Path, work: &Path) -> Result<Strin
     }
 }
 
+/// Compiles the program with a reference, as a user would, and says so when
+/// the reference accepts it.
+fn compile(name: &str, simulator: &Path, source: &Path, work: &Path) -> Result<(), String> {
+    let mut command = Command::new(simulator);
+    match name {
+        "iverilog" => command
+            .args(["-g2012", "-o", "rejected.vvp", "-s", "m"])
+            .arg("-I")
+            .arg(work),
+        _ => command
+            .args([
+                "--lint-only",
+                "--default-language",
+                "1800-2017",
+                "-Wno-fatal",
+                "--top-module",
+                "m",
+            ])
+            .arg(format!("+incdir+{}", work.display())),
+    };
+    let output = command
+        .arg(source)
+        .output()
+        .map_err(|error| format!("{}: {error}", simulator.display()))?;
+    if output.status.success() {
+        return Err(format!("{} accepted the program", simulator.display()));
+    }
+    Ok(())
+}
+
 fn first_difference(ours: &[String], theirs: &[String]) -> Option<String> {
     for (index, (a, b)) in ours.iter().zip(theirs).enumerate() {
         if a != b {
@@ -284,10 +377,11 @@ fn first_difference(ours: &[String], theirs: &[String]) -> Option<String> {
     (ours.len() != theirs.len()).then(|| format!("{} tokens against {}", ours.len(), theirs.len()))
 }
 
-#[test]
-fn the_references_and_iapyx_preprocess_the_same_program_to_the_same_tokens() {
+/// The references on `PATH`, by name, path and version. A missing one is
+/// reported and skipped, unless the pinned-oracles job requires it.
+fn references() -> Vec<(&'static str, PathBuf, String)> {
     let required = env::var_os("IAPYX_REQUIRE_ORACLES").is_some();
-    let references: Vec<(&str, PathBuf, String)> = ["iverilog", "verilator"]
+    ["iverilog", "verilator"]
         .into_iter()
         .filter_map(|name| match simulator(name) {
             Some((path, version)) => Some((name, path, version)),
@@ -300,9 +394,20 @@ fn the_references_and_iapyx_preprocess_the_same_program_to_the_same_tokens() {
                 None
             }
         })
-        .collect();
-    let work = env::temp_dir().join(format!("iapyx-preproc-differential-{}", std::process::id()));
+        .collect()
+}
+
+fn scratch_directory(name: &str) -> PathBuf {
+    let work = env::temp_dir().join(format!("iapyx-preproc-{name}-{}", std::process::id()));
     fs::create_dir_all(&work).expect("a scratch directory");
+    fs::write(work.join("inc.vh"), INCLUDED).expect("the included file");
+    work
+}
+
+#[test]
+fn the_references_and_iapyx_preprocess_the_same_program_to_the_same_tokens() {
+    let references = references();
+    let work = scratch_directory("differential");
     let mut failures = Vec::new();
     for (index, program) in PROGRAMS.iter().enumerate() {
         let source = work.join(format!("case{index}.v"));
@@ -331,6 +436,35 @@ fn the_references_and_iapyx_preprocess_the_same_program_to_the_same_tokens() {
                 "case {index} against {name} {version}: {} tokens",
                 ours.len()
             );
+        }
+    }
+    fs::remove_dir_all(&work).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn the_references_reject_a_block_comment_on_a_directive_line_that_never_closes() {
+    let references = references();
+    let work = scratch_directory("rejected");
+    let mut failures = Vec::new();
+    for (index, program) in REJECTED.iter().enumerate() {
+        let source = work.join(format!("case{index}.v"));
+        fs::write(&source, program).expect("the source");
+        let ours = preprocess(std::slice::from_ref(&source), &Options::default());
+        assert!(
+            ours.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.is_error()
+                    && diagnostic
+                        .message
+                        .contains("a block comment that starts here is never closed")),
+            "rejected case {index}: {:?}",
+            ours.diagnostics
+        );
+        for (name, path, _) in &references {
+            if let Err(error) = compile(name, path, &source, &work) {
+                failures.push(format!("rejected case {index} against {name}: {error}"));
+            }
         }
     }
     fs::remove_dir_all(&work).ok();
