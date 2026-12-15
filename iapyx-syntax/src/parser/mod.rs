@@ -830,11 +830,12 @@ impl<'s> Parser<'s> {
     fn port_list(&mut self) {
         let mark = self.start(PORT_LIST);
         self.expect(LPAREN);
+        let mut ansi = false;
         while !self.at_any(&[RPAREN, EOF]) {
             let before = self.pos;
             self.reset_suppress();
             if self.is_sv() {
-                self.sv_port_or_decl();
+                self.sv_port_or_decl(&mut ansi);
             } else {
                 self.port_or_decl();
             }
@@ -971,7 +972,7 @@ impl<'s> Parser<'s> {
             return;
         }
         match self.kind() {
-            KW_input | KW_output | KW_inout => self.port_decl(),
+            kind if kind.is_port_direction() => self.port_decl(),
             kind if kind.is_net_type() => self.net_decl(),
             KW_reg | KW_integer | KW_real | KW_time | KW_realtime => self.var_decl(),
             KW_event => self.simple_decl(EVENT_DECL),

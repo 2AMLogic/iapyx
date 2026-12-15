@@ -778,14 +778,30 @@ impl<'s> Parser<'s> {
     /// One element of a port list (§A.1.3 `ansi_port_declaration`), or a
     /// non-ANSI port: `input var logic [7:0] name [3:0] = '0`, the
     /// interface port `bus.slave name`, `.name([expr])`, `{a, b}` or a name.
-    pub(super) fn sv_port_or_decl(&mut self) {
+    /// Once a declaration establishes an ANSI list, a bare name inherits
+    /// its header and introduces another declarator (§23.2.2.2).
+    pub(super) fn sv_port_or_decl(&mut self, ansi: &mut bool) {
         self.attributes();
         let has_direction = self.kind().is_port_direction();
-        if has_direction
+        if self.at(KW_interface) || self.sv_at_modport_name() {
+            *ansi = true;
+            let mark = self.start(PORT_DECL);
+            // `interface [.modport] port` or `bus.modport port`.
+            if !self.eat(KW_interface) {
+                self.name();
+            }
+            if self.eat(DOT) {
+                self.name();
+            }
+            self.sv_header_port_item();
+            self.complete(mark);
+        } else if has_direction
             || self.kind().is_net_type()
             || self.at_any(&[KW_var, KW_signed, KW_unsigned, LBRACKET])
             || self.sv_at_data_type()
+            || (*ansi && self.at_any(&[IDENT, ESCAPED_IDENT]))
         {
+            *ansi = true;
             let mark = self.start(PORT_DECL);
             if has_direction {
                 self.bump();
@@ -797,28 +813,6 @@ impl<'s> Parser<'s> {
                 self.port_data_type();
                 self.sv_header_port_item();
             }
-            self.complete(mark);
-        } else if self.at(KW_interface) || self.sv_at_modport_name() {
-            let mark = self.start(PORT_DECL);
-            // `interface [.modport] port` or `bus.modport port`.
-            if !self.eat(KW_interface) {
-                self.name();
-            }
-            if self.eat(DOT) {
-                self.name();
-            }
-            self.sv_header_port_item();
-            self.complete(mark);
-        } else if self.at(KW_if) && self.nth(1) == LPAREN {
-            let mark = self.start(PORT_DECL);
-            self.bump();
-            self.bump();
-            self.name();
-            self.expect(RPAREN);
-            let item = self.start(DECL_ITEM);
-            self.name();
-            self.unpacked_dimensions();
-            self.complete(item);
             self.complete(mark);
         } else if self.at(DOT) {
             let mark = self.start(PORT);

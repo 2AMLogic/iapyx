@@ -518,8 +518,8 @@ fn a_module_header_in_systemverilog() {
     let parsed = ok(concat!(
         "module automatic m import p::*, q::x;\n",
         "  #(parameter int W = 8, parameter type T = logic [7:0], localparam N = 2, parameter signed [W-1:0] S = 8'sd1)\n",
-        "  (input wire logic [W-1:0] a [2], output var logic q, inout z, bus.slave p2, interface p4, if (bus) p3,\n",
-        "   input .name(x), {c, d}, e, my_t [3:0] t = '0);\n",
+        "  (input wire logic [W-1:0] a [2], output var logic q, inout z, bus.slave p2, interface p4, bus p3,\n",
+        "   input .name(x), input .pair({c, d}), e, my_t [3:0] t = '0);\n",
         "  timeunit 1ns;\n",
         "  timeprecision 1ps;\n",
         "endmodule : m\n",
@@ -588,9 +588,10 @@ fn a_module_header_in_systemverilog() {
     let p4 = ast::PortDecl::cast(ports[4].clone()).unwrap();
     assert_eq!(p4.text(), "interface p4");
     let p3 = ast::PortDecl::cast(ports[5].clone()).unwrap();
-    assert_eq!(p3.text(), "if (bus) p3");
+    assert_eq!(p3.names()[0].name(), Some("p3"));
+    assert_eq!(p3.data_type().unwrap().text(), "bus");
     assert_eq!(ports[6].text(), "input .name(x)");
-    assert_eq!(ports[7].text(), "{c, d}");
+    assert_eq!(ports[7].text(), "input .pair({c, d})");
     let t = ast::PortDecl::cast(ports[9].clone()).unwrap();
     assert_eq!(
         t.data_type().unwrap().type_name().unwrap().name(),
@@ -1017,6 +1018,65 @@ fn ansi_port_types_do_not_require_a_direction() {
     );
     assert_eq!(ports[3].data_type().unwrap().text(), "p::signal_t");
     assert_eq!(ports[4].text(), "bus.slave b");
+}
+
+#[test]
+fn inherited_ansi_ports_keep_their_declarators() {
+    let parsed = ok("module dut(input logic a, b [2], c = 1, d); endmodule");
+    let list = ast::PortList::cast(node(&parsed, PORT_LIST)).unwrap();
+    let ports: Vec<_> = list
+        .ports()
+        .map(|p| ast::PortDecl::cast(p).unwrap())
+        .collect();
+    assert_eq!(ports.len(), 4);
+    let names: Vec<_> = ports.iter().flat_map(ast::PortDecl::names).collect();
+    assert_eq!(
+        names
+            .iter()
+            .map(|item| item.name().unwrap())
+            .collect::<Vec<_>>(),
+        ["a", "b", "c", "d"]
+    );
+    assert_eq!(ports[0].direction(), Some("input"));
+    assert!(ports[1..].iter().all(|port| port.direction().is_none()));
+    assert_eq!(names[1].dimensions().next().unwrap().text(), "[2]");
+    assert!(names[1].value().is_none());
+    assert_eq!(names[2].value().unwrap().text(), "1");
+
+    let non_ansi = ok("module dut(a, b, {c, d}); input a, b, c, d; endmodule");
+    let list = ast::PortList::cast(node(&non_ansi, PORT_LIST)).unwrap();
+    assert_eq!(
+        list.ports().map(|p| p.kind()).collect::<Vec<_>>(),
+        [PORT, PORT, PORT]
+    );
+    assert_eq!(list.ports().last().unwrap().text(), "{c, d}");
+}
+
+#[test]
+fn ref_port_direction_in_module_headers_bodies_and_modports() {
+    for source in [
+        "module child(ref logic p); endmodule",
+        "module child(p); ref logic p; endmodule",
+    ] {
+        let parsed = ok(source);
+        let port = ast::PortDecl::cast(node(&parsed, PORT_DECL)).unwrap();
+        assert_eq!(port.direction(), Some("ref"));
+        assert_eq!(port.names()[0].name(), Some("p"));
+    }
+    let parsed = ok("interface bus; logic p; modport sink(ref p); endinterface");
+    let port = ast::ModportPort::cast(node(&parsed, MODPORT_PORT)).unwrap();
+    assert_eq!(port.direction(), Some("ref"));
+    assert_eq!(port.name(), Some("p"));
+}
+
+#[test]
+fn if_is_invalid_in_an_interface_port_header() {
+    let parsed =
+        parse_systemverilog("interface bus; endinterface module child(if (bus) b); endmodule");
+    assert!(parsed
+        .diagnostics()
+        .iter()
+        .any(|d| d.message.contains("expected a port, found `if`")));
 }
 
 #[test]

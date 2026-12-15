@@ -204,9 +204,10 @@ the file still parses.
   brackets decides: a name makes a declaration (`my_t [3:0] x;`,
   `pkg::t x;`), a `#` or a `(` an instantiation (`mod u (a)`,
   `pkg::mod #(.W(1)) u ()`), an operator a statement (`x[3] = 1;`). In
-  a port list an identifier followed by a name is an interface's port
-  (`bus.slave p`) or a port declared by its type (`my_t [3:0] p`), as
-  `interface p` and `if (bus) p` are too (§A.1.3).
+  a port list, `bus p`, `bus.slave p` and `interface p` can declare
+  interface ports (§A.1.3). In `input logic a, b [2], c = 1`, the
+  three ports share a direction and type. Each port keeps its own
+  dimensions and default in its declaration.
 - `inside` and `matches` bind with the relational operators (Table 11-5),
   and what follows `matches` is a pattern, which binds as one operand:
   `a matches b ? x : y` is `(a matches b) ? x : y`. A pattern that is a

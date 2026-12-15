@@ -1119,10 +1119,12 @@ impl SyntaxKind {
         matches!(self, Self::KW_automatic | Self::KW_static)
     }
 
-    /// Whether a keyword names a port direction: `input`, `output` or
-    /// `inout`.
+    /// Whether a keyword names a port direction, including SystemVerilog's `ref`.
     pub fn is_port_direction(self) -> bool {
-        matches!(self, Self::KW_input | Self::KW_output | Self::KW_inout)
+        matches!(
+            self,
+            Self::KW_input | Self::KW_output | Self::KW_inout | Self::KW_ref
+        )
     }
 
     /// Whether a keyword opens a process: `always`, `always_comb`,

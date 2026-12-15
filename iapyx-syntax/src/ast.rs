@@ -562,6 +562,12 @@ fn direct_token_text<'a>(node: &'a SyntaxNode, kinds: &[SyntaxKind]) -> Option<&
         .map(|token| node.text_at(token.text_range()))
 }
 
+fn port_direction(node: &SyntaxNode) -> Option<&str> {
+    direct_tokens(node)
+        .find(|token| token.kind().is_port_direction())
+        .map(|token| node.text_at(token.text_range()))
+}
+
 /// The name a `NAME` node spells.
 fn name_of(node: &SyntaxNode) -> Option<&str> {
     node.child_text(NAME)
@@ -1008,9 +1014,9 @@ impl Port {
 }
 
 impl PortDecl {
-    /// The direction keyword, when written: `input`, `output` or `inout`.
+    /// The written direction keyword (`input`, `output`, `inout` or `ref`).
     pub fn direction(&self) -> Option<&str> {
-        direct_token_text(&self.0, &[KW_input, KW_output, KW_inout])
+        port_direction(&self.0)
     }
 
     /// The net type or `reg`, when the declaration names one.
@@ -2550,9 +2556,9 @@ impl ModportItem {
 }
 
 impl ModportPort {
-    /// The direction: `input`, `output` or `inout`, when the port has one.
+    /// The written direction keyword (`input`, `output`, `inout` or `ref`).
     pub fn direction(&self) -> Option<&str> {
-        direct_token_text(&self.0, &[KW_input, KW_output, KW_inout])
+        port_direction(&self.0)
     }
 
     /// Whether the port imports a task or function from the module.
