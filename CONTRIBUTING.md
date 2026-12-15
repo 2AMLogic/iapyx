@@ -63,3 +63,27 @@ project's working practice, not as legal advice.
   reproduces it.
 - A language feature lands with its conformance tests and a differential
   test against the references.
+
+## What the licence gate checks
+
+Three checks run on every pull request
+(`.github/workflows/licence-gate.yml`), and each runs locally from the
+repository root. Their tests are in `scripts/tests/`, and
+`scripts/tests/run.sh` runs them all.
+
+- `cargo deny check licenses sources` reads `deny.toml`: every package in
+  `Cargo.lock` carries one of the licences listed there and comes from
+  crates.io. CI runs cargo-deny 0.22.2; locally, `cargo install cargo-deny`.
+  Admitting a licence is a pull request of its own that names the dependency
+  which needs it.
+- `scripts/check-copyleft-notice.sh` fails when a tracked file outside the
+  vendored trees carries GPL, AGPL or LGPL notice text. The vendored trees
+  (`.loom`, `.claude`, `.codex`, `.agents`) and the exempt files are lists in
+  the script, each entry with its reason. Add an entry only with a reason a
+  reviewer can check. A file is exempt because it names a licence, never
+  because it carries one.
+- `scripts/check-spec-route.sh` fails a pull request that touches
+  `docs/specs/` and anything outside it other than `docs/sources.md`, which
+  is step 2 of the spec route above. Such a pull request is split, not
+  argued with. Locally it takes `--base <ref>` and `--head <ref>`, and
+  defaults to `origin/main` and `HEAD`.
