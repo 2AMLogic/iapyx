@@ -69,7 +69,9 @@ version and reproducing command:
 Icarus Verilog and Verilator are the oracles. Every feature lands with
 differential tests against them and with the relevant conformance tests.
 Where the two references disagree, the standard decides and the
-disagreement is recorded.
+disagreement is recorded. The reference versions are pinned in
+[`tools/oracle/pins.toml`](tools/oracle/pins.toml), and [`tools/oracle`](tools/oracle/README.md)
+builds and verifies them for local runs and CI.
 
 ## Licence
 

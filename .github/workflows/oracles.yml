@@ -1,0 +1,58 @@
+name: oracles
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oracles-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pinned-oracles:
+    name: Pinned Icarus Verilog and Verilator
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ make bison flex gperf autoconf
+
+      - name: Resolve the cache key
+        id: cache-key
+        run: echo "key=$(tools/oracle/oracle cache-key)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the pinned builds
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/iapyx/oracle
+          key: ${{ steps.cache-key.outputs.key }}
+
+      - name: Set the build parallelism to the runner's core count
+        run: echo "IAPYX_ORACLE_JOBS=$(nproc)" >> "$GITHUB_ENV"
+
+      - name: Test the oracle script
+        run: python3 -m unittest discover -s tools/oracle/tests -v
+
+      - name: Build and verify the pinned references
+        run: tools/oracle/oracle ensure
+
+      - name: Report the pins
+        run: |
+          tools/oracle/iverilog -V | head -n 1
+          tools/oracle/verilator --version
+
+      - name: Run the counter design through both references
+        run: tools/oracle/oracle smoke
+
+      - name: Show the build logs
+        if: failure()
+        run: tail -n 200 ~/.cache/iapyx/oracle/logs/*.log

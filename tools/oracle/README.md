@@ -1,0 +1,122 @@
+# Pinned reference simulators
+
+Icarus Verilog and Verilator are the oracles every feature is differentially
+tested against. This directory pins them so that a local run and a CI job
+build and run the same pair.
+
+| Path | What it is |
+|---|---|
+| [`pins.toml`](pins.toml) | The one file the versions live in: `version`, `url` and `sha256` per tool |
+| [`oracle`](oracle) | The one script that builds, caches and verifies them |
+| `iverilog`, `vvp`, `verilator` | Symlinks that run the pinned binaries through the script |
+| [`smoke/`](smoke) | A counter design both references run in CI, checked against `expected.txt` |
+| [`tests/`](tests) | Unit and end-to-end tests for the script; they need no network and no real simulator |
+
+## Requirements
+
+Python 3.8 or newer, `make`, a C++ compiler, `bison`, `flex`, `gperf` (Icarus
+Verilog) and `autoconf` (the Verilator release archive carries no `configure`
+script). Verilator calls the compiler again whenever it builds a model.
+
+## Usage
+
+```sh
+tools/oracle/oracle ensure            # build what is missing, verify, print what resolved
+tools/oracle/oracle ensure --json     # the same, for a program to read
+tools/oracle/oracle path verilator    # where the pinned binary is
+tools/oracle/oracle smoke             # run smoke/ through both references and compare
+tools/oracle/oracle cache-key         # the key CI caches the builds under
+tools/oracle/oracle clean             # forget the builds so the next ensure rebuilds
+
+tools/oracle/iverilog -V              # the pinned Icarus Verilog, reporting its version
+tools/oracle/vvp counter.vvp          # its runtime
+tools/oracle/verilator --version      # the pinned Verilator, reporting its version
+```
+
+`ensure` prints one line per tool: its name, the pinned version and the binary
+it resolved to. Everything the script builds goes under one directory, so a
+second `ensure` is instant:
+
+```
+iverilog   <version>  ~/.cache/iapyx/oracle/iverilog-<version>/bin/iverilog
+verilator  <version>  ~/.cache/iapyx/oracle/verilator-<version>/bin/verilator
+```
+
+The wrappers print exactly what the tool prints and exit with the tool's
+status, so a test harness can call them where it would call `iverilog` or
+`verilator`.
+
+## How a pin is enforced
+
+1. The source archive is downloaded and its SHA-256 compared with `sha256`
+   before anything is extracted. A different archive stops the build.
+2. The tool is configured for its final path, built with `make`, installed into
+   a staging directory with `DESTDIR`, then moved into place. A half-finished
+   build is never left where a wrapper can find it.
+3. The installed binary is asked for its version (`-V` for `iverilog`,
+   `--version` for `verilator`) and the answer must equal `version`. This
+   check runs on every `ensure`, every wrapper call and every `smoke`, not
+   only after a build, so a binary that does not match its pin is never run.
+4. A stamp inside the install directory records a digest of the tool's pins
+   and of the build recipe. Changing either makes the next `ensure` rebuild.
+
+Only the version token is compared. Icarus Verilog adds a status and a tag
+after the version and Verilator adds a date and a revision (`rev ...`); those
+stay in the banner and out of the comparison.
+
+## Environment
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `IAPYX_ORACLE_HOME` | `$XDG_CACHE_HOME/iapyx/oracle`, else `~/.cache/iapyx/oracle` | Where installs, downloaded archives and build logs live |
+| `IAPYX_ORACLE_JOBS` | `2` | Parallel build jobs (`make -j`) |
+| `IAPYX_ORACLE_VERBOSE` | unset | `1` also streams build output to stderr |
+| `IAPYX_ORACLE_PINS` | `pins.toml` next to the script | Another pins file; the tests use it |
+
+Build logs are written to `$IAPYX_ORACLE_HOME/logs/<tool>-<version>.log`; a
+failed build prints their last lines.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | A resolved version differs from its pin, or `smoke` output differs from `expected.txt` |
+| 2 | Usage error, or an unknown tool name |
+| 3 | The pins file is missing or malformed (the message names the line) |
+| 4 | The archive could not be downloaded or its SHA-256 differs |
+| 5 | A build, compile or simulation run failed |
+
+## CI
+
+[`.github/workflows/oracles.yml`](../../.github/workflows/oracles.yml) runs on
+every pull request and on `main`. It restores `~/.cache/iapyx/oracle` with
+`actions/cache` under the key `tools/oracle/oracle cache-key` prints, which is
+a digest of `pins.toml` and the build recipe, so a new pin is the only thing
+that makes CI build again. It then runs the tests, `ensure`, the two version
+commands and `smoke`.
+
+## Bumping a pin
+
+1. Pick the release and download its archive.
+2. Edit the tool's `version`, `url` and `sha256` in `pins.toml` together;
+   `sha256sum <archive>` gives the digest.
+3. Run `tools/oracle/oracle clean <tool> && tools/oracle/oracle ensure`. If
+   the tool reports a version other than the one you wrote, the check fails and
+   prints both; the banner's first token after the tool name is the version.
+4. Run `tools/oracle/oracle smoke` and `python3 -m unittest discover -s
+   tools/oracle/tests`, then commit. CI rebuilds on its next run.
+
+If the archives behind a tag are ever regenerated upstream, `ensure` fails
+with a digest mismatch instead of building something new. Confirm the tag
+still points at the same commit (`git ls-remote --tags <repository url> <tag>`)
+before updating `sha256`.
+
+## Licence boundary
+
+The references are run as external programs, which
+[`CONTRIBUTING.md`](../../CONTRIBUTING.md) allows. Their sources are fetched
+at build time into `IAPYX_ORACLE_HOME` and never committed, and nothing in
+this repository is copied or translated from them. Do not add test files from
+either project here; fetch them by pinned reference. The `smoke` design is
+written in this repository.

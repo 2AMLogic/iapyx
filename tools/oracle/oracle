@@ -1,0 +1,657 @@
+#!/usr/bin/env python3
+"""Pinned reference simulators for iapyx: Icarus Verilog and Verilator.
+
+The versions, source URLs and SHA-256 digests live in pins.toml next to this
+script. `ensure` builds what is missing or stale, checks what each binary
+reports against its pin and prints what it resolved. The iverilog, vvp and
+verilator symlinks run the pinned binaries. See README.md.
+"""
+
+import argparse
+import difflib
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PROGRAM = "tools/oracle/oracle"
+RECIPE = 1
+STAMP = ".iapyx-pin"
+TOOLS = ("iverilog", "verilator")
+PIN_KEYS = ("version", "url", "sha256")
+BINARIES = {
+    "iverilog": ("iverilog", "iverilog"),
+    "vvp": ("iverilog", "vvp"),
+    "verilator": ("verilator", "verilator"),
+}
+VERSION_ARGS = {"iverilog": ["-V"], "verilator": ["--version"]}
+VERSION_PATTERN = {
+    "iverilog": re.compile(r"Icarus Verilog version (\S+)"),
+    "verilator": re.compile(r"Verilator (\S+)"),
+}
+SMOKE_TOP_SUFFIX = "_tb"
+SIMULATOR_NOTES = (
+    re.compile(r"^- .*\$(finish|stop)\b"),
+    re.compile(r"^- S i m u l a t i o n"),
+    re.compile(r"^- Verilator: "),
+    re.compile(r":\s*\$(finish|stop) called at "),
+)
+
+EXIT_MISMATCH = 1
+EXIT_USAGE = 2
+EXIT_PINS = 3
+EXIT_FETCH = 4
+EXIT_BUILD = 5
+
+
+class OracleError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def note(message):
+    print(f"{PROGRAM}: {message}", file=sys.stderr)
+
+
+def load_pins(text):
+    pins = {}
+    section = None
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        header = re.fullmatch(r"\[([A-Za-z0-9_-]+)\]", line)
+        if header:
+            section = header.group(1)
+            if section in pins:
+                raise OracleError(EXIT_PINS, f"line {lineno}: duplicate [{section}]")
+            pins[section] = {}
+            continue
+        entry = re.fullmatch(r'([A-Za-z0-9_-]+)\s*=\s*"([^"\\]*)"\s*(?:#.*)?', line)
+        if not entry or section is None:
+            raise OracleError(
+                EXIT_PINS,
+                f'line {lineno}: expected `[name]` or `key = "value"`, got {line!r}',
+            )
+        key, value = entry.group(1), entry.group(2)
+        if key in pins[section]:
+            raise OracleError(
+                EXIT_PINS, f"line {lineno}: duplicate {key} in [{section}]"
+            )
+        pins[section][key] = value
+    for name in sorted(pins):
+        if name not in TOOLS:
+            raise OracleError(
+                EXIT_PINS, f"unknown tool [{name}]; expected one of {', '.join(TOOLS)}"
+            )
+    for tool in TOOLS:
+        block = pins.get(tool)
+        if block is None:
+            raise OracleError(EXIT_PINS, f"missing [{tool}] section")
+        for key in sorted(block):
+            if key not in PIN_KEYS:
+                raise OracleError(EXIT_PINS, f"unknown key {key} in [{tool}]")
+        for key in PIN_KEYS:
+            if not block.get(key):
+                raise OracleError(EXIT_PINS, f"[{tool}] has no {key}")
+        if not block["url"].startswith(("https://", "file://")):
+            raise OracleError(
+                EXIT_PINS, f"[{tool}] url must start with https:// or file://"
+            )
+        if not re.fullmatch(r"[0-9a-f]{64}", block["sha256"]):
+            raise OracleError(
+                EXIT_PINS, f"[{tool}] sha256 must be 64 lowercase hex digits"
+            )
+    return pins
+
+
+def pins_path(args):
+    if args.pins:
+        return Path(args.pins)
+    env = os.environ.get("IAPYX_ORACLE_PINS")
+    return Path(env) if env else HERE / "pins.toml"
+
+
+def load_pins_file(args):
+    path = pins_path(args)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as err:
+        raise OracleError(EXIT_PINS, f"cannot read {path}: {err.strerror}") from err
+    try:
+        return load_pins(text)
+    except OracleError as err:
+        raise OracleError(EXIT_PINS, f"{path}: {err.message}") from err
+
+
+def oracle_home():
+    env = os.environ.get("IAPYX_ORACLE_HOME")
+    if env:
+        return Path(env).expanduser()
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = (
+        Path(xdg).expanduser() if xdg and os.path.isabs(xdg) else Path.home() / ".cache"
+    )
+    return base / "iapyx" / "oracle"
+
+
+def build_jobs(args):
+    value = getattr(args, "jobs", None) or os.environ.get("IAPYX_ORACLE_JOBS") or "2"
+    if not value.isdigit() or int(value) < 1:
+        raise OracleError(
+            EXIT_USAGE, f"--jobs must be a positive integer, got {value!r}"
+        )
+    return int(value)
+
+
+def is_verbose(args):
+    return (
+        bool(getattr(args, "verbose", False))
+        or os.environ.get("IAPYX_ORACLE_VERBOSE") == "1"
+    )
+
+
+def selected_tools(names):
+    if not names:
+        return TOOLS
+    for name in names:
+        if name not in TOOLS:
+            raise OracleError(
+                EXIT_USAGE, f"unknown tool {name!r}; expected one of {', '.join(TOOLS)}"
+            )
+    return tuple(dict.fromkeys(names))
+
+
+def pin_digest(block):
+    digest = hashlib.sha256()
+    digest.update(f"recipe={RECIPE}\n".encode())
+    for key in PIN_KEYS:
+        digest.update(f"{key}={block[key]}\n".encode())
+    return digest.hexdigest()
+
+
+def prefix_path(home, tool, block):
+    return home / f"{tool}-{block['version']}"
+
+
+def binary_path(home, tool, block, binary=None):
+    return prefix_path(home, tool, block) / "bin" / (binary or tool)
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def fetch(dist, block):
+    dist.mkdir(parents=True, exist_ok=True)
+    name = block["url"].rstrip("/").rsplit("/", 1)[-1]
+    target = dist / name
+    if target.is_file() and sha256_file(target) == block["sha256"]:
+        return target
+    note(f"downloading {block['url']}")
+    partial = target.with_name(target.name + ".part")
+    try:
+        response = urllib.request.urlopen(block["url"], timeout=60)
+        with response, open(partial, "wb") as out:
+            shutil.copyfileobj(response, out)
+    except (urllib.error.URLError, OSError) as err:
+        raise OracleError(EXIT_FETCH, f"cannot download {block['url']}: {err}") from err
+    digest = sha256_file(partial)
+    if digest != block["sha256"]:
+        partial.unlink()
+        raise OracleError(
+            EXIT_FETCH,
+            f"{block['url']} has sha256 {digest}; pins.toml says {block['sha256']}",
+        )
+    os.replace(partial, target)
+    return target
+
+
+def extract(archive, into):
+    with tarfile.open(archive) as tar:
+        members = tar.getmembers()
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(into, members=members, filter="data")
+        else:
+            unsafe = [
+                m.name
+                for m in members
+                if Path(m.name).is_absolute() or ".." in Path(m.name).parts
+            ]
+            if unsafe:
+                raise OracleError(
+                    EXIT_FETCH, f"{archive}: unsafe archive members {unsafe[:3]}"
+                )
+            tar.extractall(into, members=members)
+    roots = list(into.iterdir())
+    if len(roots) != 1 or not roots[0].is_dir():
+        raise OracleError(
+            EXIT_FETCH, f"{archive}: expected exactly one top-level directory"
+        )
+    return roots[0]
+
+
+def run_logged(cmd, cwd, log, verbose):
+    log.write("$ " + " ".join(cmd) + "\n")
+    log.flush()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+    except OSError as err:
+        raise OracleError(EXIT_BUILD, f"cannot run {cmd[0]}: {err.strerror}") from err
+    for line in proc.stdout:
+        log.write(line)
+        if verbose:
+            sys.stderr.write(line)
+    proc.stdout.close()
+    code = proc.wait()
+    log.flush()
+    return code
+
+
+def build_steps(source, prefix, stage, jobs):
+    steps = []
+    if not (source / "configure").exists() and (source / "configure.ac").exists():
+        steps.append(["autoconf"])
+    steps.append([str(source / "configure"), f"--prefix={prefix}"])
+    steps.append(["make", f"-j{jobs}"])
+    steps.append(["make", "install", f"DESTDIR={stage}"])
+    return steps
+
+
+def build_tool(home, tool, block, prefix, jobs, verbose):
+    home.mkdir(parents=True, exist_ok=True)
+    logs = home / "logs"
+    logs.mkdir(exist_ok=True)
+    log_path = logs / f"{tool}-{block['version']}.log"
+    archive = fetch(home / "dist", block)
+    work = Path(tempfile.mkdtemp(prefix=f".build-{tool}-", dir=str(home)))
+    stage = Path(tempfile.mkdtemp(prefix=f".stage-{tool}-", dir=str(home)))
+    note(f"building {tool} {block['version']} from {archive.name} (log: {log_path})")
+    try:
+        source = extract(archive, work)
+        if (
+            not (source / "configure").exists()
+            and not (source / "configure.ac").exists()
+        ):
+            raise OracleError(EXIT_BUILD, f"{source} has no configure script")
+        with open(log_path, "w", encoding="utf-8") as log:
+            for step in build_steps(source, prefix, stage, jobs):
+                if run_logged(step, source, log, verbose) != 0:
+                    raise OracleError(
+                        EXIT_BUILD,
+                        f"{tool} {block['version']}: `{' '.join(step)}` failed; "
+                        f"last lines of {log_path}:\n{tail(log_path)}",
+                    )
+        staged = stage / str(prefix).lstrip("/")
+        if prefix.exists():
+            shutil.rmtree(prefix)
+        os.rename(staged, prefix)
+        (prefix / STAMP).write_text(pin_digest(block) + "\n", encoding="utf-8")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def tail(path, lines=30):
+    try:
+        return "".join(
+            path.read_text(encoding="utf-8", errors="replace").splitlines(
+                keepends=True
+            )[-lines:]
+        )
+    except OSError as err:
+        return f"(cannot read {path}: {err.strerror})\n"
+
+
+def reported_version(tool, binary):
+    cmd = [str(binary), *VERSION_ARGS[tool]]
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        )
+    except OSError as err:
+        raise OracleError(
+            EXIT_MISMATCH, f"cannot run {binary}: {err.strerror}"
+        ) from err
+    match = VERSION_PATTERN[tool].search(proc.stdout)
+    if proc.returncode != 0 or not match:
+        first = proc.stdout.strip().splitlines()[:1]
+        raise OracleError(
+            EXIT_MISMATCH,
+            f"{binary} {' '.join(VERSION_ARGS[tool])} did not report a {tool} version "
+            f"(exit {proc.returncode}): {first[0] if first else '(no output)'}",
+        )
+    return match.group(1)
+
+
+def ensure_tool(home, tool, block, jobs, verbose):
+    prefix = prefix_path(home, tool, block)
+    binary = binary_path(home, tool, block)
+    stamp = prefix / STAMP
+    fresh = (
+        os.access(binary, os.X_OK)
+        and stamp.is_file()
+        and stamp.read_text(encoding="utf-8").strip() == pin_digest(block)
+    )
+    if not fresh:
+        build_tool(home, tool, block, prefix, jobs, verbose)
+    version = reported_version(tool, binary)
+    if version != block["version"]:
+        raise OracleError(
+            EXIT_MISMATCH,
+            f"{binary} reports {tool} version {version}; pins.toml pins {block['version']}",
+        )
+    return binary
+
+
+def ensure_all(args, tools):
+    pins = load_pins_file(args)
+    jobs = build_jobs(args)
+    verbose = is_verbose(args)
+    home = oracle_home()
+    return {tool: ensure_tool(home, tool, pins[tool], jobs, verbose) for tool in tools}
+
+
+def format_table(resolved, pins):
+    names = max(len(name) for name in resolved)
+    versions = max(len(pins[name]["version"]) for name in resolved)
+    return "\n".join(
+        f"{name.ljust(names)}  {pins[name]['version'].ljust(versions)}  {resolved[name]}"
+        for name in resolved
+    )
+
+
+def cmd_ensure(args):
+    tools = selected_tools(args.tools)
+    resolved = ensure_all(args, tools)
+    pins = load_pins_file(args)
+    if args.json:
+        report = {
+            tool: {"version": pins[tool]["version"], "path": str(resolved[tool])}
+            for tool in tools
+        }
+        print(json.dumps(report, indent=2))
+    else:
+        print(format_table(resolved, pins))
+    return 0
+
+
+def cmd_path(args):
+    pins = load_pins_file(args)
+    tool, binary = BINARIES[args.tool]
+    ensure_all(args, (tool,))
+    print(binary_path(oracle_home(), tool, pins[tool], binary))
+    return 0
+
+
+def cmd_run(args):
+    tool, binary = BINARIES[args.tool]
+    path = ensure_all(args, (tool,))[tool].with_name(binary)
+    os.execv(str(path), [str(path), *args.args])
+    return 0
+
+
+def load_design(directory):
+    sources = sorted(directory.glob("*.v"))
+    benches = [path for path in sources if path.stem.endswith(SMOKE_TOP_SUFFIX)]
+    if len(benches) != 1:
+        raise OracleError(
+            EXIT_USAGE,
+            f"{directory} must hold exactly one *{SMOKE_TOP_SUFFIX}.v design",
+        )
+    expected = directory / "expected.txt"
+    if not expected.is_file():
+        raise OracleError(EXIT_USAGE, f"{expected} is missing")
+    return sources, benches[0].stem, expected.read_text(encoding="utf-8").splitlines()
+
+
+def cmd_smoke(args):
+    sources, top, expected = load_design(args.dir)
+    resolved = ensure_all(args, TOOLS)
+    pins = load_pins_file(args)
+    jobs = build_jobs(args)
+    work = Path(tempfile.mkdtemp(prefix="iapyx-oracle-smoke-"))
+    try:
+        outputs = {
+            "iverilog": run_icarus(resolved, sources, top, work, jobs),
+            "verilator": run_verilator(resolved, sources, top, work, jobs),
+        }
+        failed = False
+        for tool, lines in outputs.items():
+            if lines == expected:
+                note(
+                    f"{tool} {pins[tool]['version']}: output matches expected.txt ({len(lines)} lines)"
+                )
+                continue
+            failed = True
+            sys.stderr.writelines(
+                difflib.unified_diff(expected, lines, "expected.txt", tool, lineterm="")
+            )
+            sys.stderr.write("\n")
+        if failed:
+            raise OracleError(
+                EXIT_MISMATCH,
+                "a reference simulator's output differs from expected.txt",
+            )
+    finally:
+        if args.keep:
+            note(f"kept {work}")
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+    return 0
+
+
+def normalize_output(text):
+    lines = [line.rstrip() for line in text.splitlines()]
+    lines = [
+        line for line in lines if not any(note.search(line) for note in SIMULATOR_NOTES)
+    ]
+    while lines and not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def run_simulator(cmd, cwd, what):
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    except OSError as err:
+        raise OracleError(
+            EXIT_BUILD, f"{what}: cannot run {cmd[0]}: {err.strerror}"
+        ) from err
+    if proc.returncode != 0:
+        raise OracleError(
+            EXIT_BUILD,
+            f"{what}: `{' '.join(cmd)}` exited {proc.returncode}:\n{proc.stdout}",
+        )
+    return normalize_output(proc.stdout)
+
+
+def run_icarus(resolved, sources, top, work, jobs):
+    program = work / f"{top}.vvp"
+    run_simulator(
+        [str(resolved["iverilog"]), "-g2012", "-o", str(program), *map(str, sources)],
+        work,
+        "iverilog",
+    )
+    vvp = resolved["iverilog"].with_name("vvp")
+    return run_simulator([str(vvp), str(program)], work, "vvp")
+
+
+def run_verilator(resolved, sources, top, work, jobs):
+    mdir = work / "obj_dir"
+    run_simulator(
+        [
+            str(resolved["verilator"]),
+            "--binary",
+            "--timing",
+            "-j",
+            str(jobs),
+            "--Mdir",
+            str(mdir),
+            "--top-module",
+            top,
+            *map(str, sources),
+        ],
+        work,
+        "verilator",
+    )
+    return run_simulator([str(mdir / f"V{top}")], work, f"V{top}")
+
+
+def cmd_cache_key(args):
+    print(cache_key(pins_path(args).read_text(encoding="utf-8")))
+    return 0
+
+
+def cache_key(pins_text):
+    digest = hashlib.sha256()
+    digest.update(f"recipe={RECIPE}\n".encode())
+    digest.update(pins_text.encode())
+    osname = {"linux": "linux", "darwin": "macos"}.get(sys.platform, sys.platform)
+    return f"iapyx-oracle-{osname}-{platform.machine()}-{digest.hexdigest()[:16]}"
+
+
+def cmd_clean(args):
+    pins = load_pins_file(args)
+    home = oracle_home()
+    for tool in selected_tools(args.tools):
+        prefix = prefix_path(home, tool, pins[tool])
+        if prefix.exists():
+            shutil.rmtree(prefix)
+            note(f"removed {prefix}")
+    return 0
+
+
+def parse_args(argv):
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--pins",
+        metavar="PATH",
+        help="pins file to use instead of the one next to this script",
+    )
+    common.add_argument(
+        "--jobs",
+        metavar="N",
+        help="parallel build jobs (default: IAPYX_ORACLE_JOBS or 2)",
+    )
+    common.add_argument(
+        "-v", "--verbose", action="store_true", help="stream build output to stderr"
+    )
+    parser = argparse.ArgumentParser(
+        prog=PROGRAM,
+        description="Build, verify and run the pinned reference simulators.",
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"iapyx oracle recipe {RECIPE}"
+    )
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    ensure = sub.add_parser(
+        "ensure",
+        parents=[common],
+        help="build if needed, verify against the pins, print what resolved",
+    )
+    ensure.add_argument(
+        "tools", nargs="*", metavar="TOOL", help="only these tools (default: all)"
+    )
+    ensure.add_argument(
+        "--json", action="store_true", help="print the resolution as JSON"
+    )
+    ensure.set_defaults(func=cmd_ensure)
+    path = sub.add_parser(
+        "path", parents=[common], help="print the path of a pinned binary"
+    )
+    path.add_argument("tool", choices=sorted(BINARIES))
+    path.set_defaults(func=cmd_path)
+    run = sub.add_parser("run", parents=[common], help="run a pinned binary")
+    run.add_argument("tool", choices=sorted(BINARIES))
+    run.add_argument(
+        "args",
+        nargs=argparse.REMAINDER,
+        metavar="ARG",
+        help="arguments passed to the binary",
+    )
+    run.set_defaults(func=cmd_run)
+    smoke = sub.add_parser(
+        "smoke",
+        parents=[common],
+        help="run the counter design through both references and compare",
+    )
+    smoke.add_argument(
+        "--dir",
+        type=Path,
+        default=HERE / "smoke",
+        help="design directory (default: tools/oracle/smoke)",
+    )
+    smoke.add_argument("--keep", action="store_true", help="keep the scratch directory")
+    smoke.set_defaults(func=cmd_smoke)
+    key = sub.add_parser(
+        "cache-key",
+        parents=[common],
+        help="print the CI cache key for the current pins",
+    )
+    key.set_defaults(func=cmd_cache_key)
+    clean = sub.add_parser(
+        "clean",
+        parents=[common],
+        help="delete installed prefixes so the next ensure rebuilds",
+    )
+    clean.add_argument(
+        "tools", nargs="*", metavar="TOOL", help="only these tools (default: all)"
+    )
+    clean.set_defaults(func=cmd_clean)
+    return parser.parse_args(argv)
+
+
+def main(argv):
+    name = os.path.basename(argv[0])
+    if name in BINARIES:
+        args = argparse.Namespace(
+            pins=None, jobs=None, verbose=False, tool=name, args=argv[1:]
+        )
+        args.func = cmd_run
+    else:
+        args = parse_args(argv[1:])
+    try:
+        return args.func(args)
+    except OracleError as err:
+        print(f"{PROGRAM}: error: {err.message}", file=sys.stderr)
+        return err.code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

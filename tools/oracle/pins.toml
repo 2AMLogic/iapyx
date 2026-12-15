@@ -1,0 +1,12 @@
+# The one place the reference simulator versions are recorded. Every local run
+# and every CI job builds exactly these. To bump a pin, change the version, the
+# url and the sha256 together; tools/oracle/README.md says how.
+[iverilog]
+version = "13.0"
+url = "https://github.com/steveicarus/iverilog/archive/refs/tags/v13_0.tar.gz"
+sha256 = "c897bbfa9848688982c6d5c30529fc29d68df0b9ff22ffa73bad89db73a7ce49"
+
+[verilator]
+version = "5.054"
+url = "https://github.com/verilator/verilator/archive/refs/tags/v5.054.tar.gz"
+sha256 = "18658731b46922ef660bcb650be0aa503d751e5c17eb9d4644fdfabb11835198"
