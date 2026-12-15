@@ -70,6 +70,9 @@ that is shared by giving its key, and the keys are these:
   processes at a time, one per test, on the eight physical cores of B1.
 - **S5**: five samples after one warm-up run, discarded; the median, with
   the smallest and the largest beside it. Compile is one cold sample.
+- **B2**: the machine of B1, in a later session that day; the one-minute
+  load average was 2.1 when the session began and 2.3 after the run.
+- **T2**: iapyx `1b749be`, otherwise T1.
 
 The Stimulus cells are written by hand from the design's testbench: the
 runner prints only the seed (`seed 1`) or the test count, and the cell adds
@@ -81,7 +84,7 @@ what that seed drives, read from the testbench.
 | rtl-run: picorv32-ez | testbench_ez, a six-instruction program in the testbench's memory | B1 | T1 | R-v, `-Wno-lint` | 1 | `tools/bench/bench run rtl-run --md` | compile 3.89 s; start-up 0.0013 s; simulate 0.0009 s (0.0007 s to 0.0011 s); end to end 3.89 s (3.89 s to 3.89 s) | S5 | Verilator: simulate 0.0009 s, end to end 3.89 s; iapyx not yet measured, no ratio | 2026-12-15 |
 | rtl-run: mulacc-pipelined | seed 1: 40000 operations from a 32-bit xorshift generator, a bubble when the low byte of the generator is zero, about one in 256 | B1 | T1 | R-i | 1 | `tools/bench/bench run rtl-run --md` | compile 0.0058 s; start-up 0.0023 s; simulate 0.301 s (0.29 s to 0.322 s); end to end 0.309 s (0.299 s to 0.33 s) | S5 | Icarus: simulate 0.301 s, end to end 0.309 s; iapyx not yet measured, no ratio | 2026-12-15 |
 | rtl-run: mulacc-pipelined | seed 1: 40000 operations from a 32-bit xorshift generator, a bubble when the low byte of the generator is zero, about one in 256 | B1 | T1 | R-v, `-Wno-fatal` | 1 | `tools/bench/bench run rtl-run --md` | compile 3.94 s; start-up 0.0013 s; simulate 0.0237 s (0.0235 s to 0.0265 s); end to end 3.96 s (3.96 s to 3.97 s) | S5 | Verilator: simulate 0.0237 s, end to end 3.96 s; iapyx not yet measured, no ratio | 2026-12-15 |
-| gate-level-sdf: gate-bank | seed 1: 2000 cycles of a 10 ns clock, the enables from a 64-bit xorshift generator every eighth cycle | B1 | T1 | R-i, `-gspecify -ginterconnect` | 1 | `tools/bench/bench run gate-level-sdf --md` | compile 0.0513 s; start-up 0.0021 s; simulate 1.61 s (1.56 s to 1.66 s); end to end 1.66 s (1.61 s to 1.72 s) | S5 | Icarus: simulate 1.61 s, end to end 1.66 s; iapyx not yet measured, no ratio | 2026-12-15 |
+| gate-level-sdf: gate-bank | seed 1: 2000 cycles of a 10 ns clock, the enables from a 64-bit xorshift generator every eighth cycle | B2 | T2 | R-i, `-gspecify -ginterconnect` | 1 | `tools/bench/bench run gate-level-sdf` | compile 0.0478 s; start-up 0.002 s; simulate 1.57 s (1.55 s to 1.6 s); end to end 1.62 s (1.6 s to 1.65 s) | S5 | Icarus: simulate 1.57 s, end to end 1.62 s; iapyx not yet measured, no ratio | 2026-12-15 |
 | gate-level-sdf: gate-counter | the corpus testbench: reset, 20 enabled cycles, 2 idle | B1 | T1 | R-i, `-gspecify -ginterconnect` | 1 | `tools/bench/bench run gate-level-sdf --md` | compile 0.0053 s; start-up 0.0021 s; simulate 0.002 s (0.0016 s to 0.0024 s); end to end 0.0094 s (0.009 s to 0.0098 s) | S5 | Icarus: simulate 0.002 s, end to end 0.0094 s; iapyx not yet measured, no ratio | 2026-12-15 |
 | regression: mulacc-pipelined | 100 tests, seeds 1 to 100, one process per test: each 40000 operations | B1 | T1 | R-i | 8 | `tools/bench/bench run regression --jobs 8 --md` | compile 0.005 s; start-up 0.0022 s; regression wall 4.85 s (4.76 s to 4.96 s), 0.0485 s per test (0.0476 s to 0.0496 s); 37.9 s for the same tests one after another; end to end 4.86 s (4.77 s to 4.97 s) | S5 | Icarus: end to end 4.86 s, 0.0485 s per test; iapyx not yet measured, no ratio | 2026-12-15 |
 | regression: mulacc-pipelined | 100 tests, seeds 1 to 100, one process per test: each 40000 operations | B1 | T1 | R-v8, `-Wno-fatal` | 8 | `tools/bench/bench run regression --jobs 8 --md` | compile 4.05 s; start-up 0.0013 s; regression wall 0.464 s (0.449 s to 0.469 s), 0.0046 s per test (0.0045 s to 0.0047 s); 3.56 s for the same tests one after another; end to end 4.51 s (4.5 s to 4.52 s) | S5 | Verilator: end to end 4.51 s, 0.0046 s per test; iapyx not yet measured, no ratio | 2026-12-15 |
@@ -92,6 +95,13 @@ The commands were run with `IAPYX_CORPUS_HOME` pointed at a scratch
 directory; the default location gives the same records, since every design
 of the three benchmarks is vendored except `picorv32-ez`, which `run` fetches
 at its pin.
+
+The `gate-bank` record is from a second session (B2, T2). Its testbench's
+generator seeding changed after the first one
+([`gen.py`](../corpus/designs/gate-bank/gen.py): the seed had been truncated
+out of its own seeding), so the record was measured again at that commit
+instead of being left to describe the earlier stimulus; its command prints
+the JSON report, conditions included, that the row was read from.
 
 ## What is timed
 

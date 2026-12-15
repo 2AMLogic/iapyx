@@ -66,9 +66,10 @@ core the operating system offers by default), each with `+seed=N` for N from
 A run **counts** only when the bench completed: the simulator exits with
 status 0, a seeded bench ends with its `PASS seed=N ... checksum=` line for
 the seed it was given, any other ends with `$finish`, and an annotated
-gate-level run under Icarus prints no `SDF ERROR` line. When two references
-run the same design, their checksums must agree or `run` exits 1: a faster
-wrong answer is not a result.
+gate-level run under Icarus prints no `SDF ERROR` line. A design must keep
+one checksum across every sample of a run, the warm-up ones included, and
+when two references run the same design their checksums must agree;
+otherwise `run` exits 1: a faster wrong answer is not a result.
 
 ## Environment
 
@@ -83,7 +84,7 @@ names another benchmark table.
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | A run did not complete, or two references disagree on a design's results |
+| 1 | A run did not complete, a design's checksum changed between samples, or two references disagree on a design's results |
 | 2 | Usage error: an unknown benchmark, a design outside it, or a reference that does not run it |
 | 3 | A table or manifest is malformed, or the benchmark table names a design the corpus lacks |
 | 4 | An archive could not be downloaded or its SHA-256 differs (from the corpus script) |

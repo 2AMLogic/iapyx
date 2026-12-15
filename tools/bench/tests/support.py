@@ -6,6 +6,8 @@ tar.gz built on the spot and reached through file://, and the simulators are
 three shell scripts that stand where `tools/oracle/oracle path` would put the
 pinned binaries. A fake simulator that gets a +seed=N argument ends with the
 PASS line a seeded bench ends with; otherwise it ends with $finish.
+`FAKE_DRIFT_CHECKSUM` names a file the fake counts its runs in, so each run
+prints a different checksum.
 """
 
 import hashlib
@@ -46,6 +48,13 @@ done
 if [ -n "$seed" ]; then
     [ -n "$FAKE_EXIT" ] && { echo "crash"; exit "$FAKE_EXIT"; }
     if [ -n "$FAKE_NO_PASS_LINE" ]; then echo "no last line"; exit 0; fi
+    if [ -n "$FAKE_DRIFT_CHECKSUM" ]; then
+        n=$(cat "$FAKE_DRIFT_CHECKSUM" 2>/dev/null || echo 0)
+        n=$((n + 1))
+        echo "$n" > "$FAKE_DRIFT_CHECKSUM"
+        echo "PASS seed=$seed ops=4 checksum=dead000$n"
+        exit 0
+    fi
     other=""
     case "$0" in *"/V"*) [ -n "$FAKE_OTHER_CHECKSUM" ] && other=1 ;; esac
     if [ -n "$other" ]; then echo "PASS seed=$seed ops=4 checksum=badbad0$seed"; else echo "PASS seed=$seed ops=4 checksum=0000000$seed"; fi
