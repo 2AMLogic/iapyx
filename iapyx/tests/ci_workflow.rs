@@ -1,0 +1,172 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const VENDORED_TREES: [&str; 4] = [".loom", ".claude", ".codex", ".agents"];
+const LINTERS: [&str; 3] = [
+    "cargo fmt --all --check",
+    "cargo clippy --workspace --all-targets -- -D warnings",
+    "cargo test --workspace",
+];
+
+fn repository_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the manifest directory has a parent")
+        .to_path_buf()
+}
+
+fn in_repository_checkout() -> bool {
+    repository_root().join(".git").exists()
+}
+
+fn read(relative: &str) -> String {
+    let path = repository_root().join(relative);
+    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn fields(text: &str, separator: char) -> Vec<(String, String)> {
+    let mut last_key = String::new();
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (is_item, body) = match line.strip_prefix("- ") {
+            Some(item) => (true, item),
+            None => (false, line),
+        };
+        match body.split_once(separator) {
+            Some((key, value)) => {
+                last_key = key.trim().to_owned();
+                found.push((last_key.clone(), value.trim().to_owned()));
+            }
+            None if is_item => found.push((last_key.clone(), body.trim().to_owned())),
+            None => {}
+        }
+    }
+    found
+}
+
+fn values<'a>(fields: &'a [(String, String)], key: &str) -> Vec<&'a str> {
+    fields
+        .iter()
+        .filter(|(field, _)| field == key)
+        .map(|(_, value)| value.as_str())
+        .collect()
+}
+
+fn one<'a>(fields: &'a [(String, String)], key: &str) -> &'a str {
+    let found = values(fields, key);
+    assert_eq!(
+        found.len(),
+        1,
+        "expected exactly one `{key}` field, found {found:?}"
+    );
+    found[0]
+}
+
+fn unquote(value: &str) -> String {
+    value.trim_matches(['"', '\'']).to_owned()
+}
+
+fn list(fields: &[(String, String)], key: &str) -> Vec<String> {
+    values(fields, key)
+        .into_iter()
+        .flat_map(|value| {
+            if value.starts_with('[') {
+                value
+                    .trim_matches(['[', ']'])
+                    .split(',')
+                    .map(|item| unquote(item.trim()))
+                    .collect::<Vec<_>>()
+            } else {
+                vec![unquote(value)]
+            }
+        })
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
+fn workflow() -> Vec<(String, String)> {
+    fields(&read(".github/workflows/ci.yml"), ':')
+}
+
+#[test]
+fn ci_runs_on_pull_requests_and_on_pushes_to_main() {
+    if !in_repository_checkout() {
+        return;
+    }
+    let ci = workflow();
+    assert_eq!(values(&ci, "pull_request"), [""]);
+    assert_eq!(values(&ci, "push"), [""]);
+    assert_eq!(list(&ci, "branches"), ["main"]);
+}
+
+#[test]
+fn ci_cancels_superseded_runs_on_pull_requests_and_never_on_main() {
+    if !in_repository_checkout() {
+        return;
+    }
+    let ci = workflow();
+    assert_eq!(values(&ci, "concurrency"), [""]);
+    assert_eq!(values(&ci, "group").len(), 1);
+    // Cancel only on pull requests; a started `main` run is never cancelled.
+    assert_eq!(
+        one(&ci, "cancel-in-progress"),
+        "${{ github.event_name == 'pull_request' }}"
+    );
+}
+
+#[test]
+fn ci_runs_every_linter_on_x86_64_and_arm64() {
+    if !in_repository_checkout() {
+        return;
+    }
+    let ci = workflow();
+    for job in ["fmt", "clippy", "test"] {
+        assert!(
+            values(&ci, "name")
+                .iter()
+                .any(|name| name.starts_with(&format!("{job} ("))),
+            "no `{job}` job in the workflow"
+        );
+    }
+    assert_eq!(values(&ci, "runs-on"), ["${{ matrix.runner }}"; 3]);
+    assert_eq!(
+        list(&ci, "runner"),
+        [
+            "ubuntu-24.04",
+            "ubuntu-24.04-arm",
+            "ubuntu-24.04",
+            "ubuntu-24.04-arm",
+            "ubuntu-24.04",
+            "ubuntu-24.04-arm",
+        ]
+    );
+    for linter in LINTERS {
+        assert!(
+            values(&ci, "run").contains(&linter),
+            "`{linter}` is not run by the workflow"
+        );
+    }
+}
+
+#[test]
+fn toolchain_is_pinned_to_stable_with_rustfmt_and_clippy() {
+    if !in_repository_checkout() {
+        return;
+    }
+    let toolchain = fields(&read("rust-toolchain.toml"), '=');
+    assert_eq!(unquote(one(&toolchain, "channel")), "stable");
+    assert_eq!(list(&toolchain, "components"), ["rustfmt", "clippy"]);
+}
+
+#[test]
+fn cargo_linters_exclude_the_vendored_trees() {
+    if !in_repository_checkout() {
+        return;
+    }
+    let cargo = fields(&read("Cargo.toml"), '=');
+    assert_eq!(list(&cargo, "exclude"), VENDORED_TREES);
+}
