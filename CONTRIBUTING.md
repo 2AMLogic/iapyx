@@ -88,7 +88,7 @@ three cargo commands above never see them; `iapyx/tests/ci_workflow.rs`
 pins that exclusion and runs as part of `cargo test --workspace`. A new
 check skips them too. GitHub's CodeQL default setup is the exception: it
 is repository configuration rather than part of the workflow, and it
-analyses those trees, where every tracked `.py` file lives.
+analyses those trees as well as the Python under `tools/`.
 
 ## What the licence gate checks
 
