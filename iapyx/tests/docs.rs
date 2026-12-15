@@ -285,16 +285,19 @@ fn workspace_members(manifest: &str) -> Vec<String> {
     let mut lines = manifest
         .lines()
         .skip_while(|line| !line.trim_start().starts_with("members"));
-    let mut list = lines
-        .next()
-        .expect("Cargo.toml declares its workspace members")
-        .to_string();
+    let mut list = String::new();
+    let mut closed = false;
     for line in lines.by_ref() {
-        list.push_str(line);
-        if line.contains(']') {
-            break;
+        match line.split_once(']') {
+            Some((before, _)) => {
+                list.push_str(before);
+                closed = true;
+                break;
+            }
+            None => list.push_str(line),
         }
     }
+    assert!(closed, "Cargo.toml declares its workspace members");
     list.split('"')
         .skip(1)
         .step_by(2)
@@ -843,8 +846,8 @@ fn headings_are_slugged_the_way_a_link_finds_them() {
 
 #[test]
 fn workspace_members_are_read_from_the_members_array() {
-    let one_line = "[workspace]\nmembers = [\"iapyx\"]\n";
-    let many_lines = "[workspace]\nmembers = [\n    \"iapyx\",\n    \"iapyx-value\",\n]\n";
+    let one_line = "[workspace]\nmembers = [\"iapyx\"]\nexclude = [\".loom\", \".claude\"]\n";
+    let many_lines = "[workspace]\nmembers = [\n    \"iapyx\",\n    \"iapyx-value\",\n]\nexclude = [\n    \".loom\",\n]\n";
     assert_eq!(workspace_members(one_line), ["iapyx"]);
     assert_eq!(workspace_members(many_lines), ["iapyx", "iapyx-value"]);
 }
