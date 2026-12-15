@@ -129,11 +129,13 @@ with the previous pin; regenerate both with the commands in
 pin moves.
 
 The tests also fail while the register, [`docs/sources.md`](../../docs/sources.md),
-or a README still names the previous version as a run of a simulator, written
-beside its name. Re-run what those records describe on the new pin and update
-them with what it gives: a record names the version that was actually run. A
-row of the register whose Revision records the revision of a source read for
-a specification is not a run, and is left as it is.
+a README, or another document under `docs/` still names the previous version
+as a run of a simulator, written beside its name. Re-run what those records
+describe on the new pin and update them with what it gives: a record names
+the version that was actually run. A row of the register whose Revision
+records the revision of a source read for a specification is not a run, and
+is left as it is; so is a specification under `docs/specs/`, which the tests
+do not read.
 
 If the archives behind a tag are ever regenerated upstream, `ensure` fails
 with a digest mismatch instead of building something new. Confirm the tag
