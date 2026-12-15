@@ -13,12 +13,13 @@ implementation, not an implementation.
 | Standard | IEEE 1800-2017, clauses 35 to 39 (the same material is clauses 20 to 23 of IEEE 1364-2005) |
 | Rechecked by | `iapyx/tests/vpi_doc.rs` against `tools/vpi-trace/data/` |
 
-cocotb is BSD-3-Clause, so it may be read for design ideas
-(`CONTRIBUTING.md`). Everything below is a description of behaviour written
-here; no code, comments or identifiers of cocotb's own (its `gpi_*` layer,
-its class names) are carried into iapyx. The identifiers in the tables are
-the IEEE standard's. Icarus Verilog and Verilator were run as external
-programs only; their source was not opened.
+cocotb is in the sources register ([`docs/sources.md`](sources.md)) as
+open to all, BSD-3-Clause, so it may be read for design ideas. Everything
+below is a description of behaviour written here; no code, comments or
+identifiers of cocotb's own (its `gpi_*` layer, its class names) are
+carried into iapyx. The identifiers in the tables are the IEEE standard's.
+Icarus Verilog and Verilator were run as external programs only; their
+source was not opened.
 
 Companion document: [`docs/cocotb-fast.md`](cocotb-fast.md) designs how to
 remove crossings without changing benches, building on the counts in
