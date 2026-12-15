@@ -830,6 +830,31 @@ fn a_package_export_names_a_wildcard_or_items() {
 }
 
 #[test]
+fn an_open_range_may_open_a_case_inside_arm() {
+    // `open_range_list ::= value_range { , value_range }`, and a
+    // `value_range` may be `[ expression : expression ]` (§12.5.4, §A.6.7):
+    // the range can be the first element of the arm, not only a later one.
+    for source in [
+        "module top;\n  int r;\n  initial begin\n    case (r) inside\n      [0:3]: r = 1;\n      default: r = 2;\n    endcase\n  end\nendmodule\n",
+        "module top;\n  int r;\n  initial begin\n    case (r) inside\n      [5:6], 1: r = 1;\n    endcase\n  end\nendmodule\n",
+        "module top;\n  int r;\n  initial begin\n    casez (r) inside\n      [0:1]: r = 1;\n    endcase\n  end\nendmodule\n",
+        "module top;\n  int r;\n  initial begin\n    case (r) inside\n      1, [5:6]: r = 1;\n    endcase\n  end\nendmodule\n",
+    ] {
+        ok(source);
+    }
+    // A range is only an arm opener under `inside`; a plain case still
+    // refuses it, and an unclosed range is still reported.
+    assert!(!parse_systemverilog(
+        "module top; int r; initial case (r) [0:3]: r = 1; endcase endmodule\n"
+    )
+    .is_ok());
+    assert!(!parse_systemverilog(
+        "module top; int r; initial case (r) inside [0:3: r = 1; endcase endmodule\n"
+    )
+    .is_ok());
+}
+
+#[test]
 fn an_empty_named_argument_and_type_expr_as_an_item_type() {
     // `. identifier ( [ expression ] )`: the expression is optional (§A.8.1).
     for source in [

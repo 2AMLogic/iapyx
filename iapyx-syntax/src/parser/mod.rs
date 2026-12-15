@@ -2635,7 +2635,7 @@ impl<'s> Parser<'s> {
                 self.eat(COLON);
                 self.case_body(generate);
                 self.complete(mark);
-            } else if self.at_expr_start() {
+            } else if self.at_expr_start() || (inside && self.at(LBRACKET)) {
                 let mark = self.start(CASE_ITEM);
                 loop {
                     if matches {
