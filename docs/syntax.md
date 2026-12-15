@@ -120,12 +120,18 @@ the file still parses.
   reference takes; the standard's text on macro bodies does not settle it,
   and the case is recorded here as an open disagreement.
 
-## Known gap in the evidence
+## Evidence from the suite
 
-The conformance test treats any non-zero `iverilog` exit as a rejection, so
-a file that is valid syntax but does not elaborate is never required to
-parse. Productions that appear only in such files are not covered by the
-test; the forms above were found by probing, not by the suite.
+The conformance test requires every file that Icarus Verilog parses with
+`-g2005`, not only the ones it accepts: the oracle's exit status counts the
+errors of every stage alike, so the test reads the stage from stderr, and a
+file the oracle refuses at elaboration only, for an unknown module type,
+must parse. Ten such files are SystemVerilog that the oracle reads as
+Verilog-2005, and the test lists them. At the pinned revision the suite
+holds no module instance array, `pulsestyle_*`, `showcancelled` or polarity
+operator of an edge-sensitive path outside the directories the test
+excludes, so those forms above are covered by `tests/syntax.rs` alone: they
+were found by probing, not by the suite.
 
 ## Growing into SystemVerilog
 
