@@ -89,6 +89,33 @@ class EnsureTest(OracleTestCase):
         self.assertIn(
             "reports iverilog version 99.0; pins.toml pins 100.0", result.stderr
         )
+        self.assertFalse((self.home / "iverilog-100.0").exists())
+        self.assertEqual(
+            sorted(p.name for p in self.home.iterdir() if p.name.startswith(".")), []
+        )
+        self.assertEqual(list(self.home.rglob(".iapyx-pin")), [])
+
+    def test_keeps_the_previous_install_when_a_rebuild_reports_another_version(self):
+        self.assertEqual(self.oracle("ensure", IVERILOG).returncode, OK)
+        prefix = self.home / "iverilog-99.0"
+        before = {
+            p.relative_to(prefix): p.read_bytes()
+            for p in prefix.rglob("*")
+            if p.is_file()
+        }
+        other = fake_archive(self.tmp / "other", "other", "98.0", "99.1", FAKE_OUTPUT)
+        fake_pins(self.pins, other)
+        result = self.oracle("ensure", IVERILOG)
+        self.assertEqual(result.returncode, MISMATCH)
+        self.assertIn(
+            "reports iverilog version 98.0; pins.toml pins 99.0", result.stderr
+        )
+        after = {
+            p.relative_to(prefix): p.read_bytes()
+            for p in prefix.rglob("*")
+            if p.is_file()
+        }
+        self.assertEqual(after, before)
 
     def test_fails_when_the_download_does_not_match_the_digest(self):
         pins = fake_pins(self.pins, self.archive)
