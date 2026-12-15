@@ -473,7 +473,8 @@ mostly Python and start-up, which is the reference's cost and not iapyx's.
   readings and a few counters; each entry into Python also a wrapper call and
   two calls into the profiler's library. A bench run with the profiler
   installed but inactive, so counted and not timed in Python, ran
-  faster than the profiled run by 16% of the profiled wall on the bench with
+  faster than the profiled run by 14% of the profiled wall (the profiled run
+  is 16% longer than the inactive one) on the bench with
   the cheapest entries (`eth-axis-tx` under Icarus Verilog: 15.3 s inactive
   against 17.8 s profiled, three samples each, interleaved) and by a
   difference within the run-to-run noise on a bench with 21 µs entries
