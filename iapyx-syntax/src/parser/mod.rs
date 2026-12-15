@@ -357,7 +357,7 @@ impl<'s> Parser<'s> {
             KW_endinterface | KW_endpackage | KW_interface | KW_package | KW_always_comb
             | KW_always_ff | KW_always_latch | KW_final | KW_typedef | KW_import | KW_export
             | KW_timeunit | KW_timeprecision | KW_nettype | KW_bind | KW_let | KW_modport
-            | KW_var | KW_const | KW_struct | KW_union | KW_enum | KW_void => true,
+            | KW_var | KW_const | KW_struct | KW_union | KW_enum | KW_void | KW_type => true,
             kind if kind.is_unsupported_item() || kind.is_lifetime() => true,
             kind => kind.is_net_type() || kind.is_gate_type() || kind.is_data_type_keyword(),
         }

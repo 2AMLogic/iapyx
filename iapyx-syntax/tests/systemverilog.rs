@@ -830,6 +830,30 @@ fn a_package_export_names_a_wildcard_or_items() {
 }
 
 #[test]
+fn an_empty_named_argument_and_type_expr_as_an_item_type() {
+    // `. identifier ( [ expression ] )`: the expression is optional (§A.8.1).
+    for source in [
+        "module top;\n  function int f(int a = 1, int b = 2);\n    return a + b;\n  endfunction\n  int r;\n  initial r = f(.a(3), .b());\nendmodule\n",
+        "module top;\n  task t(int a = 1); endtask\n  initial t(.a());\nendmodule\n",
+    ] {
+        ok(source);
+    }
+    // An unclosed named argument is still reported.
+    assert!(!parse_systemverilog("module top; initial t(.a(; endmodule\n").is_ok());
+    // `type ( expression )` is a data type at item level (§A.2.2.1).
+    for source in [
+        "module top;\n  logic [7:0] a;\n  type(a) b;\nendmodule\n",
+        "module top;\n  type(bit [7:0]) b;\nendmodule\n",
+        "module top;\n  int x;\n  type(x) y;\n  assign y = 0;\nendmodule\n",
+        "package p;\n  logic [7:0] a;\n  type(a) b;\nendpackage\n",
+        "module top;\n  logic a;\n  initial begin type(a) b; b = 1; end\nendmodule\n",
+    ] {
+        ok(source);
+    }
+    assert!(!parse_systemverilog("module top; type(a b; endmodule\n").is_ok());
+}
+
+#[test]
 fn packages_interfaces_and_modports() {
     let parsed = ok(concat!(
         "package mypkg;\n",

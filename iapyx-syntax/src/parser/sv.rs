@@ -429,6 +429,7 @@ impl<'s> Parser<'s> {
         match self.kind() {
             kind if kind.is_data_type_keyword() => true,
             KW_struct | KW_union | KW_enum => true,
+            KW_type => self.nth(1) == LPAREN,
             IDENT | ESCAPED_IDENT => self.sv_at_type_name(),
             _ => false,
         }
@@ -1067,6 +1068,7 @@ impl<'s> Parser<'s> {
                 KW_var | KW_const | KW_static | KW_automatic | KW_struct | KW_union | KW_enum => {
                     self.sv_data_declaration(VAR_DECL)
                 }
+                KW_type if self.nth(1) == LPAREN => self.sv_data_declaration(VAR_DECL),
                 kind if kind.is_data_type_keyword() => self.var_decl(),
                 IDENT | ESCAPED_IDENT if self.sv_at_declaration() => self.sv_typed_decl(),
                 _ => {
@@ -1100,6 +1102,7 @@ impl<'s> Parser<'s> {
             KW_var | KW_const | KW_static | KW_automatic | KW_struct | KW_union | KW_enum => {
                 self.sv_data_declaration(VAR_DECL)
             }
+            KW_type if self.nth(1) == LPAREN => self.sv_data_declaration(VAR_DECL),
             kind if kind.is_data_type_keyword() => self.var_decl(),
             KW_always_comb | KW_always_ff | KW_always_latch => self.process(),
             KW_final => {
@@ -1666,7 +1669,15 @@ impl<'s> Parser<'s> {
         if self.at(DOT) && matches!(self.nth(1), IDENT | ESCAPED_IDENT) && self.nth(2) == LPAREN {
             self.bump();
             self.name();
-            self.paren_expr_node();
+            if self.nth(1) == RPAREN {
+                // `.name()`: the expression is optional (§A.8.1).
+                let mark = self.start(PAREN_EXPR);
+                self.bump();
+                self.bump();
+                self.complete(mark);
+            } else {
+                self.paren_expr_node();
+            }
             return true;
         }
         if self.kind().is_data_type_keyword() && matches!(self.nth(1), COMMA | RPAREN | LBRACKET) {
