@@ -1,0 +1,31 @@
+# cargo-deny checks: https://embarkstudios.github.io/cargo-deny/
+#
+# iapyx is MIT-licensed and written from scratch, so every dependency must be
+# permissively licensed and come from crates.io (CONTRIBUTING.md, "Everything
+# else"). CI runs `cargo deny check licenses sources` on every pull request;
+# run the same command locally from the repository root.
+
+[sources]
+# crates.io is the only source: no git dependency, no other registry.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[licenses]
+version = 2
+# A licence expression is matched to SPDX identifiers by name. Below this
+# confidence the check stops rather than guess.
+confidence-threshold = 0.8
+# The licences a dependency may carry: the list in CONTRIBUTING.md, and no
+# others. Admitting one is a pull request of its own that names the dependency
+# which needs it.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+]
