@@ -2,16 +2,25 @@
 //!
 //! A net with several drivers takes, on every bit, the value of the strongest
 //! driver: the strongest `0` side against the strongest `1` side, the higher
-//! strength wins, equal strengths give `x`, and no driver at all gives `z`.
-//! Supply strength is simply the top of the scale, so a supply driver beats
-//! every other driver and two supply drivers of opposite value give `x`.
+//! strength wins, equal strengths give `x`, and no driver at all gives `z`
+//! (§7.10.2, §7.10.3). Supply strength is simply the top of the scale, so a
+//! supply driver beats every other driver and two supply drivers of opposite
+//! value give `x`.
 //!
 //! A driver's value and strength are kept apart because a driver can pull
 //! with different strengths in the two directions (`(strong1, weak0)` in
 //! Verilog): its 0 side strength applies while it drives `0` or `x`, its 1
-//! side strength while it drives `1` or `x`, and `z` drives nothing. An `x`
-//! from a driver with two different strengths is what the standard calls an
-//! ambiguous strength (IEEE 1364-2005 §7.10.4).
+//! side while it drives `1` or `x`, and `z` drives nothing. An `x` from a
+//! driver with two different strengths is what the standard calls an
+//! ambiguous strength (§7.10.4): the driver is a `0` at its 0 side strength or
+//! a `1` at its 1 side strength, and the strength of the result is then a
+//! range of levels, not one. [`resolve`] tries both: the net takes a value
+//! only when every choice gives the same one, and otherwise it is `x`; the
+//! range is the weakest and the strongest level the choices resolve to. A
+//! `pull0` driver against `(strong1, weak0)` driving `x` therefore gives `x`
+//! (`56X` in the `%v` strength display), a `pull1` driver gives `1` at pull or
+//! strong (`651`), and a `strong1` driver gives `1` at strong (`St1`). The
+//! reading, with the clauses, is written out in this crate's README.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -142,66 +151,119 @@ pub struct Driver<'a> {
 pub struct Resolved {
     /// The value every reader of the net sees.
     pub value: Vec4,
-    /// Per bit, the strength of the winning 0 side; 0 when that side does not drive.
-    pub strength0: Vec<u8>,
-    /// Per bit, the strength of the winning 1 side; 0 when that side does not drive.
-    pub strength1: Vec<u8>,
+    /// Per bit, the weakest level the resolved value can have; 0 when the bit
+    /// is `z`, or can be.
+    pub strength_low: Vec<u8>,
+    /// Per bit, the strongest level the resolved value can have; 0 when the
+    /// bit is `z`.
+    pub strength_high: Vec<u8>,
 }
 
 /// Resolve the drivers of a net. The net is as wide as the widest driver; a
 /// narrower driver leaves the remaining bits undriven. No drivers gives `z`.
+///
+/// A bit is `1` when its strongest decided `1` driver outpulls every decided
+/// `0` driver and the 0 side of every `x`, `0` when its strongest decided `0`
+/// driver outpulls every decided `1` driver and the 1 side of every `x`, and
+/// `x` otherwise (IEEE 1364-2005 §7.10.3, §7.10.4). The two bounds of its
+/// strength are the weakest and the strongest level the drivers' possible
+/// values resolve to; they are equal unless an `x` driver has two different
+/// side strengths.
 #[must_use]
 pub fn resolve(drivers: &[Driver<'_>]) -> Resolved {
     let width = drivers.iter().map(|d| d.value.width()).max().unwrap_or(0);
     let lanes = crate::vec4::lanes_for(width);
+    // Per level, the bits pulled by a decided 0 or 1, by the 0 side or the 1
+    // side of an x, and by an x whose weaker side reaches that level.
     let mut pull0 = vec![vec![0u64; lanes]; 8];
     let mut pull1 = vec![vec![0u64; lanes]; 8];
+    let mut side0 = vec![vec![0u64; lanes]; 8];
+    let mut side1 = vec![vec![0u64; lanes]; 8];
+    let mut weaker = vec![vec![0u64; lanes]; 8];
     for driver in drivers {
         let (a, b) = driver.value.planes();
-        let (s0, s1) = (
-            driver.drive.strength0.level() as usize,
-            driver.drive.strength1.level() as usize,
-        );
+        let s0 = driver.drive.strength0.level() as usize;
+        let s1 = driver.drive.strength1.level() as usize;
         for lane in 0..driver.value.lanes() {
-            pull0[s0][lane] |= a[lane];
-            pull1[s1][lane] |= b[lane];
+            let x = a[lane] & b[lane];
+            pull0[s0][lane] |= a[lane] & !b[lane];
+            pull1[s1][lane] |= b[lane] & !a[lane];
+            side0[s0][lane] |= x;
+            side1[s1][lane] |= x;
+            weaker[s0.min(s1)][lane] |= x;
         }
     }
-    let mut zero_bits = vec![0u64; lanes];
-    let mut one_bits = vec![0u64; lanes];
-    let mut undecided = vec![u64::MAX; lanes];
-    let mut strength0 = vec![0u8; width as usize];
-    let mut strength1 = vec![0u8; width as usize];
+    // Scanning down from supply, `seen` holds the bits pulled at the current
+    // level or above and `top` the highest level reached, for each of the
+    // five pulls. A pull first seen at a level is beaten by a decided pull
+    // of the other value only when that one is above the level.
+    let mut seen = vec![vec![0u64; lanes]; 5];
+    let mut top = vec![vec![0u8; width as usize]; 5];
+    let mut one_over_0 = vec![0u64; lanes];
+    let mut one_over_side = vec![0u64; lanes];
+    let mut zero_over_1 = vec![0u64; lanes];
+    let mut zero_over_side = vec![0u64; lanes];
     for level in (1..=7u8).rev() {
-        let c0 = &pull0[level as usize];
-        let c1 = &pull1[level as usize];
+        let l = level as usize;
+        let level_pulls = [&pull0[l], &pull1[l], &side0[l], &side1[l], &weaker[l]];
         for lane in 0..lanes {
-            let open = undecided[lane];
-            let both = c0[lane] & c1[lane] & open;
-            let low = c0[lane] & !c1[lane] & open;
-            let high = c1[lane] & !c0[lane] & open;
-            zero_bits[lane] |= low | both;
-            one_bits[lane] |= high | both;
-            undecided[lane] &= !(c0[lane] | c1[lane]);
-            for (bits, side) in [(c0[lane] & open, 0), (c1[lane] & open, 1)] {
-                let mut rest = bits;
+            let mut fresh = [0u64; 5];
+            for k in 0..5 {
+                fresh[k] = level_pulls[k][lane] & !seen[k][lane];
+                seen[k][lane] |= fresh[k];
+                let mut rest = fresh[k];
                 while rest != 0 {
                     let bit = rest.trailing_zeros() as usize;
                     rest &= rest - 1;
-                    let index = 64 * lane + bit;
-                    if side == 0 {
-                        strength0[index] = level;
-                    } else {
-                        strength1[index] = level;
-                    }
+                    top[k][64 * lane + bit] = level;
                 }
             }
+            let above_0 = seen[0][lane] & !fresh[0];
+            let above_1 = seen[1][lane] & !fresh[1];
+            one_over_0[lane] |= fresh[0] & above_1;
+            one_over_side[lane] |= fresh[2] & above_1;
+            zero_over_1[lane] |= fresh[1] & above_0;
+            zero_over_side[lane] |= fresh[3] & above_0;
+        }
+    }
+    let mut one_bits = vec![0u64; lanes];
+    let mut zero_bits = vec![0u64; lanes];
+    for lane in 0..lanes {
+        let any0 = seen[0][lane];
+        let any1 = seen[1][lane];
+        let side_any0 = seen[2][lane];
+        let side_any1 = seen[3][lane];
+        let one = (one_over_0[lane] | !any0 & any1) & (one_over_side[lane] | !side_any0 & any1);
+        let zero = (zero_over_1[lane] | !any1 & any0) & (zero_over_side[lane] | !side_any1 & any0);
+        let undecided = (any0 | any1 | side_any0 | side_any1) & !(one | zero);
+        one_bits[lane] = one | undecided;
+        zero_bits[lane] = zero | undecided;
+    }
+    let mut strength_low = vec![0u8; width as usize];
+    let mut strength_high = vec![0u8; width as usize];
+    for lane in 0..lanes {
+        let mut rest = seen[0][lane] | seen[1][lane] | seen[2][lane] | seen[3][lane];
+        while rest != 0 {
+            let bit = rest.trailing_zeros() as usize;
+            rest &= rest - 1;
+            let i = 64 * lane + bit;
+            let (k0, k1, p, q, m) = (top[0][i], top[1][i], top[2][i], top[3][i], top[4][i]);
+            let on = 1u64 << bit;
+            let (low, high) = if one_bits[lane] & on != 0 && zero_bits[lane] & on == 0 {
+                (k1, k1.max(q))
+            } else if zero_bits[lane] & on != 0 && one_bits[lane] & on == 0 {
+                (k0, k0.max(p))
+            } else {
+                (k0.max(k1).max(m), k0.max(k1).max(p).max(q))
+            };
+            strength_low[i] = low;
+            strength_high[i] = high;
         }
     }
     Resolved {
         value: Vec4::from_planes(width, &zero_bits, &one_bits),
-        strength0,
-        strength1,
+        strength_low,
+        strength_high,
     }
 }
 
@@ -224,8 +286,17 @@ mod tests {
         for s in ["0", "1", "x", "z", "1x0z"] {
             assert_eq!(one(s, Drive::STRONG).value.to_string(), s);
         }
-        assert_eq!(one("0", Drive::SUPPLY0).strength0, vec![7]);
+        let supply0 = one("0", Drive::SUPPLY0);
+        assert_eq!(
+            (supply0.strength_low, supply0.strength_high),
+            (vec![7], vec![7])
+        );
         assert_eq!(one("1", Drive::SUPPLY0).value.to_string(), "z");
+        let z = one("z", Drive::SUPPLY0);
+        assert_eq!(
+            (z.strength_low.clone(), z.strength_high.clone()),
+            (vec![0], vec![0])
+        );
     }
 
     #[test]
@@ -276,8 +347,8 @@ mod tests {
             },
         ]);
         assert_eq!(r.value.to_string(), "0");
-        assert_eq!(r.strength0, vec![6]);
-        assert_eq!(r.strength1, vec![0]);
+        assert_eq!(r.strength_low, vec![6]);
+        assert_eq!(r.strength_high, vec![6]);
     }
 
     #[test]
@@ -294,6 +365,8 @@ mod tests {
             },
         ]);
         assert_eq!(tie.value.to_string(), "xx");
+        assert_eq!(tie.strength_low, vec![6, 6]);
+        assert_eq!(tie.strength_high, vec![6, 6]);
         let weak_b = resolve(&[
             Driver {
                 drive: Drive::STRONG,
@@ -316,20 +389,94 @@ mod tests {
             },
         ]);
         assert_eq!(supply_b.value.to_string(), "11");
-        assert_eq!(supply_b.strength1, vec![7, 6]);
-        let ambiguous = resolve(&[
-            Driver {
-                drive: Drive::new(Strength::Weak, Strength::Strong),
-                value: &Vec4::unknown(1),
-            },
-            Driver {
-                drive: Drive::new(Strength::Pull, Strength::Pull),
-                value: &Vec4::zero(1),
-            },
-        ]);
-        assert_eq!(ambiguous.value.to_string(), "1");
+        assert_eq!(supply_b.strength_high, vec![7, 6]);
         assert_eq!(resolve(&[]).value.to_string(), "");
         assert_eq!(Strength::from_level(8), None);
         assert_eq!(Strength::Supply.as_str(), "supply");
+    }
+
+    /// Values and ranges written out by hand and checked against Icarus
+    /// Verilog 13.0: `(strong1, weak0)` driving `x` is a `0` at weak or a `1`
+    /// at strong (IEEE 1364-2005 §7.10.4), so the net follows whichever the
+    /// other driver leaves open.
+    #[test]
+    fn ambiguous_strength_tries_both_sides() {
+        let (x, zero, one) = (Vec4::unknown(1), Vec4::zero(1), Vec4::ones(1));
+        let ambiguous = |drive: Drive, value: &Vec4| {
+            let r = resolve(&[
+                Driver {
+                    drive: Drive::new(Strength::Weak, Strength::Strong),
+                    value: &x,
+                },
+                Driver { drive, value },
+            ]);
+            (r.value.to_string(), r.strength_low[0], r.strength_high[0])
+        };
+        // pull0 outpulls the weak 0 side but not the strong 1 side: x, 56X
+        assert_eq!(
+            ambiguous(Drive::new(Strength::Pull, Strength::Pull), &zero),
+            ("x".to_string(), 5, 6)
+        );
+        // pull1 leaves only a 1, at pull or strong: 651
+        assert_eq!(
+            ambiguous(Drive::new(Strength::Pull, Strength::Pull), &one),
+            ("1".to_string(), 5, 6)
+        );
+        // weak0 ties the weak 0 side: x, 36X
+        assert_eq!(ambiguous(Drive::WEAK, &zero), ("x".to_string(), 3, 6));
+        // strong0 meets the strong 1 side: x at strong
+        assert_eq!(ambiguous(Drive::STRONG, &zero), ("x".to_string(), 6, 6));
+        // strong1 outpulls the weak 0 side: 1 at strong
+        assert_eq!(ambiguous(Drive::STRONG, &one), ("1".to_string(), 6, 6));
+        // Two ambiguous drivers whose weak sides can meet: x from weak to strong
+        let both = resolve(&[
+            Driver {
+                drive: Drive::new(Strength::Weak, Strength::Strong),
+                value: &x,
+            },
+            Driver {
+                drive: Drive::new(Strength::Strong, Strength::Weak),
+                value: &x,
+            },
+        ]);
+        assert_eq!(both.value.to_string(), "x");
+        assert_eq!((both.strength_low[0], both.strength_high[0]), (3, 6));
+        // An x on a highz side is the value or z: x from highz to the strength
+        let highz = resolve(&[Driver {
+            drive: Drive::new(Strength::Weak, Strength::HighZ),
+            value: &x,
+        }]);
+        assert_eq!(highz.value.to_string(), "x");
+        assert_eq!((highz.strength_low[0], highz.strength_high[0]), (0, 3));
+    }
+
+    /// Three drivers, written out by hand: a weak 0 from the first with the
+    /// third's pull 0 ties the second's pull 1, so the net can be `x` at pull
+    /// (IEEE 1364-2005 §7.10.3), whatever order the drivers come in. Icarus
+    /// Verilog 13.0 gives `1` for one source order of these drivers and `x`
+    /// for the other; see the crate README.
+    #[test]
+    fn three_ambiguous_drivers_do_not_depend_on_order() {
+        let (x, zero, one) = (Vec4::unknown(1), Vec4::zero(1), Vec4::ones(1));
+        let mut drivers = [
+            Driver {
+                drive: Drive::new(Strength::Weak, Strength::Supply),
+                value: &x,
+            },
+            Driver {
+                drive: Drive::PULL,
+                value: &one,
+            },
+            Driver {
+                drive: Drive::new(Strength::Pull, Strength::HighZ),
+                value: &zero,
+            },
+        ];
+        for _ in 0..3 {
+            let r = resolve(&drivers);
+            assert_eq!(r.value.to_string(), "x");
+            assert_eq!((r.strength_low[0], r.strength_high[0]), (5, 7));
+            drivers.rotate_left(1);
+        }
     }
 }
