@@ -9,6 +9,7 @@ build and run the same pair.
 | [`pins.toml`](pins.toml) | The one file the versions live in: `version`, `url` and `sha256` per tool |
 | [`oracle`](oracle) | The one script that builds, caches and verifies them |
 | [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
+| [`pin.rs`](pin.rs) | The check that a simulator on `PATH` reports its pinned version, which the value library's and the preprocessor's differential tests each include with `#[path]` |
 | `iverilog`, `vvp`, `verilator` | Symlinks that run the pinned binaries through the script |
 | [`smoke/`](smoke) | A counter design both references run in CI, checked against `expected.txt` |
 | [`tests/`](tests) | Unit and end-to-end tests for the script; they need no network and no real simulator |
