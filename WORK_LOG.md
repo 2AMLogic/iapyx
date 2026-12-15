@@ -12,6 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-15
 
+- **PR #129**: fix(syntax): format a green tree iteratively so Debug cannot overflow
+- **PR #128**: fix(preproc): report a never-closed block comment in skipped text
+- **PR #124**: refactor: share the corpus fixtures between the bench and corpus tests
 - **PR #123**: feat(corpus): compare cocotb benches from a dump each reference writes
 - **PR #122**: test(cocotb-profile): check table delimiter rows against their headers
 - **PR #120**: test: pin the syntax conformance CI step and name it in both READMEs
@@ -22,6 +25,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 - **PR #115**: refactor: share one pinned-download helper across the fetching tools
 - **PR #113**: fix: install the VPI tracer by rename so uv's cache stays intact
 - **PR #110**: test: run the syntax conformance test in CI and assert its buckets
+- **Issue #98** (closed): iapyx-syntax: Debug of a deep GreenNode overflows the stack
+- **Issue #121** (closed): preproc: an unterminated block comment in skipped conditional text is silent and drops the text it swallows
+- **Issue #111** (closed): Share test fixture builders between tools/bench and tools/corpus tests
 - **Issue #10** (closed): [Epic #7] Result comparator: waveforms, output text and exit status
 - **Issue #118** (closed): Test that the profiler's generated markdown tables are well-formed, not just equal to the data
 - **Issue #114** (closed): Record and pin the syntax conformance step added to the pinned-oracles job
