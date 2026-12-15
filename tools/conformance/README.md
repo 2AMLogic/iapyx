@@ -61,6 +61,10 @@ Every option below applies to `list` and `run` alike.
 | `--match REGEX` | Tests whose name matches. |
 | `--shard I/N` | The I-th of N equal parts of the selection, in path order, so a long run spreads over jobs. |
 
+A test with no `:type:` line is treated as `parsing` and `elaboration`, so
+it is not in the default `simulation` selection; `--type all`, `--type
+parsing` or `--type elaboration` selects it.
+
 Tests that need a library the suite archive does not carry are not run; the
 selection line on stderr says how many and which library. At the pinned
 revision that is the UVM library, which the suite keeps in a submodule: those
@@ -163,8 +167,8 @@ revision, so a committed baseline diffs cleanly.
 
 [`baselines/iverilog.json`](baselines/iverilog.json) and
 [`baselines/verilator.json`](baselines/verilator.json) are the summaries of
-the default selection against each pinned reference, produced from the
-repository root with:
+the default `simulation` selection (`selection.types` is `["simulation"]` in
+each) against each pinned reference, produced from the repository root with:
 
 ```sh
 tools/conformance/conformance run --simulator iverilog --summary tools/conformance/baselines/iverilog.json
@@ -175,6 +179,24 @@ tools/conformance/conformance summarize tools/conformance/baselines/iverilog.jso
 Each records the suite revision, the simulator's version text, the command
 and the day it ran. `tests/test_baselines.py` fails when a baseline names
 another revision than `suite.toml`, so moving the pin regenerates both.
+
+### The preprocessor's tests
+
+The tests tagged `preprocessing` need no simulation: one passes when the
+simulator accepts it and, for a test that `:should_fail_because:` declares
+illegal, when it rejects it. `iapyx-preproc` runs that selection with its
+preprocessed text written to a file, never to stdout, where the runner would
+read the `:assert:` strings of the source as assertions:
+
+```sh
+cargo build -p iapyx-preproc
+tools/conformance/conformance run --type preprocessing --name iapyx-preproc --strict \
+    --run "target/debug/iapyx-preproc -o {work}/pp.v -I{include} -D{defines} {file}"
+```
+
+At the pinned revision all 100 pass; the `pinned-oracles` CI job runs this
+after fetching the suite. The same selection through `iverilog -E` and
+`verilator -E` passes 98 and 96.
 
 ## Moving the pin
 

@@ -5,10 +5,10 @@ four-state, event-accurate, compiled, and built to run a whole regression
 as one job. Named for the brother of Icarus who kept flying.
 
 **Status: nothing simulates yet.** This repository holds the plan, the
-rules, the first kernel building block, `iapyx-value` (the four-state value
-layer), and the first front-end stage, `iapyx-syntax` (the Verilog-2005 lexer
-and parser with a lossless syntax tree). No performance claim is made until
-one is measured and committed with its method.
+rules, the kernel's four-state value layer (`iapyx-value`), the preprocessor
+(`iapyx-preproc`) and the first parsing stage, `iapyx-syntax` (the
+Verilog-2005 lexer and parser with a lossless syntax tree). No performance
+claim is made until one is measured and committed with its method.
 
 ## Why another simulator
 

@@ -1,0 +1,36 @@
+name: fuzz
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  preproc:
+    name: fuzz iapyx-preproc (${{ matrix.runner }}, ${{ matrix.seed }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        seed: ["1", "2", "3"]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain
+      - name: Fuzz the preprocessor for one minute
+        run: cargo run --release -p preproc-fuzz -- --seconds 60 --seed ${{ matrix.seed }}
+      - name: Keep any input that failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: preproc-fuzz-crash-${{ matrix.runner }}-${{ matrix.seed }}
+          path: preproc-fuzz-crash-*.v

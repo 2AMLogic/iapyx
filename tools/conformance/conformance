@@ -40,7 +40,9 @@ TESTS = "tests"
 THIRD_PARTY = "third_party"
 PIN_KEYS = ("revision", "url", "sha256", "licence")
 STAGES = ("simulation", "elaboration", "parsing", "preprocessing")
-DEFAULT_TYPE = ("parsing", "elaboration")
+# The stages of a test with no `:type:` line; not the default of a run, which
+# `selection` sets to `simulation` when `--type` names none.
+UNTYPED_TEST_STAGES = ("parsing", "elaboration")
 OUTCOMES = ("pass", "fail", "unsupported", "timeout")
 PLACEHOLDERS = ("sources", "file", "include", "defines", "tool_flags", "top", "name", "work")
 TEST_FIELDS = (
@@ -357,7 +359,7 @@ def make_test(suite, path, libraries, default_timeout=DEFAULT_TIMEOUT):
         "tags": tags,
         "clause": clause,
         "chapter": chapter,
-        "type": meta.get("type", "").split() or list(DEFAULT_TYPE),
+        "type": meta.get("type", "").split() or list(UNTYPED_TEST_STAGES),
         "expected": "fail" if "should_fail_because" in meta else "pass",
         "should_fail_because": meta.get("should_fail_because"),
         "timeout": timeout,
