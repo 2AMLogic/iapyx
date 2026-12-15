@@ -602,14 +602,19 @@ pub enum SyntaxKind {
     SPECPARAM_DECL,
     /// `specparam name = value`.
     SPECPARAM_ASSIGN,
+    /// The `( reject , error )` of a `PATHPULSE$` specparam (A.2.4
+    /// `pulse_control_specparam`).
+    PULSE_CONTROL,
     /// `path_description = path_delay_value ;` (§13.3, §13.4).
     PATH_DECL,
     /// `pulsestyle_onevent outputs ;` and the three like it (§A.7.1).
     PULSE_DECL,
     /// `(a => b)`, `(a *> b)`, `(posedge a => b)` and `a +> b`.
     PATH_DESC,
-    /// The two ends of a path and its polarity.
+    /// The `posedge` or `negedge` of a path.
     PATH_EDGE,
+    /// One end of a path: a name with an optional select.
+    PATH_TERMINAL,
     /// `[min:typ:max]` of a path delay.
     PATH_DELAY_VALUE,
     /// `if (expr) path_description = ...` (§13.3.3, §13.3.4).

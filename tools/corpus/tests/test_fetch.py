@@ -36,6 +36,16 @@ class Fetch(CorpusCase):
         self.assertFalse(self.design_home().exists())
         self.assertEqual(list((self.home / "dist").iterdir()), [])
 
+    def test_a_hash_mismatch_leaves_no_final_file_and_exits_with_fetch(self):
+        path = self.fetched(design(sha256="f" * 64))
+        result = self.corpus("fetch", "--manifest", str(path))
+        self.assertEqual(result.returncode, 4)
+        self.assertIn("manifest.toml says " + "f" * 64, result.stderr)
+        self.assertEqual(list((self.home / "dist").iterdir()), [])
+        self.assertFalse(self.design_home().exists())
+        fixed = self.fetched()
+        self.assertEqual(self.corpus("fetch", "--manifest", str(fixed)).returncode, 0)
+
     def test_a_member_escaping_the_archive_is_refused(self):
         path, digest = archive(self.tmp / "dist", {"../escape.v": "module e;\n"})
         entry = design(url=path.as_uri(), sha256=digest, paths=["../escape.v"])

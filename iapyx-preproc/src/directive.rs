@@ -115,7 +115,7 @@ fn log10(magnitude: &str) -> i32 {
 fn timescale(cursor: &mut Cursor) -> Result<Option<String>, String> {
     let (unit_mag, unit) = time_unit(cursor)?;
     cursor.skip_blank();
-    if !cursor.eat(b'/') {
+    if cursor.at_line_end() || !cursor.eat(b'/') {
         return Err("expected `/` between the unit and the precision".into());
     }
     let (precision_mag, precision) = time_unit(cursor)?;
@@ -296,6 +296,8 @@ mod tests {
     fn timescales_need_a_finer_precision_and_powers_of_ten() {
         assert_eq!(check("timescale", " 1 ns / 1 ps"), Ok(None));
         assert_eq!(check("timescale", " 10 us / 100 ns /* x */"), Ok(None));
+        assert_eq!(check("timescale", " 10 us / 100 ns /* a\nb */ x"), Ok(None));
+        assert!(check("timescale", " 10 us /* a\nb */ / 100 ns").is_err());
         assert!(check("timescale", " 9 ns / 1 ps").is_err());
         assert!(check("timescale", " 1 ns / 10 ns").is_err());
         assert!(check("timescale", " 1 ns / 100 ns").is_err());
@@ -308,6 +310,8 @@ mod tests {
     fn the_directives_without_arguments_take_none() {
         assert_eq!(check("celldefine", ""), Ok(None));
         assert_eq!(check("celldefine", " // comment\n"), Ok(None));
+        assert_eq!(check("celldefine", " /* a\nb */ module m;"), Ok(None));
+        assert!(check("celldefine", " /* x */ pull0").is_err());
         assert!(check("nounconnected_drive", " pull0").is_err());
         assert!(check("unconnected_drive", " pull2").is_err());
         assert_eq!(check("unconnected_drive", " pull1"), Ok(None));

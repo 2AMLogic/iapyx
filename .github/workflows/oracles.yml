@@ -40,6 +40,9 @@ jobs:
       - name: Set the build parallelism to the runner's core count
         run: echo "IAPYX_ORACLE_JOBS=$(nproc)" >> "$GITHUB_ENV"
 
+      - name: Test the pinned-archive helper the fetching tools share
+        run: python3 -m unittest discover -s tools/tests -v
+
       - name: Test the oracle script
         run: python3 -m unittest discover -s tools/oracle/tests -v
 
@@ -70,18 +73,18 @@ jobs:
         env:
           IAPYX_REQUIRE_ORACLES: "1"
 
+      - name: Test the conformance runner
+        run: python3 -m unittest discover -s tools/conformance/tests -v
+
       - name: Fetch the pinned conformance suite
         run: |
           tools/conformance/conformance pin
           tools/conformance/conformance fetch
 
-      - name: Run the parser's conformance tests against the pinned references
+      - name: Run the syntax parser's conformance test against the pinned suite
         run: cargo test -p iapyx-syntax --test conformance -- --nocapture --test-threads=1
         env:
           IAPYX_REQUIRE_ORACLES: "1"
-
-      - name: Test the conformance runner
-        run: python3 -m unittest discover -s tools/conformance/tests -v
 
       - name: Run one chapter of the suite through both references
         run: |

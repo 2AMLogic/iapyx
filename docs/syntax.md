@@ -143,6 +143,25 @@ the file still parses.
   `+:` and `-:` are tokens of the language (A.8.3), so maximal munch makes
   the spaced `+ :` unlexable as written. Icarus Verilog 13.0 accepts `+:`
   and rejects `+ :` ("Invalid simple path"); this parser does the same.
+- The parenthesised output side of an edge-sensitive path is a list, as
+  `full_edge_sensitive_path_description` spells it: `(posedge a *> (c, d +:
+  b)) = (1, 2);` has the outputs `c` and `d`, the polarity `+` and the
+  data source `b`, which `PathDesc::outputs`,
+  `PathDesc::data_source_polarity` and `PathDesc::data_source` give. The
+  list needs its data source: Icarus Verilog 13.0 rejects `(a *> (c, d))`
+  ("Invalid simple path") and so does this parser, in one diagnostic,
+  where Verilator 5.054 takes it. Both references take the list in the `=>`
+  spelling and without an edge as well, and so does this parser.
+- `specparam PATHPULSE$ = ( reject , error )` is a
+  `pulse_control_specparam` (A.2.4): a `specparam` whose simple name
+  begins `PATHPULSE$` and whose value stands in parentheses takes one or
+  two limits, `PulseControl::reject_limit` and `PulseControl::error_limit`;
+  `PATHPULSE$ = 1` is an ordinary specparam, as the grammar reads it. A
+  limit is a `constant_mintypmax_expression`, and here the references
+  disagree: Icarus Verilog 13.0 reports a syntax error for
+  `PATHPULSE$ = (1:2:3, 4:5:6);` and Verilator 5.054 accepts it. This
+  parser accepts it, as the standard does, and records the disagreement
+  here.
 - A block comment on a compiler-directive line ends the directive's
   arguments for `` `timescale ``, `` `include ``, `` `ifdef `` and the rest
   (§19.3.1). The comment is its own trivia token, so it may span lines, an

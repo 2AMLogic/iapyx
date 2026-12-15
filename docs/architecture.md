@@ -22,6 +22,7 @@ workspace member as `Cargo.toml` names it.
 |---|---|---|---|
 | `iapyx` | driver | built | The published crate. Today it holds a placeholder and no functionality. A stage that has no crate of its own yet starts here. |
 | `tools/preproc-fuzz` | tool | built | The fuzz target of `iapyx-preproc`: random directive soup preprocessed for a bounded time in CI, with the source map checked on every input. It takes no part in a run. |
+| `tools/result-compare` | tool | built | Compares two simulation runs: value change dumps signal by signal at each time with four-state values, `$display` output as text under a normalisation list, and exit status and `$finish` time ([README](../tools/result-compare/README.md), [rules](comparison.md)). It takes no part in a run. |
 | `tools/timing-census` | tool | built | Counts the gate-level timing and SDF constructs in pinned cell libraries; the census behind [`gate-level.md`](gate-level.md). It takes no part in a run. |
 | `iapyx-preproc` | preprocessing | built | Compiler directives resolved: macros, includes, conditionals and `line`, with a source map back to the original text ([README](../iapyx-preproc/README.md)). |
 | `iapyx-syntax` | parsing | built | A hand-written lexer and parser for IEEE 1364-2005 and the synthesizable half of IEEE 1800 producing a lossless syntax tree, a typed view over it, and one diagnostic per bad construct with its line and column. See [syntax.md](syntax.md) and [grammar-coverage.md](grammar-coverage.md). |

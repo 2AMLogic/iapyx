@@ -11,6 +11,7 @@ so a feature lands against a known pass rate per clause.
 | Path | What it is |
 |---|---|
 | [`conformance`](conformance) | The one script: fetch, select, run, summarise |
+| [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
 | [`suite.toml`](suite.toml) | The one file the suite's revision lives in: `revision`, `url`, `sha256` and `licence` |
 | [`baselines/`](baselines) | A summary per reference simulator, produced by the commands below |
 | `tests/` | Unit and end-to-end tests for the script; they need no network and no real simulator |
@@ -160,7 +161,7 @@ revision, so a committed baseline diffs cleanly.
 | 1 | `--strict` and a test did not pass |
 | 2 | Usage error: an unknown stage, simulator, placeholder or shard |
 | 3 | The pin file is missing or malformed (the message names the line) |
-| 4 | The archive could not be downloaded or its SHA-256 differs |
+| 4 | The archive could not be downloaded, its SHA-256 differs, or one of its members is unsafe to unpack |
 | 5 | The simulator cannot be run |
 
 ## Baselines
@@ -215,9 +216,16 @@ digest is still checked before anything is unpacked.
 
 [`.github/workflows/oracles.yml`](../../.github/workflows/oracles.yml) runs
 on every pull request and on `main`. After building the references it runs
-the tests above, fetches the pinned suite and runs one small chapter through
-both references with `--strict`, so a change to the runner, a pin or a
-reference that breaks the path from fetch to classification fails there.
+the tests above, fetches the pinned suite, runs the syntax parser's
+conformance test and then runs one small chapter through both references
+with `--strict`, so a change to the runner, a pin or a reference that breaks
+the path from fetch to classification fails there. The conformance test is
+the step `Run the syntax parser's conformance test against the pinned suite`:
+`cargo test -p iapyx-syntax --test conformance -- --nocapture` with
+`IAPYX_REQUIRE_ORACLES=1`, so a missing `iverilog` or an unfetched suite
+fails the test instead of skipping it. `WorkflowTest` in
+[`tests/test_baselines.py`](tests/test_baselines.py) fails when that step
+leaves the workflow or loses the variable.
 
 ## Licence boundary
 

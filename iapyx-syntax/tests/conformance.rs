@@ -94,6 +94,19 @@ const MISREAD: [(&str, &str); 10] = [
     ),
 ];
 
+/// The sizes of the three buckets at the pinned revision of the suite
+/// (`tools/conformance/suite.toml`) and of the oracle
+/// (`tools/oracle/pins.toml`): the files accepted, the files refused for
+/// syntax and the files parsed and refused at elaboration. The pins fix
+/// both, so the sizes are fixed too, and the test asserts them: a moved
+/// pin that changes the set the oracle accepts, or the wording of a
+/// diagnostic the stage is read from, moves files between the buckets and
+/// would otherwise show only as a smaller required set that still passes.
+/// `README.md` records the same numbers.
+const ACCEPTED: usize = 187;
+const REFUSED_FOR_SYNTAX: usize = 753;
+const REFUSED_AT_ELABORATION: usize = 76;
+
 /// What Icarus Verilog does with a file in its Verilog-2005 mode.
 enum Outcome {
     /// Accepted.
@@ -243,6 +256,11 @@ fn every_verilog_2005_test_of_the_suite_parses() {
         parsed.len(),
         syntax.len(),
         elaborated.len()
+    );
+    assert_eq!(
+        (parsed.len(), syntax.len(), elaborated.len()),
+        (ACCEPTED, REFUSED_FOR_SYNTAX, REFUSED_AT_ELABORATION),
+        "the sizes of the buckets (accepted, refused for syntax, refused at elaboration) are not the recorded ones: a moved pin changed the set the oracle accepts, or the wording of a diagnostic the stage is read from. Check what moved, then re-record the sizes here and in README.md"
     );
     // Every entry of MISREAD still holds: the oracle still reads the file
     // as Verilog-2005 and reports the line that shows the misreading, and

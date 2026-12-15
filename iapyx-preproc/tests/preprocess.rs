@@ -473,6 +473,217 @@ fn directives_for_later_stages_pass_through_unchanged_and_are_checked() {
 }
 
 #[test]
+fn a_block_comment_that_runs_past_the_line_ends_a_directive_at_its_first_line_break() {
+    let memory = Memory::default();
+    let out = memory.one("`timescale 1ns/1ps /* a\nb */ module m; endmodule\n");
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(out.text, "`timescale 1ns/1ps \n module m; endmodule\n");
+    assert!(out.map.check().is_ok());
+    let module = out.text.find("module").unwrap();
+    assert_eq!(out.map.position(module).unwrap().to_string(), "top.v:2:6");
+
+    let out = sources(
+        &[
+            (
+                "top.v",
+                concat!(
+                    "`include \"inc.vh\" /* a\n",
+                    "b */ module m; wire w = `INC; endmodule\n",
+                ),
+            ),
+            ("inc.vh", "`define INC 7\n"),
+        ],
+        Options::default(),
+        &["top.v"],
+    );
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(squeezed(&out.text), "module m; wire w = 7; endmodule");
+
+    let out =
+        memory.one("`define FOO\n`ifdef FOO /* a\nb */ wire y;\n`endif\nmodule m; endmodule\n");
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let lines: Vec<&str> = out.text.lines().collect();
+    assert_eq!(lines.len(), 5, "{:?}", lines);
+    assert_eq!(lines[2], " wire y;", "{:?}", lines);
+    assert_eq!(lines[4], "module m; endmodule", "{:?}", lines);
+
+    let out = memory.one("`define FOO 1\n`ifdef NOPE\n`elsif FOO /* a\nb */ && 1\nwire y;\n`endif\nmodule m; endmodule\n");
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(squeezed(&out.text), "&& 1\nwire y;\nmodule m; endmodule");
+
+    let out = memory.one("`celldefine /* a\nb */ module m; endmodule\n");
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(out.text, "`celldefine \n module m; endmodule\n");
+}
+
+#[test]
+fn a_block_comment_before_a_directive_argument_ends_the_directive_without_it() {
+    let memory = Memory::default();
+    for (text, message, after) in [
+        (
+            "`timescale /* a\nb */ 1ns/1ps\nmodule m; endmodule\n",
+            "malformed `timescale` directive: expected 1, 10 or 100",
+            "1ns/1ps",
+        ),
+        (
+            "`timescale 1ns /* a\nb */ / 1ps\nmodule m; endmodule\n",
+            "malformed `timescale` directive: expected `/` between the unit and the precision",
+            "/ 1ps",
+        ),
+        (
+            "`default_nettype /* a\nb */ wire\nmodule m; endmodule\n",
+            "malformed `default_nettype` directive: expected a net type",
+            "wire",
+        ),
+        (
+            "`ifdef /* a\nb */ NOPE\n`endif\nmodule m; endmodule\n",
+            "`ifdef` needs a macro name",
+            "NOPE",
+        ),
+        (
+            "`ifndef /* a\nb */ NOPE\n`endif\nmodule m; endmodule\n",
+            "`ifndef` needs a macro name",
+            "NOPE",
+        ),
+        (
+            "`undef /* a\nb */ FOO\nmodule m; endmodule\n",
+            "`undef` needs a macro name",
+            "FOO",
+        ),
+        (
+            "`include /* a\nb */ \"inc.vh\"\nmodule m; endmodule\n",
+            "expected a file name in quotes after `include`",
+            "\"inc.vh\"",
+        ),
+        (
+            "`line 1 /* a\nb */ \"f\" 0\nmodule m; endmodule\n",
+            "`line` needs a file name in quotes",
+            "\"f\" 0",
+        ),
+    ] {
+        let out = memory.one(text);
+        let errors: Vec<String> = out
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            errors[0].starts_with("top.v:1:") && errors[0].contains(message),
+            "{text:?}: {errors:?}"
+        );
+        let lines: Vec<&str> = out.text.lines().collect();
+        assert_eq!(lines[1].trim(), after, "{text:?}: {lines:?}");
+        assert_eq!(
+            lines.last(),
+            Some(&"module m; endmodule"),
+            "{text:?}: {lines:?}"
+        );
+        assert!(out.map.check().is_ok(), "{text:?}");
+    }
+}
+
+#[test]
+fn a_block_comment_on_a_directive_line_that_never_closes_is_reported_where_it_starts() {
+    let memory = Memory::default();
+    for (text, at, output) in [
+        (
+            "`timescale 1ns/1ps /* note\nmodule m; endmodule\n",
+            "top.v:1:20",
+            "`timescale 1ns/1ps \n\n",
+        ),
+        (
+            "`celldefine /* note\nmodule m; endmodule\n",
+            "top.v:1:13",
+            "`celldefine \n\n",
+        ),
+        (
+            "`default_nettype /* note\nmodule m; endmodule\n",
+            "top.v:1:18",
+            "`default_nettype \n\n",
+        ),
+        (
+            "`ifdef FOO /* note\nmodule m; endmodule\n",
+            "top.v:1:12",
+            "\n\n",
+        ),
+        (
+            "`undef FOO /* note\nmodule m; endmodule\n",
+            "top.v:1:12",
+            "\n\n",
+        ),
+        (
+            "`include \"inc.vh\" /* note\nmodule m; endmodule\n",
+            "top.v:1:19",
+            "\n\n",
+        ),
+        (
+            "`line 1 \"f\" 0 /* note\nmodule m; endmodule\n",
+            "top.v:1:15",
+            "\n\n",
+        ),
+        (
+            "`define M 1 /* note\nmodule m; endmodule\n",
+            "top.v:1:13",
+            "\n\n",
+        ),
+        (
+            "`define M(a = 1 /* note\nmodule m; endmodule\n",
+            "top.v:1:17",
+            "\n\n",
+        ),
+        (
+            "`define /* note\nmodule m; endmodule\n",
+            "top.v:1:9",
+            "\n\n",
+        ),
+    ] {
+        let out = memory.one(text);
+        let rendered: Vec<String> = out.diagnostics.iter().map(ToString::to_string).collect();
+        assert!(
+            rendered.iter().any(|diagnostic| diagnostic
+                == &format!("{at}: error: a block comment that starts here is never closed")),
+            "{text:?}: {rendered:?}"
+        );
+        assert_eq!(out.text, output, "{text:?}: {:?} in {rendered:?}", out.text);
+        assert!(out.map.check().is_ok(), "{text:?}");
+    }
+
+    let out = memory.one("`define FOO\n`ifdef NOPE\n`elsif FOO /* note\nmodule m; endmodule\n");
+    assert!(
+        out.diagnostics.iter().any(|d| d.to_string()
+            == "top.v:3:12: error: a block comment that starts here is never closed"),
+        "{:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
+fn a_conditional_in_skipped_text_keeps_its_nesting_across_such_a_comment() {
+    let memory = Memory::default();
+    let out = memory.one(
+        "`ifdef NOPE\n`ifdef /* a\nb */ FEATURE\nwire x;\n`endif\n`endif\nmodule m; endmodule\n",
+    );
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let lines: Vec<&str> = out.text.lines().collect();
+    assert_eq!(lines.len(), 7, "{:?}", lines);
+    assert_eq!(lines[6], "module m; endmodule", "{:?}", lines);
+
+    let out =
+        memory.one("`ifdef NOPE\n`define X /* a\n`endif\nb */\n`endif\nmodule m; endmodule\n");
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    let lines: Vec<&str> = out.text.lines().collect();
+    assert_eq!(lines.len(), 6, "{:?}", lines);
+    assert_eq!(lines[5], "module m; endmodule", "{:?}", lines);
+    assert_eq!(out.macros, Vec::<String>::new());
+
+    assert!(memory
+        .errors("`ifdef NOPE\n`ifdef\n`endif\n`endif\nmodule m; endmodule\n")
+        .iter()
+        .any(|e| e.contains("`endif` without a matching")));
+}
+
+#[test]
 fn files_on_the_command_line_share_one_macro_table() {
     let out = sources(
         &[

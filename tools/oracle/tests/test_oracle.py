@@ -102,6 +102,20 @@ class EnsureTest(OracleTestCase):
         self.assertFalse((self.home / "iverilog-100.0").exists())
         self.assertEqual(sorted(p.name for p in (self.home / "dist").iterdir()), [])
 
+    def test_a_hash_mismatch_leaves_no_final_file_and_exits_with_fetch(self):
+        pins = fake_pins(self.pins, self.archive)
+        pins.write_text(
+            pins.read_text(encoding="utf-8").replace(self.archive["sha256"], "0" * 64),
+            encoding="utf-8",
+        )
+        result = self.oracle("ensure", IVERILOG)
+        self.assertEqual(result.returncode, FETCH)
+        self.assertIn(f"pins.toml says {'0' * 64}", result.stderr)
+        self.assertEqual(sorted(p.name for p in (self.home / "dist").iterdir()), [])
+        self.assertFalse((self.home / "iverilog-99.0").exists())
+        fake_pins(self.pins, self.archive)
+        self.assertEqual(self.oracle("ensure", IVERILOG).returncode, OK)
+
     def test_fails_when_the_download_cannot_be_fetched(self):
         missing = fake_archive(self.tmp / "src", "missing", "99.0", "99.1", FAKE_OUTPUT)
         fake_pins(self.pins, missing)

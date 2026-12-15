@@ -25,6 +25,25 @@ A directive may appear anywhere a token can, including inside a line, as
 line structure of the input, so a diagnostic on an untouched line still
 names the line the user wrote.
 
+A block comment on a directive's line that closes on that line is part of
+the line. One that runs past the line ends the directive at its first line
+break, as both references read it (IEEE 1364-2005 §19): the comment is still
+a comment up to its `*/`, and the text after that is source, on the line it
+was written on, so
+
+```verilog
+`timescale 1ns/1ps /* a
+b */ module m; endmodule
+```
+
+is a timescale followed by a module. A block comment that never closes on a
+directive's line is the error `a block comment that starts here is never
+closed`, where the comment starts. The text of a `` `define `` reads a block
+comment whole, whatever lines it spans, as Verilator does.
+In conditional text that is skipped, a comment that never closes on a
+nested directive's line is reported the same way; one in skipped plain text
+is not.
+
 Macros follow §19.3.1 and the `define` clause of IEEE 1800: a formal
 argument is substituted where it stands as a whole word, in ordinary text
 and in a `` `" `` macro string, never as part of a longer identifier, and
@@ -91,9 +110,11 @@ came from.
 ## Tests and the differential record
 
 `tests/preprocess.rs` runs every directive on in-memory sources and checks
-the map and the diagnostics. `tests/differential.rs` preprocesses fifteen
+the map and the diagnostics. `tests/differential.rs` preprocesses twenty-two
 programs this crate, `iverilog -E` and `verilator -E` all accept, and
-compares the token sequences. Run on 2026-12-15 against Icarus Verilog 13.0
+compares the token sequences; four more, each with a block comment on a
+directive line that never closes, both references refuse to compile, and
+this crate reports each one. Run on 2026-12-15 against Icarus Verilog 13.0
 (stable) and Verilator 5.054: every program matches both references except
 where recorded below.
 
@@ -130,9 +151,24 @@ Recorded disagreements with the references:
   `` `define M(a) \a[0] = 1; `` gives `` \z[0] = 1; ``.
 - Icarus Verilog warns on an undefined macro and expands it to nothing; this
   crate reports an error, as Verilator does when it compiles.
-- A block comment that runs over several lines inside a `define`: Icarus
-  Verilog ends the macro text at the comment's first line, Verilator and
-  this crate replace the whole comment with one space.
+- A block comment that runs over several lines inside a `define` (IEEE
+  1364-2005 §19.3.1 says a block comment is one space in macro text and not
+  whether one that spans lines ends the text): Icarus Verilog ends the macro
+  text at the comment's first line, Verilator and this crate replace the
+  whole comment with one space. Before the macro's name, Icarus Verilog
+  reports a malformed `define` where Verilator and this crate read the name
+  after the comment.
+- A block comment that runs over several lines before the argument of
+  `` `ifdef ``, `` `ifndef ``, `` `undef `` or `` `elsif ``: Icarus Verilog
+  and this crate end the directive at the comment's first line break and
+  report the missing argument, Verilator reads the argument after the
+  comment. After the first token of an `` `elsif `` expression all three end
+  the directive there.
+- A block comment on a directive line that never closes: Icarus Verilog ends
+  the text of a `define` there with a warning and elsewhere notices nothing
+  until a module is missing, Verilator and this crate report an error. For
+  such a program `iverilog -E` alone succeeds, so the differential test has
+  both references compile it instead.
 - Icarus Verilog does not read `` `` `` as a paste outside its own narrow
   cases (`` `W``_x `` becomes `` 8"" ``) and does not accept `` `include
   <file> ``; Verilator and this crate do.

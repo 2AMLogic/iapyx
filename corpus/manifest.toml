@@ -414,12 +414,12 @@ build_args = { icarus = ["-gspecify", "-ginterconnect"], verilator = ["-Wno-fata
 ci = true
 [design.icarus]
 status = "completes"
-build = 0.048
-run = { median = 1.485, min = 1.476, max = 1.494 }
+build = 0.05
+run = { median = 1.536, min = 1.528, max = 1.571 }
 [design.verilator]
 status = "completes"
-build = 3.618
-run = { median = 0.004, min = 0.003, max = 0.004 }
+build = 3.669
+run = { median = 0.004, min = 0.004, max = 0.004 }
 [[design]]
 name = "axil-ram"
 description = "AXI-Lite RAM"

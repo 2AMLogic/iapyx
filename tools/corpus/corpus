@@ -5,12 +5,15 @@ corpus/manifest.toml records every design: its source, the pinned revision,
 the SHA-256 of its archive, its licence, its size and how its testbench runs
 under the two reference simulators. `fetch` reproduces the corpus from a
 clean checkout into IAPYX_CORPUS_HOME and never writes into the repository,
-`run` runs a design under Icarus Verilog or Verilator, and `ci` runs the
-subset both references complete. See corpus/README.md.
+`run` runs a design under Icarus Verilog or Verilator, `ci` runs the
+subset both references complete, and `compare` compares the two references
+on a design with tools/result-compare. See corpus/README.md.
 """
 
 import argparse
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -18,12 +21,9 @@ import shutil
 import statistics
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 import tomllib
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -73,6 +73,19 @@ class CorpusError(Exception):
 
 def note(message):
     print(f"{PROGRAM}: {message}", file=sys.stderr)
+
+
+def pinned_module():
+    """tools/pinned.py, loaded as a module: the pinned-archive fetch and
+    extract every fetching tool shares."""
+    loader = importlib.machinery.SourceFileLoader("pinned", str(HERE.parent / "pinned.py"))
+    spec = importlib.util.spec_from_loader("pinned", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+PINNED = pinned_module()
 
 
 def load_manifest(text):
@@ -254,14 +267,6 @@ def design_digest(design):
     return digest.hexdigest()
 
 
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def select(data, names):
     designs = {design["name"]: design for design in data["design"]}
     if not names:
@@ -277,60 +282,25 @@ def select(data, names):
 
 
 def fetch_archive(dist, design):
-    dist.mkdir(parents=True, exist_ok=True)
-    target = dist / f"{design['sha256']}.tar.gz"
-    if target.is_file() and sha256_file(target) == design["sha256"]:
-        return target
-    note(f"downloading {design['url']}")
-    partial = target.with_name(target.name + ".part")
     try:
-        with urllib.request.urlopen(design["url"], timeout=60) as response, open(
-            partial, "wb"
-        ) as out:
-            shutil.copyfileobj(response, out)
-    except (urllib.error.URLError, OSError) as err:
-        raise CorpusError(EXIT_FETCH, f"cannot download {design['url']}: {err}") from err
-    digest = sha256_file(partial)
-    if digest != design["sha256"]:
-        partial.unlink()
-        raise CorpusError(
-            EXIT_FETCH,
-            f"{design['url']} has sha256 {digest}; manifest.toml says {design['sha256']}",
+        return PINNED.fetch(
+            dist,
+            design["url"],
+            design["sha256"],
+            note=note,
+            name=f"{design['sha256']}.tar.gz",
+            pin_file="manifest.toml",
         )
-    os.replace(partial, target)
-    return target
+    except PINNED.ArchiveError as err:
+        raise CorpusError(EXIT_FETCH, str(err)) from err
 
 
 def extract(archive, into, paths):
     """Extract the files under `paths` (relative to the archive's one root)."""
-    prefixes = [Path(p) for p in paths]
-    with tarfile.open(archive) as tar:
-        members = tar.getmembers()
-        roots = {Path(m.name).parts[0] for m in members}
-        if len(roots) != 1:
-            raise CorpusError(
-                EXIT_FETCH, f"{archive}: expected exactly one top-level directory"
-            )
-        wanted = []
-        relatives = []
-        for member in members:
-            parts = Path(member.name).parts[1:]
-            if not parts or member.isdir():
-                continue
-            if Path(member.name).is_absolute() or ".." in parts:
-                raise CorpusError(EXIT_FETCH, f"{archive}: unsafe member {member.name}")
-            relative = Path(*parts)
-            if any(relative == prefix or prefix in relative.parents for prefix in prefixes):
-                wanted.append(member)
-                relatives.append(relative)
-        for prefix in prefixes:
-            if not any(r == prefix or prefix in r.parents for r in relatives):
-                raise CorpusError(EXIT_FETCH, f"{archive}: no {prefix} under {next(iter(roots))}")
-        if hasattr(tarfile, "data_filter"):
-            tar.extractall(into, members=wanted, filter="data")
-        else:
-            tar.extractall(into, members=wanted)
-    return next(into.iterdir())
+    try:
+        return PINNED.extract(archive, into, paths)
+    except PINNED.ArchiveError as err:
+        raise CorpusError(EXIT_FETCH, str(err)) from err
 
 
 def fetch_design(home, design):
@@ -604,7 +574,9 @@ def run_verilog(design, path, sim, build, env, jobs, timeout, repeat):
     return {"build": build_seconds, "runs": runs, "code": code, "output": output}
 
 
-def run_cocotb(design, path, sim, build, env, jobs, timeout, repeat, python):
+def run_cocotb(
+    design, path, sim, build, env, jobs, timeout, repeat, python, dump=False, extra_env=None
+):
     recipe = {
         "sim": sim,
         "sources": [str(path / s) for s in design["sources"]],
@@ -619,7 +591,8 @@ def run_cocotb(design, path, sim, build, env, jobs, timeout, repeat, python):
         "repeat": repeat,
         "timeout": timeout,
         "jobs": jobs,
-        "extra_env": design.get("extra_env", {}),
+        "extra_env": {**design.get("extra_env", {}), **(extra_env or {})},
+        "dump": dump,
     }
     build.mkdir(parents=True, exist_ok=True)
     recipe_path = build / "recipe.json"
@@ -696,8 +669,218 @@ def cmd_run(args):
     return 0
 
 
+DUMP_WRAPPER = """\
+`timescale {timescale}
+module iapyx_top;
+  {top} tb_i();
+  initial begin
+    $dumpfile("{dump}");
+    $dumpvars(0, iapyx_top);
+  end
+endmodule
+"""
+TIMESCALE_PATTERN = re.compile(r"^\s*`timescale\s+([^\n]+)", re.M)
+
+
+def top_timescale(design, path):
+    """The `timescale` of the file declaring the top module, for the dump wrapper."""
+    for source in design["sources"]:
+        text = (path / source).read_text(encoding="utf-8", errors="replace")
+        names = {name for name in MODULE_PATTERN.findall(text)}
+        if design["top"] in names:
+            found = TIMESCALE_PATTERN.search(text)
+            return " ".join(found.group(1).split()) if found else "1ns/1ps"
+    return "1ns/1ps"
+
+
+def compare_command():
+    """The `result-compare` command: IAPYX_RESULT_COMPARE, the binary on the PATH, or cargo."""
+    chosen = os.environ.get("IAPYX_RESULT_COMPARE")
+    if chosen:
+        return [chosen]
+    found = shutil.which("result-compare")
+    if found:
+        return [found]
+    return ["cargo", "run", "--quiet", "-p", "result-compare", "--"]
+
+
+def run_with_dump(design, path, sim, build, env, jobs, timeout):
+    """A Verilog testbench under one reference, the dump wrapper as the root."""
+    build.mkdir(parents=True, exist_ok=True)
+    wrapper = build / "iapyx_top.v"
+    wrapper.write_text(
+        DUMP_WRAPPER.format(
+            timescale=top_timescale(design, path), top=design["top"], dump=build / "dump.vcd"
+        ),
+        encoding="utf-8",
+    )
+    sources = [str(path / s) for s in design["sources"]] + [str(wrapper)]
+    defines = [f"-D{d}" for d in design.get("defines", [])]
+    includes = [f"-I{path / i}" for i in design.get("includes", [])]
+    if sim == "icarus":
+        program = build / "iapyx_top.vvp"
+        cmd = [
+            "iverilog",
+            "-g2012",
+            "-o",
+            str(program),
+            "-s",
+            "iapyx_top",
+            *defines,
+            *includes,
+            *design.get("build_args", {}).get("icarus", []),
+            *sources,
+        ]
+        run_cmd = ["vvp", str(program)]
+    else:
+        cmd = [
+            "verilator",
+            "--binary",
+            "--timing",
+            "--trace",
+            "-Wno-fatal",
+            "-j",
+            str(jobs),
+            "--Mdir",
+            str(build),
+            "--top-module",
+            "iapyx_top",
+            *defines,
+            *includes,
+            *design.get("build_args", {}).get("verilator", []),
+            *sources,
+        ]
+        run_cmd = [str(build / "Viapyx_top")]
+    _, code, output = timed_run(cmd, path, env, timeout)
+    if code != 0:
+        return {"code": code, "output": output, "reason": "build"}
+    _, code, output = timed_run(run_cmd, path, env, timeout)
+    return {"code": code, "output": output, "reason": "run"}
+
+
+COMPARE_SEED = "0"
+COCOTB_SIM_LOG = "simulator.log"
+COCOTB_LOG_IGNORES = ("Running on ", "  **")
+
+
+def run_cocotb_with_dump(design, path, sim, build, env, jobs, timeout, python):
+    """A cocotb bench under one reference with a dump, both references on one seed."""
+    result = run_cocotb(
+        design,
+        path,
+        sim,
+        build,
+        env,
+        jobs,
+        timeout,
+        1,
+        python,
+        dump=True,
+        extra_env={"COCOTB_RANDOM_SEED": COMPARE_SEED},
+    )
+    log_path = build / COCOTB_SIM_LOG
+    log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+    if summarise(design, result)["status"] != "completes":
+        return {"code": result.get("code") or 1, "output": log, "reason": "bench"}
+    if not (build / "dump.vcd").is_file():
+        return {"code": 1, "output": log, "reason": "no dump"}
+    return {"code": 0, "output": log, "reason": "run"}
+
+
+def cmd_compare(args):
+    data = read_manifest(args)
+    home = corpus_home()
+    designs = select(data, args.designs)
+    if args.ci:
+        designs = [d for d in designs if d["ci"]]
+    python = None
+    if any(d["testbench"] == "cocotb" for d in designs):
+        python = cocotb_python(args)
+    env = simulator_environment(oracle_paths())
+    jobs = build_jobs()
+    compare = compare_command()
+    report = {}
+    for design in designs:
+        path = fetch_design(home, design)
+        build = home / "build" / design["name"] / "compare"
+        shutil.rmtree(build, ignore_errors=True)
+        if design["testbench"] == "verilog":
+            runs = {sim: run_with_dump(design, path, sim, build / sim, env, jobs, args.timeout) for sim in SIMS}
+        else:
+            runs = {
+                sim: run_cocotb_with_dump(
+                    design, path, sim, build / sim, env, jobs, args.timeout, python
+                )
+                for sim in SIMS
+            }
+        record = {}
+        for sim, run in runs.items():
+            (build / sim).mkdir(parents=True, exist_ok=True)
+            (build / sim / "output.log").write_text(run["output"], encoding="utf-8")
+            if run["code"] != 0:
+                record[sim] = {"status": "fails", "reason": f"{run['reason']} exit {run['code']}"}
+        if record:
+            report[design["name"]] = record
+            note(f"{design['name']}: not compared, a reference did not complete")
+            continue
+        cmd = [
+            *compare,
+            "--vcd",
+            str(build / "icarus" / "dump.vcd"),
+            str(build / "verilator" / "dump.vcd"),
+            "--log",
+            str(build / "icarus" / "output.log"),
+            str(build / "verilator" / "output.log"),
+            "--exit",
+            "0",
+            "0",
+            "--all",
+            "--json",
+        ]
+        if design["testbench"] == "cocotb":
+            for text in COCOTB_LOG_IGNORES:
+                cmd += ["--ignore-line", text]
+        if not args.strict:
+            cmd.append("--known-only")
+        if args.intersection:
+            cmd.append("--intersection")
+        _, code, output = timed_run(cmd, ROOT, env, args.timeout)
+        try:
+            found = json.loads(output)
+        except json.JSONDecodeError:
+            raise CorpusError(EXIT_ENVIRONMENT, f"`{' '.join(compare)}` printed no report:\n{output}")
+        record = {
+            "equal": found["equal"],
+            "divergences": found["divergences"],
+            "waveform": found.get("waveform"),
+            "lines": found.get("lines"),
+            "finish": found.get("finish"),
+        }
+        report[design["name"]] = record
+        shown = "equal" if found["equal"] else "; ".join(
+            f"{d['aspect']}: {d['message']}" for d in found["divergences"]
+        )
+        note(f"{design['name']}: {shown}")
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        for name, record in report.items():
+            if "equal" in record:
+                print(f"{name:<32} {'equal' if record['equal'] else 'differs'}")
+            else:
+                print(f"{name:<32} not compared")
+    if any("equal" not in record for record in report.values()):
+        raise CorpusError(EXIT_INCOMPLETE, "a reference did not complete on a design")
+    if any(not record["equal"] for record in report.values()):
+        raise CorpusError(EXIT_INCOMPLETE, "the references differ on a design")
+    return 0
+
+
 def cocotb_python(args):
     python = args.python or os.environ.get("IAPYX_CORPUS_PYTHON") or "python3"
+    found = shutil.which(python)
+    if found:
+        python = os.path.abspath(found)
     try:
         proc = subprocess.run(
             [python, "-c", "import cocotb, cocotb_tools.runner, sys; print(cocotb.__version__)"],
@@ -859,6 +1042,20 @@ def parse_args(argv):
         help="designs that must complete under both (default: 10)",
     )
     ci.set_defaults(func=cmd_ci)
+    compare = sub.add_parser(
+        "compare", parents=[run_common], help="compare the two references on the designs"
+    )
+    compare.add_argument(
+        "designs", nargs="*", metavar="DESIGN", help="the designs to compare (default: all)"
+    )
+    compare.add_argument("--ci", action="store_true", help="only the designs marked ci")
+    compare.add_argument(
+        "--strict", action="store_true", help="compare unknown values too (no --known-only)"
+    )
+    compare.add_argument(
+        "--intersection", action="store_true", help="compare only the signals both dumps declare"
+    )
+    compare.set_defaults(func=cmd_compare)
     sub.add_parser(
         "measure", parents=[run_common], help="run everything and print the report as JSON"
     ).set_defaults(func=cmd_measure)

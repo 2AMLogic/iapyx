@@ -93,7 +93,10 @@ tag, so the set is defined by the oracle: every test that Icarus Verilog
 accepts with `-g2005` is a Verilog-2005 test the references accept, and so
 is every test it parses and refuses later, at elaboration. The oracle's
 exit status counts the errors of every stage alike, so the test reads the
-stage from stderr.
+stage from stderr. It also asserts the three bucket sizes below: a moved
+pin that changes the set the oracle accepts, or the wording of a
+diagnostic the stage is read from, fails the test instead of silently
+shrinking the set required to parse.
 
 - Icarus Verilog 13.0 (stable) (v13_0), the version `tools/oracle/pins.toml`
   pins, read as `-g2005`.
@@ -199,5 +202,6 @@ is made for it beyond these numbers.
   against both references, and the round trip of every file of the suite
   in each language. A simulator missing from `PATH`, or a suite not
   fetched, is reported and skipped; `IAPYX_REQUIRE_ORACLES` makes either
-  fail instead. `IAPYX_CONFORMANCE_IVERILOG` and
-  `IAPYX_CONFORMANCE_VERILATOR` name the binaries.
+  fail instead, and the `pinned-oracles` CI job sets it.
+  `IAPYX_CONFORMANCE_IVERILOG` and `IAPYX_CONFORMANCE_VERILATOR` name the
+  binaries.
