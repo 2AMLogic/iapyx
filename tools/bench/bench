@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+"""The benchmark runner: the reference side of docs/benchmarks.md.
+
+tools/bench/benchmarks.toml names the benchmarks, their designs and the
+references that run them. For each design and reference this script compiles
+the bench from an empty directory, times the simulator's start-up on an empty
+design through the same recipe, then times the bench: once per sample for the
+single-run benchmarks, and as one process per test with every core busy for
+the regression. It reports the spans the protocol names (compile, start-up,
+simulate and end to end), the conditions of the run and whether the results
+agree between the references, as JSON or as rows for the results table. See
+tools/bench/README.md.
+"""
+
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+PROGRAM = "tools/bench/bench"
+BENCHMARKS = HERE / "benchmarks.toml"
+RECIPE = 1
+SIMS = ("icarus", "verilator")
+REGRESSION = "regression"
+NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]*")
+PASS_PATTERN = re.compile(r"^PASS seed=(\d+) .*checksum=([0-9a-f]+)\s*$", re.M)
+SEEDED_PATTERN = re.compile(r'\$value\$plusargs\("seed=%d"')
+SDF_ERROR = "SDF ERROR"
+COLUMNS = (
+    "Design",
+    "Stimulus",
+    "Hardware",
+    "Toolchain",
+    "Reference",
+    "Threads",
+    "Command",
+    "Timed span",
+    "Samples",
+    "Result",
+    "Date",
+)
+EMPTY = """`timescale 1ps/1ps
+module empty_tb;
+    initial begin
+        $display("done");
+        $finish;
+    end
+endmodule
+"""
+
+EXIT_INCOMPLETE = 1
+EXIT_USAGE = 2
+EXIT_MANIFEST = 3
+
+
+class BenchError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def note(message):
+    print(f"{PROGRAM}: {message}", file=sys.stderr)
+
+
+def read(path):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def corpus_module():
+    """tools/corpus/corpus, loaded as a module: its manifest reader, its
+    fetch and the recipe it compiles and runs a design with."""
+    loader = importlib.machinery.SourceFileLoader("corpus", str(ROOT / "tools" / "corpus" / "corpus"))
+    spec = importlib.util.spec_from_loader("corpus", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+CORPUS = corpus_module()
+
+
+def load_benchmarks(text, designs):
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as err:
+        raise BenchError(EXIT_MANIFEST, f"benchmarks.toml: {err}") from err
+    table = data.get("benchmark")
+    if not isinstance(table, list) or not table:
+        raise BenchError(EXIT_MANIFEST, "benchmarks.toml: no [[benchmark]] entries")
+    names = set()
+    for benchmark in table:
+        name = benchmark.get("name")
+        if not isinstance(name, str) or not NAME_PATTERN.fullmatch(name):
+            raise BenchError(EXIT_MANIFEST, f"[[benchmark]] name must match {NAME_PATTERN}")
+        if name in names:
+            raise BenchError(EXIT_MANIFEST, f"[[benchmark]] {name!r} is listed twice")
+        names.add(name)
+        where = f"[[benchmark]] {name!r}"
+        if not isinstance(benchmark.get("description"), str) or not benchmark["description"].strip():
+            raise BenchError(EXIT_MANIFEST, f"{where}: no description")
+        for key in ("designs", "sims"):
+            values = benchmark.get(key)
+            if not isinstance(values, list) or not values:
+                raise BenchError(EXIT_MANIFEST, f"{where}: {key} must be a non-empty list")
+        for design in benchmark["designs"]:
+            if design not in designs:
+                raise BenchError(EXIT_MANIFEST, f"{where}: {design} is not in corpus/manifest.toml")
+        for sim in benchmark["sims"]:
+            if sim not in SIMS:
+                raise BenchError(EXIT_MANIFEST, f"{where}: sims must be among {SIMS}")
+        unsupported = benchmark.get("unsupported", {})
+        if (
+            not isinstance(unsupported, dict)
+            or set(unsupported) - set(SIMS)
+            or set(unsupported) & set(benchmark["sims"])
+        ):
+            raise BenchError(
+                EXIT_MANIFEST,
+                f"{where}: unsupported names a reference outside {SIMS} or one that runs",
+            )
+        for reason in unsupported.values():
+            if not isinstance(reason, str) or not reason.strip():
+                raise BenchError(EXIT_MANIFEST, f"{where}: an unsupported reference gives no reason")
+        if "tests" in benchmark and (not isinstance(benchmark["tests"], int) or benchmark["tests"] < 1):
+            raise BenchError(EXIT_MANIFEST, f"{where}: tests must be a positive integer")
+    return table
+
+
+def read_benchmarks(args, designs):
+    chosen = getattr(args, "benchmarks", None) or os.environ.get("IAPYX_BENCH_BENCHMARKS")
+    path = Path(chosen) if chosen else BENCHMARKS
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as err:
+        raise BenchError(EXIT_MANIFEST, f"cannot read {path}: {err.strerror}") from err
+    return load_benchmarks(text, designs)
+
+
+def spread(values, scale=1.0):
+    """The median, the smallest and the largest of `values`, each over `scale`."""
+    return {
+        "median": round(statistics.median(values) / scale, 4),
+        "min": round(min(values) / scale, 4),
+        "max": round(max(values) / scale, 4),
+    }
+
+
+def less(spread_, offset):
+    return {key: round(spread_[key] - offset, 4) for key in ("median", "min", "max")}
+
+
+def plus(spread_, offset):
+    return {key: round(spread_[key] + offset, 4) for key in ("median", "min", "max")}
+
+
+def seeded(path, design):
+    """A seeded bench takes its test from the +seed plus argument."""
+    return any(
+        SEEDED_PATTERN.search(read(path / source))
+        for source in design["sources"]
+        if design["testbench"] == "verilog"
+    )
+
+
+def compile_design(corpus, design, path, sim, build, env, jobs, timeout):
+    """A cold compile through the corpus recipe: the build directory is
+    emptied first. Returns the seconds and the program to run."""
+    shutil.rmtree(build, ignore_errors=True)
+    result = corpus.run_verilog(design, path, sim, build, env, jobs, timeout, 0)
+    if result["code"] != 0:
+        log = write_log(build.parent / f"{sim}.log", result.get("output"))
+        raise BenchError(EXIT_INCOMPLETE, f"{design['name']} [{sim}] does not compile; last lines in {log}")
+    top = design["top"]
+    command = ["vvp", str(build / f"{top}.vvp")] if sim == "icarus" else [str(build / f"V{top}")]
+    return round(result["build"], 4), command
+
+
+def write_log(log, output):
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(output or "", encoding="utf-8")
+    return log
+
+
+def execute(corpus, program, plusargs, cwd, env, timeout):
+    seconds, code, output = corpus.timed_run([*program, *plusargs], cwd, env, timeout)
+    return round(seconds, 4), code, output
+
+
+def outcome(corpus, design, sim, code, output):
+    """Whether a run counts, and the seed and checksum its PASS line carries.
+    A seeded bench ends with that line; any other ends with $finish. An
+    annotated gate-level run counts only when no delay was dropped."""
+    if sim == "icarus" and design["level"] == "gate" and SDF_ERROR in output:
+        return False, None, None
+    found = PASS_PATTERN.search(output)
+    if found:
+        return code == 0, int(found.group(1)), found.group(2)
+    return code == 0 and bool(corpus.FINISH_PATTERN.search(output)), None, None
+
+
+def startup(corpus, home, sim, env, jobs, args):
+    """The reference's fixed cost per process: the empty design, compiled and
+    run through the corpus recipe, the warm-up runs discarded."""
+    empty = home / "build" / "empty"
+    empty.mkdir(parents=True, exist_ok=True)
+    (empty / "empty_tb.v").write_text(EMPTY, encoding="utf-8")
+    design = {"name": "empty", "top": "empty_tb", "sources": ["empty_tb.v"], "testbench": "verilog", "level": "rtl"}
+    _, program = compile_design(corpus, design, empty, sim, empty / sim, env, jobs, args.timeout)
+    runs = []
+    for _ in range(args.warmup + args.repeat):
+        seconds, code, output = execute(corpus, program, [], empty, env, args.timeout)
+        done, _, _ = outcome(corpus, design, sim, code, output)
+        if not done:
+            raise BenchError(EXIT_INCOMPLETE, f"the empty design does not complete under {sim} (exit {code})")
+        runs.append(seconds)
+    return spread(runs[args.warmup:])
+
+
+def single_run(corpus, design, path, sim, env, jobs, args, seed):
+    """One design, one process per sample: the spans of the single-run
+    benchmarks. `simulate` is each run less the start-up median and
+    `end_to_end` the compile added to each run."""
+    build = corpus.corpus_home() / "build" / design["name"] / sim
+    compile_seconds, program = compile_design(corpus, design, path, sim, build, env, jobs, args.timeout)
+    plusargs = [f"+seed={seed}"] if seed is not None else []
+    runs, checksums = [], set()
+    for _ in range(args.warmup + args.repeat):
+        seconds, code, output = execute(corpus, program, plusargs, path, env, args.timeout)
+        done, found_seed, checksum = outcome(corpus, design, sim, code, output)
+        if not done or (seed is not None and found_seed != seed):
+            log = write_log(build.parent / f"{sim}.log", output)
+            raise BenchError(
+                EXIT_INCOMPLETE,
+                f"{design['name']} [{sim}] does not complete (exit {code}); last lines in {log}",
+            )
+        runs.append(seconds)
+        checksums.add(checksum)
+    return {
+        "compile": compile_seconds,
+        "run": spread(runs[args.warmup:]),
+        "seed": seed,
+        "checksum": next(iter(checksums), None),
+    }
+
+
+def regression(corpus, design, path, sim, env, jobs, args):
+    """One process per test, `jobs` at a time: the wall time of the whole
+    regression per sample (`wall`), the compile added to it (`end_to_end`),
+    the wall time over the number of tests, and beside them the time the
+    same tests take one after another. Every test must pass and keep its
+    checksum across samples."""
+    build = corpus.corpus_home() / "build" / design["name"] / sim
+    compile_seconds, program = compile_design(corpus, design, path, sim, build, env, jobs, args.timeout)
+    walls, serials, checksums = [], [], {}
+    for _ in range(args.warmup + args.repeat):
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = [
+                pool.submit(execute, corpus, program, [f"+seed={seed}"], path, env, args.timeout)
+                for seed in range(1, args.tests + 1)
+            ]
+            results = [future.result() for future in futures]
+        walls.append(round(time.monotonic() - started, 4))
+        serials.append(sum(seconds for seconds, _, _ in results))
+        for seed, (seconds, code, output) in enumerate(results, start=1):
+            done, found_seed, checksum = outcome(corpus, design, sim, code, output)
+            if not done or found_seed != seed:
+                log = write_log(build.parent / f"{sim}.log", output)
+                raise BenchError(
+                    EXIT_INCOMPLETE,
+                    f"{design['name']} [{sim}] test {seed} does not complete; last lines in {log}",
+                )
+            if checksums.setdefault(seed, checksum) != checksum:
+                raise BenchError(EXIT_INCOMPLETE, f"{design['name']} [{sim}] test {seed} changed its checksum")
+    walls, serials = walls[args.warmup:], serials[args.warmup:]
+    return {
+        "compile": compile_seconds,
+        "wall": spread(walls),
+        "end_to_end": plus(spread(walls), compile_seconds),
+        "per_test": spread(walls, scale=args.tests),
+        "serial": spread(serials),
+        "tests": args.tests,
+        "jobs": jobs,
+        "checksum": digest(checksums),
+    }
+
+
+def digest(checksums):
+    text = "".join(f"{seed}:{checksum}\n" for seed, checksum in sorted(checksums.items()))
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def host():
+    cpuinfo = read("/proc/cpuinfo")
+    model = re.search(r"^model name\s*:\s*(.+?)\s*$", cpuinfo, re.M)
+    cores = set(re.findall(r"^core id\s*:\s*(\d+)", cpuinfo, re.M))
+    threads = re.findall(r"^processor\s*:", cpuinfo, re.M)
+    total = re.search(r"MemTotal:\s+(\d+) kB", read("/proc/meminfo"))
+    version = re.search(r'^VERSION_ID="?([^"\n]+)"?', read("/etc/os-release"), re.M)
+    system = re.search(r'^NAME="?([^"\n]+)"?', read("/etc/os-release"), re.M)
+    governors = {
+        read(path).strip()
+        for path in sorted(Path("/sys/devices/system/cpu").glob("cpu[0-9]*/cpufreq/scaling_governor"))
+    }
+    parts = [model.group(1) if model else platform.processor() or "unknown CPU"]
+    if cores and threads:
+        parts.append(f"{len(cores)} cores and {len(threads)} hardware threads")
+    elif os.cpu_count():
+        parts.append(f"{os.cpu_count()} hardware threads")
+    if total:
+        parts.append(f"{int(total.group(1)) // (1 << 20)} GiB")
+    parts.append(" ".join(filter(None, [system.group(1) if system else "", version.group(1) if version else ""])) or platform.system())
+    parts.append(f"Linux {platform.release()}")
+    parts.append("governor " + "/".join(sorted(governors)) if governors else "governor not exposed to this job")
+    return ", ".join(parts)
+
+
+def first_line(command, env):
+    try:
+        proc = subprocess.run(
+            command, cwd=str(ROOT), env=env, check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+        )
+    except OSError:
+        return "not available"
+    lines = proc.stdout.splitlines()
+    return lines[0].strip() if lines else "not available"
+
+
+def reference_text(sim, design, jobs, env):
+    args = list(design.get("build_args", {}).get(sim, []))
+    if sim == "icarus":
+        return f"{first_line(['iverilog', '-V'], env)}; " + " ".join(["iverilog", "-g2012", *args, "then vvp"])
+    return f"{first_line(['verilator', '--version'], env)}; " + " ".join(["verilator", "--binary", "--timing", f"-j {jobs}", *args, "then the model"])
+
+
+def threads_text(benchmark, jobs, build_jobs):
+    text = "1 for every simulation"
+    if benchmark == REGRESSION:
+        text += f"; {jobs} processes at a time, one per test"
+    return text + f"; Verilator models built with -j {build_jobs}"
+
+
+def conditions(args, jobs, designs_by_sim, build_jobs):
+    commit = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"], cwd=str(ROOT), check=False, stdout=subprocess.PIPE, text=True
+    ).stdout.strip()
+    load = None
+    if hasattr(os, "getloadavg"):
+        load = {"before": args.load_before, "after": list(os.getloadavg())}
+    return {
+        "date": time.strftime("%Y-%m-%d"),
+        "host": host(),
+        "toolchain": f"iapyx {commit or 'unknown'}; runner {PROGRAM} recipe {RECIPE}; no iapyx build runs in a reference baseline",
+        "rustc": first_line(["rustc", "-Vv"], None),
+        "references": {sim: reference_text(sim, design, build_jobs, args.env) for sim, design in designs_by_sim.items()},
+        "threads": threads_text(args.benchmark, jobs, build_jobs),
+        "command": f"{PROGRAM} {' '.join(args.command_line)}",
+        "samples": f"{args.repeat} sample(s) after {args.warmup} warm-up run(s), discarded; the median with the smallest and the largest",
+        "load": load,
+    }
+
+
+def design_table(corpus, args):
+    namespace = argparse.Namespace(manifest=getattr(args, "manifest", None))
+    return {design["name"]: design for design in corpus.select(corpus.read_manifest(namespace), [])}
+
+
+def select_benchmark(table, name):
+    for benchmark in table:
+        if benchmark["name"] == name:
+            return benchmark
+    raise BenchError(EXIT_USAGE, f"unknown benchmark {name!r}; `list` prints them")
+
+
+def cmd_list(args):
+    corpus = CORPUS
+    designs = design_table(corpus, args)
+    table = read_benchmarks(args, designs)
+    if args.json:
+        print(json.dumps(table, indent=2))
+        return 0
+    for benchmark in table:
+        print(f"{benchmark['name']:<16} {benchmark['description']}")
+        for name in benchmark["designs"]:
+            entry = designs[name]
+            marks = [f"{sim}:{entry[sim]['status']}" for sim in benchmark["sims"]]
+            for sim, reason in benchmark.get("unsupported", {}).items():
+                marks.append(f"{sim}: unsupported ({reason})")
+            print(f"    {name:<20} {' '.join(marks)}")
+        if "tests" in benchmark:
+            print(f"    {'tests':<20} {benchmark['tests']}")
+    return 0
+
+
+def cmd_run(args):
+    corpus = CORPUS
+    designs = design_table(corpus, args)
+    benchmark = select_benchmark(read_benchmarks(args, designs), args.benchmark)
+    chosen = args.designs or benchmark["designs"]
+    for name in chosen:
+        if name not in benchmark["designs"]:
+            raise BenchError(EXIT_USAGE, f"{name} is not a design of {benchmark['name']}; `list` prints them")
+    sims = list(benchmark["sims"]) if args.sim == "benchmark" else [args.sim]
+    for sim in sims:
+        if sim not in benchmark["sims"]:
+            reason = benchmark.get("unsupported", {}).get(sim, "it is not a reference of this benchmark")
+            raise BenchError(EXIT_USAGE, f"{sim} does not run {benchmark['name']}: {reason}")
+    if args.tests is None:
+        args.tests = benchmark.get("tests", 1)
+    if args.repeat < 1 or args.warmup < 0 or args.jobs is not None and args.jobs < 1 or args.tests < 1:
+        raise BenchError(EXIT_USAGE, "--repeat, --jobs and --tests must be at least 1 and --warmup at least 0")
+    jobs = args.jobs or os.cpu_count() or 1
+    args.env = corpus.simulator_environment(corpus.oracle_paths())
+    build_jobs = corpus.build_jobs()
+    home = corpus.corpus_home()
+    args.load_before = list(os.getloadavg()) if hasattr(os, "getloadavg") else None
+    report = {"benchmark": benchmark["name"], "runs": {}}
+    problems, checksums = [], {}
+    for sim in sims:
+        start = startup(corpus, home, sim, args.env, build_jobs, args)
+        for name in chosen:
+            design = designs[name]
+            path = corpus.fetch_design(home, design)
+            if benchmark["name"] == REGRESSION:
+                if not seeded(path, design):
+                    raise BenchError(
+                        EXIT_MANIFEST,
+                        f"{name} takes no +seed plus argument, so it cannot be a regression of {benchmark['name']}",
+                    )
+                record = regression(corpus, design, path, sim, args.env, jobs, args)
+            else:
+                record = single_run(corpus, design, path, sim, args.env, build_jobs, args, 1 if seeded(path, design) else None)
+                record["simulate"] = less(record["run"], start["median"])
+                record["end_to_end"] = plus(record["run"], record["compile"])
+            record["startup"] = start
+            checksum = record.get("checksum")
+            if checksum:
+                seen = checksums.setdefault(name, (checksum, sim))
+                if seen[0] != checksum:
+                    problems.append(f"{name}: {sim} disagrees with {seen[1]} on the results")
+            report["runs"].setdefault(name, {})[sim] = record
+            note(f"{name} [{sim}]: {summarise(benchmark['name'], record)}")
+    report["conditions"] = conditions(args, jobs, {sim: designs[chosen[0]] for sim in sims}, build_jobs)
+    print_report(args, report)
+    if problems:
+        for problem in problems:
+            note(problem)
+        raise BenchError(EXIT_INCOMPLETE, "the references disagree on the results")
+    return 0
+
+
+def fmt(spread_):
+    return f"{spread_['median']} s (min {spread_['min']}, max {spread_['max']})"
+
+
+def seconds(value):
+    return f"{value:.3g} s"
+
+
+def summarise(benchmark, record):
+    text = f"compile {seconds(record['compile'])}, start-up {seconds(record['startup']['median'])}"
+    if benchmark == REGRESSION:
+        return text + f", regression wall {fmt(record['wall'])}, {seconds(record['per_test']['median'])} per test, end to end {fmt(record['end_to_end'])}"
+    return text + f", simulate {fmt(record['simulate'])}, end to end {fmt(record['end_to_end'])}"
+
+
+def row(report, name, sim, record):
+    found = report["conditions"]
+    end = record["end_to_end"]
+    if "simulate" in record:
+        stimulus = f"seed {record['seed']}" if record.get("seed") is not None else "the corpus testbench"
+        spans = [
+            f"compile {seconds(record['compile'])}",
+            f"start-up {seconds(record['startup']['median'])}",
+            f"simulate {seconds(record['simulate']['median'])} ({seconds(record['simulate']['min'])} to {seconds(record['simulate']['max'])})",
+        ]
+        result = f"{sim}: end to end {seconds(end['median'])}"
+    else:
+        stimulus = f"{record['tests']} tests, seeds 1 to {record['tests']}, one process per test, {record['jobs']} at a time"
+        spans = [
+            f"compile {seconds(record['compile'])}",
+            f"start-up {seconds(record['startup']['median'])}",
+            f"regression wall {seconds(record['wall']['median'])} ({seconds(record['wall']['min'])} to {seconds(record['wall']['max'])})",
+            f"{seconds(record['per_test']['median'])} per test ({seconds(record['per_test']['min'])} to {seconds(record['per_test']['max'])})",
+            f"{seconds(record['serial']['median'])} for the same tests one after another",
+        ]
+        result = f"{sim}: end to end {seconds(end['median'])}, {seconds(record['per_test']['median'])} per test"
+    spans.append(f"end to end {seconds(end['median'])} ({seconds(end['min'])} to {seconds(end['max'])})")
+    return (
+        f"{report['benchmark']}: {name}",
+        stimulus,
+        found["host"],
+        found["toolchain"],
+        found["references"][sim],
+        found["threads"],
+        found["command"],
+        "; ".join(spans),
+        found["samples"],
+        f"{result}; iapyx not yet measured, no ratio",
+        found["date"],
+    )
+
+
+def print_report(args, report):
+    if args.md:
+        print("| " + " | ".join(COLUMNS) + " |")
+        print("|" + "---|" * len(COLUMNS))
+        for name, sims in report["runs"].items():
+            for sim, record in sims.items():
+                print("| " + " | ".join(row(report, name, sim, record)) + " |")
+        return
+    print(json.dumps(report, indent=2, sort_keys=True))
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog=PROGRAM, description="Run the benchmarks of docs/benchmarks.md under the pinned references."
+    )
+    parser.add_argument("--version", action="version", version=f"iapyx bench recipe {RECIPE}")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    lst = sub.add_parser("list", help="print the benchmarks and their designs")
+    lst.add_argument("--json", action="store_true", help="print the benchmark table as JSON")
+    lst.add_argument("--manifest", metavar="PATH", help="corpus manifest to use instead of corpus/manifest.toml")
+    lst.add_argument("--benchmarks", metavar="PATH", help="benchmark table to use instead of benchmarks.toml")
+    lst.set_defaults(func=cmd_list)
+    run = sub.add_parser("run", help="time a benchmark under the references")
+    run.add_argument("benchmark", metavar="BENCHMARK", help="the benchmark to run")
+    run.add_argument("designs", nargs="*", metavar="DESIGN", help="only these designs of it")
+    run.add_argument(
+        "--sim",
+        choices=("icarus", "verilator", "benchmark"),
+        default="benchmark",
+        help="one reference, or every reference the benchmark runs (the default)",
+    )
+    run.add_argument("--manifest", metavar="PATH", help="corpus manifest to use instead of corpus/manifest.toml")
+    run.add_argument("--benchmarks", metavar="PATH", help="benchmark table to use instead of benchmarks.toml")
+    run.add_argument("--repeat", type=int, default=5, metavar="N", help="samples to time (default: 5)")
+    run.add_argument("--warmup", type=int, default=1, metavar="N", help="warm-up runs to discard (default: 1)")
+    run.add_argument("--jobs", type=int, metavar="N", help="processes at a time in the regression (default: every core)")
+    run.add_argument("--tests", type=int, metavar="N", help="tests in the regression (default: the benchmark's)")
+    run.add_argument(
+        "--timeout", type=int, default=600, metavar="SECONDS", help="kill a simulator process after this long (default: 600)"
+    )
+    output = run.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="print the report as JSON (the default)")
+    output.add_argument("--md", action="store_true", help="print rows for the results table of docs/benchmarks.md")
+    run.set_defaults(func=cmd_run, json=False, md=False)
+    args = parser.parse_args(argv)
+    args.command_line = list(argv if argv is not None else sys.argv[1:])
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    try:
+        return args.func(args)
+    except (BenchError, CORPUS.CorpusError) as err:
+        note(err.message)
+        return err.code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -84,7 +84,8 @@ keeps both references' baselines.
 - [`docs/architecture.md`](docs/architecture.md): the crate layout and the
   path from source text to results.
 - [`docs/benchmarks.md`](docs/benchmarks.md): the rules every published
-  performance number follows.
+  performance number follows, the three benchmarks and the reference
+  baselines, run by [`tools/bench`](tools/bench/README.md).
 - [`docs/sources.md`](docs/sources.md): the register of external sources,
   their licences and what may be opened from each.
 - [`corpus/README.md`](corpus/README.md): the design corpus of open designs
