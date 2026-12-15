@@ -43,7 +43,11 @@ that is not a macro stands for whether a macro of that name is defined, so
 `` `elsif FEATURE `` means what `` `ifdef FEATURE `` means. Parentheses and
 prefix operators nest at most 64 deep in an expression, and parentheses at
 most 256 deep in a `` `pragma `` expression; deeper is an error, not a
-crash.
+crash. Macro uses, including uses nested in a macro's arguments, and
+`` `include `` files nest at most 256 levels (`MAX_DEPTH`); deeper is the
+error ``macros or files are nested too deeply``. Icarus Verilog and
+Verilator accept some programs nested deeper than that, so this is a limit
+of this crate, not of the language.
 
 The standard says an `` `include `` file is found by the tool's own search
 (IEEE 1364-2005 §19.6); this one searches, in order, the path as written,

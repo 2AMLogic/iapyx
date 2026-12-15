@@ -686,6 +686,31 @@ fn deeply_nested_expressions_are_an_error_not_a_stack_overflow() {
 }
 
 #[test]
+fn nested_macro_uses_are_an_error_not_a_stack_overflow() {
+    // Runs on a default-size (2 MiB) thread, as the test harness does.
+    let n = 3000;
+    let open = "`A(".repeat(n);
+    let close = ")".repeat(n);
+    let open_s = "`S(".repeat(n);
+    let memory = Memory::default();
+    for text in [
+        format!("`define A(x) x\nmodule t; wire w = {open}1{close}; endmodule\n"),
+        format!("`define S(x) `\"x`\"\nmodule t; wire w = {open_s}1{close}; endmodule\n"),
+        format!("`define A(x) x\n`ifdef NOPE\n`elsif {open}1{close}\n`endif\n"),
+    ] {
+        let out = memory.one(&text);
+        assert!(out.has_errors());
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.message.contains("nested too deeply")),
+            "{:?}",
+            out.diagnostics
+        );
+    }
+}
+
+#[test]
 fn an_offset_inside_a_multi_byte_character_is_mapped_to_that_character() {
     let text = "wire \u{3c0}x;\n";
     let out = Memory::default().one(text);

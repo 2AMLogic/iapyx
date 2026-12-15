@@ -1150,6 +1150,13 @@ impl<'a> Engine<'a> {
     /// Runs the engine over `level` until it is exhausted and returns what it
     /// wrote, in place of the output.
     fn capture(&mut self, level: Level, squash: bool) -> Traced {
+        // The same bound `push_level` applies: a capture recurses through
+        // `step`, so it must be counted before the Rust stack is.
+        if self.stack.len() >= MAX_DEPTH {
+            self.error(level.site, "macros or files are nested too deeply");
+            self.halted = true;
+            return Traced::default();
+        }
         let saved_out = std::mem::take(&mut self.out);
         let saved_segments = std::mem::take(&mut self.segments);
         let saved_pending = self.pending.take();
