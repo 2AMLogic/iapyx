@@ -221,14 +221,20 @@ const PROGRAMS: &[&str] = &[
     ),
 ];
 
-/// Programs with a block comment on a directive line that never closes.
-/// Both references reject each one when they compile it, so this crate
-/// reports where the comment starts.
+/// Programs with a block comment that never closes, on a directive's line
+/// or in conditional text that is skipped. Both references reject each one
+/// when they compile it, so this crate reports where the comment starts.
 const REJECTED: &[&str] = &[
     concat!("`timescale 1ns/1ps /* note\n", "module m; endmodule\n",),
     concat!("`default_nettype none /* note\n", "module m; endmodule\n",),
     concat!("`celldefine /* note\n", "module m; endmodule\n",),
     concat!("`include \"inc.vh\" /* note\n", "module m; endmodule\n",),
+    concat!(
+        "`ifdef NOPE\n",
+        "/* never closed\n",
+        "`endif\n",
+        "module m; endmodule\n",
+    ),
 ];
 
 /// The file the programs that `include one name.
@@ -524,7 +530,7 @@ fn the_references_and_iapyx_preprocess_the_same_program_to_the_same_tokens() {
 }
 
 #[test]
-fn the_references_reject_a_block_comment_on_a_directive_line_that_never_closes() {
+fn the_references_reject_a_block_comment_that_never_closes() {
     let references = references();
     let work = scratch_directory("rejected");
     let mut failures = Vec::new();
