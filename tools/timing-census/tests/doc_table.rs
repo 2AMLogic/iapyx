@@ -17,7 +17,13 @@ fn cells(line: &str) -> Vec<&str> {
 fn is_known_label(label: &str) -> bool {
     let dynamic =
         |prefix: &str| label.starts_with(prefix) && label.ends_with('`') && label.contains(" = `");
-    dynamic("`timing_type`") || dynamic("`timing_sense`")
+    let scoped =
+        |attr: &str| label.starts_with(&format!("`{attr}` in `")) && label.ends_with("()` groups");
+    dynamic("`timing_type`")
+        || dynamic("`timing_sense`")
+        || ["related_pin", "when", "three_state"]
+            .iter()
+            .any(|a| scoped(a))
 }
 
 #[test]
@@ -92,6 +98,27 @@ fn note_covers_delay_models_pulses_and_checks_with_clauses() {
     ] {
         assert!(DOC.contains(reference), "note cites `{reference}`");
     }
+}
+
+#[test]
+fn liberty_rows_state_the_group_they_count_in() {
+    let lines: Vec<&str> = table().lines().collect();
+    for (label, scope) in [
+        ("`timing()` groups", "Liberty `timing()` group"),
+        (
+            "`related_pin` in `timing()` groups",
+            "Liberty `timing()` group",
+        ),
+        ("`when` in `timing()` groups", "Liberty `timing()` group"),
+        ("`three_state` in `pin()` groups", "Liberty `pin()` group"),
+    ] {
+        let row = lines
+            .iter()
+            .find(|l| l.starts_with(&format!("| {label} |")))
+            .unwrap_or_else(|| panic!("no {label} row"));
+        assert_eq!(cells(row)[1], scope, "{label}");
+    }
+    assert!(!table().contains("whole file"));
 }
 
 #[test]
