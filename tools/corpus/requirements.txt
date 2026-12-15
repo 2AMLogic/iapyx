@@ -1,0 +1,9 @@
+# What the cocotb testbenches of the corpus need, at the versions the
+# manifest's run times were measured with. Install into a virtual environment
+# and pass its Python to `tools/corpus/corpus run --python` (or set
+# IAPYX_CORPUS_PYTHON). The designs' test modules import pytest, cocotb_test
+# and cocotbext.axi themselves; the last two also bring cocotb-bus and scapy.
+cocotb==2.1.0
+pytest==9.2.0
+cocotbext-axi==0.1.28
+cocotb-test==0.3.0

@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Run one cocotb bench of the corpus through cocotb_tools.runner.
+
+Reads the recipe tools/corpus/corpus wrote, builds the design with the
+simulator the recipe names, runs the test module unchanged and prints one
+JSON record: the build time, the simulation times, the counts results.xml
+reports and the simulator's log. The bench is never edited; only the
+environment around it is set.
+
+usage: cocotb_run.py <recipe.json>
+"""
+
+import json
+import sys
+import time
+import xml.etree.ElementTree as ElementTree
+from pathlib import Path
+
+BUILD_LOG = "build.log"
+SIM_LOG = "simulator.log"
+RESULTS = "results.xml"
+
+def counts(results):
+    try:
+        root = ElementTree.parse(results).getroot()
+    except (OSError, ElementTree.ParseError):
+        return {}
+    suite = root if root.tag == "testsuite" else root.find("testsuite")
+    if suite is None:
+        return {}
+    return {key: int(suite.get(key, "0")) for key in ("tests", "failures", "errors")}
+
+def main():
+    recipe = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    Path(sys.argv[1]).with_name("result.json").unlink(missing_ok=True)
+    sys.path[:0] = recipe["python_search"]
+    import cocotb_tools.runner
+
+    sim = recipe["sim"]
+    build = Path.cwd()
+    cocotb_tools.runner.MAX_PARALLEL_BUILD_JOBS = recipe["jobs"]
+    runner = cocotb_tools.runner.get_runner(sim)
+    build_args = list(recipe["build_args"])
+    if sim == "verilator" and "--timing" not in build_args:
+        build_args.append("--timing")
+    start = time.monotonic()
+    try:
+        runner.build(
+            sources=[Path(s) for s in recipe["sources"]],
+            includes=[Path(i) for i in recipe["includes"]],
+            defines=recipe["defines"],
+            parameters=recipe["parameters"],
+            build_args=build_args,
+            hdl_toplevel=recipe["top"],
+            build_dir=build,
+            always=True,
+            log_file=build / BUILD_LOG,
+        )
+    except Exception as err:
+        report(
+            build_seconds=time.monotonic() - start,
+            code=None,
+            error=str(err),
+            log=read(build / BUILD_LOG),
+        )
+        return
+    build_seconds = time.monotonic() - start
+    extra_env = dict(recipe["extra_env"])
+
+    if recipe["testcase"]:
+        extra_env["COCOTB_TESTCASE"] = recipe["testcase"]
+    runs, code, log = [], 0, ""
+    for _ in range(recipe["repeat"]):
+        results = build / RESULTS
+        start = time.monotonic()
+        try:
+            runner.test(
+                test_module=recipe["test_module"],
+                hdl_toplevel=recipe["top"],
+                test_dir=build,
+                build_dir=build,
+                results_xml=results,
+
+                extra_env=extra_env,
+                log_file=build / SIM_LOG,
+            )
+        except Exception as err:
+            code = getattr(err, "returncode", None) or 1
+            log += f"\n{err}\n"
+        runs.append(time.monotonic() - start)
+        log += read(build / SIM_LOG)
+        found = counts(results)
+        if code or found.get("failures") or found.get("errors"):
+            break
+    report(build_seconds=build_seconds, runs=runs, code=code, log=log, **counts(build / RESULTS))
+
+def read(path):
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+def report(**record):
+    Path(sys.argv[1]).with_name("result.json").write_text(json.dumps(record), encoding="utf-8")
+
+if __name__ == "__main__":
+    main()

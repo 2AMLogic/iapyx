@@ -1,0 +1,131 @@
+"""`run`, `ci` and `list` against the fake simulators: what completes, what does not."""
+
+import json
+import unittest
+
+from support import CorpusCase, design, manifest
+
+
+class Run(CorpusCase):
+    def run_fake(self, path, *arguments, env=None, sim_bin=True):
+        return self.corpus("run", "--manifest", str(path), *arguments, sim_bin=self.sims if sim_bin else None, env=env)
+
+    def test_a_verilog_design_completes_under_both_references(self):
+        path = self.fetched()
+        result = self.run_fake(path, "--json", "--repeat", "3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        for sim in ("icarus", "verilator"):
+            self.assertEqual(report["tiny"][sim]["status"], "completes")
+            self.assertEqual(sorted(report["tiny"][sim]["run"]), ["max", "median", "min"])
+        self.assertIn("hello from the testbench", (self.home / "build" / "tiny" / "icarus.log").read_text())
+
+    def test_only_one_reference_runs_when_asked(self):
+        path = self.fetched()
+        result = self.run_fake(path, "--json", "--sim", "verilator")
+        self.assertEqual(list(json.loads(result.stdout)["tiny"]), ["verilator"])
+
+    def test_a_stop_does_not_count_as_completion(self):
+        path = self.fetched()
+        result = self.run_fake(path, "--json", env={"FAKE_STOP": "1"})
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["tiny"]["icarus"]["status"], "fails")
+
+    def test_a_crashing_simulator_does_not_count_as_completion(self):
+        path = self.fetched()
+        result = self.run_fake(path, "--json", env={"FAKE_EXIT": "3"})
+        self.assertEqual(result.returncode, 1)
+        record = json.loads(result.stdout)["tiny"]["icarus"]
+        self.assertEqual((record["status"], record["reason"]), ("fails", "exit 3"))
+
+    def test_a_build_failure_is_reported(self):
+        path = self.fetched()
+        result = self.run_fake(path, "--json", env={"FAKE_BUILD_FAIL": "1"})
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["tiny"]["verilator"]["status"], "fails")
+
+    def test_a_hanging_simulator_is_killed_at_the_timeout(self):
+        path = self.fetched()
+        result = self.run_fake(path, "--json", "--timeout", "2", env={"FAKE_HANG": "1"})
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["tiny"]["icarus"]["reason"], "timed out or crashed")
+
+    def test_ci_requires_enough_designs_under_both(self):
+        entries = self.fetched_entries(design(), design(name="second"))
+        both = manifest(self.tmp / "both.toml", entries)
+        result = self.corpus("ci", "--manifest", str(both), sim_bin=self.sims)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("asks for 10", result.stderr)
+        result = self.corpus("ci", "--manifest", str(both), "--min", "2", sim_bin=self.sims)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_measure_prints_the_whole_report_as_json(self):
+        path = self.fetched()
+        result = self.corpus("measure", "--manifest", str(path), sim_bin=self.sims)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["tiny"]["icarus"]["status"], "completes")
+
+    def test_sizes_on_an_unfetched_corpus_names_the_missing_files(self):
+        path = self.fetched()
+        result = self.corpus("sizes", "--manifest", str(path))
+        self.assertEqual(result.returncode, 4)
+        self.assertIn("tiny: missing", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_ci_fails_when_a_ci_design_does_not_complete(self):
+        path = self.fetched()
+        result = self.corpus("ci", "--manifest", str(path), "--min", "1", sim_bin=self.sims, env={"FAKE_STOP": "1"})
+        self.assertEqual(result.returncode, 1)
+
+    def test_run_skips_the_designs_ci_leaves_out(self):
+        entries = self.fetched_entries(design(), design(name="skipped", ci=False))
+        both = manifest(self.tmp / "both.toml", entries)
+        result = self.corpus("run", "--manifest", str(both), "--json", "--ci", sim_bin=self.sims)
+        self.assertEqual(list(json.loads(result.stdout)), ["tiny"])
+
+    def test_a_vendored_design_runs_from_the_repository(self):
+        result = self.corpus("run", "gate-counter", "--json", sim_bin=self.sims)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)["gate-counter"]
+        self.assertEqual([report[s]["status"] for s in ("icarus", "verilator")], ["completes", "completes"])
+
+    def test_an_unknown_design_is_a_usage_error(self):
+        self.assertEqual(self.corpus("run", "no-such-design").returncode, 2)
+
+    def test_a_cocotb_bench_needs_a_python_with_cocotb(self):
+        entry = design(testbench="cocotb", sources=["rtl/tiny.v"], test_module="test_tiny")
+        path = self.fetched(entry)
+        result = self.run_fake(path, "--python", "/bin/false")
+        self.assertEqual(result.returncode, 5)
+        self.assertIn("requirements.txt", result.stderr)
+
+
+class List(CorpusCase):
+    def names(self, path, *arguments):
+        lines = self.corpus("list", "--manifest", str(path), *arguments).stdout.splitlines()
+        return [line.split()[0] for line in lines[1:-1]]
+
+    def test_filters_narrow_the_listing(self):
+        cocotb = design(
+            name="coco",
+            testbench="cocotb",
+            test_module="test_tiny",
+            sources=["rtl/tiny.v"],
+            ci=False,
+            verilator={"status": "fails", "reason": "x"},
+        )
+        gate = design(name="gate", level="gate", cells=2, rtl=["rtl/g.v"], paths=["rtl/g.v"])
+        gate["sources"] = ["rtl/g.v"]
+        gate.pop("lines")
+        path = manifest(self.tmp / "m.toml", [design(), cocotb, gate])
+        self.assertEqual(self.names(path), ["tiny", "coco", "gate"])
+        self.assertEqual(self.names(path, "--ci"), ["tiny", "gate"])
+        self.assertEqual(self.names(path, "--testbench", "cocotb"), ["coco"])
+        self.assertEqual(self.names(path, "--level", "gate"), ["gate"])
+        self.assertEqual(self.names(path, "--completes"), ["tiny", "gate"])
+        listed = json.loads(self.corpus("list", "--manifest", str(path), "--json").stdout)
+        self.assertEqual([d["licence"] for d in listed], ["MIT"] * 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

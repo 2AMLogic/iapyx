@@ -1,0 +1,903 @@
+# The design corpus: open designs with testbenches, pinned.
+#
+# Every entry records where a design comes from, the commit it was read at,
+# the SHA-256 of that commit's archive, its licence, its size and how its
+# testbench runs under the two reference simulators that tools/oracle/pins.toml
+# pins. Nothing here is committed: `tools/corpus/corpus fetch` downloads each
+# archive, checks the digest and extracts the listed paths outside the tree.
+# A design written in this repository is marked vendored instead and lives
+# under corpus/designs/. The fields are documented in corpus/README.md.
+
+schema = 1
+
+[measurement]
+date = "2026-12-15"
+host = "Intel Xeon Platinum 8488C, 8 cores and 16 hardware threads shared with other jobs, 61 GiB, Ubuntu 24.04.4 on Linux 7.0.0-1018-aws; the governor is not exposed to the job"
+threads = "1 for every simulation; the Verilator model builds with -j 2 (IAPYX_CORPUS_JOBS unset)"
+icarus = "13.0 (tools/oracle/pins.toml)"
+verilator = "5.054 (tools/oracle/pins.toml)"
+cocotb = "2.1.0 (tools/corpus/requirements.txt)"
+command = "tools/corpus/corpus run --repeat 3 --json, once with --sim icarus and once with --sim verilator"
+span = "wall clock: build compiles the design once from an empty directory, run is the simulator process alone"
+samples = "3 simulations of each design after that one build: the median, the smallest and the largest"
+
+# ---------------------------------------------------------------- small cores
+
+[[design]]
+name = "picorv32-ez"
+description = "PicoRV32 RISC-V core running testbench_ez, a six-instruction program held in the testbench's own memory, so no toolchain is needed"
+category = "core"
+level = "rtl"
+testbench = "verilog"
+language = "Verilog-2001"
+source = "https://github.com/YosysHQ/picorv32"
+revision = "ef203c2b0a3fb793280f5114941416c425c5b461"
+url = "https://github.com/YosysHQ/picorv32/archive/ef203c2b0a3fb793280f5114941416c425c5b461.tar.gz"
+sha256 = "3fb600ef770abefe2cb16f57efe1a7c3ed9c21d1ce9a2dcacedf4683acad5f6a"
+licence = "ISC"
+paths = ["picorv32.v", "testbench_ez.v"]
+rtl = ["picorv32.v"]
+lines = 3049
+top = "testbench"
+sources = ["picorv32.v", "testbench_ez.v"]
+defines = ["COMPRESSED_ISA"]
+build_args = { verilator = ["-Wno-lint"] }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.014
+run = { median = 0.026, min = 0.025, max = 0.026 }
+[design.verilator]
+status = "completes"
+build = 4.053
+run = { median = 0.002, min = 0.002, max = 0.004 }
+[[design]]
+name = "uart-rx"
+description = "UART receiver with a Verilog testbench that prints each received byte"
+category = "peripheral"
+level = "rtl"
+testbench = "verilog"
+language = "Verilog-2001"
+source = "https://github.com/ben-marshall/uart"
+revision = "5fd2db850a41b65aa34f3a31c663fc8704c7abd8"
+url = "https://github.com/ben-marshall/uart/archive/5fd2db850a41b65aa34f3a31c663fc8704c7abd8.tar.gz"
+sha256 = "f8a100a58d92ff6502cc16c94a66016b14b5688b1587b25e3a031f1df9727986"
+licence = "MIT"
+paths = ["rtl/uart_rx.v", "test/tb_rx.v"]
+rtl = ["rtl/uart_rx.v"]
+lines = 207
+top = "tb"
+sources = ["rtl/uart_rx.v", "test/tb_rx.v"]
+build_args = { verilator = ["-Wno-fatal"] }
+ci = false
+[design.icarus]
+status = "fails"
+reason = "Icarus 13.0 rejects the design: rtl/*.v use the localparam PAYLOAD_BITS before declaring it, which it reports as a declaration after use"
+[design.verilator]
+status = "completes"
+build = 3.953
+run = { median = 0.017, min = 0.016, max = 0.017 }
+[[design]]
+name = "uart-tx"
+description = "UART transmitter with a Verilog testbench that prints each byte sent"
+category = "peripheral"
+level = "rtl"
+testbench = "verilog"
+language = "Verilog-2001"
+source = "https://github.com/ben-marshall/uart"
+revision = "5fd2db850a41b65aa34f3a31c663fc8704c7abd8"
+url = "https://github.com/ben-marshall/uart/archive/5fd2db850a41b65aa34f3a31c663fc8704c7abd8.tar.gz"
+sha256 = "f8a100a58d92ff6502cc16c94a66016b14b5688b1587b25e3a031f1df9727986"
+licence = "MIT"
+paths = ["rtl/uart_tx.v", "test/tb_tx.v"]
+rtl = ["rtl/uart_tx.v"]
+lines = 187
+top = "tb"
+sources = ["rtl/uart_tx.v", "test/tb_tx.v"]
+build_args = { verilator = ["-Wno-fatal"] }
+ci = false
+[design.icarus]
+status = "fails"
+reason = "Icarus 13.0 rejects the design: rtl/*.v use the localparam PAYLOAD_BITS before declaring it, which it reports as a declaration after use"
+[design.verilator]
+status = "completes"
+build = 3.901
+run = { median = 0.423, min = 0.422, max = 0.423 }
+[[design]]
+name = "uart-loopback"
+description = "UART transmitter and receiver wired back to back behind a top level, driven by a Verilog testbench"
+category = "peripheral"
+level = "rtl"
+testbench = "verilog"
+language = "Verilog-2001"
+source = "https://github.com/ben-marshall/uart"
+revision = "5fd2db850a41b65aa34f3a31c663fc8704c7abd8"
+url = "https://github.com/ben-marshall/uart/archive/5fd2db850a41b65aa34f3a31c663fc8704c7abd8.tar.gz"
+sha256 = "f8a100a58d92ff6502cc16c94a66016b14b5688b1587b25e3a031f1df9727986"
+licence = "MIT"
+paths = ["rtl/uart_rx.v", "rtl/uart_tx.v", "rtl/impl_top.v", "test/tb.v"]
+rtl = ["rtl/uart_rx.v", "rtl/uart_tx.v", "rtl/impl_top.v"]
+lines = 481
+top = "tb"
+sources = ["rtl/uart_rx.v", "rtl/uart_tx.v", "rtl/impl_top.v", "test/tb.v"]
+build_args = { verilator = ["-Wno-fatal"] }
+ci = false
+[design.icarus]
+status = "fails"
+reason = "Icarus 13.0 rejects the design: rtl/*.v use the localparam PAYLOAD_BITS before declaring it, which it reports as a declaration after use"
+[design.verilator]
+status = "completes"
+build = 4.119
+run = { median = 0.222, min = 0.222, max = 0.222 }
+[[design]]
+name = "sqrt-pipelined"
+description = "Pipelined square-root unit driven by a Verilog testbench over a sweep of radicands"
+category = "arithmetic"
+level = "rtl"
+testbench = "verilog"
+language = "Verilog-2001"
+source = "https://github.com/seldridge/verilog"
+revision = "69b1a206b1ccd8f1ca8cdb6482c59292d6700b9c"
+url = "https://github.com/seldridge/verilog/archive/69b1a206b1ccd8f1ca8cdb6482c59292d6700b9c.tar.gz"
+sha256 = "d823fdff17b0ccf001ac57250ed765a67afbb12613d8bd427f2d4bd42ff55d3d"
+licence = "Apache-2.0"
+paths = ["src/sqrt_pipelined.v", "sim/t_sqrt_pipelined.v"]
+rtl = ["src/sqrt_pipelined.v"]
+lines = 144
+top = "t_sqrt_pipelined"
+sources = ["src/sqrt_pipelined.v", "sim/t_sqrt_pipelined.v"]
+build_args = { verilator = ["-Wno-fatal"] }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.006
+run = { median = 0.006, min = 0.006, max = 0.006 }
+[design.verilator]
+status = "completes"
+build = 3.985
+run = { median = 0.002, min = 0.002, max = 0.002 }
+[[design]]
+name = "cocotb-adder"
+description = "cocotb's adder example: a SystemVerilog adder checked against a Python model by a cocotb test"
+category = "example"
+level = "rtl"
+testbench = "cocotb"
+language = "SystemVerilog"
+source = "https://github.com/cocotb/cocotb"
+revision = "a4824476ab10f20b4c6b87df6c7a067090903c1a"
+url = "https://github.com/cocotb/cocotb/archive/a4824476ab10f20b4c6b87df6c7a067090903c1a.tar.gz"
+sha256 = "74e0f8f5c9878d477f3064ec4bc3d36fc2ea73419b36df7cd939ac92a1c870b7"
+licence = "BSD-3-Clause"
+paths = ["examples/adder/hdl/adder.sv", "examples/adder/tests", "examples/adder/model"]
+rtl = ["examples/adder/hdl/adder.sv"]
+lines = 16
+top = "adder"
+sources = ["examples/adder/hdl/adder.sv"]
+test_module = "test_adder"
+python_path = ["examples/adder/tests", "examples/adder/model"]
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.011
+run = { median = 0.495, min = 0.365, max = 0.502 }
+[design.verilator]
+status = "completes"
+build = 6.883
+run = { median = 0.368, min = 0.363, max = 0.382 }
+[[design]]
+name = "cocotb-dff"
+description = "cocotb's simple_dff example: a D flip-flop with a reset, driven by a cocotb test"
+category = "example"
+level = "rtl"
+testbench = "cocotb"
+language = "SystemVerilog"
+source = "https://github.com/cocotb/cocotb"
+revision = "a4824476ab10f20b4c6b87df6c7a067090903c1a"
+url = "https://github.com/cocotb/cocotb/archive/a4824476ab10f20b4c6b87df6c7a067090903c1a.tar.gz"
+sha256 = "74e0f8f5c9878d477f3064ec4bc3d36fc2ea73419b36df7cd939ac92a1c870b7"
+licence = "BSD-3-Clause"
+paths = ["examples/simple_dff/dff.sv", "examples/simple_dff/test_dff.py"]
+rtl = ["examples/simple_dff/dff.sv"]
+lines = 15
+top = "dff"
+sources = ["examples/simple_dff/dff.sv"]
+test_module = "test_dff"
+python_path = ["examples/simple_dff"]
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.015
+run = { median = 0.381, min = 0.378, max = 0.489 }
+[design.verilator]
+status = "completes"
+build = 7.187
+run = { median = 0.426, min = 0.323, max = 0.47 }
+[[design]]
+name = "cocotb-counter"
+description = "cocotb's first_steps example: a counter with an enable, checked by a cocotb test"
+category = "example"
+level = "rtl"
+testbench = "cocotb"
+language = "SystemVerilog"
+source = "https://github.com/cocotb/cocotb"
+revision = "a4824476ab10f20b4c6b87df6c7a067090903c1a"
+url = "https://github.com/cocotb/cocotb/archive/a4824476ab10f20b4c6b87df6c7a067090903c1a.tar.gz"
+sha256 = "74e0f8f5c9878d477f3064ec4bc3d36fc2ea73419b36df7cd939ac92a1c870b7"
+licence = "BSD-3-Clause"
+paths = ["examples/first_steps/counter.sv", "examples/first_steps/counter_tests.py"]
+rtl = ["examples/first_steps/counter.sv"]
+lines = 30
+top = "counter"
+sources = ["examples/first_steps/counter.sv"]
+test_module = "counter_tests"
+python_path = ["examples/first_steps"]
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.01
+run = { median = 0.301, min = 0.266, max = 0.352 }
+[design.verilator]
+status = "completes"
+build = 7.086
+run = { median = 0.235, min = 0.234, max = 0.244 }
+[[design]]
+name = "cocotb-matrix-multiplier"
+description = "cocotb's matrix_multiplier example: a systolic matrix multiplier in SystemVerilog, driven by a cocotb test"
+category = "arithmetic"
+level = "rtl"
+testbench = "cocotb"
+language = "SystemVerilog"
+source = "https://github.com/cocotb/cocotb"
+revision = "a4824476ab10f20b4c6b87df6c7a067090903c1a"
+url = "https://github.com/cocotb/cocotb/archive/a4824476ab10f20b4c6b87df6c7a067090903c1a.tar.gz"
+sha256 = "74e0f8f5c9878d477f3064ec4bc3d36fc2ea73419b36df7cd939ac92a1c870b7"
+licence = "BSD-3-Clause"
+paths = ["examples/matrix_multiplier/hdl/matrix_multiplier.sv", "examples/matrix_multiplier/tests"]
+rtl = ["examples/matrix_multiplier/hdl/matrix_multiplier.sv"]
+lines = 60
+top = "matrix_multiplier"
+sources = ["examples/matrix_multiplier/hdl/matrix_multiplier.sv"]
+test_module = "matrix_multiplier_tests"
+python_path = ["examples/matrix_multiplier/tests"]
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.011
+run = { median = 5.192, min = 4.595, max = 6.186 }
+[design.verilator]
+status = "completes"
+build = 6.981
+run = { median = 3.071, min = 3.07, max = 3.431 }
+[[design]]
+name = "gate-counter"
+description = "A 4-bit enabling counter as a gate-level netlist over generic gates, with an SDF file the testbench annotates; written in this repository"
+category = "gate"
+level = "gate"
+testbench = "verilog"
+language = "Verilog-2005"
+vendored = true
+path = "designs/gate-counter"
+licence = "MIT"
+rtl = ["counter_gate.v"]
+cells = 12
+top = "counter_gate_tb"
+sources = ["counter_gate_tb.v", "counter_gate.v", "../gates.v"]
+sdf = "counter_gate.sdf"
+gate_library = "../gates.v"
+build_args = { icarus = ["-gspecify", "-ginterconnect"], verilator = ["-Wno-fatal"] }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.006
+run = { median = 0.004, min = 0.004, max = 0.004 }
+[design.verilator]
+status = "completes"
+build = 3.406
+run = { median = 0.002, min = 0.001, max = 0.002 }
+[[design]]
+name = "gate-shift"
+description = "A 4-bit shift register with a synchronous load as a gate-level netlist over generic gates, with an SDF file the testbench annotates; written in this repository"
+category = "gate"
+level = "gate"
+testbench = "verilog"
+language = "Verilog-2005"
+vendored = true
+path = "designs/gate-shift"
+licence = "MIT"
+rtl = ["shift_gate.v"]
+cells = 10
+top = "shift_gate_tb"
+sources = ["shift_gate_tb.v", "shift_gate.v", "../gates.v"]
+sdf = "shift_gate.sdf"
+gate_library = "../gates.v"
+build_args = { icarus = ["-gspecify", "-ginterconnect"], verilator = ["-Wno-fatal"] }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.021
+run = { median = 0.005, min = 0.004, max = 0.009 }
+[design.verilator]
+status = "completes"
+build = 2.809
+run = { median = 0.002, min = 0.002, max = 0.002 }
+[[design]]
+name = "gate-johnson"
+description = "A 4-bit Johnson counter as a gate-level netlist over generic gates, with an SDF file the testbench annotates; written in this repository"
+category = "gate"
+level = "gate"
+testbench = "verilog"
+language = "Verilog-2005"
+vendored = true
+path = "designs/gate-johnson"
+licence = "MIT"
+rtl = ["johnson_gate.v"]
+cells = 7
+top = "johnson_gate_tb"
+sources = ["johnson_gate_tb.v", "johnson_gate.v", "../gates.v"]
+sdf = "johnson_gate.sdf"
+gate_library = "../gates.v"
+build_args = { icarus = ["-gspecify", "-ginterconnect"], verilator = ["-Wno-fatal"] }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.005
+run = { median = 0.003, min = 0.003, max = 0.005 }
+[design.verilator]
+status = "completes"
+build = 2.962
+run = { median = 0.002, min = 0.002, max = 0.002 }
+[[design]]
+name = "axil-ram"
+description = "AXI-Lite RAM"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axi"
+revision = "516bd5dadc3365b7f9e225d2af8fe0b8d804fe53"
+url = "https://github.com/alexforencich/verilog-axi/archive/516bd5dadc3365b7f9e225d2af8fe0b8d804fe53.tar.gz"
+sha256 = "4aaed32673e91a2174ec8e29ee11cc5ef48e00bf01e959b040615f89839e095d"
+licence = "MIT"
+paths = ["rtl/axil_ram.v", "tb/axil_ram"]
+rtl = ["rtl/axil_ram.v"]
+lines = 183
+top = "axil_ram"
+sources = ["rtl/axil_ram.v"]
+test_module = "test_axil_ram"
+python_path = ["tb/axil_ram"]
+parameters = {DATA_WIDTH = 32, ADDR_WIDTH = 16, PIPELINE_OUTPUT = 0, STRB_WIDTH = 4}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH"] }
+extra_env = { PARAM_ADDR_WIDTH = "16", PARAM_DATA_WIDTH = "32", PARAM_PIPELINE_OUTPUT = "0", PARAM_STRB_WIDTH = "4" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.019
+run = { median = 1.13, min = 1.001, max = 1.136 }
+[design.verilator]
+status = "completes"
+build = 6.671
+run = { median = 0.844, min = 0.809, max = 0.856 }
+[[design]]
+name = "axi-fifo"
+description = "AXI write and read FIFO"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axi"
+revision = "516bd5dadc3365b7f9e225d2af8fe0b8d804fe53"
+url = "https://github.com/alexforencich/verilog-axi/archive/516bd5dadc3365b7f9e225d2af8fe0b8d804fe53.tar.gz"
+sha256 = "4aaed32673e91a2174ec8e29ee11cc5ef48e00bf01e959b040615f89839e095d"
+licence = "MIT"
+paths = ["rtl/axi_fifo.v", "rtl/axi_fifo_rd.v", "rtl/axi_fifo_wr.v", "tb/axi_fifo"]
+rtl = ["rtl/axi_fifo.v", "rtl/axi_fifo_wr.v", "rtl/axi_fifo_rd.v"]
+lines = 1182
+top = "axi_fifo"
+sources = ["rtl/axi_fifo.v", "rtl/axi_fifo_wr.v", "rtl/axi_fifo_rd.v"]
+test_module = "test_axi_fifo"
+python_path = ["tb/axi_fifo"]
+parameters = {WRITE_FIFO_DEPTH = 32, DATA_WIDTH = 32, ID_WIDTH = 8, WUSER_ENABLE = 0, RUSER_ENABLE = 0, WUSER_WIDTH = 1, ADDR_WIDTH = 32, BUSER_WIDTH = 1, BUSER_ENABLE = 0, AWUSER_ENABLE = 0, WRITE_FIFO_DELAY = 0, RUSER_WIDTH = 1, AWUSER_WIDTH = 1, ARUSER_WIDTH = 1, READ_FIFO_DEPTH = 32, ARUSER_ENABLE = 0, READ_FIFO_DELAY = 0, STRB_WIDTH = 4}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH", "-Wno-CASEINCOMPLETE"] }
+extra_env = { PARAM_ADDR_WIDTH = "32", PARAM_ARUSER_ENABLE = "0", PARAM_ARUSER_WIDTH = "1", PARAM_AWUSER_ENABLE = "0", PARAM_AWUSER_WIDTH = "1", PARAM_BUSER_ENABLE = "0", PARAM_BUSER_WIDTH = "1", PARAM_DATA_WIDTH = "32", PARAM_ID_WIDTH = "8", PARAM_READ_FIFO_DELAY = "0", PARAM_READ_FIFO_DEPTH = "32", PARAM_RUSER_ENABLE = "0", PARAM_RUSER_WIDTH = "1", PARAM_STRB_WIDTH = "4", PARAM_WRITE_FIFO_DELAY = "0", PARAM_WRITE_FIFO_DEPTH = "32", PARAM_WUSER_ENABLE = "0", PARAM_WUSER_WIDTH = "1" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.013
+run = { median = 35.645, min = 35.486, max = 37.397 }
+[design.verilator]
+status = "completes"
+build = 6.464
+run = { median = 34.194, min = 31.251, max = 37.945 }
+[[design]]
+name = "axil-register"
+description = "AXI-Lite register slice"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axi"
+revision = "516bd5dadc3365b7f9e225d2af8fe0b8d804fe53"
+url = "https://github.com/alexforencich/verilog-axi/archive/516bd5dadc3365b7f9e225d2af8fe0b8d804fe53.tar.gz"
+sha256 = "4aaed32673e91a2174ec8e29ee11cc5ef48e00bf01e959b040615f89839e095d"
+licence = "MIT"
+paths = ["rtl/axil_register.v", "rtl/axil_register_rd.v", "rtl/axil_register_wr.v", "tb/axil_register"]
+rtl = ["rtl/axil_register.v", "rtl/axil_register_wr.v", "rtl/axil_register_rd.v"]
+lines = 1087
+top = "axil_register"
+sources = ["rtl/axil_register.v", "rtl/axil_register_wr.v", "rtl/axil_register_rd.v"]
+test_module = "test_axil_register"
+python_path = ["tb/axil_register"]
+parameters = {R_REG_TYPE = 1, DATA_WIDTH = 32, B_REG_TYPE = 1, W_REG_TYPE = 1, ADDR_WIDTH = 32, AW_REG_TYPE = 1, AR_REG_TYPE = 1, STRB_WIDTH = 4}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH"] }
+extra_env = { PARAM_ADDR_WIDTH = "32", PARAM_AR_REG_TYPE = "1", PARAM_AW_REG_TYPE = "1", PARAM_B_REG_TYPE = "1", PARAM_DATA_WIDTH = "32", PARAM_R_REG_TYPE = "1", PARAM_STRB_WIDTH = "4", PARAM_W_REG_TYPE = "1" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.022
+run = { median = 1.274, min = 1.228, max = 1.353 }
+[design.verilator]
+status = "completes"
+build = 6.173
+run = { median = 1.14, min = 1.131, max = 1.241 }
+[[design]]
+name = "axil-adapter"
+description = "AXI-Lite data-width adapter"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axi"
+revision = "516bd5dadc3365b7f9e225d2af8fe0b8d804fe53"
+url = "https://github.com/alexforencich/verilog-axi/archive/516bd5dadc3365b7f9e225d2af8fe0b8d804fe53.tar.gz"
+sha256 = "4aaed32673e91a2174ec8e29ee11cc5ef48e00bf01e959b040615f89839e095d"
+licence = "MIT"
+paths = ["rtl/axil_adapter.v", "rtl/axil_adapter_rd.v", "rtl/axil_adapter_wr.v", "tb/axil_adapter"]
+rtl = ["rtl/axil_adapter.v", "rtl/axil_adapter_wr.v", "rtl/axil_adapter_rd.v"]
+lines = 795
+top = "axil_adapter"
+sources = ["rtl/axil_adapter.v", "rtl/axil_adapter_wr.v", "rtl/axil_adapter_rd.v"]
+test_module = "test_axil_adapter"
+python_path = ["tb/axil_adapter"]
+parameters = {M_STRB_WIDTH = 4, S_DATA_WIDTH = 32, M_DATA_WIDTH = 32, ADDR_WIDTH = 32, S_STRB_WIDTH = 4}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH", "-Wno-CASEINCOMPLETE"] }
+extra_env = { PARAM_ADDR_WIDTH = "32", PARAM_M_DATA_WIDTH = "32", PARAM_M_STRB_WIDTH = "4", PARAM_S_DATA_WIDTH = "32", PARAM_S_STRB_WIDTH = "4" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.013
+run = { median = 1.528, min = 1.498, max = 1.596 }
+[design.verilator]
+status = "completes"
+build = 6.225
+run = { median = 1.252, min = 1.248, max = 1.336 }
+[[design]]
+name = "axi-register"
+description = "AXI register slice"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axi"
+revision = "516bd5dadc3365b7f9e225d2af8fe0b8d804fe53"
+url = "https://github.com/alexforencich/verilog-axi/archive/516bd5dadc3365b7f9e225d2af8fe0b8d804fe53.tar.gz"
+sha256 = "4aaed32673e91a2174ec8e29ee11cc5ef48e00bf01e959b040615f89839e095d"
+licence = "MIT"
+paths = ["rtl/axi_register.v", "rtl/axi_register_rd.v", "rtl/axi_register_wr.v", "tb/axi_register"]
+rtl = ["rtl/axi_register.v", "rtl/axi_register_wr.v", "rtl/axi_register_rd.v"]
+lines = 1545
+top = "axi_register"
+sources = ["rtl/axi_register.v", "rtl/axi_register_wr.v", "rtl/axi_register_rd.v"]
+test_module = "test_axi_register"
+python_path = ["tb/axi_register"]
+parameters = {R_REG_TYPE = 2, DATA_WIDTH = 32, ID_WIDTH = 8, WUSER_ENABLE = 0, B_REG_TYPE = 2, RUSER_ENABLE = 0, W_REG_TYPE = 2, WUSER_WIDTH = 1, ADDR_WIDTH = 32, AW_REG_TYPE = 2, BUSER_WIDTH = 1, BUSER_ENABLE = 0, AWUSER_ENABLE = 0, RUSER_WIDTH = 1, AWUSER_WIDTH = 1, AR_REG_TYPE = 2, ARUSER_WIDTH = 1, ARUSER_ENABLE = 0, STRB_WIDTH = 4}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH", "-Wno-CASEINCOMPLETE"] }
+extra_env = { PARAM_ADDR_WIDTH = "32", PARAM_ARUSER_ENABLE = "0", PARAM_ARUSER_WIDTH = "1", PARAM_AR_REG_TYPE = "2", PARAM_AWUSER_ENABLE = "0", PARAM_AWUSER_WIDTH = "1", PARAM_AW_REG_TYPE = "2", PARAM_BUSER_ENABLE = "0", PARAM_BUSER_WIDTH = "1", PARAM_B_REG_TYPE = "2", PARAM_DATA_WIDTH = "32", PARAM_ID_WIDTH = "8", PARAM_RUSER_ENABLE = "0", PARAM_RUSER_WIDTH = "1", PARAM_R_REG_TYPE = "2", PARAM_STRB_WIDTH = "4", PARAM_WUSER_ENABLE = "0", PARAM_WUSER_WIDTH = "1", PARAM_W_REG_TYPE = "2" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.018
+run = { median = 38.854, min = 36.558, max = 45.615 }
+[design.verilator]
+status = "completes"
+build = 6.428
+run = { median = 30.769, min = 30.266, max = 35.03 }
+[[design]]
+name = "axi-adapter"
+description = "AXI data-width adapter"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axi"
+revision = "516bd5dadc3365b7f9e225d2af8fe0b8d804fe53"
+url = "https://github.com/alexforencich/verilog-axi/archive/516bd5dadc3365b7f9e225d2af8fe0b8d804fe53.tar.gz"
+sha256 = "4aaed32673e91a2174ec8e29ee11cc5ef48e00bf01e959b040615f89839e095d"
+licence = "MIT"
+paths = ["rtl/axi_adapter.v", "rtl/axi_adapter_rd.v", "rtl/axi_adapter_wr.v", "tb/axi_adapter"]
+rtl = ["rtl/axi_adapter.v", "rtl/axi_adapter_wr.v", "rtl/axi_adapter_rd.v"]
+lines = 1789
+top = "axi_adapter"
+sources = ["rtl/axi_adapter.v", "rtl/axi_adapter_wr.v", "rtl/axi_adapter_rd.v"]
+test_module = "test_axi_adapter"
+python_path = ["tb/axi_adapter"]
+parameters = {M_STRB_WIDTH = 4, ID_WIDTH = 8, CONVERT_NARROW_BURST = 1, WUSER_ENABLE = 0, S_DATA_WIDTH = 32, RUSER_ENABLE = 0, M_DATA_WIDTH = 32, WUSER_WIDTH = 1, ADDR_WIDTH = 32, BUSER_WIDTH = 1, BUSER_ENABLE = 0, S_STRB_WIDTH = 4, AWUSER_ENABLE = 0, RUSER_WIDTH = 1, AWUSER_WIDTH = 1, ARUSER_WIDTH = 1, ARUSER_ENABLE = 0, FORWARD_ID = 1, CONVERT_BURST = 1}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH", "-Wno-CASEINCOMPLETE"] }
+extra_env = { PARAM_ADDR_WIDTH = "32", PARAM_ARUSER_ENABLE = "0", PARAM_ARUSER_WIDTH = "1", PARAM_AWUSER_ENABLE = "0", PARAM_AWUSER_WIDTH = "1", PARAM_BUSER_ENABLE = "0", PARAM_BUSER_WIDTH = "1", PARAM_CONVERT_BURST = "1", PARAM_CONVERT_NARROW_BURST = "1", PARAM_FORWARD_ID = "1", PARAM_ID_WIDTH = "8", PARAM_M_DATA_WIDTH = "32", PARAM_M_STRB_WIDTH = "4", PARAM_RUSER_ENABLE = "0", PARAM_RUSER_WIDTH = "1", PARAM_S_DATA_WIDTH = "32", PARAM_S_STRB_WIDTH = "4", PARAM_WUSER_ENABLE = "0", PARAM_WUSER_WIDTH = "1" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.016
+run = { median = 37.129, min = 34.23, max = 38.229 }
+[design.verilator]
+status = "completes"
+build = 7.714
+run = { median = 29.505, min = 28.503, max = 31.639 }
+[[design]]
+name = "axi-ram"
+description = "AXI RAM"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axi"
+revision = "516bd5dadc3365b7f9e225d2af8fe0b8d804fe53"
+url = "https://github.com/alexforencich/verilog-axi/archive/516bd5dadc3365b7f9e225d2af8fe0b8d804fe53.tar.gz"
+sha256 = "4aaed32673e91a2174ec8e29ee11cc5ef48e00bf01e959b040615f89839e095d"
+licence = "MIT"
+paths = ["rtl/axi_ram.v", "tb/axi_ram"]
+rtl = ["rtl/axi_ram.v"]
+lines = 373
+top = "axi_ram"
+sources = ["rtl/axi_ram.v"]
+test_module = "test_axi_ram"
+python_path = ["tb/axi_ram"]
+parameters = {DATA_WIDTH = 32, ID_WIDTH = 8, ADDR_WIDTH = 16, PIPELINE_OUTPUT = 0, STRB_WIDTH = 4}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH", "-Wno-CASEINCOMPLETE"] }
+extra_env = { PARAM_ADDR_WIDTH = "16", PARAM_DATA_WIDTH = "32", PARAM_ID_WIDTH = "8", PARAM_PIPELINE_OUTPUT = "0", PARAM_STRB_WIDTH = "4" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.01
+run = { median = 33.745, min = 33.176, max = 35.147 }
+[design.verilator]
+status = "completes"
+build = 8.263
+run = { median = 22.719, min = 22.565, max = 24.582 }
+[[design]]
+name = "axil-cdc"
+description = "AXI-Lite clock-domain crossing"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axi"
+revision = "516bd5dadc3365b7f9e225d2af8fe0b8d804fe53"
+url = "https://github.com/alexforencich/verilog-axi/archive/516bd5dadc3365b7f9e225d2af8fe0b8d804fe53.tar.gz"
+sha256 = "4aaed32673e91a2174ec8e29ee11cc5ef48e00bf01e959b040615f89839e095d"
+licence = "MIT"
+paths = ["rtl/axil_cdc.v", "rtl/axil_cdc_rd.v", "rtl/axil_cdc_wr.v", "tb/axil_cdc"]
+rtl = ["rtl/axil_cdc.v", "rtl/axil_cdc_wr.v", "rtl/axil_cdc_rd.v"]
+lines = 613
+top = "axil_cdc"
+sources = ["rtl/axil_cdc.v", "rtl/axil_cdc_wr.v", "rtl/axil_cdc_rd.v"]
+test_module = "test_axil_cdc"
+python_path = ["tb/axil_cdc"]
+parameters = {DATA_WIDTH = 32, ADDR_WIDTH = 32, STRB_WIDTH = 4}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH", "-Wno-CASEINCOMPLETE"] }
+extra_env = { PARAM_ADDR_WIDTH = "32", PARAM_DATA_WIDTH = "32", PARAM_STRB_WIDTH = "4" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.015
+run = { median = 2.65, min = 2.638, max = 2.783 }
+[design.verilator]
+status = "completes"
+build = 6.842
+run = { median = 2.23, min = 2.127, max = 2.629 }
+[[design]]
+name = "axis-register"
+description = "AXI-Stream register slice"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axis"
+revision = "48ff7a7e2ef782cf778d47910cf85835c64b1bce"
+url = "https://github.com/alexforencich/verilog-axis/archive/48ff7a7e2ef782cf778d47910cf85835c64b1bce.tar.gz"
+sha256 = "92d714f9a4711491375c3794d5916860cffc776d91fb4b8c548f4cbd4c562aff"
+licence = "MIT"
+paths = ["rtl/axis_register.v", "tb/axis_register"]
+rtl = ["rtl/axis_register.v"]
+lines = 280
+top = "axis_register"
+sources = ["rtl/axis_register.v"]
+test_module = "test_axis_register"
+python_path = ["tb/axis_register"]
+parameters = {DATA_WIDTH = 8, ID_WIDTH = 8, ID_ENABLE = 1, USER_WIDTH = 1, LAST_ENABLE = 1, DEST_WIDTH = 8, DEST_ENABLE = 1, REG_TYPE = 2, USER_ENABLE = 1, KEEP_WIDTH = 1, KEEP_ENABLE = 0}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH"] }
+extra_env = { PARAM_DATA_WIDTH = "8", PARAM_DEST_ENABLE = "1", PARAM_DEST_WIDTH = "8", PARAM_ID_ENABLE = "1", PARAM_ID_WIDTH = "8", PARAM_KEEP_ENABLE = "0", PARAM_KEEP_WIDTH = "1", PARAM_LAST_ENABLE = "1", PARAM_REG_TYPE = "2", PARAM_USER_ENABLE = "1", PARAM_USER_WIDTH = "1" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.009
+run = { median = 1.411, min = 1.393, max = 1.427 }
+[design.verilator]
+status = "completes"
+build = 6.099
+run = { median = 0.998, min = 0.985, max = 1.01 }
+[[design]]
+name = "axis-adapter"
+description = "AXI-Stream data-width adapter"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axis"
+revision = "48ff7a7e2ef782cf778d47910cf85835c64b1bce"
+url = "https://github.com/alexforencich/verilog-axis/archive/48ff7a7e2ef782cf778d47910cf85835c64b1bce.tar.gz"
+sha256 = "92d714f9a4711491375c3794d5916860cffc776d91fb4b8c548f4cbd4c562aff"
+licence = "MIT"
+paths = ["rtl/axis_adapter.v", "tb/axis_adapter"]
+rtl = ["rtl/axis_adapter.v"]
+lines = 327
+top = "axis_adapter"
+sources = ["rtl/axis_adapter.v"]
+test_module = "test_axis_adapter"
+python_path = ["tb/axis_adapter"]
+parameters = {ID_WIDTH = 8, ID_ENABLE = 1, USER_WIDTH = 1, S_DATA_WIDTH = 8, M_KEEP_WIDTH = 1, DEST_WIDTH = 8, M_DATA_WIDTH = 8, M_KEEP_ENABLE = 0, S_KEEP_WIDTH = 1, DEST_ENABLE = 1, USER_ENABLE = 1, S_KEEP_ENABLE = 0}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH"] }
+extra_env = { PARAM_DEST_ENABLE = "1", PARAM_DEST_WIDTH = "8", PARAM_ID_ENABLE = "1", PARAM_ID_WIDTH = "8", PARAM_M_DATA_WIDTH = "8", PARAM_M_KEEP_ENABLE = "0", PARAM_M_KEEP_WIDTH = "1", PARAM_S_DATA_WIDTH = "8", PARAM_S_KEEP_ENABLE = "0", PARAM_S_KEEP_WIDTH = "1", PARAM_USER_ENABLE = "1", PARAM_USER_WIDTH = "1" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.01
+run = { median = 1.346, min = 1.34, max = 1.351 }
+[design.verilator]
+status = "completes"
+build = 5.913
+run = { median = 1.033, min = 0.969, max = 1.087 }
+[[design]]
+name = "axis-rate-limit"
+description = "AXI-Stream rate limiter"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axis"
+revision = "48ff7a7e2ef782cf778d47910cf85835c64b1bce"
+url = "https://github.com/alexforencich/verilog-axis/archive/48ff7a7e2ef782cf778d47910cf85835c64b1bce.tar.gz"
+sha256 = "92d714f9a4711491375c3794d5916860cffc776d91fb4b8c548f4cbd4c562aff"
+licence = "MIT"
+paths = ["rtl/axis_rate_limit.v", "tb/axis_rate_limit"]
+rtl = ["rtl/axis_rate_limit.v"]
+lines = 260
+top = "axis_rate_limit"
+sources = ["rtl/axis_rate_limit.v"]
+test_module = "test_axis_rate_limit"
+python_path = ["tb/axis_rate_limit"]
+parameters = {DATA_WIDTH = 8, ID_WIDTH = 8, ID_ENABLE = 1, USER_WIDTH = 1, LAST_ENABLE = 1, DEST_WIDTH = 8, DEST_ENABLE = 1, USER_ENABLE = 1, KEEP_WIDTH = 1, KEEP_ENABLE = 0}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH"] }
+extra_env = { PARAM_DATA_WIDTH = "8", PARAM_DEST_ENABLE = "1", PARAM_DEST_WIDTH = "8", PARAM_ID_ENABLE = "1", PARAM_ID_WIDTH = "8", PARAM_KEEP_ENABLE = "0", PARAM_KEEP_WIDTH = "1", PARAM_LAST_ENABLE = "1", PARAM_USER_ENABLE = "1", PARAM_USER_WIDTH = "1" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.01
+run = { median = 2.476, min = 2.463, max = 2.569 }
+[design.verilator]
+status = "completes"
+build = 6.073
+run = { median = 1.524, min = 1.485, max = 1.603 }
+[[design]]
+name = "axis-srl-fifo"
+description = "AXI-Stream SRL FIFO"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axis"
+revision = "48ff7a7e2ef782cf778d47910cf85835c64b1bce"
+url = "https://github.com/alexforencich/verilog-axis/archive/48ff7a7e2ef782cf778d47910cf85835c64b1bce.tar.gz"
+sha256 = "92d714f9a4711491375c3794d5916860cffc776d91fb4b8c548f4cbd4c562aff"
+licence = "MIT"
+paths = ["rtl/axis_srl_fifo.v", "tb/axis_srl_fifo"]
+rtl = ["rtl/axis_srl_fifo.v"]
+lines = 199
+top = "axis_srl_fifo"
+sources = ["rtl/axis_srl_fifo.v"]
+test_module = "test_axis_srl_fifo"
+python_path = ["tb/axis_srl_fifo"]
+parameters = {DATA_WIDTH = 8, ID_WIDTH = 8, ID_ENABLE = 1, USER_WIDTH = 1, DEST_WIDTH = 8, DEPTH = 1024, DEST_ENABLE = 1, USER_ENABLE = 1, KEEP_WIDTH = 1, KEEP_ENABLE = 0}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH"] }
+extra_env = { PARAM_DATA_WIDTH = "8", PARAM_DEPTH = "1024", PARAM_DEST_ENABLE = "1", PARAM_DEST_WIDTH = "8", PARAM_ID_ENABLE = "1", PARAM_ID_WIDTH = "8", PARAM_KEEP_ENABLE = "0", PARAM_KEEP_WIDTH = "1", PARAM_USER_ENABLE = "1", PARAM_USER_WIDTH = "1" }
+ci = false
+[design.icarus]
+status = "completes"
+build = 0.01
+run = { median = 6.816, min = 6.786, max = 7.062 }
+[design.verilator]
+status = "fails"
+reason = "Verilator 5.054 refuses the design: the shift register data_reg has driving blocks on two clocks (MULTIDRIVEN), a lint warning it treats as an error and the design's own recipe does not silence"
+[[design]]
+name = "eth-axis-rx"
+description = "Ethernet MAC receive path"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-ethernet"
+revision = "77320a9471d19c7dd383914bc049e02d9f4f1ffb"
+url = "https://github.com/alexforencich/verilog-ethernet/archive/77320a9471d19c7dd383914bc049e02d9f4f1ffb.tar.gz"
+sha256 = "80f024be6f482357f13a3bc5d91276accc0035fc10d65e5cc1e986907ffd04c8"
+licence = "MIT"
+paths = ["rtl/eth_axis_rx.v", "tb/eth_axis_rx"]
+rtl = ["rtl/eth_axis_rx.v"]
+lines = 405
+top = "eth_axis_rx"
+sources = ["rtl/eth_axis_rx.v"]
+test_module = "test_eth_axis_rx"
+python_path = ["tb/eth_axis_rx"]
+parameters = {DATA_WIDTH = 8, KEEP_WIDTH = 1, KEEP_ENABLE = 0}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH"] }
+extra_env = { PARAM_DATA_WIDTH = "8", PARAM_KEEP_ENABLE = "0", PARAM_KEEP_WIDTH = "1" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.011
+run = { median = 15.975, min = 15.283, max = 16.536 }
+[design.verilator]
+status = "completes"
+build = 5.921
+run = { median = 9.459, min = 9.393, max = 9.556 }
+[[design]]
+name = "eth-axis-tx"
+description = "Ethernet MAC transmit path"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-ethernet"
+revision = "77320a9471d19c7dd383914bc049e02d9f4f1ffb"
+url = "https://github.com/alexforencich/verilog-ethernet/archive/77320a9471d19c7dd383914bc049e02d9f4f1ffb.tar.gz"
+sha256 = "80f024be6f482357f13a3bc5d91276accc0035fc10d65e5cc1e986907ffd04c8"
+licence = "MIT"
+paths = ["rtl/eth_axis_tx.v", "tb/eth_axis_tx"]
+rtl = ["rtl/eth_axis_tx.v"]
+lines = 409
+top = "eth_axis_tx"
+sources = ["rtl/eth_axis_tx.v"]
+test_module = "test_eth_axis_tx"
+python_path = ["tb/eth_axis_tx"]
+parameters = {DATA_WIDTH = 8, KEEP_WIDTH = 1, KEEP_ENABLE = 0}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH"] }
+extra_env = { PARAM_DATA_WIDTH = "8", PARAM_KEEP_ENABLE = "0", PARAM_KEEP_WIDTH = "1" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.011
+run = { median = 14.631, min = 14.542, max = 14.768 }
+[design.verilator]
+status = "completes"
+build = 5.847
+run = { median = 9.448, min = 9.323, max = 9.673 }
+[[design]]
+name = "axi-cdma"
+description = "AXI central DMA engine"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axi"
+revision = "516bd5dadc3365b7f9e225d2af8fe0b8d804fe53"
+url = "https://github.com/alexforencich/verilog-axi/archive/516bd5dadc3365b7f9e225d2af8fe0b8d804fe53.tar.gz"
+sha256 = "4aaed32673e91a2174ec8e29ee11cc5ef48e00bf01e959b040615f89839e095d"
+licence = "MIT"
+paths = ["rtl/axi_cdma.v", "tb/axi_cdma"]
+rtl = ["rtl/axi_cdma.v"]
+lines = 798
+top = "axi_cdma"
+sources = ["rtl/axi_cdma.v"]
+test_module = "test_axi_cdma"
+python_path = ["tb/axi_cdma"]
+parameters = {AXI_ADDR_WIDTH = 16, ENABLE_UNALIGNED = 0, AXI_STRB_WIDTH = 4, LEN_WIDTH = 20, AXI_DATA_WIDTH = 32, TAG_WIDTH = 8, AXI_MAX_BURST_LEN = 16, AXI_ID_WIDTH = 8}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH", "-Wno-CASEINCOMPLETE"] }
+extra_env = { PARAM_AXI_ADDR_WIDTH = "16", PARAM_AXI_DATA_WIDTH = "32", PARAM_AXI_ID_WIDTH = "8", PARAM_AXI_MAX_BURST_LEN = "16", PARAM_AXI_STRB_WIDTH = "4", PARAM_ENABLE_UNALIGNED = "0", PARAM_LEN_WIDTH = "20", PARAM_TAG_WIDTH = "8" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.013
+run = { median = 3.121, min = 3.053, max = 3.446 }
+[design.verilator]
+status = "completes"
+build = 6.42
+run = { median = 2.001, min = 1.998, max = 2.03 }
+[[design]]
+name = "axil-dp-ram"
+description = "AXI-Lite dual-port RAM"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axi"
+revision = "516bd5dadc3365b7f9e225d2af8fe0b8d804fe53"
+url = "https://github.com/alexforencich/verilog-axi/archive/516bd5dadc3365b7f9e225d2af8fe0b8d804fe53.tar.gz"
+sha256 = "4aaed32673e91a2174ec8e29ee11cc5ef48e00bf01e959b040615f89839e095d"
+licence = "MIT"
+paths = ["rtl/axil_dp_ram.v", "tb/axil_dp_ram"]
+rtl = ["rtl/axil_dp_ram.v"]
+lines = 315
+top = "axil_dp_ram"
+sources = ["rtl/axil_dp_ram.v"]
+test_module = "test_axil_dp_ram"
+python_path = ["tb/axil_dp_ram"]
+parameters = {DATA_WIDTH = 32, ADDR_WIDTH = 16, PIPELINE_OUTPUT = 0, STRB_WIDTH = 4}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH"] }
+extra_env = { PARAM_ADDR_WIDTH = "16", PARAM_DATA_WIDTH = "32", PARAM_PIPELINE_OUTPUT = "0", PARAM_STRB_WIDTH = "4" }
+ci = false
+[design.icarus]
+status = "completes"
+build = 0.011
+run = { median = 2.136, min = 2.094, max = 2.166 }
+[design.verilator]
+status = "fails"
+reason = "Verilator 5.054 refuses the design: a signal in rtl/axil_dp_ram.v has driving blocks on two clocks (MULTIDRIVEN), a lint warning it treats as an error and the design's own recipe does not silence"
+[[design]]
+name = "axi-dma-rd"
+description = "AXI DMA read engine"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axi"
+revision = "516bd5dadc3365b7f9e225d2af8fe0b8d804fe53"
+url = "https://github.com/alexforencich/verilog-axi/archive/516bd5dadc3365b7f9e225d2af8fe0b8d804fe53.tar.gz"
+sha256 = "4aaed32673e91a2174ec8e29ee11cc5ef48e00bf01e959b040615f89839e095d"
+licence = "MIT"
+paths = ["rtl/axi_dma_rd.v", "tb/axi_dma_rd"]
+rtl = ["rtl/axi_dma_rd.v"]
+lines = 692
+top = "axi_dma_rd"
+sources = ["rtl/axi_dma_rd.v"]
+test_module = "test_axi_dma_rd"
+python_path = ["tb/axi_dma_rd"]
+parameters = {AXI_ADDR_WIDTH = 16, AXIS_USER_ENABLE = 1, AXIS_USER_WIDTH = 1, ENABLE_UNALIGNED = 0, AXI_STRB_WIDTH = 4, AXIS_DEST_WIDTH = 8, AXIS_ID_ENABLE = 1, AXIS_KEEP_WIDTH = 4, AXIS_DEST_ENABLE = 0, LEN_WIDTH = 20, AXI_DATA_WIDTH = 32, AXIS_DATA_WIDTH = 32, AXIS_ID_WIDTH = 8, TAG_WIDTH = 8, AXIS_LAST_ENABLE = 1, AXI_MAX_BURST_LEN = 16, AXI_ID_WIDTH = 8, AXIS_KEEP_ENABLE = 1, ENABLE_SG = 0}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH", "-Wno-CASEINCOMPLETE"] }
+extra_env = { PARAM_AXIS_DATA_WIDTH = "32", PARAM_AXIS_DEST_ENABLE = "0", PARAM_AXIS_DEST_WIDTH = "8", PARAM_AXIS_ID_ENABLE = "1", PARAM_AXIS_ID_WIDTH = "8", PARAM_AXIS_KEEP_ENABLE = "1", PARAM_AXIS_KEEP_WIDTH = "4", PARAM_AXIS_LAST_ENABLE = "1", PARAM_AXIS_USER_ENABLE = "1", PARAM_AXIS_USER_WIDTH = "1", PARAM_AXI_ADDR_WIDTH = "16", PARAM_AXI_DATA_WIDTH = "32", PARAM_AXI_ID_WIDTH = "8", PARAM_AXI_MAX_BURST_LEN = "16", PARAM_AXI_STRB_WIDTH = "4", PARAM_ENABLE_SG = "0", PARAM_ENABLE_UNALIGNED = "0", PARAM_LEN_WIDTH = "20", PARAM_TAG_WIDTH = "8" }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.013
+run = { median = 1.221, min = 1.08, max = 1.238 }
+[design.verilator]
+status = "completes"
+build = 7.607
+run = { median = 0.801, min = 0.689, max = 0.857 }
+[[design]]
+name = "axi-dma-wr"
+description = "AXI DMA write engine"
+category = "interface"
+level = "rtl"
+testbench = "cocotb"
+language = "Verilog-2005"
+source = "https://github.com/alexforencich/verilog-axi"
+revision = "516bd5dadc3365b7f9e225d2af8fe0b8d804fe53"
+url = "https://github.com/alexforencich/verilog-axi/archive/516bd5dadc3365b7f9e225d2af8fe0b8d804fe53.tar.gz"
+sha256 = "4aaed32673e91a2174ec8e29ee11cc5ef48e00bf01e959b040615f89839e095d"
+licence = "MIT"
+paths = ["rtl/axi_dma_wr.v", "tb/axi_dma_wr"]
+rtl = ["rtl/axi_dma_wr.v"]
+lines = 942
+top = "axi_dma_wr"
+sources = ["rtl/axi_dma_wr.v"]
+test_module = "test_axi_dma_wr"
+python_path = ["tb/axi_dma_wr"]
+parameters = {AXI_ADDR_WIDTH = 16, AXIS_USER_ENABLE = 1, AXIS_USER_WIDTH = 1, ENABLE_UNALIGNED = 0, AXI_STRB_WIDTH = 4, AXIS_DEST_WIDTH = 8, AXIS_ID_ENABLE = 1, AXIS_KEEP_WIDTH = 4, AXIS_DEST_ENABLE = 0, LEN_WIDTH = 20, AXI_DATA_WIDTH = 32, AXIS_DATA_WIDTH = 32, AXIS_ID_WIDTH = 8, TAG_WIDTH = 8, AXIS_LAST_ENABLE = 1, AXI_MAX_BURST_LEN = 16, AXI_ID_WIDTH = 8, AXIS_KEEP_ENABLE = 1, ENABLE_SG = 0}
+build_args = { verilator = ["-Wno-SELRANGE", "-Wno-WIDTH", "-Wno-CASEINCOMPLETE"] }
+extra_env = { PARAM_AXIS_DATA_WIDTH = "32", PARAM_AXIS_DEST_ENABLE = "0", PARAM_AXIS_DEST_WIDTH = "8", PARAM_AXIS_ID_ENABLE = "1", PARAM_AXIS_ID_WIDTH = "8", PARAM_AXIS_KEEP_ENABLE = "1", PARAM_AXIS_KEEP_WIDTH = "4", PARAM_AXIS_LAST_ENABLE = "1", PARAM_AXIS_USER_ENABLE = "1", PARAM_AXIS_USER_WIDTH = "1", PARAM_AXI_ADDR_WIDTH = "16", PARAM_AXI_DATA_WIDTH = "32", PARAM_AXI_ID_WIDTH = "8", PARAM_AXI_MAX_BURST_LEN = "16", PARAM_AXI_STRB_WIDTH = "4", PARAM_ENABLE_SG = "0", PARAM_ENABLE_UNALIGNED = "0", PARAM_LEN_WIDTH = "20", PARAM_TAG_WIDTH = "8" }
+ci = false
+[design.icarus]
+status = "completes"
+build = 0.02
+run = { median = 4.126, min = 3.398, max = 4.702 }
+[design.verilator]
+status = "fails"
+reason = "Verilator 5.054 refuses the design: a port named abort matches a C++ common word (SYMRSVDWORD), a lint warning it treats as an error and the design's own recipe does not silence"
