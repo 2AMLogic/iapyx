@@ -8,19 +8,25 @@ comments, tables, messages or test files are copied or translated from
 another simulator, whatever its licence.
 
 Learning from other projects is encouraged. What you may have open depends
-on the licence (read on 2026-12-14; check again before relying on a row):
+on the licence. Every source the project uses, its licence, the date that
+licence was last read and the class below that applies are kept in one
+place, the sources register: [`docs/sources.md`](docs/sources.md). Add a
+row before opening a source that is not there, and read a row again before
+relying on it.
 
-| Source | Licence | Rule |
-|---|---|---|
-| IEEE 1364, IEEE 1800, IEEE 1497 (SDF), papers, textbooks, tool manuals | n/a | Read freely; cite the clause in the code that implements it |
-| slang, cocotb, Yosys, sv-tests | MIT, BSD-3-Clause, ISC, ISC | May be read for design ideas. Do not copy or transliterate. Running sv-tests against iapyx is the point of it |
-| Icarus Verilog and its `ivtest` suite, GTKWave | GPL-2.0 | Run as external programs. Source only through the spec route below |
-| Verilator | LGPL-3.0 or Artistic-2.0 (dual, per its own notice) | Run as an external program. Source only through the spec route below |
+- **Open to all.** Standards, papers, textbooks, tool manuals and
+  permissively licensed projects may be read for understanding and for
+  design ideas. Cite the clause, the paper or the document in the code that
+  implements it. Nothing is copied or transliterated from any of them.
+- **Spec route only.** Copyleft simulators, suites and tools are run as
+  external programs and nothing more. Their source is opened only on a
+  `Spec:` issue, by a session that writes a specification and no engine
+  code: the spec route below.
 
-Running any of these as an external program is fine: the reference
-simulators are oracles, and a test suite executed against iapyx is not
-part of iapyx. Do not commit GPL test files to this repository; fetch
-them by pinned reference.
+Running any source in the register as an external program is fine: the
+reference simulators are oracles, and a test suite executed against iapyx
+is not part of iapyx. Do not commit GPL test files to this repository;
+fetch them by pinned reference.
 
 ## The spec route for copyleft sources
 
@@ -60,6 +66,6 @@ project's working practice, not as legal advice.
   ISC, Zlib, Unicode-3.0) and come from crates.io.
 - A performance claim in the README or docs names the design, the
   hardware, the thread count, the reference version and the command that
-  reproduces it.
+  reproduces it. The protocol is in [`docs/benchmarks.md`](docs/benchmarks.md).
 - A language feature lands with its conformance tests and a differential
   test against the references.

@@ -1,0 +1,104 @@
+# Architecture
+
+**Status: nothing runs yet.** The workspace holds one crate, and the crate
+holds a placeholder. This document is the map the engine is built into: the
+crates, the path data takes from source text to results, and the rules that
+keep the map true to the repository as code lands.
+
+`iapyx/tests/docs.rs` reads this document next to `Cargo.toml`. A crate
+that joins or leaves the workspace fails `cargo test` until the crate table
+below says so.
+
+## Crate layout
+
+One Cargo workspace at the repository root. A crate is named `iapyx` or
+`iapyx-<stage>`.
+
+| Crate | Stage | Status | What it does |
+|---|---|---|---|
+| `iapyx` | driver | built | The published crate. Today it holds a placeholder and no functionality. A stage that has no crate of its own yet starts here. |
+| `iapyx-preproc` | preprocessing | planned | Macro expansion, includes and conditional directives, with a source map back to the original text. |
+| `iapyx-syntax` | parsing | planned | A hand-written lexer and parser producing a lossless syntax tree, and a typed view over it. |
+| `iapyx-value` | kernel values | planned | Four-state vectors as two bit-planes, the operators of the standard, and net strengths. |
+
+*Built* means the crate is a workspace member today. *Planned* means a
+roadmap issue names the crate and no code exists yet. A crate moves from
+one to the other in the pull request that lands its code.
+
+Three rules hold the layout as it grows:
+
+- A new stage starts as a module of `iapyx` and becomes a crate when
+  something other than the driver uses it, or when its build or its
+  dependencies need to stand alone.
+- Crates depend on one another in one direction only, along the data flow:
+  a later stage may use an earlier one, never the reverse. `iapyx-value`
+  stands at the bottom; nothing in it knows about a design.
+- Netlist, waveform and results code is shared with
+  [capsaicin](https://github.com/2AMLogic/capsaicin) where the two projects
+  overlap. Check there before building a second one, and take shared code
+  by pinned reference.
+
+## Data flow
+
+A run takes source text in and returns results. It starts with the files
+named on the command line or in a filelist. Each stage's output is the next
+stage's input.
+
+| Stage | Input | Output | Crate | Status |
+|---|---|---|---|---|
+| Preprocessing | Source text | Directives resolved: macros expanded, files included, conditionals decided. Every position still maps to its original file, line and column. | `iapyx-preproc` | planned |
+| Parsing | Preprocessed text | A lossless syntax tree that keeps every token, and a typed view over it. | `iapyx-syntax` | planned |
+| Elaboration | A syntax tree | The design as a hierarchy of instances, nets and processes, with parameters and generate constructs resolved. | `iapyx` | planned |
+| Annotation | An elaborated gate-level design and an SDF file | The same design with delays attached. | `iapyx` | planned |
+| Compilation | An elaborated design, annotated where it has an SDF file | The kernel's intermediate representation. | `iapyx` | planned |
+| Simulation | The intermediate representation and the run options | Value changes over simulated time, under the standard's scheduling semantics, until the design finishes. | `iapyx`, `iapyx-value` | planned |
+| Results | Value changes and process output | The log, the waveform dump and an exit status. | `iapyx` | planned |
+
+Two things cross these stages rather than sit in one:
+
+- The VPI surface of the standard opens the kernel to a host program during
+  simulation. cocotb attaches to iapyx through it, registers callbacks, and
+  reads and writes values. It is part of the simulation stage and is
+  specified in a design note of its own.
+- A regression runs compilation once and simulation many times over the one
+  compiled design, with the tests of one design in the lanes of a machine
+  word and across cores.
+
+## Where the standard decides
+
+The IEEE standard decides at every stage, and Icarus Verilog and Verilator
+are the oracles ([README](../README.md#correctness)). In code, the clause a
+piece of behaviour implements is cited where it is implemented. By stage:
+
+- Preprocessing and parsing: the lexical conventions and the compiler
+  directives of IEEE 1364 and IEEE 1800.
+- Elaboration and compilation: hierarchy, parameters and generate
+  constructs, assignments, gate and switch types, specify blocks.
+- Annotation: IEEE 1497, Standard Delay Format.
+- Simulation: the scheduling semantics (IEEE 1800, clause 4), four-state
+  logic and strengths.
+- Results: the value change dump format, and the system tasks that print.
+- VPI: the VPI chapters of IEEE 1800.
+
+## Rules that hold across every stage
+
+- **Licence boundary.** Nothing is copied or translated from another
+  simulator. What may be opened is decided per source by the register in
+  [`sources.md`](sources.md).
+- **Differential testing.** A feature lands with tests against both
+  references. Where they disagree, the standard decides and the
+  disagreement is recorded.
+- **Whole-language scope.** An unsupported construct is reported with a
+  clear error and the gap is filed; the supported language is not narrowed
+  to make a piece of work easier.
+- **Measured performance.** A performance number follows
+  [`benchmarks.md`](benchmarks.md), and optimization follows a committed
+  profile.
+
+## Keeping this document true
+
+- A stage is marked *built* in the pull request that lands its code, and
+  its crate is marked *built* in the same change.
+- A part of the engine gets a design note of its own under `docs/` when it
+  is designed: the kernel, the VPI surface, gate-level timing, batching.
+  The note holds the detail; this document stays the map and links it.

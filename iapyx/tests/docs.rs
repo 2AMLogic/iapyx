@@ -1,0 +1,850 @@
+//! Checks that keep the documentation skeleton true to the repository it
+//! describes. `README.md` links the three documents under `docs/`, each
+//! document is the single home of the facts it states, and those facts match
+//! the repository: the crate table against `Cargo.toml`, the register against
+//! the specifications, the results table against its own field list. Each
+//! check reads the committed files, so a change that breaks a rule fails
+//! `cargo test` instead of waiting for a reader to notice.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+const README: &str = "README.md";
+const CONTRIBUTING: &str = "CONTRIBUTING.md";
+const CARGO_MANIFEST: &str = "Cargo.toml";
+const ARCHITECTURE: &str = "docs/architecture.md";
+const BENCHMARKS: &str = "docs/benchmarks.md";
+const SOURCES: &str = "docs/sources.md";
+const SKELETON: [&str; 3] = [ARCHITECTURE, BENCHMARKS, SOURCES];
+const LINKED_DOCS: [&str; 6] = [
+    README,
+    CONTRIBUTING,
+    ARCHITECTURE,
+    BENCHMARKS,
+    SOURCES,
+    "docs/specs/README.md",
+];
+
+const CRATE_HEADER: [&str; 4] = ["Crate", "Stage", "Status", "What it does"];
+const STAGE_HEADER: [&str; 5] = ["Stage", "Input", "Output", "Crate", "Status"];
+const FIELD_HEADER: [&str; 2] = ["Field", "What it records"];
+const REGISTER_HEADER: [&str; 7] = [
+    "Source",
+    "What it is",
+    "Licence",
+    "Access",
+    "Read on",
+    "Revision",
+    "Spec",
+];
+const SPEC_HEADER: [&str; 5] = ["Source", "Revision", "Licence", "Read on", "Scope"];
+const STATUSES: [&str; 2] = ["built", "planned"];
+const ACCESS: [&str; 2] = ["open to all", "spec route only"];
+const NONE: &str = "—";
+
+struct Table {
+    header: Vec<String>,
+    rows: Vec<Vec<String>>,
+}
+
+impl Table {
+    fn has_header(&self, expected: &[&str]) -> bool {
+        self.header.len() == expected.len()
+            && self
+                .header
+                .iter()
+                .zip(expected)
+                .all(|(found, wanted)| found.as_str() == *wanted)
+    }
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crate directory sits inside the repository")
+        .to_path_buf()
+}
+
+fn read(relative: &str) -> String {
+    let path = repo_root().join(relative);
+    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{relative}: {error}"))
+}
+
+fn fence_marker(line: &str) -> Option<String> {
+    let marker: String = line
+        .trim_start()
+        .chars()
+        .take_while(|character| *character == '`' || *character == '~')
+        .collect();
+    let first = marker.chars().next()?;
+    (marker.len() >= 3 && marker.chars().all(|character| character == first)).then_some(marker)
+}
+
+/// The lines outside every fenced block.
+fn unfenced(md: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut fence: Option<String> = None;
+    for line in md.lines() {
+        if let Some(marker) = fence_marker(line) {
+            if fence.as_deref() == Some(marker.as_str()) {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some(marker);
+            }
+            continue;
+        }
+        if fence.is_none() {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// The unfenced lines without the backticks of inline code, so that a name
+/// in code reads like the name.
+fn prose(md: &str) -> String {
+    unfenced(md)
+        .iter()
+        .map(|line| line.replace('`', ""))
+        .collect::<Vec<String>>()
+        .join("\n")
+}
+
+fn without_code(line: &str) -> String {
+    let mut text = String::new();
+    let mut code = false;
+    for character in line.chars() {
+        if character == '`' {
+            code = !code;
+        } else if !code {
+            text.push(character);
+        }
+    }
+    text
+}
+
+fn cells(line: &str) -> Vec<String> {
+    line.trim()
+        .trim_start_matches('|')
+        .trim_end_matches('|')
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+fn is_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('|') {
+        return false;
+    }
+    let found = cells(trimmed);
+    !found.is_empty()
+        && found.iter().all(|cell| {
+            !cell.is_empty()
+                && cell
+                    .chars()
+                    .all(|character| character == '-' || character == ':')
+        })
+}
+
+fn tables(md: &str) -> Vec<Table> {
+    let text = prose(md);
+    let lines: Vec<&str> = text.lines().collect();
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index + 1 < lines.len() {
+        if lines[index].trim_start().starts_with('|') && is_separator(lines[index + 1]) {
+            let mut rows = Vec::new();
+            let mut end = index + 2;
+            while end < lines.len() && lines[end].trim_start().starts_with('|') {
+                rows.push(cells(lines[end]));
+                end += 1;
+            }
+            found.push(Table {
+                header: cells(lines[index]),
+                rows,
+            });
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    found
+}
+
+/// The destination of every markdown link outside code.
+fn link_targets(md: &str) -> Vec<String> {
+    let text: Vec<String> = unfenced(md).iter().map(|line| without_code(line)).collect();
+    let text = text.join("\n");
+    let mut targets = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(open) = rest.find("](") {
+        let after = &rest[open + 2..];
+        let Some(close) = after.find(')') else {
+            break;
+        };
+        targets.push(after[..close].trim().to_string());
+        rest = &after[close + 1..];
+    }
+    targets
+}
+
+fn slug(heading: &str) -> String {
+    heading
+        .to_lowercase()
+        .chars()
+        .filter(|character| character.is_alphanumeric() || matches!(character, ' ' | '-' | '_'))
+        .collect::<String>()
+        .replace(' ', "-")
+}
+
+fn headings(md: &str) -> Vec<String> {
+    let text = prose(md);
+    text.lines()
+        .filter_map(|line| {
+            let level = line
+                .chars()
+                .take_while(|character| *character == '#')
+                .count();
+            (1..=6)
+                .contains(&level)
+                .then(|| slug(line[level..].trim_start()))
+        })
+        .collect()
+}
+
+fn broken_links(md: &str, from: &str) -> Vec<String> {
+    let document = repo_root().join(from);
+    let base = document.parent().expect("a document path");
+    link_targets(md)
+        .into_iter()
+        .filter(|target| {
+            !target.is_empty() && !target.contains("://") && !target.starts_with("mailto:")
+        })
+        .filter_map(|target| {
+            let (file, anchor) = target.split_once('#').unwrap_or((&target, ""));
+            let path = base.join(file);
+            if !path.exists() {
+                return Some(format!("{from}: `{target}` does not resolve"));
+            }
+            let text = fs::read_to_string(&path).ok()?;
+            if !anchor.is_empty() && !headings(&text).contains(&anchor.to_string()) {
+                return Some(format!("{from}: `{target}` names no heading"));
+            }
+            None
+        })
+        .collect()
+}
+
+/// A path with `.` dropped and `..` resolved, without touching the file
+/// system.
+fn normalize(path: &Path) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::CurDir => {}
+            component => resolved.push(component),
+        }
+    }
+    resolved
+}
+
+fn leap(year: u32) -> bool {
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap(year) => 29,
+        _ => 28,
+    }
+}
+
+fn is_date(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let (Ok(year), Ok(month), Ok(day)) = (
+        text[..4].parse::<u32>(),
+        text[5..7].parse::<u32>(),
+        text[8..].parse::<u32>(),
+    ) else {
+        return false;
+    };
+    (1..=12).contains(&month) && (1..=days_in_month(year, month)).contains(&day)
+}
+
+fn workspace_members(manifest: &str) -> Vec<String> {
+    let mut lines = manifest
+        .lines()
+        .skip_while(|line| !line.trim_start().starts_with("members"));
+    let mut list = lines
+        .next()
+        .expect("Cargo.toml declares its workspace members")
+        .to_string();
+    for line in lines.by_ref() {
+        list.push_str(line);
+        if line.contains(']') {
+            break;
+        }
+    }
+    list.split('"')
+        .skip(1)
+        .step_by(2)
+        .map(String::from)
+        .collect()
+}
+
+fn register_problems(md: &str) -> Vec<String> {
+    let Some(register) = tables(md)
+        .into_iter()
+        .find(|candidate| candidate.has_header(&REGISTER_HEADER))
+    else {
+        return vec![format!("no table with the header {REGISTER_HEADER:?}")];
+    };
+    let mut problems = Vec::new();
+    let mut sources = BTreeSet::new();
+    for (index, row) in register.rows.iter().enumerate() {
+        let name = format!("register row {} ({})", index + 1, row[0]);
+        if row.len() != REGISTER_HEADER.len() {
+            problems.push(format!(
+                "{name}: {} cells, expected {}",
+                row.len(),
+                REGISTER_HEADER.len()
+            ));
+            continue;
+        }
+        for (column, cell) in REGISTER_HEADER.iter().zip(row) {
+            if cell.is_empty() {
+                problems.push(format!("{name}: {column} is empty"));
+            }
+        }
+        if !ACCESS.contains(&row[3].as_str()) {
+            problems.push(format!(
+                "{name}: Access `{}` is neither `{}` nor `{}`",
+                row[3], ACCESS[0], ACCESS[1]
+            ));
+        }
+        if !is_date(&row[4]) {
+            problems.push(format!(
+                "{name}: Read on `{}` is not a calendar date",
+                row[4]
+            ));
+        }
+        let (revision, spec) = (row[5] != NONE, row[6] != NONE);
+        if revision != spec {
+            problems.push(format!("{name}: Revision and Spec are filled together"));
+        }
+        if revision && spec && link_targets(&row[6]).is_empty() {
+            problems.push(format!("{name}: Spec does not link to the specification"));
+        }
+        if !sources.insert((&row[0], &row[5])) {
+            problems.push(format!(
+                "{name}: repeats a Source and Revision already listed"
+            ));
+        }
+    }
+    problems
+}
+
+fn spec_header_problems(text: &str, spec: &str) -> Vec<String> {
+    SPEC_HEADER
+        .iter()
+        .filter(|field| {
+            let label = format!("{field}:");
+            !text
+                .lines()
+                .take(12)
+                .any(|line| line.trim_start().starts_with(&label))
+        })
+        .map(|field| format!("{spec}: the header has no {field} line"))
+        .collect()
+}
+
+fn specifications() -> Vec<String> {
+    let Ok(entries) = fs::read_dir(repo_root().join("docs/specs")) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension == "md")
+                && name != "README.md"
+        })
+        .map(|name| format!("docs/specs/{name}"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// `specs` pairs each specification's repository path with its text.
+fn provenance_problems(register: &str, specs: &[(String, String)]) -> Vec<String> {
+    let Some(found) = tables(register)
+        .into_iter()
+        .find(|candidate| candidate.has_header(&REGISTER_HEADER))
+    else {
+        return vec![format!("no table with the header {REGISTER_HEADER:?}")];
+    };
+    let docs = Path::new(SOURCES)
+        .parent()
+        .expect("the register lives under docs");
+    let mut problems = Vec::new();
+    for (spec, text) in specs {
+        problems.extend(spec_header_problems(text, spec));
+        let recorded = found.rows.iter().any(|row| {
+            row.get(6).is_some_and(|cell| {
+                link_targets(cell)
+                    .iter()
+                    .any(|target| normalize(&docs.join(target)) == Path::new(spec))
+            })
+        });
+        if !recorded {
+            problems.push(format!("{spec} has no row of {SOURCES} linking to it"));
+        }
+    }
+    problems
+}
+
+fn crate_problems(architecture: &str, members: &[String]) -> Vec<String> {
+    let Some(found) = tables(architecture)
+        .into_iter()
+        .find(|candidate| candidate.has_header(&CRATE_HEADER))
+    else {
+        return vec![format!("no table with the header {CRATE_HEADER:?}")];
+    };
+    let mut problems = Vec::new();
+    let mut statuses = BTreeMap::new();
+    for row in &found.rows {
+        if row.len() != CRATE_HEADER.len() {
+            problems.push(format!(
+                "crate row {row:?}: {} cells, expected {}",
+                row.len(),
+                CRATE_HEADER.len()
+            ));
+            continue;
+        }
+        let (name, status) = (row[0].trim().to_string(), row[2].trim().to_string());
+        if !STATUSES.contains(&status.as_str()) {
+            problems.push(format!(
+                "crate `{name}`: status `{status}` is neither `{}` nor `{}`",
+                STATUSES[0], STATUSES[1]
+            ));
+            continue;
+        }
+        if statuses.insert(name.clone(), status).is_some() {
+            problems.push(format!("crate `{name}` is listed twice"));
+        }
+    }
+    let built: BTreeSet<String> = statuses
+        .iter()
+        .filter(|(_, status)| *status == "built")
+        .map(|(name, _)| name.clone())
+        .collect();
+    let members: BTreeSet<String> = members.iter().cloned().collect();
+    for name in members.difference(&built) {
+        problems.push(format!(
+            "`{name}` is a workspace member but no crate row marks it built"
+        ));
+    }
+    for name in built.difference(&members) {
+        problems.push(format!(
+            "`{name}` is marked built but is not a workspace member"
+        ));
+    }
+    problems
+}
+
+fn stage_problems(architecture: &str) -> Vec<String> {
+    let found = tables(architecture);
+    let Some(stages) = found
+        .iter()
+        .find(|candidate| candidate.has_header(&STAGE_HEADER))
+    else {
+        return vec![format!("no table with the header {STAGE_HEADER:?}")];
+    };
+    let Some(crates) = found
+        .iter()
+        .find(|candidate| candidate.has_header(&CRATE_HEADER))
+    else {
+        return vec![format!("no table with the header {CRATE_HEADER:?}")];
+    };
+    let status_of = |name: &str| {
+        crates
+            .rows
+            .iter()
+            .filter(|row| row.len() >= CRATE_HEADER.len())
+            .find(|row| row[0].trim() == name)
+            .map(|row| row[2].trim())
+    };
+    let mut problems = Vec::new();
+    for row in &stages.rows {
+        if row.len() != STAGE_HEADER.len() {
+            problems.push(format!(
+                "stage row {row:?}: {} cells, expected {}",
+                row.len(),
+                STAGE_HEADER.len()
+            ));
+            continue;
+        }
+        let (stage, status) = (row[0].trim(), row[4].trim());
+        if !STATUSES.contains(&status) {
+            problems.push(format!(
+                "stage `{stage}`: status `{status}` is neither `{}` nor `{}`",
+                STATUSES[0], STATUSES[1]
+            ));
+            continue;
+        }
+        let names: Vec<String> = row[3]
+            .trim()
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != NONE)
+            .map(String::from)
+            .collect();
+        for name in &names {
+            match status_of(name) {
+                None => problems.push(format!(
+                    "stage `{stage}` names crate `{name}`, which the crate table does not list"
+                )),
+                Some(crate_status) if status == "built" && crate_status != "built" => problems
+                    .push(format!(
+                        "stage `{stage}` is built but crate `{name}` is {crate_status}"
+                    )),
+                _ => {}
+            }
+        }
+        if status == "built" && names.is_empty() {
+            problems.push(format!("stage `{stage}` is built but names no crate"));
+        }
+    }
+    problems
+}
+
+fn results_problems(benchmarks: &str) -> Vec<String> {
+    let found = tables(benchmarks);
+    let Some(fields) = found
+        .iter()
+        .find(|candidate| candidate.has_header(&FIELD_HEADER))
+    else {
+        return vec![format!("no table with the header {FIELD_HEADER:?}")];
+    };
+    let mut problems = Vec::new();
+    let mut required = Vec::new();
+    for row in &fields.rows {
+        if row.len() != FIELD_HEADER.len() || row[0].is_empty() || row[1].is_empty() {
+            problems.push(format!(
+                "field row {row:?}: a Field or its description is empty"
+            ));
+            continue;
+        }
+        required.push(row[0].clone());
+    }
+    if required.is_empty() {
+        problems.push("no field is listed".to_string());
+    }
+    let Some(results) = found.iter().find(|candidate| candidate.header == required) else {
+        problems.push(format!("no results table with the columns {required:?}"));
+        return problems;
+    };
+    for (index, row) in results.rows.iter().enumerate() {
+        let name = format!("result row {} ({})", index + 1, row[0]);
+        if row.len() != required.len() {
+            problems.push(format!(
+                "{name}: {} cells, expected {}",
+                row.len(),
+                required.len()
+            ));
+            continue;
+        }
+        for (field, cell) in required.iter().zip(row) {
+            if cell.is_empty() {
+                problems.push(format!("{name}: {field} is empty"));
+            }
+        }
+    }
+    problems
+}
+
+#[test]
+fn the_skeleton_documents_exist_and_the_readme_links_to_them() {
+    let linked = link_targets(&read(README));
+    for document in SKELETON {
+        assert!(
+            repo_root().join(document).is_file(),
+            "{document} does not exist"
+        );
+        assert!(
+            linked.iter().any(|target| target == document),
+            "{README} does not link to {document}"
+        );
+    }
+}
+
+#[test]
+fn every_relative_link_resolves() {
+    let mut broken = Vec::new();
+    for document in LINKED_DOCS {
+        broken.extend(broken_links(&read(document), document));
+    }
+    assert!(broken.is_empty(), "{}", broken.join("\n"));
+}
+
+#[test]
+fn contributing_keeps_the_rule_and_links_the_register() {
+    let contributing = read(CONTRIBUTING);
+    assert!(
+        link_targets(&contributing)
+            .iter()
+            .any(|target| target == SOURCES),
+        "{CONTRIBUTING} does not link to {SOURCES}"
+    );
+    let lists_licences = tables(&contributing).iter().any(|found| {
+        found
+            .header
+            .iter()
+            .any(|cell| cell.eq_ignore_ascii_case("licence"))
+    });
+    assert!(
+        !lists_licences,
+        "{CONTRIBUTING} lists sources itself; {SOURCES} is the single register"
+    );
+}
+
+#[test]
+fn the_register_is_complete() {
+    let problems = register_problems(&read(SOURCES));
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn every_specification_records_its_provenance() {
+    let specs: Vec<(String, String)> = specifications()
+        .iter()
+        .map(|spec| (spec.clone(), read(spec)))
+        .collect();
+    let problems = provenance_problems(&read(SOURCES), &specs);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn the_crate_table_matches_the_workspace() {
+    let problems = crate_problems(
+        &read(ARCHITECTURE),
+        &workspace_members(&read(CARGO_MANIFEST)),
+    );
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn every_stage_names_a_listed_crate() {
+    let problems = stage_problems(&read(ARCHITECTURE));
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn every_result_carries_every_listed_field() {
+    let problems = results_problems(&read(BENCHMARKS));
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn an_incomplete_register_row_is_reported() {
+    let md = "\
+| Source | What it is | Licence | Access | Read on | Revision | Spec |
+|---|---|---|---|---|---|---|
+| Fine | A project | MIT | spec route only | 2026-12-15 | v1.0 | [a spec](specs/s.md) |
+| Dated | A project | MIT | open to all | 2026-13-40 | — | — |
+| Gappy | A project | | for everyone | 2026-12-15 | v1.0 | — |
+| Unlinked | A project | MIT | open to all | 2024-02-29 | v1.0 | not a link |
+";
+    assert_eq!(
+        register_problems(md),
+        [
+            "register row 2 (Dated): Read on `2026-13-40` is not a calendar date",
+            "register row 3 (Gappy): Licence is empty",
+            "register row 3 (Gappy): Access `for everyone` is neither `open to all` nor `spec route only`",
+            "register row 3 (Gappy): Revision and Spec are filled together",
+            "register row 4 (Unlinked): Spec does not link to the specification",
+        ]
+    );
+}
+
+#[test]
+fn a_crate_out_of_step_with_the_workspace_is_reported() {
+    let md = "\
+| Crate | Stage | Status | What it does |
+|---|---|---|---|
+| `iapyx` | driver | built | The published crate. |
+| `iapyx-syntax` | parsing | started | A parser. |
+| `iapyx-value` | values | planned | Four-state vectors. |
+| `iapyx-gone` | results | built | Nothing. |
+";
+    let members = ["iapyx".to_string(), "iapyx-value".to_string()];
+    assert_eq!(
+        crate_problems(md, &members),
+        [
+            "crate `iapyx-syntax`: status `started` is neither `built` nor `planned`",
+            "`iapyx-value` is a workspace member but no crate row marks it built",
+            "`iapyx-gone` is marked built but is not a workspace member",
+        ]
+    );
+}
+
+#[test]
+fn a_stage_that_outruns_its_crate_is_reported() {
+    let md = "\
+| Crate | Stage | Status | What it does |
+|---|---|---|---|
+| `iapyx` | driver | built | The published crate. |
+| `iapyx-syntax` | parsing | planned | A parser. |
+
+| Stage | Input | Output | Crate | Status |
+|---|---|---|---|---|
+| Parsing | Text | Syntax tree | `iapyx-syntax` | built |
+| Elaboration | Syntax tree | Design | `iapyx-mystery` | planned |
+| Results | Value changes | Log | — | built |
+| Simulation | Design | Value changes | `iapyx`, `iapyx-syntax` | planned |
+";
+    assert_eq!(
+        stage_problems(md),
+        [
+            "stage `Parsing` is built but crate `iapyx-syntax` is planned",
+            "stage `Elaboration` names crate `iapyx-mystery`, which the crate table does not list",
+            "stage `Results` is built but names no crate",
+        ]
+    );
+}
+
+#[test]
+fn a_results_table_without_a_listed_field_is_reported() {
+    let md = "\
+| Field | What it records |
+|---|---|
+| Design | The design. |
+| Hardware | The machine. |
+
+| Design |
+|---|
+| A core |
+";
+    assert_eq!(
+        results_problems(md),
+        ["no results table with the columns [\"Design\", \"Hardware\"]"]
+    );
+}
+
+#[test]
+fn a_result_with_an_empty_field_is_reported() {
+    let md = "\
+| Field | What it records |
+|---|---|
+| Design | The design. |
+| Hardware | The machine. |
+
+| Design | Hardware |
+|---|---|
+| A core |  |
+| Another | 12 cores |
+";
+    assert_eq!(
+        results_problems(md),
+        ["result row 1 (A core): Hardware is empty"]
+    );
+}
+
+#[test]
+fn tables_and_links_inside_code_are_not_read() {
+    let md = "\
+| Field | What it records |
+|---|---|
+| Design | The design. |
+
+```text
+| Design |
+|---|
+| not a result |
+[also not a link](nowhere.md)
+```
+
+A line with `[a link](nowhere.md)` in code and [a real one](docs/real.md).
+";
+    assert_eq!(tables(md).len(), 1);
+    assert_eq!(link_targets(md), ["docs/real.md"]);
+}
+
+#[test]
+fn a_specification_without_a_header_field_is_reported() {
+    let text = "\
+# Scheduling
+
+Source:    Icarus Verilog <https://github.com/steveicarus/iverilog>
+Revision:  v12_0
+Scope:     Event order.
+";
+    assert_eq!(
+        spec_header_problems(text, "docs/specs/scheduling.md"),
+        [
+            "docs/specs/scheduling.md: the header has no Licence line",
+            "docs/specs/scheduling.md: the header has no Read on line",
+        ]
+    );
+}
+
+#[test]
+fn a_specification_without_a_provenance_row_is_reported() {
+    let header = "\
+# Scheduling
+
+Source:    Icarus Verilog <https://github.com/steveicarus/iverilog>
+Revision:  v12_0
+Licence:   GPL-2.0
+Read on:   2026-12-15
+Scope:     Event order.
+";
+    let register = "\
+| Source | What it is | Licence | Access | Read on | Revision | Spec |
+|---|---|---|---|---|---|---|
+| [Icarus Verilog](https://github.com/steveicarus/iverilog) | A simulator | GPL-2.0 | spec route only | 2026-12-15 | — | — |
+| [Icarus Verilog](https://github.com/steveicarus/iverilog) | A simulator | GPL-2.0 | spec route only | 2026-12-15 | v12_0 | [scheduling.md](specs/scheduling.md) |
+| [Verilator](https://github.com/verilator/verilator) | A simulator | LGPL-3.0 | spec route only | 2026-12-15 | v5.0 | [timing.md](../docs/specs/timing.md) |
+";
+    let specs: Vec<(String, String)> = ["scheduling", "missing", "timing"]
+        .iter()
+        .map(|name| (format!("docs/specs/{name}.md"), header.to_string()))
+        .collect();
+    assert_eq!(
+        provenance_problems(register, &specs),
+        ["docs/specs/missing.md has no row of docs/sources.md linking to it"]
+    );
+}
+
+#[test]
+fn headings_are_slugged_the_way_a_link_finds_them() {
+    let md =
+        "# The one hard rule: written from scratch, and MIT-clean\n\ntext\n\n## `Spec:` issues\n";
+    assert_eq!(
+        headings(md),
+        [
+            "the-one-hard-rule-written-from-scratch-and-mit-clean",
+            "spec-issues",
+        ]
+    );
+}
+
+#[test]
+fn workspace_members_are_read_from_the_members_array() {
+    let one_line = "[workspace]\nmembers = [\"iapyx\"]\n";
+    let many_lines = "[workspace]\nmembers = [\n    \"iapyx\",\n    \"iapyx-value\",\n]\n";
+    assert_eq!(workspace_members(one_line), ["iapyx"]);
+    assert_eq!(workspace_members(many_lines), ["iapyx", "iapyx-value"]);
+}
