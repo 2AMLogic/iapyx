@@ -132,10 +132,20 @@ class SuiteTest(StatusCase):
     def test_a_new_revision_on_its_own_does_not_move_the_report(self):
         self.write()
         before = record(self.written())
-        head = subprocess.run(
-            ["git", "rev-parse", "HEAD~1"], cwd=str(REPO), check=True, capture_output=True, text=True
+        # A second commit of our own, in a throwaway repository, so the test
+        # does not depend on the checkout having history (CI clones depth 1).
+        other = self.tmp / "other.git"
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "--git-dir", str(other)]
+        subprocess.run([*git, "init", "--quiet", "--bare"], check=True, capture_output=True)
+        tree = subprocess.run(
+            [*git, "hash-object", "-t", "tree", "-w", "--stdin"],
+            input="", check=True, capture_output=True, text=True,
         ).stdout.strip()
-        result = self.write("--revision", head)
+        head = subprocess.run(
+            [*git, "commit-tree", tree, "-m", "another revision"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        result = self.write("--revision", head, GIT_DIR=str(other))
         self.assertEqual(result.returncode, 10, result.stderr)
         self.assertEqual(record(self.written()), before)
 
