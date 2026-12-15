@@ -17,15 +17,13 @@
 //! file is not required to parse, and those it refuses for its syntax are
 //! parsed only to count the ones this parser takes without a diagnostic.
 //!
-//! Icarus Verilog that is not on `PATH` is reported and skipped, so the
-//! test still runs where none is installed. The `pinned-oracles` CI job
-//! sets `IAPYX_REQUIRE_ORACLES`, which makes a missing simulator fail the
-//! test instead, and the version the `iverilog` on `PATH` reports must
-//! then equal the one `tools/oracle/pins.toml` pins, by the check the two
-//! differential suites share: `tools/oracle/pin.rs`, included here with
-//! `#[path]` as they include it. The check runs the binary the test
-//! measures, the one `IAPYX_CONFORMANCE_IVERILOG` names or else the first
-//! `iverilog` on `PATH`.
+//! The test selects the simulator named by `IAPYX_CONFORMANCE_IVERILOG`
+//! or the first executable `iverilog` on `PATH`. It skips when no
+//! simulator is found. The `pinned-oracles` CI job sets
+//! `IAPYX_REQUIRE_ORACLES`, which requires the selected simulator to
+//! report the version in `tools/oracle/pins.toml`. The test includes
+//! the version check from `tools/oracle/pin.rs` with `#[path]`, as the
+//! two differential suites do.
 //! The files of [`MISREAD`] are the exception in the elaboration bucket:
 //! SystemVerilog that the oracle reads as Verilog-2005 and this parser
 //! rejects.
@@ -137,15 +135,12 @@ fn suite_dir() -> Option<PathBuf> {
     (!path.is_empty() && Path::new(path).is_dir()).then(|| PathBuf::from(path))
 }
 
-/// The `iverilog` this run measures: `named` (`IAPYX_CONFORMANCE_IVERILOG`)
-/// or else the first `iverilog` in `path`, as an absolute path. A bare name
-/// (`iverilog`) is a command and is looked up in `path`; a name with a
-/// directory part (`./iverilog`) is a file relative to the caller. The suite
-/// is run from its own directory, so a relative selection would name another
-/// file there than it does here; the filename is kept as given, not resolved
-/// through symlinks, because the pinned wrappers are launchers that read it.
-/// With `required` (`IAPYX_REQUIRE_ORACLES`) the selected binary, not
-/// whichever `iverilog` is on `PATH`, must report the pinned version.
+/// Resolve the override or find the first executable `iverilog` on `PATH`.
+/// Look up bare command names on `PATH` and resolve explicit relative paths
+/// from the caller's directory. Make the result absolute so the suite can
+/// run it from its own directory, preserving the filename the pinned
+/// launchers read to identify the simulator. In required mode, check the
+/// selected simulator against the version pin.
 fn select_iverilog(
     named: Option<OsString>,
     path: Option<OsString>,
@@ -155,7 +150,13 @@ fn select_iverilog(
         path.as_ref().and_then(|paths| {
             env::split_paths(paths)
                 .map(|dir| dir.join(command))
-                .find(|binary| binary.is_file())
+                .find(|binary| {
+                    #[cfg(unix)]
+                    if rustix::fs::access(binary, rustix::fs::Access::EXEC_OK).is_err() {
+                        return false;
+                    }
+                    binary.is_file()
+                })
         })
     };
     let found = match named {
@@ -531,6 +532,14 @@ mod selected_binary {
         let both = env::join_paths([&good, &bad]).unwrap();
         let selected = run_with(Some("iverilog"), Some(&both), true).unwrap();
         assert_eq!(selected, Some(good.join("iverilog")));
+        // Both lookups skip a file that cannot be executed.
+        let nonexec = stub("bare-nonexec", &other());
+        fs::set_permissions(nonexec.join("iverilog"), fs::Permissions::from_mode(0o644)).unwrap();
+        let fallback = env::join_paths([&nonexec, &good]).unwrap();
+        for name in [Some("iverilog"), None] {
+            let selected = run_with(name, Some(&fallback), true).unwrap();
+            assert_eq!(selected, Some(good.join("iverilog")));
+        }
         // The command found on `PATH` is the one checked.
         let both = env::join_paths([&bad, &good]).unwrap();
         assert!(run_with(Some("iverilog"), Some(&both), true).is_err());
