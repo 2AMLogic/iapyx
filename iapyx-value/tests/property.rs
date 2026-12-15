@@ -534,6 +534,61 @@ fn descending_indexed_select_keeps_in_range_bits() {
     );
 }
 
+/// An ascending select whose range runs past `u32::MAX` is still `len` bits
+/// wide: every position is out of range and reads `x`, `0` on the two-state
+/// plane (IEEE 1364-2005 §5.2.1).
+#[test]
+fn ascending_indexed_select_past_u32_max_keeps_full_width() {
+    let v = Vec4::from_u64(8, 0b1010_1100);
+    let v2 = Vec2::from_vec4(&v).unwrap();
+    let r = Ref::from_msb(
+        &v.to_string()
+            .chars()
+            .map(|c| if c == '1' { Bit::One } else { Bit::Zero })
+            .collect::<Vec<_>>(),
+    );
+    let s = Sign::Unsigned;
+    for base in [0xFFFFFFF8u64, 0xFFFFFFFD, 0xFFFFFFFF] {
+        let b = Vec4::from_u64(32, base);
+        let b2 = Vec2::from_vec4(&b).unwrap();
+        let sel = v.part_select_indexed(&b, s, 8, true);
+        assert_eq!(sel.width(), 8, "four-state width, base {base:#x}");
+        assert_eq!(sel.to_string(), "xxxxxxxx", "four-state, base {base:#x}");
+        let sel2 = v2.part_select_indexed(&b2, s, 8, true);
+        assert_eq!(sel2.width(), 8, "two-state width, base {base:#x}");
+        assert_eq!(sel2.to_string(), "00000000", "two-state, base {base:#x}");
+        let got = r.part_select_indexed(&from(&b), s, 8, true);
+        assert_eq!(got.width(), 8, "model width, base {base:#x}");
+        assert_eq!(got.to_string(), "xxxxxxxx", "model, base {base:#x}");
+    }
+    let top = Vec4::from_u64(32, 0xFFFFFFFF);
+    let top2 = Vec2::from_vec4(&top).unwrap();
+    assert_eq!(
+        v.part_select_indexed(&top, s, 8, false).to_string(),
+        "xxxxxxxx"
+    );
+    assert_eq!(
+        v2.part_select_indexed(&top2, s, 8, false).to_string(),
+        "00000000"
+    );
+    let all_ones_128 = Vec4::from_bits(&[Bit::One; 128]);
+    let all_ones_128_2 = Vec2::from_vec4(&all_ones_128).unwrap();
+    assert_eq!(
+        v.part_select_indexed(&all_ones_128, s, 8, true).to_string(),
+        "xxxxxxxx"
+    );
+    assert_eq!(
+        v2.part_select_indexed(&all_ones_128_2, s, 8, true)
+            .to_string(),
+        "00000000"
+    );
+    assert_eq!(
+        r.part_select_indexed(&from(&all_ones_128), s, 8, true)
+            .to_string(),
+        "xxxxxxxx"
+    );
+}
+
 #[test]
 fn negation_of_an_unknown_operand_ignores_a_narrow_context() {
     // the x is above the 2-bit context, but the operand is never narrowed

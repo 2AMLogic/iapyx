@@ -1,5 +1,20 @@
 #![allow(dead_code)]
 
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crate directory sits inside the repository")
+        .to_path_buf()
+}
+
+pub fn read(relative: &str) -> String {
+    let path = repo_root().join(relative);
+    fs::read_to_string(&path).unwrap_or_else(|error| panic!("{relative}: {error}"))
+}
+
 pub struct Table {
     pub header: Vec<String>,
     pub rows: Vec<Vec<String>>,
@@ -81,7 +96,14 @@ fn is_separator(line: &str) -> bool {
 }
 
 pub fn tables(md: &str) -> Vec<Table> {
-    let text = prose(md);
+    tables_in(&prose(md))
+}
+
+pub fn code_tables(md: &str) -> Vec<Table> {
+    tables_in(&unfenced(md).join("\n"))
+}
+
+fn tables_in(text: &str) -> Vec<Table> {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
     let mut index = 0;

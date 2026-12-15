@@ -3,21 +3,10 @@
 //! cocotb's VPI shim references, and its tier 0 is exactly the surface the
 //! first bench exercises.
 
+mod common;
+
+use common::{code_tables, read};
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::{Path, PathBuf};
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crate directory has a parent")
-        .to_path_buf()
-}
-
-fn read(relative: &str) -> String {
-    let path = repo_root().join(relative);
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
-}
 
 /// One row of a checklist table: `| [ ] | `sym`, `sym` | what cocotb does | tier |`.
 struct Row {
@@ -37,17 +26,11 @@ fn is_checklist_row(cells: &[String]) -> bool {
     matches!(cells.first().map(String::as_str), Some("[ ]") | Some("[x]"))
 }
 
-fn table_cells(line: &str) -> Option<Vec<String>> {
-    line.trim()
-        .strip_prefix('|')
-        .and_then(|l| l.strip_suffix('|'))
-        .map(|l| l.split('|').map(str::trim).map(str::to_owned).collect())
-}
-
 /// Rows of every table in the document whose first cell is a checkbox.
 fn checklist(doc: &str) -> Vec<Row> {
-    doc.lines()
-        .filter_map(table_cells)
+    code_tables(doc)
+        .into_iter()
+        .flat_map(|table| table.rows)
         .filter(|cells| is_checklist_row(cells))
         .map(|cells| Row {
             symbols: backticked(cells.get(1).expect("row has a symbol cell")),
@@ -122,11 +105,11 @@ fn checklist_names_every_identifier_cocotb_references() {
 #[test]
 fn checklist_rows_are_well_formed() {
     let doc = read("docs/vpi.md");
-    for (n, cells) in doc.lines().filter_map(table_cells).enumerate() {
+    for cells in code_tables(&doc).into_iter().flat_map(|table| table.rows) {
         if is_checklist_row(&cells) {
             assert!(
                 cells.len() >= 4,
-                "checklist row {n} must have status, symbols, use and tier cells"
+                "checklist row {cells:?} must have status, symbols, use and tier cells"
             );
         }
     }

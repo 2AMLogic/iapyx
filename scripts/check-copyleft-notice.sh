@@ -50,7 +50,6 @@ VENDORED_TREES=(
 # Files that name the copyleft licences without being under them. Add an
 # entry only with a reason a reviewer can check.
 EXEMPT_FILES=(
-  CONTRIBUTING.md                       # the boundary table names each source's licence
   docs/sources.md                       # the sources register names each source's licence
   scripts/check-copyleft-notice.sh      # the patterns themselves
   scripts/tests/test-copyleft-notice.sh # plants a header to prove the scan fails
