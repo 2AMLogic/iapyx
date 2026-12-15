@@ -151,11 +151,13 @@ class DocumentationTest(unittest.TestCase):
 
 
 class WorkflowTest(unittest.TestCase):
+    @staticmethod
     def workflow():
         return (REPO / ".github" / "workflows" / "oracles.yml").read_text(
             encoding="utf-8"
         )
 
+    @staticmethod
     def steps(text, job):
         lines = text.splitlines(keepends=True)
         header = next(i for i, line in enumerate(lines) if line.strip() == f"{job}:")
