@@ -2591,7 +2591,9 @@ impl<'s> Parser<'s> {
             self.bump();
             self.expr();
             self.expect(COLON);
-            self.expr_bp(0);
+            // Right-associative (§5.1.13): the false branch is itself an
+            // expression, so `a ? b : c ? d : e` nests to the right.
+            self.expr();
         }
         self.complete(mark);
         self.leave();

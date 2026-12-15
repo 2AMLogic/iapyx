@@ -100,6 +100,15 @@ the file still parses.
   `+:` and `-:` are tokens of the language (A.8.3), so maximal munch makes
   the spaced `+ :` unlexable as written. Icarus Verilog 13.0 accepts `+:`
   and rejects `+ :` ("Invalid simple path"); this parser does the same.
+- A block comment that starts on a compiler-directive line runs to its
+  `*/` even across lines, and the directive's trivia token covers all of
+  it, for `` `timescale ``, `` `include ``, `` `ifdef `` and the rest. Both
+  references accept those. They disagree only on `` `define `` (§19.3.1):
+  Icarus Verilog 13.0 rejects a macro body whose comment crosses a line
+  ("Unterminated comment in define") and Verilator accepts it. This parser
+  accepts it, as Verilator does, rather than reject input a reference
+  takes; the standard's text on macro bodies does not settle it, and
+  the case is recorded here as an open disagreement.
 
 ## Known gap in the evidence
 

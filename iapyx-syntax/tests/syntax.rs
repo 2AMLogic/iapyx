@@ -1236,6 +1236,57 @@ fn a_parenthesised_min_typ_max_and_a_conditional_are_told_apart() {
     );
 }
 
+/// The texts of every `CONDITIONAL_EXPR` nested directly in the first one.
+fn nested_conditionals(source: &str) -> (String, Vec<String>) {
+    let parse = ok(source);
+    let outer = parse.syntax().descendant(CONDITIONAL_EXPR).unwrap();
+    let nested = outer
+        .child_nodes(CONDITIONAL_EXPR)
+        .map(|n| n.text().to_string())
+        .collect();
+    (outer.text().to_string(), nested)
+}
+
+#[test]
+fn the_conditional_operator_is_right_associative() {
+    // §5.1.13: `a ? b : c ? d : e` is `a ? b : (c ? d : e)`.
+    let (outer, nested) = nested_conditionals(
+        "module m; wire a, b, c, d, e, y; assign y = a ? b : c ? d : e; endmodule",
+    );
+    assert_eq!(outer, "a ? b : c ? d : e");
+    assert_eq!(nested, ["c ? d : e"]);
+
+    // A longer chain nests all the way down the false branch.
+    let (_, nested) =
+        nested_conditionals("module m; wire y; assign y = a ? 1 : b ? 2 : c ? 3 : 4; endmodule");
+    assert_eq!(nested, ["b ? 2 : c ? 3 : 4"]);
+
+    // Nesting in the true branch is the other direction, and a different tree.
+    let (outer, nested) =
+        nested_conditionals("module m; wire y; assign y = a ? b ? c : d : e; endmodule");
+    assert_eq!(outer, "a ? b ? c : d : e");
+    assert_eq!(nested, ["b ? c : d"]);
+
+    // The chain parses in the other places an expression stands.
+    ok("module m; reg r; always @* begin if (a ? b : c ? d : e) r = 1; case (1) 1: r = a ? b : c ? d : e; endcase end endmodule");
+}
+
+#[test]
+fn a_block_comment_spanning_lines_on_a_directive_line_stays_in_the_directive() {
+    for directive in [
+        "`timescale 1ns/1ps",
+        "`include \"a.v\"",
+        "`ifdef A",
+        "`define FOO 1",
+    ] {
+        let source = format!("{directive} /* note\nmore */\nmodule m; endmodule\n");
+        // Were any word of the comment lexed as code, it would be reported.
+        let parse = parse(&source);
+        assert!(parse.is_ok(), "{directive}: {}", parse.render("test.v"));
+        assert_eq!(parse.syntax().text(), source);
+    }
+}
+
 #[test]
 fn an_empty_file_and_a_comment_only_file_parse_clean() {
     assert!(ok("").is_ok());

@@ -337,10 +337,9 @@ impl<'a> Lexer<'a> {
                 }
                 b'/' if self.peek_at(1) == Some(b'*') => {
                     self.pos += 2;
+                    // A block comment runs to its `*/` even across lines, so
+                    // the directive's token covers the whole comment.
                     while !self.starts_with(b"*/") && self.pos < self.bytes.len() {
-                        if self.bytes[self.pos] == b'\n' {
-                            return;
-                        }
                         self.pos += 1;
                     }
                     if self.starts_with(b"*/") {
