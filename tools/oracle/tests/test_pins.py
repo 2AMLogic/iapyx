@@ -17,7 +17,7 @@ REGISTER_HEADER = (
     "Spec",
 )
 NONE = "—"
-INSTALLED = (".loom/", ".agents/", ".claude/")
+INSTALLED = (".loom/", ".agents/", ".claude/", ".codex/")
 # A simulator's name and the version a run of it reported, as a document
 # names them: `Verilator 5.054`, `Icarus Verilog version 13.0 (stable)`,
 # `iverilog v13_0`. A name maps to the section of pins.toml that pins it.
@@ -278,7 +278,7 @@ class RecordedVersionTest(unittest.TestCase):
     )
     ROW = (
         "| [Verilator](https://github.com/verilator/verilator)"
-        " | Read for the scheduling specification | LGPL-3.0 | spec route only"
+        " | Read for the scheduling specification | MIT | spec route only"
         " | 2026-12-15 | `v5.050`, commit `848d926` |"
         " [scheduling.md](specs/scheduling.md) |\n"
     )
@@ -317,9 +317,9 @@ class RecordedVersionTest(unittest.TestCase):
     def test_a_version_that_is_not_a_run_passes(self):
         for text in (
             "cocotb 2.1.0 from PyPI\n",
-            "~/.cache/iapyx/oracle/iverilog-13.0/bin/iverilog\n",
+            "~/.cache/iapyx/oracle/iverilog-12.0/bin/iverilog\n",
             "iverilog -g2012 -o p.vvp p.v && vvp -n p.vvp\n",
-            "https://github.com/verilator/verilator/archive/refs/tags/v5.054.tar.gz\n",
+            "https://github.com/verilator/verilator/archive/refs/tags/v5.056.tar.gz\n",
             "IEEE 1364-2005 and cocotb 2.1 Python API\n",
         ):
             with self.subTest(text=text):
