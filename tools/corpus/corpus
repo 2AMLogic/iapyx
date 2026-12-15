@@ -12,6 +12,8 @@ on a design with tools/result-compare. See corpus/README.md.
 
 import argparse
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -19,12 +21,9 @@ import shutil
 import statistics
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 import tomllib
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -74,6 +73,19 @@ class CorpusError(Exception):
 
 def note(message):
     print(f"{PROGRAM}: {message}", file=sys.stderr)
+
+
+def pinned_module():
+    """tools/pinned.py, loaded as a module: the pinned-archive fetch and
+    extract every fetching tool shares."""
+    loader = importlib.machinery.SourceFileLoader("pinned", str(HERE.parent / "pinned.py"))
+    spec = importlib.util.spec_from_loader("pinned", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+PINNED = pinned_module()
 
 
 def load_manifest(text):
@@ -255,14 +267,6 @@ def design_digest(design):
     return digest.hexdigest()
 
 
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def select(data, names):
     designs = {design["name"]: design for design in data["design"]}
     if not names:
@@ -278,60 +282,25 @@ def select(data, names):
 
 
 def fetch_archive(dist, design):
-    dist.mkdir(parents=True, exist_ok=True)
-    target = dist / f"{design['sha256']}.tar.gz"
-    if target.is_file() and sha256_file(target) == design["sha256"]:
-        return target
-    note(f"downloading {design['url']}")
-    partial = target.with_name(target.name + ".part")
     try:
-        with urllib.request.urlopen(design["url"], timeout=60) as response, open(
-            partial, "wb"
-        ) as out:
-            shutil.copyfileobj(response, out)
-    except (urllib.error.URLError, OSError) as err:
-        raise CorpusError(EXIT_FETCH, f"cannot download {design['url']}: {err}") from err
-    digest = sha256_file(partial)
-    if digest != design["sha256"]:
-        partial.unlink()
-        raise CorpusError(
-            EXIT_FETCH,
-            f"{design['url']} has sha256 {digest}; manifest.toml says {design['sha256']}",
+        return PINNED.fetch(
+            dist,
+            design["url"],
+            design["sha256"],
+            note=note,
+            name=f"{design['sha256']}.tar.gz",
+            pin_file="manifest.toml",
         )
-    os.replace(partial, target)
-    return target
+    except PINNED.ArchiveError as err:
+        raise CorpusError(EXIT_FETCH, str(err)) from err
 
 
 def extract(archive, into, paths):
     """Extract the files under `paths` (relative to the archive's one root)."""
-    prefixes = [Path(p) for p in paths]
-    with tarfile.open(archive) as tar:
-        members = tar.getmembers()
-        roots = {Path(m.name).parts[0] for m in members}
-        if len(roots) != 1:
-            raise CorpusError(
-                EXIT_FETCH, f"{archive}: expected exactly one top-level directory"
-            )
-        wanted = []
-        relatives = []
-        for member in members:
-            parts = Path(member.name).parts[1:]
-            if not parts or member.isdir():
-                continue
-            if Path(member.name).is_absolute() or ".." in parts:
-                raise CorpusError(EXIT_FETCH, f"{archive}: unsafe member {member.name}")
-            relative = Path(*parts)
-            if any(relative == prefix or prefix in relative.parents for prefix in prefixes):
-                wanted.append(member)
-                relatives.append(relative)
-        for prefix in prefixes:
-            if not any(r == prefix or prefix in r.parents for r in relatives):
-                raise CorpusError(EXIT_FETCH, f"{archive}: no {prefix} under {next(iter(roots))}")
-        if hasattr(tarfile, "data_filter"):
-            tar.extractall(into, members=wanted, filter="data")
-        else:
-            tar.extractall(into, members=wanted)
-    return next(into.iterdir())
+    try:
+        return PINNED.extract(archive, into, paths)
+    except PINNED.ArchiveError as err:
+        raise CorpusError(EXIT_FETCH, str(err)) from err
 
 
 def fetch_design(home, design):
