@@ -10,7 +10,11 @@
 //! A simple name is found in its own scope first, then in each enclosing
 //! scope up to `$unit`; a scope also holds its package imports (IEEE 1800
 //! clause 26), an explicit import before a wildcard import, and both before
-//! the search moves outward (§23.8). A hierarchical name is resolved in two
+//! the search moves outward (§23.8). A net or a variable is found only after
+//! its declaration (§6.5), and in the compilation unit so is every name but
+//! a task or a function (§3.12.1): a use before the declaration resolves to
+//! what else is visible, and is reported when nothing is. A hierarchical
+//! name is resolved in two
 //! halves (§23.6–§23.8): its first name is searched in the scopes that
 //! enclose the reference, instance by instance up to `$root`; each name
 //! after it is searched in the scope the name before it denotes, a module
@@ -287,9 +291,11 @@ impl Design {
     }
 
     /// The simple name `name` as seen from `scope`: the scope chain up to
-    /// `$unit` and the package imports of each scope, as a reference there
-    /// resolves it. `None` when no scope declares it or when two wildcard
-    /// imports disagree about it.
+    /// `$unit` and the package imports of each scope. `None` when no scope
+    /// declares it or when two wildcard imports disagree about it. A
+    /// declaration is found wherever it is in its scope: a name used before
+    /// the declaration of a net or a variable is reported by `resolve`
+    /// (§6.5) and still resolves here.
     pub fn lookup(&self, scope: ScopeId, name: &str) -> Option<SymbolId> {
         resolve::lookup_lexical(self, scope, name).ok()
     }
