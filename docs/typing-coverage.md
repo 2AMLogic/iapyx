@@ -70,7 +70,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §6.7 | An unpacked struct is an aggregate: its type and its members' types | partial | a constant of an unpacked struct type, an `assignment pattern` as its value | `record`, `member` | `tests/typing_sv.rs::unpacked_structs_are_aggregates` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Dynamic arrays, associative arrays and queues as declared types | done | | `array_dimension` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Values of dynamic arrays, associative arrays and queues | not started | `new` with a size, and a constant of such a type | | |
-| 1800-2017 | §7.6 | `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` | done | | `array_query` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions` |
+| 1800-2017 | §20.7 | `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` | done | | `array_query` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.5.1 | Selects of a packed array and of a packed struct's members | done | | `selection`, `path` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
 | 1800-2017 | §11.6.1 | Expression bit lengths (Table 11-21), including `'1`, a cast and a time literal (a realtime) | done | | `type_of` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`, `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.6 | The wildcard equality `==?` and `!=?` | done | | `wildcard_eq` | `tests/typing_sv.rs::wildcard_equality` |
@@ -155,15 +155,12 @@ this crate and in Icarus Verilog 13.0, and `0010` in Verilator 5.054, which
 also warns `SELRANGE`. IEEE 1800-2017 §11.5.1 makes the bits outside the
 declared range `x`, so the crate follows the standard and Icarus Verilog.
 
-### The array queries of an integer atom type
+### Array queries with a type argument
 
-For `int s;`, iapyx treats `int` as one element with no declared dimensions
-(IEEE 1800-2017 §7.6). It returns 1 for `$size(int)` and `$size(s)`, and 0
-for `$dimensions(int)` and `$dimensions(s)`. Verilator 5.054 returns 32
-for both `$size` calls and 1 for both `$dimensions` calls, treating `int`
-as one packed dimension `[31:0]`. Icarus Verilog 13.0 returns 32 for
-`$size(s)` and 1 for `$dimensions(s)` and rejects `int` as a type argument
-to either query.
+IEEE 1800-2017 §20.7 allows a data type as the first argument. Verilator
+5.054 accepts `$size(int)` and `$dimensions(int)`, returning 32 and 1.
+Icarus Verilog 13.0 rejects the type argument. Given `int s;`, both
+references return 32 for `$size(s)` and 1 for `$dimensions(s)`.
 
 ### The scale of time a scope declares
 

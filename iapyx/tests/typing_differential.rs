@@ -343,6 +343,10 @@ fn systemverilog_cases() -> Vec<Case> {
         "$bits(p)",
         "$bits(e1)",
         "$bits(nib_t'(u12))",
+        "$size(s)",
+        "$dimensions(s)",
+        "$size(int)",
+        "$dimensions(int)",
         "$size(pk)",
         "$size(pk, 2)",
         "$left(pk)",
@@ -376,11 +380,11 @@ fn systemverilog_cases() -> Vec<Case> {
         .collect()
 }
 
-/// The constructs of IEEE 1800 Icarus Verilog 13.0 does not read (`inside`,
-/// the streaming concatenation, `<->`, `const'`) or does not allow in a
-/// constant expression (a member of a struct parameter, the dimension
-/// argument of an array query on a variable), and the enum cast it aborts
-/// on; their cases go to Verilator alone.
+/// Cases checked against Verilator alone. Icarus Verilog 13.0 rejects
+/// `inside`, streaming concatenations, `<->`, `const'` and array queries
+/// on type keywords. In constant expressions it also rejects members of
+/// struct parameters and explicit dimensions on array variable queries.
+/// It aborts on the enum cast.
 fn verilator_only(case: &Case) -> bool {
     case.text.contains("inside")
         || case.text.contains("{<<")
@@ -390,6 +394,7 @@ fn verilator_only(case: &Case) -> bool {
         || case.text.contains("p.hi")
         || case.text.contains("p.lo")
         || case.text.contains("state_t'(")
+        || matches!(case.text.as_str(), "$size(int)" | "$dimensions(int)")
         || case.text.contains("(pk, ")
         || case.text.contains("M2")
 }
@@ -398,7 +403,7 @@ const SV_DECLARATIONS: &str = "typedef logic [7:0] byte_t; typedef logic [1:0][3
     typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t; \
     typedef struct packed signed { logic [7:0] whole; } spair_t; \
     typedef enum logic [2:0] { e0 = 3'd0, e1, e2 = 5 } state_t; \
-    logic [3:0][7:0] pk; \
+    logic [3:0][7:0] pk; int s; \
     localparam logic [7:0] u1 = 8'd1, u3 = 8'd3, u4 = 8'd4, u8 = 8'hA5, u12 = 12'hC3A, u40 = 40'h123456789A; \
     localparam signed [7:0] s8 = -8'sd100; localparam integer i = -7; \
     localparam pair_t p = 8'hF5; localparam spair_t sp = 8'h85; \

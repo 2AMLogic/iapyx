@@ -1,8 +1,8 @@
 # iapyx
 
 This crate provides name resolution, expression typing, constant evaluation
-and elaboration for iapyx, a
-from-scratch, MIT-licensed Rust simulator for Verilog and SystemVerilog.
+and elaboration for iapyx, a from-scratch, MIT-licensed Rust simulator
+for Verilog and SystemVerilog.
 The simulation kernel is planned. See <https://github.com/2AMLogic/iapyx>
 for the project status.
 

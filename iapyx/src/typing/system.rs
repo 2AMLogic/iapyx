@@ -1,7 +1,7 @@
 //! The system functions a constant expression may call, and what each gives:
 //! `$signed` and `$unsigned` (IEEE 1364-2005 §5.5.2), the mathematical
 //! functions and `$clog2` (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8), the
-//! array query functions (IEEE 1800-2017 §7.6), `$bits` (IEEE 1800-2017
+//! array query functions (IEEE 1800-2017 §20.7), `$bits` (IEEE 1800-2017
 //! §20.6.2), the conversion functions between reals and bits (IEEE
 //! 1364-2005 §17.4; IEEE 1800-2017 §20.4) and the bit query functions
 //! `$countones`, `$onehot`, `$onehot0` and `$isunknown` (IEEE 1800-2017
@@ -101,6 +101,34 @@ fn bits_of(ty: &DataType) -> Option<u32> {
 enum Dimension {
     Fixed(Range),
     Unbounded,
+}
+
+/// Unpacked dimensions come first, followed by the packed dimensions of the
+/// element (IEEE 1800-2017 §20.7). An integer atom has an implicit bit range.
+fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
+    let mut dimensions = Vec::new();
+    while let Some(array) = ty.array() {
+        dimensions.extend(array.dims.iter().map(|dim| match dim {
+            ArrayDimension::Fixed(range) => Dimension::Fixed(*range),
+            _ => Dimension::Unbounded,
+        }));
+        ty = &array.element;
+    }
+    let unpacked = dimensions.len();
+
+    while let DataType::Enum(enumeration) = ty {
+        ty = &enumeration.base;
+    }
+    dimensions.extend(ty.packed_dims().iter().copied().map(Dimension::Fixed));
+    let implicit_width = match ty {
+        DataType::Vector(vector) if vector.element.width() > 1 => Some(vector.element.width()),
+        DataType::Struct(record) if record.packed => Some(record.width()),
+        _ => None,
+    };
+    if let Some(width) = implicit_width {
+        dimensions.push(Dimension::Fixed(Range::new(i128::from(width) - 1, 0)));
+    }
+    (dimensions, unpacked)
 }
 
 impl Evaluator<'_> {
@@ -347,8 +375,7 @@ impl Evaluator<'_> {
 
     /// `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`,
     /// `$dimensions` and `$unpacked_dimensions` over a dimension of a type
-    /// (IEEE 1800-2017 §7.6.1 to §7.6.8). Dimension 1 is the outermost; a
-    /// type with no dimension is one element.
+    /// (IEEE 1800-2017 §20.7). Dimension 1 is the outermost.
     fn array_query(&mut self, name: &str, args: &[ast::Arg], range: TextRange) -> Evaluated {
         let [arg, rest @ ..] = args else {
             return self.error(range, format!("`${name}` takes one or two arguments"));
@@ -357,26 +384,7 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Evaluated::error();
         }
-        let mut dimensions: Vec<Dimension> = Vec::new();
-        let mut unpacked = 0usize;
-        if let Some(array) = evaluated.ty.array() {
-            unpacked = array.dims.len();
-            dimensions.extend(array.dims.iter().map(|dim| match dim {
-                ArrayDimension::Fixed(range) => Dimension::Fixed(*range),
-                _ => Dimension::Unbounded,
-            }));
-        }
-        // The packed dimensions follow the unpacked ones, on the element.
-        let mut element = &evaluated.ty;
-        while let Some(array) = element.array() {
-            element = &array.element;
-        }
-        dimensions.extend(
-            element
-                .packed_dims()
-                .iter()
-                .map(|range| Dimension::Fixed(*range)),
-        );
+        let (dimensions, unpacked) = query_dimensions(&evaluated.ty);
         let number = match rest {
             [] => 1,
             [arg] => match self
@@ -446,7 +454,7 @@ impl Evaluator<'_> {
                     "low" => int(low),
                     // A dimension written `[left:right]` with `left` at or
                     // above `right` counts up, as `[3:0]` does; `[0:3]`
-                    // counts down (§7.6.6, as both references read it).
+                    // counts down (§20.7).
                     _ => int(if range.left >= range.right { 1 } else { -1 }),
                 }
             }

@@ -1,7 +1,7 @@
 //! The rules of IEEE 1800-2017 that Verilog-2005 does not have, one test per
 //! rule: the integer atom types and two-state values (§6.3), the packed
 //! structs, unions and enums (§7.2, §7.3, §6.19), typedefs (§6.18), unpacked
-//! arrays and their query functions (§7.4 to §7.10, §7.6), unbased literals
+//! arrays and their query functions (§7.4 to §7.10, §20.7), unbased literals
 //! (§5.7.1), time literals (§5.8), casts (§6.24), `inside` (§11.4.13), the
 //! streaming concatenation (§11.4.14), the logical implication (§11.4.7),
 //! wildcard equality (§11.4.4), and what a constant function may be in
@@ -486,7 +486,7 @@ fn typedefs_resolve_through_the_scope() {
     assert!(ty("e").is_integral());
 }
 
-// ---- unpacked arrays (§7.4, §7.5, §7.8, §7.10; §7.6) -------------------------------
+// ---- unpacked arrays (§7.4, §7.5, §7.8, §7.10; §20.7) -------------------------------
 
 /// An unpacked array keeps its element type and its dimensions: fixed,
 /// dynamic, a queue and an associative one.
@@ -532,11 +532,13 @@ fn unpacked_arrays_keep_their_element_and_dimensions() {
 
 /// `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`
 /// and `$unpacked_dimensions` read a dimension of a type; dimension 1 is the
-/// outermost, and a type with no dimension is one element (§7.6).
+/// outermost. An integer atom contributes its packed bit range (§20.7).
 #[test]
 fn array_query_functions_read_the_dimensions() {
     let scope = scope_of_sv(
-        "int a [0:3]; int c [2:3][7:0]; logic [3:0][7:0] p [0:1]; int s; int q [$]; int d [];",
+        "int a [0:3]; int c [2:3][7:0]; logic [3:0][7:0] p [0:1]; int s; int q [$]; int d []; \
+         typedef byte row_t [0:1]; row_t rows [3:0]; logic flag; logic [0:0] single; \
+         typedef enum logic [0:2] { IDLE } state_t; state_t st; struct packed { bit x; } rec;",
     );
     assert_eq!(typed_sv(&scope, "$size(a)"), DataType::int());
     for (expression, expected) in [
@@ -546,7 +548,8 @@ fn array_query_functions_read_the_dimensions() {
         ("$high(a)", 3),
         ("$low(a)", 0),
         ("$increment(a)", -1),
-        ("$dimensions(a)", 1),
+        ("$dimensions(a)", 2),
+        ("$size(a, 2)", 32),
         ("$unpacked_dimensions(a)", 1),
         ("$size(c)", 2),
         ("$left(c)", 2),
@@ -567,13 +570,23 @@ fn array_query_functions_read_the_dimensions() {
         ("$left(p, 3)", 7),
         ("$dimensions(p)", 3),
         ("$unpacked_dimensions(p)", 1),
-        ("$size(s)", 1),
-        ("$left(s)", 0),
+        ("$size(s)", 32),
+        ("$left(s)", 31),
         ("$right(s)", 0),
-        ("$high(s)", 0),
+        ("$high(s)", 31),
         ("$low(s)", 0),
-        ("$increment(s)", 0),
-        ("$dimensions(s)", 0),
+        ("$increment(s)", 1),
+        ("$dimensions(s)", 1),
+        ("$unpacked_dimensions(s)", 0),
+        ("$dimensions(rows)", 3),
+        ("$unpacked_dimensions(rows)", 2),
+        ("$size(rows, 2)", 2),
+        ("$size(rows, 3)", 8),
+        ("$dimensions(flag)", 0),
+        ("$dimensions(single)", 1),
+        ("$left(st)", 0),
+        ("$right(st)", 2),
+        ("$dimensions(rec)", 1),
         ("$left(q)", 0),
         ("$right(q)", -1),
         ("$increment(d)", 1),
@@ -606,7 +619,7 @@ fn array_query_functions_read_the_dimensions() {
             diagnostics.messages()
         );
     }
-    for expression in ["$size(a, 2)", "$size(a, 0)", "$size(s, 2)"] {
+    for expression in ["$size(a, 3)", "$size(a, 0)", "$size(s, 2)"] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             typed_sv_diags(&scope, expression, &mut diagnostics),
@@ -1616,7 +1629,13 @@ fn bits_and_array_queries_take_a_type_keyword() {
         ("$bits(byte)", 8),
         ("$bits(logic [3:0])", 4),
         ("$bits(bit [15:0])", 16),
-        ("$size(int)", 1),
+        ("$size(int)", 32),
+        ("$dimensions(int)", 1),
+        ("$size(byte)", 8),
+        ("$size(shortint)", 16),
+        ("$size(longint)", 64),
+        ("$size(integer)", 32),
+        ("$size(time)", 64),
         ("$left(logic [3:0])", 3),
     ] {
         let mut diagnostics = Diagnostics::new();
