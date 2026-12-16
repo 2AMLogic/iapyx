@@ -49,6 +49,7 @@ and the new row names the revision read and the specification it produced.
 | [Yosys](https://github.com/YosysHQ/yosys) | An open synthesis suite for Verilog | ISC | open to all | 2026-12-15 | — | — |
 | [sv-tests](https://github.com/chipsalliance/sv-tests) | A test suite that checks compliance with the SystemVerilog standard | ISC | open to all | 2026-12-15 | — | — |
 | [capsaicin](https://github.com/2AMLogic/capsaicin) | The sibling circuit simulator; the netlist, waveform and results layers are shared with it where they overlap | MIT | open to all | 2026-12-15 | — | — |
+| [capsaicin](https://github.com/2AMLogic/capsaicin) | Read for the note on the elaborated design: its netlist layer, compared concern by concern with the representation | MIT | open to all | 2026-12-16 | `main`, commit `dc8a5c34e2975647d6fd555539a63dfec8b12896` | [elaborated-design.md](elaborated-design.md) |
 | Open-PDK standard-cell libraries: sky130, gf180mcu, IHP SG13G2 | Verilog models and Liberty views of open process design kits; counted for constructs, never copied into this repository | Apache-2.0 | open to all | 2026-12-15 | — | — |
 | [Icarus Verilog](https://github.com/steveicarus/iverilog) | An open-source Verilog simulator; a reference oracle | GPL-2.0-or-later | spec route only | 2026-12-15 | — | — |
 | [ivtest](https://github.com/steveicarus/ivtest) | Icarus Verilog's regression test suite; the repository is archived and calls itself obsolete | GPL-2.0 | spec route only | 2026-12-15 | — | — |
@@ -61,13 +62,13 @@ The rows dated 2026-12-14 carry the day their facts were first written
 down in `CONTRIBUTING.md`: the four with no licence to read, and Verilator,
 whose dual licence comes from its own notice. The rows dated 2026-12-15 were
 checked that day against GitHub's licence detection for the repository
-linked. The rows dated 2026-12-16 carry the day their licence file was read,
-for the reading of the grammar of `randsequence` in both that
-[`syntax.md`](syntax.md) records. The two rows with a revision record the
-day their source's licence notice was read for the scheduling
-specification; Icarus Verilog's notice offers version 2 of the GNU General
-Public License or, at the option, any
-later version, so its row carries the identifier with that option. The
+linked. The slang and Verible rows dated 2026-12-16 record when their
+licence files were read for the comparison of `randsequence` grammar in
+[`syntax.md`](syntax.md). The three rows with a revision record when the
+licence notices were read for the scheduling specification and the
+elaborated design note. Icarus Verilog's notice offers version 2 of the
+GNU General Public License or, at the option, any later version, so its
+row carries the identifier with that option. The
 oracle binaries are the ones [`tools/oracle/pins.toml`](../tools/oracle/pins.toml)
 pins, which on 2026-12-15 reported `Icarus Verilog version 13.0 (stable)
 (v13_0)` and `Verilator 5.054 2026-11-01`. A version named in this register

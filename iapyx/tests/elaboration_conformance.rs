@@ -36,6 +36,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{code_tables, Table};
+use iapyx::design::{Code, Diagnostic, Severity};
 use iapyx::elab::{elaborate, SourceFile};
 use iapyx_syntax::Language;
 
@@ -50,8 +51,6 @@ const COVERAGE: &str = "../docs/elaboration-coverage.md";
 /// §13.4.3 constant functions.
 const TAGS: [&str; 6] = ["6.20.2", "6.20.3", "6.20.4", "6.20.5", "6.20.6", "13.4.3"];
 const TOOLS: [&str; 3] = ["iapyx", "Icarus Verilog", "Verilator"];
-/// How a diagnostic of iapyx names a construct it does not read yet.
-const NOT_SUPPORTED: &str = "not supported yet";
 /// The record's mark for a cell that does not apply.
 const NONE: &str = "—";
 /// The time limit of one run of a reference.
@@ -551,18 +550,20 @@ fn verilator_state(ran: &Ran) -> State {
     )
 }
 
-/// iapyx's state from its diagnostics: one that starts with `not supported
-/// yet` makes the test unsupported, any other diagnostic a rejection.
-fn iapyx_state(messages: &[&str]) -> State {
-    if messages.is_empty() {
-        State::Elaborated
-    } else if messages
+/// An unsupported construct takes precedence over other elaboration errors.
+fn iapyx_state(diagnostics: &[Diagnostic]) -> State {
+    if diagnostics
         .iter()
-        .any(|message| message.starts_with(NOT_SUPPORTED))
+        .any(|diagnostic| diagnostic.code == Code::Unsupported)
     {
         State::Unsupported
-    } else {
+    } else if diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.severity == Severity::Error)
+    {
         State::Rejected
+    } else {
+        State::Elaborated
     }
 }
 
@@ -593,15 +594,10 @@ fn ours(test: &Test) -> Observation {
         }
         files.push(SourceFile::new(name.clone(), parsed));
     }
-    let design = elaborate(files, Some(&test.top));
-    let messages: Vec<&str> = design
-        .diagnostics
-        .iter()
-        .map(|diagnostic| diagnostic.message.as_str())
-        .collect();
+    let found = elaborate(files, Some(&test.top));
     Observation {
-        state: iapyx_state(&messages),
-        evidence: design.render_diagnostics(),
+        state: iapyx_state(&found.diagnostics),
+        evidence: found.render(),
     }
 }
 
@@ -860,7 +856,11 @@ fn every_selected_test_has_its_recorded_outcome_in_iapyx_and_both_references() {
                 ));
             }
         }
-        let first = observations[0].evidence.lines().next().unwrap_or_default();
+        let first = observations[0]
+            .evidence
+            .lines()
+            .find(|line| line.contains(": error: "))
+            .unwrap_or_default();
         match row.states[0] {
             State::Elaborated => {
                 if !row.diagnostic.is_empty() || !row.coverage.is_empty() {
@@ -1019,22 +1019,23 @@ fn a_refusal_is_read_from_the_stage_the_tool_names() {
 
 #[test]
 fn iapyx_diagnostics_are_a_rejection_unless_one_names_an_unsupported_construct() {
+    use iapyx::design::{Loc, Section};
+
+    let loc = Loc::new(0, 0, 1);
+    let unsupported = Diagnostic::unsupported(Section::Specify, loc, "a specparam declaration");
+    let error = Diagnostic::error(Code::Undeclared, loc, "`delay` does not name a parameter");
+    let warning = Diagnostic {
+        severity: Severity::Warning,
+        ..error.clone()
+    };
     assert_eq!(iapyx_state(&[]), State::Elaborated);
+    assert_eq!(iapyx_state(&[warning]), State::Elaborated);
+    assert_eq!(iapyx_state(std::slice::from_ref(&error)), State::Rejected);
     assert_eq!(
-        iapyx_state(&["not supported yet: a type parameter"]),
+        iapyx_state(std::slice::from_ref(&unsupported)),
         State::Unsupported
     );
-    assert_eq!(
-        iapyx_state(&["`delay` does not name a parameter or a loop index variable in this scope"]),
-        State::Rejected
-    );
-    assert_eq!(
-        iapyx_state(&[
-            "not supported yet: a specparam declaration",
-            "`delay` does not name a parameter or a loop index variable in this scope",
-        ]),
-        State::Unsupported
-    );
+    assert_eq!(iapyx_state(&[unsupported, error]), State::Unsupported);
 }
 
 #[test]
@@ -1062,7 +1063,7 @@ fn the_record_is_read_from_its_table() {
          | Test | Expects | iapyx | Icarus Verilog {icarus} | Verilator {verilator} | iapyx's first diagnostic | Not elaborated |\n\
          |---|---|---|---|---|---|---|\n\
          | `chapter-6/6.20.2--parameter.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |\n\
-         | `chapter-6/6.20.5--specparam_inv.sv` | reject | `unsupported` | `elaborated` | `rejected` | not supported yet: a specparam declaration | a specparam declaration outside a specify block |\n"
+         | `chapter-6/6.20.5--specparam_inv.sv` | reject | `unsupported` | `elaborated` | `rejected` | a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet | a specparam declaration outside a specify block |\n"
     );
     let rows = rows(&record(&doc));
     assert_eq!(rows.len(), 2);
@@ -1079,7 +1080,7 @@ fn the_record_is_read_from_its_table() {
     );
     assert_eq!(
         rows[1].diagnostic,
-        "not supported yet: a specparam declaration"
+        "a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet"
     );
     assert_eq!(
         rows[1].coverage,
@@ -1096,11 +1097,11 @@ fn the_record_is_read_from_its_table() {
 fn a_diagnostic_line_is_split_into_its_file_and_its_message() {
     assert_eq!(
         located(
-            "chapter-6/6.20.5--specparam.sv:16:2: error: not supported yet: a specparam declaration"
+            "chapter-6/6.20.5--specparam.sv:16:2: error: a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet"
         ),
         Some((
             "chapter-6/6.20.5--specparam.sv",
-            "not supported yet: a specparam declaration"
+            "a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet"
         ))
     );
     assert_eq!(

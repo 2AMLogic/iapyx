@@ -22,6 +22,7 @@ pub enum Value {
 
 impl Value {
     /// An unsigned constant of `width` bits.
+    #[cfg(test)]
     pub fn uint(width: u32, value: u128) -> Value {
         Value::Int(Vec4::from_u128(width, value), Sign::Unsigned)
     }
@@ -59,7 +60,7 @@ impl Value {
                 let raw = i128::try_from(unsigned).ok()?;
                 if *sign == Sign::Signed && width > 0 && width < 128 && raw >> (width - 1) & 1 == 1
                 {
-                    Some(raw - (1i128 << width))
+                    Some((unsigned | (!0u128 << width)) as i128)
                 } else {
                     Some(raw)
                 }

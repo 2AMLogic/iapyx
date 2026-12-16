@@ -240,7 +240,7 @@ pub(super) fn resolve_type(
     match ty {
         ParamType::Inferred => ResolvedType::Inferred,
         ParamType::Unsupported(what) => {
-            cx.report(node, format!("not supported yet: {what}"));
+            cx.unsupported_type(node, what);
             ResolvedType::Error
         }
         ParamType::Real => ResolvedType::Real,
