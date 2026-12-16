@@ -125,6 +125,13 @@ pub enum Const {
     Str(Vec<u8>),
     /// A time literal, `1ns`, as written (IEEE 1800 §5.8).
     Time { value: f64, unit: TimeUnit },
+    /// A data type: the value of a type parameter (IEEE 1800 §6.20.3). The
+    /// object's own type is this type.
+    Type(super::TypeId),
+    /// The elements of an unpacked array parameter, the one at the left
+    /// bound of its first dimension first; an array of arrays holds arrays.
+    /// The bounds are those of the object's type.
+    Array(Vec<Const>),
 }
 
 impl Const {
@@ -140,7 +147,12 @@ impl Const {
     pub fn bits(&self) -> Option<&Vec4> {
         match self {
             Const::Int { value, .. } => Some(value),
-            Const::Fill(_) | Const::Real(_) | Const::Str(_) | Const::Time { .. } => None,
+            Const::Fill(_)
+            | Const::Real(_)
+            | Const::Str(_)
+            | Const::Time { .. }
+            | Const::Type(_)
+            | Const::Array(_) => None,
         }
     }
 
@@ -151,6 +163,8 @@ impl Const {
             Const::Real(_) => "a real",
             Const::Str(_) => "a string",
             Const::Time { .. } => "a time",
+            Const::Type(_) => "a data type",
+            Const::Array(_) => "an unpacked array",
         }
     }
 }

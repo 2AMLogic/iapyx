@@ -16,8 +16,8 @@ use super::expr::expression_children;
 use super::plan::{eval, Value};
 use super::{direction_of, element_of, interface_port, net_type, Ctx, DefId, Elaborator};
 use crate::design::{
-    Code, Const, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind, Object,
-    Port, Section, Type, TypeId,
+    Code, Const, Design, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind,
+    Object, Port, Section, Type, TypeId,
 };
 use iapyx_value::Sign;
 
@@ -52,6 +52,9 @@ struct Scan {
     /// A struct, an enum, a union, a chandle, or a type named by an
     /// identifier.
     complex: bool,
+    /// The data type the declaration names with one identifier, when it
+    /// does: a type parameter of the scope, or a type not resolved yet.
+    type_name: Option<SyntaxNode>,
     /// `const`, `rand`, `randc`, `static` or `automatic`.
     qualifiers: Vec<&'static str>,
 }
@@ -552,6 +555,25 @@ impl Elaborator {
             };
             self.unsupported(Section::AggregateTypes, loc, what);
         }
+        // A type named with one identifier is the type of a type parameter
+        // of the scope, when the scope declares one of that name (IEEE 1800
+        // §6.20.3); any other named type is reported below.
+        if let Some(ty) = scan
+            .type_name
+            .as_ref()
+            .and_then(|named| self.type_parameter_type(ctx, named, scan.signing, loc))
+        {
+            return View {
+                net,
+                ty,
+                ranged: false,
+                signing: None,
+                reg: scan.reg,
+                net_named: scan.net.is_some(),
+                props: None,
+                loc,
+            };
+        }
         let element = match (scan.complex, scan.element) {
             (true, _) => {
                 self.unsupported(
@@ -579,6 +601,35 @@ impl Elaborator {
             props: None,
             loc,
         }
+    }
+
+    /// The type of the type parameter a declaration's data type names, when
+    /// it names one. A range or a signing written after the name is not read.
+    fn type_parameter_type(
+        &mut self,
+        ctx: Ctx,
+        named: &SyntaxNode,
+        signing: Option<bool>,
+        loc: Loc,
+    ) -> Option<TypeId> {
+        let path = named.child_node(PATH_EXPR)?;
+        let id = self.lookup(ctx, path.child_text(PATH_NAME)?)?;
+        let ty = match &self.design().object(id).kind {
+            ObjKind::Param {
+                value: Some(Const::Type(ty)),
+                ..
+            } => *ty,
+            _ => return None,
+        };
+        if named.child_nodes(DIMENSION).next().is_some() || signing.is_some() {
+            self.unsupported(
+                Section::AggregateTypes,
+                loc,
+                "a range or a signing after a type named by an identifier",
+            );
+            return Some(self.builder.add_type(Type::ERROR));
+        }
+        Some(ty)
     }
 
     /// The view with the unpacked dimensions a name of the declaration
@@ -636,6 +687,13 @@ impl Elaborator {
                                 .or_else(|| node.child_node(TYPE_EXPR))
                                 .is_some();
                             scan.complex = scan.complex || unread || named;
+                            let one_name = node.child_node(PATH_EXPR).is_some_and(|path| {
+                                path.child_nodes(PATH_NAME).count() == 1
+                                    && path.child_nodes(SELECT).next().is_none()
+                            });
+                            if one_name {
+                                scan.type_name = Some(node.clone());
+                            }
                             read(scan, &node);
                         }
                         _ => {}
@@ -880,10 +938,57 @@ struct RangeConstants<'a> {
     ctx: Ctx,
 }
 
-impl eval::Constants for RangeConstants<'_> {
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+/// A parameter's value as the evaluator reads it: an array keeps the bounds
+/// of its dimensions, from the outermost written.
+fn constant_value(design: &Design, ty: &Type, value: Option<&Const>) -> Value {
+    match value {
+        Some(Const::Type(ty)) => Value::Type(design.r#type(*ty).clone()),
+        Some(Const::Array(elements)) => array_value(&ty.unpacked, elements),
+        Some(value @ (Const::Int { .. } | Const::Real(_) | Const::Str(_))) => scalar(value),
+        Some(Const::Fill(_) | Const::Time { .. }) | None => Value::Error,
+    }
+}
+
+fn array_value(dims: &[Dim], elements: &[Const]) -> Value {
+    let Some((dim, rest)) = dims.split_first() else {
+        return Value::Error;
+    };
+    Value::Array {
+        left: i128::from(dim.left),
+        right: i128::from(dim.right),
+        elements: elements
+            .iter()
+            .map(|element| match element {
+                Const::Array(inner) => array_value(rest, inner),
+                Const::Fill(_) | Const::Time { .. } => Value::Error,
+                value => scalar(value),
+            })
+            .collect(),
+    }
+}
+
+fn scalar(value: &Const) -> Value {
+    match value {
+        Const::Int { value, signed } => Value::Int(
+            value.clone(),
+            if *signed {
+                Sign::Signed
+            } else {
+                Sign::Unsigned
+            },
+        ),
+        Const::Real(value) => Value::Real(*value),
+        Const::Str(value) => Value::Str(value.clone()),
+        Const::Fill(_) | Const::Time { .. } | Const::Type(_) | Const::Array(_) => Value::Error,
+    }
+}
+
+impl RangeConstants<'_> {
+    /// The parameter a name denotes in the declaration's scope, with its
+    /// declared packed bounds; reports nothing.
+    fn parameter(&mut self, name: &str) -> Option<(Value, Option<(i128, i128)>)> {
         let design = self.elaborator.design();
-        let constant = self.elaborator.lookup(self.ctx, name).and_then(|id| {
+        self.elaborator.lookup(self.ctx, name).and_then(|id| {
             let object = design.object(id);
             let ObjKind::Param { value, .. } = &object.kind else {
                 return None;
@@ -893,21 +998,18 @@ impl eval::Constants for RangeConstants<'_> {
                 .packed
                 .first()
                 .map(|dim| (i128::from(dim.left), i128::from(dim.right)));
-            let value = match value {
-                Some(Const::Int { value, signed }) => Value::Int(
-                    value.clone(),
-                    if *signed {
-                        Sign::Signed
-                    } else {
-                        Sign::Unsigned
-                    },
-                ),
-                Some(Const::Real(value)) => Value::Real(*value),
-                Some(Const::Str(value)) => Value::Str(String::from_utf8_lossy(value).into_owned()),
-                _ => Value::Error,
-            };
-            Some((value, range))
-        });
+            Some((constant_value(design, ty, value.as_ref()), range))
+        })
+    }
+}
+
+impl eval::Constants for RangeConstants<'_> {
+    fn lookup(&mut self, name: &str) -> Option<Value> {
+        self.parameter(name).map(|(value, _)| value)
+    }
+
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+        let constant = self.parameter(name);
         if constant.is_none() {
             self.report(
                 at,

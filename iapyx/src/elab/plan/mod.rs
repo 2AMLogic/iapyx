@@ -86,6 +86,9 @@ pub struct Parameter {
     pub name: String,
     pub value: Value,
     pub(super) packed_range: Option<(i128, i128)>,
+    /// The parameter's type once its dimensions are read, which names the
+    /// type of an array and of a type parameter.
+    pub(super) ty: param::ResolvedType,
     pub(super) declared: Declared,
     /// A `localparam`.
     pub local: bool,

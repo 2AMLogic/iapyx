@@ -1587,6 +1587,139 @@ fn generated_instances_use_their_evaluated_parameters_and_parent_scope() {
     assert_eq!(paths, ["top.g[0]", "top.g[1]"]);
 }
 
+/// A type parameter, an unpacked array parameter and a `string` parameter
+/// are read into the design: the type parameter names the type of the
+/// declarations that use it, the array holds its elements in order, and the
+/// string keeps its text.
+#[test]
+fn type_array_and_string_parameters_are_read_into_the_design() {
+    use iapyx::design::{Dim, ParameterOrigin, Type};
+
+    let top = concat!(
+        "module leaf #(type T = int, parameter logic [31:0] p [3:0] = '{1, 2, 3, 4}, ",
+        "parameter string s = \"d\") ();\n",
+        "endmodule\n",
+        "module top #(type T = int) (input T a, output logic [7:0] y);\n",
+        "  parameter type U = logic [7:0];\n",
+        "  T x;\n",
+        "  U z;\n",
+        "  wire [$bits(T) - 1:0] w = a;\n",
+        "  parameter logic [31:0] p [3:0] = '{1, 2, 3, 4};\n",
+        "  parameter q [1:0] = '{1, 0};\n",
+        "  localparam string s = \"bar\";\n",
+        "  leaf #(bit [3:0], '{5, 6, 7, 8}, \"e\") u ();\n",
+        "  leaf #(.p(p), .T(U)) v ();\n",
+        "  leaf n ();\n",
+        "  assign y = x[7:0];\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let type_of = |path: &str| design.object(object(&found, path)).ty;
+    let ty = |path: &str| design.r#type(type_of(path)).clone();
+    assert_eq!(ty("top.T"), Type::of(Element::Int));
+    assert_eq!(ty("top.U"), Type::logic(vec![Dim::new(7, 0)], false));
+    assert_eq!(ty("top.x"), Type::of(Element::Int));
+    assert_eq!(ty("top.z"), Type::logic(vec![Dim::new(7, 0)], false));
+    assert_eq!(ty("top.a"), Type::of(Element::Int));
+    assert_eq!(ty("top.w"), Type::logic(vec![Dim::new(31, 0)], false));
+    assert_eq!(
+        ty("top.p"),
+        Type {
+            element: Element::Logic,
+            packed: vec![Dim::new(31, 0)],
+            unpacked: vec![Dim::new(3, 0)],
+            signed: false,
+        }
+    );
+    assert_eq!(
+        ty("top.q"),
+        Type {
+            element: Element::Logic,
+            packed: Vec::new(),
+            unpacked: vec![Dim::new(1, 0)],
+            signed: false,
+        }
+    );
+    assert_eq!(ty("top.s"), Type::of(Element::String));
+    assert_eq!(
+        ty("top.u.T"),
+        Type {
+            element: Element::Bit,
+            packed: vec![Dim::new(3, 0)],
+            unpacked: Vec::new(),
+            signed: false,
+        }
+    );
+    assert_eq!(ty("top.v.T"), Type::logic(vec![Dim::new(7, 0)], false));
+    assert_eq!(ty("top.n.T"), Type::of(Element::Int));
+    let parameter = |path: &str| match &design.object(object(&found, path)).kind {
+        ObjKind::Param { value, origin, .. } => (value.clone(), *origin),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    // A type parameter's value is the type its object names.
+    assert_eq!(parameter("top.T").0, Some(Const::Type(type_of("top.T"))));
+    assert_eq!(parameter("top.T").1, ParameterOrigin::Default);
+    assert_eq!(parameter("top.u.T").1, ParameterOrigin::Positional);
+    assert_eq!(parameter("top.v.T").1, ParameterOrigin::Named);
+    assert_eq!(
+        parameter("top.u.T").0,
+        Some(Const::Type(type_of("top.u.T")))
+    );
+    let numbers = |from: u64, width: u32| {
+        Some(Const::Array(
+            (from..from + 4)
+                .map(|n| Const::int(n, width, false))
+                .collect(),
+        ))
+    };
+    assert_eq!(parameter("top.p").0, numbers(1, 32));
+    assert_eq!(parameter("top.u.p").0, numbers(5, 32));
+    assert_eq!(parameter("top.v.p").0, numbers(1, 32));
+    assert_eq!(
+        parameter("top.q").0,
+        Some(Const::Array(vec![
+            Const::int(1, 1, false),
+            Const::int(0, 1, false)
+        ]))
+    );
+    assert_eq!(parameter("top.s").0, Some(Const::Str(b"bar".to_vec())));
+    assert_eq!(parameter("top.u.s").0, Some(Const::Str(b"e".to_vec())));
+    // A data type or an assignment pattern written as an override has no
+    // expression; its value is on the child's parameter.
+    let written = |path: &str| {
+        design
+            .instance(instance(&found, path))
+            .params
+            .iter()
+            .map(|override_value| (override_value.name.clone(), override_value.value))
+            .collect::<Vec<_>>()
+    };
+    let u = written("top.u");
+    assert_eq!(u.len(), 3);
+    assert_eq!((u[0].0.as_deref(), u[0].1), (None, None));
+    assert_eq!((u[1].0.as_deref(), u[1].1), (None, None));
+    assert_eq!(u[2].0.as_deref(), None);
+    let ExprKind::Const(Const::Str(text)) = &design.expr(u[2].1.unwrap()).kind else {
+        panic!("the override `\"e\"`");
+    };
+    assert_eq!(text, b"e");
+    let v = written("top.v");
+    assert_eq!(v[0].0.as_deref(), Some("p"));
+    let ExprKind::Ref(array) = design.expr(v[0].1.unwrap()).kind else {
+        panic!("the override `p` names the array parameter `p`");
+    };
+    assert_eq!(design.object_path(array), "top.p");
+    assert_eq!(v[1].0.as_deref(), Some("T"));
+    let ExprKind::Ref(source) = design.expr(v[1].1.unwrap()).kind else {
+        panic!("the override `U` names the type parameter `U`");
+    };
+    assert_eq!(design.object_path(source), "top.U");
+    assert!(written("top.n").is_empty());
+}
+
 #[test]
 fn the_top_modules_are_the_modules_nothing_instantiates() {
     let text = concat!(
@@ -1832,7 +1965,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  constraint other::c { x > 0; }\n",
         "  wire [3:0] r [0:fnc(gi)];\n",
         "  specify specparam t = 1; endspecify\n",
-        "  parameter type T = int;\n",
+        "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
         "  task tsk; input a; $display(a); endtask\n",
         "  initial begin\n",
@@ -2824,4 +2957,112 @@ fn vectored_and_scalared_net_modifiers_are_reported() {
         assert_eq!(found.design.position(loc).unwrap().to_string(), position);
     }
     assert_eq!(names(&found, "m"), ["v1", "v2", "plain_net"]);
+}
+
+#[test]
+fn escaped_string_bytes_reach_integer_and_real_parameters() {
+    let found = systemverilog(
+        r#"module top;
+  localparam [15:0] P = "\377";
+  localparam real R = "\x80A";
+  localparam string S = "\377";
+  localparam [15:0] Q = S;
+  localparam string B = 8'hff;
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("top.P", Const::int(255, 16, false)),
+        ("top.R", Const::Real(f64::from(0x8041))),
+        ("top.S", Const::Str(vec![255])),
+        ("top.Q", Const::int(255, 16, false)),
+        ("top.B", Const::Str(vec![255])),
+    ] {
+        let ObjKind::Param { value, .. } = &found.design.object(object(&found, name)).kind else {
+            panic!("{name} is not a parameter");
+        };
+        assert_eq!(value.as_ref(), Some(&expected), "{name}");
+    }
+}
+
+#[test]
+fn signing_alone_declares_one_bit_array_elements() {
+    use iapyx::design::{Dim, Type};
+
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  parameter signed A[2] = '{2, 3};\n",
+        "  parameter unsigned B[2] = '{2, 3};\n",
+        "  if ($bits(A[0]) == 1 && A[1] < 0 && $bits(B[0]) == 1 && B[1] > 0)\n",
+        "    begin : matched leaf u(); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, signed) in [("top.A", true), ("top.B", false)] {
+        let ty = found.design.object(object(&found, name)).ty;
+        assert_eq!(
+            found.design.r#type(ty),
+            &Type {
+                element: Element::Logic,
+                packed: Vec::new(),
+                unpacked: vec![Dim::new(0, 1)],
+                signed,
+            },
+            "{name}"
+        );
+    }
+    instance(&found, "top.matched.u");
+}
+
+#[test]
+fn a_type_parameter_in_a_generate_condition_reports_the_reference() {
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  parameter type T = int;\n",
+        "  if (T) begin : yes end else begin : no leaf u(); end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:4:7: a type parameter cannot be used as a condition"]
+    );
+}
+
+#[test]
+fn assigning_an_array_with_too_few_dimensions_reports_the_initializer() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam int A[2] = '{1, 2};\n",
+        "  localparam int B[2][3] = A;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:28: incompatible unpacked array dimensions: expected an array, found an integer"]
+    );
+}
+
+/// A cast to a type parameter in the range of a declaration reads the type
+/// (IEEE 1800 §6.24.1): `T'(19)` is 4 bits wide for `T = bit [3:0]`, so the
+/// range `[T'(19):0]` is `[3:0]`.
+#[test]
+fn a_cast_to_a_type_parameter_is_read_in_a_declaration_range() {
+    use iapyx::design::Dim;
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter type T = bit [3:0];\n",
+        "  wire [T'(19):0] w;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let w = design.object(object(&found, "top.w")).ty;
+    assert_eq!(
+        design.r#type(w).packed,
+        vec![Dim::new(3, 0)],
+        "$bits(w) is 4"
+    );
 }

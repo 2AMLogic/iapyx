@@ -217,7 +217,9 @@ impl Elaborator {
             let loc = self.loc(&value);
             let name = value.child_text(NAME).map(str::to_owned);
             // A positional override is the expression itself; a named one
-            // holds it in its parentheses.
+            // holds it in its parentheses. A data type or an assignment
+            // pattern stands in its place; the value it gives is read onto
+            // the child's parameter, and no expression is lowered here.
             let expression = value
                 .child_node(DATA_TYPE)
                 .or_else(|| expression_children(&value).first().cloned())
@@ -225,6 +227,12 @@ impl Elaborator {
                     value
                         .child_node(ARG_LIST)
                         .and_then(|args| args.descendants().find(|arg| arg.kind() == EXPR))
+                })
+                .filter(|written| {
+                    written.kind() != DATA_TYPE
+                        && !written
+                            .descendants()
+                            .any(|node| node.kind() == ASSIGN_PATTERN)
                 })
                 .map(|expr| self.lower_expr(ctx, &expr));
             overrides.push(Override {

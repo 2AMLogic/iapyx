@@ -13,7 +13,7 @@
 
 use iapyx_syntax::ast::{AstNode, BinaryExpr, ConditionalExpr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
+use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, TextRange};
 use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
@@ -25,6 +25,14 @@ pub trait Constants {
     /// The constant and its declared packed bounds, when present.
     /// A name that names nothing is reported and gives `None`.
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)>;
+
+    /// The parameter a name denotes in this scope, or in the generate blocks
+    /// that enclose it, when it is one. Reports nothing, so a name that is
+    /// not a parameter may still be read another way, as a data type.
+    fn lookup(&mut self, name: &str) -> Option<Value> {
+        let _ = name;
+        None
+    }
 
     /// Reports an error at `node`.
     fn report(&mut self, node: &SyntaxNode, message: String);
@@ -44,6 +52,27 @@ pub trait Constants {
 /// Evaluates `node` as a constant expression.
 pub fn eval(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     eval_with_width(cx, node, None)
+}
+
+/// A condition may have unknown bits. An invalid operand is an error at
+/// the condition, so it cannot be mistaken for an X/Z result.
+pub(super) fn eval_condition(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+) -> Result<Option<bool>, TextRange> {
+    match eval(cx, node) {
+        Value::Type(_) => cx.report(
+            node,
+            "a type parameter cannot be used as a condition".to_owned(),
+        ),
+        Value::Array { .. } => cx.report(
+            node,
+            "an unpacked array cannot be used as a condition".to_owned(),
+        ),
+        Value::Error => {}
+        value => return Ok(value.truth()),
+    }
+    Err(node.text_range())
 }
 
 pub(super) fn eval_with_width(
@@ -260,62 +289,36 @@ fn sign_of(signed: bool) -> Sign {
     }
 }
 
-/// The text of a string literal without its quotes, its escapes read
+/// The bytes of a string literal without its quotes, its escapes read
 /// (IEEE 1364-2005 §2.6; IEEE 1800-2017 §5.9.2).
-pub(super) fn unescape(literal: &str) -> String {
+pub(super) fn unescape(literal: &str) -> Vec<u8> {
     let body = literal
         .strip_prefix('"')
         .and_then(|body| body.strip_suffix('"'))
         .unwrap_or(literal);
-    let mut out = String::new();
-    let mut characters = body.chars().peekable();
-    while let Some(character) = characters.next() {
-        if character != '\\' {
-            if character != '\n' && character != '\r' {
-                out.push(character);
+    let mut out = Vec::with_capacity(body.len());
+    let mut bytes = body.bytes().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            if byte != b'\n' && byte != b'\r' {
+                out.push(byte);
             }
             continue;
         }
-        match characters.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some('v') => out.push('\u{0b}'),
-            Some('f') => out.push('\u{0c}'),
-            Some('a') => out.push('\u{07}'),
-            Some('d') => out.push('$'),
-            Some('x') => {
-                if let Some(first) = characters.peek().and_then(|digit| digit.to_digit(16)) {
-                    characters.next();
-                    let mut value = first as u8;
-                    if let Some(second) = characters.peek().and_then(|digit| digit.to_digit(16)) {
-                        characters.next();
-                        value = value * 16 + second as u8;
-                    }
-                    out.push(char::from(value));
-                } else {
-                    out.push_str("\\x");
-                }
-            }
-            Some(digit @ '0'..='7') => {
-                let mut value = digit.to_digit(8).unwrap_or(0);
-                for _ in 0..2 {
-                    match characters.peek() {
-                        Some(next @ '0'..='7') => {
-                            value = value * 8 + next.to_digit(8).unwrap_or(0);
-                            characters.next();
-                        }
-                        _ => break,
-                    }
-                }
-                out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
-            }
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
+        match bytes.next() {
+            Some(b'n') => out.push(b'\n'),
+            Some(b't') => out.push(b'\t'),
+            Some(b'\\') => out.push(b'\\'),
+            Some(b'"') => out.push(b'"'),
+            Some(b'v') => out.push(0x0b),
+            Some(b'f') => out.push(0x0c),
+            Some(b'a') => out.push(0x07),
+            Some(b'd') => out.push(b'$'),
+            Some(other) => match crate::typing::literal::numeric_escape(other, &mut bytes) {
+                Some(byte) => out.push(byte),
+                None => out.extend([b'\\', other]),
+            },
+            None => out.push(b'\\'),
         }
     }
     out
@@ -453,8 +456,25 @@ fn based(
     Value::Int(Vec4::from_bits(&bits), sign_of(signed))
 }
 
+/// The one identifier a name is, when the expression is a name with no
+/// select; the simple name, as an escaped identifier writes it.
+pub(super) fn single_name(node: &SyntaxNode) -> Option<String> {
+    // The parser may wrap an expression in more than one `EXPR` node.
+    let mut node = node.clone();
+    while node.kind() == EXPR {
+        node = node.children().next()?;
+    }
+    if node.kind() != PATH_EXPR || node.child_nodes(SELECT).next().is_some() {
+        return None;
+    }
+    let mut names = node.child_nodes(PATH_NAME);
+    let name = names.next()?;
+    let name = name.first_token_text()?;
+    names.next().is_none().then(|| super::simple_name(name))
+}
+
 /// A simple identifier, with an optional constant part select (IEEE 1364-2005
-/// §5.2).
+/// §5.2), or an element of an unpacked array parameter (IEEE 1800 §6.7).
 fn path(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let names: Vec<SyntaxNode> = node.child_nodes(PATH_NAME).collect();
     if node
@@ -482,10 +502,69 @@ fn path(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         return value;
     }
     let selects: Vec<SyntaxNode> = node.child_nodes(SELECT).collect();
+    if let Value::Array { .. } = value {
+        return element_select(cx, &value, &selects);
+    }
     match selects.as_slice() {
         [] => value,
         [select] => part_select(cx, &value, range, select),
         _ => unsupported(cx, node, "a multi-dimensional select of a constant"),
+    }
+}
+
+/// `[index]` after an array parameter, one select per dimension. An index
+/// that is not a known integer inside the dimension gives the element's
+/// default value, as a read out of range does.
+fn element_select(cx: &mut impl Constants, array: &Value, selects: &[SyntaxNode]) -> Value {
+    let mut current = array;
+    for select in selects {
+        let Value::Array {
+            left,
+            right,
+            elements,
+        } = current
+        else {
+            return unsupported(cx, select, "a select of a value that is not an array");
+        };
+        let bounds: Vec<SyntaxNode> = iapyx_syntax::ast::exprs(select).collect();
+        let [index] = bounds.as_slice() else {
+            return unsupported(cx, select, "a part select of an array parameter");
+        };
+        let index = eval(cx, index);
+        if matches!(index, Value::Error) {
+            return Value::Error;
+        }
+        let inside = index.to_i128().and_then(|index| {
+            let offset = if left >= right {
+                left.checked_sub(index)
+            } else {
+                index.checked_sub(*left)
+            }?;
+            usize::try_from(offset)
+                .ok()
+                .filter(|&offset| offset < elements.len())
+        });
+        let Some(offset) = inside else {
+            return default_element(cx, select, elements.first());
+        };
+        current = &elements[offset];
+    }
+    current.clone()
+}
+
+/// The value an index that is out of range or not known gives for an
+/// element: unknown, as a bit select out of range gives (IEEE 1364-2005
+/// §5.2.1).
+fn default_element(cx: &mut impl Constants, select: &SyntaxNode, element: Option<&Value>) -> Value {
+    match element {
+        Some(Value::Int(bits, sign)) => Value::Int(Vec4::unknown(bits.width()), *sign),
+        Some(Value::Real(_)) => Value::Real(f64::NAN),
+        Some(Value::Str(_)) => Value::Str(Vec::new()),
+        _ => unsupported(
+            cx,
+            select,
+            "an element of an array parameter read out of range",
+        ),
     }
 }
 
@@ -617,6 +696,10 @@ fn unary_value(
             TILDE_CARET | CARET_TILDE => bit(bits.reduce_xnor()),
             _ => unsupported(cx, node, "this unary operator"),
         },
+        // An array or a type parameter.
+        Value::Type(_) | Value::Array { .. } => {
+            unsupported(cx, node, "this operator on an array or a type parameter")
+        }
     }
 }
 
@@ -724,6 +807,13 @@ fn binary_value(
     if matches!(lhs, Value::Error) || matches!(rhs, Value::Error) {
         return Value::Error;
     }
+    if lhs.is_aggregate() || rhs.is_aggregate() {
+        return unsupported(
+            cx,
+            node,
+            "an array or a type parameter as an operand of this operator",
+        );
+    }
     if matches!(lhs, Value::Str(_)) || matches!(rhs, Value::Str(_)) {
         return unsupported(cx, node, "a string operand of this operator");
     }
@@ -823,16 +913,15 @@ fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
             "an incomplete conditional expression",
         ));
     };
-    let condition = eval(cx, &condition);
+    let truth = eval_condition(cx, &condition);
     let then = prepare(cx, &then).into_integral();
     let otherwise = prepare(cx, &otherwise).into_integral();
-    if matches!(condition, Value::Error)
-        || matches!(then, Err(Value::Error))
-        || matches!(otherwise, Err(Value::Error))
-    {
+    let Ok(truth) = truth else {
+        return Prepared::Value(Value::Error);
+    };
+    if matches!(then, Err(Value::Error)) || matches!(otherwise, Err(Value::Error)) {
         return Prepared::Value(Value::Error);
     }
-    let truth = condition.truth();
     let value = match (then, otherwise) {
         (Ok(then), Ok(otherwise)) => {
             let width = width::conditional(then.width, otherwise.width);
@@ -855,6 +944,13 @@ fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
             };
             let then = to_value(then);
             let otherwise = to_value(otherwise);
+            if then.is_aggregate() || otherwise.is_aggregate() {
+                return Prepared::Value(unsupported(
+                    cx,
+                    node,
+                    "an array or a type parameter as a branch of a conditional expression",
+                ));
+            }
             let real = matches!(then, Value::Real(_)) || matches!(otherwise, Value::Real(_));
             let selected = match truth {
                 Some(true) => then,
@@ -909,6 +1005,13 @@ fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
                 )
             }
             Value::Error => return Value::Error,
+            _ => {
+                return unsupported(
+                    cx,
+                    &operand,
+                    "an array or a type parameter operand in a concatenation",
+                )
+            }
         }
     }
     let Some(total) = width::concat(&parts.iter().map(Vec4::width).collect::<Vec<_>>()) else {
@@ -968,6 +1071,13 @@ fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<Vec4
                 ))
             }
             Value::Error => return Err(Value::Error),
+            _ => {
+                return Err(unsupported(
+                    cx,
+                    &operand,
+                    "an array or a type parameter operand in a replication",
+                ))
+            }
         }
     }
     let unit = width::concat(&parts.iter().map(Vec4::width).collect::<Vec<_>>());
@@ -1003,8 +1113,21 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         return Value::Error;
     };
     let type_name = type_text.trim();
-    let width = integer_type(type_name).map(|(width, _)| width);
+    // A type parameter's name casts to its type (IEEE 1800 §6.24.1).
+    let named = match cx.lookup(type_name) {
+        Some(Value::Type(ty)) => Some(ty),
+        _ => None,
+    };
+    let width = named
+        .as_ref()
+        .and_then(|ty| ty.width())
+        .map(|bits| u32::try_from(bits).unwrap_or(u32::MAX))
+        .or_else(|| integer_type(type_name).map(|(width, _)| width));
     let value = eval_with_width(cx, &inner, width);
+    if let Some(ty) = named {
+        let resolved = param::ResolvedType::cast_type(cx, node, &ty);
+        return param::convert(cx, value, &resolved, node);
+    }
     match (type_name, value) {
         (_, Value::Error) => Value::Error,
         ("signed", Value::Int(bits, _)) => Value::Int(bits, Sign::Signed),
@@ -1015,6 +1138,7 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         ("real", value) if !matches!(value, Value::Str(_)) => {
             value.to_f64().map_or(Value::Error, Value::Real)
         }
+        ("string", value) => param::to_string(cx, value, node, "a string cast"),
         _ => unsupported(cx, node, "this cast"),
     }
 }
@@ -1105,6 +1229,18 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         },
         _ if name == "$bits" => match value {
             Value::Int(bits, _) => Value::integer(i128::from(bits.width())),
+            // Of a data type, the bits that represent it; the argument shall
+            // be of a bit-stream type (IEEE 1800 §20.6.2).
+            Value::Type(ty) => match ty.width() {
+                Some(bits) => Value::integer(i128::from(bits)),
+                None => {
+                    cx.report(
+                        argument,
+                        "`$bits` of a type that is not a bit-stream type".to_owned(),
+                    );
+                    Value::Error
+                }
+            },
             _ => unsupported(
                 cx,
                 argument,

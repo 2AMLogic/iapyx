@@ -13,7 +13,17 @@ pub enum Value {
     /// complement (IEEE 1364-2005 §5.5.1).
     Int(Vec4, Sign),
     Real(f64),
-    Str(String),
+    /// SystemVerilog strings hold bytes (IEEE 1800 §6.16).
+    Str(Vec<u8>),
+    /// A data type: the value of a type parameter (IEEE 1800 §6.20.3).
+    Type(crate::design::Type),
+    /// The elements of a fixed-size unpacked array, the one at its left
+    /// bound first; an array of arrays holds arrays (IEEE 1800 §6.7).
+    Array {
+        left: i128,
+        right: i128,
+        elements: Vec<Value>,
+    },
     /// An expression elaboration could not evaluate. The diagnostic was
     /// reported where the expression is, and the error travels silently to
     /// whoever consumes the value.
@@ -41,8 +51,18 @@ impl Value {
     pub fn bits(&self) -> Option<&Vec4> {
         match self {
             Value::Int(bits, _) => Some(bits),
-            Value::Real(_) | Value::Str(_) | Value::Error => None,
+            Value::Real(_)
+            | Value::Str(_)
+            | Value::Type(_)
+            | Value::Array { .. }
+            | Value::Error => None,
         }
+    }
+
+    /// Whether the value is a data type or an array, which no operator of a
+    /// constant expression takes as an operand.
+    pub fn is_aggregate(&self) -> bool {
+        matches!(self, Value::Type(_) | Value::Array { .. })
     }
 
     /// The value as a known integer that fits in 128 bits, sign extended for
@@ -65,7 +85,11 @@ impl Value {
                     Some(raw)
                 }
             }
-            Value::Real(_) | Value::Str(_) | Value::Error => None,
+            Value::Real(_)
+            | Value::Str(_)
+            | Value::Type(_)
+            | Value::Array { .. }
+            | Value::Error => None,
         }
     }
 
@@ -88,7 +112,7 @@ impl Value {
                 })
             }
             Value::Real(real) => Some(*real),
-            Value::Str(_) | Value::Error => None,
+            Value::Str(_) | Value::Type(_) | Value::Array { .. } | Value::Error => None,
         }
     }
 
@@ -100,8 +124,8 @@ impl Value {
         match self {
             Value::Int(bits, _) => bits.truth(),
             Value::Real(real) => Some(*real != 0.0),
-            Value::Str(text) => Some(text.bytes().any(|byte| byte != 0)),
-            Value::Error => None,
+            Value::Str(bytes) => Some(bytes.iter().any(|&byte| byte != 0)),
+            Value::Type(_) | Value::Array { .. } | Value::Error => None,
         }
     }
 
@@ -154,7 +178,12 @@ impl Value {
                 }
             }
             Value::Real(real) => format!("{}", real.round()),
-            Value::Str(text) => text.clone(),
+            Value::Str(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+            Value::Type(ty) => ty.to_string(),
+            Value::Array { elements, .. } => {
+                let shown: Vec<String> = elements.iter().map(Value::format_decimal).collect();
+                format!("'{{{}}}", shown.join(", "))
+            }
             Value::Error => "<error>".to_owned(),
         }
     }

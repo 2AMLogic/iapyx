@@ -15,6 +15,11 @@
 //! their syntax and Verilator accepts, must each be a syntax error here: the
 //! standard is with Icarus Verilog.
 //!
+//! Two sets hold the programs one reference does not read: `ICARUS_ONLY`,
+//! compared with Icarus Verilog, and `VERILATOR_ONLY`, compared with
+//! Verilator. Each program names the disagreement, which is recorded in
+//! `elaboration-coverage.md`.
+//!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
@@ -251,10 +256,35 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
         Language::SystemVerilog,
     ),
     (
-        "hexadecimal string escapes in generate and ternary conditions",
+        "type parameters, their casts, and a string literal as an integer",
+        concat!(
+            "module inner #(type T = int, parameter V = 1, parameter [7:0] c = \"A\");\n",
+            "  localparam W = $bits(T);\n",
+            "  localparam X = T'(8'hff);\n",
+            "  initial $display(\"%m T=%0d V=%0d X=%0d c=%0d\", W, V, X, c);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  parameter type U = logic [7:0];\n",
+            "  parameter type S = bit [3:0];\n",
+            "  inner a();\n",
+            "  inner #(bit [3:0]) b();\n",
+            "  inner #(.T(logic signed [1:0][3:0])) c();\n",
+            "  inner #(.T(U), .V(2)) d();\n",
+            "  inner #(.T()) e();\n",
+            "  inner #(.T(byte), .V(3), .c(\"B\")) f();\n",
+            "  inner #(.T(S), .V(4)) g();\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "string escapes in parameters and conditions",
         r#"module top;
   localparam ZERO = ("\x00") ? 1 : 0;
   localparam MIXED = ("\x00A") ? 1 : 0;
+  localparam [15:0] P = "\377";
+  localparam real R = "\x80A";
+  if (P == 255 && R == 32833.0) begin : high_bytes initial $display("%m"); end
   if ("\x00") begin : wrong_zero initial $display("%m"); end
   else begin : zero initial $display("%m"); end
   if ("\x00A") begin : mixed initial $display("%m"); end
@@ -419,7 +449,52 @@ const ICARUS_ONLY: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Programs where iapyx follows Verilator and Icarus Verilog rejects the
+/// program or names a construct it does not support yet.
+const VERILATOR_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "unpacked array and string parameters",
+        concat!(
+            "module inner #(parameter logic [31:0] p [3:0] = '{1,2,3,4}, parameter string s = \"d\");\n",
+            "  initial $display(\"%m p0=%0d p1=%0d p3=%0d s=%0d\", p[0], p[1], p[3], s);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  parameter logic [31:0] r [3:0] = '{5,6,7,8};\n",
+            "  localparam [31:0] q [0:3] = r;\n",
+            "  localparam F = q[1];\n",
+            "  parameter int m [1:0][2:0] = '{'{1,2,3},'{4,5,6}};\n",
+            "  localparam G = m[1][2];\n",
+            "  localparam H = m[0][1];\n",
+            "  parameter logic [7:0] u [4] = '{1,2,3,4};\n",
+            "  parameter byte t [1:0] = '{300, -129};\n",
+            "  parameter signed a_signed[2] = '{2, 3};\n",
+            "  initial $display(\"%m signed_width=%0d\", $bits(a_signed[0]));\n",
+            "  parameter w [1:0] = '{1, 0};\n",
+            "  localparam string text = 40'h68656c6c6f;\n",
+            "  localparam string from = text;\n",
+            "  inner a();\n",
+            "  inner #(.p(r)) b();\n",
+            "  inner #(.p(q)) c();\n",
+            "  inner #(.p('{17,18,19,20}), .s(\"x\")) d();\n",
+            "  inner #(.p()) e();\n",
+            "  inner #('{21,22,23,24}, from) g();\n",
+            "  initial $display(\"top %m F=%0d G=%0d H=%0d u0=%0d u3=%0d t0=%0d t1=%0d w0=%0d w1=%0d from=%0d\", F, G, H, u[0], u[3], t[0], t[1], w[0], w[1], from);\n",
+            "endmodule\n",
+        ),
+        "Icarus Verilog reports `sorry: unpacked array parameters are not supported yet.`, rejects an integer given to a `string` parameter and prints a `string` parameter's value as a number with `%0d`; Verilator 5.054 elaborates the program and prints its text (IEEE 1800 §6.16, §6.20.2, §6.7)",
+    ),
+];
+
 const REJECTED: &[&str] = &[
+    "module top; parameter type T = int; if (T) begin : g end endmodule\n",
+    concat!(
+        "module top; localparam int A[2] = '{1, 2}; localparam int B[2][3] = A;\n",
+        "  if (B[0][0]) begin : g end endmodule\n",
+    ),
+    "module inner #(type T = int); endmodule\nmodule top; inner #(.T(8'd1)) u(); endmodule\n",
+    "module inner #(type T = int); endmodule\nmodule top; inner u(); defparam u.T = 8'd1; endmodule\n",
+    "module leaf #(parameter V = 2); endmodule\nmodule top; leaf #(.V(int)) a(); endmodule\n",
+    "module top; parameter type T = int; localparam string s = T; endmodule\n",
     concat!(
         "module leaf(ref logic p); endmodule\n",
         "module top; logic [1:0] actual; leaf u(.p(actual)); endmodule\n",
@@ -639,6 +714,11 @@ fn lint(name: &str, source: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A program of the comparison: its name, its text, its language, and the
+/// reference it is not compared with, when the references disagree on it,
+/// with why.
+type Case<'a> = (&'a str, &'a str, Language, Option<(&'a str, &'a str)>);
+
 fn scratch_directory(name: &str) -> PathBuf {
     let work = env::temp_dir().join(format!("iapyx-elab-{name}-{}", std::process::id()));
     fs::create_dir_all(&work).expect("a scratch directory");
@@ -650,14 +730,28 @@ fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters
     let references = references();
     let work = scratch_directory("differential");
     let mut failures = Vec::new();
-    let programs: Vec<(&str, &str, Language, Option<&str>)> = PROGRAMS
+    // Each program with the reference it is not compared with, and why.
+    let programs: Vec<Case<'_>> = PROGRAMS
         .iter()
         .map(|(name, program, language)| (*name, *program, *language, None))
         .chain(ICARUS_ONLY.iter().map(|(name, program, reason)| {
-            (*name, *program, Language::SystemVerilog, Some(*reason))
+            (
+                *name,
+                *program,
+                Language::SystemVerilog,
+                Some(("verilator", *reason)),
+            )
+        }))
+        .chain(VERILATOR_ONLY.iter().map(|(name, program, reason)| {
+            (
+                *name,
+                *program,
+                Language::SystemVerilog,
+                Some(("iverilog", *reason)),
+            )
         }))
         .collect();
-    for (index, (name, program, language, icarus_only)) in programs.iter().enumerate() {
+    for (index, (name, program, language, disagreement)) in programs.iter().enumerate() {
         let source = work.join(format!(
             "case{index}.{}",
             if *language == Language::Verilog2005 {
@@ -670,9 +764,11 @@ fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters
         let ours = ours(program, *language, *name == "gates");
         eprintln!("case {index} ({name}): {ours:?}");
         for (simulator, _path, version) in &references {
-            if let Some(reason) = icarus_only.filter(|_| *simulator == "verilator") {
+            if let Some((skipped, reason)) =
+                disagreement.filter(|(skipped, _)| *skipped == *simulator)
+            {
                 eprintln!(
-                    "case {index} ({name}) against verilator: recorded disagreement: {reason}"
+                    "case {index} ({name}) against {skipped}: recorded disagreement: {reason}"
                 );
                 continue;
             }

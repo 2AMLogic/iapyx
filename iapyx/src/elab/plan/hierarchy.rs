@@ -10,7 +10,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
 use iapyx_value::{width::expression_sign, Bit};
 
 use super::eval::{self, Constants};
-use super::param::{self, Declared, ResolvedType};
+use super::param::{self, Declared, ParamType, ResolvedType};
 use super::value::Value;
 use super::{
     loc, render_path, Code, DefinitionKind, Diagnostic, GenerateConstruct, Origin, Parameter,
@@ -58,8 +58,25 @@ impl ParamState {
 
 #[derive(Clone)]
 enum Given {
-    Instance { expr: SyntaxNode, scope: ScopeId },
+    Instance { value: GivenValue, scope: ScopeId },
     Defparam(Value),
+}
+
+/// What an instantiation writes for a parameter: an expression, evaluated
+/// where the instantiation is, or the data type a type parameter takes
+/// (IEEE 1800 §23.10.2).
+#[derive(Clone)]
+enum GivenValue {
+    Expr(SyntaxNode),
+    Type(SyntaxNode),
+}
+
+impl GivenValue {
+    fn node(&self) -> &SyntaxNode {
+        match self {
+            GivenValue::Expr(node) | GivenValue::Type(node) => node,
+        }
+    }
 }
 
 /// A scope while it is elaborated.
@@ -113,7 +130,7 @@ struct Block {
 /// A parameter override of an instantiation, `#( ... )`.
 struct Override {
     name: Option<String>,
-    expr: SyntaxNode,
+    value: GivenValue,
     node: SyntaxNode,
 }
 
@@ -222,6 +239,7 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
                     declared: param.declared.clone(),
                     value: param.resolved.unwrap_or(Value::Error),
                     packed_range: param.ty.range(),
+                    ty: param.ty.clone(),
                     local: param.declared.local,
                     origin: param.origin,
                     value_loc: param
@@ -278,8 +296,15 @@ struct Context<'a> {
     scope: ScopeId,
 }
 
-impl Constants for Context<'_> {
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+impl Context<'_> {
+    /// The constant a name denotes in the scope, or in the generate blocks
+    /// that enclose it up to its module instance: a loop index at its
+    /// iteration, or a parameter, resolved first.
+    fn find(
+        &mut self,
+        name: &str,
+        at: Option<&SyntaxNode>,
+    ) -> Option<(Value, Option<(i128, i128)>)> {
         let mut current = Some(self.scope);
         while let Some(id) = current {
             let state = &self.builder.scopes[id];
@@ -294,7 +319,7 @@ impl Constants for Context<'_> {
                 return Some((Value::integer(value), None));
             }
             if let Some(index) = index {
-                self.builder.resolve(self.design, id, index, Some(at));
+                self.builder.resolve(self.design, id, index, at);
                 let param = &self.builder.scopes[id].params[index];
                 return param
                     .resolved
@@ -307,11 +332,26 @@ impl Constants for Context<'_> {
                 break;
             }
         }
-        self.report(
-            at,
-            format!("`{name}` does not name a parameter or a loop index variable in this scope"),
-        );
         None
+    }
+}
+
+impl Constants for Context<'_> {
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+        let found = self.find(name, Some(at));
+        if found.is_none() {
+            self.report(
+                at,
+                format!(
+                    "`{name}` does not name a parameter or a loop index variable in this scope"
+                ),
+            );
+        }
+        found
+    }
+
+    fn lookup(&mut self, name: &str) -> Option<Value> {
+        self.find(name, None).map(|(value, _)| value)
     }
 
     fn report(&mut self, node: &SyntaxNode, message: String) {
@@ -469,24 +509,39 @@ impl Builder {
         let default = param.declared.default.clone();
         let ty = param.declared.ty.clone();
         let decl = param.declared.decl.clone();
+        // A message for a value names the module that declares the
+        // parameter; one for a missing value names the instance.
+        let module = match self.scopes[scope].scope.kind {
+            ScopeKind::Instance { definition } => design.definitions[definition].name.clone(),
+            _ => self.scopes[scope].scope.name.clone(),
+        };
+        let instance = self.scopes[scope].scope.name.clone();
         let mut cx = Context {
             builder: self,
             design,
             scope,
         };
         let ty = param::resolve_type(&mut cx, &ty, &decl);
+        let of = (name.as_str(), module.as_str());
 
+        // An override is read where the instantiation is, a default where the
+        // parameter stands. Convert a stored defparam using the type resolved
+        // here, since another defparam can change its bounds.
         let value = match given {
-            Some(Given::Defparam(value)) => Some(value),
-            Some(Given::Instance { expr, scope }) => {
+            Some(Given::Defparam(value)) => Some(param::convert(&mut cx, value, &ty, &decl)),
+            Some(Given::Instance { value, scope }) => {
                 let mut cx = Context {
                     builder: self,
                     design,
                     scope,
                 };
-                Some(eval::eval_with_width(&mut cx, &expr, ty.width()))
+                Some(match value {
+                    GivenValue::Type(node) | GivenValue::Expr(node) => {
+                        param::evaluate(&mut cx, &node, &ty, of)
+                    }
+                })
             }
-            None => default.map(|expr| {
+            None => default.map(|node| {
                 if matches!(ty, ResolvedType::Error) {
                     return Value::Error;
                 }
@@ -495,7 +550,10 @@ impl Builder {
                     design,
                     scope,
                 };
-                eval::eval_with_width(&mut cx, &expr, ty.width())
+                match node.kind() {
+                    DATA_TYPE => param::data_type(&mut cx, &node),
+                    _ => param::evaluate(&mut cx, &node, &ty, of),
+                }
             }),
         };
         let value = match value {
@@ -510,23 +568,14 @@ impl Builder {
                 } else {
                     self.file(scope)
                 };
-                let module = self.scopes[scope].scope.name.clone();
                 self.report(
                     &at,
                     file,
-                    format!("parameter `{name}` has no value: `{module}` gives no override and the declaration has no default"),
+                    format!("parameter `{name}` has no value: `{instance}` gives no override and the declaration has no default"),
                 );
                 Value::Error
             }
-            Some(Value::Error) => Value::Error,
-            Some(value) => {
-                let mut cx = Context {
-                    builder: self,
-                    design,
-                    scope,
-                };
-                param::convert(&mut cx, value, ty, &decl)
-            }
+            Some(value) => value,
         };
         let param = &mut self.scopes[scope].params[index];
         param.resolving = false;
@@ -703,7 +752,7 @@ impl Builder {
                 );
             } else {
                 param.given = Some(Given::Instance {
-                    expr: override_value.expr.clone(),
+                    value: override_value.value.clone(),
                     scope: parent,
                 });
                 param.origin = if override_value.name.is_some() {
@@ -711,7 +760,7 @@ impl Builder {
                 } else {
                     Origin::Positional
                 };
-                param.origin_node = Some((override_value.expr.clone(), file));
+                param.origin_node = Some((override_value.value.node().clone(), file));
             }
             if override_value.name.is_none() {
                 positional += 1;
@@ -925,10 +974,7 @@ impl Builder {
             design,
             scope,
         };
-        match eval::eval(&mut cx, node) {
-            Value::Error => Err(node.text_range()),
-            value => Ok(value.truth().unwrap_or(false)),
-        }
+        eval::eval_condition(&mut cx, node).map(|truth| truth.unwrap_or(false))
     }
 
     fn generate(
@@ -1482,10 +1528,26 @@ impl Builder {
             } else {
                 None
             };
-            match value.descendants().find(is_expression) {
-                Some(expr) => overrides.push(Override {
+            // A data type stands where the expression of a type parameter
+            // goes: `#(int)` or `#(.T(int))`.
+            let data_type = value.child_node(DATA_TYPE).or_else(|| {
+                let argument = value.child_node(ARG_LIST)?.child_node(ARG)?;
+                let data_type = argument.child_node(DATA_TYPE)?;
+                crate::elab::expr::expression_children(&argument)
+                    .is_empty()
+                    .then_some(data_type)
+            });
+            let found = match data_type {
+                Some(node) => Some(GivenValue::Type(node)),
+                None => value
+                    .descendants()
+                    .find(is_expression)
+                    .map(GivenValue::Expr),
+            };
+            match found {
+                Some(found) => overrides.push(Override {
                     name,
-                    expr,
+                    value: found,
                     node: value.clone(),
                 }),
                 // `.N()` leaves the parameter at its default (IEEE 1800 §23.10.2).
@@ -1844,18 +1906,38 @@ impl Builder {
                 ));
                 continue;
             }
-            let width = self.scopes[target]
+            // A defparam gives a value; a type parameter takes a data type.
+            if matches!(param.ty, ParamType::Type) {
+                diagnostics.push(Diagnostic::error(
+                    Code::Parameter,
+                    loc(defparam.file, defparam.node.text_range()),
+                    format!(
+                        "a defparam shall not override the type parameter `{last}` of `{}`",
+                        module.name
+                    ),
+                ));
+                continue;
+            }
+            let ty = self.scopes[target]
                 .params
                 .iter()
                 .find(|param| param.declared.name == *last)
-                .and_then(|param| param.ty.width());
+                .map(|param| param.ty.clone());
             let before = self.diagnostics.len();
             let mut cx = Context {
                 builder: self,
                 design,
                 scope: defparam.scope,
             };
-            let value = eval::eval_with_width(&mut cx, &defparam.expr, width);
+            let value = match ty {
+                Some(ty) => param::evaluate_defparam(
+                    &mut cx,
+                    &defparam.expr,
+                    &ty,
+                    (last.as_str(), module.name.as_str()),
+                ),
+                None => eval::eval(&mut cx, &defparam.expr),
+            };
             diagnostics.extend(self.diagnostics.drain(before..));
             if !matches!(value, Value::Error) {
                 self.defparam_targets
