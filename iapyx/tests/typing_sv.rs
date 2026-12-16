@@ -2565,3 +2565,64 @@ fn bits_and_array_queries_take_a_type_keyword() {
         assert_eq!(value.and_then(|v| v.to_i128()), Some(bits), "{call}");
     }
 }
+
+/// The errors that declaring `declarations` in a module reports.
+fn declaration_errors(declarations: &str) -> Vec<String> {
+    let source = format!("module m; {declarations} endmodule");
+    let parse = Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for node in common::module_items(&parse) {
+        scope.add_item(&node, &mut diagnostics);
+    }
+    diagnostics.messages().to_vec()
+}
+
+#[test]
+fn conditional_of_one_enum_type_keeps_the_enum_in_patterns() {
+    let enumeration = "typedef enum logic [1:0] { RED, BLUE } color_t;";
+    let scope = scope_of_sv(&format!(
+        "{enumeration} localparam color_t A[1] = '{{1'b1 ? BLUE : RED}};"
+    ));
+    assert_eq!(eval_sv(&scope, "A[0]").to_u128(), Some(1));
+    for declaration in [
+        "int n; color_t C[1] = '{n ? BLUE : RED};",
+        "typedef struct { color_t c; } s_t; int n; s_t S = '{n ? BLUE : RED};",
+    ] {
+        let errors = declaration_errors(&format!("{enumeration} {declaration}"));
+        assert!(errors.is_empty(), "{declaration}: {errors:?}");
+    }
+    let errors = declaration_errors(&format!(
+        "{enumeration} localparam color_t A[1] = '{{1'b1 ? 2'd1 : 2'd0}};"
+    ));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+#[test]
+fn chandle_elements_are_checked_in_variable_initializers() {
+    assert_eq!(declaration_errors("chandle A[1] = '{1};").len(), 1);
+    assert_eq!(
+        declaration_errors("localparam chandle A[1] = '{1};").len(),
+        1
+    );
+    assert_eq!(
+        declaration_errors("typedef struct { chandle h; } s_t; s_t S = '{1};").len(),
+        1
+    );
+    assert!(declaration_errors("chandle h; chandle A[1] = '{h};").is_empty());
+}
+
+#[test]
+fn casting_an_aggregate_is_reported() {
+    let scope = scope_of_sv("typedef logic [15:0] word_t; localparam byte A[2] = '{8'h12, 8'h34};");
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "word_t'(A)", &mut diagnostics), None);
+    assert!(!diagnostics.messages().is_empty());
+}
+
+#[test]
+fn struct_member_defaults_are_reported() {
+    let errors = declaration_errors("typedef struct { int i = 9; } field_t;");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}

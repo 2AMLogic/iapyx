@@ -540,6 +540,13 @@ impl Evaluator<'_> {
                 let Some(item) = ast::DeclItem::cast(name.clone()) else {
                     continue;
                 };
+                if item.value().is_some() {
+                    // The default of a member (§7.2.2) is not kept in the type
+                    // yet; reading the member as its type's default would be wrong.
+                    return self
+                        .unsupported(name.text_range(), "a default value of a struct member")
+                        .ty;
+                }
                 let item_type = self.with_dimensions(&member_type, &item);
                 let width = item_type.bit_width().unwrap_or(0);
                 if packed && !item_type.is_integral() {

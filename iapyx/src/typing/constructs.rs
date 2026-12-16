@@ -119,6 +119,11 @@ impl Evaluator<'_> {
         if cast_type == DataType::Error {
             return Self::poison();
         }
+        // Streaming an aggregate into another type is not read yet; it
+        // would otherwise keep its aggregate value under the scalar type.
+        if typed.ty.is_aggregate() {
+            return self.unsupported(node.text_range(), "a cast of an unpacked array or struct");
+        }
         if !cast_type.is_integral() && !cast_type.is_real() && cast_type != DataType::String {
             return self.error(
                 node.text_range(),
@@ -460,6 +465,14 @@ impl Evaluator<'_> {
         // the base type (IEEE 1800-2017 §6.19.3).
         if (matches!(ty, DataType::Enum(_)) && evaluated.ty != *ty)
             || evaluated.incompatible_aggregate(ty, want)
+        {
+            return self.mismatch(node.text_range(), node.text(), &evaluated.ty, ty);
+        }
+        // A chandle, an event or a void takes only its own type, with or
+        // without a value (IEEE 1800-2017 §6.14).
+        if matches!(ty, DataType::Chandle | DataType::Event | DataType::Void)
+            && !matches!(evaluated.ty, DataType::Named(_))
+            && evaluated.ty != *ty
         {
             return self.mismatch(node.text_range(), node.text(), &evaluated.ty, ty);
         }

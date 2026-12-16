@@ -25,6 +25,10 @@ fn type_of_branches(if_true: &DataType, if_false: &DataType) -> DataType {
     if *if_true == DataType::String && *if_false == DataType::String {
         return DataType::String;
     }
+    // Branches of one enum type keep it (IEEE 1800-2017 §11.4.11).
+    if matches!(if_true, DataType::Enum(_)) && if_true == if_false {
+        return if_true.clone();
+    }
     let sign = signs_together(
         if_true.sign().unwrap_or_default(),
         if_false.sign().unwrap_or_default(),
@@ -878,10 +882,12 @@ impl Evaluator<'_> {
             _ => None,
         }
         .map(|bits| Value::Int(bits, sign));
-        Evaluated::new(
-            DataType::Vector(VectorType::of_width(width, own_sign)),
-            value,
-        )
+        let result = if matches!(true_type, DataType::Enum(_)) && true_type == false_type {
+            true_type
+        } else {
+            DataType::Vector(VectorType::of_width(width, own_sign))
+        };
+        Evaluated::new(result, value)
     }
 
     /// A branch of `?:`: run when `run` is set, and only typed otherwise, so a
