@@ -247,32 +247,31 @@ impl Elaborator {
 
     /// Declares the events of an `event` declaration.
     pub(crate) fn declare_event(&mut self, ctx: Ctx, def: Option<DefId>, node: &SyntaxNode) {
+        let scalar = self.scalar(Element::Event);
         for item in node.child_nodes(DECL_ITEM) {
             let Some(name) = item.child_text(NAME) else {
                 continue;
             };
             let loc = self.name_loc(&item);
-            let ty = self.scalar(Element::Event);
+            let view = View {
+                net: None,
+                ty: scalar,
+                ranged: false,
+                signing: None,
+                reg: false,
+                net_named: false,
+                props: None,
+                loc,
+            };
+            let view = self.with_unpacked(ctx, &view, &item);
             if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
-                self.port_data.insert(
-                    (ctx.instance, name.to_owned()),
-                    View {
-                        net: None,
-                        ty,
-                        ranged: false,
-                        signing: None,
-                        reg: false,
-                        net_named: false,
-                        props: None,
-                        loc,
-                    },
-                );
+                self.port_data.insert((ctx.instance, name.to_owned()), view);
             } else {
                 self.declare(Object {
                     name: name.to_owned(),
                     scope: ctx.scope,
                     kind: ObjKind::Event,
-                    ty,
+                    ty: view.ty,
                     port: None,
                     implicit: false,
                     net: None,
@@ -309,13 +308,8 @@ impl Elaborator {
                     .with_note(previous, "it was declared here".to_owned()),
                 );
             } else {
-                self.port_views.insert(
-                    key,
-                    View {
-                        loc,
-                        ..view.clone()
-                    },
-                );
+                let named = self.with_unpacked(ctx, &view, item.syntax());
+                self.port_views.insert(key, View { loc, ..named });
             }
         }
     }
@@ -324,7 +318,7 @@ impl Elaborator {
     /// their declarations gave, and reports a port nothing declares.
     pub(crate) fn finish_ports(&mut self, ctx: Ctx, def: DefId) {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
-        for port in ports {
+        for port in &ports {
             let name = port.name.as_str();
             if self.lookup(ctx, name).is_some() {
                 // A port the header declares, already declared.
@@ -359,6 +353,7 @@ impl Elaborator {
                 self.port_object(ctx, name, port.loc, Some(direction), view.as_ref(), data);
             self.declare(object);
         }
+        self.bind_ref_ports(ctx, &ports);
         self.builder.sort_scope(ctx.scope);
     }
 
@@ -406,6 +401,13 @@ impl Elaborator {
                 Code::Port,
                 loc,
                 format!("the inout port `{name}` must be a net"),
+            );
+        }
+        if net.is_some() && direction == Some(Direction::Ref) {
+            self.error(
+                Code::Port,
+                loc,
+                format!("the ref port `{name}` must be a variable"),
             );
         }
         if reg == Some(true) && direction == Some(Direction::Input) {
@@ -475,6 +477,14 @@ impl Elaborator {
     /// The type two views agree on: a range in one declaration and not in
     /// the other is a disagreement, as are two different ranges.
     fn agreeing_type(&mut self, name: &str, keyword: &str, view: &View, data: &View) -> TypeId {
+        let port_ty = self.design().r#type(view.ty);
+        let data_ty = self.design().r#type(data.ty);
+        if port_ty.is_error() {
+            return view.ty;
+        }
+        if data_ty.is_error() {
+            return data.ty;
+        }
         let other = format!("its {keyword} declaration");
         let report = |this: &mut Self, message: String| this.error(Code::Port, data.loc, message);
         match (view.ranged, data.ranged) {
@@ -490,15 +500,10 @@ impl Elaborator {
                     "the port `{name}` has a range in its net or variable declaration and none in {other}"
                 ),
             ),
-            (true, true)
-                if self.design().r#type(view.ty).packed
-                    != self.design().r#type(data.ty).packed =>
-            {
-                let left = self.design().r#type(view.ty).name();
-                let right = self.design().r#type(data.ty).name();
+            (true, true) if port_ty.packed != data_ty.packed => {
                 report(
                     self,
-                    format!("the port `{name}` is declared as `{left}` and as `{right}`"),
+                    format!("the port `{name}` is declared as `{port_ty}` and as `{data_ty}`"),
                 );
             }
             _ => {}
@@ -520,13 +525,6 @@ impl Elaborator {
     /// data type implies a variable only for an output port.
     fn port_view(&mut self, ctx: Ctx, node: &SyntaxNode, direction: Option<Direction>) -> View {
         let scan = self.scan(node);
-        if direction == Some(Direction::Ref) {
-            self.unsupported(
-                Section::Ports,
-                self.word_loc(node),
-                "a reference port binding",
-            );
-        }
         let variable = scan.variable
             || direction == Some(Direction::Ref)
             || (direction == Some(Direction::Output) && (scan.element.is_some() || scan.complex));
@@ -567,7 +565,10 @@ impl Elaborator {
             (false, None) => Element::Logic,
         };
         let (packed, ranged) = self.packed_dims(ctx, node);
-        let ty = self.make_type(element, scan.signing, &packed, Vec::new(), loc);
+        let ty = match packed {
+            Some(packed) => self.make_type(element, scan.signing, packed, loc),
+            None => self.builder.add_type(Type::ERROR),
+        };
         View {
             net,
             ty,
@@ -583,17 +584,17 @@ impl Elaborator {
     /// The view with the unpacked dimensions a name of the declaration
     /// adds, `reg mem [0:255]`.
     fn with_unpacked(&mut self, ctx: Ctx, view: &View, item: &SyntaxNode) -> View {
-        let Some(dims) = self.unpacked_dims(ctx, item) else {
-            return view.clone();
+        let ty = match self.unpacked_dims(ctx, item) {
+            Some(dims) if dims.is_empty() => view.ty,
+            Some(dims) => {
+                let base = self.design().r#type(view.ty).clone();
+                self.builder.add_type(Type {
+                    unpacked: dims,
+                    ..base
+                })
+            }
+            None => self.builder.add_type(Type::ERROR),
         };
-        if dims.is_empty() {
-            return view.clone();
-        }
-        let base = self.design().r#type(view.ty).clone();
-        let ty = self.builder.add_type(Type {
-            unpacked: dims,
-            ..base
-        });
         View { ty, ..view.clone() }
     }
 
@@ -661,21 +662,19 @@ impl Elaborator {
     }
 
     /// The packed dimensions a declaration gives, and whether it gave any.
-    fn packed_dims(&mut self, ctx: Ctx, node: &SyntaxNode) -> (Vec<Dim>, bool) {
-        let nodes: Vec<SyntaxNode> = node
+    /// Read every dimension for diagnostics, even after a failure.
+    fn packed_dims(&mut self, ctx: Ctx, node: &SyntaxNode) -> (Option<Vec<Dim>>, bool) {
+        let dims: Vec<_> = node
             .child_nodes(DIMENSION)
             .chain(
                 node.child_node(DATA_TYPE)
                     .into_iter()
                     .flat_map(|ty| ty.child_nodes(DIMENSION)),
             )
+            .map(|dim| self.dimension(ctx, &dim))
             .collect();
-        let ranged = !nodes.is_empty();
-        let dims = nodes
-            .iter()
-            .filter_map(|dim| self.dimension(ctx, dim))
-            .collect();
-        (dims, ranged)
+        let ranged = !dims.is_empty();
+        (dims.into_iter().collect(), ranged)
     }
 
     /// One packed dimension, `[msb:lsb]`.
@@ -700,16 +699,17 @@ impl Elaborator {
         let mut dims = Vec::new();
         for select in item.child_nodes(SELECT) {
             let bounds: Vec<SyntaxNode> = ast::exprs(&select).collect();
-            match bounds.as_slice() {
-                [left, right] => {
-                    if let (Some(left), Some(right)) =
-                        (self.bound(ctx, left), self.bound(ctx, right))
-                    {
-                        dims.push(Dim::new(left, right));
-                    }
+            let found = match bounds.as_slice() {
+                [left, right] => match (self.bound(ctx, left), self.bound(ctx, right)) {
+                    (Some(left), Some(right)) => Some(Dim::new(left, right)),
+                    _ => None,
+                },
+                _ => {
+                    self.unsupported(Section::Arrays, self.loc(&select), "an array dimension");
+                    None
                 }
-                _ => self.unsupported(Section::Arrays, self.loc(&select), "an array dimension"),
-            }
+            };
+            dims.push(found);
         }
         for found in item.child_nodes(UNPACKED_DIMENSION) {
             let dim = UnpackedDimension::from_syntax(found);
@@ -725,6 +725,7 @@ impl Elaborator {
             };
             if let Some(what) = unread {
                 self.unsupported(Section::DynamicArrays, loc, what);
+                dims.push(None);
                 continue;
             }
             let bounds: Vec<SyntaxNode> = dim.range().collect();
@@ -750,11 +751,9 @@ impl Elaborator {
                     None
                 }
             };
-            if let Some(found) = found {
-                dims.push(found);
-            }
+            dims.push(found);
         }
-        Some(dims)
+        dims.into_iter().collect()
     }
 
     /// The value of a range bound in the declaring scope.
@@ -842,8 +841,7 @@ impl Elaborator {
         &mut self,
         element: Element,
         signing: Option<bool>,
-        packed: &[Dim],
-        unpacked: Vec<Dim>,
+        packed: Vec<Dim>,
         loc: Loc,
     ) -> TypeId {
         if !packed.is_empty() && !matches!(element, Element::Logic | Element::Bit) {
@@ -857,8 +855,8 @@ impl Elaborator {
         let signed = signing.unwrap_or_else(|| element.is_signed_by_default());
         self.builder.add_type(Type {
             element,
-            packed: packed.to_vec(),
-            unpacked,
+            packed,
+            unpacked: Vec::new(),
             signed,
         })
     }

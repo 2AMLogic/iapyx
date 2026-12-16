@@ -1058,6 +1058,189 @@ fn connections_bind_by_order_by_name_and_implicitly() {
 }
 
 #[test]
+fn ref_ports_bind_by_order_and_name() {
+    let found = systemverilog(concat!(
+        "module leaf(ref logic p); initial p = 1; endmodule\n",
+        "module mid(ref logic q); leaf nested(q); endmodule\n",
+        "module top; logic a, b; leaf u(a); leaf v(.p(b)); mid m(a); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (path, actual) in [
+        ("top.u", "top.a"),
+        ("top.v", "top.b"),
+        ("top.m.nested", "top.a"),
+    ] {
+        let port = object(&found, &format!("{path}.p"));
+        let actual = object(&found, actual);
+        let (_, body) = procedural(&found, path, 0);
+        let StmtKind::Assign { lhs, .. } = found.design.stmt(body).kind else {
+            panic!("expected an assignment in {path}");
+        };
+        let Ref(target) = found.design.expr(lhs).kind else {
+            panic!("expected a variable target")
+        };
+        assert_eq!(target, port);
+        assert_eq!(found.design.variable_storage(target), Some(actual));
+        assert_eq!(found.design.variable_storage(actual), Some(actual));
+    }
+    assert_eq!(
+        found.design.variable_storage(object(&found, "top.m.q")),
+        Some(object(&found, "top.a"))
+    );
+}
+
+#[test]
+fn ref_ports_reject_nets_and_non_equivalent_variables() {
+    for (formal, declaration, connection, reason) in [
+        ("logic p", "wire actual;", "actual", "variable"),
+        ("logic p", "wire actual;", ".p(actual)", "variable"),
+        ("logic p", "logic [1:0] actual;", "actual", "equivalent"),
+        ("logic p", "logic [1:0] actual;", ".p(actual)", "equivalent"),
+        ("event p", "event actual[2];", "actual", "equivalent"),
+        ("event p[2]", "event actual;", ".p(actual)", "equivalent"),
+        ("int p", "int unsigned actual;", "actual", "unsigned"),
+        (
+            "logic [1:0] p",
+            "logic actual[1:0];",
+            ".p(actual)",
+            "unpacked",
+        ),
+    ] {
+        let source = format!(
+            "module leaf(ref {formal}); endmodule\nmodule top; {declaration}\n  leaf u({connection});\nendmodule"
+        );
+        let found = systemverilog(&source);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render())
+        };
+        assert_eq!(diagnostic.code, Code::Connection, "{}", found.render());
+        assert!(diagnostic.message.contains(reason), "{}", found.render());
+        let loc = diagnostic.loc.unwrap();
+        assert_eq!(&source[loc.start as usize..loc.end as usize], "actual");
+        assert_eq!(loc.start as usize, source.rfind("actual").unwrap());
+        assert!(
+            found.design.instance(instance(&found, "top.u")).connections[0]
+                .expr
+                .is_none()
+        );
+        assert_eq!(
+            found.design.variable_storage(object(&found, "top.u.p")),
+            None
+        );
+    }
+}
+
+#[test]
+fn ref_ports_bind_equivalent_event_arrays() {
+    let found = systemverilog(concat!(
+        "module leaf(ref event p[2][3]); endmodule\n",
+        "module top; event actual[1:0][3:5]; leaf u(.p(actual)); endmodule",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let actual = object(&found, "top.actual");
+    let port = object(&found, "top.u.p");
+    let design = &found.design;
+    assert_eq!(design.r#type(design.object(actual).ty).elements(), Some(6));
+    assert_eq!(design.variable_storage(port), Some(actual));
+    let connection = &design.instance(instance(&found, "top.u")).connections[0];
+    assert_eq!(design.expr(connection.expr.unwrap()).kind, Ref(actual));
+}
+
+#[test]
+fn ref_ports_leave_unread_dimensions_unbound() {
+    for (formal, declaration, code) in [
+        ("logic p", "logic actual[]", Code::Unsupported),
+        ("logic p[]", "logic actual", Code::Unsupported),
+        ("logic p[$]", "logic actual", Code::Unsupported),
+        ("logic p[int]", "logic actual", Code::Unsupported),
+        ("logic p[2]", "logic actual[2][]", Code::Unsupported),
+        ("logic p", "logic [MISSING:0] actual", Code::Range),
+        ("logic [MISSING:0] p", "logic actual", Code::Range),
+        ("logic p", "logic actual[MISSING:0]", Code::Range),
+        ("logic p[MISSING:0]", "logic actual", Code::Range),
+        ("logic p[0]", "logic actual", Code::Range),
+        ("event p", "event actual[]", Code::Unsupported),
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf(ref {formal}); endmodule\nmodule top; {declaration}; leaf u(actual); endmodule"
+        ));
+        let design = &found.design;
+        let port = object(&found, "top.u.p");
+        let connection = &design.instance(instance(&found, "top.u")).connections[0];
+        assert_eq!(
+            found.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(),
+            [code],
+            "{}",
+            found.render()
+        );
+        assert!(connection.expr.is_none(), "{formal} with {declaration}");
+        assert_eq!(
+            design.variable_storage(port),
+            None,
+            "{formal} with {declaration}"
+        );
+    }
+}
+
+#[test]
+fn ref_ports_report_missing_and_selected_actuals() {
+    let found = systemverilog(concat!(
+        "module leaf(ref logic p); endmodule\n",
+        "module top; logic a[1:0]; leaf missing(); leaf selected(a[0]); endmodule",
+    ));
+    let [missing, selected] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render())
+    };
+    assert_eq!(missing.code, Code::Connection);
+    assert_eq!(selected.section, Some(Section::Ports));
+    assert_eq!(selected.code, Code::Unsupported);
+    for path in ["top.missing.p", "top.selected.p"] {
+        assert_eq!(found.design.variable_storage(object(&found, path)), None);
+    }
+}
+
+#[test]
+fn ref_ports_compare_the_elaborated_types_of_each_instance() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W=2) (p); ref logic [W-1:0] p [1:0]; endmodule\n",
+        "module watch_event(ref event e); endmodule\n",
+        "module top; logic [4:5] a [3:4]; bit [4:5] b [3:4]; logic signed [4:5] s [3:4];\n",
+        "  event tick; watch_event watcher(tick);\n",
+        "  logic [4:5] flat; leaf ok(a); leaf #(3) width(a); leaf states(b); leaf signing(s); leaf shape(flat); endmodule",
+    ));
+    let storage = |path| found.design.variable_storage(object(&found, path));
+    assert_eq!(
+        storage("top.watcher.e"),
+        Some(object(&found, "top.tick")),
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        storage("top.ok.p"),
+        Some(object(&found, "top.a")),
+        "{}",
+        found.render()
+    );
+    for path in [
+        "top.width.p",
+        "top.states.p",
+        "top.signing.p",
+        "top.shape.p",
+    ] {
+        assert_eq!(storage(path), None, "{path}");
+    }
+    assert_eq!(found.diagnostics.len(), 4, "{}", found.render());
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .all(|d| d.code == Code::Connection && d.message.contains("equivalent")),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
 fn a_connection_the_definition_cannot_take_is_reported() {
     let found = plain(concat!(
         "module top;\n",
@@ -2052,23 +2235,16 @@ fn port_kind_uses_direction_and_explicit_kind() {
         let port = found.design.object(object(&found, name));
         assert_eq!((&port.kind, port.port), (&kind, Some(dir)), "{name}");
     }
-    let found = systemverilog("module r(input logic first, ref logic a); endmodule");
-    assert!(!found.design.is_complete());
-    let diagnostic = found
-        .diagnostics
-        .iter()
-        .find(|d| d.section == Some(Section::Ports))
-        .unwrap();
-    assert_eq!(
-        found
-            .design
-            .position(diagnostic.loc.unwrap())
-            .unwrap()
-            .to_string(),
-        "top.sv:1:29"
-    );
-    let port = found.design.object(object(&found, "r.a"));
+    let found = systemverilog("module r(input logic first, ref logic a); s u(a); endmodule module s(ref logic b); endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let declaration = object(&found, "r.a");
+    let port = found.design.object(declaration);
     assert_eq!(port.port, Some(Direction::Ref));
+    assert_eq!(port.kind, ObjKind::Var);
+    assert_eq!(
+        found.design.variable_storage(object(&found, "r.u.b")),
+        Some(declaration)
+    );
 }
 
 #[test]
