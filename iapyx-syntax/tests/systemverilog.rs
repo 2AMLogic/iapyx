@@ -1594,6 +1594,45 @@ fn generate_constructs_need_no_generate_keyword() {
 fn what_is_not_read_yet_is_reported_by_name_and_the_rest_is_parsed() {
     let parsed = parse_systemverilog(concat!(
         "module m;\n",
+        "  checker c;\n",
+        "    int x;\n",
+        "  endchecker\n",
+        "  int y;\n",
+        "endmodule\n",
+        "module n; int z; endmodule\n",
+    ));
+    let rendered = parsed.render("test.sv");
+    assert_eq!(parsed.diagnostics().len(), 1, "{rendered}");
+    assert!(
+        rendered.contains("`checker` is a SystemVerilog declaration this parser does not read yet"),
+        "{rendered}"
+    );
+    let module = ast::ModuleDecl::cast(node(&parsed, MODULE_DECL)).unwrap();
+    let items: Vec<Item> = module.items().collect();
+    assert_eq!(
+        items.iter().map(Item::kind).collect::<Vec<_>>(),
+        [ERROR, VAR_DECL]
+    );
+    let descriptions = ast::SourceFile::cast(parsed.syntax())
+        .unwrap()
+        .descriptions()
+        .count();
+    assert_eq!(descriptions, 2);
+    assert_eq!(parsed.syntax().text(), parsed.source());
+    // The unsupported construct is skipped whole, to its end keyword.
+    assert!(node(&parsed, ERROR).text().starts_with("checker c;"));
+    assert!(node(&parsed, ERROR).text().ends_with("endchecker"));
+    // A keyword that opens a statement of the verification half in an
+    // expression is reported the same way.
+    let expression = parse_systemverilog("module m; initial x = cover; endmodule");
+    assert!(expression.render("test.sv").contains(
+        "`cover` is a SystemVerilog construct this parser does not read in an expression"
+    ));
+    ok("module m; initial r = y.randomize() with { x > 0; }; endmodule");
+    // What the verification half adds to a body is read, each construct
+    // into a node of its own kind.
+    let read = ok(concat!(
+        "module m;\n",
         "  class c;\n",
         "    int x;\n",
         "  endclass\n",
@@ -1610,44 +1649,22 @@ fn what_is_not_read_yet_is_reported_by_name_and_the_rest_is_parsed() {
         "endprogram\n",
         "module n; int z; endmodule\n",
     ));
-    let rendered = parsed.render("test.sv");
-    assert_eq!(parsed.diagnostics().len(), 4, "{rendered}");
-    assert!(
-        rendered.contains("`class` is a SystemVerilog declaration this parser does not read yet"),
-        "{rendered}"
-    );
-    assert!(
-        rendered
-            .contains("`sequence` is a SystemVerilog declaration this parser does not read yet"),
-        "{rendered}"
-    );
-    assert!(
-        rendered.contains("`assert` is a SystemVerilog statement this parser does not read yet"),
-        "{rendered}"
-    );
-    assert!(
-        rendered.contains("`program` is a SystemVerilog declaration this parser does not read yet"),
-        "{rendered}"
-    );
-    let module = ast::ModuleDecl::cast(node(&parsed, MODULE_DECL)).unwrap();
-    let items: Vec<Item> = module.items().collect();
+    let of_kind = |kind: SyntaxKind| -> Vec<SyntaxNode> {
+        read.syntax()
+            .descendants()
+            .filter(|node| node.kind() == kind)
+            .collect()
+    };
     assert_eq!(
-        items.iter().map(Item::kind).collect::<Vec<_>>(),
-        [ERROR, VAR_DECL, ERROR, INITIAL]
+        of_kind(CLASS_DECL)
+            .iter()
+            .map(|node| node.text())
+            .collect::<Vec<_>>(),
+        ["class c;\n    int x;\n  endclass"]
     );
-    let descriptions = ast::SourceFile::cast(parsed.syntax())
-        .unwrap()
-        .descriptions()
-        .count();
-    assert_eq!(descriptions, 2);
-    assert_eq!(parsed.syntax().text(), parsed.source());
-    // The unsupported construct is skipped whole, to its end keyword.
-    assert!(node(&parsed, ERROR).text().starts_with("class c;"));
-    assert!(node(&parsed, ERROR).text().ends_with("endclass"));
-    // A construct of the verification half in an expression is reported
-    // the same way.
-    let expression = parse_systemverilog("module m; initial x = y.rand() with { }; endmodule");
-    assert_eq!(expression.diagnostics().len(), 1);
+    assert_eq!(of_kind(SEQUENCE_DECL).len(), 1);
+    assert_eq!(of_kind(IMMEDIATE_ASSERTION).len(), 1);
+    assert_eq!(of_kind(PROGRAM_DECL).len(), 1);
 }
 
 #[test]

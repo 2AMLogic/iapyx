@@ -1,0 +1,1779 @@
+//! The productions of the verification half of IEEE 1800: program blocks
+//! (§24), classes (§8), constraints and randomization (§18), assertions,
+//! properties and sequences (§16), clocking blocks (§14), covergroups (§19)
+//! and the direct programming interface (§35).
+//!
+//! Like [`super::sv`], every function here is reached from the shared
+//! productions in the parent module, at the place a construct may appear.
+//! What a construct means is the work of later stages: this file reads each
+//! production into a node of its own kind.
+//!
+//! A property or sequence expression is read by layers over the boolean
+//! expression: the sequence operators (`##`, `throughout`, `within`,
+//! `intersect`, `and`, `or`) bind tighter than the property operators
+//! (`|->`, `|=>`, the `until` family, `implies`, `iff`), and the prefix
+//! operators (`not`, `always`, `nexttime` and the rest) apply to the
+//! property that follows them (§16.12). While one is being read the parser
+//! is in its *property context*: a parenthesised expression inside it is
+//! read as a property expression again, and a `[` after an operand may open
+//! a repetition rather than a select.
+
+use alloc::format;
+
+use crate::green::Event;
+use crate::syntax_kind::SyntaxKind::{self, *};
+
+use super::Parser;
+
+impl<'s> Parser<'s> {
+    // ---- program blocks ------------------------------------------------------
+
+    /// `program name [ ( ports ) ] ; { item } endprogram [: name]` (§A.1.4,
+    /// §24.3), laid out like a module.
+    pub(super) fn program_decl(&mut self) {
+        self.description(PROGRAM_DECL, KW_endprogram);
+    }
+
+    // ---- classes -------------------------------------------------------------
+
+    /// `class_declaration` (§A.1.2, §8.1): `[virtual] class name
+    /// [#( parameters )] [extends class_type [ ( arguments )]]
+    /// [implements class_type {, class_type}] ; { class_item } endclass
+    /// [: name]`, and an `interface class` (§8.26), whose `extends` clause
+    /// may name several.
+    pub(super) fn class_decl(&mut self) {
+        let mark = self.start(CLASS_DECL);
+        self.attributes();
+        if !self.eat(KW_interface) {
+            self.eat(KW_virtual);
+        }
+        self.expect(KW_class);
+        self.name();
+        if self.at(HASH) {
+            self.param_list_paren();
+        }
+        if self.eat(KW_extends) {
+            self.class_type_list();
+            // The constructor arguments a base class takes, as the
+            // references read them: `class C extends B (5);`.
+            if self.at_paren_expr() {
+                self.call_args(false);
+            }
+        }
+        if self.eat(KW_implements) {
+            self.class_type_list();
+        }
+        self.expect(SEMI);
+        while !self.at_any(&[KW_endclass, EOF]) {
+            let before = self.pos;
+            self.reset_suppress();
+            let item = self.start(CLASS_ITEM);
+            self.attributes();
+            self.class_item();
+            self.complete(item);
+            self.recover_items();
+            if self.pos == before {
+                let error = self.start(ERROR);
+                self.bump();
+                self.complete(error);
+            }
+        }
+        self.expect(KW_endclass);
+        self.end_label();
+        self.complete(mark);
+    }
+
+    /// `{ class_type {, class_type} }`: the `extends` and `implements`
+    /// clauses of a class (§A.1.2).
+    fn class_type_list(&mut self) {
+        loop {
+            self.class_type();
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+    }
+
+    /// `[package_scope | class_scope] name [#( values )]` (§A.2.2.1
+    /// `class_type`).
+    pub(super) fn class_type(&mut self) {
+        let mark = self.start(CLASS_TYPE);
+        self.class_type_name();
+        if self.at(HASH) && self.nth(1) == LPAREN {
+            self.param_value_assignment();
+        }
+        self.complete(mark);
+    }
+
+    /// The scoped name of a class type: `pkg::C`, `outer::inner::C`.
+    fn class_type_name(&mut self) {
+        let path = self.start(PATH_EXPR);
+        loop {
+            let part = self.start(PATH_NAME);
+            self.name();
+            self.complete(part);
+            if !self.eat(COLON2) {
+                break;
+            }
+        }
+        self.complete(path);
+    }
+
+    /// One `class_item` (§A.1.2): a property, a method, a constraint, a
+    /// nested class, a covergroup, a parameter, a typedef or an import.
+    fn class_item(&mut self) {
+        match self.kind() {
+            SEMI => self.bump(),
+            KW_typedef => self.typedef_decl(),
+            KW_parameter | KW_localparam => self.param_decl(),
+            KW_import => self.import_decl(),
+            KW_export => self.export_decl(),
+            KW_covergroup => self.covergroup_decl(),
+            KW_function | KW_task => {
+                let method = self.start(CLASS_METHOD);
+                self.method_decl(false);
+                self.complete(method);
+            }
+            KW_constraint => self.constraint_decl(),
+            KW_class => self.class_decl(),
+            KW_interface if self.nth(1) == KW_class => self.class_decl(),
+            KW_virtual if matches!(self.nth(1), KW_class | KW_interface) => self.class_decl(),
+            KW_extern if self.nth(1) == KW_constraint => {
+                self.bump();
+                self.constraint_decl();
+            }
+            KW_pure if self.nth(1) == KW_constraint => self.constraint_decl(),
+            KW_extern | KW_pure | KW_static | KW_protected | KW_local | KW_virtual | KW_rand
+            | KW_randc => {
+                let qualifiers = self.start(CLASS_METHOD);
+                let mut prototype = false;
+                while self.at_any(&[
+                    KW_extern,
+                    KW_pure,
+                    KW_static,
+                    KW_protected,
+                    KW_local,
+                    KW_virtual,
+                    KW_rand,
+                    KW_randc,
+                ]) {
+                    prototype |= self.at_any(&[KW_extern, KW_pure]);
+                    self.bump();
+                }
+                if self.at(KW_constraint) {
+                    // `static constraint c { ... }` (§18.5.11).
+                    self.events.remove(qualifiers);
+                    self.constraint_decl();
+                } else if self.at_any(&[KW_function, KW_task]) {
+                    self.method_decl(prototype);
+                    self.complete(qualifiers);
+                } else {
+                    // A property with its qualifiers: `local int a;`,
+                    // `static rand int b;`. The node is the declaration's.
+                    self.retype(qualifiers, VAR_DECL);
+                    self.sv_data_declaration_body();
+                    self.expect(SEMI);
+                    self.complete(qualifiers);
+                }
+            }
+            _ => self.item_content(),
+        }
+    }
+
+    /// A method (§A.1.2 `class_method`, §8.24): a function or a task with
+    /// its body, or a prototype that ends at the `;` of its header when
+    /// `prototype` is set (an `extern`, a `pure virtual` or an imported
+    /// method). The name may be scoped, `C::m` for a method declared
+    /// outside its class, and a constructor is `function new`.
+    pub(super) fn method_decl(&mut self, prototype: bool) {
+        if self.at(KW_function) {
+            self.function_decl_mode(prototype);
+        } else {
+            self.task_decl_mode(prototype);
+        }
+    }
+
+    // ---- constraints and randomization -----------------------------------------
+
+    /// `constraint_declaration` (§A.1.2, §18.5.1): `[static] constraint
+    /// [class_scope ::] name { ... }`, or the prototypes `[pure] [static]
+    /// constraint name ;` and `extern constraint name ;`.
+    pub(super) fn constraint_decl(&mut self) {
+        let mark = self.start(CONSTRAINT_DECL);
+        while self.at(KW_static) || self.at(KW_pure) {
+            self.bump();
+        }
+        self.expect(KW_constraint);
+        if self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == COLON2 {
+            self.scoped_name();
+        } else {
+            self.name();
+        }
+        if self.at(LBRACE) {
+            self.constraint_block();
+        } else {
+            self.expect(SEMI);
+        }
+        self.complete(mark);
+    }
+
+    /// `{ { constraint_expression } }` (§A.2.4 `constraint_block`), the
+    /// body of a constraint and of a `with` clause (§18.7).
+    pub(super) fn constraint_block(&mut self) {
+        let mark = self.start(CONSTRAINT_BLOCK);
+        self.expect(LBRACE);
+        while !self.at_any(&[RBRACE, EOF]) {
+            let before = self.pos;
+            self.reset_suppress();
+            self.constraint_item();
+            if self.pos == before {
+                break;
+            }
+        }
+        self.expect(RBRACE);
+        self.complete(mark);
+    }
+
+    fn constraint_item(&mut self) {
+        let item = self.start(CONSTRAINT_ITEM);
+        self.constraint_expression();
+        self.complete(item);
+    }
+
+    /// One `constraint_expression` (§A.2.4, §18.5): an expression, with an
+    /// optional `dist` list, an implication into a constraint set, a
+    /// `solve ... before`, an `if`, a `foreach`, a `unique` or `disable
+    /// soft`.
+    fn constraint_expression(&mut self) {
+        match self.kind() {
+            KW_solve => {
+                let solve = self.start(SOLVE_BEFORE);
+                self.bump();
+                self.constraint_variables();
+                self.expect(KW_before);
+                self.constraint_variables();
+                self.expect(SEMI);
+                self.complete(solve);
+            }
+            KW_unique => {
+                self.bump();
+                if self.at(LBRACE) {
+                    self.bump();
+                    loop {
+                        self.lvalue();
+                        if !self.eat(COMMA) {
+                            break;
+                        }
+                    }
+                    self.expect(RBRACE);
+                    self.expect(SEMI);
+                } else {
+                    self.constraint_set();
+                }
+            }
+            KW_disable if self.nth(1) == KW_soft => {
+                self.bump();
+                self.bump();
+                self.lvalue();
+                self.expect(SEMI);
+            }
+            KW_if => {
+                let conditional = self.start(PROPERTY_IF);
+                self.bump();
+                if self.constraint_condition() {
+                    self.constraint_set();
+                    if self.eat(KW_else) {
+                        self.constraint_set();
+                    }
+                }
+                self.complete(conditional);
+            }
+            KW_foreach => {
+                let conditional = self.start(PROPERTY_IF);
+                self.foreach_header();
+                self.constraint_set();
+                self.complete(conditional);
+            }
+            _ => {
+                self.eat(KW_soft);
+                self.constraint_head();
+                if self.eat(ARROW) {
+                    self.constraint_set();
+                } else {
+                    self.expect(SEMI);
+                }
+            }
+        }
+    }
+
+    /// A `constraint_set` (§A.2.4): one constraint, or a block of them.
+    fn constraint_set(&mut self) {
+        if self.at(LBRACE) {
+            let block = self.start(CONSTRAINT_BLOCK);
+            self.bump();
+            while !self.at_any(&[RBRACE, EOF]) {
+                let before = self.pos;
+                self.reset_suppress();
+                self.constraint_item();
+                if self.pos == before {
+                    break;
+                }
+            }
+            self.expect(RBRACE);
+            self.complete(block);
+        } else {
+            self.constraint_item();
+        }
+    }
+
+    /// The `solve` and `before` variable lists: names separated by blanks
+    /// or commas, as tools read them.
+    fn constraint_variables(&mut self) {
+        while self.at_any(&[IDENT, ESCAPED_IDENT]) || self.at(COMMA) {
+            if self.at(COMMA) {
+                self.bump();
+            } else {
+                self.lvalue();
+            }
+        }
+    }
+
+    /// The `( expression_or_dist )` of a constraint's `if`; `false` when
+    /// the header is malformed.
+    fn constraint_condition(&mut self) -> bool {
+        self.expect(LPAREN);
+        self.constraint_head();
+        self.expect(RPAREN)
+    }
+
+    /// `expression_or_dist` below the implication `->` (§A.2.5): a
+    /// conditional expression, with an optional `dist` list.
+    fn constraint_head(&mut self) {
+        self.flush_trivia();
+        let start = self.events.len();
+        self.cond_expr();
+        self.dist_from(start);
+    }
+
+    /// The `dist { dist_item }` after an expression, wrapped with it into a
+    /// [`DIST_EXPR`] (§A.2.5, §18.5.4).
+    fn dist_from(&mut self, start: usize) {
+        if !self.at(KW_dist) {
+            return;
+        }
+        self.open_before(start, DIST_EXPR);
+        self.bump();
+        self.expect(LBRACE);
+        while !self.at_any(&[RBRACE, EOF]) {
+            let item = self.start(DIST_ITEM);
+            self.value_range_or_expr();
+            if self.at(COLON) && matches!(self.nth(1), EQ | SLASH) {
+                self.bump();
+                self.bump();
+                self.expr();
+            }
+            self.complete(item);
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+        self.expect(RBRACE);
+        self.complete(start);
+    }
+
+    /// A `value_range` (§A.2.5): an expression, or `[low : high]`.
+    fn value_range_or_expr(&mut self) {
+        if self.at(LBRACKET) && self.nth(1) != RBRACKET {
+            self.case_inside_expr();
+        } else {
+            self.expr();
+        }
+    }
+
+    /// `randcase expression : statement ... endcase` (§A.6.15, §18.16).
+    pub(super) fn randcase_stmt(&mut self) {
+        let mark = self.start(RANDCASE_STMT);
+        self.bump();
+        while !self.at_any(&[KW_endcase, EOF]) && !self.at_end_of_description() {
+            let before = self.pos;
+            self.reset_suppress();
+            if self.at(KW_default) {
+                let default = self.start(CASE_DEFAULT);
+                self.bump();
+                self.eat(COLON);
+                self.statement_or_null();
+                self.complete(default);
+            } else if self.at_expr_start() {
+                let item = self.start(CASE_ITEM);
+                self.constraint_head();
+                self.expect(COLON);
+                self.statement_or_null();
+                self.complete(item);
+            } else {
+                self.error(format!("expected a case item, found {}", self.found()));
+                let error = self.start(ERROR);
+                self.recover_stmts();
+                self.complete(error);
+            }
+            if self.pos == before {
+                let error = self.start(ERROR);
+                self.bump();
+                self.complete(error);
+            }
+        }
+        self.expect(KW_endcase);
+        self.complete(mark);
+    }
+
+    /// `randsequence [ ( name ) ] { production } endsequence` (§18.17).
+    pub(super) fn randsequence_stmt(&mut self) {
+        let mark = self.start(RANDSEQUENCE_STMT);
+        self.bump();
+        if self.at_paren_expr() {
+            self.bump();
+            self.name();
+            self.expect(RPAREN);
+        }
+        self.production += 1;
+        while !self.at_any(&[KW_endsequence, EOF]) {
+            let before = self.pos;
+            self.reset_suppress();
+            self.production_decl();
+            if self.pos == before {
+                let error = self.start(ERROR);
+                self.bump();
+                self.complete(error);
+            }
+        }
+        self.production -= 1;
+        self.expect(KW_endsequence);
+        self.complete(mark);
+    }
+
+    /// One `production` (§18.17): `[ data_type ] name : item ;`.
+    fn production_decl(&mut self) {
+        let mark = self.start(PRODUCTION);
+        // The type a production returns: `int add(int y) : ...`, `void f`.
+        if (self.sv_at_data_type() || self.at(KW_void))
+            && matches!(self.nth(1), IDENT | ESCAPED_IDENT)
+        {
+            let data_type = self.start(DATA_TYPE);
+            if self.at(KW_void) {
+                self.bump();
+            } else {
+                self.sv_data_type();
+            }
+            self.complete(data_type);
+        }
+        self.name();
+        if self.at_paren_expr() {
+            // The arguments a production takes: `void add(int y) : ...`.
+            self.tf_header_ports();
+        }
+        self.expect(COLON);
+        self.production_item();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// One `production_item` (§18.17): `rand join [( weight )] item`, a
+    /// `{ statements }` block, or a sequence of items and alternatives.
+    fn production_item(&mut self) {
+        let mark = self.start(PRODUCTION_ITEM);
+        if self.at(KW_rand) && self.nth(1) == KW_join {
+            self.bump();
+            self.bump();
+            if self.at_paren_expr() {
+                self.paren_expr();
+            }
+        }
+        if self.at(LBRACE) {
+            self.bump();
+            while !self.at_any(&[RBRACE, EOF]) {
+                let before = self.pos;
+                self.reset_suppress();
+                self.statement();
+                self.recover_stmts();
+                if self.pos == before {
+                    let error = self.start(ERROR);
+                    self.bump();
+                    self.complete(error);
+                }
+            }
+            self.expect(RBRACE);
+        }
+        // Productions may follow the block: `{ ... } fourth ;`.
+        if !self.at_any(&[SEMI, RBRACE, KW_else, EOF]) {
+            self.production_sequence();
+        }
+        self.complete(mark);
+    }
+
+    /// Items until the `;` of the production, each an alternative of the
+    /// previous one when a `|` stands between them.
+    fn production_sequence(&mut self) {
+        while !self.at_any(&[SEMI, RBRACE, KW_else, EOF]) && !self.at_end_of_description() {
+            let before = self.pos;
+            self.production_alternative();
+            if self.pos == before {
+                break;
+            }
+        }
+    }
+
+    fn production_alternative(&mut self) {
+        loop {
+            self.production_one();
+            // The weight of an alternative: `first := 1`. It ends before
+            // the `|` of the next alternative.
+            if self.at(COLON) && matches!(self.nth(1), EQ | SLASH) {
+                self.bump();
+                self.bump();
+                self.expr_bp(7);
+            }
+            if !self.eat(PIPE) {
+                break;
+            }
+        }
+    }
+
+    /// One `prod_item` or procedural production (§18.17): a production
+    /// called by name, a function call, an `if`, a `case` or a loop.
+    fn production_one(&mut self) {
+        match self.kind() {
+            KW_if => self.production_if(),
+            KW_case | KW_casez | KW_casex => self.production_case(),
+            KW_repeat | KW_while => {
+                let kind = if self.at(KW_repeat) {
+                    REPEAT_STMT
+                } else {
+                    WHILE_STMT
+                };
+                let mark = self.start(kind);
+                self.bump();
+                self.paren_expr();
+                self.production_sequence();
+                self.complete(mark);
+            }
+            KW_do => {
+                let mark = self.start(DO_WHILE_STMT);
+                self.bump();
+                self.production_sequence();
+                self.expect(KW_while);
+                self.paren_expr();
+                self.complete(mark);
+            }
+            KW_foreach => {
+                let mark = self.start(FOREACH_STMT);
+                self.foreach_header();
+                self.production_sequence();
+                self.complete(mark);
+            }
+            KW_rand if self.nth(1) == KW_join => {
+                self.bump();
+                self.bump();
+                if self.at_paren_expr() {
+                    self.paren_expr();
+                }
+                self.production_one();
+            }
+            _ => {
+                if !self.enter() {
+                    self.error("expression nested too deeply");
+                    return;
+                }
+                self.expr();
+                self.leave();
+            }
+        }
+    }
+
+    fn production_if(&mut self) {
+        let mark = self.start(PROPERTY_IF);
+        self.bump();
+        if self.paren_expr() {
+            self.production_branch();
+            if self.eat(KW_else) {
+                self.production_branch();
+            }
+        }
+        self.complete(mark);
+    }
+
+    /// A branch of an `if` in a production: a production called by name,
+    /// or a statement when the branch starts one, `x = 10;` or `return;`,
+    /// as the references read a block of statements (§18.17).
+    fn production_branch(&mut self) {
+        match self.kind() {
+            LBRACE => self.production_item(),
+            IDENT | ESCAPED_IDENT
+                if matches!(
+                    self.nth(1),
+                    EQ | LE
+                        | PLUS2
+                        | DASH2
+                        | PLUS_EQ
+                        | DASH_EQ
+                        | STAR_EQ
+                        | SLASH_EQ
+                        | PERCENT_EQ
+                        | AMP_EQ
+                        | PIPE_EQ
+                        | CARET_EQ
+                        | SHL_EQ
+                        | SHR_EQ
+                        | ASHL_EQ
+                        | ASHR_EQ
+                        | LBRACKET
+                ) =>
+            {
+                self.statement()
+            }
+            IDENT | ESCAPED_IDENT
+                if matches!(
+                    self.nth(1),
+                    IDENT | ESCAPED_IDENT | LPAREN | SEMI | PIPE | COMMA | DOT | COLON2 | KW_else
+                ) =>
+            {
+                self.production_sequence()
+            }
+            SYSTEM_IDENT | KW_return | KW_break | KW_continue | KW_begin | KW_disable | HASH
+            | AT | SEMI => self.statement(),
+            _ => self.production_sequence(),
+        }
+    }
+
+    fn production_case(&mut self) {
+        let mark = self.start(PROPERTY_CASE);
+        self.bump();
+        self.paren_expr();
+        while !self.at_any(&[KW_endcase, EOF]) && !self.at(SEMI) {
+            let before = self.pos;
+            self.reset_suppress();
+            if self.at(KW_default) {
+                let default = self.start(CASE_DEFAULT);
+                self.bump();
+                self.eat(COLON);
+                self.production_sequence();
+                self.complete(default);
+            } else if self.at_expr_start() {
+                let item = self.start(CASE_ITEM);
+                loop {
+                    self.expr();
+                    if !self.eat(COMMA) {
+                        break;
+                    }
+                }
+                self.expect(COLON);
+                self.production_sequence();
+                self.complete(item);
+            } else {
+                self.error(format!("expected a case item, found {}", self.found()));
+                break;
+            }
+            self.eat(SEMI);
+            if self.pos == before {
+                break;
+            }
+        }
+        self.expect(KW_endcase);
+        self.complete(mark);
+    }
+
+    /// The `foreach ( array [ variables ] )` of a statement or of a
+    /// constraint (§A.6.1, §A.2.4).
+    fn foreach_header(&mut self) {
+        self.bump();
+        self.expect(LPAREN);
+        if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            self.hier_name();
+        } else {
+            self.error("expected the array of the `foreach`");
+        }
+        self.expect(LBRACKET);
+        loop {
+            if self.eat(COMMA) {
+                continue;
+            }
+            if !self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                break;
+            }
+            self.name();
+            if !self.at(COMMA) {
+                break;
+            }
+        }
+        self.expect(RBRACKET);
+        self.expect(RPAREN);
+    }
+
+    /// A statement of a `randsequence` production that only a production
+    /// has (§18.17), when the statement starts one. Returns whether the
+    /// current token opens one; otherwise the statement is read as any
+    /// other.
+    pub(super) fn production_statement(&mut self) -> bool {
+        match self.kind() {
+            IDENT | ESCAPED_IDENT if matches!(self.nth(1), IDENT | ESCAPED_IDENT) => {
+                // Productions called one after another: `first second third`.
+                while self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                    self.path_or_call();
+                }
+                true
+            }
+            KW_if => {
+                self.production_if();
+                true
+            }
+            KW_case | KW_casez | KW_casex => {
+                self.production_case();
+                true
+            }
+            KW_repeat | KW_while | KW_do | KW_foreach | KW_rand => {
+                self.production_one();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // ---- assertions, properties and sequences -----------------------------------
+
+    /// `sequence_declaration` (§A.1.5, §16.7): `sequence name [ ( ports ) ]
+    /// ; { variable } sequence_expr ; endsequence [: name]`.
+    pub(super) fn sequence_decl(&mut self) {
+        let mark = self.start(SEQUENCE_DECL);
+        self.attributes();
+        self.bump();
+        self.name();
+        if self.at_paren_expr() {
+            self.assertion_ports();
+        }
+        self.expect(SEMI);
+        self.assertion_variables();
+        self.sequence_expr();
+        self.eat(SEMI);
+        self.expect(KW_endsequence);
+        self.end_label();
+        self.complete(mark);
+    }
+
+    /// `property_declaration` (§A.1.5, §16.15): `property name [ ( ports )
+    /// ] ; { variable } property_spec ; endproperty [: name]`.
+    pub(super) fn property_decl(&mut self) {
+        let mark = self.start(PROPERTY_DECL);
+        self.attributes();
+        self.bump();
+        self.name();
+        if self.at_paren_expr() {
+            self.assertion_ports();
+        }
+        self.expect(SEMI);
+        self.assertion_variables();
+        self.property_spec();
+        self.eat(SEMI);
+        self.expect(KW_endproperty);
+        self.end_label();
+        self.complete(mark);
+    }
+
+    /// The `( ... )` of a property or a sequence (§A.1.5
+    /// `property_port_list`, `sequence_port_list`): ports whose type may be
+    /// left out, `sequence`, `property` or `untyped`.
+    fn assertion_ports(&mut self) {
+        let list = self.start(ARG_LIST);
+        self.expect(LPAREN);
+        while !self.at_any(&[RPAREN, EOF]) {
+            let before = self.pos;
+            self.reset_suppress();
+            let port = self.start(TF_PORT);
+            self.assertion_port_type();
+            self.name();
+            self.unpacked_dimensions();
+            if self.eat(EQ) {
+                self.expr();
+            }
+            self.complete(port);
+            if !self.eat(COMMA) || self.pos == before {
+                break;
+            }
+        }
+        self.expect(RPAREN);
+        self.complete(list);
+    }
+
+    /// The type of an assertion port when it has one: `sequence`,
+    /// `property`, `untyped`, or a data type a declared name follows.
+    fn assertion_port_type(&mut self) {
+        match self.kind() {
+            KW_sequence | KW_property | KW_untyped => self.bump(),
+            KW_type if self.nth(1) == LPAREN => self.sv_data_type(),
+            kind if kind.is_data_type_keyword() => self.sv_data_type(),
+            IDENT | ESCAPED_IDENT if self.sv_at_type_name() => self.sv_data_type(),
+            _ => {}
+        }
+    }
+
+    /// The `var data_type names ;` declarations at the start of a property
+    /// or a sequence (§A.1.5 `assertion_variable_declaration`).
+    fn assertion_variables(&mut self) {
+        while self.at(KW_var)
+            || (self.sv_at_data_type() && matches!(self.nth(1), IDENT | ESCAPED_IDENT))
+        {
+            let item = self.start(BLOCK_ITEM);
+            if self.at(KW_var) {
+                self.sv_data_declaration(VAR_DECL);
+            } else {
+                self.sv_typed_decl();
+            }
+            self.complete(item);
+        }
+    }
+
+    /// `property_spec` (§A.2.10): `[clocking_event] [disable iff (
+    /// expression )] property_expr`.
+    pub(super) fn property_spec(&mut self) {
+        let mark = self.start(PROPERTY_SPEC);
+        self.assertion_clock();
+        if self.at(KW_disable) && self.nth(1) == KW_iff {
+            self.bump();
+            self.bump();
+            self.expect(LPAREN);
+            self.expr();
+            self.expect(RPAREN);
+        }
+        self.property_expr();
+        self.complete(mark);
+    }
+
+    /// The clocking event a property, a sequence or a `cover sequence` may
+    /// open with: `@ ( posedge clk )` or `@ cb`.
+    fn assertion_clock(&mut self) {
+        if self.at(AT) {
+            self.event_control();
+        }
+    }
+
+    /// A `property_expr` (§A.2.10, §16.12), in the property context.
+    pub(super) fn property_expr(&mut self) {
+        let saved = self.prop;
+        self.prop = true;
+        self.property_iff();
+        self.prop = saved;
+    }
+
+    /// A `sequence_expr` (§A.2.10, §16.9): a property expression without
+    /// the property operators, in the property context.
+    pub(super) fn sequence_expr(&mut self) {
+        let saved = self.prop;
+        self.prop = true;
+        self.sequence_and_or();
+        self.prop = saved;
+    }
+
+    /// The property context's expression (§A.2.10): what [`Self::expr`]
+    /// reads while a property is being parsed.
+    pub(super) fn property_context_expr(&mut self) {
+        self.property_iff();
+    }
+
+    /// `property_expr iff property_expr`, to the right, and the prefix
+    /// operators over it.
+    fn property_iff(&mut self) {
+        if !self.enter() {
+            self.error("expression nested too deeply");
+            return;
+        }
+        if self.at_property_prefix() {
+            self.property_prefix();
+            self.leave();
+            return;
+        }
+        self.flush_trivia();
+        let start = self.events.len();
+        self.property_implies();
+        if self.at(KW_iff) {
+            self.open_before(start, PROPERTY_EXPR);
+            self.bump();
+            self.property_iff();
+            self.events.push(Event::Finish);
+        }
+        self.leave();
+    }
+
+    fn property_implies(&mut self) {
+        if !self.enter() {
+            self.error("expression nested too deeply");
+            return;
+        }
+        self.flush_trivia();
+        let start = self.events.len();
+        self.property_until();
+        if self.at(KW_implies) {
+            self.open_before(start, PROPERTY_EXPR);
+            self.bump();
+            self.property_implies();
+            self.events.push(Event::Finish);
+        }
+        self.leave();
+    }
+
+    fn property_until(&mut self) {
+        self.flush_trivia();
+        let start = self.events.len();
+        self.property_antecedent();
+        while self.at_any(&[KW_until, KW_s_until, KW_until_with, KW_s_until_with]) {
+            self.open_before(start, PROPERTY_EXPR);
+            self.bump();
+            self.property_antecedent();
+            self.events.push(Event::Finish);
+        }
+    }
+
+    /// The antecedent of an implication, `sequence_expr |-> property_expr`
+    /// and the `|=>`, `#-#` and `#=#` forms, to the right.
+    fn property_antecedent(&mut self) {
+        if !self.enter() {
+            self.error("expression nested too deeply");
+            return;
+        }
+        self.flush_trivia();
+        let start = self.events.len();
+        self.sequence_and_or();
+        if self.at_property_implication() {
+            self.open_before(start, PROPERTY_EXPR);
+            self.bump();
+            if matches!(self.kind(), ARROW | GT) {
+                self.bump();
+            } else {
+                self.bump();
+                self.bump();
+            }
+            self.property_antecedent();
+            self.events.push(Event::Finish);
+        }
+        self.leave();
+    }
+
+    /// Whether `|->`, `|=>`, `#-#` or `#=#` stands here. The lexer reads
+    /// `|=>` as `|=` then `>`, and each form as the tokens it is made of.
+    fn at_property_implication(&self) -> bool {
+        match (self.kind(), self.nth(1)) {
+            (PIPE, ARROW) | (PIPE_EQ, GT) => true,
+            (HASH, DASH) | (HASH, EQ) => self.nth(2) == HASH,
+            _ => false,
+        }
+    }
+
+    /// Whether a prefix operator of a property stands here (§A.2.10).
+    fn at_property_prefix(&self) -> bool {
+        self.at_any(&[
+            KW_not,
+            KW_always,
+            KW_s_always,
+            KW_eventually,
+            KW_s_eventually,
+            KW_nexttime,
+            KW_s_nexttime,
+            KW_accept_on,
+            KW_reject_on,
+            KW_sync_accept_on,
+            KW_sync_reject_on,
+        ])
+    }
+
+    /// `not property_expr`, `always property_expr`, `nexttime [n]
+    /// property_expr` and the `accept_on ( expression ) property_expr`
+    /// forms (§16.12).
+    fn property_prefix(&mut self) {
+        self.flush_trivia();
+        let start = self.events.len();
+        self.open_before(start, PROPERTY_EXPR);
+        self.bump();
+        if self.at_paren_expr() {
+            self.paren_expr_node();
+        } else if self.at(LBRACKET) {
+            self.select();
+        }
+        self.property_iff();
+        self.events.push(Event::Finish);
+    }
+
+    /// `sequence_expr and sequence_expr` and `... or ...`, to the left.
+    fn sequence_and_or(&mut self) {
+        self.flush_trivia();
+        let start = self.events.len();
+        self.sequence_within();
+        while self.at(KW_and) || self.at(KW_or) {
+            self.open_before(start, SEQUENCE_EXPR);
+            self.bump();
+            self.sequence_within();
+            self.events.push(Event::Finish);
+        }
+    }
+
+    /// `sequence_expr within sequence_expr` and `... intersect ...`.
+    fn sequence_within(&mut self) {
+        self.flush_trivia();
+        let start = self.events.len();
+        self.sequence_throughout();
+        while self.at(KW_within) || self.at(KW_intersect) {
+            self.open_before(start, SEQUENCE_EXPR);
+            self.bump();
+            self.sequence_throughout();
+            self.events.push(Event::Finish);
+        }
+    }
+
+    /// `expression throughout sequence_expr` (§16.9).
+    fn sequence_throughout(&mut self) {
+        self.flush_trivia();
+        let start = self.events.len();
+        self.sequence_delay();
+        while self.at(KW_throughout) {
+            self.open_before(start, SEQUENCE_EXPR);
+            self.bump();
+            self.sequence_delay();
+            self.events.push(Event::Finish);
+        }
+    }
+
+    /// `sequence_expr cycle_delay_range sequence_expr`, to the left.
+    fn sequence_delay(&mut self) {
+        self.flush_trivia();
+        let start = self.events.len();
+        self.sequence_operand();
+        while self.at(HASH) && self.nth(1) == HASH {
+            self.open_before(start, SEQUENCE_EXPR);
+            self.cycle_delay();
+            self.sequence_operand();
+            self.events.push(Event::Finish);
+        }
+    }
+
+    /// One operand of a sequence (§A.2.10 `sequence_expr`): a boolean
+    /// expression with its repetition, a `##` cycle delay before it, a
+    /// clocking event before it, `first_match`, an `if` or a `case`.
+    fn sequence_operand(&mut self) {
+        if self.at(HASH) && self.nth(1) == HASH {
+            self.flush_trivia();
+            let start = self.events.len();
+            self.open_before(start, SEQUENCE_EXPR);
+            self.cycle_delay();
+            self.sequence_operand();
+            self.events.push(Event::Finish);
+            return;
+        }
+        if self.at(AT) {
+            self.flush_trivia();
+            let start = self.events.len();
+            self.open_before(start, SEQUENCE_EXPR);
+            self.event_control();
+            self.sequence_operand();
+            self.events.push(Event::Finish);
+            return;
+        }
+        if self.at(KW_first_match) && self.nth(1) == LPAREN {
+            self.first_match_expr();
+            return;
+        }
+        if self.at(KW_if) {
+            self.property_conditional(true);
+            return;
+        }
+        if self.kind().is_case_keyword() {
+            self.property_case(true);
+            return;
+        }
+        if !self.enter() {
+            self.error("expression nested too deeply");
+            return;
+        }
+        self.flush_trivia();
+        let start = self.events.len();
+        self.boolean_expr();
+        if self.at_sequence_repeat() {
+            self.open_before(start, SEQUENCE_REPEAT);
+            self.sequence_repeat();
+            self.events.push(Event::Finish);
+        }
+        self.leave();
+    }
+
+    /// Whether a `[` here opens the repetition of a sequence rather than
+    /// a select: `[*`, `[->` or `[=`.
+    pub(super) fn at_sequence_repeat(&self) -> bool {
+        self.at(LBRACKET) && matches!(self.nth(1), STAR | ARROW | EQ)
+    }
+
+    /// The `[* n]`, `[-> n]` or `[= n]` of a sequence (§A.2.10, §16.9):
+    /// a count, a range `[a:b]` or an open range `[a:$]`.
+    fn sequence_repeat(&mut self) {
+        self.bump(); // [
+        self.bump(); // *, -> or =
+        if !self.at(RBRACKET) {
+            self.expr();
+            if self.eat(COLON) && !self.eat(DOLLAR) {
+                self.expr();
+            }
+        }
+        self.expect(RBRACKET);
+    }
+
+    /// A `cycle_delay_range` (§A.2.10): `## n`, `## [a:b]`, `## [a:$]` or
+    /// `## [*]`, read as a prefix or between two operands.
+    pub(super) fn cycle_delay(&mut self) {
+        let mark = self.start(CYCLE_DELAY);
+        self.bump();
+        self.bump();
+        if self.eat(LBRACKET) {
+            if !self.at(RBRACKET) {
+                self.expr();
+                if self.eat(COLON) && !self.eat(DOLLAR) {
+                    self.expr();
+                }
+            }
+            self.expect(RBRACKET);
+        } else {
+            self.primary();
+        }
+        self.complete(mark);
+    }
+
+    /// `first_match ( sequence_expr [ ( name = expression ) ] )` (§16.9).
+    fn first_match_expr(&mut self) {
+        let mark = self.start(FIRST_MATCH_EXPR);
+        self.bump();
+        self.expect(LPAREN);
+        self.sequence_expr();
+        if self.at_paren_expr() {
+            self.bump();
+            while !self.at_any(&[RPAREN, EOF]) {
+                self.lvalue();
+                self.expect(EQ);
+                self.expr();
+                if !self.eat(COMMA) {
+                    break;
+                }
+            }
+            self.expect(RPAREN);
+        }
+        self.expect(RPAREN);
+        self.complete(mark);
+    }
+
+    /// `if ( expression ) expr [else expr]` in a property or a sequence
+    /// (§A.2.10); under `sequence` the branches are sequences.
+    fn property_conditional(&mut self, sequence: bool) {
+        let mark = self.start(PROPERTY_IF);
+        self.bump();
+        if self.paren_expr() {
+            self.property_branch(sequence);
+            if self.eat(KW_else) {
+                self.property_branch(sequence);
+            }
+        }
+        self.complete(mark);
+    }
+
+    fn property_branch(&mut self, sequence: bool) {
+        if sequence {
+            self.sequence_and_or();
+        } else {
+            self.property_iff();
+        }
+    }
+
+    /// `case ( expression ) expression : expr ; ... endcase` in a property
+    /// or a sequence (§A.2.10).
+    fn property_case(&mut self, sequence: bool) {
+        let mark = self.start(PROPERTY_CASE);
+        self.bump();
+        self.paren_expr();
+        while !self.at_any(&[KW_endcase, EOF]) && !self.at_end_of_description() {
+            let before = self.pos;
+            self.reset_suppress();
+            if self.at(KW_default) {
+                let default = self.start(CASE_DEFAULT);
+                self.bump();
+                self.eat(COLON);
+                self.property_branch(sequence);
+                self.eat(SEMI);
+                self.complete(default);
+            } else if self.at_expr_start() {
+                let item = self.start(CASE_ITEM);
+                loop {
+                    self.expr();
+                    if !self.eat(COMMA) {
+                        break;
+                    }
+                }
+                self.expect(COLON);
+                self.property_branch(sequence);
+                self.eat(SEMI);
+                self.complete(item);
+            } else {
+                self.error(format!("expected a case item, found {}", self.found()));
+                break;
+            }
+            if self.pos == before {
+                break;
+            }
+        }
+        self.expect(KW_endcase);
+        self.complete(mark);
+    }
+
+    /// An immediate assertion (§A.6.15 `immediate_assertion`, §16.2):
+    /// `assert ( expression ) action_block`, deferred with `#0` or
+    /// `final`, and the `assume` and `cover` forms.
+    pub(super) fn immediate_assertion(&mut self) {
+        let mark = self.start(IMMEDIATE_ASSERTION);
+        self.bump();
+        if self.at(HASH) {
+            self.delay_control();
+        } else {
+            self.eat(KW_final);
+        }
+        if self.paren_expr() {
+            self.action_block();
+        }
+        self.complete(mark);
+    }
+
+    /// `expect ( property_spec ) action_block` (§A.6.15, §16.17).
+    pub(super) fn expect_stmt(&mut self) {
+        let mark = self.start(IMMEDIATE_ASSERTION);
+        self.bump();
+        if self.assertion_paren_spec() {
+            self.action_block();
+        }
+        self.complete(mark);
+    }
+
+    /// The `( property_spec )` of a concurrent assertion; `false` when the
+    /// header is malformed.
+    fn assertion_paren_spec(&mut self) -> bool {
+        self.expect(LPAREN);
+        self.property_spec();
+        self.expect(RPAREN)
+    }
+
+    /// A concurrent assertion (§A.6.15 `concurrent_assertion_item`,
+    /// §16.12): `assert property ( property_spec ) action_block`, the
+    /// `assume` form, `cover property ( ... ) statement`, `restrict
+    /// property ( ... ) ;` and `cover sequence ( ... ) statement`.
+    pub(super) fn concurrent_assertion(&mut self, kind: SyntaxKind) {
+        let mark = self.start(CONCURRENT_ASSERTION);
+        self.bump(); // assert, assume, cover or restrict
+        let sequence = self.at(KW_sequence);
+        self.expect(if sequence { KW_sequence } else { KW_property });
+        let complete = if sequence {
+            // `cover sequence ( [clocking_event] [disable iff ( ... )]
+            // sequence_expr )`.
+            self.expect(LPAREN);
+            let spec = self.start(PROPERTY_SPEC);
+            self.assertion_clock();
+            if self.at(KW_disable) && self.nth(1) == KW_iff {
+                self.bump();
+                self.bump();
+                self.expect(LPAREN);
+                self.expr();
+                self.expect(RPAREN);
+            }
+            self.sequence_expr();
+            self.complete(spec);
+            self.expect(RPAREN)
+        } else {
+            self.assertion_paren_spec()
+        };
+        if complete {
+            if kind == KW_restrict {
+                self.expect(SEMI);
+            } else if kind == KW_cover {
+                self.statement_or_null();
+            } else {
+                self.action_block();
+            }
+        }
+        self.complete(mark);
+    }
+
+    /// An `action_block` (§A.6.15): `[pass statement] [else fail
+    /// statement]`. A missing pass statement leaves only the `else`.
+    fn action_block(&mut self) {
+        let mark = self.start(ACTION_BLOCK);
+        if !self.at(KW_else) {
+            self.statement_or_null();
+        }
+        if self.eat(KW_else) {
+            self.statement();
+        }
+        self.complete(mark);
+    }
+
+    // ---- clocking blocks --------------------------------------------------------
+
+    /// `clocking_declaration` (§A.1.4, §14): `[default | global] clocking
+    /// [name] event ;`, `clocking name event { item } endclocking [: name]`
+    /// and `default clocking name ;`.
+    pub(super) fn clocking_decl(&mut self) {
+        let mark = self.start(CLOCKING_DECL);
+        self.attributes();
+        if !self.eat(KW_default) {
+            self.eat(KW_global);
+        }
+        self.expect(KW_clocking);
+        let named = self.at_any(&[IDENT, ESCAPED_IDENT]);
+        if named {
+            self.name();
+        }
+        if !self.at(AT) && !self.at(LBRACE) && !self.at(SEMI) {
+            // `default clocking cb ;` names the block that is the default.
+            self.expect(SEMI);
+            self.complete(mark);
+            return;
+        }
+        if self.at(AT) {
+            self.event_control();
+        }
+        let braced = self.at(LBRACE);
+        if braced {
+            self.bump();
+        } else {
+            self.expect(SEMI);
+        }
+        // The items of a block without braces end at its `endclocking`,
+        // which follows the `;` of the last one; a declaration that has
+        // none is closed by that `;` alone.
+        while !self.at_any(&[RBRACE, KW_endclocking, EOF]) && self.at_clocking_item() {
+            let before = self.pos;
+            self.reset_suppress();
+            let item = self.start(CLOCKING_ITEM);
+            self.clocking_item();
+            self.complete(item);
+            if self.pos == before {
+                break;
+            }
+        }
+        if braced {
+            self.expect(RBRACE);
+        }
+        if self.at(KW_endclocking) || braced {
+            self.expect(KW_endclocking);
+            self.end_label();
+        }
+        self.complete(mark);
+    }
+
+    /// Whether a `clocking_item` opens here (§A.1.4): `default`, a
+    /// direction, an attribute or an assertion.
+    fn at_clocking_item(&self) -> bool {
+        self.at_attribute() || matches!(self.kind(), KW_default | KW_input | KW_output | KW_inout)
+    }
+
+    /// One `clocking_item` (§A.1.4): `default clocking_item ;`, a
+    /// direction with its signals, or a concurrent assertion.
+    fn clocking_item(&mut self) {
+        self.attributes();
+        if self.eat(KW_default) {
+            self.attributes();
+        }
+        match self.kind() {
+            KW_input | KW_output | KW_inout => {
+                // `default input #1step output #0 ;` sets the skews alone.
+                self.clocking_direction();
+                if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                    loop {
+                        let item = self.start(DECL_ITEM);
+                        self.name();
+                        if self.eat(EQ) {
+                            self.expr();
+                        }
+                        self.complete(item);
+                        if !self.eat(COMMA) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(SEMI);
+            }
+            KW_assert | KW_assume | KW_cover | KW_restrict => {
+                self.concurrent_assertion(self.kind());
+            }
+            _ => {
+                self.error(format!("expected a clocking item, found {}", self.found()));
+                self.recover_items();
+            }
+        }
+    }
+
+    /// A `clocking_direction` (§A.1.4): `input [skew]`, `output [skew]`,
+    /// `inout [skew]` or `input skew output [skew]`.
+    fn clocking_direction(&mut self) {
+        let input = self.at(KW_input);
+        self.bump();
+        self.opt_clocking_skew();
+        if input && self.eat(KW_output) {
+            self.opt_clocking_skew();
+        }
+    }
+
+    /// The optional `clocking_skew` after a direction (§A.1.4): a delay
+    /// `#10ns`, an edge `posedge`, or an edge and a delay `posedge #1step`.
+    fn opt_clocking_skew(&mut self) {
+        let edge = self.at_any(&[KW_posedge, KW_negedge, KW_edge]);
+        if !edge && !self.at(HASH) {
+            return;
+        }
+        let mark = self.start(CLOCKING_SKEW);
+        if edge {
+            self.bump();
+        }
+        if self.at(HASH) {
+            self.delay_control();
+        }
+        self.complete(mark);
+    }
+
+    /// The statement `clocking cb ; { statement } endclocking` (§14.13),
+    /// which runs in the event of the clocking block.
+    pub(super) fn clocking_block_stmt(&mut self) {
+        let mark = self.start(CLOCKING_BLOCK);
+        self.bump(); // clocking
+        self.name();
+        self.expect(SEMI);
+        while !self.at_any(&[KW_endclocking, EOF]) && !self.at_end_of_description() {
+            let before = self.pos;
+            self.statement();
+            self.recover_stmts();
+            if self.pos == before {
+                let error = self.start(ERROR);
+                self.bump();
+                self.complete(error);
+            }
+        }
+        self.expect(KW_endclocking);
+        self.complete(mark);
+    }
+
+    // ---- covergroups ------------------------------------------------------------
+
+    /// `covergroup_declaration` (§A.1.5, §19): `covergroup name [ ( [event]
+    /// ports ) ] [event] { item } endgroup [: name]`, whose event is a
+    /// clocking event or `with function sample ( ports )`.
+    pub(super) fn covergroup_decl(&mut self) {
+        let mark = self.start(COVERGROUP_DECL);
+        self.attributes();
+        self.bump();
+        self.name();
+        if self.at_paren_expr() {
+            // The ports of a covergroup that is instantiated with
+            // arguments, its event possibly among them (§19.4).
+            self.bump();
+            if self.at(AT) {
+                self.event_control();
+            }
+            if self.at(KW_with) {
+                self.covergroup_sample();
+            }
+            if !self.at(RPAREN) {
+                self.tf_header_ports();
+            }
+            self.expect(RPAREN);
+        }
+        if self.at(AT) {
+            self.event_control();
+        } else if self.at(KW_with) {
+            self.covergroup_sample();
+        }
+        if self.at(SEMI) {
+            self.bump();
+            self.complete(mark);
+            return;
+        }
+        self.expect(LBRACE);
+        while !self.at_any(&[RBRACE, EOF]) {
+            let before = self.pos;
+            self.reset_suppress();
+            self.covergroup_item();
+            if self.pos == before {
+                break;
+            }
+        }
+        self.expect(RBRACE);
+        self.expect(KW_endgroup);
+        self.end_label();
+        self.complete(mark);
+    }
+
+    /// `with function sample ( tf_port_item {, tf_port_item} )` (§19.7.1).
+    fn covergroup_sample(&mut self) {
+        self.bump(); // with
+        self.expect(KW_function);
+        // `sample` is not a reserved word (Annex B); here it names the method.
+        if !self.at_word("sample") {
+            self.error("expected `sample`");
+        }
+        self.bump();
+        self.tf_header_ports();
+    }
+
+    /// One `covergroup_item` (§A.1.5): a coverage option, a coverpoint or
+    /// a cross.
+    fn covergroup_item(&mut self) {
+        self.attributes();
+        match self.kind() {
+            _ if self.at_word("option") || self.at_word("type_option") => self.coverage_option(),
+            KW_coverpoint => self.coverpoint_decl(),
+            KW_cross => self.cross_decl(),
+            SEMI => self.bump(),
+            _ => {
+                self.error(format!(
+                    "expected a coverage option, a coverpoint or a cross, found {}",
+                    self.found()
+                ));
+                self.recover_items();
+            }
+        }
+    }
+
+    /// Whether the current token is the identifier `word`: the names of a
+    /// covergroup's options are not reserved words (§19.7).
+    fn at_word(&self, word: &str) -> bool {
+        self.at(IDENT) && self.text() == word
+    }
+
+    /// A `coverage_option` (§A.1.5): `option.name = expression ;` or
+    /// `type_option.name = expression ;`.
+    fn coverage_option(&mut self) {
+        let mark = self.start(COVERAGE_OPTION);
+        self.bump();
+        self.expect(DOT);
+        // A member may be named by a keyword, `option.comment`.
+        if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            self.name();
+        } else if self.kind().is_keyword() {
+            let member = self.start(NAME);
+            self.bump();
+            self.complete(member);
+        } else {
+            self.error("expected the option's name");
+        }
+        self.expect(EQ);
+        self.expr();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// `coverpoint` (§A.1.5, §19.5): `[name :] expression [iff (
+    /// expression )] { bins } ;`, where the braces may hold one `bins`
+    /// declaration directly.
+    fn coverpoint_decl(&mut self) {
+        let mark = self.start(COVERPOINT_DECL);
+        self.bump();
+        if self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == COLON {
+            self.name();
+            self.bump();
+        }
+        self.expr();
+        if self.eat(KW_iff) {
+            self.paren_expr();
+        }
+        if self.at(LBRACE) {
+            self.bump();
+            while !self.at_any(&[RBRACE, EOF]) {
+                let before = self.pos;
+                self.reset_suppress();
+                self.covergroup_item();
+                if self.pos == before {
+                    break;
+                }
+            }
+            self.expect(RBRACE);
+        } else if self.at(KW_bins)
+            || self.at(KW_wildcard)
+            || self.at(KW_ignore_bins)
+            || self.at(KW_illegal_bins)
+        {
+            self.bins_decl();
+        }
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// `cross` (§A.1.5, §19.6): `cross identifier {, identifier} [iff (
+    /// expression )] { bins } ;`.
+    fn cross_decl(&mut self) {
+        let mark = self.start(CROSS_DECL);
+        self.bump();
+        loop {
+            self.name();
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+        if self.eat(KW_iff) {
+            self.paren_expr();
+        }
+        if self.at(LBRACE) {
+            self.bump();
+            while !self.at_any(&[RBRACE, EOF]) {
+                let before = self.pos;
+                self.reset_suppress();
+                self.covergroup_item();
+                if self.pos == before {
+                    break;
+                }
+            }
+            self.expect(RBRACE);
+        }
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// A `bins_selection_or_option_declaration` (§A.1.5, §19.5.1):
+    /// `[wildcard] bins name [ [ [index] ] ] = selection ;`, the keyword
+    /// being `bins`, `ignore_bins` or `illegal_bins`.
+    fn bins_decl(&mut self) {
+        let mark = self.start(BINS_DECL);
+        self.eat(KW_wildcard);
+        self.bump(); // bins, ignore_bins or illegal_bins
+        self.name();
+        // `bins b[] = ...`: an array of bins, with an optional size.
+        if self.at(LBRACKET) && self.nth(1) == RBRACKET {
+            self.bump();
+            self.bump();
+            if self.at(LBRACKET) {
+                self.select();
+            }
+        }
+        self.expect(EQ);
+        if self.at(KW_default) {
+            self.bump();
+            self.eat(KW_sequence);
+        } else if self.at(LBRACE) {
+            // `{ [1:3], 5 }`: a list of ranges and values.
+            self.bump();
+            while !self.at_any(&[RBRACE, EOF]) {
+                self.transition_set();
+                if !self.eat(COMMA) {
+                    break;
+                }
+            }
+            self.expect(RBRACE);
+        } else {
+            self.select_expression();
+        }
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// One `trans_set` of a transition list (§19.5.1): `a`, `[a:b]`, or
+    /// values joined by `=>`, each with its repetition.
+    fn transition_set(&mut self) {
+        loop {
+            if self.at(LBRACKET) && self.nth(1) != RBRACKET {
+                self.case_inside_expr();
+            } else if self.at_paren_expr() {
+                self.paren_expr_node();
+                self.opt_transition_repeat();
+            } else {
+                self.expr();
+                self.opt_transition_repeat();
+            }
+            if !self.eat(EQ_GT) {
+                break;
+            }
+        }
+    }
+
+    fn opt_transition_repeat(&mut self) {
+        if self.at_sequence_repeat() || (self.at(LBRACKET) && self.nth(1) == STAR) {
+            let mark = self.start(SEQUENCE_REPEAT);
+            self.sequence_repeat();
+            self.complete(mark);
+        }
+    }
+
+    /// A `select_expression` (§A.1.5): an expression, a `binsof`
+    /// condition and its `&&`, `||` and `!`, optionally qualified by
+    /// `with ( { option } )`.
+    fn select_expression(&mut self) {
+        self.expr();
+        if self.at(KW_with) && self.nth(1) == LPAREN {
+            self.bump();
+            self.bump();
+            if self.at(LBRACE) {
+                self.bump();
+                while self.at_word("option") || self.at_word("type_option") {
+                    self.coverage_option();
+                }
+                self.expect(RBRACE);
+            } else {
+                self.expr();
+            }
+            self.expect(RPAREN);
+            // `cross_id with ( ... ) select_expression`: the condition
+            // the option qualifies follows it.
+            if self.at(KW_intersect) {
+                self.bump();
+                if self.at(LBRACE) {
+                    self.bump();
+                    while !self.at_any(&[RBRACE, EOF]) {
+                        self.transition_set();
+                        if !self.eat(COMMA) {
+                            break;
+                        }
+                    }
+                    self.expect(RBRACE);
+                } else {
+                    self.select_expression();
+                }
+            }
+        }
+    }
+
+    // ---- the direct programming interface ----------------------------------------
+
+    /// `import "DPI-C" [context|pure] [c_name = ] function|task ... ;`
+    /// (§A.2.3 `dpi_import_export`, §35.5), a prototype without a body.
+    pub(super) fn dpi_import_decl(&mut self) {
+        let mark = self.start(DPI_IMPORT_DECL);
+        self.bump();
+        self.expect(STRING);
+        while self.at(KW_context) || self.at(KW_pure) {
+            self.bump();
+        }
+        self.dpi_c_name();
+        self.method_decl(true);
+        self.complete(mark);
+    }
+
+    /// `export "DPI-C" [context] [c_name = ] function|task name [ ( ports )
+    /// ] ;` (§A.2.3, §35.5).
+    pub(super) fn dpi_export_decl(&mut self) {
+        let mark = self.start(DPI_EXPORT_DECL);
+        self.bump();
+        self.expect(STRING);
+        self.eat(KW_context);
+        self.dpi_c_name();
+        if !self.at_any(&[KW_function, KW_task]) {
+            self.error("expected `function` or `task`");
+            self.recover_items();
+            self.complete(mark);
+            return;
+        }
+        let method = self.start(CLASS_METHOD);
+        self.method_decl(true);
+        self.complete(method);
+        self.complete(mark);
+    }
+
+    /// The optional C name a DPI declaration gives: `c_identifier =`.
+    fn dpi_c_name(&mut self) {
+        if self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == EQ {
+            self.name();
+            self.bump();
+        }
+    }
+}

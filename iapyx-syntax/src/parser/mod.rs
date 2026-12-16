@@ -19,6 +19,7 @@
 //! header or a continuous assignment, is parsed here for both.
 
 mod sv;
+mod verification;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -73,6 +74,8 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
         suppress: false,
         depth: 0,
         nest: 0,
+        prop: false,
+        production: 0,
     };
     parser.source_text();
     let mut builder = TreeBuilder::new();
@@ -109,6 +112,13 @@ struct Parser<'s> {
     depth: usize,
     /// Nesting depth of statements and generate items, bounded by `MAX_NEST`.
     nest: usize,
+    /// Whether a property or a sequence expression is being read, where
+    /// the operators of IEEE 1800 §16 apply and a `[` after an operand may
+    /// open a repetition.
+    prop: bool,
+    /// How many `randsequence` bodies are being read, where a statement
+    /// may be a production of IEEE 1800 §18.17.
+    production: usize,
 }
 
 // ---- tokens and events ----------------------------------------------------
@@ -359,8 +369,15 @@ impl<'s> Parser<'s> {
             KW_endinterface | KW_endpackage | KW_interface | KW_package | KW_always_comb
             | KW_always_ff | KW_always_latch | KW_final | KW_typedef | KW_import | KW_export
             | KW_timeunit | KW_timeprecision | KW_nettype | KW_bind | KW_let | KW_modport
-            | KW_var | KW_const | KW_struct | KW_union | KW_enum | KW_void | KW_type => true,
-            kind if kind.is_unsupported_item() || kind.is_lifetime() => true,
+            | KW_var | KW_const | KW_struct | KW_union | KW_enum | KW_void | KW_type
+            | KW_default | KW_global => true,
+            kind if kind.is_verification_item()
+                || kind.is_verification_end()
+                || kind.is_unsupported_item()
+                || kind.is_lifetime() =>
+            {
+                true
+            }
             kind => kind.is_net_type() || kind.is_gate_type() || kind.is_data_type_keyword(),
         }
     }
@@ -384,6 +401,7 @@ impl<'s> Parser<'s> {
         matches!(
             self.kind(),
             SEMI | KW_end
+                | RBRACE
                 | KW_join
                 | KW_else
                 | KW_endcase
@@ -484,6 +502,11 @@ impl<'s> Parser<'s> {
     /// `*` that closes an attribute is not one.
     fn at_binary(&self) -> Option<u8> {
         if self.at(STAR) && self.nth_is_rparen() {
+            return None;
+        }
+        if self.is_sv() && self.at(PIPE) && self.nth(1) == ARROW {
+            // `|->` opens a property implication (§A.2.10), not `|` then
+            // `->`.
             return None;
         }
         binary_precedence(self.kind())
@@ -754,9 +777,32 @@ impl<'s> Parser<'s> {
         if self.is_sv() {
             self.unpacked_dimensions();
         }
-        self.expect(EQ);
-        self.expr();
+        if !self.eat(EQ) {
+            // A parameter of a header's list may have no default value,
+            // `#(int N, int P)` of a class (§A.1.2); elsewhere the value is
+            // required.
+            if !self.is_sv() || !self.at_any(&[COMMA, RPAREN]) {
+                self.expect(EQ);
+                self.expr();
+            }
+        } else if self.is_sv() && self.at_type_value() {
+            // The value of a type parameter may be a data type that is one
+            // keyword, `localparam type T2 = int` (§A.2.1.2, §6.20).
+            let data_type = self.start(DATA_TYPE);
+            self.sv_data_type();
+            self.complete(data_type);
+        } else {
+            self.expr();
+        }
         self.complete(mark);
+    }
+
+    /// Whether a parameter's value is a data type that is one keyword,
+    /// standing alone before the `,` or `;` that ends the assignment.
+    fn at_type_value(&self) -> bool {
+        self.kind().is_data_type_keyword() && matches!(self.nth(1), COMMA | SEMI | RPAREN)
+            || (self.at_any(&[IDENT, ESCAPED_IDENT])
+                && (self.nth(1) == COLON2 || (self.nth(1) == HASH && self.nth(2) == LPAREN)))
     }
 
     /// The optional `integer`, `real`, `time` or `realtime` of a parameter.
@@ -1275,6 +1321,14 @@ impl<'s> Parser<'s> {
                 self.complete(item);
                 break;
             }
+            if self.at(COMMA)
+                && self.is_sv()
+                && (self.nth(1) == KW_var || self.nth(1).is_data_type_keyword())
+            {
+                // Another declaration with its own type follows, as in the
+                // header of a `for` (§A.6.8).
+                break;
+            }
             if !self.eat(COMMA) {
                 break;
             }
@@ -1568,6 +1622,15 @@ impl<'s> Parser<'s> {
                     self.expect(RPAREN);
                     self.complete(args);
                 }
+            } else if self.is_sv()
+                && self.kind().is_data_type_keyword()
+                && matches!(self.nth(1), COMMA | RPAREN)
+            {
+                // A type parameter overridden with a data type that is one
+                // keyword, `mailbox #(string)` (§A.4.1.2 `param_expression`).
+                let data_type = self.start(DATA_TYPE);
+                self.sv_data_type();
+                self.complete(data_type);
             } else {
                 self.expr();
             }
@@ -1666,6 +1729,14 @@ impl<'s> Parser<'s> {
     /// A function declaration (§A.1.4, §10.2), in IEEE 1800 with its
     /// lifetime, its return type and its label (§A.1.4, §13.4).
     fn function_decl(&mut self) {
+        self.function_decl_mode(false);
+    }
+
+    /// A function declaration, or a prototype that ends at the `;` of its
+    /// header when `prototype` is set (§A.2.3 `function_prototype`); in
+    /// IEEE 1800 a constructor is `function new` and a method declared
+    /// outside its class is named in its class's scope (§8.7, §8.24).
+    fn function_decl_mode(&mut self, prototype: bool) {
         let mark = self.start(FUNCTION_DECL);
         self.bump();
         self.opt_lifetime();
@@ -1677,11 +1748,15 @@ impl<'s> Parser<'s> {
             self.opt_signing();
             self.opt_dimension();
         }
-        self.name();
+        self.method_name();
         if self.at_paren_expr() {
             self.tf_header_ports();
         }
         self.expect(SEMI);
+        if prototype {
+            self.complete(mark);
+            return;
+        }
         self.tf_items();
         while !self.at_any(&[KW_endfunction, EOF]) {
             let before = self.pos;
@@ -1703,14 +1778,24 @@ impl<'s> Parser<'s> {
     /// A task declaration (§A.1.4, §10.1), in IEEE 1800 with its lifetime,
     /// its port forms and its label (§A.1.4, §13.3).
     fn task_decl(&mut self) {
+        self.task_decl_mode(false);
+    }
+
+    /// A task declaration, or a prototype that ends at the `;` of its
+    /// header when `prototype` is set (§A.2.4 `task_prototype`).
+    fn task_decl_mode(&mut self, prototype: bool) {
         let mark = self.start(TASK_DECL);
         self.bump();
         self.opt_lifetime();
-        self.name();
+        self.method_name();
         if self.at_paren_expr() {
             self.tf_header_ports();
         }
         self.expect(SEMI);
+        if prototype {
+            self.complete(mark);
+            return;
+        }
         self.tf_items();
         while !self.at_any(&[KW_endtask, EOF]) {
             let before = self.pos;
@@ -1727,6 +1812,32 @@ impl<'s> Parser<'s> {
             self.end_label();
         }
         self.complete(mark);
+    }
+
+    /// The name of a function or a task: a name, in IEEE 1800 the `new` of
+    /// a constructor or a name in the scope of its class, `C::m` (§8.7,
+    /// §8.24).
+    fn method_name(&mut self) {
+        if self.is_sv() && self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == COLON2 {
+            let name = self.start(NAME);
+            let path = self.start(PATH_EXPR);
+            loop {
+                let part = self.start(PATH_NAME);
+                self.name();
+                self.complete(part);
+                if !self.eat(COLON2) {
+                    break;
+                }
+            }
+            self.complete(path);
+            self.complete(name);
+        } else if self.is_sv() && self.at(KW_new) {
+            let name = self.start(NAME);
+            self.bump();
+            self.complete(name);
+        } else {
+            self.name();
+        }
     }
 
     /// The `( input a, output reg b, ... )` of a task or function header
@@ -2470,6 +2581,11 @@ impl<'s> Parser<'s> {
             ARROW => {
                 let mark = self.start(EVENT_TRIGGER);
                 self.bump();
+                // `->> event`: the nonblocking event trigger of IEEE 1800
+                // (§15.5.1), whose `>` the lexer reads on its own.
+                if self.is_sv() {
+                    self.eat(GT);
+                }
                 self.hier_name();
                 self.expect(SEMI);
                 self.complete(mark);
@@ -2493,6 +2609,7 @@ impl<'s> Parser<'s> {
             SYSTEM_IDENT => self.system_task_enable(),
             MACRO_CALL => self.macro_stmt(),
             IDENT | ESCAPED_IDENT | LBRACE => self.assignment_or_enable(),
+            KW_this | KW_super => self.assignment_or_enable(),
             _ => {
                 self.error(format!("expected a statement, found {}", self.found()));
                 self.recover_stmts();
@@ -2867,6 +2984,19 @@ impl<'s> Parser<'s> {
     /// `->` and equivalence `<->` of IEEE 1800 (§11.4.7, Table 11-5), the
     /// lowest-precedence operators, which group to the right.
     fn expr(&mut self) {
+        if self.is_sv() && self.prop {
+            // The operators of properties and sequences stand over the
+            // boolean expression (IEEE 1800 §16.12).
+            self.property_context_expr();
+            return;
+        }
+        self.boolean_expr();
+    }
+
+    /// A boolean expression: a conditional, then the logical implication
+    /// `->` and equivalence `<->` of IEEE 1800 (§11.4.7, Table 11-5), the
+    /// lowest-precedence operators, which group to the right.
+    fn boolean_expr(&mut self) {
         if !self.enter() {
             self.error("expression nested too deeply");
             return;
@@ -3011,7 +3141,15 @@ impl<'s> Parser<'s> {
                 self.flush_trivia();
                 let inner = self.events.len();
                 self.expr();
-                if self.at(COLON) {
+                if self.prop && self.at(COMMA) {
+                    // `( sequence, name = expression )`: a sequence with
+                    // its match items (§A.2.10 `sequence_match_item`).
+                    while self.eat(COMMA) {
+                        self.lvalue();
+                        self.expect(EQ);
+                        self.expr();
+                    }
+                } else if self.at(COLON) {
                     self.open_before(inner, MIN_TYP_MAX);
                     self.bump();
                     self.expr();
@@ -3103,14 +3241,27 @@ impl<'s> Parser<'s> {
         let mark = self.start(PATH_EXPR);
         loop {
             let part = self.start(PATH_NAME);
-            if system || self.at_any(&[IDENT, ESCAPED_IDENT, KW_this, KW_super]) {
+            if system
+                || self.at_any(&[IDENT, ESCAPED_IDENT, KW_this, KW_super])
+                || (self.is_sv() && self.at(KW_local) && self.nth(1) == COLON2)
+            {
+                // `local::x` names the local scope of a constraint (§18.7).
                 self.bump();
             } else {
                 self.error("expected a name");
             }
             self.complete(part);
-            while self.at(LBRACKET) {
+            while self.at(LBRACKET) && !(self.prop && self.at_sequence_repeat()) {
                 self.select();
+            }
+            if self.is_sv()
+                && self.at(HASH)
+                && self.nth(1) == LPAREN
+                && matches!(self.nth(self.after_balanced_parens(1)), COLON2)
+            {
+                // `C #(T) :: member`: a class scope with its parameter
+                // values (§8.25.2).
+                self.param_value_assignment();
             }
             if !self.eat(DOT) && !(self.is_sv() && self.eat(COLON2)) {
                 break;
@@ -3131,7 +3282,7 @@ impl<'s> Parser<'s> {
             self.call_args(system);
             called = true;
         }
-        if self.is_sv() && self.at(KW_with) && matches!(self.nth(1), LPAREN | LBRACKET) {
+        if self.is_sv() && self.at(KW_with) && matches!(self.nth(1), LPAREN | LBRACKET | LBRACE) {
             self.opt_with_clause();
             called = true;
         }
@@ -3177,7 +3328,7 @@ impl<'s> Parser<'s> {
         }
         self.expect(RBRACE);
         // A part select of the concatenation: `{b, c}[9:6]` (§11.4.12).
-        while self.is_sv() && self.at(LBRACKET) {
+        while self.is_sv() && self.at(LBRACKET) && !(self.prop && self.at_sequence_repeat()) {
             self.select();
         }
         self.complete(mark);
