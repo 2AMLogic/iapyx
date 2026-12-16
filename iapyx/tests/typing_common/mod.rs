@@ -53,7 +53,16 @@ fn module_items(parse: &iapyx_syntax::Parse) -> Vec<ast::Item> {
             .expect("a module"),
     )
     .expect("a module declaration");
-    module.items().collect()
+    // The items of the body and its timeunit declarations, in source order.
+    module
+        .syntax()
+        .children()
+        .filter_map(|node| match node.kind() {
+            SyntaxKind::MODULE_ITEM => Some(ast::Item::from_node(node)),
+            SyntaxKind::TIMEUNIT_DECL => ast::TimeunitDecl::cast(node).map(ast::Item::Timeunit),
+            _ => None,
+        })
+        .collect()
 }
 
 fn value_expression(language: Language, text: &str, wrap: impl Fn(&str) -> String) -> SyntaxNode {
@@ -81,12 +90,12 @@ pub fn expr_in(language: Language, text: &str) -> SyntaxNode {
 }
 
 /// The `EXPR` node of `text`, read as Verilog-2005.
-pub fn expr(scope: &MapScope, text: &str) -> SyntaxNode {
+pub fn expr(_scope: &MapScope, text: &str) -> SyntaxNode {
     expr_in(Language::Verilog2005, text)
 }
 
 /// The `EXPR` node of `text`, read as IEEE 1800.
-pub fn expr_sv(scope: &MapScope, text: &str) -> SyntaxNode {
+pub fn expr_sv(_scope: &MapScope, text: &str) -> SyntaxNode {
     expr_in(Language::SystemVerilog, text)
 }
 
@@ -229,4 +238,46 @@ pub fn dec(value: &Value) -> String {
         Value::Real(number) => format!("{number}"),
         Value::Str(text) => text.clone(),
     }
+}
+
+/// The value of `text` assigned to a target declared `target` (without its
+/// `;`), read as IEEE 1800.
+pub fn eval_in_sv(scope: &MapScope, text: &str, target: &str) -> Value {
+    let node = value_expression(Language::SystemVerilog, text, |text| {
+        format!("module m;\n{target} = {text};\nendmodule\n")
+    });
+    let item = declaration(Language::SystemVerilog, target);
+    let mut diagnostics = Diagnostics::new();
+    let ty = with_scope(scope, &mut diagnostics, |evaluator| {
+        evaluator.type_of_declaration(&item)
+    });
+    let value = with_scope(scope, &mut diagnostics, |evaluator| {
+        evaluator.evaluate(&node, Some(&ty))
+    });
+    assert!(
+        !diagnostics.has_errors(),
+        "`{text}` for `{target}`: {}",
+        diagnostics.messages().join("; ")
+    );
+    value.unwrap_or_else(|| panic!("`{text}` does not evaluate to a constant"))
+}
+
+/// The `EXPR` node of `text` read as IEEE 1800, with every diagnostic it
+/// reports: the type it has when it is not an error, and the messages.
+pub fn typed_sv_diags(scope: &MapScope, text: &str, diagnostics: &mut Diagnostics) -> DataType {
+    let node = expr_sv(scope, text);
+    with_scope(scope, diagnostics, |evaluator| evaluator.type_of(&node))
+}
+
+/// The source of a fixture in IEEE 1800 with its tree, to find a line.
+pub fn sv_position(decls: &str, needle: &str) -> iapyx_syntax::Span {
+    let parse = Language::SystemVerilog.parse(&format!("module m;\n{decls}\nendmodule\n"));
+    assert!(parse.is_ok(), "{}", parse.render("fixture.sv"));
+    let offset = parse
+        .source()
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle} is not in the fixture"));
+    parse
+        .line_index()
+        .span(parse.source(), iapyx_syntax::TextSize::of(offset))
 }

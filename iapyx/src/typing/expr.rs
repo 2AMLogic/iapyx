@@ -7,7 +7,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{DataType, VectorType};
+use crate::typing::data_type::{DataType, ElementType, VectorType};
 use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::literal;
 use crate::typing::scope::Binding;
@@ -324,12 +324,6 @@ impl Evaluator<'_> {
         self.value_of_element(element, SELF, false).ty
     }
 
-    /// The self-determined type of an operand, or [`DataType::Error`] after
-    /// its own diagnostic.
-    pub(crate) fn operand_type(&mut self, node: &SyntaxNode) -> DataType {
-        self.value_of_node(node, SELF, false).ty
-    }
-
     /// An error with no diagnostic: a child already reported.
     pub(crate) fn poison() -> Evaluated {
         Evaluated::error()
@@ -474,8 +468,7 @@ impl Evaluator<'_> {
         let text = node.first_token_text().unwrap_or_default();
         let Some(bit) = text
             .chars()
-            .rev()
-            .next()
+            .next_back()
             .map(|c| c.to_ascii_lowercase())
             .and_then(iapyx_value::Bit::from_char)
         else {
@@ -509,7 +502,14 @@ impl Evaluator<'_> {
             return self.error(node.text_range(), format!("`{text}` is not a number"));
         };
         let bits = real_to_time(self.time_scale().in_precision(amount, unit));
-        self.integral(bits, 64, Sign::Unsigned, ctx)
+        let width = ctx.width.unwrap_or(64).max(64);
+        Evaluated::new(
+            DataType::Vector(VectorType::scalar(ElementType::Time)),
+            Some(Value::Int(
+                bits.resized(width, Sign::Unsigned),
+                Sign::Unsigned,
+            )),
+        )
     }
 
     pub(crate) fn string_literal(&mut self, token: &SyntaxToken, ctx: Context) -> Evaluated {
@@ -543,6 +543,7 @@ impl Evaluator<'_> {
                 format!("`{}` is not a name this scope knows", segments.join(".")),
             );
         };
+        let is_type_binding = matches!(binding, Binding::Type(_));
         let (mut ty, mut value) = match binding {
             Binding::Type(ty) if len == names.len() => {
                 return Evaluated {
@@ -603,7 +604,10 @@ impl Evaluator<'_> {
                 );
             }
         };
-        for segment in &names[len..] {
+        // A type's member, as `state_t::A`, was read above; what follows
+        // selects from it.
+        let rest = if is_type_binding { len + 1 } else { len };
+        for segment in &names[rest.min(names.len())..] {
             let Some(member) = ty.member(segment) else {
                 return self.error(
                     node.text_range(),

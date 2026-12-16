@@ -341,7 +341,7 @@ pub struct ArrayType {
 impl ArrayType {
     /// The number of elements of a fixed-size array; `None` when any
     /// dimension is not fixed.
-    pub fn len(&self) -> Option<u128> {
+    pub fn element_count(&self) -> Option<u128> {
         let mut count = 1u128;
         for dim in &self.dims {
             match dim {
@@ -592,7 +592,7 @@ mod tests {
         assert_eq!(DataType::time().sign(), Some(Sign::Unsigned));
         assert_eq!(DataType::int().bit_width(), Some(32));
         assert_eq!(DataType::real().bit_width(), None);
-        assert_eq!(DataType::real().is_real(), true);
+        assert!(DataType::real().is_real());
         let packed = record(
             false,
             true,
@@ -617,7 +617,7 @@ mod tests {
             vec![("a", DataType::vector(3, Sign::Unsigned))],
         );
         assert_eq!(loose.bit_width(), None);
-        assert_eq!(loose.is_integral(), false);
+        assert!(!loose.is_integral());
         let enumeration = DataType::Enum(EnumType {
             base: Box::new(DataType::vector(3, Sign::Unsigned)),
             names: vec![EnumName {
@@ -655,8 +655,8 @@ mod tests {
         assert_eq!(Range::new(7, 0).width(), 8);
         assert_eq!(Range::new(0, 7).width(), 8);
         assert_eq!(Range::new(-3, 3).width(), 7);
-        assert_eq!(Range::new(7, 0).is_ascending(), false);
-        assert_eq!(Range::new(0, 7).is_ascending(), true);
+        assert!(!Range::new(7, 0).is_ascending());
+        assert!(Range::new(0, 7).is_ascending());
         let array = ArrayType {
             element: Box::new(DataType::int()),
             dims: vec![
@@ -664,7 +664,7 @@ mod tests {
                 ArrayDimension::Fixed(Range::new(2, 0)),
             ],
         };
-        assert_eq!(array.len(), Some(12));
+        assert_eq!(array.element_count(), Some(12));
         assert_eq!(array.element_type().to_string(), "int $ [2:0]");
         assert_eq!(
             DataType::Array(array.clone()).to_string(),
@@ -678,7 +678,7 @@ mod tests {
                 ArrayDimension::Any,
             ],
         };
-        assert_eq!(queue.len(), None);
+        assert_eq!(queue.element_count(), None);
         assert_eq!(DataType::Array(queue).to_string(), "int $ [$:7] [] [*]");
         assert_eq!(
             VectorType::of_width(12, Sign::Signed).to_string(),

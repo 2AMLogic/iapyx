@@ -133,6 +133,11 @@ impl MapScope {
     pub fn set_time_scale(&mut self, scale: TimeScale) {
         self.time_scale = Some(scale);
     }
+
+    /// The scale of time the scope declares, when it declares one.
+    pub fn declared_time_scale(&self) -> Option<TimeScale> {
+        self.time_scale
+    }
 }
 
 impl Resolver for MapScope {

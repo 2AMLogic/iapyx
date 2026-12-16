@@ -1,0 +1,958 @@
+//! The rules of IEEE 1800-2017 that Verilog-2005 does not have, one test per
+//! rule: the integer atom types and two-state values (§6.3), the packed
+//! structs, unions and enums (§7.2, §7.3, §6.19), typedefs (§6.18), unpacked
+//! arrays and their query functions (§7.4 to §7.10, §7.6), unbased literals
+//! (§5.7.1), time literals (§5.8), casts (§6.24), `inside` (§11.4.13), the
+//! streaming concatenation (§11.4.14), the logical implication (§11.4.7),
+//! wildcard equality (§11.4.4), and what a constant function may be in
+//! IEEE 1800 (§13.4). The rows of `docs/typing-coverage.md` name these
+//! tests.
+
+#[path = "typing_common/mod.rs"]
+mod common;
+
+use common::{eval_in_sv, eval_sv, expr_sv, scope_of_sv, typed_sv, typed_sv_diags};
+use iapyx::typing::{
+    ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
+    MapScope, Member, Range, Sign, StructType, VectorType,
+};
+
+fn vector(element: ElementType, sign: Sign, dims: &[Range]) -> DataType {
+    DataType::Vector(VectorType {
+        element,
+        sign,
+        dims: dims.to_vec(),
+    })
+}
+
+// ---- data types (IEEE 1800-2017 §6.3, §6.18) -----------------------------------
+
+/// The integer atom types have their fixed widths and signedness, `bit` and
+/// `logic` are one bit, and a signing after an atom type overrides its own.
+#[test]
+fn integer_atom_types_have_their_widths_and_signs() {
+    let scope = scope_of_sv(
+        "byte b; shortint s; int i; longint l; integer n; time t; bit k; logic v; int unsigned u; \
+         longint unsigned lu; byte signed sb; logic [7:0] byte_sized; int [1:0] pair;",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(ty("b"), vector(ElementType::Byte, Sign::Signed, &[]));
+    assert_eq!(ty("s"), vector(ElementType::Shortint, Sign::Signed, &[]));
+    assert_eq!(ty("i"), DataType::int());
+    assert_eq!(ty("l"), vector(ElementType::Longint, Sign::Signed, &[]));
+    assert_eq!(ty("n"), DataType::integer());
+    assert_eq!(ty("t"), DataType::time());
+    assert_eq!(ty("k"), DataType::bit());
+    assert_eq!(ty("v"), DataType::logic());
+    assert_eq!(ty("u"), vector(ElementType::Int, Sign::Unsigned, &[]));
+    assert_eq!(ty("lu"), vector(ElementType::Longint, Sign::Unsigned, &[]));
+    assert_eq!(ty("sb"), ty("b"));
+    assert_eq!(ty("byte_sized"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(
+        ty("pair"),
+        vector(ElementType::Int, Sign::Signed, &[Range::new(1, 0)])
+    );
+    assert_eq!(ty("i").bit_width(), Some(32));
+    assert_eq!(ty("l").bit_width(), Some(64));
+    assert_eq!(ty("t").to_string(), "time");
+    assert_eq!(ty("u").to_string(), "int unsigned");
+    assert_eq!(ty("pair").to_string(), "int [1:0]");
+    assert_eq!(typed_sv(&scope, "k + v"), DataType::logic());
+    assert_eq!(
+        typed_sv(&scope, "b + s"),
+        DataType::vector(16, Sign::Signed)
+    );
+    assert_eq!(
+        typed_sv(&scope, "u + i"),
+        DataType::vector(32, Sign::Unsigned)
+    );
+}
+
+/// A two-state type holds only `0` and `1`: an `x` or a `z` assigned to it
+/// becomes `0` (§6.3.2).
+#[test]
+fn two_state_types_turn_x_and_z_into_zero() {
+    let scope = scope_of_sv(
+        "localparam int I = 'x; localparam byte B = 8'b00001x01; localparam bit [3:0] K = 4'b1z01; \
+         localparam logic [3:0] L = 4'b1x01; localparam integer N = 'x;",
+    );
+    assert_eq!(eval_sv(&scope, "I").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "B").to_string(), "8'b00001001");
+    assert_eq!(eval_sv(&scope, "K").to_string(), "4'b1001");
+    assert_eq!(eval_sv(&scope, "L").to_string(), "4'b1x01");
+    assert!(eval_sv(&scope, "N").is_unknown());
+    assert_eq!(
+        eval_sv(&scope, "int'(8'b1x01)").to_string(),
+        "32'b00000000000000000000000000001001"
+    );
+    assert_eq!(eval_sv(&scope, "8'(8'b1x01)").to_string(), "8'b00001x01");
+}
+
+// ---- unbased literals (§5.7.1; Table 11-21) --------------------------------------
+
+/// `'0`, `'1`, `'x` and `'z` are one bit by themselves, and fill the whole
+/// width of their context when they have one.
+#[test]
+fn unbased_unsized_literals_fill_the_context() {
+    let scope = scope_of_sv("localparam [3:0] a = 4'h3;");
+    assert_eq!(typed_sv(&scope, "'1"), DataType::bit());
+    assert_eq!(typed_sv(&scope, "'x"), DataType::bit());
+    assert_eq!(eval_sv(&scope, "'1").to_string(), "1'b1");
+    assert_eq!(eval_sv(&scope, "'x").to_string(), "1'bx");
+    assert_eq!(eval_sv(&scope, "'z").to_string(), "1'bz");
+    assert_eq!(eval_sv(&scope, "{8{'1}}").to_string(), "8'b11111111");
+    assert_eq!(eval_sv(&scope, "{3{'0}}").to_string(), "3'b000");
+    assert!(eval_sv(&scope, "{4{'x}}").is_unknown());
+    assert_eq!(eval_sv(&scope, "a & '1").to_string(), "4'b0011");
+    assert_eq!(eval_sv(&scope, "a | '0").to_string(), "4'b0011");
+    assert!(eval_sv(&scope, "a & 'x").is_unknown());
+    assert_eq!(
+        eval_in_sv(&scope, "'1", "logic [15:0] x").to_string(),
+        "16'b1111111111111111"
+    );
+    assert_eq!(
+        eval_in_sv(&scope, "'0", "reg [15:0] x").to_string(),
+        "16'b0000000000000000"
+    );
+    assert_eq!(eval_sv(&scope, "$bits('1)").to_i128(), Some(1));
+    assert_eq!(
+        typed_sv(&scope, "8'h03 & '1"),
+        DataType::vector(8, Sign::Unsigned)
+    );
+    assert_eq!(
+        eval_sv(&scope, "32'('1)").to_string(),
+        "32'b11111111111111111111111111111111"
+    );
+    assert_eq!(eval_sv(&scope, "'1 + 8'h01").to_u128(), Some(0));
+}
+
+// ---- time literals (§5.8) ---------------------------------------------------------
+
+/// A time literal is 64 bits and unsigned, and is as many precision units of
+/// the scope's scale of time as the literal is.
+#[test]
+fn time_literals_are_64_bits_in_the_precision_of_the_scope() {
+    let scope = scope_of_sv(
+        "timeunit 1ns; timeprecision 1ps; localparam time T = 10ns; localparam time F = 2.5ps;",
+    );
+    assert_eq!(typed_sv(&scope, "10ns"), DataType::time());
+    assert_eq!(eval_sv(&scope, "T").to_u128(), Some(10_000));
+    assert_eq!(eval_sv(&scope, "F").to_u128(), Some(3));
+    assert_eq!(eval_sv(&scope, "10ns + 2.5ps").to_u128(), Some(10_003));
+    assert_eq!(eval_sv(&scope, "1ps + 1ns").to_u128(), Some(1_001));
+    assert_eq!(eval_sv(&scope, "$bits(10ns)").to_i128(), Some(64));
+    assert!(scope.get("T").unwrap().ty() == Some(&DataType::time()));
+    let scope =
+        scope_of_sv("timeunit 10ns / 1ns; localparam time U = 10ns; localparam time H = 15ns;");
+    assert_eq!(eval_sv(&scope, "U").to_u128(), Some(10));
+    assert_eq!(eval_sv(&scope, "H").to_u128(), Some(15));
+    let scope = scope_of_sv("timeunit 1us;");
+    assert_eq!(eval_sv(&scope, "250ns").to_u128(), Some(0));
+    assert_eq!(eval_sv(&scope, "500ns").to_u128(), Some(1));
+    let scope = scope_of_sv("timeprecision 1ps; localparam time P = 1ns;");
+    assert_eq!(eval_sv(&scope, "P").to_u128(), Some(1_000));
+}
+
+// ---- casts (§6.24; Table 11-21) ---------------------------------------------------
+
+/// A cast converts the self-determined value to the type it names: a size is
+/// a vector of that many bits, a signing keeps the width, and `const'` is
+/// the operand's own type.
+#[test]
+fn casts_convert_to_the_cast_type() {
+    let scope = scope_of_sv(
+        "typedef logic [7:0] byte_t; localparam real R = 3.7; localparam [7:0] V = 8'hA5; \
+         localparam signed [7:0] S = -8'sd1; localparam int I = -1;",
+    );
+    assert_eq!(typed_sv(&scope, "int'(R)"), DataType::int());
+    assert_eq!(eval_sv(&scope, "int'(R)").to_i128(), Some(4));
+    assert_eq!(
+        typed_sv(&scope, "4'(V)"),
+        DataType::vector(4, Sign::Unsigned)
+    );
+    assert_eq!(eval_sv(&scope, "4'(V)").to_string(), "4'b0101");
+    assert_eq!(
+        typed_sv(&scope, "signed'(8'h80)"),
+        DataType::vector(8, Sign::Signed)
+    );
+    assert_eq!(eval_sv(&scope, "signed'(8'h80)").to_i128(), Some(-128));
+    assert_eq!(
+        typed_sv(&scope, "unsigned'(S)"),
+        DataType::vector(8, Sign::Unsigned)
+    );
+    assert_eq!(eval_sv(&scope, "unsigned'(S)").to_u128(), Some(255));
+    assert_eq!(eval_sv(&scope, "byte'(300)").to_i128(), Some(44));
+    assert_eq!(
+        eval_sv(&scope, "20'('hA5)").to_string(),
+        "20'b00000000000010100101"
+    );
+    assert_eq!(
+        typed_sv(&scope, "byte_t'(1)"),
+        DataType::vector(8, Sign::Unsigned)
+    );
+    assert_eq!(eval_sv(&scope, "byte_t'(I)").to_string(), "8'b11111111");
+    assert_eq!(typed_sv(&scope, "const'(R)"), DataType::real());
+    assert_eq!(eval_sv(&scope, "const'(R)"), real_value(3.7));
+    assert_eq!(
+        typed_sv(&scope, "const'(V)"),
+        DataType::vector(8, Sign::Unsigned)
+    );
+    assert_eq!(eval_sv(&scope, "int'(I + 0.5)").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "int'(-1.5)").to_i128(), Some(-2));
+    assert_eq!(eval_sv(&scope, "shortint'(I)").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "shortint'(70000)").to_i128(), Some(4464));
+}
+
+fn real_value(real: f64) -> iapyx::typing::Value {
+    iapyx::typing::Value::Real(real)
+}
+
+// ---- packed structs and unions (§7.2, §7.3) ---------------------------------------
+
+/// A packed struct is one vector as wide as the sum of its members; a member
+/// select has the member's type; `packed signed` makes the whole signed.
+#[test]
+fn packed_structs_sum_their_members() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t; \
+         typedef struct packed signed { logic [3:0] a; logic [3:0] b; } spair_t; \
+         typedef struct packed { pair_t p; logic [1:0] tail; } outer_t; \
+         localparam pair_t P = 8'hF5; localparam spair_t SP = 8'hF5; localparam outer_t O = 10'h3AB;",
+    );
+    let pair = DataType::Struct(StructType {
+        packed: true,
+        union: false,
+        sign: Sign::Unsigned,
+        members: vec![
+            Member {
+                name: "hi".to_owned(),
+                ty: DataType::vector(4, Sign::Unsigned),
+                offset: 4,
+            },
+            Member {
+                name: "lo".to_owned(),
+                ty: DataType::vector(4, Sign::Unsigned),
+                offset: 0,
+            },
+        ],
+    });
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(scope.get("pair_t"), Some(&Binding::Type(pair.clone())));
+    assert_eq!(ty("P"), pair.clone());
+    assert_eq!(ty("P").bit_width(), Some(8));
+    assert!(ty("P").is_integral());
+    assert_eq!(
+        ty("P").to_string(),
+        "struct packed { logic [3:0] hi, logic [3:0] lo }"
+    );
+    assert_eq!(typed_sv(&scope, "$bits(P)"), DataType::int());
+    assert_eq!(eval_sv(&scope, "$bits(P)").to_i128(), Some(8));
+    assert_eq!(
+        typed_sv(&scope, "P.hi"),
+        DataType::vector(4, Sign::Unsigned)
+    );
+    assert_eq!(eval_sv(&scope, "P.hi").to_u128(), Some(0xF));
+    assert_eq!(eval_sv(&scope, "P.lo").to_u128(), Some(5));
+    assert_eq!(eval_sv(&scope, "O.p.lo").to_u128(), Some(0xA));
+    assert_eq!(eval_sv(&scope, "O.tail").to_u128(), Some(3));
+    assert_eq!(eval_sv(&scope, "O.p").to_string(), "8'b11101010");
+    assert_eq!(eval_sv(&scope, "$bits(O)").to_i128(), Some(10));
+    assert_eq!(ty("SP").sign(), Some(Sign::Signed));
+    assert_eq!(eval_sv(&scope, "SP < 0"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "P < 0"), bit_value(false));
+    assert_eq!(
+        typed_sv(&scope, "P + 1"),
+        DataType::vector(32, Sign::Unsigned)
+    );
+    assert_eq!(
+        eval_sv(&scope, "P + 1").to_string(),
+        "32'b00000000000000000000000011110110"
+    );
+    assert_eq!(eval_sv(&scope, "P + 4'd1").to_string(), "8'b11110110");
+    assert_eq!(eval_sv(&scope, "SP >>> 4").to_string(), "8'b11111111");
+    assert_eq!(eval_sv(&scope, "P == 8'hF5"), bit_value(true));
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "P.middle", &mut diagnostics),
+        DataType::Error
+    );
+    assert!(
+        diagnostics.messages()[0].contains("no member `middle`"),
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
+fn bit_value(value: bool) -> iapyx::typing::Value {
+    iapyx::typing::Value::bit(value)
+}
+
+/// A packed union is one vector as wide as its widest member, and every
+/// member starts at bit 0.
+#[test]
+fn packed_unions_take_their_widest_member() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t; \
+         typedef union packed { logic [7:0] whole; pair_t parts; logic [1:0] low; } pu_t; \
+         localparam pu_t U = 8'hAB;",
+    );
+    let ty = scope.get("U").unwrap().ty().unwrap();
+    assert_eq!(ty.bit_width(), Some(8));
+    assert_eq!(eval_sv(&scope, "$bits(U)").to_i128(), Some(8));
+    assert_eq!(eval_sv(&scope, "U.whole").to_string(), "8'b10101011");
+    assert_eq!(eval_sv(&scope, "U.parts.hi").to_u128(), Some(0xA));
+    assert_eq!(eval_sv(&scope, "U.parts.lo").to_u128(), Some(0xB));
+    assert_eq!(eval_sv(&scope, "U.low").to_u128(), Some(3));
+    assert_eq!(
+        typed_sv(&scope, "U.low"),
+        DataType::vector(2, Sign::Unsigned)
+    );
+}
+
+/// A struct or union that is not packed is an aggregate: it has no bits, and
+/// its members keep their own types.
+#[test]
+fn unpacked_structs_are_aggregates() {
+    let scope = scope_of_sv("typedef struct { int a; logic [7:0] b; } two_t; two_t t;");
+    let ty = scope.get("t").unwrap().ty().unwrap();
+    assert_eq!(ty.bit_width(), None);
+    assert!(!ty.is_integral());
+    assert_eq!(
+        ty.member("b"),
+        Some(&Member {
+            name: "b".to_owned(),
+            ty: DataType::vector(8, Sign::Unsigned),
+            offset: 0
+        })
+    );
+    assert_eq!(ty.to_string(), "struct { int a, logic [7:0] b }");
+    assert_eq!(typed_sv(&scope, "$bits(t)"), DataType::int());
+    assert_eq!(eval_sv(&scope, "$bits(t)").to_i128(), Some(40));
+}
+
+// ---- enums (§6.19) ---------------------------------------------------------------
+
+/// An enum has its base type, `int` when none is written; the first name is
+/// 0 and each name without a value is one more than the one before; a name
+/// is a constant of the enum's type.
+#[test]
+fn enums_take_their_base_type_and_number_their_names() {
+    let scope = scope_of_sv(
+        "typedef enum logic [2:0] { A = 3'd0, B, C = 5, D } state_t; \
+         typedef enum { X, Y, Z } plain_t; localparam state_t S = C;",
+    );
+    let state = DataType::Enum(EnumType {
+        base: Box::new(DataType::vector(3, Sign::Unsigned)),
+        names: vec![
+            EnumName {
+                name: "A".to_owned(),
+                value: Some(0),
+            },
+            EnumName {
+                name: "B".to_owned(),
+                value: Some(1),
+            },
+            EnumName {
+                name: "C".to_owned(),
+                value: Some(5),
+            },
+            EnumName {
+                name: "D".to_owned(),
+                value: Some(6),
+            },
+        ],
+    });
+    assert_eq!(scope.get("state_t"), Some(&Binding::Type(state.clone())));
+    assert_eq!(scope.get("S").unwrap().ty(), Some(&state));
+    assert_eq!(state.to_string(), "enum logic [2:0] { A, B, C, D }");
+    assert_eq!(typed_sv(&scope, "A"), state);
+    assert_eq!(eval_sv(&scope, "A").to_u128(), Some(0));
+    assert_eq!(eval_sv(&scope, "B").to_u128(), Some(1));
+    assert_eq!(eval_sv(&scope, "C").to_u128(), Some(5));
+    assert_eq!(eval_sv(&scope, "D").to_u128(), Some(6));
+    assert_eq!(eval_sv(&scope, "state_t::D").to_u128(), Some(6));
+    assert_eq!(eval_sv(&scope, "S").to_u128(), Some(5));
+    assert_eq!(eval_sv(&scope, "$bits(A)").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "$bits(X)").to_i128(), Some(32));
+    assert_eq!(
+        scope.get("plain_t"),
+        Some(&Binding::Type(DataType::Enum(EnumType {
+            base: Box::new(DataType::int()),
+            names: vec![
+                EnumName {
+                    name: "X".to_owned(),
+                    value: Some(0)
+                },
+                EnumName {
+                    name: "Y".to_owned(),
+                    value: Some(1)
+                },
+                EnumName {
+                    name: "Z".to_owned(),
+                    value: Some(2)
+                },
+            ],
+        })))
+    );
+    assert_eq!(typed_sv(&scope, "X").sign(), Some(Sign::Signed));
+    assert_eq!(eval_sv(&scope, "Z").to_i128(), Some(2));
+    assert_eq!(
+        typed_sv(&scope, "A + B"),
+        DataType::vector(3, Sign::Unsigned)
+    );
+    assert_eq!(
+        typed_sv(&scope, "X + Y"),
+        DataType::vector(32, Sign::Signed)
+    );
+    assert_eq!(eval_sv(&scope, "A + B").to_u128(), Some(1));
+    assert_eq!(eval_sv(&scope, "state_t'(7)").to_string(), "3'b111");
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "state_t::Q", &mut diagnostics),
+        DataType::Error
+    );
+    assert!(
+        diagnostics.messages()[0].contains("`Q` is not a name of the enum"),
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
+// ---- typedefs (§6.18) -------------------------------------------------------------
+
+/// A typedef's name is its type; the dimensions after the name are the
+/// type's unpacked dimensions.
+#[test]
+fn typedefs_resolve_through_the_scope() {
+    let scope = scope_of_sv(
+        "typedef logic [7:0] byte_t; typedef int int_t; typedef logic [1:0][3:0] nibbles_t; \
+         typedef int int_array_t [0:3]; typedef byte_t byte_matrix_t [3][3]; \
+         localparam byte_t B = 9; localparam nibbles_t N = 8'h5A; int_array_t arr; byte_matrix_t m; \
+         typedef enum { E0, E1 } e_t; e_t e;",
+    );
+    assert_eq!(
+        scope.get("byte_t"),
+        Some(&Binding::Type(DataType::vector(8, Sign::Unsigned)))
+    );
+    assert_eq!(typed_sv(&scope, "B"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(eval_sv(&scope, "B").to_u128(), Some(9));
+    assert_eq!(typed_sv(&scope, "N").bit_width(), Some(8));
+    assert_eq!(eval_sv(&scope, "$size(N)").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "$size(N, 2)").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "$left(N)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "$right(N)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "$left(N, 2)").to_i128(), Some(3));
+    assert_eq!(scope.get("int_t"), Some(&Binding::Type(DataType::int())));
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(
+        ty("arr"),
+        DataType::Array(ArrayType {
+            element: Box::new(DataType::int()),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 3))],
+        })
+    );
+    assert_eq!(
+        ty("m"),
+        DataType::Array(ArrayType {
+            element: Box::new(DataType::vector(8, Sign::Unsigned)),
+            dims: vec![
+                ArrayDimension::Fixed(Range::new(0, 2)),
+                ArrayDimension::Fixed(Range::new(0, 2)),
+            ],
+        })
+    );
+    assert_eq!(ty("m").to_string(), "logic [7:0] $ [0:2] [0:2]");
+    assert_eq!(eval_sv(&scope, "$dimensions(m)").to_i128(), Some(3));
+    assert_eq!(
+        eval_sv(&scope, "$unpacked_dimensions(m)").to_i128(),
+        Some(2)
+    );
+    assert_eq!(eval_sv(&scope, "$size(m)").to_i128(), Some(3));
+    assert!(ty("e").is_integral());
+}
+
+// ---- unpacked arrays (§7.4, §7.5, §7.8, §7.10; §7.6) -------------------------------
+
+/// An unpacked array keeps its element type and its dimensions: fixed,
+/// dynamic, a queue and an associative one.
+#[test]
+fn unpacked_arrays_keep_their_element_and_dimensions() {
+    let scope = scope_of_sv(
+        "int a [0:3]; int b [4]; int c [2][3]; logic [7:0] d [0:2]; int dyn []; int q [$]; \
+         int qb [$:7]; int assoc [int]; int any [*]; logic [3:0][7:0] pk; int scalar;",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(ty("a").to_string(), "int $ [0:3]");
+    assert_eq!(ty("b").to_string(), "int $ [0:3]");
+    assert_eq!(ty("c").to_string(), "int $ [0:1] [0:2]");
+    assert_eq!(ty("d").to_string(), "logic [7:0] $ [0:2]");
+    assert_eq!(ty("dyn").to_string(), "int $ []");
+    assert_eq!(ty("q").to_string(), "int $ [$]");
+    assert_eq!(ty("qb").to_string(), "int $ [$:7]");
+    assert_eq!(ty("assoc").to_string(), "int $ [int]");
+    assert_eq!(ty("any").to_string(), "int $ [*]");
+    assert_eq!(ty("pk").to_string(), "logic [3:0] [7:0]");
+    assert_eq!(ty("pk").bit_width(), Some(32));
+    assert!(!ty("a").is_integral());
+    assert_eq!(
+        ty("a").array().map(|array| array.element_count()),
+        Some(Some(4))
+    );
+    assert_eq!(
+        ty("c").array().map(|array| array.element_count()),
+        Some(Some(6))
+    );
+    assert_eq!(
+        ty("q").array().map(|array| array.element_count()),
+        Some(None)
+    );
+    assert_eq!(
+        ty("c").array().unwrap().element_type(),
+        DataType::Array(ArrayType {
+            element: Box::new(DataType::int()),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 2))],
+        })
+    );
+}
+
+/// `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`
+/// and `$unpacked_dimensions` read a dimension of a type; dimension 1 is the
+/// outermost, and a type with no dimension is one element (§7.6).
+#[test]
+fn array_query_functions_read_the_dimensions() {
+    let scope = scope_of_sv(
+        "int a [0:3]; int c [2:3][7:0]; logic [3:0][7:0] p [0:1]; int s; int q [$]; int d [];",
+    );
+    assert_eq!(typed_sv(&scope, "$size(a)"), DataType::int());
+    for (expression, expected) in [
+        ("$size(a)", 4),
+        ("$left(a)", 0),
+        ("$right(a)", 3),
+        ("$high(a)", 3),
+        ("$low(a)", 0),
+        ("$increment(a)", 1),
+        ("$dimensions(a)", 1),
+        ("$unpacked_dimensions(a)", 1),
+        ("$size(c)", 2),
+        ("$left(c)", 2),
+        ("$right(c)", 3),
+        ("$high(c)", 3),
+        ("$low(c)", 2),
+        ("$increment(c)", 1),
+        ("$size(c, 2)", 8),
+        ("$left(c, 2)", 7),
+        ("$right(c, 2)", 0),
+        ("$high(c, 2)", 7),
+        ("$low(c, 2)", 0),
+        ("$increment(c, 2)", -1),
+        ("$size(p)", 2),
+        ("$size(p, 2)", 4),
+        ("$size(p, 3)", 8),
+        ("$left(p, 2)", 3),
+        ("$left(p, 3)", 7),
+        ("$dimensions(p)", 3),
+        ("$unpacked_dimensions(p)", 1),
+        ("$size(s)", 1),
+        ("$left(s)", 0),
+        ("$right(s)", 0),
+        ("$high(s)", 0),
+        ("$low(s)", 0),
+        ("$increment(s)", 0),
+        ("$dimensions(s)", 0),
+        ("$left(q)", 0),
+        ("$right(q)", -1),
+        ("$increment(d)", 1),
+        ("$size(8'hFF)", 8),
+        ("$size(8'hFF, 1)", 8),
+        ("$left(8'hFF)", 7),
+        ("$right(8'hFF)", 0),
+        ("$bits(a)", 128),
+        ("$bits(c)", 512),
+        ("$bits(p)", 64),
+        ("$bits(\"abc\")", 24),
+        ("$bits(s)", 32),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    for expression in ["$size(q)", "$size(d)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.messages()[0].contains("not constant"),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    for expression in ["$size(a, 2)", "$size(a, 0)", "$size(s, 2)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(!diagnostics.messages().is_empty(), "{expression}");
+    }
+}
+
+/// The bits of an integral value: `$countones`, `$onehot`, `$onehot0` and
+/// `$isunknown` (IEEE 1800-2017 clause 20).
+#[test]
+fn bit_query_functions() {
+    let scope = scope_of_sv("");
+    assert_eq!(typed_sv(&scope, "$countones(4'hF)"), DataType::int());
+    assert_eq!(
+        typed_sv(&scope, "$onehot(4'h1)"),
+        DataType::vector(1, Sign::Unsigned)
+    );
+    for (expression, expected) in [
+        ("$countones(4'b1011)", 3),
+        ("$countones(16'h0000)", 0),
+        ("$countones(16'hFFFF)", 16),
+        ("$countones(4'b1x01)", -1),
+    ] {
+        let value = eval_sv(&scope, expression);
+        if expected < 0 {
+            assert!(value.is_unknown(), "{expression}");
+        } else {
+            assert_eq!(value.to_i128(), Some(expected), "{expression}");
+        }
+    }
+    assert_eq!(eval_sv(&scope, "$onehot(4'b0010)"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "$onehot(4'b0011)"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "$onehot(4'b0000)"), bit_value(false));
+    assert!(eval_sv(&scope, "$onehot(4'b0x10)").is_unknown());
+    assert!(eval_sv(&scope, "$onehot(4'b0x00)").is_unknown());
+    assert_eq!(eval_sv(&scope, "$onehot0(4'b0010)"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "$onehot0(4'b0000)"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "$onehot0(4'b0011)"), bit_value(false));
+    assert!(eval_sv(&scope, "$onehot0(4'bxx00)").is_unknown());
+    assert_eq!(eval_sv(&scope, "$isunknown(4'b1011)"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "$isunknown(4'b10x1)"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "$isunknown(4'b1z01)"), bit_value(true));
+}
+
+// ---- operators of IEEE 1800 (§11.4) -----------------------------------------------
+
+/// The logical implication `->` and the equivalence `<->` give one bit from
+/// the truth of self-determined operands (§11.4.7).
+#[test]
+fn implication_and_equivalence() {
+    let scope = scope_of_sv(
+        "localparam [3:0] a = 4'd0; localparam [3:0] b = 4'd3; localparam [3:0] u = 4'b00x0;",
+    );
+    assert_eq!(
+        typed_sv(&scope, "a -> b"),
+        DataType::vector(1, Sign::Unsigned)
+    );
+    assert_eq!(
+        typed_sv(&scope, "a <-> b"),
+        DataType::vector(1, Sign::Unsigned)
+    );
+    assert_eq!(eval_sv(&scope, "a -> b"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "b -> a"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "b -> b"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "a <-> a"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "a <-> b"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "b <-> b"), bit_value(true));
+    assert!(eval_sv(&scope, "u -> a").is_unknown());
+    assert_eq!(eval_sv(&scope, "u -> b"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "a -> u"), bit_value(true));
+    assert!(eval_sv(&scope, "u <-> a").is_unknown());
+}
+
+/// The wildcard equality `==?` and `!=?`: a `z` or `?` bit of the right
+/// operand matches any bit of the left (§11.4.4).
+#[test]
+fn wildcard_equality() {
+    let scope = scope_of_sv("localparam [7:0] v = 8'b1x01_0001;");
+    assert_eq!(
+        typed_sv(&scope, "v ==? 8'h11"),
+        DataType::vector(1, Sign::Unsigned)
+    );
+    assert_eq!(eval_sv(&scope, "8'b1x01 ==? 8'b1?01"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "8'b1001 ==? 8'b1?01"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "8'b0001 ==? 8'b1?01"), bit_value(false));
+    assert!(eval_sv(&scope, "8'b1x01 ==? 8'b1001").is_unknown());
+    assert!(eval_sv(&scope, "8'b1001 ==? 8'b10x1").is_unknown());
+    assert_eq!(eval_sv(&scope, "8'b1x01 ==? 8'b1x01"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "8'b1x01 !=? 8'b1?01"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "8'b0001 !=? 8'b1?01"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "v ==? 8'h1?"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "8'b0001_0001 ==? 8'h1?"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "v ==? 8'h11"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "8'hA1 ==? 8'hA1"), bit_value(true));
+}
+
+/// `inside` gives one bit: the operand against every value, with `z` and `?`
+/// wildcards, and every range of its list (§11.4.13).
+#[test]
+fn inside() {
+    let scope = scope_of_sv("localparam [3:0] a = 4'd3; localparam [3:0] u = 4'b1x00;");
+    assert_eq!(
+        typed_sv(&scope, "a inside {1}"),
+        DataType::vector(1, Sign::Unsigned)
+    );
+    assert_eq!(eval_sv(&scope, "a inside {1, 2, 4'd3}"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "a inside {1, 2}"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "a inside {[2:5]}"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "a inside {[4:5]}"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "a inside {[0:3], [7:9]}"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "4'd9 inside {[0:8]}"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "4'hx inside {4'hx}"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "4'b1x00 inside {4'b1?00}"), bit_value(true));
+    assert!(eval_sv(&scope, "u inside {[1:2]}").is_unknown());
+    assert_eq!(eval_sv(&scope, "u inside {4'b0100}"), bit_value(false));
+}
+
+/// A streaming concatenation reverses the order of its slices for `<<` and
+/// keeps it for `>>`; every operand is self-determined (§11.4.14).
+#[test]
+fn streaming_concatenation() {
+    let scope = scope_of_sv(
+        "localparam [15:0] h = 16'h1234; localparam [7:0] b = 8'h12; localparam [7:0] c = 8'h34;",
+    );
+    assert_eq!(
+        typed_sv(&scope, "{<<4{h}}"),
+        DataType::vector(16, Sign::Unsigned)
+    );
+    assert_eq!(
+        eval_sv(&scope, "{<<4{h}}").to_string(),
+        "16'b0100001100100001"
+    );
+    assert_eq!(
+        eval_sv(&scope, "{>>4{h}}").to_string(),
+        "16'b0001001000110100"
+    );
+    assert_eq!(
+        eval_sv(&scope, "{<<{h}}").to_string(),
+        "16'b0010110001001000"
+    );
+    assert_eq!(
+        eval_sv(&scope, "{>>{h}}").to_string(),
+        "16'b0001001000110100"
+    );
+    assert_eq!(
+        eval_sv(&scope, "{<<8{b, c}}").to_string(),
+        "16'b0011010000010010"
+    );
+    assert_eq!(
+        eval_sv(&scope, "{>>8{b, c}}").to_string(),
+        "16'b0001001000110100"
+    );
+    assert_eq!(
+        eval_sv(&scope, "{<<8{c, b}}").to_string(),
+        "16'b0001001000110100"
+    );
+    assert_eq!(eval_sv(&scope, "$bits({<<4{h}})").to_i128(), Some(16));
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "{<<8{b, 4'h3}}", &mut diagnostics),
+        DataType::Error
+    );
+    assert!(
+        diagnostics.messages()[0].contains("multiple of its slice size"),
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
+/// A `shortreal` is a real; an operation of two of them gives a `shortreal`,
+/// and with a `real` a `real` (§6.3.3).
+#[test]
+fn shortreals() {
+    let scope = scope_of_sv("localparam shortreal S = 0.5; localparam real R = 1.5;");
+    assert_eq!(typed_sv(&scope, "S"), DataType::shortreal());
+    assert_eq!(typed_sv(&scope, "S + S"), DataType::shortreal());
+    assert_eq!(typed_sv(&scope, "S + R"), DataType::real());
+    assert_eq!(typed_sv(&scope, "S * 2"), DataType::real());
+    assert_eq!(
+        typed_sv(&scope, "S < R"),
+        DataType::vector(1, Sign::Unsigned)
+    );
+    assert_eq!(typed_sv(&scope, "$itor(1) + S"), DataType::real());
+    assert_eq!(eval_sv(&scope, "S + S"), real_value(1.0));
+    assert_eq!(eval_sv(&scope, "R + S"), real_value(2.0));
+    assert_eq!(eval_sv(&scope, "shortreal'(R)"), real_value(1.5));
+}
+
+/// A string parameter keeps its string, and two strings compare with `==`
+/// and `!=` as strings (§6.16).
+#[test]
+fn string_parameters() {
+    let scope = scope_of_sv(
+        "localparam string S = \"hi\"; localparam string T = \"hi\"; localparam string U = \"ho\";",
+    );
+    assert_eq!(typed_sv(&scope, "S"), DataType::String);
+    assert_eq!(eval_sv(&scope, "S").as_str(), Some("hi"));
+    assert_eq!(eval_sv(&scope, "S == T"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "S == U"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "S != U"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "S == \"hi\""), bit_value(true));
+    assert_eq!(eval_sv(&scope, "S != \"hi\""), bit_value(false));
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "S < U", &mut diagnostics),
+        DataType::Error
+    );
+    assert!(
+        diagnostics.messages()[0].contains("compares with `==` or `!=`"),
+        "{:?}",
+        diagnostics.messages()
+    );
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "S + 1", &mut diagnostics),
+        DataType::Error
+    );
+    assert_eq!(eval_in_sv(&scope, "65", "string s").as_str(), Some("A"));
+}
+
+// ---- constant functions in IEEE 1800 (§13.4) ---------------------------------------
+
+/// A constant function of IEEE 1800 takes its ports in its header, with
+/// default values, declares variables with initial values, uses `for` with
+/// a declaration, `++`, `+=` and `return`.
+#[test]
+fn constant_functions_of_ieee_1800() {
+    let scope = scope_of_sv(
+        "function automatic int f(input int a, b = 5, output logic [7:0] o = 8'h00); \
+         int i = 0; \
+         for (int j = 0; j < 3; j++) i += j; \
+         i++; \
+         o = 8'hFF; \
+         return a + b + i; \
+         endfunction \
+         function real average(input real a, b); return (a + b) / 2; endfunction \
+         function void nothing(); endfunction \
+         function integer sum(input integer n); integer k, s = 0; \
+         begin for (k = 1; k <= n; k = k + 1) s = s + k; sum = s; end endfunction",
+    );
+    assert_eq!(typed_sv(&scope, "f(1)"), DataType::int());
+    assert_eq!(eval_sv(&scope, "f(1)").to_i128(), Some(10));
+    assert_eq!(eval_sv(&scope, "f(1, 2)").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "f(1, 2, 8'h12)").to_i128(), Some(7));
+    assert_eq!(typed_sv(&scope, "average(1.0, 2.0)"), DataType::real());
+    assert_eq!(eval_sv(&scope, "average(1.0, 2.0)"), real_value(1.5));
+    assert_eq!(eval_sv(&scope, "sum(4)").to_i128(), Some(10));
+    assert_eq!(typed_sv(&scope, "nothing()"), DataType::Void);
+    for (call, expected) in [
+        ("f()", "takes 1 to 3 arguments, not 0"),
+        ("f(1, 2, 3, 4)", "at most 3 arguments"),
+    ] {
+        let node = expr_sv(&scope, call);
+        let mut diagnostics = Diagnostics::new();
+        let value = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.evaluate(&node, None)
+        });
+        assert_eq!(value, None, "{call}");
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(expected)),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+// ---- what iapyx does not read yet --------------------------------------------------
+
+/// A construct iapyx does not read yet is reported as unsupported, with the
+/// range of the construct, and is listed apart from the errors of the
+/// language.
+#[test]
+fn unsupported_constructs_report_a_diagnostic_with_their_location() {
+    let cases: [(&str, &str); 5] = [
+        ("'{1, 2}", "an assignment pattern"),
+        ("new (3)", "`new`"),
+        ("tagged a 1", "a tagged union expression"),
+        ("a matches 1", "a `matches` expression"),
+        ("a++", "an increment or a decrement in an expression"),
+    ];
+    for (text, expected) in cases {
+        let scope = scope_of_sv("localparam [7:0] a = 1;");
+        let mut diagnostics = Diagnostics::new();
+        let node = expr_sv(&scope, text);
+        let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.type_of(&node)
+        });
+        let unsupported = diagnostics.unsupported_constructs();
+        assert_eq!(unsupported.len(), 1, "{text}: {:?}", diagnostics.messages());
+        assert!(
+            unsupported[0].message.contains(expected),
+            "{text}: {}",
+            unsupported[0].message
+        );
+        let range = unsupported[0].range;
+        assert!(!range.is_empty(), "{text}: an empty range");
+        assert!(
+            node.text_range().start <= range.start && range.end <= node.text_range().end,
+            "{text}: the range is outside the expression"
+        );
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{text}: an unsupported construct is not an error of the language"
+        );
+    }
+}
+
+/// A class type, a virtual class and a tagged union are not read yet either,
+/// and are reported where they are written, by line and column.
+#[test]
+fn unsupported_types_report_a_diagnostic_with_their_location() {
+    use iapyx_syntax::ast::AstNode;
+    use iapyx_syntax::{Language, SyntaxKind};
+    let source = "module m;\nclass C; int x; endclass\nC obj;\nvirtual C v;\ntypedef struct tagged { int a; } tg;\nendmodule\n";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in iapyx_syntax::ast::ModuleDecl::cast(
+        parse.syntax().child_node(SyntaxKind::MODULE_DECL).unwrap(),
+    )
+    .unwrap()
+    .items()
+    {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    let unsupported = diagnostics.unsupported_constructs();
+    assert_eq!(unsupported.len(), 3, "{:?}", diagnostics.messages());
+    let lines: Vec<(u32, &str)> = unsupported
+        .iter()
+        .map(|diagnostic| {
+            (
+                parse
+                    .line_index()
+                    .span(parse.source(), diagnostic.range.start)
+                    .line,
+                diagnostic.message.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(lines[0], (2, "a class declaration is not supported yet"));
+    assert_eq!(lines[1], (4, "a class type is not supported yet"));
+    assert!(lines[2].1.starts_with("a tagged union"), "{lines:?}");
+    assert_eq!(lines[2].0, 5);
+    assert_eq!(
+        parse
+            .line_index()
+            .span(parse.source(), unsupported[0].range.start)
+            .column,
+        1
+    );
+    assert!(diagnostics.errors().is_empty());
+    let rendered = diagnostics.render("m.sv", parse.source(), parse.line_index());
+    assert!(
+        rendered.starts_with("m.sv:2:1: error: a class declaration is not supported yet"),
+        "{rendered}"
+    );
+}

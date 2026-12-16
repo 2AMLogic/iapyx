@@ -25,8 +25,8 @@
 //! use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, Value};
 //! use iapyx_value::Sign;
 //!
-//! // The expression `8'hFF + 1`, read from a module.
-//! let tree = parse("module m; wire [8:0] w = 8'hFF + 1; endmodule");
+//! // The expression `8'hFF + 8'd1`, read from a module.
+//! let tree = parse("module m; wire [8:0] w = 8'hFF + 8'd1; endmodule");
 //! let expression = tree
 //!     .syntax()
 //!     .descendants()
@@ -35,7 +35,12 @@
 //! let scope = MapScope::new();
 //! let mut diagnostics = Diagnostics::new();
 //! let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
-//! assert_eq!(evaluator.type_of(&expression), DataType::vector(8, Sign::Unsigned));
+//! // Eight bits by itself: the wider operand is eight bits (Table 5-22).
+//! assert_eq!(
+//!     evaluator.type_of(&expression),
+//!     DataType::vector(8, Sign::Unsigned)
+//! );
+//! // Evaluated in the nine bits of its target, and taken as nine bits.
 //! let wide = DataType::vector(9, Sign::Unsigned);
 //! assert_eq!(
 //!     evaluator.evaluate(&expression, Some(&wide)),

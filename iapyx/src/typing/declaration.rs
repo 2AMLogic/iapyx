@@ -15,6 +15,7 @@ use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{checked_width, Context, Evaluator};
 use crate::typing::expr::Index;
 use crate::typing::scope::{Binding, MapScope, Resolver};
+use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 use iapyx_value::Vec4;
 
@@ -64,6 +65,8 @@ fn is_declaration_keyword(kind: SyntaxKind) -> bool {
             | SyntaxKind::KW_typedef
             | SyntaxKind::KW_type
             | SyntaxKind::KW_local
+            | SyntaxKind::KW_automatic
+            | SyntaxKind::KW_static
     )
 }
 
@@ -426,7 +429,7 @@ impl Evaluator<'_> {
                         None
                     }
                 },
-                None => Some(i32::MAX as i128),
+                None => None,
             };
             return Some(ArrayDimension::Queue { bound });
         }
@@ -497,11 +500,10 @@ impl Evaluator<'_> {
             .filter(|kind| !kind.is_trivia())
             .collect();
         let packed = keywords.contains(&SyntaxKind::KW_packed);
-        let sign = if keywords.contains(&SyntaxKind::KW_signed) {
-            Sign::Signed
-        } else {
-            Sign::Unsigned
-        };
+        let signed = node.descendants().any(|child| {
+            child.kind() == SyntaxKind::SIGNING && child.first_token_text() == Some("signed")
+        }) || keywords.contains(&SyntaxKind::KW_signed);
+        let sign = if signed { Sign::Signed } else { Sign::Unsigned };
         if keywords.contains(&SyntaxKind::KW_tagged) {
             return self.unsupported(node.text_range(), "a tagged union").ty;
         }
@@ -538,12 +540,24 @@ impl Evaluator<'_> {
                     continue;
                 };
                 let item_type = self.with_dimensions(&member_type, &item);
+                // The first member is the most significant: its offset is the
+                // width of every member after it (§7.2.1).
                 members.push(Member {
                     name: text,
                     ty: item_type,
-                    offset: if union { 0 } else { offset },
+                    offset: if packed && !union { offset } else { 0 },
                 });
                 offset = offset.saturating_add(width);
+            }
+        }
+        if packed && !union {
+            // Offsets were counted from the first member; they count from
+            // bit 0, which the last member holds.
+            let total = offset;
+            let mut after = total;
+            for member in &mut members {
+                after -= member.ty.bit_width().unwrap_or(0);
+                member.offset = after;
             }
         }
         DataType::Struct(StructType {
@@ -717,6 +731,13 @@ impl MapScope {
     /// their types. The items of a scope are added in order, as a parameter
     /// may use the ones before it.
     pub fn add_item(&mut self, item: &ast::Item, diags: &mut Diagnostics) {
+        if let ast::Item::Timeunit(declaration) = item {
+            let current = self.declared_time_scale().unwrap_or(TimeScale::DEFAULT);
+            if let Some(scale) = current.after(declaration) {
+                self.set_time_scale(scale);
+            }
+            return;
+        }
         for (name, binding) in bindings_of(self, item, diags) {
             self.insert(&name, binding);
         }
@@ -765,6 +786,19 @@ fn bindings_of(
                 bindings.push((name.to_owned(), Binding::Function(function.clone())));
             }
         }
+        ast::Item::Class(class) => {
+            // A class is not read yet; its name still names its type, so a
+            // declaration of it does not also report an unknown name.
+            evaluator
+                .diags
+                .unsupported(class.syntax().text_range(), "a class declaration");
+            if let Some(name) = class.name() {
+                bindings.push((
+                    name.to_owned(),
+                    Binding::Type(DataType::Named(vec![name.to_owned()])),
+                ));
+            }
+        }
         ast::Item::Genvar(node) | ast::Item::Event(node) => {
             let ty = if matches!(item, ast::Item::Genvar(_)) {
                 DataType::integer()
@@ -783,10 +817,6 @@ fn bindings_of(
                 .unwrap_or(DataType::logic());
             for item in decl.names() {
                 if ty == DataType::Error {
-                    evaluator.diags.error(
-                        item.syntax().text_range(),
-                        "the declaration's type could not be read",
-                    );
                     continue;
                 }
                 let item_type = evaluator.with_dimensions(&ty, &item);

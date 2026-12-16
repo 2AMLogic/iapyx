@@ -139,6 +139,12 @@ fn level(measure: Measure) -> i32 {
     measure.unit.exponent() + magnitude
 }
 
+/// `1`, `1.0`, `10` or `100` of a unit: the value of a `timeunit` or a
+/// `timeprecision` declaration.
+pub fn measure(text: &str) -> Option<Measure> {
+    parse_measure(text.trim())
+}
+
 /// `1`, `1.0`, `10` or `100` of a unit.
 fn parse_measure(text: &str) -> Option<Measure> {
     let digits: String = text
@@ -154,6 +160,28 @@ fn parse_measure(text: &str) -> Option<Measure> {
         _ => return None,
     };
     Some(Measure { magnitude, unit })
+}
+
+impl TimeScale {
+    /// The scale after a `timeunit` or `timeprecision` declaration of the
+    /// scope: the declaration changes its own part and leaves the other
+    /// (IEEE 1800-2017 §3.14.2).
+    pub fn after(&self, declaration: &iapyx_syntax::ast::TimeunitDecl) -> Option<Self> {
+        let mut scale = *self;
+        match declaration.keyword() {
+            Some("timeunit") => {
+                scale.unit = measure(declaration.unit()?)?;
+                // A timeunit without a precision sets both (§3.14.2).
+                scale.precision = declaration
+                    .precision()
+                    .and_then(measure)
+                    .unwrap_or(scale.unit);
+            }
+            Some("timeprecision") => scale.precision = measure(declaration.unit()?)?,
+            _ => return None,
+        }
+        (level(scale.precision) <= level(scale.unit)).then_some(scale)
+    }
 }
 
 impl fmt::Display for TimeScale {

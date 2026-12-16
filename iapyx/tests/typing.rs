@@ -334,7 +334,7 @@ fn a_power_is_as_wide_as_its_base() {
         Value::int(1 << 15, 32, Sign::Unsigned)
     );
     assert_eq!(eval(&scope, "2 ** -1"), Value::int(0, 32, Sign::Signed));
-    assert_eq!(eval(&scope, "0 ** -1").is_unknown(), true);
+    assert!(eval(&scope, "0 ** -1").is_unknown());
     assert_eq!(eval(&scope, "2 ** 0"), Value::int(1, 32, Sign::Signed));
     assert_eq!(eval(&scope, "(-2) ** 3").to_i128(), Some(-8));
     assert_eq!(eval(&scope, "(-8'sd2) ** 4'sd3").to_string(), "8'b11111000");
@@ -366,7 +366,7 @@ fn a_shift_is_as_wide_as_its_left_operand() {
     assert_eq!(eval(&scope, "a << 2"), Value::int(4, 4, Sign::Unsigned));
     assert_eq!(eval(&scope, "a << 4"), Value::int(0, 4, Sign::Unsigned));
     assert_eq!(eval(&scope, "a >> 40"), Value::int(0, 4, Sign::Unsigned));
-    assert_eq!(eval(&scope, "a << 4'hx").is_unknown(), true);
+    assert!(eval(&scope, "a << 4'hx").is_unknown());
     assert_eq!(eval(&scope, "(-8) >>> 200").to_i128(), Some(-1));
 }
 
@@ -395,12 +395,12 @@ fn comparisons_are_one_bit_outside_the_context() {
     assert_eq!(eval(&scope, "8'shFF < 8'sd1"), Value::bit(true));
     assert_eq!(eval(&scope, "8'shFF < 8'd1"), Value::bit(false));
     assert_eq!(eval(&scope, "8'hFF < 8'd1"), Value::bit(false));
-    assert_eq!(eval(&scope, "4'b1x00 == 4'b1x00").is_unknown(), true);
+    assert!(eval(&scope, "4'b1x00 == 4'b1x00").is_unknown());
     assert_eq!(eval(&scope, "4'b1x00 === 4'b1x00"), Value::bit(true));
     assert_eq!(eval(&scope, "4'b1x00 !== 4'b1x00"), Value::bit(false));
     assert_eq!(eval(&scope, "4'b1z00 === 4'b1z00"), Value::bit(true));
     assert_eq!(eval(&scope, "4'b1z00 === 4'b1x00"), Value::bit(false));
-    assert_eq!(eval(&scope, "4'b1000 == 4'b1x00").is_unknown(), true);
+    assert!(eval(&scope, "4'b1000 == 4'b1x00").is_unknown());
     assert_eq!(eval(&scope, "4'b0000 == 4'b1x00"), Value::bit(false));
 }
 
@@ -426,8 +426,8 @@ fn reductions_are_one_bit() {
     assert_eq!(eval(&scope, "|z"), Value::bit(true));
     assert_eq!(eval(&scope, "&u"), Value::bit(false));
     assert_eq!(eval(&scope, "|u"), Value::bit(true));
-    assert_eq!(eval(&scope, "^u").is_unknown(), true);
-    assert_eq!(eval(&scope, "&4'bxxxx").is_unknown(), true);
+    assert!(eval(&scope, "^u").is_unknown());
+    assert!(eval(&scope, "&4'bxxxx").is_unknown());
 }
 
 /// `i op j` for `&& ||` is one bit, and so is `!i`.
@@ -473,7 +473,7 @@ fn a_conditional_is_as_wide_as_its_wider_branch() {
     );
     assert_eq!(eval(&scope, "1 ? a : b"), Value::int(1, 10, Sign::Unsigned));
     assert_eq!(eval(&scope, "0 ? a : b"), Value::int(2, 10, Sign::Unsigned));
-    assert_eq!(eval(&scope, "1'bx ? a : b").is_unknown(), true);
+    assert!(eval(&scope, "1'bx ? a : b").is_unknown());
     assert_eq!(
         eval(&scope, "1'bx ? a : a"),
         Value::int(1, 4, Sign::Unsigned)
@@ -538,7 +538,7 @@ fn a_replication_multiplies_its_concatenation() {
         eval(&scope, "{3{a, 1'b0}}").to_string(),
         "15'b111101111011110"
     );
-    assert_eq!(eval(&scope, "{4{x}}").is_unknown(), true);
+    assert!(eval(&scope, "{4{x}}").is_unknown());
     let mut diagnostics = Diagnostics::new();
     typed_diags(&scope, "{0{a}}", &mut diagnostics);
     assert!(
@@ -574,10 +574,10 @@ fn bit_selects_and_part_selects_of_a_constant() {
     assert_eq!(typed(&scope, "p[i]"), DataType::vector(1, Sign::Unsigned));
     assert_eq!(eval(&scope, "p[3]"), Value::bit(true));
     assert_eq!(eval(&scope, "p[15]"), Value::bit(true));
-    assert_eq!(eval(&scope, "p[16]").is_unknown(), true);
-    assert_eq!(eval(&scope, "p[-1]").is_unknown(), true);
-    assert_eq!(eval(&scope, "p[4'hx]").is_unknown(), true);
-    assert_eq!(eval(&scope, "u[2]").is_unknown(), true);
+    assert!(eval(&scope, "p[16]").is_unknown());
+    assert!(eval(&scope, "p[-1]").is_unknown());
+    assert!(eval(&scope, "p[4'hx]").is_unknown());
+    assert!(eval(&scope, "u[2]").is_unknown());
     assert_eq!(eval(&scope, "u[1]"), Value::bit(false));
     assert_eq!(
         typed(&scope, "p[11:8]"),
@@ -640,7 +640,7 @@ fn unknown_bits_propagate() {
         "8'b11110x11",
         "~ of an x bit is x"
     );
-    assert_eq!(eval(&scope, "z + 1").is_unknown(), true);
+    assert!(eval(&scope, "z + 1").is_unknown());
     assert_eq!(eval(&scope, "z | 4'b0000").to_string(), "4'b1x00");
 }
 
@@ -755,7 +755,7 @@ fn real_operands_make_a_real_result() {
         Some(-2)
     );
     assert!(eval_in(&scope, "'x", "real r").as_real().unwrap().is_nan());
-    assert_eq!(eval(&scope, "1.0 + 'x").as_real().unwrap().is_nan(), true);
+    assert!(eval(&scope, "1.0 + 'x").as_real().unwrap().is_nan());
 }
 
 /// Where bits are needed, a real operand is an error (§5.1.5, §5.1.6,

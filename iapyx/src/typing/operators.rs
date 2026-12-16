@@ -468,6 +468,38 @@ impl Evaluator<'_> {
         if first == DataType::Error || second == DataType::Error {
             return Self::poison();
         }
+        if (first == DataType::String && (second == DataType::String || second.is_integral()))
+            || (second == DataType::String && first.is_integral())
+        {
+            if !matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE) {
+                return self.error(
+                    lhs.text_range().cover(rhs.text_range()),
+                    format!(
+                        "a string compares with `==` or `!=`, not `{}`",
+                        operator_name(kind)
+                    ),
+                );
+            }
+            if !want {
+                return flag(None);
+            }
+            let left = self.eval_element(lhs, SELF, want);
+            let right = self.eval_element(rhs, SELF, want);
+            let as_string =
+                |value: Option<Value>| value.map(|value| value.convert_to(&DataType::String));
+            let value = match (as_string(left.value), as_string(right.value)) {
+                (Some(Value::Str(left)), Some(Value::Str(right))) => {
+                    let equal = left == right;
+                    Some(Bit::from_bool(if kind == SyntaxKind::EQ2 {
+                        equal
+                    } else {
+                        !equal
+                    }))
+                }
+                _ => None,
+            };
+            return flag(value);
+        }
         if !numeric(&first) || !numeric(&second) {
             return self.error(
                 lhs.text_range().cover(rhs.text_range()),
@@ -595,11 +627,14 @@ impl Evaluator<'_> {
         if left.ty == DataType::Error || right.ty == DataType::Error {
             return Self::poison();
         }
+        if left.value.is_none() || right.value.is_none() {
+            return flag(None);
+        }
         let (left, right) = (
             left.value.as_ref().and_then(truth_of),
             right.value.as_ref().and_then(truth_of),
         );
-        let value = match kind {
+        let decided: Option<bool> = match kind {
             SyntaxKind::AND2 => match (left, right) {
                 (Some(false), _) | (_, Some(false)) => Some(false),
                 (Some(true), Some(true)) => Some(true),
@@ -620,7 +655,7 @@ impl Evaluator<'_> {
                 _ => None,
             },
         };
-        flag(value.map(Bit::from_bool))
+        flag(Some(decided.map_or(Bit::X, Bit::from_bool)))
     }
 
     // ---- conditional (IEEE 1364-2005 §5.1.8; IEEE 1800-2017 §11.4.11) ----
@@ -644,14 +679,7 @@ impl Evaluator<'_> {
         let condition_type = self.element_type(condition);
         let true_type = self.element_type(if_true);
         let false_type = self.element_type(if_false);
-        if [
-            condition_type.clone(),
-            true_type.clone(),
-            false_type.clone(),
-        ]
-        .iter()
-        .any(|ty| *ty == DataType::Error)
-        {
+        if [&condition_type, &true_type, &false_type].contains(&&DataType::Error) {
             return Self::poison();
         }
         if !truthful(&condition_type) {
@@ -888,17 +916,24 @@ impl Evaluator<'_> {
 /// 1364-2005 §5.1.10; IEEE 1800-2017 §11.4.12).
 fn is_unsized_literal(operand: &SyntaxElement) -> bool {
     let inner = match operand {
-        SyntaxElement::Token(token) => return token.kind() == SyntaxKind::UNBASED,
+        // An unbased literal may stand in a concatenation: it is one bit there.
+        SyntaxElement::Token(_) => return false,
         SyntaxElement::Node(node) if node.kind() == SyntaxKind::EXPR => node
             .children_with_tokens()
             .find(|element| !element.is_trivia()),
         SyntaxElement::Node(node) => Some(SyntaxElement::Node(node.clone())),
     };
     match inner {
-        Some(SyntaxElement::Token(token)) => token.kind() == SyntaxKind::UNBASED,
+        Some(SyntaxElement::Token(_)) => false,
         Some(SyntaxElement::Node(inner)) => match ast::Number::cast(inner) {
             Some(number) => {
-                !number.is_real() && !number.is_time_literal() && number.size().is_none()
+                number
+                    .syntax()
+                    .first_token()
+                    .is_none_or(|token| token.kind() != SyntaxKind::UNBASED)
+                    && !number.is_real()
+                    && !number.is_time_literal()
+                    && number.size().is_none()
             }
             None => false,
         },

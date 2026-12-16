@@ -95,11 +95,11 @@ impl Evaluator<'_> {
         let inner = ast::ParenExpr::cast(expression.clone())
             .and_then(|paren| paren.inner())
             .unwrap_or(expression);
-        let evaluated = self.value_of_node(&inner, SELF, true);
-        if evaluated.ty == DataType::Error {
+        let typed = self.value_of_node(&inner, SELF, false);
+        if typed.ty == DataType::Error {
             return Self::poison();
         }
-        let cast_type = self.cast_type(node, &evaluated.ty);
+        let cast_type = self.cast_type(node, &typed.ty);
         if cast_type == DataType::Error {
             return Self::poison();
         }
@@ -108,6 +108,17 @@ impl Evaluator<'_> {
                 node.text_range(),
                 format!("a value cannot be cast to `{cast_type}`"),
             );
+        }
+        // The operand is self-determined, at the width of the cast's type: an
+        // unbased literal fills it, as `32'('1)` is all ones.
+        let at = Context {
+            width: cast_type.bit_width(),
+            sign: None,
+            zero_replication: false,
+        };
+        let evaluated = self.value_of_node(&inner, at, true);
+        if evaluated.ty == DataType::Error {
+            return Self::poison();
         }
         Evaluated::new(
             cast_type.clone(),
@@ -263,7 +274,7 @@ impl Evaluator<'_> {
             stream = Vec4::concat(&[&stream, &part]);
         }
         let total = stream.width();
-        if total % slice != 0 {
+        if !total.is_multiple_of(slice) {
             return self.error(
                 node.text_range(),
                 format!("the width of a streaming concatenation shall be a multiple of its slice size: {total} is not of {slice}"),
@@ -280,7 +291,10 @@ impl Evaluator<'_> {
                     .expect("inside the stream")
             })
             .collect();
-        if streaming.operator() == Some("<<") {
+        // The slices were taken least significant first, and a concatenation
+        // takes its parts most significant first: the list as it is has the
+        // slices reversed, which is what `<<` does.
+        if streaming.operator() == Some(">>") {
             slices.reverse();
         }
         let references: Vec<&Vec4> = slices.iter().collect();

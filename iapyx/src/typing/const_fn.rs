@@ -159,6 +159,36 @@ impl Evaluator<'_> {
         return_type: &DataType,
     ) -> Option<Frame> {
         let ports: Vec<ast::TfPort> = function.ports().collect();
+        let required = ports
+            .iter()
+            .filter(|port| port.default_value().is_none())
+            .count();
+        let arguments = |count: usize| {
+            if required == ports.len() {
+                format!("{count} argument{}", if count == 1 { "" } else { "s" })
+            } else {
+                format!("{required} to {count} arguments")
+            }
+        };
+        if args.len() < required || args.len() > ports.len() {
+            self.diags.error(
+                range,
+                if args.len() > ports.len() {
+                    format!(
+                        "`{name}` takes at most {} argument{}",
+                        ports.len(),
+                        if ports.len() == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!(
+                        "`{name}` takes {}, not {}",
+                        arguments(ports.len()),
+                        args.len()
+                    )
+                },
+            );
+            return None;
+        }
         let mut variables = BTreeMap::new();
         let mut initializers: Vec<(String, DataType, SyntaxNode)> = Vec::new();
         // What the body declares, by name: a port with no type of its own
@@ -175,14 +205,22 @@ impl Evaluator<'_> {
                 }
             }
         }
+        // A port with no type of its own has the type of the port before it,
+        // as `input int a, b` makes `b` an `int` too (IEEE 1800-2017 §13.3).
+        let mut previous = None;
         for (index, port) in ports.iter().enumerate() {
             let Some(port_name) = port.name().map(str::to_owned) else {
                 continue;
             };
-            let port_type = self
-                .type_in(port.syntax())
+            let own = self.type_in(port.syntax());
+            let port_type = own
+                .clone()
                 .or_else(|| declared.get(&port_name).cloned())
+                .or_else(|| previous.clone())
                 .unwrap_or_else(DataType::logic);
+            if own.is_some() {
+                previous = own;
+            }
             if port_type == DataType::Error {
                 return None;
             }
@@ -380,7 +418,12 @@ impl Frame {
     /// Declares what a block item of the body declares, and reads its
     /// initial value.
     fn declare(&mut self, evaluator: &mut Evaluator<'_>, item: &SyntaxNode) -> Ran {
-        let ast::Item::Var(decl) = ast::Item::from_node(item.clone()) else {
+        let declaration =
+            ast::VarDecl::cast(item.clone()).or_else(|| match ast::Item::from_node(item.clone()) {
+                ast::Item::Var(decl) => Some(decl),
+                _ => None,
+            });
+        let Some(decl) = declaration else {
             return fail(
                 evaluator,
                 item.text_range(),
@@ -455,17 +498,15 @@ impl Frame {
                         _ => break Ok(Flow::Next),
                     }
                     self.step(evaluator, range)?;
-                    match self.body(evaluator, statement.body())? {
-                        Flow::Broken => break Ok(Flow::Next),
-                        _ => {}
+                    if self.body(evaluator, statement.body())? == Flow::Broken {
+                        break Ok(Flow::Next);
                     }
                 }
             }
             ast::StmtKind::DoWhile(statement) => loop {
                 self.step(evaluator, range)?;
-                match self.body(evaluator, statement.body())? {
-                    Flow::Broken => break Ok(Flow::Next),
-                    _ => {}
+                if self.body(evaluator, statement.body())? == Flow::Broken {
+                    break Ok(Flow::Next);
                 }
                 let Some(condition) = statement.condition() else {
                     return fail(evaluator, range, "`do` has no condition");
@@ -489,9 +530,8 @@ impl Frame {
                 };
                 for _ in 0..count.max(0).min(i32::MAX as i128) {
                     self.step(evaluator, range)?;
-                    match self.body(evaluator, statement.body())? {
-                        Flow::Broken => break,
-                        _ => {}
+                    if self.body(evaluator, statement.body())? == Flow::Broken {
+                        break;
                     }
                 }
                 Ok(Flow::Next)
@@ -504,21 +544,18 @@ impl Frame {
                     _ => {}
                 }
             },
-            ast::StmtKind::Blocking(assignment) => self.assign(evaluator, &assignment, range),
+            ast::StmtKind::Blocking(assignment) => self.assign(evaluator, assignment, range),
             ast::StmtKind::IncDec(statement) => self.inc_dec(evaluator, statement),
             ast::StmtKind::Return(statement) => {
-                match statement.value() {
-                    Some(value) => {
-                        let ty = self
-                            .variables
-                            .get(&self.name)
-                            .and_then(|binding| binding.ty().cloned())
-                            .unwrap_or(DataType::Error);
-                        let value = self.value_of(evaluator, &value, Some(&ty))?;
-                        let name = self.name.clone();
-                        self.store(&name, &[], value)?;
-                    }
-                    None => {}
+                if let Some(value) = statement.value() {
+                    let ty = self
+                        .variables
+                        .get(&self.name)
+                        .and_then(|binding| binding.ty().cloned())
+                        .unwrap_or(DataType::Error);
+                    let value = self.value_of(evaluator, &value, Some(&ty))?;
+                    let name = self.name.clone();
+                    self.store(&name, &[], value)?;
                 }
                 Ok(Flow::Returned)
             }
@@ -629,9 +666,8 @@ impl Frame {
                 }
             }
             self.step(evaluator, range)?;
-            match self.body(evaluator, statement.body())? {
-                Flow::Broken => break,
-                _ => {}
+            if self.body(evaluator, statement.body())? == Flow::Broken {
+                break;
             }
             for step in &steps {
                 self.step_of(evaluator, step)?;
@@ -644,11 +680,26 @@ impl Frame {
     /// increment.
     fn step_of(&mut self, evaluator: &mut Evaluator<'_>, clause: &SyntaxNode) -> Ran {
         match clause.kind() {
-            SyntaxKind::BLOCKING_ASSIGN => self.assign(
-                evaluator,
-                &ast::BlockingAssign::from_syntax(clause.clone()),
-                clause.text_range(),
-            ),
+            SyntaxKind::BLOCKING_ASSIGN => {
+                // A clause `i++` of a `for` header is read as an assignment
+                // without a value and an increment as its operator.
+                let assignment = ast::BlockingAssign::from_syntax(clause.clone());
+                let increment = clause
+                    .children_with_tokens()
+                    .filter_map(|element| element.into_token())
+                    .find(|token| matches!(token.kind(), SyntaxKind::PLUS2 | SyntaxKind::DASH2));
+                match (assignment.value().is_none(), increment, assignment.lvalue()) {
+                    (true, Some(token), Some(lvalue)) => {
+                        let kind = if token.kind() == SyntaxKind::PLUS2 {
+                            SyntaxKind::PLUS
+                        } else {
+                            SyntaxKind::DASH
+                        };
+                        self.increment(evaluator, &lvalue, kind, clause.text_range())
+                    }
+                    _ => self.assign(evaluator, &assignment, clause.text_range()),
+                }
+            }
             SyntaxKind::VAR_DECL => self.declare(evaluator, clause),
             SyntaxKind::INC_DEC_STMT => {
                 self.inc_dec(evaluator, &ast::IncDecStmt::from_syntax(clause.clone()))
@@ -723,8 +774,7 @@ impl Frame {
             }
         }
         match default
-            .map(|arm| ast::CaseDefault::cast(arm))
-            .flatten()
+            .and_then(ast::CaseDefault::cast)
             .and_then(|default| default.statement())
         {
             Some(statement) => self.execute(evaluator, &statement),
@@ -870,6 +920,9 @@ impl Frame {
         replacement: &Value,
         evaluator: &mut Evaluator<'_>,
     ) -> Result<Value, ()> {
+        if selects.is_empty() {
+            return Ok(replacement.clone());
+        }
         let mut current = value.clone();
         let mut current_type = ty.clone();
         for select in selects {
@@ -891,17 +944,31 @@ impl Frame {
         Ok(current)
     }
 
+    /// `++` or `--` as a statement: the left-hand side takes its value plus
+    /// or minus one.
     fn inc_dec(&mut self, evaluator: &mut Evaluator<'_>, statement: &ast::IncDecStmt) -> Ran {
         let range = statement.syntax().text_range();
         let Some(lvalue) = statement.lvalue() else {
             return fail(evaluator, range, "the increment has no left-hand side");
         };
-        let (name, selects) = self.target(evaluator, &lvalue)?;
         let kind = if statement.operator() == Some("++") {
             SyntaxKind::PLUS
         } else {
             SyntaxKind::DASH
         };
+        self.increment(evaluator, &lvalue, kind, range)
+    }
+
+    /// `lvalue++` or `lvalue--`: the variable takes its value plus or minus
+    /// one, in what the selects name.
+    fn increment(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        lvalue: &ast::Lvalue,
+        kind: SyntaxKind,
+        range: TextRange,
+    ) -> Ran {
+        let (name, selects) = self.target(evaluator, lvalue)?;
         let ty = self
             .variables
             .get(&name)

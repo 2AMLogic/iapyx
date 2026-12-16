@@ -155,7 +155,7 @@ impl Value {
     pub fn truth(&self) -> Option<bool> {
         match self {
             Value::Int(bits, _) => bits.truth(),
-            Value::Real(real) => (!real.is_nan()).then(|| *real != 0.0),
+            Value::Real(real) => (!real.is_nan()).then_some(*real != 0.0),
             Value::Str(text) => Some(text.bytes().any(|byte| byte != 0)),
         }
     }

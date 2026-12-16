@@ -78,6 +78,28 @@ const FUNCTIONS: [&str; 43] = [
     "isunknown",
 ];
 
+/// The bits a value of `ty` holds: an integral type's width, an array's
+/// elements all together, an unpacked struct's members all together (IEEE
+/// 1800-2017 clause 11, `$bits`). `None` when the size is not fixed or the
+/// type has no bits.
+fn bits_of(ty: &DataType) -> Option<u32> {
+    if let Some(width) = ty.bit_width() {
+        return Some(width);
+    }
+    match ty {
+        DataType::Array(array) => {
+            let count = array.element_count()?;
+            let element = bits_of(&array.element)?;
+            u32::try_from(count).ok()?.checked_mul(element)
+        }
+        DataType::Struct(record) => record.members.iter().try_fold(0u32, |sum, member| {
+            bits_of(&member.ty).map(|bits| sum + bits)
+        }),
+        DataType::String => None,
+        _ => None,
+    }
+}
+
 /// A dimension of a type, for the array query functions.
 #[derive(Clone, Copy, Debug)]
 enum Dimension {
@@ -119,9 +141,9 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         match name {
-            "signed" | "unsigned" => self.sign_function(&name, &args, range, want),
-            "bits" => self.bits_function(&args, range),
-            "clog2" => self.clog2(&args, range, want),
+            "signed" | "unsigned" => self.sign_function(name, args, range, want),
+            "bits" => self.bits_function(args, range),
+            "clog2" => self.clog2(args, range, want),
             "size"
             | "left"
             | "right"
@@ -129,13 +151,13 @@ impl Evaluator<'_> {
             | "low"
             | "increment"
             | "dimensions"
-            | "unpacked_dimensions" => self.array_query(&name, &args, range),
+            | "unpacked_dimensions" => self.array_query(name, args, range),
             "itor" | "rtoi" | "bitstoreal" | "realtobits" | "shortrealtobits"
-            | "bitstoshortreal" => self.conversion_function(&name, &args, range, want),
+            | "bitstoshortreal" => self.conversion_function(name, args, range, want),
             "countones" | "onehot" | "onehot0" | "isunknown" => {
-                self.bit_query(&name, &args, range, want)
+                self.bit_query(name, args, range, want)
             }
-            mathematical => self.math_function(mathematical, &args, range, want),
+            mathematical => self.math_function(mathematical, args, range, want),
         }
     }
 
@@ -203,7 +225,7 @@ impl Evaluator<'_> {
             return self.error(range, "`$bits` takes one argument");
         };
         let evaluated = self.argument(arg, SELF, false);
-        match evaluated.ty.bit_width() {
+        match bits_of(&evaluated.ty) {
             Some(width) => int(width as i128),
             None if evaluated.ty == DataType::Error => Evaluated::error(),
             None => self.error(
@@ -280,9 +302,13 @@ impl Evaluator<'_> {
                 _ => Dimension::Unbounded,
             }));
         }
+        // The packed dimensions follow the unpacked ones, on the element.
+        let mut element = &evaluated.ty;
+        while let Some(array) = element.array() {
+            element = &array.element;
+        }
         dimensions.extend(
-            evaluated
-                .ty
+            element
                 .packed_dims()
                 .iter()
                 .map(|range| Dimension::Fixed(*range)),
@@ -310,7 +336,8 @@ impl Evaluator<'_> {
         if name == "unpacked_dimensions" {
             return int(unpacked as i128);
         }
-        if dimensions.is_empty() {
+        // A type with no dimension is one element, asked without a dimension.
+        if dimensions.is_empty() && rest.is_empty() {
             return int(match name {
                 "size" => 1,
                 "increment" => 0,
