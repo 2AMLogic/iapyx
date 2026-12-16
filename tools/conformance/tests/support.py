@@ -147,10 +147,12 @@ def directive(path):
 def behave(act, phase):
     if act == "crash":
         os.kill(os.getpid(), signal.SIGSEGV)
-    # Only the simulation hangs: a build has no per-test limit to end it
-    # early, so every run would wait for --build-timeout. The sleep outlasts
-    # any limit the tests pass, so a hang is always recorded as a timeout.
-    if act == "hang" and phase == "run":
+    # `hang` hangs only while simulating: the shared suite's hanging test has
+    # no per-test limit to end its build early, so every run would wait for
+    # --build-timeout. `hang-build` hangs only while building, for the one
+    # suite that tests --build-timeout. The sleep outlasts any limit the
+    # tests pass, so a hang is always recorded as a timeout.
+    if (act, phase) in (("hang", "run"), ("hang-build", "build")):
         time.sleep(60)
 
 

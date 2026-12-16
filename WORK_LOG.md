@@ -12,6 +12,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-15
 
+- **PR #141**: test: stop conformance runner stub tests flaking on loaded hosts
+- **PR #137**: fix: check the oracle's built version before installing it
+- **PR #133**: test: share the oracle pin check between the differential suites
+- **Issue #139** (closed): test flake: test_run.py timeout-sensitive cases fail on 'Test the conformance runner'
+- **Issue #135** (closed): A wrong pin makes the oracle wrapper build a simulator before refusing to run it
+- **Issue #127** (closed): Share the oracle-pin helpers between the differential test suites
 - **PR #129**: fix(syntax): format a green tree iteratively so Debug cannot overflow
 - **PR #128**: fix(preproc): report a never-closed block comment in skipped text
 - **PR #124**: refactor: share the corpus fixtures between the bench and corpus tests
