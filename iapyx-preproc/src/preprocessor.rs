@@ -248,8 +248,13 @@ impl<'a> Engine<'a> {
     }
 
     fn root(&mut self, path: &Path) {
-        let Some(file) = self.load(path) else {
-            return;
+        let file = match self.load(path) {
+            Ok(file) => file,
+            Err(message) => {
+                self.diags
+                    .push(Diagnostic::at_path(Severity::Error, path, message));
+                return;
+            }
         };
         self.stack.push(Level {
             text: self.sources.file(file).text().clone(),
@@ -287,40 +292,22 @@ impl<'a> Engine<'a> {
         }
     }
 
-    fn load(&mut self, path: &Path) -> Option<FileId> {
+    /// Reads a file and adds it to the sources. A file that cannot be read
+    /// is not added: the error names it and says why, for the caller to
+    /// report where it asked for the file.
+    fn load(&mut self, path: &Path) -> Result<FileId, String> {
         if let Some(&file) = self.loaded.get(path) {
-            return Some(file);
+            return Ok(file);
         }
-        let bytes = match self.loader.load(path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let origin = self.innermost_file().map_or(
-                    Origin {
-                        span: Span::new(0, 0, 0),
-                        expansion: None,
-                    },
-                    |(file, pos)| Origin {
-                        span: Span::new(file, pos, pos),
-                        expansion: None,
-                    },
-                );
-                self.error(origin, format!("cannot read {}: {}", path.display(), error));
-                return None;
-            }
-        };
-        let text = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(_) => {
-                self.error(
-                    self.tick_origin(self.stack.last().map_or(0, |level| level.pos)),
-                    format!("{} is not UTF-8 text", path.display()),
-                );
-                return None;
-            }
-        };
+        let bytes = self
+            .loader
+            .load(path)
+            .map_err(|error| format!("cannot read {}: {}", path.display(), error))?;
+        let text = String::from_utf8(bytes)
+            .map_err(|_| format!("{} is not UTF-8 text", path.display()))?;
         let file = self.sources.add_file(path.to_path_buf(), text);
         self.loaded.insert(path.to_path_buf(), file);
-        Some(file)
+        Ok(file)
     }
 
     fn skipping(&self) -> bool {
@@ -1602,7 +1589,13 @@ impl<'a> Engine<'a> {
                 self.error(origin, format!("cannot find the include file `{}`", name.1));
                 None
             }
-            Some(path) => self.load(&path),
+            Some(path) => match self.load(&path) {
+                Ok(file) => Some(file),
+                Err(message) => {
+                    self.error(origin, message);
+                    None
+                }
+            },
         };
         self.finish(cursor, origin);
         if let Some(file) = file {
