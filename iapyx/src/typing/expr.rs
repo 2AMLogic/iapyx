@@ -7,7 +7,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{DataType, ElementType, VectorType};
+use crate::typing::data_type::{DataType, ElementType, Range, VectorType};
 use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::literal;
 use crate::typing::scope::Binding;
@@ -89,18 +89,18 @@ pub(crate) fn truth_of(value: &Value) -> Option<bool> {
     value.truth()
 }
 
-/// Wildcard equality `a ==? b`: a `z` or `?` bit of `b` matches any bit of
-/// `a`; otherwise the bits compare, an `x` equal to an `x` (IEEE 1800-2017
-/// §11.4.4).
+/// Wildcard equality `a ==? b`: an `x`, `z` or `?` bit of `b` matches any bit
+/// of `a`; otherwise the bits compare, and an `x` or `z` bit of `a` against a
+/// known bit of `b` leaves the result unknown (IEEE 1800-2017 §11.4.6).
 pub(crate) fn wildcard_eq(a: &Vec4, b: &Vec4) -> Bit {
     let mut differs = false;
     let mut ambiguous = false;
     for i in 0..a.width().min(b.width()) {
         let (left, right) = (a.bit(i), b.bit(i));
-        if right == Bit::Z || left == right {
+        if right.is_unknown() || left == right {
             continue;
         }
-        if left.is_unknown() || right.is_unknown() {
+        if left.is_unknown() {
             ambiguous = true;
         } else {
             differs = true;
@@ -113,14 +113,6 @@ pub(crate) fn wildcard_eq(a: &Vec4, b: &Vec4) -> Bit {
     } else {
         Bit::One
     }
-}
-
-/// A real that is so many 64-bit units of time.
-fn real_to_time(amount: f64) -> Vec4 {
-    if !amount.is_finite() {
-        return Vec4::unknown(64);
-    }
-    Vec4::from_u128(64, amount.round().rem_euclid(2f64.powi(64)) as u128)
 }
 
 /// An index a select reads: known, unknown, or not a constant.
@@ -168,10 +160,7 @@ impl Selection {
             Selection::Bit(Some(index)) => Vec4::filled(
                 1,
                 if *index < base.width() {
-                    match base.bit(*index) {
-                        Bit::Z => Bit::X,
-                        bit => bit,
-                    }
+                    base.bit(*index)
                 } else {
                     Bit::X
                 },
@@ -227,9 +216,11 @@ impl Evaluator<'_> {
             Some(ExprKind::Unary(unary)) => self.unary(&unary, ctx, want),
             Some(ExprKind::Binary(binary)) => self.binary(&binary, ctx, want),
             Some(ExprKind::Conditional(conditional)) => self.conditional(&conditional, ctx, want),
-            Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx.zero_replication),
+            Some(ExprKind::Concat(concat)) => {
+                self.concat(concat.syntax(), ctx.zero_replication, want)
+            }
             Some(ExprKind::Replication(replication)) => {
-                self.replication(&replication, ctx.zero_replication)
+                self.replication(&replication, ctx.zero_replication, want)
             }
             Some(ExprKind::Call(call)) => self.call(&call, want),
             Some(ExprKind::Paren(paren)) => match paren.inner() {
@@ -237,9 +228,9 @@ impl Evaluator<'_> {
                 None => self.error(paren.syntax().text_range(), "the parentheses are empty"),
             },
             Some(ExprKind::MinTypMax(min_typ_max)) => self.min_typ_max(&min_typ_max, ctx, want),
-            Some(ExprKind::Cast(cast)) => self.cast(&cast),
-            Some(ExprKind::Inside(inside)) => self.inside(&inside),
-            Some(ExprKind::Streaming(streaming)) => self.streaming(&streaming),
+            Some(ExprKind::Cast(cast)) => self.cast(&cast, want),
+            Some(ExprKind::Inside(inside)) => self.inside(&inside, want),
+            Some(ExprKind::Streaming(streaming)) => self.streaming(&streaming, want),
             Some(ExprKind::Macro(macro_item)) => self.unsupported(
                 macro_item.syntax().text_range(),
                 "a text macro in an expression",
@@ -336,7 +327,17 @@ impl Evaluator<'_> {
 
     /// Reads a constant index expression on its own, from an operand.
     pub(crate) fn index_element(&mut self, node: &SyntaxElement) -> Index {
-        let evaluated = self.eval_element(node, SELF, true);
+        self.index_element_for(node, true)
+    }
+
+    /// Reads an index that is only typed, not evaluated, when `want` is not
+    /// set: a bit-select of a variable by a variable is typed without a value.
+    pub(crate) fn index_for(&mut self, node: &SyntaxNode, want: bool) -> Index {
+        self.index_element_for(&SyntaxElement::Node(node.clone()), want)
+    }
+
+    fn index_element_for(&mut self, node: &SyntaxElement, want: bool) -> Index {
+        let evaluated = self.eval_element(node, SELF, want);
         if evaluated.ty == DataType::Error {
             return Index::Broken;
         }
@@ -348,7 +349,7 @@ impl Evaluator<'_> {
             return Index::Broken;
         }
         let Some(value) = evaluated.value else {
-            return Index::Broken;
+            return if want { Index::Broken } else { Index::Unknown };
         };
         let Value::Int(bits, sign) = value else {
             return Index::Broken;
@@ -415,7 +416,7 @@ impl Evaluator<'_> {
             return self.unbased(node, ctx);
         }
         if number.is_time_literal() {
-            return self.time_literal(number, ctx);
+            return self.time_literal(number);
         }
         if number.is_real() {
             let text = node.first_token_text().unwrap_or_default();
@@ -484,9 +485,9 @@ impl Evaluator<'_> {
         )
     }
 
-    /// A time literal `10ns`: 64 bits, unsigned, as many precision units of
-    /// the scope's scale of time as the literal is (IEEE 1800-2017 §5.8).
-    fn time_literal(&mut self, number: &ast::Number, ctx: Context) -> Evaluated {
+    /// A time literal `10ns`: a realtime, in the unit of the scope's scale of
+    /// time and rounded to its precision (IEEE 1800-2017 §5.8).
+    fn time_literal(&mut self, number: &ast::Number) -> Evaluated {
         let node = number.syntax();
         let Some(unit_text) = number.time_unit() else {
             return self.error(node.text_range(), "the time literal has no unit");
@@ -501,15 +502,11 @@ impl Evaluator<'_> {
         let Some(amount) = literal::real(text) else {
             return self.error(node.text_range(), format!("`{text}` is not a number"));
         };
-        let bits = real_to_time(self.time_scale().in_precision(amount, unit));
-        let width = ctx.width.unwrap_or(64).max(64);
-        Evaluated::new(
-            DataType::Vector(VectorType::scalar(ElementType::Time)),
-            Some(Value::Int(
-                bits.resized(width, Sign::Unsigned),
-                Sign::Unsigned,
-            )),
-        )
+        // A time literal is a realtime value in the unit of the scope, rounded
+        // to its precision (IEEE 1800-2017 §5.8): `time` and integer targets
+        // round it again when they take it.
+        let value = self.time_scale().in_unit(amount, unit);
+        Evaluated::new(DataType::realtime(), Some(Value::Real(value)))
     }
 
     pub(crate) fn string_literal(&mut self, token: &SyntaxToken, ctx: Context) -> Evaluated {
@@ -708,10 +705,7 @@ impl Evaluator<'_> {
                                 Sign::Unsigned,
                             )
                         });
-                Evaluated::new(
-                    DataType::Vector(VectorType::of_width(width, Sign::Unsigned)),
-                    selected,
-                )
+                Evaluated::new(Self::selected_type(ty, width), selected)
             }
             Err(selected) => selected,
         }
@@ -744,7 +738,7 @@ impl Evaluator<'_> {
                     "an element of an array is selected by one index",
                 ));
             }
-            self.index(&exprs[0]);
+            self.index_for(&exprs[0], want);
             if want {
                 self.unsupported(select.text_range(), "an element of an array constant");
             }
@@ -753,29 +747,51 @@ impl Evaluator<'_> {
         if ty.bit_width().is_none() {
             return Err(self.error(select.text_range(), format!("`{ty}` has no bits to select")));
         }
+        let layout = PackedLayout::of(ty);
+        let total = ty.bit_width().unwrap_or(0);
+        // A select of an element past the end reads `x`: a window of the
+        // element's width that no stored bit reaches.
+        let past_end = |bits: u32| Selection::Part {
+            msb: total.saturating_add(bits - 1),
+            lsb: total,
+        };
         let selection = match (exprs.as_slice(), operator) {
-            ([index], None) => Selection::Bit(match self.index(index) {
-                Index::Known { number, .. } => u32::try_from(number).ok(),
-                Index::Unknown => None,
+            ([index], None) => match self.index_for(index, want) {
+                Index::Known { number, .. } if layout.is_plain() => {
+                    Selection::Bit(u32::try_from(number).ok())
+                }
+                Index::Known { number, .. } => layout.window(number, number, total),
+                Index::Unknown if layout.is_plain() => Selection::Bit(None),
+                Index::Unknown => past_end(layout.element_width),
                 Index::Broken => return Err(Self::poison()),
-            }),
+            },
             ([msb, lsb], None) => match (self.index(msb), self.index(lsb)) {
                 (Index::Known { number: msb, .. }, Index::Known { number: lsb, .. }) => {
-                    if msb < lsb {
+                    // The bounds run in the direction the dimension was declared.
+                    let wrong_way = if layout.range.is_ascending() {
+                        msb > lsb
+                    } else {
+                        msb < lsb
+                    };
+                    if wrong_way {
                         return Err(self.error(
                             select.text_range(),
-                            "the left bound of a part-select is below its right bound",
+                            "the left bound of a part-select is on the wrong side of its right bound for the declared direction",
                         ));
                     }
-                    if msb > i64::MAX as i128 {
+                    if msb.abs() > i64::MAX as i128 || lsb.abs() > i64::MAX as i128 {
                         return Err(self.error(
                             select.text_range(),
                             "the bound of a part-select is too large",
                         ));
                     }
-                    Selection::Part {
-                        msb: msb as u32,
-                        lsb: lsb as u32,
+                    if layout.is_plain() {
+                        Selection::Part {
+                            msb: msb as u32,
+                            lsb: lsb as u32,
+                        }
+                    } else {
+                        layout.window(msb, lsb, total)
                     }
                 }
                 (first, second) if first == Index::Broken || second == Index::Broken => {
@@ -805,20 +821,33 @@ impl Evaluator<'_> {
                     }
                     Index::Broken => return Err(Self::poison()),
                 };
+                let ascending = kind == SyntaxKind::PLUS_COLON;
                 let known = if !want {
                     None
                 } else {
                     match self.index(base) {
-                        Index::Known { bits, sign, .. } => Some((bits, sign)),
-                        Index::Unknown => Some((Vec4::unknown(32), Sign::Unsigned)),
+                        Index::Known {
+                            bits, sign, number, ..
+                        } => Some((bits, sign, Some(number))),
+                        Index::Unknown => Some((Vec4::unknown(32), Sign::Unsigned, None)),
                         Index::Broken => return Err(Self::poison()),
                     }
                 };
-                Selection::Indexed {
-                    base: known.as_ref().map(|(bits, _)| bits.clone()),
-                    sign: known.map_or(Sign::Unsigned, |(_, sign)| sign),
-                    ascending: kind == SyntaxKind::PLUS_COLON,
-                    len: width,
+                if layout.is_plain() {
+                    Selection::Indexed {
+                        base: known.as_ref().map(|(bits, _, _)| bits.clone()),
+                        sign: known.map_or(Sign::Unsigned, |(_, sign, _)| sign),
+                        ascending,
+                        len: width,
+                    }
+                } else {
+                    // The elements are `len` of them from the base, up or down.
+                    let elements = i128::from(width);
+                    match known.and_then(|(_, _, number)| number) {
+                        Some(base) if ascending => layout.window(base, base + elements - 1, total),
+                        Some(base) => layout.window(base, base - elements + 1, total),
+                        None => past_end(width.saturating_mul(layout.element_width)),
+                    }
                 }
             }
             _ => {
@@ -828,10 +857,106 @@ impl Evaluator<'_> {
                 ));
             }
         };
-        let Ok(width) = checked_width(selection.width(), "the select") else {
+        let elements = match &selection {
+            Selection::Indexed { len, .. } => *len,
+            other => other.width(),
+        };
+        let Ok(width) = checked_width(elements, "the select") else {
             return Err(self.error(select.text_range(), "the select is too wide"));
         };
         Ok((selection, width))
+    }
+
+    /// The type of `width` bits selected from a value of type `ty`: whole
+    /// elements of its first packed dimension, with the dimensions after it
+    /// kept, unsigned (IEEE 1800-2017 §7.4.3, §11.5.1).
+    pub(crate) fn selected_type(ty: &DataType, width: u32) -> DataType {
+        let layout = PackedLayout::of(ty);
+        let count = width / layout.element_width.max(1);
+        let mut dims = Vec::new();
+        if count > 1 {
+            dims.push(Range::new(i128::from(count) - 1, 0));
+        }
+        dims.extend(layout.rest);
+        DataType::Vector(VectorType {
+            element: layout.element,
+            sign: Sign::Unsigned,
+            dims,
+        })
+    }
+}
+
+/// How the first packed dimension of an integral type is laid out in its
+/// bits: the declared range, the element of one index, and what follows.
+pub(crate) struct PackedLayout {
+    range: Range,
+    element: ElementType,
+    rest: Vec<Range>,
+    /// The bits one index of the first dimension selects.
+    element_width: u32,
+}
+
+impl PackedLayout {
+    pub(crate) fn of(ty: &DataType) -> Self {
+        if let DataType::Vector(vector) = ty {
+            if let Some((range, rest)) = vector.dims.split_first() {
+                let inner = rest.iter().fold(vector.element.width(), |bits, dim| {
+                    bits.saturating_mul(dim.width())
+                });
+                return Self {
+                    range: *range,
+                    element: vector.element,
+                    rest: rest.to_vec(),
+                    element_width: inner,
+                };
+            }
+        }
+        // A scalar, an integer atom, a packed struct or an enum is a vector
+        // of bits `[width-1:0]`.
+        Self {
+            range: Range::new(i128::from(ty.bit_width().unwrap_or(1).max(1)) - 1, 0),
+            element: ElementType::Logic,
+            rest: Vec::new(),
+            element_width: 1,
+        }
+    }
+
+    /// Whether an index is the bit position: `[n-1:0]` of single bits.
+    fn is_plain(&self) -> bool {
+        self.element_width == 1 && self.range.right == 0 && !self.range.is_ascending()
+    }
+
+    /// The window of bits that the elements indexed `first` to `last` take,
+    /// in the declared range: the position of an index is its distance from
+    /// the right bound, counted from the least significant end of a
+    /// descending range and from the most significant end of an ascending
+    /// one. A window outside the value reads `x`.
+    fn window(&self, first: i128, last: i128, total: u32) -> Selection {
+        let slot = |index: i128| {
+            let position = if self.range.is_ascending() {
+                self.range.right - index
+            } else {
+                index - self.range.right
+            };
+            (0..i128::from(self.range.width()))
+                .contains(&position)
+                .then_some(position)
+        };
+        let bits = (first.abs_diff(last) as u32 + 1).saturating_mul(self.element_width);
+        let width = i128::from(self.element_width);
+        match (slot(first), slot(last)) {
+            (Some(a), Some(b)) => {
+                let (low, high) = (a.min(b), a.max(b));
+                Selection::Part {
+                    msb: ((high + 1) * width - 1) as u32,
+                    lsb: (low * width) as u32,
+                }
+            }
+            _ => Selection::Part {
+                msb: total.saturating_add(bits - 1),
+                lsb: total,
+            },
+        }
     }
 }
 

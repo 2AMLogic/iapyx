@@ -190,8 +190,13 @@ impl Evaluator<'_> {
                 ),
             );
         }
-        let truth = evaluated.value.as_ref().and_then(truth_of);
-        flag(truth.map(|truth| Bit::from_bool(!truth)))
+        // A value that an unknown bit leaves undecided has an unknown `!`.
+        flag(
+            evaluated
+                .value
+                .as_ref()
+                .map(|value| truth_of(value).map_or(Bit::X, |truth| Bit::from_bool(!truth))),
+        )
     }
 
     // ---- binary (§5.1.1 to §5.1.5, §5.1.8; §11.4.2 to §11.4.7, §11.4.9, §11.4.10) ----
@@ -738,28 +743,25 @@ impl Evaluator<'_> {
                     format!("the branches of `?:` are `{true_type}` and `{false_type}`"),
                 );
             }
-            let left = self.eval_element(if_true, SELF, want);
-            let right = self.eval_element(if_false, SELF, want);
-            let value = match (real_number(&left.value), real_number(&right.value)) {
-                (Some(left), Some(right)) => Some(Value::Real(match truth {
-                    Some(true) => left,
-                    Some(false) => right,
-                    None => f64::NAN,
-                })),
-                _ => None,
-            };
+            // Only the branch the condition selects runs when it is known:
+            // the other may be a call that never ends.
+            let left = self.branch(if_true, SELF, want, truth != Some(false));
+            let right = self.branch(if_false, SELF, want, truth != Some(true));
+            let value = match truth {
+                Some(true) => real_number(&left.value),
+                Some(false) => real_number(&right.value),
+                None => Some(f64::NAN),
+            }
+            .map(Value::Real);
             return Evaluated::new(real_result(&true_type, &false_type), value);
         }
         if true_type == DataType::String && false_type == DataType::String {
-            let left = self.eval_element(if_true, SELF, want);
-            let right = self.eval_element(if_false, SELF, want);
-            let value = match (left.value, right.value) {
-                (Some(left), Some(right)) => Some(match truth {
-                    Some(true) => left,
-                    Some(false) => right,
-                    None => Value::Str(String::new()),
-                }),
-                _ => None,
+            let left = self.branch(if_true, SELF, want, truth != Some(false));
+            let right = self.branch(if_false, SELF, want, truth != Some(true));
+            let value = match truth {
+                Some(true) => left.value,
+                Some(false) => right.value,
+                None => Some(Value::Str(String::new())),
             };
             return Evaluated::new(DataType::String, value);
         }
@@ -789,43 +791,50 @@ impl Evaluator<'_> {
             sign: Some(sign),
             zero_replication: false,
         };
-        let left = self.eval_element(if_true, at, want);
-        let right = self.eval_element(if_false, at, want);
+        let left = self.branch(if_true, at, want, truth != Some(false));
+        let right = self.branch(if_false, at, want, truth != Some(true));
         if left.ty == DataType::Error || right.ty == DataType::Error {
             return Self::poison();
         }
-        let value = match (
-            bits_of(&condition.value),
-            bits_of(&left.value),
-            bits_of(&right.value),
-        ) {
-            (Some(condition), Some(left), Some(right)) => {
-                // The branches are taken to the width of the evaluation.
-                let at = at.width.unwrap_or(width);
-                Some(Value::Int(
-                    Vec4::select(
-                        &condition,
-                        &left.resized(at, sign),
-                        &right.resized(at, sign),
-                        at,
-                        sign,
-                    ),
+        // The branches are taken to the width of the evaluation.
+        let to = at.width.unwrap_or(width);
+        let value = match (truth, bits_of(&left.value), bits_of(&right.value)) {
+            (Some(true), Some(left), _) => Some(left.resized(to, sign)),
+            (Some(false), _, Some(right)) => Some(right.resized(to, sign)),
+            (None, Some(left), Some(right)) => bits_of(&condition.value).map(|condition| {
+                Vec4::select(
+                    &condition,
+                    &left.resized(to, sign),
+                    &right.resized(to, sign),
+                    to,
                     sign,
-                ))
-            }
+                )
+            }),
             _ => None,
-        };
+        }
+        .map(|bits| Value::Int(bits, sign));
         Evaluated::new(
             DataType::Vector(VectorType::of_width(width, own_sign)),
             value,
         )
     }
 
+    /// A branch of `?:`: run when `run` is set, and only typed otherwise, so a
+    /// branch the condition does not select is never evaluated.
+    fn branch(&mut self, node: &SyntaxElement, ctx: Context, want: bool, run: bool) -> Evaluated {
+        self.eval_element(node, ctx, want && run)
+    }
+
     // ---- concatenation and replication (§5.1.9, §5.1.10; §11.4.12) ----
 
     /// `{i, ..., j}`: every operand is self-determined and sized; the width
     /// is their sum and the result unsigned (Table 5-22).
-    pub(crate) fn concat(&mut self, concat: &SyntaxNode, zero_replication: bool) -> Evaluated {
+    pub(crate) fn concat(
+        &mut self,
+        concat: &SyntaxNode,
+        zero_replication: bool,
+        want: bool,
+    ) -> Evaluated {
         let node = concat;
         let operands = operands(node);
         let at = Context {
@@ -842,7 +851,7 @@ impl Evaluator<'_> {
                     "an operand of a concatenation shall be sized",
                 );
             }
-            let evaluated = self.value_of_element(operand, at, true);
+            let evaluated = self.value_of_element(operand, at, want);
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
@@ -882,6 +891,7 @@ impl Evaluator<'_> {
         &mut self,
         replication: &ast::Replication,
         zero_replication: bool,
+        want: bool,
     ) -> Evaluated {
         let node = replication.syntax();
         let operands = operands(node);
@@ -911,7 +921,7 @@ impl Evaluator<'_> {
         if count == 0 && !zero_replication {
             return self.error(node.text_range(), "a replication count shall be positive");
         }
-        let inner = self.concat(&inner, true);
+        let inner = self.concat(&inner, true, want);
         if inner.ty == DataType::Error {
             return Self::poison();
         }

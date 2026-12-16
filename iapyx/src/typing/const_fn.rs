@@ -70,6 +70,10 @@ impl Resolver for Locals<'_> {
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
         self.parent.function(path)
     }
+
+    fn declaring_scope(&self) -> Option<&dyn Resolver> {
+        Some(self.parent.declaring_scope().unwrap_or(self.parent))
+    }
 }
 
 /// What running a statement ended in: the flow, or `Err` when a diagnostic
@@ -339,8 +343,11 @@ impl Frame {
         evaluator: &mut Evaluator<'_>,
         body: impl FnOnce(&mut Evaluator<'_>) -> T,
     ) -> T {
+        // The body reads its free names where the function was declared, not
+        // among the locals of the function that called it.
+        let declared_in = evaluator.scope.declaring_scope().unwrap_or(evaluator.scope);
         let locals = Locals {
-            parent: evaluator.scope,
+            parent: declared_in,
             variables: &self.variables,
         };
         let mut inner = evaluator.in_scope(&locals);
@@ -484,10 +491,11 @@ impl Frame {
                     Some(true) => statement
                         .then_branch()
                         .map_or(Ok(Flow::Next), |branch| self.execute(evaluator, &branch)),
-                    Some(false) => statement
+                    // A condition that is `false` or has an unknown bit is not
+                    // true: the else branch runs (IEEE 1800-2017 §12.4).
+                    Some(false) | None => statement
                         .else_branch()
                         .map_or(Ok(Flow::Next), |branch| self.execute(evaluator, &branch)),
-                    None => Ok(Flow::Next),
                 }
             }
             ast::StmtKind::Case(statement) => self.case(evaluator, statement, range),
@@ -502,15 +510,19 @@ impl Frame {
                         _ => break Ok(Flow::Next),
                     }
                     self.step(evaluator, range)?;
-                    if self.body(evaluator, statement.body())? == Flow::Broken {
-                        break Ok(Flow::Next);
+                    match self.body(evaluator, statement.body())? {
+                        Flow::Broken => break Ok(Flow::Next),
+                        Flow::Returned => break Ok(Flow::Returned),
+                        Flow::Next | Flow::Continued => {}
                     }
                 }
             }
             ast::StmtKind::DoWhile(statement) => loop {
                 self.step(evaluator, range)?;
-                if self.body(evaluator, statement.body())? == Flow::Broken {
-                    break Ok(Flow::Next);
+                match self.body(evaluator, statement.body())? {
+                    Flow::Broken => break Ok(Flow::Next),
+                    Flow::Returned => break Ok(Flow::Returned),
+                    Flow::Next | Flow::Continued => {}
                 }
                 let Some(condition) = statement.condition() else {
                     return fail(evaluator, range, "`do` has no condition");
@@ -534,8 +546,10 @@ impl Frame {
                 };
                 for _ in 0..count.max(0).min(i32::MAX as i128) {
                     self.step(evaluator, range)?;
-                    if self.body(evaluator, statement.body())? == Flow::Broken {
-                        break;
+                    match self.body(evaluator, statement.body())? {
+                        Flow::Broken => break,
+                        Flow::Returned => return Ok(Flow::Returned),
+                        Flow::Next | Flow::Continued => {}
                     }
                 }
                 Ok(Flow::Next)
@@ -670,8 +684,10 @@ impl Frame {
                 }
             }
             self.step(evaluator, range)?;
-            if self.body(evaluator, statement.body())? == Flow::Broken {
-                break;
+            match self.body(evaluator, statement.body())? {
+                Flow::Broken => break,
+                Flow::Returned => return Ok(Flow::Returned),
+                Flow::Next | Flow::Continued => {}
             }
             for step in &steps {
                 self.step_of(evaluator, step)?;
@@ -910,7 +926,7 @@ impl Frame {
                 return Err(());
             };
             selected = Value::Int(selection.of(bits), Sign::Unsigned);
-            selected_type = DataType::vector(width, Sign::Unsigned);
+            selected_type = Evaluator::selected_type(&selected_type, width);
         }
         Ok((selected, selected_type))
     }

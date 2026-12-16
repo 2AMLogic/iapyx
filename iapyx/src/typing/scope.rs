@@ -92,6 +92,14 @@ pub trait Resolver {
     fn time_scale(&self) -> TimeScale {
         TimeScale::DEFAULT
     }
+
+    /// The scope a function called from here was declared in, when this is
+    /// the body of a constant function: a callee reads its free names there,
+    /// never among the caller's locals (IEEE 1800-2017 §13.4.1). `None` for a
+    /// scope that is itself a declaring scope.
+    fn declaring_scope(&self) -> Option<&dyn Resolver> {
+        None
+    }
 }
 
 impl Resolver for &dyn Resolver {
@@ -105,6 +113,10 @@ impl Resolver for &dyn Resolver {
 
     fn function(&self, path: &[&str]) -> Option<FunctionDecl> {
         (**self).function(path)
+    }
+
+    fn declaring_scope(&self) -> Option<&dyn Resolver> {
+        (**self).declaring_scope()
     }
 
     fn time_scale(&self) -> TimeScale {

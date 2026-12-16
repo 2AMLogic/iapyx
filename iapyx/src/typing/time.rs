@@ -114,6 +114,17 @@ impl TimeScale {
         Some(Self { unit, precision })
     }
 
+    /// The value of a time literal in the unit of the scale, rounded to its
+    /// precision: `1.5ns` is 1.5 at `1ns / 1ps`, and 1.0005ns is 1.001
+    /// (IEEE 1800-2017 §5.8). The value is a real; a `time` target takes its
+    /// integer part rounded when it is assigned.
+    pub fn in_unit(&self, number: f64, unit: TimeUnit) -> f64 {
+        let in_precision = self.in_precision(number, unit);
+        let seconds_per_unit =
+            |measure: Measure| f64::from(measure.magnitude) * 10f64.powi(measure.unit.exponent());
+        in_precision * seconds_per_unit(self.precision) / seconds_per_unit(self.unit)
+    }
+
     /// The value of a time literal in units of the precision: `10ns` is
     /// 10 000 at `1ns / 1ps`. A fraction of a precision unit rounds half
     /// away from zero, as a real assigned to an integer does.

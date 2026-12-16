@@ -102,7 +102,7 @@ impl Evaluator<'_> {
     /// A cast `type'(expression)`: the operand is self-determined and its
     /// value is converted to the type (IEEE 1800-2017 §6.24; Table 11-21:
     /// `L(casting_type)`).
-    pub(crate) fn cast(&mut self, cast: &ast::CastExpr) -> Evaluated {
+    pub(crate) fn cast(&mut self, cast: &ast::CastExpr, want: bool) -> Evaluated {
         let node = cast.syntax();
         let Some(expression) = cast.expression() else {
             return self.error(node.text_range(), "the cast has no operand");
@@ -131,7 +131,7 @@ impl Evaluator<'_> {
             sign: None,
             zero_replication: false,
         };
-        let evaluated = self.value_of_node(&inner, at, true);
+        let evaluated = self.value_of_node(&inner, at, want);
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
@@ -144,12 +144,12 @@ impl Evaluator<'_> {
     /// `expression inside { ... }`: one bit, from a self-determined operand
     /// compared with every value and range of the list (IEEE 1800-2017
     /// §11.4.13).
-    pub(crate) fn inside(&mut self, inside: &ast::InsideExpr) -> Evaluated {
+    pub(crate) fn inside(&mut self, inside: &ast::InsideExpr, want: bool) -> Evaluated {
         let node = inside.syntax();
         let Some(operand) = inside.operand() else {
             return self.error(node.text_range(), "`inside` has no operand");
         };
-        let evaluated = self.value_of_node(&operand, SELF, true);
+        let evaluated = self.value_of_node(&operand, SELF, want);
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
@@ -163,6 +163,16 @@ impl Evaluator<'_> {
             );
         }
         let Some(value) = &evaluated.value else {
+            if !want {
+                // Typed only: the list is read for its own diagnostics.
+                for candidate in inside.values() {
+                    if candidate.kind() != SyntaxKind::VALUE_RANGE
+                        && self.value_of_node(&candidate, SELF, false).ty == DataType::Error
+                    {
+                        return Self::poison();
+                    }
+                }
+            }
             return flag(None);
         };
         let Some(bits) = integral_bits(value) else {
@@ -234,7 +244,7 @@ impl Evaluator<'_> {
     /// every operand is self-determined and the width is their sum; `<<`
     /// reverses the order of the slices and `>>` keeps it (IEEE 1800-2017
     /// §11.4.14).
-    pub(crate) fn streaming(&mut self, streaming: &ast::StreamConcat) -> Evaluated {
+    pub(crate) fn streaming(&mut self, streaming: &ast::StreamConcat, want: bool) -> Evaluated {
         let node = streaming.syntax();
         let slice = match streaming.slice_size() {
             Some(size) => {
@@ -267,7 +277,7 @@ impl Evaluator<'_> {
                     "a `with` clause of a streaming concatenation",
                 );
             }
-            let evaluated = self.value_of_node(&expression, SELF, true);
+            let evaluated = self.value_of_node(&expression, SELF, want);
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
@@ -289,31 +299,29 @@ impl Evaluator<'_> {
             stream = Vec4::concat(&[&stream, &part]);
         }
         let total = stream.width();
-        if !total.is_multiple_of(slice) {
-            return self.error(
-                node.text_range(),
-                format!("the width of a streaming concatenation shall be a multiple of its slice size: {total} is not of {slice}"),
-            );
-        }
         let Ok(_) = checked_width(total, "the streaming concatenation") else {
             return self.error(node.text_range(), "the streaming concatenation is too wide");
         };
-        let mut slices: Vec<Vec4> = (0..total / slice)
-            .map(|index| {
-                let lsb = index * slice;
-                stream
-                    .part_select(lsb + slice - 1, lsb)
-                    .expect("inside the stream")
-            })
-            .collect();
-        // The slices were taken least significant first, and a concatenation
-        // takes its parts most significant first: the list as it is has the
-        // slices reversed, which is what `<<` does.
-        if streaming.operator() == Some(">>") {
-            slices.reverse();
-        }
-        let references: Vec<&Vec4> = slices.iter().collect();
-        let value = Value::Int(Vec4::concat(&references), Sign::Unsigned);
-        Evaluated::new(DataType::vector(total, Sign::Unsigned), Some(value))
+        // `>>` keeps the order of the slices, so the stream is the result. `<<`
+        // takes slices from the right: the first is the least significant, and
+        // the last, the most significant, is short when the width is not a
+        // multiple of the slice size (IEEE 1800-2017 §11.4.14.1).
+        let value = if streaming.operator() == Some(">>") {
+            stream
+        } else {
+            let slices: Vec<Vec4> = (0..total.div_ceil(slice))
+                .map(|index| {
+                    let lsb = index * slice;
+                    let msb = (lsb + slice - 1).min(total - 1);
+                    stream.part_select(msb, lsb).expect("inside the stream")
+                })
+                .collect();
+            let references: Vec<&Vec4> = slices.iter().collect();
+            Vec4::concat(&references)
+        };
+        Evaluated::new(
+            DataType::vector(total, Sign::Unsigned),
+            want.then_some(Value::Int(value, Sign::Unsigned)),
+        )
     }
 }

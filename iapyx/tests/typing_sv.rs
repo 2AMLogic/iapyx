@@ -14,7 +14,7 @@ mod common;
 use common::{eval_in_sv, eval_sv, expr_sv, scope_of_sv, typed_sv, typed_sv_diags};
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
-    MapScope, Member, Range, Sign, StructType, VectorType,
+    MapScope, Member, Range, Sign, StructType, Value, VectorType,
 };
 
 fn vector(element: ElementType, sign: Sign, dims: &[Range]) -> DataType {
@@ -128,29 +128,31 @@ fn unbased_unsized_literals_fill_the_context() {
 
 // ---- time literals (§5.8) ---------------------------------------------------------
 
-/// A time literal is 64 bits and unsigned, and is as many precision units of
-/// the scope's scale of time as the literal is.
+/// A time literal is a realtime in the unit of the scope's scale of time,
+/// rounded to its precision; an integer or `time` target rounds it again.
 #[test]
-fn time_literals_are_64_bits_in_the_precision_of_the_scope() {
+fn time_literals_are_in_the_unit_of_the_scope() {
     let scope = scope_of_sv(
-        "timeunit 1ns; timeprecision 1ps; localparam time T = 10ns; localparam time F = 2.5ps;",
+        "timeunit 1ns; timeprecision 1ps; localparam time T = 10ns; localparam time F = 2.5ps; \
+         localparam realtime R = 1.5ns; localparam realtime Q = 2.5ps;",
     );
-    assert_eq!(typed_sv(&scope, "10ns"), DataType::time());
-    assert_eq!(eval_sv(&scope, "T").to_u128(), Some(10_000));
-    assert_eq!(eval_sv(&scope, "F").to_u128(), Some(3));
-    assert_eq!(eval_sv(&scope, "10ns + 2.5ps").to_u128(), Some(10_003));
-    assert_eq!(eval_sv(&scope, "1ps + 1ns").to_u128(), Some(1_001));
-    assert_eq!(eval_sv(&scope, "$bits(10ns)").to_i128(), Some(64));
+    assert_eq!(typed_sv(&scope, "10ns"), DataType::realtime());
+    assert_eq!(eval_sv(&scope, "T").to_u128(), Some(10));
+    assert_eq!(eval_sv(&scope, "F").to_u128(), Some(0));
+    assert_eq!(eval_sv(&scope, "R"), Value::Real(1.5));
+    assert_eq!(eval_sv(&scope, "Q"), Value::Real(0.003));
+    assert_eq!(eval_sv(&scope, "10ns + 2.5ps"), Value::Real(10.003));
+    assert_eq!(eval_sv(&scope, "1ps + 1ns"), Value::Real(1.001));
     assert!(scope.get("T").unwrap().ty() == Some(&DataType::time()));
     let scope =
         scope_of_sv("timeunit 10ns / 1ns; localparam time U = 10ns; localparam time H = 15ns;");
-    assert_eq!(eval_sv(&scope, "U").to_u128(), Some(10));
-    assert_eq!(eval_sv(&scope, "H").to_u128(), Some(15));
+    assert_eq!(eval_sv(&scope, "U").to_u128(), Some(1));
+    assert_eq!(eval_sv(&scope, "H").to_u128(), Some(2));
     let scope = scope_of_sv("timeunit 1us;");
-    assert_eq!(eval_sv(&scope, "250ns").to_u128(), Some(0));
-    assert_eq!(eval_sv(&scope, "500ns").to_u128(), Some(1));
+    assert_eq!(eval_sv(&scope, "250ns"), Value::Real(0.0));
+    assert_eq!(eval_sv(&scope, "500ns"), Value::Real(1.0));
     let scope = scope_of_sv("timeprecision 1ps; localparam time P = 1ns;");
-    assert_eq!(eval_sv(&scope, "P").to_u128(), Some(1_000));
+    assert_eq!(eval_sv(&scope, "P").to_u128(), Some(1));
 }
 
 // ---- casts (§6.24; Table 11-21) ---------------------------------------------------
@@ -616,24 +618,22 @@ fn bit_query_functions() {
         ("$countones(4'b1011)", 3),
         ("$countones(16'h0000)", 0),
         ("$countones(16'hFFFF)", 16),
-        ("$countones(4'b1x01)", -1),
+        // The bits that are one are counted; an `x` or a `z` is not one.
+        ("$countones(4'b1x01)", 2),
+        ("$countones(4'bzzzz)", 0),
     ] {
         let value = eval_sv(&scope, expression);
-        if expected < 0 {
-            assert!(value.is_unknown(), "{expression}");
-        } else {
-            assert_eq!(value.to_i128(), Some(expected), "{expression}");
-        }
+        assert_eq!(value.to_i128(), Some(expected), "{expression}");
     }
     assert_eq!(eval_sv(&scope, "$onehot(4'b0010)"), bit_value(true));
     assert_eq!(eval_sv(&scope, "$onehot(4'b0011)"), bit_value(false));
     assert_eq!(eval_sv(&scope, "$onehot(4'b0000)"), bit_value(false));
-    assert!(eval_sv(&scope, "$onehot(4'b0x10)").is_unknown());
-    assert!(eval_sv(&scope, "$onehot(4'b0x00)").is_unknown());
+    assert_eq!(eval_sv(&scope, "$onehot(4'b0x10)"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "$onehot(4'b0x00)"), bit_value(false));
     assert_eq!(eval_sv(&scope, "$onehot0(4'b0010)"), bit_value(true));
     assert_eq!(eval_sv(&scope, "$onehot0(4'b0000)"), bit_value(true));
     assert_eq!(eval_sv(&scope, "$onehot0(4'b0011)"), bit_value(false));
-    assert!(eval_sv(&scope, "$onehot0(4'bxx00)").is_unknown());
+    assert_eq!(eval_sv(&scope, "$onehot0(4'bxx00)"), bit_value(true));
     assert_eq!(eval_sv(&scope, "$isunknown(4'b1011)"), bit_value(false));
     assert_eq!(eval_sv(&scope, "$isunknown(4'b10x1)"), bit_value(true));
     assert_eq!(eval_sv(&scope, "$isunknown(4'b1z01)"), bit_value(true));
@@ -668,8 +668,8 @@ fn implication_and_equivalence() {
     assert!(eval_sv(&scope, "u <-> a").is_unknown());
 }
 
-/// The wildcard equality `==?` and `!=?`: a `z` or `?` bit of the right
-/// operand matches any bit of the left (§11.4.4).
+/// The wildcard equality `==?` and `!=?`: an `x`, `z` or `?` bit of the right
+/// operand matches any bit of the left (§11.4.6); both references agree.
 #[test]
 fn wildcard_equality() {
     let scope = scope_of_sv("localparam [7:0] v = 8'b1x01_0001;");
@@ -681,7 +681,8 @@ fn wildcard_equality() {
     assert_eq!(eval_sv(&scope, "8'b1001 ==? 8'b1?01"), bit_value(true));
     assert_eq!(eval_sv(&scope, "8'b0001 ==? 8'b1?01"), bit_value(false));
     assert!(eval_sv(&scope, "8'b1x01 ==? 8'b1001").is_unknown());
-    assert!(eval_sv(&scope, "8'b1001 ==? 8'b10x1").is_unknown());
+    assert_eq!(eval_sv(&scope, "8'b1001 ==? 8'b10x1"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "8'b1010_0101 ==? 8'hAx"), bit_value(true));
     assert_eq!(eval_sv(&scope, "8'b1x01 ==? 8'b1x01"), bit_value(true));
     assert_eq!(eval_sv(&scope, "8'b1x01 !=? 8'b1?01"), bit_value(false));
     assert_eq!(eval_sv(&scope, "8'b0001 !=? 8'b1?01"), bit_value(true));
@@ -752,15 +753,16 @@ fn streaming_concatenation() {
         "16'b0001001000110100"
     );
     assert_eq!(eval_sv(&scope, "$bits({<<4{h}})").to_i128(), Some(16));
-    let mut diagnostics = Diagnostics::new();
+    // A width that is not a multiple of the slice size ends in a short slice:
+    // `<<` takes slices from the right, so the short one is the most
+    // significant and comes last (IEEE 1800-2017 §11.4.14.1).
     assert_eq!(
-        typed_sv_diags(&scope, "{<<8{b, 4'h3}}", &mut diagnostics),
-        DataType::Error
+        eval_sv(&scope, "{<<6{16'h3a04}}").to_string(),
+        "16'b0001001010000011"
     );
-    assert!(
-        diagnostics.messages()[0].contains("multiple of its slice size"),
-        "{:?}",
-        diagnostics.messages()
+    assert_eq!(
+        eval_sv(&scope, "{>>6{16'h3a04}}").to_string(),
+        "16'b0011101000000100"
     );
 }
 
@@ -995,4 +997,88 @@ fn methods_of_values_are_not_read_yet() {
     let range = diagnostics.unsupported_constructs()[0].range;
     let offset = range.start.as_usize() - node.text_range().start.as_usize();
     assert_eq!(&node.text()[offset..offset + range.len()], "next");
+}
+
+// ---- regressions from review of the typing increment ------------------------------
+
+/// A type is read from an expression that is not constant: a select by a
+/// variable, a concatenation, a cast, `$clog2` and the initial value of a net
+/// all have types without values.
+#[test]
+fn runtime_expressions_have_types_without_values() {
+    let scope = scope_of_sv("logic [7:0] v; int idx; wire a; wire b = a;");
+    assert_eq!(typed_sv(&scope, "v[idx]"), DataType::logic());
+    assert_eq!(
+        typed_sv(&scope, "{v, v}"),
+        DataType::vector(16, Sign::Unsigned)
+    );
+    assert_eq!(typed_sv(&scope, "int'(v)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "$clog2(v)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "$countones(v)"), DataType::int());
+    assert_eq!(
+        typed_sv(&scope, "v[idx +: 4]"),
+        DataType::vector(4, Sign::Unsigned)
+    );
+    assert_eq!(
+        typed_sv(&scope, "{2{v}}"),
+        DataType::vector(16, Sign::Unsigned)
+    );
+    assert_eq!(typed_sv(&scope, "v inside {1, 2}"), DataType::logic());
+    assert_eq!(
+        typed_sv(&scope, "{<<4{v}}"),
+        DataType::vector(8, Sign::Unsigned)
+    );
+}
+
+/// A select counts from the declared bounds, in their direction, and keeps
+/// the packed dimensions after the first (IEEE 1800-2017 §7.4.3, §11.5.1).
+#[test]
+fn selects_follow_the_declared_dimensions() {
+    let scope = scope_of_sv(
+        "localparam logic [15:8] A = 8'h80; localparam logic [0:7] B = 8'h80; \
+         localparam logic [1:0][3:0] M = 8'hA5; localparam logic [3:0] Z = 4'bz001;",
+    );
+    assert_eq!(eval_sv(&scope, "A[15]").to_string(), "1'b1");
+    assert_eq!(eval_sv(&scope, "B[0:3]").to_string(), "4'b1000");
+    assert_eq!(eval_sv(&scope, "$bits(M[1])").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "M[1]").to_string(), "4'b1010");
+    assert_eq!(eval_sv(&scope, "M[0]").to_string(), "4'b0101");
+    assert_eq!(eval_sv(&scope, "Z[3]").to_string(), "1'bz");
+}
+
+/// The system functions look at every bit of a vector.
+#[test]
+fn system_functions_read_the_whole_vector() {
+    let scope = scope_of_sv("");
+    assert_eq!(
+        eval_sv(&scope, "$clog2(256'h1 << 200)").to_i128(),
+        Some(200)
+    );
+    assert_eq!(
+        eval_sv(&scope, "$clog2(256'h1 << 200 | 256'h1)").to_i128(),
+        Some(201)
+    );
+    assert_eq!(eval_sv(&scope, "$countones(4'b1x01)").to_i128(), Some(2));
+}
+
+/// A constant function returns from inside a loop, runs the `else` of an
+/// `if` whose condition is unknown, reads only the branch of `?:` that the
+/// condition selects, and reads its free names where it was declared.
+#[test]
+fn constant_functions_follow_the_flow_of_control() {
+    let scope = scope_of_sv(
+        "parameter P = 9; \
+         function automatic int early(input int n); repeat (n) return 7; return 3; endfunction \
+         function automatic int choose(input logic b); int c; c = 3; \
+           if (b) c = 1; else c = 2; return c; endfunction \
+         function automatic int fact(input int n); return n <= 1 ? 1 : n * fact(n - 1); endfunction \
+         function automatic int get_p(input int a); return P; endfunction \
+         function automatic int caller(input int P); return get_p(0); endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "early(1)").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "early(0)").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "choose(1'bx)").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "choose(1'b1)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "fact(3)").to_i128(), Some(6));
+    assert_eq!(eval_sv(&scope, "caller(3)").to_i128(), Some(9));
 }

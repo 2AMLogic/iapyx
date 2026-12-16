@@ -322,6 +322,16 @@ fn systemverilog_cases() -> Vec<Case> {
         "$clog2(u12)",
         "$clog2(u40)",
         "$bits(u40)",
+        // Cases the review of the first typing increment found wrong.
+        "A8[15]",
+        "B8[0:3]",
+        "$bits(M2[1])",
+        "M2[1]",
+        "M2[0]",
+        "{<<6{16'h3a04}}",
+        "{>>6{16'h3a04}}",
+        "$clog2(256'h1 << 200)",
+        "$clog2(u8 + u4)",
         "$bits(p)",
         "$bits(e1)",
         "$bits(nib_t'(u12))",
@@ -373,6 +383,7 @@ fn verilator_only(case: &Case) -> bool {
         || case.text.contains("p.lo")
         || case.text.contains("state_t'(")
         || case.text.contains("(pk, ")
+        || case.text.contains("M2")
 }
 
 const SV_DECLARATIONS: &str = "typedef logic [7:0] byte_t; typedef logic [1:0][3:0] nib_t; \
@@ -384,7 +395,13 @@ const SV_DECLARATIONS: &str = "typedef logic [7:0] byte_t; typedef logic [1:0][3
     localparam signed [7:0] s8 = -8'sd100; localparam integer i = -7; \
     localparam pair_t p = 8'hF5; localparam spair_t sp = 8'h85; \
     localparam byte b8 = -5; localparam shortint sh = 300; localparam int unsigned iu = 7; \
-    localparam bit [7:0] bit8 = 8'h3C;";
+    localparam bit [7:0] bit8 = 8'h3C; localparam longint lg = 64'sh123456789; \
+    localparam logic [15:8] A8 = 8'h80; localparam logic [0:7] B8 = 8'h80;";
+
+/// A parameter of two packed dimensions, which Icarus Verilog 13.0 does not
+/// read (it reports "packed array parameters are not supported yet"): written
+/// into a module only when a case that Verilator alone checks names it.
+const MULTIDIMENSIONAL: &str = " localparam logic [1:0][3:0] M2 = 8'hA5;";
 
 /// The module a set of cases is written into.
 pub fn module(fixture: &Fixture, cases: &[Case]) -> String {
@@ -395,6 +412,9 @@ pub fn module(fixture: &Fixture, cases: &[Case]) -> String {
         source.push_str(VERILOG.declarations);
         source.push('\n');
         source.push_str(VERILOG.functions);
+    }
+    if cases.iter().any(|case| case.text.contains("M2")) {
+        source.push_str(MULTIDIMENSIONAL);
     }
     source.push('\n');
     for case in cases {
@@ -558,8 +578,6 @@ fn compare(
     let seen = parse_output(output);
     let mut mismatches = Vec::new();
     let mut checked = 0;
-    let mut diagnostics = Diagnostics::new();
-    let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
     for case in cases {
         // `$clog2` of a negative value is 32 in Icarus Verilog 13.0, and the
         // bits of its unsigned reading in Verilator and here: nothing of such
@@ -567,7 +585,20 @@ fn compare(
         if !own_width && clog2_of_negative(&case.text) {
             continue;
         }
-        let Some(own) = expected(&mut evaluator, &expressions, case) else {
+        let mut case_diagnostics = Diagnostics::new();
+        let own = expected(
+            &mut Evaluator::new(&scope, &mut case_diagnostics),
+            &expressions,
+            case,
+        );
+        let reported_now = case_diagnostics.messages();
+        let Some(own) = own.filter(|_| reported_now.is_empty()) else {
+            // A case chosen for the references is one this crate shall read.
+            mismatches.push(format!(
+                "{name}: case {} `{}`: this crate gave no value, or reported {reported_now:?}",
+                case.id, case.text
+            ));
+            checked += 1;
             continue;
         };
         let skip_own = !own_width && icarus_diverges(&case.text);
@@ -735,31 +766,37 @@ fn run_verilator(dir: &Scratch, name: &str, source: &str) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-/// Drops the cases this crate cannot print (reals) and, for the two-state
-/// reference, those with an `x` or a `z` in what it prints.
-fn printable(fixture: &Fixture, cases: &[Case], two_state: bool) -> Vec<Case> {
-    let mut evaluator_source = String::new();
-    evaluator_source.push_str("`timescale 1ns/1ps\nmodule top;\n");
-    if fixture.language.is_systemverilog() {
-        evaluator_source.push_str(SV_DECLARATIONS);
-    } else {
-        evaluator_source.push_str(VERILOG.declarations);
-        evaluator_source.push('\n');
-        evaluator_source.push_str(VERILOG.functions);
-    }
-    evaluator_source.push('\n');
-    for case in cases {
-        evaluator_source.push_str(&format!("localparam R{} = ({});\n", case.id, case.text));
-    }
-    evaluator_source.push_str("endmodule\n");
-    let (scope, expressions, _) = read_module(&evaluator_source, fixture.language);
-    let mut diagnostics = Diagnostics::new();
-    let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+/// Whether the case has a real value, which the bits both references print
+/// do not describe. The mathematical functions and `$itor` give reals, and so
+/// does `half`; a case is chosen by its text alone, never by what this crate
+/// makes of it.
+fn real_valued(case: &Case) -> bool {
+    [
+        "$pow(", "$ln(", "$sqrt(", "$floor(", "$ceil(", "$itor(", "half(",
+    ]
+    .iter()
+    .any(|marker| case.text.contains(marker))
+}
+
+/// The cases whose bits can be compared: every one that has no real value.
+fn comparable(cases: &[Case]) -> Vec<Case> {
+    cases
+        .iter()
+        .filter(|case| !real_valued(case))
+        .cloned()
+        .collect()
+}
+
+/// The cases a four-state reference printed without an `x` or a `z`: the
+/// two-state reference is run on those, and which they are is the first
+/// reference's to say.
+fn known_in(cases: &[Case], output: &str) -> Vec<Case> {
+    let seen = parse_output(output);
     cases
         .iter()
         .filter(|case| {
-            expected(&mut evaluator, &expressions, case)
-                .is_some_and(|line| !two_state || !line.contains(['x', 'z']))
+            seen.get(&case.id)
+                .is_some_and(|line| !line.contains(['x', 'z']))
         })
         .cloned()
         .collect()
@@ -779,7 +816,7 @@ fn constant_expressions_match_icarus_verilog() {
     ) {
         return;
     }
-    let cases = printable(&VERILOG, &generate(600, 2, false, 0x5eed_0001), false);
+    let cases = comparable(&generate(600, 2, false, 0x5eed_0001));
     let dir = Scratch::new("iverilog");
     let source = module(&VERILOG, &cases);
     let output = run_iverilog(&dir, "four", &source);
@@ -801,122 +838,103 @@ fn constant_expressions_match_icarus_verilog() {
 
 #[test]
 fn known_expressions_match_both_references() {
-    let needs_both = "the two-state differential run compares each expression with both references";
+    let needs_both =
+        "the two-state differential run compares each expression with both references, \
+                      and Icarus Verilog says which expressions have known values";
     let have_iverilog = have_reference("iverilog", needs_both);
     let have_verilator = have_reference("verilator", needs_both);
-    if !have_iverilog && !have_verilator {
+    if !have_iverilog || !have_verilator {
         return;
     }
     let dir = Scratch::new("known");
+    eprintln!("iverilog: {}", version("iverilog", "-V"));
+    eprintln!("verilator: {}", version("verilator", "--version"));
     let mut mismatches = Vec::new();
-    let mut checked = 0;
-    let mut references: Vec<(&str, BTreeMap<usize, String>)> = Vec::new();
-    if have_iverilog {
-        eprintln!("iverilog: {}", version("iverilog", "-V"));
-    }
-    let verilog = printable(&VERILOG, &generate(600, 2, true, 0x5eed_0002), true);
-    let (source, cases) = (module(&VERILOG, &verilog), verilog);
-    let sv_all = printable(&SV, &systemverilog_cases(), true);
-    let (sv_source, sv_cases) = (
-        module(
-            &SV,
-            &sv_all
-                .iter()
-                .filter(|case| !verilator_only(case))
-                .cloned()
-                .collect::<Vec<_>>(),
+    let mut comparisons = 0;
+    let mut distinct = 0;
+    // The cases are chosen from their text, and the known ones from what
+    // Icarus Verilog prints, before this crate evaluates anything.
+    let verilog_all = comparable(&generate(600, 2, true, 0x5eed_0002));
+    let verilog_icarus = run_iverilog(&dir, "known", &module(&VERILOG, &verilog_all));
+    let verilog = known_in(&verilog_all, &verilog_icarus);
+    let sv_all = comparable(&systemverilog_cases());
+    let (sv_only, sv_shared): (Vec<Case>, Vec<Case>) = sv_all.into_iter().partition(verilator_only);
+    let sv_icarus = run_iverilog(&dir, "knownsv", &module(&SV, &sv_shared));
+    let sv_shared = known_in(&sv_shared, &sv_icarus);
+    let verilog_source = module(&VERILOG, &verilog);
+    let sv_source = module(&SV, &sv_shared);
+    let sv_only_source = module(&SV, &sv_only);
+    distinct += verilog.len() + sv_shared.len() + sv_only.len();
+    let mut outputs = Vec::new();
+    for (name, fixture, cases, source, output) in [
+        (
+            "iverilog",
+            &VERILOG,
+            &verilog,
+            &verilog_source,
+            verilog_icarus,
         ),
-        sv_all
-            .iter()
-            .filter(|case| !verilator_only(case))
-            .cloned()
-            .collect::<Vec<_>>(),
-    );
-    let (sv_only_source, sv_only) = (
-        module(
-            &SV,
-            &sv_all
-                .iter()
-                .filter(|case| verilator_only(case))
-                .cloned()
-                .collect::<Vec<_>>(),
-        ),
-        sv_all
-            .iter()
-            .filter(|case| verilator_only(case))
-            .cloned()
-            .collect::<Vec<_>>(),
-    );
-    if have_iverilog {
-        let output = run_iverilog(&dir, "known", &source);
-        let (found, count) = compare("iverilog", &VERILOG, &cases, &source, &output, false);
+        ("iverilog", &SV, &sv_shared, &sv_source, sv_icarus),
+    ] {
+        let (found, count) = compare(name, fixture, cases, source, &output, false);
         mismatches.extend(found);
-        checked += count;
-        references.push(("iverilog", parse_output(&output)));
-        let output = run_iverilog(&dir, "knownsv", &sv_source);
-        let (found, count) = compare("iverilog", &SV, &sv_cases, &sv_source, &output, false);
-        mismatches.extend(found);
-        checked += count;
-        references.push(("iverilog-sv", parse_output(&output)));
+        comparisons += count;
+        outputs.push((
+            format!("{name}-{}", fixture.language.is_systemverilog()),
+            output,
+        ));
     }
-    if have_verilator {
-        let output = run_verilator(&dir, "known", &source);
-        let (found, count) = compare("verilator", &VERILOG, &cases, &source, &output, true);
+    let verilog_verilator = run_verilator(&dir, "known", &verilog_source);
+    let sv_verilator = run_verilator(&dir, "knownsv", &sv_source);
+    let only_verilator = run_verilator(&dir, "svonly", &sv_only_source);
+    for (fixture, cases, source, output) in [
+        (&VERILOG, &verilog, &verilog_source, &verilog_verilator),
+        (&SV, &sv_shared, &sv_source, &sv_verilator),
+        (&SV, &sv_only, &sv_only_source, &only_verilator),
+    ] {
+        let (found, count) = compare("verilator", fixture, cases, source, output, true);
         mismatches.extend(found);
-        checked += count;
-        references.push(("verilator", parse_output(&output)));
-        let output = run_verilator(&dir, "knownsv", &sv_source);
-        let (found, count) = compare("verilator", &SV, &sv_cases, &sv_source, &output, true);
-        mismatches.extend(found);
-        checked += count;
-        let output = run_verilator(&dir, "svonly", &sv_only_source);
-        let (found, count) = compare("verilator", &SV, &sv_only, &sv_only_source, &output, true);
-        mismatches.extend(found);
-        checked += count;
-        eprintln!("verilator: {}", version("verilator", "--version"));
+        comparisons += count;
     }
-    // Where both references ran, they are compared with each other too.
-    let pairs = [(0usize, 2usize), (1usize, 3usize)];
-    for (left, right) in pairs {
-        let (Some((left_name, left)), Some((right_name, right))) =
-            (references.get(left), references.get(right))
-        else {
-            continue;
-        };
-        let disagreements: Vec<String> = left
-            .iter()
-            .filter_map(|(id, text)| {
-                let other = right.get(id)?;
-                // Where Icarus Verilog parts ways with the standard on an
-                // untyped parameter is not a disagreement between the runs.
-                let case = cases
-                    .iter()
-                    .chain(&sv_cases)
-                    .chain(&sv_only)
-                    .find(|case| case.id == *id)?;
-                (text != other && !clog2_of_negative(&case.text) && !icarus_diverges(&case.text))
-                    .then(|| {
-                        format!(
-                            "case {id} `{}`: {left_name} {text}, {right_name} {other}",
-                            case.text
-                        )
-                    })
-            })
-            .collect();
-        eprintln!(
-            "{left_name} and {right_name} disagree on {} expressions",
-            disagreements.len()
-        );
-        for disagreement in disagreements.iter().take(10) {
-            eprintln!("{disagreement}");
+    // The references are compared with each other on the cases both ran: the
+    // Verilog set, and the IEEE 1800 set Icarus Verilog reads.
+    let mut disagreements = Vec::new();
+    for (cases, icarus, verilator) in [
+        (&verilog, &outputs[0].1, &verilog_verilator),
+        (&sv_shared, &outputs[1].1, &sv_verilator),
+    ] {
+        let (left, right) = (parse_output(icarus), parse_output(verilator));
+        for case in cases {
+            // Where Icarus Verilog parts ways with the standard on an untyped
+            // parameter is not a disagreement between the runs.
+            if clog2_of_negative(&case.text) || icarus_diverges(&case.text) {
+                continue;
+            }
+            if left.get(&case.id) != right.get(&case.id) {
+                disagreements.push(format!(
+                    "case {} `{}`: iverilog {:?}, verilator {:?}",
+                    case.id,
+                    case.text,
+                    left.get(&case.id),
+                    right.get(&case.id)
+                ));
+            }
         }
-        assert!(
-            disagreements.is_empty(),
-            "the references disagree: {disagreements:?}"
-        );
     }
     eprintln!(
-        "{checked} known expressions checked, {} mismatches",
+        "iverilog and verilator disagree on {} expressions",
+        disagreements.len()
+    );
+    for disagreement in disagreements.iter().take(10) {
+        eprintln!("{disagreement}");
+    }
+    assert!(
+        disagreements.is_empty(),
+        "the references disagree: {disagreements:?}"
+    );
+    eprintln!(
+        "{distinct} distinct known expressions, {comparisons} comparisons against the \
+         references, {} mismatches",
         mismatches.len()
     );
     for mismatch in mismatches.iter().take(25) {

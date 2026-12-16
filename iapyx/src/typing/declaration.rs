@@ -892,7 +892,7 @@ fn bindings_of(
                 }
                 let item_type = evaluator.with_dimensions(&ty, &item);
                 if let Some(value) = item.value() {
-                    evaluator.evaluate(&value, Some(&item_type));
+                    evaluator.check_assignment(&value, &item_type);
                 }
                 if let Some(text) = name_of(item.syntax()) {
                     bindings.push((text, Binding::variable(item_type)));
@@ -920,7 +920,7 @@ fn variable_bindings(
     for item in names {
         let item_type = evaluator.with_dimensions(&ty, &item);
         if let Some(value) = item.value() {
-            evaluator.evaluate(&value, Some(&item_type));
+            evaluator.check_assignment(&value, &item_type);
         }
         if let Some(text) = name_of(item.syntax()) {
             bindings.push((text, Binding::variable(item_type)));

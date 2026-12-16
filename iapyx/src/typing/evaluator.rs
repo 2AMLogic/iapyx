@@ -188,6 +188,13 @@ impl<'a> Evaluator<'a> {
         }
     }
 
+    /// Types `expr` as the right-hand side of an assignment to `target`
+    /// without asking for a value: an initializer of a variable or a net is
+    /// not a constant expression, so only its type is checked.
+    pub fn check_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
+        self.eval(expr, Context::of_target(target), false);
+    }
+
     /// The scale of time of the scope.
     pub(crate) fn time_scale(&self) -> TimeScale {
         let declared = self.scope.time_scale();

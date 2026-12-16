@@ -247,24 +247,38 @@ impl Evaluator<'_> {
         let Some(bits) = self.integral_argument("clog2", &evaluated, range) else {
             return Evaluated::error();
         };
+        let Some(bits) = bits else {
+            return Evaluated::new(DataType::int(), None);
+        };
         if !bits.is_two_state() {
             return Evaluated::new(DataType::int(), Some(Value::unknown(32, Sign::Signed)));
         }
-        let number = bits.to_u128().unwrap_or(u128::MAX);
-        int(if number <= 1 {
-            0
-        } else {
-            (number - 1).ilog2() as i128 + 1
-        })
+        // The argument is read as unsigned, over its whole width: the ceiling
+        // of the logarithm is the position of the highest one bit, plus one
+        // when any lower bit is set.
+        let mut highest = None;
+        let mut lower_set = false;
+        for i in (0..bits.width()).rev() {
+            if bits.bit(i) == Bit::One {
+                if highest.is_none() {
+                    highest = Some(i);
+                } else {
+                    lower_set = true;
+                    break;
+                }
+            }
+        }
+        int(highest.map_or(0, |top| i128::from(top) + i128::from(lower_set)))
     }
 
-    /// The bits of an integral argument, or `None` after a diagnostic.
+    /// The bits of an integral argument: `None` after a diagnostic, and
+    /// `Some(None)` when the argument is typed but has no value.
     fn integral_argument(
         &mut self,
         name: &str,
         evaluated: &Evaluated,
         range: TextRange,
-    ) -> Option<Vec4> {
+    ) -> Option<Option<Vec4>> {
         if evaluated.ty == DataType::Error {
             return None;
         }
@@ -278,7 +292,7 @@ impl Evaluator<'_> {
             );
             return None;
         }
-        evaluated.value.as_ref().and_then(integral_bits)
+        Some(evaluated.value.as_ref().and_then(integral_bits))
     }
 
     /// `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`,
@@ -506,25 +520,27 @@ impl Evaluator<'_> {
                 )
             }
             "bitstoreal" => match self.integral_argument(name, &evaluated, range) {
-                Some(bits) if bits.is_two_state() => {
+                Some(Some(bits)) if bits.is_two_state() => {
                     let low = bits.resized(64, Sign::Unsigned).to_u128().unwrap_or(0);
                     Evaluated::new(
                         DataType::real(),
                         Some(Value::Real(f64::from_bits(low as u64))),
                     )
                 }
-                Some(_) => unknown_real(),
+                Some(Some(_)) => unknown_real(),
+                Some(None) => Evaluated::new(DataType::real(), None),
                 None => Evaluated::error(),
             },
             "bitstoshortreal" => match self.integral_argument(name, &evaluated, range) {
-                Some(bits) if bits.is_two_state() => {
+                Some(Some(bits)) if bits.is_two_state() => {
                     let low = bits.resized(32, Sign::Unsigned).to_u128().unwrap_or(0);
                     Evaluated::new(
                         DataType::real(),
                         Some(Value::Real(f32::from_bits(low as u32) as f64)),
                     )
                 }
-                Some(_) => unknown_real(),
+                Some(Some(_)) => unknown_real(),
+                Some(None) => Evaluated::new(DataType::real(), None),
                 None => Evaluated::error(),
             },
             "realtobits" if numeric => Evaluated::new(
@@ -577,6 +593,16 @@ impl Evaluator<'_> {
         let Some(bits) = self.integral_argument(name, &evaluated, range) else {
             return Evaluated::error();
         };
+        let result_type = if name == "countones" {
+            DataType::int()
+        } else {
+            DataType::logic()
+        };
+        let Some(bits) = bits else {
+            return Evaluated::new(result_type, None);
+        };
+        // These count the bits that are one; an `x` or a `z` bit is not one
+        // (IEEE 1800-2017 §20.9). Only `$isunknown` looks at the unknown bits.
         let (mut ones, mut unknowns) = (0u32, 0u32);
         for i in 0..bits.width() {
             match bits.bit(i) {
@@ -585,26 +611,11 @@ impl Evaluator<'_> {
                 _ => unknowns += 1,
             }
         }
-        if name == "countones" {
-            return if unknowns == 0 {
-                int(ones as i128)
-            } else {
-                Evaluated::new(DataType::int(), Some(Value::unknown(32, Sign::Signed)))
-            };
+        match name {
+            "countones" => int(ones as i128),
+            "onehot" => flag(Some(Bit::from_bool(ones == 1))),
+            "onehot0" => flag(Some(Bit::from_bool(ones <= 1))),
+            _ => flag(Some(Bit::from_bool(unknowns > 0))),
         }
-        let answer = match name {
-            "onehot" => match (ones, unknowns) {
-                (1, 0) => Bit::One,
-                (0, 0) | (2.., _) => Bit::Zero,
-                _ => Bit::X,
-            },
-            "onehot0" => match (ones, unknowns) {
-                (0..=1, 0) => Bit::One,
-                (2.., _) => Bit::Zero,
-                _ => Bit::X,
-            },
-            _ => Bit::from_bool(unknowns > 0),
-        };
-        flag(Some(answer))
     }
 }
