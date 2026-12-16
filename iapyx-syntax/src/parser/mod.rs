@@ -905,7 +905,9 @@ impl<'s> Parser<'s> {
         self.kind().is_data_type_keyword() && matches!(self.nth(1), COMMA | SEMI | RPAREN)
     }
 
-    /// The optional `integer`, `real`, `time` or `realtime` of a parameter.
+    /// The optional `integer`, `real`, `time` or `realtime` of a parameter,
+    /// of a function's return type or of a port of a task or function
+    /// (§A.2.7 `task_port_type`).
     fn opt_type(&mut self) {
         if self.at_any(&[KW_integer, KW_real, KW_time, KW_realtime]) {
             self.bump();
@@ -1890,41 +1892,37 @@ impl<'s> Parser<'s> {
     fn port_connections(&mut self, actual: fn(&mut Self)) {
         let mark = self.start(PORT_CONNECTIONS);
         self.expect(LPAREN);
-        while !self.at_any(&[RPAREN, EOF]) {
-            let connection = self.start(PORT_CONNECTION);
-            if self.at(COMMA) {
-                self.complete(connection);
-                self.bump();
-                continue;
-            }
-            if self.at(DOT) && self.nth(1) == STAR {
-                // `.*` connects every port of the instance by name (IEEE
-                // 1800), which Icarus Verilog reads in its Verilog-2005 mode.
-                self.bump();
-                self.bump();
-            } else {
-                self.attributes();
-                if self.at(DOT) {
+        if !self.at_any(&[RPAREN, EOF]) {
+            loop {
+                // Keep an empty slot even when the comma is followed by the closing parenthesis.
+                let connection = self.start(PORT_CONNECTION);
+                if self.at(DOT) && self.nth(1) == STAR {
                     self.bump();
-                    self.name();
-                    if self.at_paren_expr() {
-                        let args = self.start(ARG_LIST);
+                    self.bump();
+                } else if !self.at_any(&[COMMA, RPAREN]) {
+                    self.attributes();
+                    if self.at(DOT) {
                         self.bump();
-                        if !self.at(RPAREN) {
-                            let arg = self.start(ARG);
-                            actual(self);
-                            self.complete(arg);
+                        self.name();
+                        if self.at_paren_expr() {
+                            let args = self.start(ARG_LIST);
+                            self.bump();
+                            if !self.at(RPAREN) {
+                                let arg = self.start(ARG);
+                                actual(self);
+                                self.complete(arg);
+                            }
+                            self.expect(RPAREN);
+                            self.complete(args);
                         }
-                        self.expect(RPAREN);
-                        self.complete(args);
+                    } else {
+                        actual(self);
                     }
-                } else {
-                    actual(self);
                 }
-            }
-            self.complete(connection);
-            if !self.eat(COMMA) {
-                break;
+                self.complete(connection);
+                if !self.eat(COMMA) || self.at(EOF) {
+                    break;
+                }
             }
         }
         self.expect(RPAREN);
@@ -2076,8 +2074,10 @@ impl<'s> Parser<'s> {
     }
 
     /// One port of a task or function: `[input | output | inout] [reg]
-    /// [signed] [range] name [= expr]` (§A.2.1.1). In a header the
-    /// direction may be left out to continue the previous one.
+    /// [signed] [range] name [= expr]` (§A.2.1.1), the `reg` also a
+    /// `task_port_type` (`integer`, `real`, `realtime`, `time`, §A.2.7).
+    /// In a header, or after the first name of a declaration in a body,
+    /// the direction may be left out to continue the previous one.
     fn tf_port(&mut self, in_header: bool) {
         let mark = self.start(TF_PORT);
         self.attributes();
@@ -2091,6 +2091,7 @@ impl<'s> Parser<'s> {
             self.bump();
             self.complete(net);
         }
+        self.opt_type();
         self.opt_type_name();
         self.opt_signing();
         self.opt_dimension();
@@ -2116,8 +2117,10 @@ impl<'s> Parser<'s> {
                 KW_input | KW_output | KW_inout => {
                     let item = self.start(BLOCK_ITEM);
                     self.tf_port(false);
+                    // Each name after the first continues the direction and
+                    // the type of the port before it (`list_of_port_identifiers`).
                     while self.eat(COMMA) {
-                        self.tf_port(false);
+                        self.tf_port(true);
                     }
                     self.expect(SEMI);
                     self.complete(item);

@@ -1,12 +1,11 @@
 # Architecture
 
-**Status: nothing simulates yet.** The workspace holds the kernel's value
-layer, the preprocessor and the lexer and parser for Verilog-2005 and
-SystemVerilog. The `iapyx` crate resolves names and elaborates the
-hierarchy of instances with its parameters and generate blocks.
-This document is the map the engine is
-built into: the crates, the path data takes from source text to results, and
-the rules that keep the map true to the repository as code lands.
+The simulation kernel is planned. The workspace holds the kernel's value
+layer, the preprocessor, and the lexer and parser for Verilog-2005 and
+SystemVerilog. The `iapyx` crate provides name resolution over the syntax
+tree. Its elaborator reads parsed units directly, resolves the instance
+hierarchy, parameters and generate blocks, and lowers declarations and
+processes into the design tables.
 
 `iapyx/tests/docs.rs` reads this document next to `Cargo.toml`. A crate
 that joins or leaves the workspace fails `cargo test` until the crate table
@@ -21,7 +20,7 @@ workspace member as `Cargo.toml` names it.
 
 | Crate | Stage | Status | What it does |
 |---|---|---|---|
-| `iapyx` | driver | built | The published crate. It holds [name resolution](../iapyx/src/names/mod.rs) over the syntax tree and elaborates the instance hierarchy. Coverage is tracked by language section for [name resolution](name-resolution-coverage.md) and [elaboration](elaboration-coverage.md). A stage that has no crate of its own yet starts here. |
+| `iapyx` | driver | built | The published crate holds [name resolution](../iapyx/src/names/mod.rs), the elaborator and the kernel-facing [design tables](elaborated-design.md). See the coverage by language section for [name resolution](name-resolution-coverage.md) and [elaboration](elaboration-coverage.md). A stage that has no crate of its own yet starts here. |
 | `tools/preproc-fuzz` | tool | built | The fuzz target of `iapyx-preproc`: random directive soup preprocessed for a bounded time in CI, with the source map checked on every input. It takes no part in a run. |
 | `tools/result-compare` | tool | built | Compares two simulation runs: value change dumps signal by signal at each time with four-state values, `$display` output as text under a normalisation list, and exit status and `$finish` time ([README](../tools/result-compare/README.md), [rules](comparison.md)). It takes no part in a run. |
 | `tools/timing-census` | tool | built | Counts the gate-level timing and SDF constructs in pinned cell libraries; the census behind [`gate-level.md`](gate-level.md). It takes no part in a run. |
@@ -56,7 +55,7 @@ stage's input.
 |---|---|---|---|---|
 | Preprocessing | Source text | Directives resolved: macros expanded, files included, conditionals decided. Every position still maps to its original file, line and column. | `iapyx-preproc` | built |
 | Parsing | Preprocessed text | A lossless syntax tree that keeps every token, and a typed view over it. | `iapyx-syntax` | built |
-| Elaboration | A syntax tree | The design as a hierarchy of instances, nets and processes, with parameters and generate constructs resolved. | `iapyx` | planned |
+| Elaboration | Parsed compilation units with source maps | Design tables for instances, scopes, objects and processes, with parameters and generate constructs resolved. See [coverage](elaboration-coverage.md). | `iapyx` | built |
 | Annotation | An elaborated gate-level design and an SDF file | The same design with delays attached. | `iapyx` | planned |
 | Compilation | An elaborated design, annotated where it has an SDF file | The kernel's intermediate representation. | `iapyx` | planned |
 | Simulation | The intermediate representation and the run options | Value changes over simulated time, under the standard's scheduling semantics, until the design finishes. | `iapyx`, `iapyx-value` | planned |
@@ -85,9 +84,8 @@ piece of behaviour implements is cited where it is implemented. By stage:
   [grammar-coverage.md](grammar-coverage.md) lists as read, and cites
   them in the code.
 - Elaboration and compilation: hierarchy, parameters and generate
-  constructs, each tracked by section in
-  [elaboration-coverage.md](elaboration-coverage.md), then assignments, gate
-  and switch types and specify blocks.
+  constructs, assignments, gates, switches and timing constructs, tracked
+  by section in [elaboration-coverage.md](elaboration-coverage.md).
 - Annotation: IEEE 1497, Standard Delay Format.
 - Simulation: the scheduling semantics (IEEE 1800, clause 4), four-state
   logic and strengths.
