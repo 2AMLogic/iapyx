@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-16
 
+- **PR #218**: feat: elaborate type, unpacked array and string parameters
+- **PR #230**: feat: resolve a generic interface port through its connection
+- **PR #231**: test: share simulator discovery between two differential suites
+- **Issue #237** (closed): docs/typing-coverage.md records stale differential counts (689/1,304 vs 697/1,312 measured)
+- **Issue #229** (closed): Share simulator discovery between the elaboration and name-resolution differential tests
 - **PR #222**: fix: give string literals their vector truth in elaboration constants
 - **PR #225**: feat: report a net or a variable used before its declaration
 - **PR #224**: refactor: share integer literal decoding between elaboration and typing
