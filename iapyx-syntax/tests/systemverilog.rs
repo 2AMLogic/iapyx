@@ -62,6 +62,7 @@ impl Named for StmtKind {
     fn name(&self) -> &'static str {
         match self {
             StmtKind::Null => "null",
+            StmtKind::Unclassified => "unclassified",
             StmtKind::Seq(_) => "seq",
             StmtKind::Par(_) => "par",
             StmtKind::If(_) => "if",

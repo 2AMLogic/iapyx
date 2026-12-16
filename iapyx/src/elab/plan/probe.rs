@@ -12,9 +12,9 @@ use iapyx_syntax::SyntaxNode;
 
 use super::eval::{self, unescape, Constants};
 use super::value::Value;
-use super::{render_path, Design, ScopeId, ScopeKind};
+use super::{render_path, Plan, ScopeId, ScopeKind};
 
-impl Design {
+impl Plan {
     /// Every probe of the design, one line each, in the order of the scopes.
     /// `Err` names the first probe elaboration cannot print.
     pub fn probe_lines(&self) -> Result<Vec<String>, String> {
@@ -101,7 +101,7 @@ fn expand(
 }
 
 struct Probe<'a> {
-    design: &'a Design,
+    design: &'a Plan,
     scope: ScopeId,
     errors: Vec<String>,
 }

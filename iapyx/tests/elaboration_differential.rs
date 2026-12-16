@@ -3,7 +3,7 @@
 //! Each program prints `%m`, the hierarchical name of the scope each process
 //! stands in, and the parameters it names, with `$display("%m %0d", P)`.
 //! Elaboration answers the same lines from the instance tree it builds
-//! ([`iapyx::elab::Design::probe_lines`]), so the paths of every instance,
+//! ([`iapyx::elab::probe::lines`]), so the paths of every instance,
 //! instance array element and generate block, and the value of every
 //! parameter under its overrides, are compared with what the references
 //! print. The programs are ones both references accept, so every difference
@@ -23,7 +23,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use iapyx::elab::{elaborate, SourceFile};
+use iapyx::design::{Code, Found, Section};
+use iapyx::elab::{elaborate, probe, SourceFile};
 use iapyx_syntax::Language;
 
 #[path = "../../tools/oracle/pin.rs"]
@@ -494,19 +495,45 @@ fn lines(output: &str) -> Vec<String> {
     lines
 }
 
-fn ours(source: &str, language: Language) -> Result<Vec<String>, String> {
+fn ours(source: &str, language: Language, gate_array: bool) -> Result<Vec<String>, String> {
     let parsed = language.parse(source);
     if !parsed.is_ok() {
         return Err(format!("the parser reports: {}", parsed.render("top.sv")));
     }
-    let design = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
-    if !design.diagnostics.is_empty() {
-        return Err(format!(
-            "elaboration reports: {}",
-            design.render_diagnostics()
-        ));
+    let files = vec![SourceFile::new("top.sv", parsed)];
+    let elaborated = elaborate(files.clone(), None);
+    if gate_array {
+        let [diagnostic] = elaborated.diagnostics.as_slice() else {
+            return Err(format!(
+                "expected one gate array diagnostic: {}",
+                elaborated.render()
+            ));
+        };
+        if diagnostic.code != Code::Unsupported
+            || diagnostic.section != Some(Section::InstanceArrays)
+            || diagnostic
+                .loc
+                .and_then(|loc| elaborated.design.position(loc))
+                .is_none()
+            || elaborated.design.is_complete()
+            || !matches!(
+                elaborated.design.find("top.g1[0]"),
+                Some(Found::Instance(_))
+            )
+            || !matches!(
+                elaborated.design.find("top.g1[1]"),
+                Some(Found::Instance(_))
+            )
+        {
+            return Err(format!(
+                "gate array hierarchy or diagnostic is missing: {}",
+                elaborated.render()
+            ));
+        }
+    } else if elaborated.has_errors() {
+        return Err(format!("elaboration reports: {}", elaborated.render()));
     }
-    let mut lines = design.probe_lines()?;
+    let mut lines = probe::lines(files, None)?;
     lines.sort();
     Ok(lines)
 }
@@ -622,7 +649,7 @@ fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters
             }
         ));
         fs::write(&source, program).expect("the source");
-        let ours = ours(program, *language);
+        let ours = ours(program, *language, *name == "gates");
         eprintln!("case {index} ({name}): {ours:?}");
         for (simulator, _path, version) in &references {
             if let Some(reason) = icarus_only.filter(|_| *simulator == "verilator") {
@@ -661,7 +688,7 @@ fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
     for (index, program) in REJECTED.iter().enumerate() {
         let source = work.join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
-        match ours(program, Language::SystemVerilog) {
+        match ours(program, Language::SystemVerilog, false) {
             Err(error) if !error.starts_with("the parser") => {}
             Err(error) => failures.push(format!(
                 "rejected case {index}: iapyx reports a parse error: {error}"

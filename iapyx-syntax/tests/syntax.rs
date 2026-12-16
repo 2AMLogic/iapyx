@@ -824,6 +824,7 @@ endmodule";
         .iter()
         .map(|stmt| match stmt.kind() {
             StmtKind::Null => "null",
+            StmtKind::Unclassified => "unclassified",
             StmtKind::Seq(_) => "seq",
             StmtKind::Par(_) => "par",
             StmtKind::If(_) => "if",
