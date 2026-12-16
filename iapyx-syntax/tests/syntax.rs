@@ -2324,6 +2324,214 @@ fn an_unterminated_attribute_instance_does_not_panic() {
     }
 }
 
+/// The texts of expression nodes, each read through the typed view.
+fn expression_texts(nodes: impl IntoIterator<Item = SyntaxNode>) -> Vec<String> {
+    nodes
+        .into_iter()
+        .map(|node| {
+            ast::expr_of(node.clone())
+                .unwrap_or_else(|| panic!("{} is no expression", node.text()))
+                .text()
+                .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn an_attribute_instance_after_an_operator_is_read_and_dropped() {
+    // `expression` takes an attribute instance after a unary operator and
+    // after a binary operator, and `conditional_expression` after its `?`
+    // (Annex A.8). The instance stays in the tree beside its operator, and
+    // the operand is read through it.
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let parsed = language.parse(concat!(
+            "module m;\n",
+            "  reg a, b, c, d;\n",
+            "  initial begin\n",
+            "    a = b + (* k *) c;\n",
+            "    a = !(* k *) b;\n",
+            "    a = b ? (* k *) c : d;\n",
+            "  end\n",
+            "endmodule\n",
+        ));
+        assert!(parsed.is_ok(), "{language:?}:\n{}", parsed.render("test.v"));
+        let first = |kind| {
+            parsed
+                .syntax()
+                .descendant(kind)
+                .unwrap_or_else(|| panic!("no {kind:?} in {language:?}"))
+        };
+        let binary = ast::BinaryExpr::cast(first(BINARY_EXPR)).unwrap();
+        assert_eq!(binary.lhs().unwrap().text(), "b", "{language:?}");
+        assert_eq!(binary.rhs().unwrap().text(), "c", "{language:?}");
+        assert_eq!(
+            binary.syntax().child_node(ATTRIBUTE).unwrap().text(),
+            "(* k *)"
+        );
+        let unary = ast::UnaryExpr::cast(first(UNARY_EXPR)).unwrap();
+        assert_eq!(unary.op(), Some("!"), "{language:?}");
+        assert_eq!(unary.operand().unwrap().text(), "b", "{language:?}");
+        assert_eq!(
+            unary.syntax().child_node(ATTRIBUTE).unwrap().text(),
+            "(* k *)"
+        );
+        let conditional = ast::ConditionalExpr::cast(first(CONDITIONAL_EXPR)).unwrap();
+        assert_eq!(conditional.condition().unwrap().text(), "b", "{language:?}");
+        assert_eq!(conditional.then_expr().unwrap().text(), "c", "{language:?}");
+        assert_eq!(conditional.else_expr().unwrap().text(), "d", "{language:?}");
+        assert_eq!(
+            conditional.syntax().child_node(ATTRIBUTE).unwrap().text(),
+            "(* k *)"
+        );
+        // A chain of operators each takes one, and the operands keep their order.
+        let parsed = language.parse(concat!(
+            "module m;\n",
+            "  reg [3:0] a, b, c;\n",
+            "  initial a = b + (* k1 *) (* k2 *) c * (* k3 *) -(* k4 *) c;\n",
+            "endmodule\n",
+        ));
+        assert!(parsed.is_ok(), "{language:?}:\n{}", parsed.render("test.v"));
+        let sum = ast::BinaryExpr::cast(parsed.syntax().descendant(BINARY_EXPR).unwrap()).unwrap();
+        assert_eq!(sum.op(), Some("+"), "{language:?}");
+        assert_eq!(sum.lhs().unwrap().text(), "b");
+        let product = ast::BinaryExpr::cast(sum.rhs().unwrap()).unwrap();
+        assert_eq!(product.op(), Some("*"), "{language:?}");
+        assert_eq!(product.lhs().unwrap().text(), "c");
+        let negation = ast::UnaryExpr::cast(product.rhs().unwrap()).unwrap();
+        assert_eq!(negation.op(), Some("-"), "{language:?}");
+        assert_eq!(negation.operand().unwrap().text(), "c");
+    }
+}
+
+#[test]
+fn a_call_takes_an_attribute_instance_before_its_argument_list() {
+    // `hierarchical_identifier [ attribute_instance ] ( list_of_arguments )`
+    // of IEEE 1800 (A.8.2), which Icarus Verilog 13.0 reads in its
+    // Verilog-2005 mode as well.
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let parsed = language
+            .parse("module m; reg a, b; initial a = f (* k1 *) (* k2 = 1 *) (b); endmodule");
+        assert!(parsed.is_ok(), "{language:?}:\n{}", parsed.render("test.v"));
+        let call = ast::Call::cast(parsed.syntax().descendant(CALL).unwrap()).unwrap();
+        assert_eq!(call.callee().unwrap().text(), "f", "{language:?}");
+        let arguments: Vec<String> = call
+            .args()
+            .unwrap()
+            .exprs()
+            .map(|expr| expr.text().to_owned())
+            .collect();
+        assert_eq!(arguments, ["b"], "{language:?}");
+        let instances: Vec<String> = call
+            .syntax()
+            .child_nodes(ATTRIBUTE)
+            .map(|node| node.text().to_owned())
+            .collect();
+        assert_eq!(instances, ["(* k1 *)", "(* k2 = 1 *)"], "{language:?}");
+        // An argument takes one before it: an iapyx extension, since an
+        // ordered argument is an expression (A.8.3); Icarus Verilog 13.0
+        // rejects it and Verilator 5.054 accepts it.
+        let parsed = language
+            .parse("module m; reg a, b, c; initial a = f((* k1 *) b, (* k2 *) c); endmodule");
+        assert!(parsed.is_ok(), "{language:?}:\n{}", parsed.render("test.v"));
+        let call = ast::Call::cast(parsed.syntax().descendant(CALL).unwrap()).unwrap();
+        let arguments: Vec<String> = call
+            .args()
+            .unwrap()
+            .exprs()
+            .map(|expr| expr.text().to_owned())
+            .collect();
+        assert_eq!(arguments, ["b", "c"], "{language:?}");
+        // A system task takes none.
+        let system = "module m; reg b; initial $display (* k *) (b); endmodule";
+        assert!(!language.parse(system).is_ok(), "{language:?}: {system}");
+        // A task called as a statement takes one in IEEE 1800 only
+        // (A.6.9, A.8.2); Icarus Verilog 13.0 rejects it in 2012 mode.
+        let task = "module m; task t(input a); endtask initial t (* k *) (1); endmodule";
+        let parsed = language.parse(task);
+        assert_eq!(
+            parsed.is_ok(),
+            language == Language::SystemVerilog,
+            "{language:?}:\n{}",
+            parsed.render("test.v")
+        );
+    }
+}
+
+#[test]
+fn an_attribute_instance_after_a_binary_operator_of_a_constraint_is_read() {
+    let source = "class c; rand bit a, b; constraint k { a <-> (* k *) b; if (a -> (* k *) b) a; if (a <-> (* k *) b) a; } endclass";
+    let parsed = Language::SystemVerilog.parse(source);
+    assert!(parsed.is_ok(), "{}", parsed.render("test.sv"));
+}
+
+#[test]
+fn a_misplaced_attribute_instance_keeps_a_unary_operand() {
+    let parsed = Language::Verilog2005
+        .parse("module m; reg b, c; reg [3:0] r; initial r = {(* k *) -b, c}; endmodule");
+    assert_eq!(parsed.diagnostics().len(), 1, "{}", parsed.render("test.v"));
+    assert!(parsed.syntax().descendant(UNARY_EXPR).is_some());
+}
+
+#[test]
+fn an_attribute_instance_before_an_operand_is_reported_and_the_operand_kept() {
+    // Nowhere else does `expression` take one. Icarus Verilog 13.0 rejects
+    // each form here and Verilator 5.054 accepts it; the instance is
+    // reported once at its `(`, and the operand after it is read whole.
+    const MESSAGE: &str = "an attribute instance may stand before an operand only after a unary operator, a binary operator or the `?` of a conditional";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let reported = |source: &str| {
+            let parsed = language.parse(source);
+            let [diagnostic] = parsed.diagnostics() else {
+                panic!(
+                    "{language:?}: one diagnostic for {source}:\n{}",
+                    parsed.render("test.v")
+                )
+            };
+            assert_eq!(diagnostic.message, MESSAGE, "{language:?}: {source}");
+            assert_eq!(parsed.syntax().text_at(diagnostic.range), "(");
+            assert_eq!(parsed.syntax().text(), source, "the round trip");
+            parsed
+        };
+        let parsed = reported("module m; reg a, b, c; initial a = {(* k *) b, c}; endmodule");
+        let concat = ast::Concat::cast(parsed.syntax().descendant(CONCAT).unwrap()).unwrap();
+        assert_eq!(
+            expression_texts(concat.operands()),
+            ["b", "c"],
+            "{language:?}"
+        );
+        let parsed = reported("module m; reg a, b; initial a = {2{(* k *) b}}; endmodule");
+        let replication =
+            ast::Replication::cast(parsed.syntax().descendant(REPLICATION).unwrap()).unwrap();
+        assert_eq!(expression_texts([replication.count().unwrap()]), ["2"]);
+        assert_eq!(
+            expression_texts(replication.operand().unwrap().operands()),
+            ["b"],
+            "{language:?}"
+        );
+        let parsed = reported("module m; reg a, b; initial a = (* k *) b; endmodule");
+        let assign =
+            ast::BlockingAssign::cast(parsed.syntax().descendant(BLOCKING_ASSIGN).unwrap())
+                .unwrap();
+        assert_eq!(
+            expression_texts([assign.value().unwrap()]),
+            ["b"],
+            "{language:?}"
+        );
+        let parsed = reported("module m; reg a, b, c; initial a = ((* k *) b) + c; endmodule");
+        let sum = ast::BinaryExpr::cast(parsed.syntax().descendant(BINARY_EXPR).unwrap()).unwrap();
+        let parenthesis = ast::ParenExpr::cast(sum.lhs().unwrap()).unwrap();
+        assert_eq!(expression_texts([parenthesis.inner().unwrap()]), ["b"]);
+        let parsed = reported("module m; reg [3:0] a, b; initial a = b[(* k *) 0]; endmodule");
+        let select = parsed.syntax().descendant(SELECT).unwrap();
+        assert_eq!(expression_texts(ast::exprs(&select)), ["0"], "{language:?}");
+        let parsed = reported("module m; reg a, b, c, d; initial a = b ? c : (* k *) d; endmodule");
+        let conditional =
+            ast::ConditionalExpr::cast(parsed.syntax().descendant(CONDITIONAL_EXPR).unwrap())
+                .unwrap();
+        assert_eq!(expression_texts([conditional.else_expr().unwrap()]), ["d"]);
+    }
+}
+
 #[test]
 fn a_backslash_ending_a_string_at_the_end_of_the_file_round_trips() {
     for source in [

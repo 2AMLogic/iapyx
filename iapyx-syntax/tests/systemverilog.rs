@@ -5412,6 +5412,72 @@ fn attributes_lead_any_compilation_unit_declaration() {
 }
 
 #[test]
+fn attributes_follow_the_operators_of_ieee_1800_and_stand_before_the_arguments_of_a_call() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  logic a, b;\n",
+        "  int r;\n",
+        "  class C; function int f(int x); return x; endfunction endclass\n",
+        "  C c = new;\n",
+        "  initial begin\n",
+        "    r = a -> (* k1 *) b;\n",
+        "    r = a <-> (* k2 *) b;\n",
+        "    r = c.f (* k3 *) (1);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let implications: Vec<ast::BinaryExpr> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == BINARY_EXPR)
+        .map(ast::BinaryExpr::from_syntax)
+        .collect();
+    assert_eq!(implications.len(), 2);
+    for (implication, (operator, instance)) in implications
+        .iter()
+        .zip([("->", "(* k1 *)"), ("<->", "(* k2 *)")])
+    {
+        assert_eq!(implication.op(), Some(operator));
+        assert_eq!(implication.lhs().unwrap().text(), "a");
+        assert_eq!(implication.rhs().unwrap().text(), "b");
+        assert_eq!(
+            implication.syntax().child_node(ATTRIBUTE).unwrap().text(),
+            instance
+        );
+    }
+    let call = ast::Call::cast(node(&parsed, CALL)).unwrap();
+    assert_eq!(call.callee().unwrap().name(), Some("c"));
+    let arguments: Vec<String> = call
+        .args()
+        .unwrap()
+        .exprs()
+        .map(|expr| expr.text().to_owned())
+        .collect();
+    assert_eq!(arguments, ["1"]);
+    assert_eq!(
+        call.syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* k3 *)"
+    );
+    // The other positions of an expression take none, in IEEE 1800 as in
+    // Verilog-2005.
+    for source in [
+        "module m; int a, b; int r; initial r = {>>{(* k *) a, b}}; endmodule",
+        "module m; int a, b; int r; initial r = {(* k *) a, b}; endmodule",
+    ] {
+        let parsed = parse_systemverilog(source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("one diagnostic for {source}:\n{}", parsed.render("test.sv"))
+        };
+        assert_eq!(
+            diagnostic.message,
+            "an attribute instance may stand before an operand only after a unary operator, a binary operator or the `?` of a conditional",
+            "{source}"
+        );
+        assert_eq!(parsed.syntax().text_at(diagnostic.range), "(", "{source}");
+    }
+}
+
+#[test]
 fn qualified_constraints_keep_their_qualifiers() {
     let parsed = ok(concat!(
         "class C;\n",

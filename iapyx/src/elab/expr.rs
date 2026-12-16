@@ -26,7 +26,7 @@ impl Elaborator {
             EXPR => {
                 let Some(inner) = node
                     .children_with_tokens()
-                    .find(|element| !element.is_trivia())
+                    .find(|element| !element.is_trivia() && element.kind() != ATTRIBUTE)
                 else {
                     return self.unread_expr(loc);
                 };
