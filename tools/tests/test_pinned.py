@@ -4,10 +4,9 @@ outside its destination. Nothing here needs the network: every URL is a
 file:// one."""
 
 import hashlib
-import importlib.machinery
-import importlib.util
 import io
 import shutil
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -16,13 +15,13 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parent.parent
 PINNED = TOOLS / "pinned.py"
 
+sys.path.insert(0, str(TOOLS))
+
+from testsupport import load_module  # noqa: E402
+
 
 def load_pinned():
-    loader = importlib.machinery.SourceFileLoader("pinned", str(PINNED))
-    spec = importlib.util.spec_from_loader("pinned", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return load_module("pinned", PINNED)
 
 
 def tar_of(directory, members):

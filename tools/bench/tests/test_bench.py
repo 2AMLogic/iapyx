@@ -1,24 +1,11 @@
 """tools/bench/bench against the fake simulators: the spans it reports, the
 runs it refuses, the table it validates and the rows it prints."""
 
-import importlib.machinery
-import importlib.util
 import json
 import tomllib
 import unittest
-from pathlib import Path
 
-from support import ROOT_BENCHMARKS, BenchCase, design, digest_of, gate
-
-SCRIPT = Path(__file__).resolve().parent.parent / "bench"
-
-
-def load_script():
-    loader = importlib.machinery.SourceFileLoader("bench", str(SCRIPT))
-    spec = importlib.util.spec_from_loader("bench", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+from support import ROOT_BENCHMARKS, BenchCase, design, digest_of, gate, load_script
 
 
 class Spans(BenchCase):

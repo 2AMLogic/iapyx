@@ -1,8 +1,8 @@
 """Corpus fixtures for the tools' tests: a design's archive, its manifest
 entry, a manifest over the entries and the fake simulators a test installs.
 
-tools/bench/tests/support.py and tools/corpus/tests/support.py each load this
-module by path, so a change to the manifest schema is made here once. Nothing
+tools/testsupport.py's `load_fixture()` loads this module by path for the bench
+and corpus tests, so a change to the manifest schema is made here once. Nothing
 here needs the network or a real simulator: a design's archive is a tar.gz
 built on the spot and reached through file://, and the fake simulators are
 shell scripts a test supplies, standing where `tools/oracle/oracle path` would

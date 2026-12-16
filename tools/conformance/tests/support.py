@@ -1,6 +1,4 @@
 import hashlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -15,6 +13,11 @@ from pathlib import Path
 TOOL_DIR = Path(__file__).resolve().parent.parent
 CONFORMANCE = TOOL_DIR / "conformance"
 REPO = TOOL_DIR.parent.parent
+
+sys.path.insert(0, str(TOOL_DIR.parent))
+
+from testsupport import load_module  # noqa: E402
+
 PIN_KEYS = ("revision", "url", "sha256", "licence")
 REVISION = "c" * 40
 
@@ -300,11 +303,7 @@ def archive_files(root, name):
 
 
 def load_conformance():
-    loader = importlib.machinery.SourceFileLoader("conformance", str(CONFORMANCE))
-    spec = importlib.util.spec_from_loader("conformance", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return load_module("conformance", CONFORMANCE)
 
 
 def phase(returncode=0, output="", timed_out=False):
