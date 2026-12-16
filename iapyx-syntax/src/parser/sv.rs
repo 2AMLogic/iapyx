@@ -1086,8 +1086,10 @@ impl<'s> Parser<'s> {
             self.reset_suppress();
             let item = self.start(BLOCK_ITEM);
             self.sv_tf_port(false);
+            // Each name after the first continues the direction and the
+            // type of the port before it (§13.3, §13.4).
             while self.eat(COMMA) {
-                self.sv_tf_port(false);
+                self.sv_tf_port(true);
             }
             self.expect(SEMI);
             self.complete(item);
