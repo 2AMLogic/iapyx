@@ -556,17 +556,6 @@ impl Elaborator {
     }
 }
 
-/// Whether a node is an expression: an `EXPR`, or one of the nodes the
-/// parser builds for an operator, a literal or a name.
-pub(crate) fn is_expression(node: &SyntaxNode) -> bool {
-    node.kind() == EXPR || ast::expr_kind(node.clone()).is_some()
-}
-
-/// The expression nodes among a node's direct children, in order.
-pub(crate) fn expression_children(node: &SyntaxNode) -> Vec<SyntaxNode> {
-    node.children().filter(is_expression).collect()
-}
-
 /// The simple identifier a node is, when it is one: a name with no select.
 pub(crate) fn simple_name(node: &SyntaxNode) -> Option<&str> {
     (node.kind() == PATH_EXPR
