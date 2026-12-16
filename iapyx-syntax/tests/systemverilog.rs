@@ -1188,6 +1188,15 @@ fn ref_port_direction_in_module_headers_bodies_and_modports() {
         assert_eq!(port.direction(), Some("ref"));
         assert_eq!(port.names()[0].name(), Some("p"));
     }
+    let parsed = ok("module m(a, b); input wire a; ref logic b; endmodule");
+    let body = items(&parsed);
+    let [Item::Port(input), Item::Port(reference)] = body.as_slice() else {
+        panic!("expected two body port declarations");
+    };
+    assert_eq!(input.direction(), Some("input"));
+    assert_eq!(reference.direction(), Some("ref"));
+    assert_eq!(reference.names()[0].name(), Some("b"));
+
     let parsed = ok("interface bus; logic p; modport sink(ref p); endinterface");
     let port = ast::ModportPort::cast(node(&parsed, MODPORT_PORT)).unwrap();
     assert_eq!(port.direction(), Some("ref"));

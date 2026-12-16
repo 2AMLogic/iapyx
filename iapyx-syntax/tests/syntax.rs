@@ -4,7 +4,7 @@ use iapyx_syntax::ast::{self, AstNode, Expr, Item, Stmt, StmtKind};
 use iapyx_syntax::{
     dump,
     green::TreeBuilder,
-    lex, parse, GreenElement, GreenNode,
+    lex, parse, GreenElement, GreenNode, Language,
     SyntaxKind::{self, *},
     SyntaxNode, TextRange, TextSize,
 };
@@ -1226,6 +1226,31 @@ fn a_token_no_item_reads_is_reported_once_after_a_good_item_of_a_module_body() {
                     .any(|element| element.kind() == KW_endmodule),
                 "{source}"
             );
+        }
+    }
+}
+
+#[test]
+fn a_skipped_body_token_keeps_its_lexical_diagnostic() {
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let apostrophe_message = match language {
+            Language::Verilog2005 => "expected a number base after `'`",
+            Language::SystemVerilog => "expected a module item, found `'`",
+        };
+        for (token, message) in [
+            ("§", "a character no token starts with"),
+            ("\"unfinished", "unterminated string literal"),
+            ("'", apostrophe_message),
+        ] {
+            let prefix = "module m; wire w; ";
+            let source = format!("{prefix}{token}\nendmodule");
+            let parsed = language.parse(&source);
+            let [diagnostic] = parsed.diagnostics() else {
+                panic!("{language:?}: {source}\n{}", parsed.render("test.v"));
+            };
+            assert_eq!(diagnostic.message, message);
+            assert_eq!(diagnostic.range, TextRange::at(prefix.len(), token.len()));
+            assert_eq!(parsed.syntax().text(), source);
         }
     }
 }
