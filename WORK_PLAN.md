@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T19:20:57Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T21:12:39Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -49,13 +49,15 @@ Issues currently being built (`loom:building`).
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
-- **#201**: fix(syntax): an attribute instance deletes an expression operand silently
+- **#214**: typing: a net declaration's range and element type are dropped from its binding
+- **#216**: A string-literal generate condition is treated as unevaluable and reports a false error
+- **#221**: Simplify: integer literals are decoded twice, in elab and in typing
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#211**: feat: resolve upward names through every instance of an element
+- **#222**: fix: give string literals their vector truth in elaboration constants
 
 ## Approved (Awaiting Merge)
 
@@ -71,7 +73,8 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#201**: fix(syntax): an attribute instance deletes an expression operand silently *(curated)*
+- **#214**: typing: a net declaration's range and element type are dropped from its binding *(curated)*
+- **#216**: A string-literal generate condition is treated as unevaluable and reports a false error *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -94,11 +97,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 7 |
+| In Progress (`loom:building`) | 9 |
 | Held, no other bucket | 0 |
 | PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 2 |
-| Curated | 4 |
+| Curated | 5 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->

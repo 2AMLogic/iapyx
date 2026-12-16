@@ -12,6 +12,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-16
 
+- **PR #220**: ci: install cargo-deny from its pinned release in the licence gate
+- **PR #211**: feat: resolve upward names through every instance of an element
+- **PR #213**: chore(loom): resync installed Loom to v0.20.144
+- **PR #210**: fix(syntax): read an expression's operand past its attribute instance
+- **Issue #219** (closed): Licence gate: an anonymous Docker Hub pull makes the gate fail red on a rate limit
+- **Issue #201** (closed): fix(syntax): an attribute instance deletes an expression operand silently
 - **PR #194**: feat: add the type system, expression typing and constant evaluation
 - **PR #209**: fix(syntax): read a struct member's type past its attributes and rand
 - **PR #200**: test: check elaboration against the pinned suite and both references
