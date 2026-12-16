@@ -58,6 +58,8 @@ pub(crate) struct Builder {
     pub scopes: Vec<Scope>,
     pub symbols: Vec<Symbol>,
     pub instances: Vec<Instance>,
+    /// The instances in which each lexical scope exists, in instance-tree order.
+    pub(super) sites_of: Vec<Vec<InstanceId>>,
     pub references: Vec<Reference>,
     pub diagnostics: Vec<Diagnostic>,
     pub(super) explicit_imports: Vec<Vec<(SymbolId, SyntaxNode, FileId)>>,
@@ -66,6 +68,10 @@ pub(crate) struct Builder {
     pub(super) targets: Vec<PendingTarget>,
     /// Scopes whose instances depend on a generate condition or loop.
     pub(super) guarded_scopes: BTreeSet<ScopeId>,
+    /// The source node elaboration uses for each generated scope. A loop body
+    /// and its surrounding implicit conditional block may share a source node.
+    pub(super) generate_sources: BTreeMap<ScopeId, TextRange>,
+    pub(super) generate_names: BTreeMap<ScopeId, String>,
     modport_items: Vec<(ElementId, SymbolId, ModportItem)>,
     pub(super) types: Vec<Vec<PendingType>>,
     pub(super) type_bindings: BTreeMap<SymbolId, SymbolId>,
@@ -93,12 +99,15 @@ impl Builder {
             scopes: Vec::new(),
             symbols: Vec::new(),
             instances: Vec::new(),
+            sites_of: Vec::new(),
             references: Vec::new(),
             diagnostics: Vec::new(),
             explicit_imports: Vec::new(),
             definitions: BTreeMap::new(),
             targets: Vec::new(),
             guarded_scopes: BTreeSet::new(),
+            generate_sources: BTreeMap::new(),
+            generate_names: BTreeMap::new(),
             modport_items: Vec::new(),
             types: Vec::new(),
             type_bindings: BTreeMap::new(),
@@ -1142,6 +1151,7 @@ impl Builder {
                     file,
                     target: target.filter(|_| valid).map(super::Target::Symbol),
                     instance: None,
+                    sites: Vec::new(),
                 });
             }
         }
@@ -1284,6 +1294,7 @@ impl Builder {
                     Some(scope_node.clone()),
                     file,
                 );
+                self.generate_sources.insert(inner, node.text_range());
                 self.guarded_scopes.insert(inner);
                 if let Some(name) = &name {
                     if let Some(symbol) =
@@ -1333,7 +1344,7 @@ impl Builder {
         node: &SyntaxNode,
         labels: &mut BTreeMap<String, SymbolId>,
     ) {
-        let branches: Vec<_> = if node.kind() == GENERATE_IF {
+        let items: Vec<_> = if node.kind() == GENERATE_IF {
             let generate = GenerateIf::from_syntax(node.clone());
             [generate.then_item(), generate.else_item()]
                 .into_iter()
@@ -1348,7 +1359,7 @@ impl Builder {
                 })
                 .collect()
         };
-        for item in branches {
+        for item in items {
             let inner = match item.kind() {
                 GenerateKind::Block(block) => self.generate_block(scope, file, &block, labels),
                 GenerateKind::If(branch) => {
@@ -1359,7 +1370,12 @@ impl Builder {
                     self.conditional_generate(scope, file, branch.syntax(), labels);
                     continue;
                 }
-                _ => {
+                kind => {
+                    let source = match kind {
+                        GenerateKind::For(inner) => inner.syntax().text_range(),
+                        GenerateKind::Item(item) => item.syntax().text_range(),
+                        _ => item.syntax().text_range(),
+                    };
                     let inner = self.new_scope(
                         ScopeKind::GenerateBlock,
                         None,
@@ -1367,6 +1383,7 @@ impl Builder {
                         Some(item.syntax().clone()),
                         file,
                     );
+                    self.generate_sources.insert(inner, source);
                     self.declare_generate_item(inner, file, &item);
                     inner
                 }
@@ -1391,6 +1408,7 @@ impl Builder {
             Some(node.clone()),
             file,
         );
+        self.generate_sources.insert(inner, node.text_range());
         if let Some(name) = name {
             if let Some(&symbol) = labels.get(&name) {
                 let symbol = &mut self.symbols[symbol];

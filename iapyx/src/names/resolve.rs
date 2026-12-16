@@ -20,8 +20,8 @@ use super::symbol::{
     Element as DesignElement, ElementKind, Export, Instance, Scope, ScopeKind, Symbol, SymbolKind,
 };
 use super::{
-    opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, SymbolId, Target,
-    ROOT,
+    opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, Site, SymbolId,
+    Target, ROOT,
 };
 
 /// Why a name was not found.
@@ -92,7 +92,7 @@ const BUILTIN_METHODS: &[&str] = &[
 ];
 
 /// Where a hierarchical name has got to.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Cursor {
     /// A declaration, including an instance with no node in the tree.
     Symbol(SymbolId),
@@ -110,18 +110,38 @@ enum Cursor {
     Builtin,
 }
 
+/// Where the first name of a hierarchical name got to.
+#[derive(Clone, Debug)]
+enum Head {
+    /// One cursor, the same in every instance: the name is read where it is
+    /// written, through `::`, or from `$root`.
+    Lexical(Option<Cursor>),
+    /// Searched upward: what each instance of the element the name is
+    /// written in found, in the order of the instance tree.
+    Upward(Vec<(InstanceId, Option<Cursor>)>),
+}
+
+/// What a path resolved to.
+struct Resolved {
+    target: Option<Target>,
+    instance: Option<InstanceId>,
+    sites: Vec<Site>,
+}
+
+impl Resolved {
+    fn single(target: Option<Target>, instance: Option<InstanceId>) -> Self {
+        Self {
+            target,
+            instance,
+            sites: Vec::new(),
+        }
+    }
+}
+
 struct Tables<'a> {
     scopes: &'a [Scope],
     elements: &'a [DesignElement],
     symbols: &'a [Symbol],
-}
-
-/// What an instance is declared as.
-struct Declaration {
-    symbol: Option<SymbolId>,
-    scope: ScopeId,
-    name: String,
-    array: bool,
 }
 
 impl Tables<'_> {
@@ -506,7 +526,8 @@ impl Builder {
             let mut target = None;
             let parsed = path::parse(&pending.node);
             let binding = if parsed.segments.len() > 1 {
-                let (target, _) = self.resolve_path(scope, file, &pending.node, &parsed, false);
+                let Resolved { target, .. } =
+                    self.resolve_path(scope, file, &pending.node, &parsed, false);
                 match target {
                     Some(Target::Symbol(id)) => Ok(id),
                     Some(Target::Scope(id)) if self.scopes[id].kind == ScopeKind::Class => {
@@ -529,6 +550,7 @@ impl Builder {
                             file,
                             target: None,
                             instance: None,
+                            sites: Vec::new(),
                         });
                         continue;
                     }
@@ -687,6 +709,7 @@ impl Builder {
                 file,
                 target: target.map(Target::Symbol),
                 instance: None,
+                sites: Vec::new(),
             });
         }
     }
@@ -771,6 +794,7 @@ impl Builder {
                         file,
                         target: Some(Target::Symbol(symbol)),
                         instance: None,
+                        sites: Vec::new(),
                     });
                 } else {
                     let what = self.elements[element].kind.with_article();
@@ -872,89 +896,6 @@ impl Builder {
         done.insert(element);
     }
 
-    /// The static instance tree under `$root`: every module, interface and
-    /// program nothing else instantiates is a top-level instance, and each
-    /// instance contains an instance per instantiation its element writes.
-    fn build_instances(&mut self) {
-        let instantiated: BTreeSet<ElementId> = self
-            .symbols
-            .iter()
-            .filter_map(|symbol| match symbol.kind {
-                SymbolKind::Instance {
-                    target: Some(element),
-                    ..
-                } => Some(element),
-                _ => None,
-            })
-            .collect();
-        for element in 0..self.elements.len() {
-            if !self.elements[element].kind.is_instantiated() || instantiated.contains(&element) {
-                continue;
-            }
-            let declaration = Declaration {
-                symbol: None,
-                scope: self.elements[element].scope,
-                name: self.elements[element].name.clone(),
-                array: false,
-            };
-            let mut path = Vec::new();
-            self.instantiate(element, declaration, Some(ROOT), &mut path);
-        }
-    }
-
-    fn instantiate(
-        &mut self,
-        element: ElementId,
-        declaration: Declaration,
-        parent: Option<InstanceId>,
-        path: &mut Vec<ElementId>,
-    ) {
-        // The declaration graph reports cycles once, even without a top.
-        if path.contains(&element) {
-            return;
-        }
-        let Declaration {
-            symbol,
-            scope,
-            name,
-            array,
-        } = declaration;
-        let id = self.instances.len();
-        self.instances.push(Instance::new(
-            name,
-            symbol,
-            Some(element),
-            parent,
-            scope,
-            array,
-        ));
-        path.push(element);
-        let scopes = self.elements[element].scopes.clone();
-        for scope in scopes {
-            let symbols: Vec<(String, SymbolId)> = self.scopes[scope]
-                .symbols
-                .iter()
-                .map(|(name, &symbol)| (name.clone(), symbol))
-                .collect();
-            for (name, symbol) in symbols {
-                if let SymbolKind::Instance {
-                    target: Some(child),
-                    gate: false,
-                } = self.symbols[symbol].kind.clone()
-                {
-                    let declaration = Declaration {
-                        symbol: Some(symbol),
-                        scope,
-                        name,
-                        array: self.symbols[symbol].array,
-                    };
-                    self.instantiate(child, declaration, Some(id), path);
-                }
-            }
-        }
-        path.pop();
-    }
-
     /// The base class of each class with an `extends` clause.
     fn resolve_base(&mut self, scope: ScopeId) {
         let Some(element) = self.scopes[scope].element else {
@@ -980,7 +921,8 @@ impl Builder {
             // The reference walk of the class reports a path that does not
             // resolve; only the base binding is wanted here.
             let reported = self.diagnostics.len();
-            let (target, _) = self.resolve_path(scope, file, path.syntax(), &parsed, false);
+            let Resolved { target, .. } =
+                self.resolve_path(scope, file, path.syntax(), &parsed, false);
             self.diagnostics.truncate(reported);
             let class = match target {
                 Some(Target::Symbol(symbol)) => match self.symbols[symbol].kind {
@@ -1078,20 +1020,18 @@ impl Builder {
             match child.kind() {
                 PATH_EXPR => self.reference(scope, file, child, false),
                 CALL => {
-                    let mut callee = None;
+                    let mut callees = Callees::default();
                     for inner in child.children() {
                         if inner.kind() == PATH_EXPR {
                             let before = self.references.len();
                             self.reference(scope, file, inner, true);
-                            callee = self.references[before..].last().and_then(|reference| {
-                                match reference.target {
-                                    Some(Target::Symbol(id) | Target::Member(id)) => Some(id),
-                                    _ => None,
-                                }
-                            });
+                            callees = self.references[before..]
+                                .last()
+                                .map(callees_of)
+                                .unwrap_or_default();
                         } else {
                             if inner.kind() == ARG_LIST {
-                                self.named_arguments(scope, file, &inner, callee);
+                                self.named_arguments(scope, file, &inner, &callees);
                             }
                             self.walk(scope, file, &inner);
                         }
@@ -1266,20 +1206,24 @@ impl Builder {
         scope: ScopeId,
         file: FileId,
         arguments: &SyntaxNode,
-        callee: Option<SymbolId>,
+        callees: &Callees,
     ) {
-        let Some(callee) = callee.filter(|&id| {
-            matches!(
-                self.symbols[id].kind,
-                SymbolKind::Function | SymbolKind::Task
-            )
-        }) else {
+        // Each callee an upward name found is bound on its own (§23.8): the
+        // formals of one need not be those of another.
+        let callees: Vec<(SymbolId, SymbolId, &Vec<InstanceId>)> = callees
+            .found
+            .iter()
+            .filter(|(id, _)| {
+                matches!(
+                    self.symbols[*id].kind,
+                    SymbolKind::Function | SymbolKind::Task
+                )
+            })
+            .filter_map(|(id, instances)| Some((*id, self.symbols[*id].members?, instances)))
+            .collect();
+        if callees.is_empty() {
             return;
-        };
-        let Some(formals) = self.symbols[callee].members else {
-            return;
-        };
-        let owner = self.symbols[callee].name.clone();
+        }
         for argument in arguments.child_nodes(ARG) {
             let dot = argument
                 .children_with_tokens()
@@ -1290,20 +1234,29 @@ impl Builder {
             let Some(text) = path::identifier(&name) else {
                 continue;
             };
-            // Both header and body formals retain their TF_PORT declaration.
-            let formal = self.scopes[formals]
-                .symbols
-                .get(&text)
-                .copied()
-                .filter(|&symbol| self.symbols[symbol].node.kind() == TF_PORT);
-            if formal.is_none() {
-                self.error(
-                    file,
-                    name.text_range(),
-                    format!("argument `{text}` is not declared by `{owner}`"),
-                );
+            let mut bound = None;
+            let mut missing: Vec<(SymbolId, &Vec<InstanceId>)> = Vec::new();
+            for &(callee, formals, instances) in &callees {
+                // Both header and body formals retain their TF_PORT declaration.
+                let formal = self.scopes[formals]
+                    .symbols
+                    .get(&text)
+                    .copied()
+                    .filter(|&symbol| self.symbols[symbol].node.kind() == TF_PORT);
+                match formal {
+                    Some(formal) => bound = bound.or(Some(formal)),
+                    None => missing.push((callee, instances)),
+                }
             }
-            self.connection_reference(scope, file, name, formal);
+            for (callee, instances) in missing {
+                let owner = self.symbols[callee].name.clone();
+                let mut message = format!("argument `{text}` is not declared by `{owner}`");
+                if callees.len() > 1 && !instances.is_empty() {
+                    message = format!("{message} {}", self.among(instances));
+                }
+                self.error(file, name.text_range(), message);
+            }
+            self.connection_reference(scope, file, name, bound);
         }
     }
 
@@ -1346,7 +1299,11 @@ impl Builder {
             return;
         };
         let parsed = path::parse(&actual);
-        let (mut target, instance) = self.resolve_path(scope, file, &actual, &parsed, false);
+        let Resolved {
+            mut target,
+            instance,
+            mut sites,
+        } = self.resolve_path(scope, file, &actual, &parsed, false);
         let wrong_kind = match target {
             Some(Target::Symbol(id) | Target::Member(id)) => match &self.symbols[id].kind {
                 SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => None,
@@ -1371,6 +1328,7 @@ impl Builder {
                 .map_or(actual.text_range(), |segment| segment.node.text_range());
             self.error(file, range, format!("`{name}` is {kind}, not a type"));
             target = None;
+            sites.clear();
         }
         self.typed.push(actual.clone());
         self.references.push(Reference {
@@ -1379,6 +1337,7 @@ impl Builder {
             file,
             target,
             instance,
+            sites,
         });
     }
 
@@ -1419,6 +1378,7 @@ impl Builder {
             file,
             target: symbol.map(Target::Symbol),
             instance: None,
+            sites: Vec::new(),
         });
     }
 
@@ -1453,6 +1413,7 @@ impl Builder {
                 file,
                 target: None,
                 instance: None,
+                sites: Vec::new(),
             });
         }
     }
@@ -1474,13 +1435,18 @@ impl Builder {
             return;
         }
         let parsed = path::parse(&node);
-        let (target, instance) = self.resolve_path(scope, file, &node, &parsed, is_call);
+        let Resolved {
+            target,
+            instance,
+            sites,
+        } = self.resolve_path(scope, file, &node, &parsed, is_call);
         self.references.push(Reference {
             node,
             scope,
             file,
             target,
             instance,
+            sites,
         });
     }
 
@@ -1491,39 +1457,41 @@ impl Builder {
         node: &SyntaxNode,
         parsed: &Path,
         is_call: bool,
-    ) -> (Option<Target>, Option<InstanceId>) {
+    ) -> Resolved {
         let mut segments = parsed.segments.iter();
         let Some(first) = segments.next() else {
-            return (Some(Target::Builtin), None);
+            return Resolved::single(Some(Target::Builtin), None);
         };
         if segments.next().is_none() {
             return match first.keyword {
-                Some("this") | Some("super") => (Some(Target::Builtin), None),
-                _ if first.system => (Some(Target::Builtin), None),
+                Some("this") | Some("super") => Resolved::single(Some(Target::Builtin), None),
+                _ if first.system => Resolved::single(Some(Target::Builtin), None),
                 _ => match self.lookup(scope, &first.text) {
-                    Ok(symbol) => (Some(Target::Symbol(symbol)), None),
+                    Ok(symbol) => Resolved::single(Some(Target::Symbol(symbol)), None),
                     Err(miss) => {
                         self.miss(file, node, &first.text, miss);
-                        (None, None)
+                        Resolved::single(None, None)
                     }
                 },
             };
         }
         let text = parsed.text();
-        let mut cursor = match first.keyword {
+        let head = match first.keyword {
             Some("local") if parsed.links[0] == Link::Scope => {
-                Some(Cursor::Scope(scope, self.site(scope)))
+                Head::Lexical(Some(Cursor::Scope(scope, self.site(scope))))
             }
             Some("this") if parsed.links[0] == Link::Member => {
-                self.class_context(scope, file, first, &text, false)
+                Head::Lexical(self.class_context(scope, file, first, &text, false))
             }
             Some("super") if parsed.links[0] == Link::Member => {
-                self.class_context(scope, file, first, &text, true)
+                Head::Lexical(self.class_context(scope, file, first, &text, true))
             }
             _ if first.system && first.text == "$unit" && parsed.links[0] == Link::Scope => {
-                Some(Cursor::Scope(self.unit, None))
+                Head::Lexical(Some(Cursor::Scope(self.unit, None)))
             }
-            _ if first.system && first.text == "$root" => Some(Cursor::Instance(ROOT)),
+            _ if first.system && first.text == "$root" => {
+                Head::Lexical(Some(Cursor::Instance(ROOT)))
+            }
             _ if first.system => {
                 self.error(
                     file,
@@ -1533,11 +1501,33 @@ impl Builder {
                         first.text
                     ),
                 );
-                return (None, None);
+                return Resolved::single(None, None);
             }
-            _ if parsed.links[0] == Link::Scope => self.scope_link(scope, file, &text, first),
+            _ if parsed.links[0] == Link::Scope => {
+                Head::Lexical(self.scope_link(scope, file, &text, first))
+            }
             _ => self.head(scope, file, &text, first),
         };
+        match head {
+            Head::Lexical(None) => Resolved::single(None, None),
+            Head::Lexical(Some(cursor)) => {
+                let (target, instance) = self.follow(cursor, parsed, file, &text, is_call);
+                Resolved::single(target, instance)
+            }
+            Head::Upward(found) => self.follow_each(found, parsed, file, &text, is_call),
+        }
+    }
+
+    /// The names after the first, read from where the first name got to.
+    fn follow(
+        &mut self,
+        head: Cursor,
+        parsed: &Path,
+        file: FileId,
+        text: &str,
+        is_call: bool,
+    ) -> (Option<Target>, Option<InstanceId>) {
+        let mut cursor = Some(head);
         let mut last_instance = None;
         for index in 1..parsed.segments.len() {
             let Some(current) = cursor else {
@@ -1545,7 +1535,7 @@ impl Builder {
             };
             let segment = &parsed.segments[index];
             let previous = &parsed.segments[index - 1];
-            if let Some((range, problem)) = self.indexed(&current, previous, &text) {
+            if let Some((range, problem)) = self.indexed(&current, previous, text) {
                 self.error(file, range, problem);
                 return (None, last_instance);
             }
@@ -1555,8 +1545,8 @@ impl Builder {
             let link = parsed.links[index - 1];
             let call = is_call && index == parsed.segments.len() - 1;
             cursor = match link {
-                Link::Scope => self.step_scope(current, segment, file, &text),
-                Link::Member => self.step_member(current, segment, file, &text, call),
+                Link::Scope => self.step_scope(current, segment, file, text),
+                Link::Member => self.step_member(current, segment, file, text, call),
             };
         }
         let target = cursor.as_ref().map(|cursor| match cursor {
@@ -1575,13 +1565,133 @@ impl Builder {
         (target, instance)
     }
 
+    /// Reads the names after the first from what each instance found. The
+    /// instances that found the same thing are read together, once; a
+    /// diagnostic of some of the instances and not all names them.
+    fn follow_each(
+        &mut self,
+        found: Vec<(InstanceId, Option<Cursor>)>,
+        parsed: &Path,
+        file: FileId,
+        text: &str,
+        is_call: bool,
+    ) -> Resolved {
+        let total = found.len();
+        let mut groups: Vec<(Option<Cursor>, Vec<usize>)> = Vec::new();
+        for (index, (_, cursor)) in found.iter().enumerate() {
+            match groups.iter_mut().find(|(first, _)| first == cursor) {
+                Some((_, indices)) => indices.push(index),
+                None => groups.push((cursor.clone(), vec![index])),
+            }
+        }
+        // Each group is read on its own, and its diagnostics held back: groups
+        // that fail the same way report once, naming the instances of all of
+        // them (§23.8).
+        let mut read = vec![None; total];
+        let mut failures: Vec<(Vec<super::Diagnostic>, Cursor, Vec<usize>)> = Vec::new();
+        for (cursor, indices) in groups {
+            let Some(cursor) = cursor else {
+                continue;
+            };
+            let before = self.diagnostics.len();
+            let resolved = self.follow(cursor.clone(), parsed, file, text, is_call);
+            let reported: Vec<super::Diagnostic> = self.diagnostics.drain(before..).collect();
+            for &index in &indices {
+                read[index] = Some(resolved);
+            }
+            if reported.is_empty() {
+                continue;
+            }
+            match failures.iter_mut().find(|(first, _, _)| *first == reported) {
+                Some((_, _, covered)) => covered.extend(indices),
+                None => failures.push((reported, cursor, indices)),
+            }
+        }
+        for (reported, cursor, mut covered) in failures {
+            if covered.len() == total {
+                self.diagnostics.extend(reported);
+                continue;
+            }
+            covered.sort_unstable();
+            let instances: Vec<InstanceId> = covered.iter().map(|&index| found[index].0).collect();
+            let named = format!("{text} {}", self.among(&instances));
+            self.follow(cursor, parsed, file, &named, is_call);
+        }
+        let (target, instance) = read.first().copied().flatten().unwrap_or((None, None));
+        let sites = found
+            .into_iter()
+            .zip(read)
+            .map(|((instance, _), read)| {
+                let (target, descended) = read.unwrap_or((None, None));
+                Site {
+                    instance,
+                    target,
+                    descended,
+                }
+            })
+            .collect();
+        Resolved {
+            target,
+            instance,
+            sites,
+        }
+    }
+
+    /// `in the instance `top.c``, or `in the instances `top.a.c` and
+    /// `top.b.c``.
+    fn among(&self, instances: &[InstanceId]) -> String {
+        let paths: Vec<String> = instances
+            .iter()
+            .map(|&instance| self.hierarchical_path(instance))
+            .collect();
+        let names: Vec<&str> = paths.iter().map(String::as_str).collect();
+        if names.len() == 1 {
+            format!("in the instance `{}`", names[0])
+        } else {
+            format!("in the instances {}", join(&names))
+        }
+    }
+
+    /// The path of an instance as a hierarchical name writes it, through the
+    /// explicit and implicit generate block names (§27.6): `top.dead.c`, not
+    /// `top.c`, when `c` is declared in the block `dead` of `top`.
+    fn hierarchical_path(&self, mut instance: InstanceId) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        while instance != ROOT {
+            let node = &self.instances[instance];
+            names.push(node.name.as_str());
+            let blocks =
+                std::iter::successors(Some(node.scope), |&scope| self.scopes[scope].parent)
+                    .take_while(|&scope| self.scopes[scope].element.is_none())
+                    .filter(|&scope| {
+                        matches!(
+                            self.scopes[scope].kind,
+                            ScopeKind::GenerateBlock | ScopeKind::GenerateLoop
+                        )
+                    })
+                    .filter_map(|scope| {
+                        self.scopes[scope]
+                            .name
+                            .as_ref()
+                            .or_else(|| self.generate_names.get(&scope))
+                            .map(String::as_str)
+                    });
+            names.extend(blocks);
+            instance = node.parent.unwrap_or(ROOT);
+        }
+        names.reverse();
+        names.join(".")
+    }
+
     /// The instance the element of `scope` is instantiated as; the first in
     /// the tree when the element is instantiated more than once.
     fn site(&self, scope: ScopeId) -> Option<InstanceId> {
-        let element = self.element_of(scope)?;
-        self.instances
-            .iter()
-            .position(|instance| instance.element == Some(element))
+        self.sites(scope).first().copied()
+    }
+
+    /// Instances in which this lexical scope is active, in instance-tree order.
+    fn sites(&self, scope: ScopeId) -> &[InstanceId] {
+        self.sites_of.get(scope).map_or(&[], Vec::as_slice)
     }
 
     /// The diagnostic for an invalid or missing index before descending.
@@ -1667,16 +1777,10 @@ impl Builder {
 
     /// The first name of `a.b`, searched where the name is written and
     /// then upward through the enclosing instances (§23.8).
-    fn head(
-        &mut self,
-        scope: ScopeId,
-        file: FileId,
-        text: &str,
-        first: &Segment,
-    ) -> Option<Cursor> {
+    fn head(&mut self, scope: ScopeId, file: FileId, text: &str, first: &Segment) -> Head {
         match self.lookup(scope, &first.text) {
             Ok(symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Element(id) if self.elements[id].kind.is_instantiated()) => {
-                self.upward(scope, file, text, first)
+                Head::Upward(self.upward(scope, file, text, first))
             }
             Ok(symbol) => {
                 if let SymbolKind::ConditionalScope(branches) = &self.symbols[symbol].kind {
@@ -1684,65 +1788,88 @@ impl Builder {
                         std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
                             .find(|id| branches.contains(id))
                     {
-                        return Some(Cursor::Scope(branch, self.site(scope)));
+                        return Head::Lexical(Some(Cursor::Scope(branch, self.site(scope))));
                     }
                 }
-                self.cursor_of(symbol, self.site(scope))
+                Head::Lexical(self.cursor_of(symbol, self.site(scope)))
             }
-            Err(Miss::NotFound) => self.upward(scope, file, text, first),
+            Err(Miss::NotFound) => Head::Upward(self.upward(scope, file, text, first)),
             Err(miss) => {
                 self.miss(file, &first.node, &first.text, miss);
-                None
+                Head::Lexical(None)
             }
         }
     }
 
-    /// Upward name referencing: the scopes that enclose the instance of the
-    /// element the name is written in, instance by instance, then the
-    /// top-level instances under `$root` (IEEE 1800 §23.8).
+    /// Upward name referencing, through each instance of the element the
+    /// name is written in: the scopes that enclose the instance, instance by
+    /// instance, then the top-level instances under `$root` (IEEE 1800
+    /// §23.8). An element instantiated in more than one place resolves the
+    /// name in each of its instances, so one name may be found by some and
+    /// not by others; each that does not find it is reported.
     fn upward(
         &mut self,
         scope: ScopeId,
         file: FileId,
         text: &str,
         first: &Segment,
-    ) -> Option<Cursor> {
+    ) -> Vec<(InstanceId, Option<Cursor>)> {
         let name = first.text.as_str();
-        if let Some(site) = self.site(scope) {
-            let mut current = site;
-            while current != ROOT {
-                let instance = &self.instances[current];
-                if instance.name == name
-                    || instance
-                        .element
-                        .is_some_and(|id| self.elements[id].name == name)
-                {
-                    return Some(Cursor::Instance(current));
-                }
-                let mut lexical = Some(instance.scope);
-                while let Some(id) = lexical {
-                    if let Some(&symbol) = self.scopes[id].symbols.get(name) {
-                        return self.cursor_of(symbol, instance.parent);
-                    }
-                    if self.scopes[id].element.is_some() {
-                        break;
-                    }
-                    lexical = self.scopes[id].parent;
-                }
-                current = instance.parent.unwrap_or(ROOT);
+        let sites = match self.element_of(scope) {
+            Some(element)
+                if !self.sites_of.is_empty() && self.elements[element].kind.is_instantiated() =>
+            {
+                self.sites(scope)
             }
+            _ => &[ROOT][..],
+        };
+        let found: Vec<(InstanceId, Option<Cursor>)> = sites
+            .iter()
+            .map(|&site| (site, self.search_upward(site, name)))
+            .collect();
+        let missing: Vec<InstanceId> = found
+            .iter()
+            .filter(|(_, found)| found.is_none())
+            .map(|(site, _)| *site)
+            .collect();
+        if !missing.is_empty() {
+            let reason = "no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance";
+            let message = if missing.len() == sites.len() {
+                format!("`{name}` is not declared: {reason} ({text})")
+            } else {
+                let where_ = self.among(&missing);
+                format!("`{name}` is not declared {where_}: {reason} ({text})")
+            };
+            self.error(file, first.node.text_range(), message);
         }
-        if let Some(top) = self.children_of_root(name) {
-            return Some(Cursor::Instance(top));
+        found
+    }
+
+    /// The upward search of `name` from the instance `site`.
+    fn search_upward(&self, site: InstanceId, name: &str) -> Option<Cursor> {
+        let mut current = site;
+        while current != ROOT {
+            let instance = &self.instances[current];
+            if instance.name == name
+                || instance
+                    .element
+                    .is_some_and(|id| self.elements[id].name == name)
+            {
+                return Some(Cursor::Instance(current));
+            }
+            let mut lexical = Some(instance.scope);
+            while let Some(id) = lexical {
+                if let Some(&symbol) = self.scopes[id].symbols.get(name) {
+                    return self.cursor_of(symbol, instance.parent);
+                }
+                if self.scopes[id].element.is_some() {
+                    break;
+                }
+                lexical = self.scopes[id].parent;
+            }
+            current = instance.parent.unwrap_or(ROOT);
         }
-        self.error(
-            file,
-            first.node.text_range(),
-            format!(
-                "`{name}` is not declared: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance ({text})"
-            ),
-        );
-        None
+        self.children_of_root(name).map(Cursor::Instance)
     }
 
     /// The instance directly under `$root` named `name`.
@@ -2354,4 +2481,32 @@ pub(crate) fn wildcard_sources(design: &Design, scope: ScopeId, name: &str) -> V
         current = design.scopes[id].parent;
     }
     sources
+}
+
+/// The functions or tasks an upward call name found, each with the instances
+/// that found it; one function with no instances for any other name.
+#[derive(Default)]
+struct Callees {
+    found: Vec<(SymbolId, Vec<InstanceId>)>,
+}
+
+fn callees_of(reference: &Reference) -> Callees {
+    let callee = |target: Option<Target>| match target {
+        Some(Target::Symbol(id) | Target::Member(id)) => Some(id),
+        _ => None,
+    };
+    let mut found: Vec<(SymbolId, Vec<InstanceId>)> = Vec::new();
+    if reference.sites.is_empty() {
+        found.extend(callee(reference.target).map(|id| (id, Vec::new())));
+    }
+    for site in &reference.sites {
+        let Some(id) = callee(site.target) else {
+            continue;
+        };
+        match found.iter_mut().find(|(first, _)| *first == id) {
+            Some((_, instances)) => instances.push(site.instance),
+            None => found.push((id, vec![site.instance])),
+        }
+    }
+    Callees { found }
 }

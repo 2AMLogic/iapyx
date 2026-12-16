@@ -103,6 +103,8 @@ pub struct Scope {
     pub kind: ScopeKind,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
+    /// Controls in this scope whose active generate blocks could not be determined.
+    pub incomplete_generates: Vec<TextRange>,
     /// The file the scope's definition or construct is in.
     pub file: usize,
     /// The parameters and localparams in effect here. An instance holds its
@@ -120,6 +122,11 @@ pub struct Scope {
 }
 
 impl Scope {
+    /// The identifier of the scope before any array or loop index.
+    pub(crate) fn identifier(&self) -> &str {
+        &self.segment.identifier
+    }
+
     fn loop_index(&self, name: &str) -> Option<i128> {
         match &self.kind {
             ScopeKind::Generate {
@@ -192,12 +199,20 @@ pub struct Plan {
 /// the hierarchy from `top` when it is named, else from every module no
 /// other module instantiates (IEEE 1364-2005 §12.1.3).
 pub(super) fn build(files: Vec<SourceFile>, top: Option<&str>) -> Plan {
-    Plan::collect(files).resolve(top)
+    let mut plan = Plan::collect(files);
+    let roots = hierarchy::root_definitions(&mut plan, top);
+    plan.resolve_roots(&roots)
 }
 
 impl Plan {
+    /// Builds the hierarchy from the caller's selected root definitions.
+    pub(crate) fn resolve_roots(mut self, roots: &[usize]) -> Self {
+        hierarchy::run(&mut self, roots);
+        self
+    }
+
     /// Collects the definitions of `files` without building the hierarchy.
-    fn collect(files: Vec<SourceFile>) -> Plan {
+    pub(crate) fn collect(files: Vec<SourceFile>) -> Plan {
         let mut design = Plan {
             files,
             definitions: Vec::new(),
@@ -322,13 +337,6 @@ impl Plan {
             design.definitions.push(definition);
         }
         design
-    }
-
-    /// Builds the hierarchy from `top` when it is named, else from every
-    /// module no other module instantiates.
-    fn resolve(mut self, top: Option<&str>) -> Plan {
-        hierarchy::run(&mut self, top);
-        self
     }
 
     /// The definitions of a file, in order.
