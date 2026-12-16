@@ -1004,6 +1004,135 @@ fn recovery_continues_past_bad_constructs_at_every_level() {
     );
 }
 
+/// The one-based line and column of every diagnostic, in order.
+fn reported_positions(parse: &iapyx_syntax::Parse, source: &str) -> Vec<(u32, u32)> {
+    parse
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| {
+            let span = parse.line_index().span(source, diagnostic.range.start);
+            (span.line, span.column)
+        })
+        .collect()
+}
+
+#[test]
+fn a_partly_read_item_is_reported_once_at_the_token_it_stopped_at() {
+    // An item that read symbols before a token it cannot read reports
+    // that token and leaves it in place. The loop offers the token once
+    // more, and nothing reports it again, in every loop that recovers with
+    // `recover_stuck`. Each pair differs only in the white space before
+    // the offending token, which the next item's node emits before it
+    // reads anything.
+    let cases: [(&str, &str, &str, &str, SyntaxKind, SyntaxKind); 5] = [
+        (
+            "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1 wire\n  endtable\nendprimitive\n",
+            "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1wire\n  endtable\nendprimitive\n",
+            "wire",
+            "expected a table symbol, found `wire`",
+            UDP_TABLE,
+            KW_endtable,
+        ),
+        (
+            "config c;\n  design + ;\nendconfig\n",
+            "config c;\n  design+ ;\nendconfig\n",
+            "+",
+            "expected `;`, found `+`",
+            CONFIG_DECL,
+            KW_endconfig,
+        ),
+        (
+            "module m;\n  specify\n    (a => b) = 1 wire\n  endspecify\nendmodule\n",
+            "module m;\n  specify\n    (a => b) = 1wire\n  endspecify\nendmodule\n",
+            "wire",
+            "expected `;`, found `wire`",
+            SPECIFY_BLOCK,
+            KW_endspecify,
+        ),
+        (
+            "module m;\n  generate\n    wire w + ;\n  endgenerate\nendmodule\n",
+            "module m;\n  generate\n    wire w+ ;\n  endgenerate\nendmodule\n",
+            "+",
+            "expected `;`, found `+`",
+            GENERATE_REGION,
+            KW_endgenerate,
+        ),
+        (
+            "module m;\n  generate\n    begin : b\n      wire w + ;\n    end\n  endgenerate\nendmodule\n",
+            "module m;\n  generate\n    begin : b\n      wire w+ ;\n    end\n  endgenerate\nendmodule\n",
+            "+",
+            "expected `;`, found `+`",
+            GENERATE_BLOCK,
+            KW_end,
+        ),
+    ];
+    for (spaced, tight, offending, message, construct, closer) in cases {
+        for source in [spaced, tight] {
+            let parse = parse(source);
+            let rendered = parse.render("t.v");
+            let diagnostics = parse.diagnostics();
+            assert_eq!(diagnostics.len(), 1, "{source}\n{rendered}");
+            assert_eq!(diagnostics[0].message, message, "{source}");
+            assert_eq!(
+                reported_positions(&parse, source),
+                [position(source, offending)],
+                "{source}\n{rendered}"
+            );
+            // The keyword that closes the construct still closes it.
+            let node = parse.syntax().descendant(construct).unwrap();
+            assert!(
+                node.children_with_tokens()
+                    .filter_map(|element| element.into_token())
+                    .any(|token| token.kind() == closer),
+                "{source}\n{}",
+                dump(&parse.syntax())
+            );
+            assert_eq!(parse.syntax().text(), source);
+        }
+    }
+    // The case in the report: `+` ends an entry that no `;` ends. It is
+    // reported once, at `+`.
+    for source in [
+        "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1 +\n  endtable\nendprimitive\n",
+        "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1+\n  endtable\nendprimitive\n",
+    ] {
+        let parse = parse(source);
+        let rendered = parse.render("t.v");
+        let named: Vec<_> = parse
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.message == "expected a table symbol, found `+`")
+            .collect();
+        assert_eq!(named.len(), 1, "{source}\n{rendered}");
+        assert_eq!(
+            reported_positions(&parse, source)
+                .iter()
+                .filter(|reported| **reported == position(source, "+"))
+                .count(),
+            1,
+            "{source}\n{rendered}"
+        );
+        assert_eq!(parse.syntax().text(), source);
+    }
+}
+
+#[test]
+fn an_item_that_starts_at_a_reported_token_keeps_its_own_diagnostics() {
+    // The token an item reported and stopped at may start the next item
+    // when the loop offers it again; that item is a construct of its own.
+    let source = "module m;\n  generate\n    wire w input x\n  endgenerate\nendmodule\n";
+    let parse = parse(source);
+    let rendered = parse.render("t.v");
+    assert_eq!(
+        reported_positions(&parse, source),
+        [position(source, "input"), position(source, "endgenerate")],
+        "{rendered}"
+    );
+    let port = parse.syntax().descendant(PORT_DECL).unwrap();
+    assert_eq!(port.text(), "input x", "{}", dump(&parse.syntax()));
+    assert_eq!(parse.syntax().text(), source);
+}
+
 #[test]
 fn a_stuck_item_is_reported_once_with_or_without_white_space_before_it() {
     // Each pair differs only in the white space before the offending
