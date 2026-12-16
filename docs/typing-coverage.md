@@ -193,8 +193,8 @@ is zero-sized, signed or a compound expression (it aborts).
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-16, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 655 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,268 comparisons with zero mismatches. The command is in
+  Across 659 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.054 made 1,274 comparisons with zero mismatches. The command is in
   [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table
