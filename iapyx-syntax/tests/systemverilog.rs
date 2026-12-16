@@ -1850,6 +1850,154 @@ fn tree_depth(root: &SyntaxNode) -> usize {
     deepest
 }
 
+/// The one-based line and column of `needle` in `source`.
+fn position(source: &str, needle: &str) -> (u32, u32) {
+    let offset = source.find(needle).expect("the needle is in the source");
+    let before = &source[..offset];
+    let line = before.matches('\n').count() as u32 + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() as u32 + 1;
+    (line, column)
+}
+
+#[test]
+fn a_list_element_that_reads_nothing_is_reported_once_with_or_without_white_space() {
+    // Each pair differs only in the white space before the offending
+    // token, which the element's node emits before it reads anything.
+    let cases: [(&str, &str, &str, &str); 8] = [
+        (
+            "interface i;\n  modport m ( 5 );\nendinterface\n",
+            "interface i;\n  modport m (5 );\nendinterface\n",
+            "5",
+            "expected a name",
+        ),
+        (
+            "module m;\n  initial case (x)\n    endtask\n  endcase\nendmodule\n",
+            "module m;\n  initial case (x)endtask\n  endcase\nendmodule\n",
+            "endtask",
+            "expected a case item, found `endtask`",
+        ),
+        (
+            "module m;\n  interface x;\nendmodule\n",
+            "module m;interface x;\nendmodule\n",
+            "interface",
+            "expected a module item, found `interface`",
+        ),
+        (
+            "package p;\n  interface x;\nendpackage\n",
+            "package p;interface x;\nendpackage\n",
+            "interface",
+            "expected a module item, found `interface`",
+        ),
+        (
+            "module m;\n  function f;\n    x = 1;\n    endtask\n  endfunction\nendmodule\n",
+            "module m;\n  function f;\n    x = 1;endtask\n  endfunction\nendmodule\n",
+            "endtask",
+            "expected a statement, found `endtask`",
+        ),
+        (
+            "module m;\n  task t;\n    x = 1;\n    endfunction\n  endtask\nendmodule\n",
+            "module m;\n  task t;\n    x = 1;endfunction\n  endtask\nendmodule\n",
+            "endfunction",
+            "expected a statement, found `endfunction`",
+        ),
+        (
+            "module m;\n  initial begin\n    x = 1;\n    endtask\n  end\nendmodule\n",
+            "module m;\n  initial begin\n    x = 1;endtask\n  end\nendmodule\n",
+            "endtask",
+            "expected a statement, found `endtask`",
+        ),
+        (
+            "module m;\n  generate\n    wire w;\n    interface\n  endgenerate\nendmodule\n",
+            "module m;\n  generate\n    wire w;interface\n  endgenerate\nendmodule\n",
+            "interface",
+            "expected a module item, found `interface`",
+        ),
+    ];
+    for (spaced, tight, offending, message) in cases {
+        for source in [spaced, tight] {
+            let parsed = parse_systemverilog(source);
+            let rendered = parsed.render("test.sv");
+            let named: Vec<_> = parsed
+                .diagnostics()
+                .iter()
+                .filter(|diagnostic| diagnostic.message == message)
+                .collect();
+            assert_eq!(named.len(), 1, "{source}\n{rendered}");
+            let span = parsed.line_index().span(source, named[0].range.start);
+            assert_eq!(
+                (span.line, span.column),
+                position(source, offending),
+                "{source}\n{rendered}"
+            );
+            assert_eq!(
+                parsed.syntax().text(),
+                source,
+                "the tree does not round-trip"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_empty_list_element_is_skipped_without_ending_the_list() {
+    for (source, column) in [
+        ("interface i;\n  modport m ( , x);\nendinterface\n", 15),
+        ("interface i;\n  modport m (, x);\nendinterface\n", 14),
+    ] {
+        let parsed = parse_systemverilog(source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!("test.sv:2:{column}: error: expected a name\n"),
+            "{source}"
+        );
+        let modports: Vec<_> = node(&parsed, INTERFACE_DECL)
+            .descendants()
+            .filter_map(ast::ModportItem::cast)
+            .collect();
+        assert_eq!(modports.len(), 1, "{source}");
+        let ports: Vec<_> = modports[0].ports().collect();
+        assert_eq!(
+            ports.iter().map(|port| port.text()).collect::<Vec<_>>(),
+            ["", "x"],
+            "{source}"
+        );
+        assert_eq!(parsed.syntax().text(), source);
+    }
+    for (source, column, control) in [
+        (
+            "module m;\n  initial @(a, , b) x = 1;\nendmodule\n",
+            16,
+            "@(a, , b)",
+        ),
+        (
+            "module m;\n  initial @(a,, b) x = 1;\nendmodule\n",
+            15,
+            "@(a,, b)",
+        ),
+    ] {
+        let parsed = parse_systemverilog(source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!("test.sv:2:{column}: error: expected an expression, found `,`\n"),
+            "{source}"
+        );
+        let Item::Process(process) = items(&parsed).pop().unwrap() else {
+            panic!("an initial process, {source}")
+        };
+        assert_eq!(
+            process.child_node(EVENT_CONTROL).unwrap().text(),
+            control,
+            "{source}"
+        );
+        let statement = ast::Initial::cast(process).unwrap().statement().unwrap();
+        let StmtKind::Blocking(assign) = statement.kind() else {
+            panic!("a blocking assignment, {source}")
+        };
+        assert_eq!(assign.lvalue().unwrap().text(), "x", "{source}");
+        assert_eq!(parsed.syntax().text(), source);
+    }
+}
+
 #[test]
 fn deeply_nested_patterns_and_streams_are_reported_not_a_crash() {
     let n = 50_000;
