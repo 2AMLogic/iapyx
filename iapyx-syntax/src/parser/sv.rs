@@ -23,6 +23,7 @@ enum DescriptionStart {
     Interface,
     Package,
     Program,
+    ExternProgram,
     Unsupported,
     Item,
 }
@@ -112,6 +113,7 @@ impl<'s> Parser<'s> {
             DescriptionStart::Interface => self.description(INTERFACE_DECL, KW_endinterface),
             DescriptionStart::Package => self.package_decl(),
             DescriptionStart::Program => self.program_decl(),
+            DescriptionStart::ExternProgram => self.extern_program_decl(),
             DescriptionStart::Unsupported => self.unsupported_description(),
             DescriptionStart::Item => self.unit_item(),
         }
@@ -128,6 +130,7 @@ impl<'s> Parser<'s> {
             KW_interface => Interface,
             KW_package => Package,
             KW_program => Program,
+            KW_extern if self.nth(1) == KW_program => ExternProgram,
             kind if kind.is_unsupported_description() => Unsupported,
             KW_clocking | KW_property | KW_sequence | KW_covergroup | KW_constraint
             | KW_virtual | KW_extern | KW_pure => Item,
@@ -1217,6 +1220,7 @@ impl<'s> Parser<'s> {
             KW_nettype => self.nettype_decl(),
             KW_let => self.let_decl(),
             KW_bind => self.bind_decl(),
+            KW_program => self.program_decl(),
             KW_modport => self.modport_decl(),
             KW_var | KW_const | KW_static | KW_automatic | KW_struct | KW_union | KW_enum => {
                 self.sv_data_declaration(VAR_DECL)

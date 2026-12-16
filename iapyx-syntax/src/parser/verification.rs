@@ -34,6 +34,30 @@ impl<'s> Parser<'s> {
         self.description(PROGRAM_DECL, KW_endprogram);
     }
 
+    /// `extern program name [ ( ports ) ] ;` (§A.1.2, §24.3): the header
+    /// of a program declared elsewhere, ended by its semicolon. The
+    /// definition that follows is a node of its own.
+    pub(super) fn extern_program_decl(&mut self) {
+        let mark = self.start(PROGRAM_DECL);
+        self.attributes();
+        self.bump(); // extern
+        self.bump(); // program
+        let header = self.start(MODULE_HEADER);
+        self.attributes();
+        self.opt_lifetime();
+        self.name();
+        self.opt_import_decls();
+        if self.at(HASH) {
+            self.param_list_paren();
+        }
+        if self.at(LPAREN) {
+            self.port_list();
+        }
+        self.expect(SEMI);
+        self.complete(header);
+        self.complete(mark);
+    }
+
     // ---- classes -------------------------------------------------------------
 
     /// `class_declaration` (§A.1.2, §8.1): `[virtual] class [lifetime] name
@@ -766,6 +790,49 @@ impl<'s> Parser<'s> {
         }
     }
 
+    /// The path of a `foreach` array: names joined by `.` or `::`, each
+    /// with the selects of an instance or array of instances. The bracket
+    /// that closes the path, the one followed by `)`, holds the loop
+    /// variables and stays unread.
+    fn foreach_array_segments(&mut self) {
+        loop {
+            let part = self.start(PATH_NAME);
+            if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                self.bump();
+            } else {
+                self.error("expected a name");
+            }
+            self.complete(part);
+            while self.at(LBRACKET) && !self.bracket_group_ends_header() {
+                self.select();
+            }
+            if !self.eat(DOT) && !self.eat(COLON2) {
+                break;
+            }
+        }
+    }
+
+    /// Whether the `[ ... ]` group at the cursor is the last of a `foreach`
+    /// header, followed by the closing parenthesis.
+    fn bracket_group_ends_header(&self) -> bool {
+        let mut n = 0;
+        let mut depth = 0usize;
+        loop {
+            match self.nth(n) {
+                LBRACKET => depth += 1,
+                RBRACKET => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return self.nth(n + 1) == RPAREN;
+                    }
+                }
+                EOF => return true,
+                _ => {}
+            }
+            n += 1;
+        }
+    }
+
     /// The `foreach ( array [ variables ] )` of a statement or of a
     /// constraint (§A.6.1, §A.2.4).
     pub(super) fn foreach_header(&mut self) {
@@ -773,7 +840,7 @@ impl<'s> Parser<'s> {
         self.expect(LPAREN);
         let array = self.start(PATH_EXPR);
         self.class_handle_prefix();
-        self.hier_name_segments();
+        self.foreach_array_segments();
         self.complete(array);
         self.expect(LBRACKET);
         loop {
@@ -1358,24 +1425,21 @@ impl<'s> Parser<'s> {
             }
             self.expect(RBRACKET);
         } else {
-            self.primary();
+            self.cycle_delay_count();
         }
         self.complete(mark);
     }
 
-    /// A statement's `cycle_delay` (§A.6.2, §14.13). An identifier is
-    /// complete by itself, so a parenthesized RHS stays outside the delay.
-    pub(super) fn statement_cycle_delay(&mut self) {
-        let delay = self.start(CYCLE_DELAY);
-        self.bump();
-        self.bump();
+    /// The count of a `## n` delay: a number, a name, a parenthesized
+    /// expression or a macro. A name is complete by itself, so a
+    /// parenthesized operand after it stays outside the delay.
+    fn cycle_delay_count(&mut self) {
         match self.kind() {
             INT_NUMBER | BASE => self.number(),
             IDENT | ESCAPED_IDENT => {
+                // A scoped or hierarchical name, never a call.
                 let path = self.start(PATH_EXPR);
-                let name = self.start(PATH_NAME);
-                self.bump();
-                self.complete(name);
+                self.path_segments(false);
                 self.complete(path);
             }
             LPAREN if self.at_paren_expr() => self.paren_expr_node(),
@@ -1388,6 +1452,15 @@ impl<'s> Parser<'s> {
                 self.skip_unexpected();
             }
         }
+    }
+
+    /// A statement's `cycle_delay` (§A.6.2, §14.13). An identifier is
+    /// complete by itself, so a parenthesized RHS stays outside the delay.
+    pub(super) fn statement_cycle_delay(&mut self) {
+        let delay = self.start(CYCLE_DELAY);
+        self.bump();
+        self.bump();
+        self.cycle_delay_count();
         self.complete(delay);
     }
 

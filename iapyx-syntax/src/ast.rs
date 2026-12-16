@@ -4307,6 +4307,9 @@ impl ActionBlock {
 impl CycleDelay {
     /// The delay's count, when it is one: `## 3`.
     pub fn count(&self) -> Option<Expr> {
+        if has_direct_token(&self.0, COLON) {
+            return None;
+        }
         let values: Vec<Expr> = all_exprs(self.0.clone()).collect();
         (values.len() == 1).then(|| values[0].clone())
     }
@@ -4336,6 +4339,9 @@ impl SequenceRepeat {
 
     /// The count of the repetition, when it is one: `[*2]`.
     pub fn count(&self) -> Option<Expr> {
+        if has_direct_token(&self.0, COLON) {
+            return None;
+        }
         let values: Vec<Expr> = all_exprs(self.0.clone()).collect();
         (values.len() == 1).then(|| values[0].clone())
     }

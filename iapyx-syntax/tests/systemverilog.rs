@@ -5364,3 +5364,100 @@ fn constraint_qualifiers_and_unique_lists_follow_their_productions() {
     }
     ok("class C; constraint c; static constraint d; endclass");
 }
+
+#[test]
+fn a_named_cycle_delay_leaves_the_next_operand_in_the_sequence() {
+    let parsed = ok("module m(input clk, a, b); parameter N = 2;
+         assert property (@(posedge clk) a ##N (b)); endmodule");
+    let delay = ast::CycleDelay::from_syntax(node(&parsed, CYCLE_DELAY));
+    assert_eq!(delay.count().unwrap().text(), "N");
+    assert_eq!(delay.syntax().text(), "##N");
+    let sequence = node(&parsed, SEQUENCE_EXPR);
+    assert!(sequence.text().ends_with("(b)"), "{}", sequence.text());
+    ok("package p; parameter N = 1; endpackage
+        module m(input clk, a, b);
+         assert property (@(posedge clk) a ##p::N (b)); endmodule");
+}
+
+#[test]
+fn foreach_arrays_keep_package_scopes_and_instance_selects() {
+    let parsed = ok("package p; int values[2]; endpackage
+        module m; initial foreach (p::values[i]) p::values[i] = i; endmodule");
+    let stmt = ast::ForeachStmt::from_syntax(node(&parsed, FOREACH_STMT));
+    assert_eq!(stmt.array().unwrap().syntax().text(), "p::values");
+    assert_eq!(stmt.loop_variables(), ["i"]);
+
+    let parsed = ok("package p; int values[2]; endpackage
+        class C; rand int r; constraint c { foreach (p::values[i]) r > p::values[i]; } endclass");
+    let item = node(&parsed, PROPERTY_IF);
+    assert_eq!(item.child_node(PATH_EXPR).unwrap().text(), "p::values");
+
+    let parsed = ok("module m; initial foreach (inst[0].a[i]) inst[0].a[i] = i; endmodule");
+    let stmt = ast::ForeachStmt::from_syntax(node(&parsed, FOREACH_STMT));
+    assert_eq!(stmt.array().unwrap().syntax().text(), "inst[0].a");
+    assert_eq!(stmt.loop_variables(), ["i"]);
+
+    let parsed = ok("module m; int a[2][3]; initial foreach (a[i, j]) a[i][j] = 0; endmodule");
+    let stmt = ast::ForeachStmt::from_syntax(node(&parsed, FOREACH_STMT));
+    assert_eq!(stmt.array().unwrap().syntax().text(), "a");
+    assert_eq!(stmt.loop_variables(), ["i", "j"]);
+}
+
+#[test]
+fn a_program_nests_in_a_module_and_has_an_external_header() {
+    let parsed =
+        ok("module top; program p; initial $display(\"nested program ran\"); endprogram endmodule");
+    let program = ast::ProgramDecl::from_syntax(node(&parsed, PROGRAM_DECL));
+    assert_eq!(program.name(), Some("p"));
+
+    let source = "extern program P(input bit x); program P(input bit x); endprogram";
+    let parsed = ok(source);
+    let programs: Vec<_> = parsed
+        .syntax()
+        .children()
+        .filter(|child| child.kind() == PROGRAM_DECL)
+        .collect();
+    assert_eq!(programs.len(), 2);
+    assert_eq!(programs[0].text(), "extern program P(input bit x);");
+    assert_eq!(programs[1].text(), "program P(input bit x); endprogram");
+    assert!(!parse_systemverilog("extern program P(input bit x)").is_ok());
+}
+
+#[test]
+fn open_ended_ranges_have_no_exact_count() {
+    let parsed = ok("module m(input clk, a, b);
+         assert property (@(posedge clk) a ##2 b ##[2:3] a ##[2:$] b);
+         assert property (@(posedge clk) a [*3] ##1 b [*3:4] ##1 a [*3:$] ##1 b [*]); endmodule");
+    let counts: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == CYCLE_DELAY)
+        .map(|node| {
+            ast::CycleDelay::from_syntax(node)
+                .count()
+                .map(|c| c.text().to_string())
+        })
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            Some("2".into()),
+            None,
+            None,
+            Some("1".into()),
+            Some("1".into()),
+            Some("1".into())
+        ]
+    );
+    let counts: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == SEQUENCE_REPEAT)
+        .map(|node| {
+            ast::SequenceRepeat::from_syntax(node)
+                .count()
+                .map(|c| c.text().to_string())
+        })
+        .collect();
+    assert_eq!(counts, [Some("3".into()), None, None, None]);
+}
