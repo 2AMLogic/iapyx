@@ -1594,6 +1594,51 @@ fn an_implicit_named_port_connection_reads_the_signal_in_the_instantiating_scope
 }
 
 #[test]
+fn a_wildcard_port_connection_binds_each_port_to_the_same_name_in_scope() {
+    let child = "module child(input logic x, output logic y); endmodule ";
+    let design = resolve(&format!(
+        "{child}module top; logic x, y; child u(.*); endmodule"
+    ));
+    clean(&design);
+    let bound = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == ".*")
+        .filter(|reference| matches!(reference.target, Some(Target::Symbol(_))))
+        .count();
+    assert_eq!(bound, 2, "{}", design.render());
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.*); endmodule"
+    ));
+    one_error(&design, &["`.*` finds no `y` in scope"]);
+    let design = resolve(&format!(
+        "{child}module top; logic x; child u(.*, .y()); endmodule"
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_named_port_connection_the_element_does_not_declare_is_reported() {
+    let design = resolve(
+        "module child(input logic x); endmodule module top; logic w; child u(.z(w)); endmodule",
+    );
+    one_error(&design, &["port `z` is not declared by `child`"]);
+    let design = resolve(
+        "module child(input logic x); endmodule module top; logic w; child u(.x(w)); endmodule",
+    );
+    clean(&design);
+}
+
+#[test]
+fn a_named_parameter_override_the_element_does_not_declare_is_reported() {
+    let leaf = "module leaf #(parameter int P = 1) (); endmodule ";
+    let design = resolve(&format!("{leaf}module top; leaf #(.Q(3)) u(); endmodule"));
+    one_error(&design, &["parameter `Q` is not declared by `leaf`"]);
+    let design = resolve(&format!("{leaf}module top; leaf #(.P(3)) u(); endmodule"));
+    clean(&design);
+}
+
+#[test]
 fn a_module_definition_is_not_a_value() {
     let design = resolve("module leaf; endmodule module top; leaf u(); wire z = leaf; endmodule");
     one_error(&design, &["`leaf` is not declared"]);

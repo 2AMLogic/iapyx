@@ -1059,6 +1059,10 @@ impl Builder {
                     }
                 }
                 NET_ASSIGN => self.walk_net_assignment(scope, file, &child),
+                INSTANTIATION => {
+                    self.check_connections(scope, file, &child);
+                    self.walk(scope, file, &child);
+                }
                 PORT_CONNECTION => self.implicit_connection(scope, file, &child),
                 BIND_DECL => self.error(
                     file,
@@ -1073,6 +1077,134 @@ impl Builder {
                 kind if opens_scope(kind) => {}
                 IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
                 _ => self.walk(scope, file, &child),
+            }
+        }
+    }
+
+    /// Checks the named connections of an instantiation against the element
+    /// it instantiates (IEEE 1800 §23.3.2, §23.10): a named port or parameter
+    /// the element does not declare is an error, and `.*` binds each port the
+    /// instantiation does not name to the same name in the instantiating
+    /// scope. Compatibility of the connected types is not checked here.
+    fn check_connections(&mut self, scope: ScopeId, file: FileId, inst: &SyntaxNode) {
+        let Some(type_node) = inst.child_node(PATH_EXPR) else {
+            return;
+        };
+        let Some(type_name) = path::identifier(&type_node) else {
+            return;
+        };
+        let Some(&definition) = self.definitions.get(&type_name) else {
+            return;
+        };
+        let SymbolKind::Element(element) = self.symbols[definition].kind else {
+            return;
+        };
+        if !matches!(
+            self.elements[element].kind,
+            ElementKind::Module
+                | ElementKind::Macromodule
+                | ElementKind::Interface
+                | ElementKind::Program
+        ) {
+            return;
+        }
+        let body = self.elements[element].scope;
+        let declared = |this: &Self, name: &str, param: bool| {
+            this.scopes[body]
+                .symbols
+                .get(name)
+                .is_some_and(|&id| match this.symbols[id].kind {
+                    SymbolKind::Param { local } => param && !local,
+                    SymbolKind::Port { .. } | SymbolKind::InterfacePort { .. } => !param,
+                    _ => false,
+                })
+        };
+        for value in inst
+            .descendants()
+            .filter(|node| node.kind() == PARAM_VALUE)
+            .collect::<Vec<_>>()
+        {
+            let Some(name) = value.child_node(NAME) else {
+                continue;
+            };
+            let Some(text) = path::identifier(&name) else {
+                continue;
+            };
+            if !declared(self, &text, true) {
+                self.error(
+                    file,
+                    name.text_range(),
+                    format!("parameter `{text}` is not declared by `{type_name}`"),
+                );
+            }
+        }
+        for instance in inst.child_nodes(INSTANCE).collect::<Vec<_>>() {
+            let connections: Vec<SyntaxNode> = instance
+                .descendants()
+                .filter(|node| node.kind() == PORT_CONNECTION)
+                .collect();
+            let mut named = BTreeSet::new();
+            let mut wildcard = None;
+            for connection in &connections {
+                let dot = connection
+                    .children_with_tokens()
+                    .any(|element| element.kind() == DOT);
+                if !dot {
+                    continue;
+                }
+                match connection.child_node(NAME) {
+                    Some(name) => {
+                        let Some(text) = path::identifier(&name) else {
+                            continue;
+                        };
+                        if !declared(self, &text, false) {
+                            self.error(
+                                file,
+                                name.text_range(),
+                                format!("port `{text}` is not declared by `{type_name}`"),
+                            );
+                        }
+                        named.insert(text);
+                    }
+                    None => wildcard = Some(connection.clone()),
+                }
+            }
+            let Some(wildcard) = wildcard else {
+                continue;
+            };
+            let ports: Vec<String> = self.scopes[body]
+                .symbols
+                .iter()
+                .filter(|(_, &id)| {
+                    matches!(
+                        self.symbols[id].kind,
+                        SymbolKind::Port { .. } | SymbolKind::InterfacePort { .. }
+                    )
+                })
+                .map(|(name, _)| name.clone())
+                .filter(|name| !named.contains(name))
+                .collect();
+            for port in ports {
+                let target = match self.lookup(scope, &port) {
+                    Ok(symbol) => Some(Target::Symbol(symbol)),
+                    Err(_) => {
+                        self.error(
+                            file,
+                            wildcard.text_range(),
+                            format!(
+                                "`.*` finds no `{port}` in scope for the port of `{type_name}`"
+                            ),
+                        );
+                        None
+                    }
+                };
+                self.references.push(Reference {
+                    node: wildcard.clone(),
+                    scope,
+                    file,
+                    target,
+                    instance: None,
+                });
             }
         }
     }
