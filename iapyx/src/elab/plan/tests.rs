@@ -256,6 +256,54 @@ fn an_unknown_condition_takes_the_else_branch_and_an_unknown_arm_matches_by_case
 }
 
 #[test]
+fn a_string_literal_condition_is_true_when_a_byte_is_not_zero() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam PICK = (\"abc\") ? 3 : 4;\n",
+        "  localparam SKIP = (\"\") ? 3 : 4;\n",
+        "  if (\"abc\") begin : then initial $display(\"then %m\"); end else begin initial $display(\"else %m\"); end\n",
+        "  if (\"\") begin initial $display(\"then %m\"); end else begin : otherwise initial $display(\"else %m\"); end\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    // A string literal is an unsigned vector of eight bits a character in an
+    // expression, and a condition is true when it is nonzero (IEEE 1364-2005
+    // §2.6.1, §5.1.9). The references print the same three lines.
+    assert_eq!(decimal(&design, "top", "PICK"), "3");
+    assert_eq!(decimal(&design, "top", "SKIP"), "4");
+    assert_eq!(
+        design.probe_lines().unwrap(),
+        ["then top.then", "else top.otherwise"]
+    );
+}
+
+#[test]
+fn hexadecimal_string_escapes_are_decoded_before_testing_truth() {
+    let design = design(
+        r#"module top;
+  localparam ZERO = ("\x00") ? 1 : 0;
+  localparam MIXED = ("\x00A") ? 1 : 0;
+  if ("\x00") begin : wrong_zero initial $display("%m"); end
+  else begin : zero initial $display("%m"); end
+  if ("\x00A") begin : mixed initial $display("%m"); end
+  else begin : wrong_mixed initial $display("%m"); end
+endmodule"#,
+    );
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(decimal(&design, "top", "ZERO"), "0");
+    assert_eq!(decimal(&design, "top", "MIXED"), "1");
+    assert_eq!(design.probe_lines().unwrap(), ["top.zero", "top.mixed"]);
+}
+
+#[test]
 fn instance_arrays_and_loop_iterations_are_scopes_named_with_their_index() {
     let design = design(concat!(
         "module leaf; initial $display(\"%m\"); endmodule\n",
