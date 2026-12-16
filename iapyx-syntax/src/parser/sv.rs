@@ -117,14 +117,7 @@ impl<'s> Parser<'s> {
     /// An item of the compilation-unit scope: a declaration, read like an
     /// item of a body (§3.8.1).
     fn unit_item(&mut self) {
-        let before = self.pos;
-        self.module_item();
-        self.recover_items();
-        if self.pos == before {
-            let error = self.start(ERROR);
-            self.bump();
-            self.complete(error);
-        }
+        self.body_item();
     }
 
     /// Reports a description of the verification half of IEEE 1800 that is
@@ -217,14 +210,7 @@ impl<'s> Parser<'s> {
         self.expect(SEMI);
         self.opt_timeunit_decls();
         while !self.at_any(&[KW_endpackage, EOF]) {
-            let before = self.pos;
-            self.module_item();
-            self.recover_items();
-            if self.pos == before {
-                let error = self.start(ERROR);
-                self.bump();
-                self.complete(error);
-            }
+            self.body_item();
         }
         self.expect(KW_endpackage);
         self.end_label();
@@ -525,9 +511,9 @@ impl<'s> Parser<'s> {
         }
         self.bump();
         while !self.at_any(&[RBRACE, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.struct_member();
-            if self.pos == before {
+            if self.raw() == before {
                 break;
             }
         }
@@ -571,9 +557,9 @@ impl<'s> Parser<'s> {
         }
         self.expect(LBRACE);
         while !self.at_any(&[RBRACE, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.enum_name();
-            if !self.eat(COMMA) || self.pos == before {
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
         }
@@ -896,13 +882,13 @@ impl<'s> Parser<'s> {
             let list = self.start(ARG_LIST);
             self.expect(LPAREN);
             while !self.at_any(&[RPAREN, EOF]) {
-                let before = self.pos;
+                let before = self.raw();
                 self.reset_suppress();
                 self.modport_port();
-                if self.pos == before {
+                let comma = self.eat(COMMA);
+                if !comma && self.raw() == before {
                     break;
                 }
-                self.eat(COMMA);
             }
             self.expect(RPAREN);
             self.complete(list);
@@ -941,7 +927,7 @@ impl<'s> Parser<'s> {
                 self.port_data_type();
             }
             loop {
-                let before = self.pos;
+                let before = self.raw();
                 let item = self.start(DECL_ITEM);
                 if self.at(DOT) {
                     self.bump();
@@ -952,7 +938,7 @@ impl<'s> Parser<'s> {
                 }
                 self.complete(item);
                 // A comma continues the group only with another name.
-                if self.pos == before || !self.at(COMMA) || !self.nth_is_port_name(1) {
+                if self.raw() == before || !self.at(COMMA) || !self.nth_is_port_name(1) {
                     break;
                 }
                 self.bump();
@@ -1012,7 +998,7 @@ impl<'s> Parser<'s> {
     /// when the header named none (§13.3, §13.4).
     pub(super) fn sv_tf_items(&mut self) {
         while self.at_any(&[KW_input, KW_output, KW_inout, KW_ref]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             let item = self.start(BLOCK_ITEM);
             self.sv_tf_port(false);
@@ -1021,7 +1007,7 @@ impl<'s> Parser<'s> {
             }
             self.expect(SEMI);
             self.complete(item);
-            if self.pos == before {
+            if self.raw() == before {
                 break;
             }
         }
@@ -1033,7 +1019,7 @@ impl<'s> Parser<'s> {
     /// A name that begins a statement is not one.
     pub(super) fn sv_block_items(&mut self) {
         loop {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             let item = self.start(BLOCK_ITEM);
             match self.kind() {
@@ -1054,7 +1040,7 @@ impl<'s> Parser<'s> {
                 }
             }
             self.complete(item);
-            if self.pos == before {
+            if self.raw() == before {
                 break;
             }
         }
@@ -1419,7 +1405,7 @@ impl<'s> Parser<'s> {
     /// with any assignment operator, or `lvalue ++`.
     pub(super) fn for_step(&mut self) {
         loop {
-            let before = self.pos;
+            let before = self.raw();
             let assign = self.start(BLOCKING_ASSIGN);
             self.lvalue();
             if self.at_any(&[PLUS2, DASH2]) {
@@ -1431,7 +1417,7 @@ impl<'s> Parser<'s> {
                 self.expect(EQ);
             }
             self.complete(assign);
-            if !self.eat(COMMA) || self.pos == before || self.at(RPAREN) {
+            if !self.eat(COMMA) || self.raw() == before || self.at(RPAREN) {
                 break;
             }
         }
@@ -1514,7 +1500,7 @@ impl<'s> Parser<'s> {
         self.bump();
         self.expect(LBRACE);
         while !self.at_any(&[RBRACE, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             let item = self.start(PATTERN_ITEM);
             if pattern && self.at(DOT) {
                 self.bump();
@@ -1541,7 +1527,7 @@ impl<'s> Parser<'s> {
                 }
             }
             self.complete(item);
-            if !self.eat(COMMA) || self.pos == before {
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
         }

@@ -114,7 +114,11 @@ struct Parser<'s> {
 // ---- tokens and events ----------------------------------------------------
 
 impl<'s> Parser<'s> {
-    /// The index of the first non-trivia token at or after `pos`.
+    /// The index of the first non-trivia token at or after `pos`. A loop
+    /// keeps this index before it calls a production and compares it
+    /// after, to tell whether the production read a token: `pos` alone
+    /// cannot tell, since opening a node emits the white space before a
+    /// token and moves it.
     fn raw(&self) -> usize {
         let mut index = self.pos;
         while self.tokens[index].kind.is_trivia() {
@@ -542,7 +546,7 @@ impl<'s> Parser<'s> {
         self.events.push(Event::Start(SOURCE_FILE));
         let mark = self.events.len() - 1;
         while !self.at(EOF) {
-            let before = self.pos;
+            let before = self.raw();
             match self.kind_after_attributes() {
                 KW_module | KW_macromodule => {
                     self.reset_suppress();
@@ -567,7 +571,7 @@ impl<'s> Parser<'s> {
                     self.complete(error);
                 }
             }
-            if self.pos == before {
+            if self.raw() == before {
                 let error = self.start(ERROR);
                 self.bump();
                 self.complete(error);
@@ -660,14 +664,7 @@ impl<'s> Parser<'s> {
             self.opt_timeunit_decls();
         }
         while !self.at_any(&[end, EOF]) {
-            let before = self.pos;
-            self.module_item();
-            self.recover_items();
-            if self.pos == before {
-                let error = self.start(ERROR);
-                self.bump();
-                self.complete(error);
-            }
+            self.body_item();
         }
         self.expect(end);
         if self.is_sv() {
@@ -702,9 +699,9 @@ impl<'s> Parser<'s> {
         self.expect(HASH);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.param_decl_or_assign();
-            if !self.eat(COMMA) || self.pos == before {
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
         }
@@ -832,14 +829,14 @@ impl<'s> Parser<'s> {
         self.expect(LPAREN);
         let mut ansi = false;
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             if self.is_sv() {
                 self.sv_port_or_decl(&mut ansi);
             } else {
                 self.port_or_decl();
             }
-            if !self.eat(COMMA) || self.pos == before {
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
         }
@@ -964,6 +961,24 @@ impl<'s> Parser<'s> {
         self.attributes();
         self.item_content();
         self.complete(mark);
+    }
+
+    /// One item of a body, then its recovery. A token that may start an
+    /// item, and so is left in place by the recovery, but that no item
+    /// reads would stop the body: it is wrapped in an `ERROR` node so the
+    /// body goes on. Progress is measured at the next token, not at the
+    /// position: opening the item's node emits the white space before that
+    /// token, which would otherwise pass for progress, and the item would
+    /// be reported a second time on the next pass.
+    fn body_item(&mut self) {
+        let before = self.raw();
+        self.module_item();
+        self.recover_items();
+        if self.raw() == before {
+            let error = self.start(ERROR);
+            self.bump();
+            self.complete(error);
+        }
     }
 
     /// A `module_or_generate_item` (§A.4.1) after its attributes.
@@ -1185,9 +1200,9 @@ impl<'s> Parser<'s> {
     /// `name = expression {, name = expression}`.
     fn param_assigns(&mut self) {
         loop {
-            let before = self.pos;
+            let before = self.raw();
             self.param_assign();
-            if !self.eat(COMMA) || self.pos == before {
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
             if self.at_any(&[SEMI, EOF]) {
@@ -1254,7 +1269,7 @@ impl<'s> Parser<'s> {
     /// (§A.2.1.2 `list_of_variable_identifiers`).
     fn decl_items(&mut self) {
         loop {
-            let before = self.pos;
+            let before = self.raw();
             let item = self.start(DECL_ITEM);
             self.attributes();
             if self.at_any(&[IDENT, ESCAPED_IDENT]) {
@@ -1278,7 +1293,7 @@ impl<'s> Parser<'s> {
             if !self.eat(COMMA) {
                 break;
             }
-            if self.pos == before || self.at(SEMI) {
+            if self.raw() == before || self.at(SEMI) {
                 break;
             }
         }
@@ -1443,7 +1458,6 @@ impl<'s> Parser<'s> {
     fn event_expr(&mut self) {
         let mark = self.start(EVENT_EXPR);
         loop {
-            let before = self.pos;
             if self.at(KW_posedge) || self.at(KW_negedge) {
                 self.bump();
             } else if self.is_sv() && self.at(KW_edge) {
@@ -1462,9 +1476,6 @@ impl<'s> Parser<'s> {
             self.expr();
             if self.is_sv() {
                 self.opt_iff();
-            }
-            if self.pos == before {
-                break;
             }
             if !self.eat(KW_or) && !self.eat(COMMA) {
                 break;
@@ -1587,12 +1598,12 @@ impl<'s> Parser<'s> {
     /// `instance {, instance}`, each `[name [range]] ( connections )`.
     fn instances(&mut self) {
         loop {
-            let before = self.pos;
+            let before = self.raw();
             self.instance();
             if !self.eat(COMMA) {
                 break;
             }
-            if self.pos == before || self.at(SEMI) {
+            if self.raw() == before || self.at(SEMI) {
                 break;
             }
         }
@@ -1684,10 +1695,10 @@ impl<'s> Parser<'s> {
         self.expect(SEMI);
         self.tf_items();
         while !self.at_any(&[KW_endfunction, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.statement();
             self.recover_stmts();
-            if self.pos == before {
+            if self.raw() == before {
                 let error = self.start(ERROR);
                 self.bump();
                 self.complete(error);
@@ -1713,10 +1724,10 @@ impl<'s> Parser<'s> {
         self.expect(SEMI);
         self.tf_items();
         while !self.at_any(&[KW_endtask, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.statement();
             self.recover_stmts();
-            if self.pos == before {
+            if self.raw() == before {
                 let error = self.start(ERROR);
                 self.bump();
                 self.complete(error);
@@ -1735,14 +1746,14 @@ impl<'s> Parser<'s> {
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             if self.is_sv() {
                 self.sv_tf_port(true);
             } else {
                 self.tf_port(true);
             }
-            if !self.eat(COMMA) || self.pos == before {
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
         }
@@ -1785,7 +1796,7 @@ impl<'s> Parser<'s> {
             return;
         }
         loop {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             match self.kind() {
                 KW_input | KW_output | KW_inout => {
@@ -1808,7 +1819,7 @@ impl<'s> Parser<'s> {
                 }
                 _ => break,
             }
-            if self.pos == before {
+            if self.raw() == before {
                 break;
             }
         }
@@ -1821,7 +1832,7 @@ impl<'s> Parser<'s> {
         let mark = self.start(GENERATE_REGION);
         self.bump();
         while !self.at_any(&[KW_endgenerate, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             self.generate_item();
             self.recover_stuck(before);
@@ -1914,7 +1925,7 @@ impl<'s> Parser<'s> {
             self.name();
         }
         while !self.at_any(&[KW_end, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             self.generate_item();
             self.recover_stuck(before);
@@ -1933,7 +1944,7 @@ impl<'s> Parser<'s> {
         let mark = self.start(SPECIFY_BLOCK);
         self.bump();
         while !self.at_any(&[KW_endspecify, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             let item = self.start(SPECIFY_ITEM);
             self.attributes();
@@ -2151,10 +2162,10 @@ impl<'s> Parser<'s> {
             }
         } else {
             while !self.at_any(&[RPAREN, EOF]) {
-                let before = self.pos;
+                let before = self.raw();
                 self.reset_suppress();
                 self.udp_port_decl();
-                if !self.eat(COMMA) || self.pos == before {
+                if !self.eat(COMMA) || self.raw() == before {
                     break;
                 }
             }
@@ -2227,7 +2238,7 @@ impl<'s> Parser<'s> {
         let mark = self.start(UDP_TABLE);
         self.expect(KW_table);
         while !self.at_any(&[KW_endtable, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             self.udp_entry();
             self.recover_stuck(before);
@@ -2273,7 +2284,7 @@ impl<'s> Parser<'s> {
         }
         self.expect(SEMI);
         while !self.at_any(&[KW_endconfig, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             match self.kind() {
                 KW_design => {
@@ -2560,7 +2571,7 @@ impl<'s> Parser<'s> {
             KW_parameter,
             KW_localparam,
         ]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             let item = self.start(BLOCK_ITEM);
             if self.at(KW_event) {
@@ -2571,7 +2582,7 @@ impl<'s> Parser<'s> {
                 self.var_decl();
             }
             self.complete(item);
-            if self.pos == before {
+            if self.raw() == before {
                 break;
             }
         }
@@ -2581,10 +2592,10 @@ impl<'s> Parser<'s> {
     /// and `join_none` (§9.8.2).
     fn block_statements(&mut self, ends: &[SyntaxKind]) {
         while !ends.contains(&self.kind()) && !self.at(EOF) && !self.at_end_of_description() {
-            let before = self.pos;
+            let before = self.raw();
             self.statement();
             self.recover_stmts();
-            if self.pos == before {
+            if self.raw() == before {
                 let error = self.start(ERROR);
                 self.bump();
                 self.complete(error);
@@ -2630,7 +2641,7 @@ impl<'s> Parser<'s> {
     /// each arm a pattern (§12.5.2, §12.6.1).
     fn case_items(&mut self, generate: bool, inside: bool, matches: bool) {
         while !self.at_any(&[KW_endcase, EOF]) && !self.at_end_of_description() {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             if self.at(KW_default) {
                 let mark = self.start(CASE_DEFAULT);
@@ -2668,7 +2679,7 @@ impl<'s> Parser<'s> {
                 self.recover_stmts();
                 self.complete(error);
             }
-            if self.pos == before {
+            if self.raw() == before {
                 let error = self.start(ERROR);
                 self.bump();
                 self.complete(error);
@@ -2719,12 +2730,12 @@ impl<'s> Parser<'s> {
     /// After an item that read nothing, skips to the next boundary inside
     /// an `ERROR` node so the loop that called it makes progress.
     fn recover_stuck(&mut self, before: usize) {
-        if self.pos != before {
+        if self.raw() != before {
             return;
         }
         let error = self.start(ERROR);
         self.recover_items();
-        if self.pos == before {
+        if self.raw() == before {
             self.bump();
         }
         self.complete(error);
