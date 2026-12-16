@@ -309,13 +309,8 @@ impl Elaborator {
                     .with_note(previous, "it was declared here".to_owned()),
                 );
             } else {
-                self.port_views.insert(
-                    key,
-                    View {
-                        loc,
-                        ..view.clone()
-                    },
-                );
+                let named = self.with_unpacked(ctx, &view, item.syntax());
+                self.port_views.insert(key, View { loc, ..named });
             }
         }
     }
@@ -324,7 +319,7 @@ impl Elaborator {
     /// their declarations gave, and reports a port nothing declares.
     pub(crate) fn finish_ports(&mut self, ctx: Ctx, def: DefId) {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
-        for port in ports {
+        for port in &ports {
             let name = port.name.as_str();
             if self.lookup(ctx, name).is_some() {
                 // A port the header declares, already declared.
@@ -359,6 +354,7 @@ impl Elaborator {
                 self.port_object(ctx, name, port.loc, Some(direction), view.as_ref(), data);
             self.declare(object);
         }
+        self.bind_ref_ports(ctx, &ports);
         self.builder.sort_scope(ctx.scope);
     }
 
@@ -406,6 +402,13 @@ impl Elaborator {
                 Code::Port,
                 loc,
                 format!("the inout port `{name}` must be a net"),
+            );
+        }
+        if net.is_some() && direction == Some(Direction::Ref) {
+            self.error(
+                Code::Port,
+                loc,
+                format!("the ref port `{name}` must be a variable"),
             );
         }
         if reg == Some(true) && direction == Some(Direction::Input) {
@@ -520,13 +523,6 @@ impl Elaborator {
     /// data type implies a variable only for an output port.
     fn port_view(&mut self, ctx: Ctx, node: &SyntaxNode, direction: Option<Direction>) -> View {
         let scan = self.scan(node);
-        if direction == Some(Direction::Ref) {
-            self.unsupported(
-                Section::Ports,
-                self.word_loc(node),
-                "a reference port binding",
-            );
-        }
         let variable = scan.variable
             || direction == Some(Direction::Ref)
             || (direction == Some(Direction::Output) && (scan.element.is_some() || scan.complex));

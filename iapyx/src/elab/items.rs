@@ -8,8 +8,9 @@ use iapyx_syntax::SyntaxNode;
 use super::expr::expression_children;
 use super::{Ctx, DefId, Elaborator};
 use crate::design::{
-    Assign, Charge, Code, Connection, Construct, DefKind, Drive, Expr, ExprId, ExprKind, GateKind,
-    Instance, Loc, NetProps, Override, Port, Process, ProcessKind, Section, Strength,
+    Assign, Charge, Code, Connection, Construct, DefKind, Direction, Drive, Expr, ExprId, ExprKind,
+    GateKind, Instance, Loc, NetProps, ObjKind, ObjectId, Override, Port, Process, ProcessKind,
+    Section, Strength,
 };
 
 impl Elaborator {
@@ -361,6 +362,84 @@ impl Elaborator {
                 loc: loc.unwrap_or_else(|| Loc::new(self.unit, 0, 0)),
             })
             .collect()
+    }
+
+    /// Bind in the child scope once its formal types include the instance's
+    /// parameter values. Connection expressions already refer to parent objects.
+    pub(super) fn bind_ref_ports(&mut self, ctx: Ctx, ports: &[Port]) {
+        for (index, port) in ports.iter().enumerate() {
+            if port.direction != Some(Direction::Ref) {
+                continue;
+            }
+            let instance = self.design().instance(ctx.instance);
+            // Roots have no parent connections. Instance arrays whose
+            // connections were reported as unsupported have no slots either.
+            let Some(connection) = instance.connections.get(index) else {
+                continue;
+            };
+            let Some(expr) = connection.expr else {
+                let loc = if connection.loc.is_empty() {
+                    instance.loc
+                } else {
+                    connection.loc
+                };
+                self.error(
+                    Code::Connection,
+                    loc,
+                    format!(
+                        "the ref port `{}` requires a variable connection",
+                        port.name
+                    ),
+                );
+                continue;
+            };
+            if let Some(formal) = self.design().lookup(ctx.scope, &port.name) {
+                let storage = self.ref_actual(formal, expr);
+                self.builder
+                    .bind_ref_port(ctx.instance, index, formal, storage);
+            }
+        }
+    }
+
+    /// A reference connection shares variable storage without a conversion
+    /// (IEEE 1800 §23.3.3). Resolve a forwarded reference to the same owner.
+    fn ref_actual(&mut self, formal: ObjectId, expr: ExprId) -> Option<ObjectId> {
+        let formal = self.design().object(formal);
+        let expression = self.design().expr(expr);
+        let loc = expression.loc;
+        let name = &formal.name;
+        match expression.kind {
+            ExprKind::Ref(id) if self.design().object(id).kind.is_variable() => {
+                let actual = self.design().object(id);
+                let expected = self.design().r#type(formal.ty);
+                let supplied = self.design().r#type(actual.ty);
+                if formal.kind != ObjKind::Var || expected.is_error() || supplied.is_error() {
+                    return None; // The declaration already reported the error.
+                }
+                if expected.equivalent(supplied) {
+                    return self.design().variable_storage(id);
+                }
+                let message = format!(
+                    "ref port `{name}` requires a type equivalent to `{expected}` (variable `{}` has type `{supplied}`)",
+                    actual.name
+                );
+                self.error(Code::Connection, loc, message);
+            }
+            ExprKind::Select { .. } => {
+                self.unsupported(
+                    Section::Ports,
+                    loc,
+                    &format!("binding a select to ref port `{name}`"),
+                );
+            }
+            ExprKind::Unsupported => {}
+            _ => self.error(
+                Code::Connection,
+                loc,
+                format!("the ref port `{name}` requires a variable actual"),
+            ),
+        }
+        None
     }
 
     /// A gate or switch instantiation: an instance of the gate type and a
