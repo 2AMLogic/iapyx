@@ -201,6 +201,52 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
         Language::SystemVerilog,
     ),
     (
+        "header continuations, contextual casts and wide clog2",
+        concat!(
+            "module top #(parameter logic [3:0] A = 4'hf, B = 8'hff,\n",
+            "             parameter int unsigned C = -1, D = -1);\n",
+            "  localparam CARRY = int'(8'd255 + 8'd1), ROUND = int'(1.75);\n",
+            "  localparam WIDE = $clog2(128'hffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff);\n",
+            "  initial $display(\"%m %0d %0d %0d %0d %0d\", B, D, CARRY, ROUND, WIDE);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "escaped defparam targets with the same printed path",
+        concat!(
+            "module leaf;\n",
+            "  parameter V = 1, \\p.q  = 2;\n",
+            "  initial $display(\"%m %0d %0d\", V, \\p.q );\n",
+            "endmodule\n",
+            "module branch; leaf b(); endmodule\n",
+            "module top;\n",
+            "  branch \\a.x ();\n",
+            "  leaf \\a.x.b ();\n",
+            "  defparam \\a.x.b .V = 7;\n",
+            "  defparam \\a.x.b .\\p.q  = 9;\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "string generate case and loop index in a nested probe",
+        concat!(
+            "module top;\n",
+            "  localparam MODE = \"fast\";\n",
+            "  case (MODE)\n",
+            "    \"slow\", \"fast\": begin : chosen\n",
+            "      for (genvar i = 0; i < 2; i++) begin : g\n",
+            "        if (1) begin : sub initial $display(\"%m %0d\", i); end\n",
+            "      end\n",
+            "    end\n",
+            "    default: begin : unused initial $display(\"%m\"); end\n",
+            "  endcase\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
         "gates",
         concat!(
             "module leaf; initial $display(\"%m\"); endmodule\n",
@@ -332,9 +378,30 @@ const ICARUS_ONLY: &[(&str, &str, &str)] = &[
         ),
         "A defparam names an element of an instance array by a constant index: Icarus Verilog 13.0 sets only that element (IEEE 1364-2005 §12.2.1), and Verilator reports `Unsupported: defparam with arrayed instance`",
     ),
+    (
+        "a two-state integer cast drops unknown bits",
+        concat!(
+            "module top;\n",
+            "  localparam B = byte'(8'b10xz0101);\n",
+            "  initial $display(\"%m %0d\", B);\n",
+            "endmodule\n",
+        ),
+        "Icarus Verilog 13.0 converts the unknown bits to zero and prints -123; Verilator 5.050 prints X",
+    ),
 ];
 
 const REJECTED: &[&str] = &[
+    concat!(
+        "module inner #(localparam A = 1, B = 2, parameter C = 3); endmodule\n",
+        "module top; inner #(.B(9)) u(); endmodule\n",
+    ),
+    "module top; if (1) begin : g end if (1) begin : g end endmodule\n",
+    concat!(
+        "module top;\n",
+        "  for (genvar i = 0; i < 1; i++) begin : g end\n",
+        "  for (genvar j = 1; j < 2; j++) begin : g end\n",
+        "endmodule\n",
+    ),
     concat!(
         "module inner #(parameter A = 1, localparam C = 2);\n",
         "endmodule\n",

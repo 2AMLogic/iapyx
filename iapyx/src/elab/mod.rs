@@ -153,6 +153,7 @@ pub struct Parameter {
 pub struct Scope {
     /// The scope's own name: `top`, `u0`, `u[2]`, `blk` or `genblk3`.
     pub name: String,
+    segment: ScopeSegment,
     pub kind: ScopeKind,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
@@ -168,6 +169,63 @@ pub struct Scope {
     pub processes: Vec<iapyx_syntax::SyntaxNode>,
     /// The instance or construct the scope comes from.
     pub node: Option<iapyx_syntax::SyntaxNode>,
+}
+
+impl Scope {
+    fn loop_index(&self, name: &str) -> Option<i128> {
+        match &self.kind {
+            ScopeKind::Generate {
+                genvar: Some((variable, value)),
+                ..
+            } if variable == name => Some(*value),
+            _ => None,
+        }
+    }
+}
+
+/// One component of a path. An index is distinct from brackets in an escaped
+/// identifier, and a dot in an escaped identifier is part of that component.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ScopeSegment {
+    identifier: String,
+    index: Option<i128>,
+}
+
+impl ScopeSegment {
+    fn new(identifier: impl Into<String>, index: Option<i128>) -> Self {
+        Self {
+            identifier: identifier.into(),
+            index,
+        }
+    }
+
+    fn local_name(&self) -> String {
+        match self.index {
+            Some(_) => self.to_string(),
+            None => self.identifier.clone(),
+        }
+    }
+}
+
+impl fmt::Display for ScopeSegment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.identifier)?;
+        if self.identifier.starts_with('\\') {
+            f.write_str(" ")?;
+        }
+        if let Some(index) = self.index {
+            write!(f, "[{index}]")?;
+        }
+        Ok(())
+    }
+}
+
+fn render_path(segments: impl IntoIterator<Item = impl fmt::Display>) -> String {
+    segments
+        .into_iter()
+        .map(|segment| segment.to_string())
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 pub type ScopeId = usize;
@@ -333,38 +391,36 @@ impl Design {
             .position(|definition| definition.name == name)
     }
 
-    /// The hierarchical name of a scope, `top.u0.blk[2].x`, as the references
-    /// print it for `%m` (IEEE 1364-2005 §17.1.1.2). An escaped identifier
-    /// keeps its backslash and ends at the space that terminates it (IEEE
-    /// 1364-2005 §2.7.1), so a dot inside it is not a separator.
+    /// The hierarchical name of a scope, `top.u0.blk[2].x`. An escaped
+    /// identifier keeps its backslash and ends at the space that terminates
+    /// it (IEEE 1364-2005 §2.7.1), so a dot inside it is not a separator.
     pub fn path(&self, scope: ScopeId) -> String {
+        render_path(self.scope_path(scope).into_iter().rev())
+    }
+
+    fn scope_path(&self, scope: ScopeId) -> Vec<&ScopeSegment> {
         let mut names = Vec::new();
         let mut current = Some(scope);
         while let Some(id) = current {
-            let name = self.scopes[id].name.as_str();
-            names.push(if name.starts_with('\\') {
-                format!("{name} ")
-            } else {
-                name.to_owned()
-            });
+            names.push(&self.scopes[id].segment);
             current = self.scopes[id].parent;
         }
-        names.reverse();
-        names.join(".")
+        names
     }
 
     /// The scope a hierarchical name names, when the design has one.
     pub fn find(&self, path: &str) -> Option<ScopeId> {
         let mut at: Option<ScopeId> = None;
-        for segment in path_segments(path) {
-            let candidates: Vec<ScopeId> = match at {
-                Some(parent) => self.scopes[parent].children.clone(),
-                None => self.roots.clone(),
+        for segment in path_segments(path)? {
+            let candidates = match at {
+                Some(parent) => &self.scopes[parent].children,
+                None => &self.roots,
             };
-            at = candidates
-                .into_iter()
-                .find(|&candidate| self.scopes[candidate].name == segment);
-            at?;
+            at = Some(
+                *candidates
+                    .iter()
+                    .find(|&&candidate| self.scopes[candidate].segment == segment)?,
+            );
         }
         at
     }
@@ -438,34 +494,31 @@ impl fmt::Debug for Design {
 /// The names of a hierarchical path, split at the dots that are not inside an
 /// escaped identifier. An escaped identifier starts with a backslash and ends
 /// at white space, which is not part of its name.
-fn path_segments(path: &str) -> Vec<String> {
+fn path_segments(mut path: &str) -> Option<Vec<ScopeSegment>> {
     let mut segments = Vec::new();
-    let mut chars = path.chars().peekable();
-    while chars.peek().is_some() {
-        let mut segment = String::new();
-        if chars.peek() == Some(&'\\') {
-            while let Some(&next) = chars.peek() {
-                if next.is_whitespace() {
-                    chars.next();
-                    break;
-                }
-                segment.push(next);
-                chars.next();
-            }
-            if chars.peek() == Some(&'.') {
-                chars.next();
-            }
+    loop {
+        let boundary = if path.starts_with('\\') {
+            path.find(char::is_whitespace)
         } else {
-            for next in chars.by_ref() {
-                if next == '.' {
-                    break;
-                }
-                segment.push(next);
-            }
+            path.find(['.', '['])
+        };
+        let (identifier, rest) = path.split_at(boundary.unwrap_or(path.len()));
+        if identifier.is_empty() {
+            return None;
         }
-        segments.push(segment);
+        let rest = rest.trim_start();
+        let (index, rest) = if let Some(select) = rest.strip_prefix('[') {
+            let (index, rest) = select.split_once(']')?;
+            (Some(index.trim().parse().ok()?), rest.trim_start())
+        } else {
+            (None, rest)
+        };
+        segments.push(ScopeSegment::new(identifier, index));
+        if rest.is_empty() {
+            return Some(segments);
+        }
+        path = rest.strip_prefix('.')?;
     }
-    segments
 }
 
 /// Adds a declared parameter to a definition, reporting a name that the

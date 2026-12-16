@@ -61,22 +61,39 @@ pub struct Declared {
 pub fn collect(decl: &iapyx_syntax::ast::ParamDecl, header: bool) -> Vec<Declared> {
     let mut declared = Vec::new();
     let node = decl.syntax();
-    let lists: Vec<SyntaxNode> = std::iter::once(node.clone())
-        .chain(node.descendants())
-        .filter(|inner| inner.kind() == PARAM_DECL)
-        .collect();
+    let lists = if header {
+        node.child_nodes(PARAM_DECL).collect::<Vec<_>>()
+    } else {
+        vec![node.clone()]
+    };
+    let mut local = false;
+    let mut ty = ParamType::Inferred;
     for list in lists {
-        let local = list
-            .first_token()
-            .is_some_and(|token| token.kind() == KW_localparam);
+        // The parser gives each header entry its own PARAM_DECL. An entry
+        // with only an assignment continues the preceding declaration.
+        let starts_declaration = list.children_with_tokens().any(|element| {
+            !element.is_trivia()
+                && !matches!(element.kind(), ATTRIBUTE | ATTRIBUTE_LIST | PARAM_ASSIGN)
+        });
+        if !header || starts_declaration {
+            local = list
+                .children_with_tokens()
+                .any(|element| element.kind() == KW_localparam);
+            ty = declared_type(&list);
+        }
         for assign in list.child_nodes(PARAM_ASSIGN) {
-            declared.push(from_assign(assign, local, header, &list));
+            declared.push(from_assign(assign, local, header, &ty));
         }
     }
     declared
 }
 
-fn from_assign(assign: SyntaxNode, local: bool, header: bool, list: &SyntaxNode) -> Declared {
+fn from_assign(
+    assign: SyntaxNode,
+    local: bool,
+    header: bool,
+    declared_type: &ParamType,
+) -> Declared {
     let parsed = iapyx_syntax::ast::ParamAssign::from_syntax(assign.clone());
     let name = parsed.name().unwrap_or_default().to_owned();
     let value = parsed.value();
@@ -86,7 +103,7 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, list: &SyntaxNode)
     } else if assign.child_nodes(UNPACKED_DIMENSION).next().is_some() {
         ParamType::Unsupported("an array parameter")
     } else {
-        declared_type(list)
+        declared_type.clone()
     };
     Declared {
         name,
@@ -113,22 +130,6 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
             KW_unsigned => Some(Sign::Unsigned),
             _ => None,
         });
-    match decl.param_type() {
-        Some("integer") => {
-            return ParamType::Integer {
-                keyword: "integer",
-                sign: explicit,
-            }
-        }
-        Some("time") => {
-            return ParamType::Integer {
-                keyword: "time",
-                sign: explicit,
-            }
-        }
-        Some("real") | Some("realtime") => return ParamType::Real,
-        _ => {}
-    }
     let keyword = list
         .children_with_tokens()
         .take_while(|element| element.kind() != PARAM_ASSIGN)
@@ -139,6 +140,13 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
                 || token.kind().is_non_integer_type()
                 || token.kind() == KW_string
         });
+    let typed = list.child_node(DATA_TYPE);
+    let mut ranges = list
+        .child_nodes(DIMENSION)
+        .chain(typed.iter().flat_map(|node| node.child_nodes(DIMENSION)));
+    if ranges.nth(1).is_some() {
+        return ParamType::Unsupported("a multidimensional packed parameter");
+    }
     if let Some(range) = decl.range() {
         let mut bounds = range.children().filter(is_expression);
         if let (Some(msb), Some(lsb)) = (bounds.next(), bounds.next()) {
@@ -171,7 +179,7 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
 }
 
 /// An integer type whose bits are 0 or 1 only (IEEE 1800 §6.11.2).
-fn is_two_state(keyword: &str) -> bool {
+pub(super) fn is_two_state(keyword: &str) -> bool {
     matches!(keyword, "bit" | "byte" | "shortint" | "int" | "longint")
 }
 
@@ -305,7 +313,7 @@ pub(super) fn convert(
     }
 }
 
-fn to_integer(
+pub(super) fn to_integer(
     cx: &mut impl Constants,
     value: Value,
     width: u32,

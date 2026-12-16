@@ -862,3 +862,197 @@ fn declared_signing_two_state_types_and_unsized_literals_set_parameter_values() 
         assert_eq!(decimal(&design, "top", name), expected, "{name}");
     }
 }
+
+#[test]
+fn header_parameter_continuations_inherit_type_and_localparam_status() {
+    let design = design(concat!(
+        "module leaf #(parameter logic [3:0] A = 4'hf, B = 8'hff,\n",
+        "              parameter int unsigned C = -1, D = -1,\n",
+        "              localparam E = 1, F = 2, parameter G = 3);\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf #(.F(9), .G(4)) u();\n",
+        "  defparam u.F = 10;\n",
+        "  leaf #(1, 2, 3, 4, 5) v();\n",
+        "endmodule\n",
+    ));
+    assert_eq!(decimal(&design, "top.u", "B"), "15");
+    assert_eq!(decimal(&design, "top.u", "D"), "4294967295");
+    assert_eq!(decimal(&design, "top.u", "F"), "2");
+    assert_eq!(decimal(&design, "top.u", "G"), "4");
+    assert_eq!(decimal(&design, "top.v", "F"), "2");
+    assert_eq!(decimal(&design, "top.v", "G"), "5");
+    assert_eq!(
+        design.diagnostics.len(),
+        2,
+        "{}",
+        design.render_diagnostics()
+    );
+    for diagnostic in &design.diagnostics {
+        assert!(diagnostic.message.contains("`F` is a localparam"));
+    }
+}
+
+#[test]
+fn escaped_identifiers_and_indices_remain_distinct_in_paths_and_defparams() {
+    let design = design(
+        r"
+module leaf;
+    parameter V = 1, \p.q  = 2;
+endmodule
+module branch; leaf b(); endmodule
+module top;
+    branch \a.x ();
+    leaf \a.x.b ();
+    defparam \a.x.b .V = 7;
+    defparam \a.x .b.\p.q  = 8;
+    leaf \a.b [1:0]();
+    leaf \a.b[1] ();
+    defparam \a.b [1].V = 9;
+    defparam \a.b[1] .\p.q  = 10;
+    for (genvar i = 0; i < 1; i++) begin : \g.x
+        leaf u();
+    end
+    defparam \g.x [0].u.V = 11;
+endmodule
+",
+    );
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (path, parameter, value) in [
+        (r"top.\a.x .b", "V", "1"),
+        (r"top.\a.x.b ", "V", "7"),
+        (r"top.\a.x .b", r"\p.q", "8"),
+        (r"top.\a.b [0]", "V", "1"),
+        (r"top.\a.b [1]", "V", "9"),
+        (r"top.\a.b[1] ", "V", "1"),
+        (r"top.\a.b[1] ", r"\p.q", "10"),
+        (r"top.\g.x [0].u", "V", "11"),
+    ] {
+        assert_eq!(
+            decimal(&design, path, parameter),
+            value,
+            "{path}.{parameter}"
+        );
+    }
+    for id in design.scopes() {
+        let path = design.path(id);
+        assert_eq!(design.find(&path), Some(id), "{path}");
+    }
+}
+
+#[test]
+fn duplicate_generate_declarations_are_reported_once_per_conflicting_construct() {
+    let design = design(concat!(
+        "module top;\n",
+        "  if (1) begin : g end else begin : g end\n",
+        "  if (1) begin : g end\n",
+        "  case (2) 1: begin : c end 2: begin : c end endcase\n",
+        "  for (genvar i = 0; i < 2; i++) begin : loop_g end\n",
+        "  for (genvar j = 1; j < 2; j++) begin : loop_g end\n",
+        "  for (genvar k = 2; k < 3; k++) begin : loop_g end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        paths(&design),
+        ["top", "top.g", "top.c", "top.loop_g[0]", "top.loop_g[1]"]
+    );
+    assert_eq!(
+        design.diagnostics.len(),
+        3,
+        "{}",
+        design.render_diagnostics()
+    );
+    let diagnostics = design.render_diagnostics();
+    for (line, name) in [(3, "g"), (6, "loop_g"), (7, "loop_g")] {
+        assert!(
+            diagnostics.contains(&format!(
+                "top.sv:{line}:3: error: `{name}` is declared twice"
+            )),
+            "{diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn generate_case_matches_strings_and_nested_probes_see_the_loop_index() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam MODE = \"fast\";\n",
+        "  case (MODE)\n",
+        "    \"slow\", \"fast\": begin : chosen\n",
+        "      for (genvar i = 0; i < 2; i++) begin : g\n",
+        "        if (1) begin : sub initial $display(\"%m %0d\", i); end\n",
+        "      end\n",
+        "    end\n",
+        "    default: begin : unused end\n",
+        "  endcase\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert!(design.find("top.unused").is_none());
+    assert_eq!(
+        design.probe_lines().unwrap(),
+        ["top.chosen.g[0].sub 0", "top.chosen.g[1].sub 1"]
+    );
+}
+
+#[test]
+fn multidimensional_packed_parameters_report_their_source_location() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam logic [1:0][3:0] P = 8'ha5;\n",
+        "endmodule\n",
+    ));
+    let diagnostics = design.render_diagnostics();
+    assert!(
+        diagnostics
+            .contains("top.sv:2:31: error: not supported yet: a multidimensional packed parameter"),
+        "{diagnostics}"
+    );
+    assert_eq!(
+        design.parameter(design.roots[0], "P").unwrap().value,
+        Value::Error
+    );
+}
+
+#[test]
+fn integral_casts_use_context_and_clog2_uses_the_full_unsigned_vector() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam CARRY = int'(8'd255 + 8'd1);\n",
+        "  localparam ROUND = int'(1.75), NEG = int'(-1.75);\n",
+        "  localparam BYTE = byte'(8'b10xz0101), INTEGER = integer'(8'b10xz0101);\n",
+        "  localparam WIDE = $clog2(128'hffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff);\n",
+        "  localparam POWER = $clog2(256'h1 << 200);\n",
+        "  localparam ABOVE = $clog2((256'h1 << 200) | 1);\n",
+        "  localparam ZERO = $clog2(256'h0), UNKNOWN = $clog2(128'hx);\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (parameter, value) in [
+        ("CARRY", "256"),
+        ("ROUND", "2"),
+        ("NEG", "-2"),
+        ("BYTE", "-123"),
+        ("INTEGER", "x"),
+        ("WIDE", "128"),
+        ("POWER", "200"),
+        ("ABOVE", "201"),
+        ("ZERO", "0"),
+        ("UNKNOWN", "x"),
+    ] {
+        assert_eq!(decimal(&design, "top", parameter), value, "{parameter}");
+    }
+}

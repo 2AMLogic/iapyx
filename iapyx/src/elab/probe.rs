@@ -12,7 +12,7 @@ use iapyx_syntax::SyntaxNode;
 
 use super::eval::{self, unescape, Constants};
 use super::value::Value;
-use super::{Design, ScopeId, ScopeKind};
+use super::{render_path, Design, ScopeId, ScopeKind};
 
 impl Design {
     /// Every probe of the design, one line each, in the order of the scopes.
@@ -75,7 +75,7 @@ fn expand(
             continue;
         }
         match characters.next() {
-            Some('m') => out.push_str(&cx.design.path(cx.scope)),
+            Some('m') => out.push_str(&cx.display_path()),
             Some('0') if characters.next() == Some('d') => match arguments.next() {
                 Some(argument) => out.push_str(&cx.value(argument)?.format_decimal()),
                 None => {
@@ -107,6 +107,26 @@ struct Probe<'a> {
 }
 
 impl Probe<'_> {
+    fn display_path(&self) -> String {
+        // The simulators omit the escape markers when printing %m.
+        render_path(
+            self.design
+                .scope_path(self.scope)
+                .into_iter()
+                .rev()
+                .map(|segment| {
+                    let name = segment
+                        .identifier
+                        .strip_prefix('\\')
+                        .unwrap_or(&segment.identifier);
+                    match segment.index {
+                        Some(index) => format!("{name}[{index}]"),
+                        None => name.to_owned(),
+                    }
+                }),
+        )
+    }
+
     fn value(&mut self, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
         if let Some(token) = argument.string() {
             return Some(Value::Str(unescape(token.text())));
@@ -123,29 +143,28 @@ impl Probe<'_> {
 
 impl Constants for Probe<'_> {
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
-        let scope = &self.design.scopes[self.scope];
-        if let ScopeKind::Generate {
-            genvar: Some((variable, value)),
-            ..
-        } = &scope.kind
-        {
-            if variable == name {
-                return Some((Value::integer(*value), None));
+        let mut current = Some(self.scope);
+        while let Some(id) = current {
+            let scope = &self.design.scopes[id];
+            if let Some(value) = scope.loop_index(name) {
+                return Some((Value::integer(value), None));
             }
-        }
-        match self.design.parameter(self.scope, name) {
-            Some(parameter) => Some((parameter.value.clone(), parameter.packed_range)),
-            None => {
-                self.report(
-                    at,
-                    format!(
-                        "`{name}` does not name a parameter of `{}`",
-                        self.design.path(self.scope)
-                    ),
-                );
-                None
+            if let Some(parameter) = scope.params.iter().find(|p| p.name == name) {
+                return Some((parameter.value.clone(), parameter.packed_range));
             }
+            if !matches!(scope.kind, ScopeKind::Generate { .. }) {
+                break;
+            }
+            current = scope.parent;
         }
+        self.report(
+            at,
+            format!(
+                "`{name}` does not name a parameter of `{}`",
+                self.design.path(self.scope)
+            ),
+        );
+        None
     }
 
     fn report(&mut self, _node: &SyntaxNode, message: String) {

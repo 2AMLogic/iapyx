@@ -16,6 +16,7 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
+use super::param;
 use super::value::Value;
 
 /// What an expression may ask of the scope it is written in.
@@ -973,12 +974,14 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     else {
         return Value::Error;
     };
-    let value = eval(cx, &inner);
-    match (type_text.trim(), value) {
+    let type_name = type_text.trim();
+    let width = integer_type(type_name).map(|(width, _)| width);
+    let value = eval_with_width(cx, &inner, width);
+    match (type_name, value) {
         (_, Value::Error) => Value::Error,
         ("signed", Value::Int(bits, _)) => Value::Int(bits, Sign::Signed),
         ("unsigned", Value::Int(bits, _)) => Value::Int(bits, Sign::Unsigned),
-        (name, value @ Value::Int(_, _)) if integer_type(name).is_some() => {
+        (name, value @ (Value::Int(_, _) | Value::Real(_))) if width.is_some() => {
             convert_int(cx, node, value, name)
         }
         ("real", value) if !matches!(value, Value::Str(_)) => {
@@ -1013,9 +1016,9 @@ pub fn convert_int(
         return unsupported(cx, node, "a cast to a type that is not an integer type");
     };
     match value {
-        // An operand is extended by its own signing, not the type's.
-        Value::Int(bits, value_sign) => Value::Int(bits.resized(width, value_sign), sign),
-        Value::Real(real) => Value::Int(Vec4::from_u128(width, round_real(real) as u128), sign),
+        Value::Int(_, _) | Value::Real(_) => {
+            param::to_integer(cx, value, width, sign, param::is_two_state(type_name), node)
+        }
         other => other,
     }
 }
@@ -1062,23 +1065,16 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let value = eval(cx, argument);
     match value {
         Value::Error => Value::Error,
-        _ if name == "$clog2" => {
-            let magnitude = match &value {
-                Value::Int(bits, _) if !bits.is_two_state() => {
-                    return Value::Int(Vec4::unknown(32), Sign::Signed)
-                }
-                Value::Real(real) => round_real(*real),
-                // The argument is read as unsigned (IEEE 1800 §20.8.1).
-                Value::Int(bits, _) => Value::Int(bits.clone(), Sign::Unsigned)
-                    .to_i128()
-                    .unwrap_or(i128::MAX),
-                _ => value.to_i128().unwrap_or(i128::MAX),
-            };
-            Value::integer(match magnitude.saturating_sub(1).checked_ilog2() {
-                Some(bits) => i128::from(bits) + 1,
-                None => 0,
-            })
-        }
+        _ if name == "$clog2" => match value {
+            Value::Int(bits, _) => clog2(&bits),
+            Value::Real(real) => Value::integer(
+                round_real(real)
+                    .saturating_sub(1)
+                    .checked_ilog2()
+                    .map_or(0, |bits| i128::from(bits) + 1),
+            ),
+            _ => unsupported(cx, argument, "`$clog2` of a nonnumeric value"),
+        },
         _ if name == "$bits" => match value {
             Value::Int(bits, _) => Value::integer(i128::from(bits.width())),
             _ => unsupported(
@@ -1089,4 +1085,20 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         },
         _ => unsupported(cx, node, &format!("the system function `{name}`")),
     }
+}
+
+/// The argument is unsigned. The highest set bit is the result for a power
+/// of two. Any lower set bit rounds the logarithm up by one.
+fn clog2(bits: &Vec4) -> Value {
+    if !bits.is_two_state() {
+        return Value::Int(Vec4::unknown(32), Sign::Signed);
+    }
+    let lanes = bits.one_plane();
+    let Some(index) = lanes.iter().rposition(|&lane| lane != 0) else {
+        return Value::integer(0);
+    };
+    let lane = lanes[index];
+    let high_bit = index as i128 * 64 + i128::from(lane.ilog2());
+    let round_up = !lane.is_power_of_two() || lanes[..index].iter().any(|&lower| lower != 0);
+    Value::integer(high_bit + i128::from(round_up))
 }
