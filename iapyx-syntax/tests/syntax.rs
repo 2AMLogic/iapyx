@@ -1473,6 +1473,163 @@ fn a_block_statement_or_case_item_stopped_at_the_token_it_reported_is_reported_o
 }
 
 #[test]
+fn a_function_or_task_statement_stopped_at_the_token_it_reported_is_reported_once_there() {
+    // A statement of the body of a function or of a task may read
+    // symbols before a token it cannot read, report that token and leave
+    // it in place. The loop over the statements offers the token once
+    // more, to a statement that reads nothing of it, and nothing reports
+    // it again. Each pair of a row differs only in the white space before
+    // the offending token.
+    let cases: [PartlyReadItem; 2] = [
+        PartlyReadItem {
+            spaced:
+                "module m;\n  int x;\n  function f;\n    x = 1 else\n  endfunction\nendmodule\n",
+            tight: "module m;\n  int x;\n  function f;\n    x = 1else\n  endfunction\nendmodule\n",
+            message: "expected `;`, found `else`",
+            construct: FUNCTION_DECL,
+            closer: KW_endfunction,
+            reported: &["else"],
+        },
+        PartlyReadItem {
+            spaced: "module m;\n  int x;\n  task t;\n    x = 1 else\n  endtask\nendmodule\n",
+            tight: "module m;\n  int x;\n  task t;\n    x = 1else\n  endtask\nendmodule\n",
+            message: "expected `;`, found `else`",
+            construct: TASK_DECL,
+            closer: KW_endtask,
+            reported: &["else"],
+        },
+    ];
+    for case in cases {
+        for source in [case.spaced, case.tight] {
+            let parse = iapyx_syntax::parse_systemverilog(source);
+            let rendered = parse.render("t.sv");
+            let expected: Vec<_> = case
+                .reported
+                .iter()
+                .map(|needle| position(source, needle))
+                .collect();
+            assert_eq!(
+                reported_positions(&parse, source),
+                expected,
+                "{source}\n{rendered}"
+            );
+            assert_eq!(parse.diagnostics()[0].message, case.message, "{source}");
+            // The keyword that closes the construct still closes it.
+            let node = parse.syntax().descendant(case.construct).unwrap();
+            assert!(
+                closes_with(&node, case.closer),
+                "{source}\n{}",
+                dump(&parse.syntax())
+            );
+            assert_eq!(parse.syntax().text(), source);
+        }
+    }
+    // The declarations before the statements of a body may report the
+    // token and leave it. The loop over the statements is offered the
+    // token first and does not report it again.
+    let cases: [(&str, SyntaxKind, SyntaxKind); 3] = [
+        (
+            "module m; function f; input a else endfunction endmodule\n",
+            FUNCTION_DECL,
+            KW_endfunction,
+        ),
+        (
+            "module m; function f; int a else endfunction endmodule\n",
+            FUNCTION_DECL,
+            KW_endfunction,
+        ),
+        (
+            "module m; task t; input a else endtask endmodule\n",
+            TASK_DECL,
+            KW_endtask,
+        ),
+    ];
+    for (source, construct, closer) in cases {
+        let parse = iapyx_syntax::parse_systemverilog(source);
+        let rendered = parse.render("t.sv");
+        assert_eq!(
+            reported_positions(&parse, source),
+            [position(source, "else")],
+            "{source}\n{rendered}"
+        );
+        assert_eq!(
+            parse.diagnostics()[0].message,
+            "expected `;`, found `else`",
+            "{source}"
+        );
+        let node = parse.syntax().descendant(construct).unwrap();
+        assert!(
+            closes_with(&node, closer),
+            "{source}\n{}",
+            dump(&parse.syntax())
+        );
+        assert_eq!(parse.syntax().text(), source);
+    }
+    // The offending token may start the next statement, which is read
+    // whole and keeps the diagnostics of its own.
+    let cases: [(&str, SyntaxKind, SyntaxKind); 2] = [
+        (
+            "module m; int x; function f; x = 1 if (x) y = ; endfunction endmodule\n",
+            FUNCTION_DECL,
+            KW_endfunction,
+        ),
+        (
+            "module m; int x; task t; x = 1 if (x) y = ; endtask endmodule\n",
+            TASK_DECL,
+            KW_endtask,
+        ),
+    ];
+    for (source, construct, closer) in cases {
+        let parse = iapyx_syntax::parse_systemverilog(source);
+        let rendered = parse.render("t.sv");
+        assert_eq!(
+            reported_positions(&parse, source),
+            [position(source, "if"), position(source, "; end")],
+            "{source}\n{rendered}"
+        );
+        let messages: Vec<&str> = parse
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "expected `;`, found `if`",
+                "expected an expression, found `;`"
+            ],
+            "{source}\n{rendered}"
+        );
+        let node = parse.syntax().descendant(construct).unwrap();
+        assert!(
+            closes_with(&node, closer),
+            "{source}\n{}",
+            dump(&parse.syntax())
+        );
+        assert_eq!(parse.syntax().text(), source);
+    }
+    // A run of tokens that no statement reads is reported once at its
+    // first token unless the statement before it was reported. After the
+    // offending token the statement before is not reported, so the run
+    // that follows is.
+    let source = "module m; function f; input a ) ; reg r; x = r; endfunction endmodule\n";
+    let parse = iapyx_syntax::parse_systemverilog(source);
+    let rendered = parse.render("t.sv");
+    assert_eq!(
+        reported_positions(&parse, source),
+        [position(source, ")"), position(source, "reg")],
+        "{rendered}"
+    );
+    let node = parse.syntax().descendant(FUNCTION_DECL).unwrap();
+    assert!(
+        closes_with(&node, KW_endfunction),
+        "{}",
+        dump(&parse.syntax())
+    );
+    assert_eq!(parse.syntax().text(), source);
+}
+
+#[test]
 fn a_stuck_item_is_reported_once_with_or_without_white_space_before_it() {
     // Each pair differs only in the white space before the offending
     // token, which the item's node emits before it reads anything.

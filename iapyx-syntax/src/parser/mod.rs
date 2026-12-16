@@ -1926,6 +1926,7 @@ impl<'s> Parser<'s> {
         self.tf_items();
         while !self.at_any(&[KW_endfunction, EOF]) {
             let before = self.raw();
+            self.begin_item();
             self.statement();
             self.recover_stmts();
             if self.raw() == before {
@@ -1965,6 +1966,7 @@ impl<'s> Parser<'s> {
         self.tf_items();
         while !self.at_any(&[KW_endtask, EOF]) {
             let before = self.raw();
+            self.begin_item();
             self.statement();
             self.recover_stmts();
             if self.raw() == before {
