@@ -778,7 +778,7 @@ impl<'s> Parser<'s> {
         self.bump();
         self.name();
         if self.at_paren_expr() {
-            self.assertion_ports();
+            self.assertion_ports(AssertionContext::Sequence);
         }
         self.expect(SEMI);
         self.assertion_variables();
@@ -809,7 +809,7 @@ impl<'s> Parser<'s> {
         self.bump();
         self.name();
         if self.at_paren_expr() {
-            self.assertion_ports();
+            self.assertion_ports(AssertionContext::Property);
         }
         self.expect(SEMI);
         self.assertion_variables();
@@ -820,16 +820,23 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// The `( ... )` of a property or a sequence (§A.1.5
-    /// `property_port_list`, `sequence_port_list`): ports whose type may be
-    /// left out, `sequence`, `property` or `untyped`.
-    fn assertion_ports(&mut self) {
+    /// The port list of a property or a sequence (§A.1.5). An attributed
+    /// port may be local, with a direction after `local`.
+    fn assertion_ports(&mut self, context: AssertionContext) {
+        let directions: &[_] = match context {
+            AssertionContext::Property => &[KW_input],
+            AssertionContext::Sequence => &[KW_input, KW_inout, KW_output],
+        };
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
             let before = self.raw();
             self.reset_suppress();
             let port = self.start(TF_PORT);
+            self.attributes();
+            if self.eat(KW_local) && self.at_any(directions) {
+                self.bump();
+            }
             self.assertion_port_type();
             self.name();
             self.unpacked_dimensions();
@@ -1138,7 +1145,7 @@ impl<'s> Parser<'s> {
         self.sequence_operand();
         while self.at(HASH) && self.nth(1) == HASH {
             self.open_before(start, SEQUENCE_EXPR);
-            self.cycle_delay();
+            self.cycle_delay_range();
             self.sequence_operand();
             self.events.push(Event::Finish);
         }
@@ -1164,7 +1171,7 @@ impl<'s> Parser<'s> {
             self.flush_trivia();
             let start = self.events.len();
             self.open_before(start, SEQUENCE_EXPR);
-            self.cycle_delay();
+            self.cycle_delay_range();
             self.sequence_operand();
             self.events.push(Event::Finish);
             return;
@@ -1230,7 +1237,7 @@ impl<'s> Parser<'s> {
 
     /// A `cycle_delay_range` (§A.2.10): `## n`, `## [a:b]`, `## [a:$]` or
     /// `## [*]`, read as a prefix or between two operands.
-    pub(super) fn cycle_delay(&mut self) {
+    fn cycle_delay_range(&mut self) {
         let mark = self.start(CYCLE_DELAY);
         self.bump();
         self.bump();
@@ -1247,6 +1254,34 @@ impl<'s> Parser<'s> {
             self.primary();
         }
         self.complete(mark);
+    }
+
+    /// A statement's `cycle_delay` (§A.6.2, §14.13). An identifier is
+    /// complete by itself, so a parenthesized RHS stays outside the delay.
+    pub(super) fn statement_cycle_delay(&mut self) {
+        let delay = self.start(CYCLE_DELAY);
+        self.bump();
+        self.bump();
+        match self.kind() {
+            INT_NUMBER | BASE => self.number(),
+            IDENT | ESCAPED_IDENT => {
+                let path = self.start(PATH_EXPR);
+                let name = self.start(PATH_NAME);
+                self.bump();
+                self.complete(name);
+                self.complete(path);
+            }
+            LPAREN if self.at_paren_expr() => self.paren_expr_node(),
+            MACRO_CALL => self.primary(),
+            _ => {
+                self.error(format!(
+                    "expected a cycle delay count, found {}",
+                    self.found()
+                ));
+                self.skip_unexpected();
+            }
+        }
+        self.complete(delay);
     }
 
     /// `first_match ( sequence_expr { , sequence_match_item } )` (§16.9).

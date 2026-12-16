@@ -4141,6 +4141,125 @@ fn a_default_clocking_reference_ends_at_its_semicolon() {
 }
 
 #[test]
+fn assertion_ports_keep_local_directions_and_declaration_boundaries() {
+    let parsed = ok(concat!(
+        "module m(input logic a, b);\n",
+        "  typedef int word_t;\n",
+        "  sequence s((* keep *) local word_t z[2], local input int i = 1,\n",
+        "             local output int o, local inout int io, untyped extra);\n",
+        "    (a, o = i) ##1 b;\n",
+        "  endsequence : s\n",
+        "  property p(local int z, local input int i);\n",
+        "    a |-> b;\n",
+        "  endproperty : p\n",
+        "  int after;\n",
+        "endmodule\n",
+    ));
+    let items = items(&parsed);
+    let [_, Item::Sequence(sequence), Item::Property(property), after] = items.as_slice() else {
+        panic!("expected the typedef, sequence, property and following declaration");
+    };
+    assert_eq!(sequence.end_label(), Some("s"));
+    assert_eq!(
+        sequence.spec().unwrap().expression().unwrap().text(),
+        "(a, o = i) ##1 b"
+    );
+    assert_eq!(property.end_label(), Some("p"));
+    assert_eq!(
+        property.spec().unwrap().expression().unwrap().text(),
+        "a |-> b"
+    );
+    assert_eq!(after.syntax().text(), "int after;");
+
+    for (list, expected) in [
+        (
+            sequence.ports().unwrap(),
+            &[
+                ("z", None, true, "(* keep *) local word_t z[2]"),
+                ("i", Some("input"), true, "local input int i = 1"),
+                ("o", Some("output"), true, "local output int o"),
+                ("io", Some("inout"), true, "local inout int io"),
+                ("extra", None, false, "untyped extra"),
+            ][..],
+        ),
+        (
+            property.ports().unwrap(),
+            &[
+                ("z", None, true, "local int z"),
+                ("i", Some("input"), true, "local input int i"),
+            ][..],
+        ),
+    ] {
+        let ports: Vec<_> = list.ports().collect();
+        assert_eq!(ports.len(), expected.len());
+        for (port, (name, direction, local, text)) in ports.iter().zip(expected) {
+            assert_eq!(port.name(), Some(*name));
+            assert_eq!(port.direction(), *direction);
+            assert_eq!(port.is_local(), *local);
+            assert_eq!(port.text(), *text);
+        }
+    }
+}
+
+#[test]
+fn clocking_drives_keep_the_cycle_delay_and_right_hand_side() {
+    let parsed = ok(concat!(
+        "`define CYCLES 1\n",
+        "module m(input logic clk, a);\n",
+        "  parameter int n = 2;\n",
+        "  logic b;\n",
+        "  default clocking cb @(posedge clk); output b; endclocking\n",
+        "  initial begin\n",
+        "    cb.b <= ##2 1'b1;\n",
+        "    cb.b <= ##n (a ^ b);\n",
+        "    cb.b <= ##(n + 1) a;\n",
+        "    ##1 cb.b <= 1'b0;\n",
+        "    ##`CYCLES cb.b <= a;\n",
+        "    b <= #1 a;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let statements = initial_statements(&parsed);
+    assert_eq!(statements.len(), 6);
+
+    for (stmt, (count, value)) in
+        statements
+            .iter()
+            .zip([("2", "1'b1"), ("n", "(a ^ b)"), ("(n + 1)", "a")])
+    {
+        let StmtKind::Nonblocking(drive) = stmt.kind() else {
+            panic!("expected a clocking drive in {}", stmt.text());
+        };
+        assert_eq!(drive.lvalue().unwrap().text(), "cb.b");
+        let delay = ast::CycleDelay::cast(drive.control().unwrap()).unwrap();
+        assert_eq!(delay.count().unwrap().text(), count);
+        assert_eq!(drive.value().unwrap().text(), value);
+    }
+
+    let StmtKind::Cycle(delay, Some(body)) = statements[3].kind() else {
+        panic!("expected a cycle delay before the drive");
+    };
+    assert_eq!(delay.count().unwrap().text(), "1");
+    let StmtKind::Nonblocking(drive) = body.kind() else {
+        panic!("expected the delayed statement to drive cb.b");
+    };
+    assert_eq!(drive.lvalue().unwrap().text(), "cb.b");
+    assert!(drive.control().is_none());
+    assert_eq!(drive.value().unwrap().text(), "1'b0");
+
+    let StmtKind::Cycle(delay, Some(_)) = statements[4].kind() else {
+        panic!("expected a macro as the delay count");
+    };
+    assert_eq!(delay.count().unwrap().text(), "`CYCLES");
+
+    let StmtKind::Nonblocking(assign) = statements[5].kind() else {
+        panic!("expected a nonblocking assignment");
+    };
+    assert_eq!(assign.control().unwrap().kind(), DELAY_CONTROL);
+    assert_eq!(assign.value().unwrap().text(), "a");
+}
+
+#[test]
 fn delayed_assertions_expose_the_operator_and_its_operands() {
     for operator in ["|->", "|=>", "#-#", "#=#"] {
         let source = format!("property p; a {operator} b; endproperty");

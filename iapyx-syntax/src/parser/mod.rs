@@ -3088,7 +3088,11 @@ impl<'s> Parser<'s> {
                 self.retype(mark, NONBLOCKING_ASSIGN);
                 self.wrap_range(start, end, LVALUE);
                 self.bump();
-                self.delay_or_event_control();
+                if self.is_sv() && self.at(HASH) && self.nth(1) == HASH {
+                    self.statement_cycle_delay();
+                } else {
+                    self.delay_or_event_control();
+                }
                 self.expr();
                 self.expect(SEMI);
             }

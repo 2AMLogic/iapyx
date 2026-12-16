@@ -1413,7 +1413,7 @@ impl<'s> Parser<'s> {
             HASH if self.nth(1) == HASH => {
                 // `## n statement`: the clock cycle delay of a clocking
                 // block (§A.6.1, §14.13), laid out like `#delay statement`.
-                self.cycle_delay();
+                self.statement_cycle_delay();
                 self.statement_or_null();
             }
             KW_assert | KW_assume | KW_cover | KW_restrict => self.assertion(self.kind()),

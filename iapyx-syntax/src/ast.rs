@@ -1594,7 +1594,7 @@ impl TaskDecl {
 impl TfPort {
     /// The port's name.
     pub fn name(&self) -> Option<&str> {
-        self.0.descendant_text(NAME)
+        name_of(&self.0).or_else(|| self.0.descendant_text(NAME))
     }
 
     /// The direction: `input`, `output`, `inout`, `ref` or none.
@@ -1604,6 +1604,11 @@ impl TfPort {
             .take_while(|token| token.kind() != DECL_ITEM)
             .find(|token| matches!(token.kind(), KW_input | KW_output | KW_inout | KW_ref))
             .map(|token| token.kind().name())
+    }
+
+    /// Whether an assertion port is declared `local` (IEEE 1800 §16.7, §16.15).
+    pub fn is_local(&self) -> bool {
+        has_direct_token(&self.0, KW_local)
     }
 
     /// Whether the port is `const ref` (IEEE 1800 §13.5.2).
@@ -2086,6 +2091,11 @@ impl ArgList {
         self.0.child_nodes(ARG).filter_map(Arg::cast)
     }
 
+    /// The formal ports of a property or sequence.
+    pub fn ports(&self) -> impl Iterator<Item = TfPort> + use<> {
+        self.0.child_nodes(TF_PORT).filter_map(TfPort::cast)
+    }
+
     /// The expressions of the arguments that are not empty.
     pub fn exprs(&self) -> impl Iterator<Item = Expr> + use<> {
         self.0.child_nodes(ARG).flat_map(all_exprs)
@@ -2162,16 +2172,18 @@ impl NonblockingAssign {
         Lvalue::cast(self.0.child_node(LVALUE)?)
     }
 
-    /// The delay or event control after `<=`, when there is one.
+    /// The delay, event control or clocking cycle delay after `<=`.
     pub fn control(&self) -> Option<SyntaxNode> {
         self.0
             .children()
-            .find(|node| matches!(node.kind(), DELAY_CONTROL | EVENT_CONTROL))
+            .find(|node| matches!(node.kind(), DELAY_CONTROL | EVENT_CONTROL | CYCLE_DELAY))
     }
 
     /// The right-hand side.
     pub fn value(&self) -> Option<SyntaxNode> {
-        exprs(&self.0).last()
+        exprs(&self.0)
+            .filter(|node| node.kind() != CYCLE_DELAY)
+            .last()
     }
 }
 
