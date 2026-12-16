@@ -67,6 +67,7 @@ const BUILTIN_METHODS: &[&str] = &[
     "max",
     "exists",
     "num",
+    "name",
     "first",
     "last",
     "next",
@@ -574,9 +575,25 @@ impl Builder {
                                         if self.scopes[self.symbols[declared].scope].kind
                                             != ScopeKind::Struct =>
                                     {
-                                        self.symbols[declared].kind = SymbolKind::Instance {
-                                            target: Some(element),
-                                            gate: false,
+                                        let scope_of = self.symbols[declared].scope;
+                                        let header_port =
+                                            self.scopes[scope_of].element.is_some_and(|owner| {
+                                                self.elements[owner]
+                                                    .ports
+                                                    .get(&self.symbols[declared].name)
+                                                    == Some(&declared)
+                                            });
+                                        self.symbols[declared].kind = if header_port {
+                                            SymbolKind::InterfacePort {
+                                                interface: Some(element),
+                                                modport: None,
+                                                generic: false,
+                                            }
+                                        } else {
+                                            SymbolKind::Instance {
+                                                target: Some(element),
+                                                gate: false,
+                                            }
                                         };
                                     }
                                     SymbolKind::Port { .. } if pending.interface_candidate => {
@@ -719,7 +736,9 @@ impl Builder {
                 let SymbolKind::Element(element) = self.symbols[symbol].kind else {
                     unreachable!("a definition is a design element")
                 };
-                if self.elements[element].kind.is_instantiated() {
+                if self.elements[element].kind.is_instantiated()
+                    || self.elements[element].kind == ElementKind::Primitive
+                {
                     self.symbols[pending.symbol].kind = SymbolKind::Instance {
                         target: Some(element),
                         gate: false,
@@ -1037,10 +1056,21 @@ impl Builder {
             match child.kind() {
                 PATH_EXPR => self.reference(scope, file, child, false),
                 CALL => {
+                    let mut callee = None;
                     for inner in child.children() {
                         if inner.kind() == PATH_EXPR {
+                            let before = self.references.len();
                             self.reference(scope, file, inner, true);
+                            callee = self.references[before..].last().and_then(|reference| {
+                                match reference.target {
+                                    Some(Target::Symbol(id) | Target::Member(id)) => Some(id),
+                                    _ => None,
+                                }
+                            });
                         } else {
+                            if inner.kind() == ARG_LIST {
+                                self.named_arguments(scope, file, &inner, callee);
+                            }
                             self.walk(scope, file, &inner);
                         }
                     }
@@ -1131,6 +1161,12 @@ impl Builder {
                         None
                     }
                 };
+                if matches!(
+                    symbol.map(|id| &self.symbols[id].kind),
+                    Some(SymbolKind::TypeParam { .. })
+                ) {
+                    self.check_type_actual(scope, file, &value);
+                }
                 self.connection_reference(scope, file, name, symbol);
             }
         }
@@ -1196,6 +1232,76 @@ impl Builder {
                     }
                 };
                 self.connection_reference(scope, file, wildcard.clone(), target);
+            }
+        }
+    }
+
+    /// A named argument `.a(x)` of a call binds `a` to the formal of the
+    /// called task or function (IEEE 1800 §13.5.1); an unknown name is
+    /// reported where it is written.
+    fn named_arguments(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        arguments: &SyntaxNode,
+        callee: Option<SymbolId>,
+    ) {
+        let Some(callee) = callee.filter(|&id| {
+            matches!(
+                self.symbols[id].kind,
+                SymbolKind::Function | SymbolKind::Task
+            )
+        }) else {
+            return;
+        };
+        let Some(formals) = self.symbols[callee].members else {
+            return;
+        };
+        let owner = self.symbols[callee].name.clone();
+        for argument in arguments.child_nodes(ARG) {
+            let dot = argument
+                .children_with_tokens()
+                .any(|element| element.kind() == DOT);
+            let Some(name) = argument.child_node(NAME).filter(|_| dot) else {
+                continue;
+            };
+            let Some(text) = path::identifier(&name) else {
+                continue;
+            };
+            let formal = self.scopes[formals].symbols.get(&text).copied();
+            if formal.is_none() {
+                self.error(
+                    file,
+                    name.text_range(),
+                    format!("argument `{text}` is not declared by `{owner}`"),
+                );
+            }
+            self.connection_reference(scope, file, name, formal);
+        }
+    }
+
+    /// The actual of a type-parameter override names a type (IEEE 1800
+    /// §6.20.3): a name that declares a value is diagnosed at its use.
+    fn check_type_actual(&mut self, scope: ScopeId, file: FileId, value: &SyntaxNode) {
+        let formal = value.child_node(NAME);
+        let Some(actual) = value
+            .descendants()
+            .find(|node| node.kind() == PATH_EXPR && Some(node) != formal.as_ref())
+        else {
+            return;
+        };
+        let parsed = path::parse(&actual);
+        let [segment] = parsed.segments.as_slice() else {
+            return;
+        };
+        if segment.system || segment.keyword.is_some() {
+            return;
+        }
+        if let Ok(symbol) = self.lookup(scope, &segment.text) {
+            let kind = &self.symbols[symbol].kind;
+            if kind.is_value() || matches!(kind, SymbolKind::Var | SymbolKind::Instance { .. }) {
+                let message = format!("`{}` is {}, not a type", segment.text, kind.as_str());
+                self.error(file, actual.text_range(), message);
             }
         }
     }

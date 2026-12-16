@@ -455,7 +455,23 @@ impl Builder {
                 let Some(name) = path::identifier(&item) else {
                     continue;
                 };
-                if let Some(&symbol) = self.scopes[scope].symbols.get(&name) {
+                let Some(&symbol) = self.scopes[scope].symbols.get(&name) else {
+                    continue;
+                };
+                // A header name is a port only when the body declares it as
+                // one (IEEE 1800 §23.2.2.1). A body declaration with a named
+                // type may turn out to be an interface port; the type
+                // resolves later.
+                let named_type = || {
+                    self.types[scope]
+                        .iter()
+                        .any(|pending| pending.symbols.contains(&symbol))
+                };
+                if matches!(
+                    self.symbols[symbol].kind,
+                    SymbolKind::Port { .. } | SymbolKind::InterfacePort { .. }
+                ) || (self.symbols[symbol].kind == SymbolKind::Var && named_type())
+                {
                     self.elements[element].ports.insert(name, symbol);
                 }
             }

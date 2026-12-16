@@ -1777,3 +1777,84 @@ fn a_repeated_port_connection_is_reported_at_the_second_name_in_each_instance() 
         &["t.sv:2:39:", "port `x` is connected more than once"],
     );
 }
+
+#[test]
+fn a_non_ansi_interface_port_is_an_interface_port_not_an_instance() {
+    let design = resolve(concat!(
+        "interface bus; logic s; endinterface\n",
+        "module child(p); bus p; endmodule\n",
+        "module top; bus b(); child u(.p(b)); endmodule",
+    ));
+    clean(&design);
+    let child = body(&design, "child");
+    let port = design.symbols_of(child)["p"];
+    assert!(matches!(
+        design.symbols()[port].kind,
+        SymbolKind::InterfacePort { .. }
+    ));
+    let names: Vec<_> = design
+        .instances()
+        .iter()
+        .map(|instance| instance.name.as_str())
+        .collect();
+    assert!(!names.contains(&"p"), "{names:?}");
+}
+
+#[test]
+fn a_value_is_not_a_type_parameter_actual() {
+    let design = resolve(concat!(
+        "module child #(parameter type T=int) (); T x; endmodule\n",
+        "module top; localparam int BAD=1; child #(.T(BAD)) u(); endmodule",
+    ));
+    one_error(&design, &["t.sv:2:", "`BAD`", "not a type"]);
+    let design = resolve(concat!(
+        "module child #(parameter type T=int) (); T x; endmodule\n",
+        "module top; typedef int GOOD; child #(.T(GOOD)) u(); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn named_subprogram_arguments_bind_to_the_formals() {
+    let source =
+        "module t; task show(input int a); $display(a); endtask initial show(.a(1)); endmodule";
+    clean(&resolve(source));
+    let design = resolve(&source.replace(".a(1)", ".miss(1)"));
+    one_error(&design, &["argument `miss`", "`show`"]);
+}
+
+#[test]
+fn a_header_name_needs_a_port_declaration() {
+    let design = resolve(concat!(
+        "module child(a); wire a; endmodule\n",
+        "module top; wire a; child u(.a(a)); endmodule",
+    ));
+    one_error(&design, &["port `a` is not declared by `child`"]);
+    let design = resolve(concat!(
+        "module child(a); input a; endmodule\n",
+        "module top; wire a; child u(.a(a)); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_declared_primitive_is_an_instantiation_target() {
+    let design = resolve(concat!(
+        "primitive inv(o,i); output o; input i; table 0:1; 1:0; endtable endprimitive\n",
+        "module top; wire i,o; inv u(o,i); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn the_enum_name_method_resolves_and_a_misspelling_does_not() {
+    let source = concat!(
+        "module t; typedef enum {RED, BLUE} color_t; color_t color;\n",
+        "initial $display(color.name()); endmodule",
+    );
+    clean(&resolve(source));
+    one_error(
+        &resolve(&source.replace("name()", "nam()")),
+        &["no member `nam`"],
+    );
+}
