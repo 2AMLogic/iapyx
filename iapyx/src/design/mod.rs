@@ -291,7 +291,7 @@ pub struct Def {
 pub struct Connection {
     /// The port, by its index in the definition's list.
     pub port: Option<u32>,
-    /// The expression; `None` for an unconnected port.
+    /// The expression; `None` for an unconnected port or a rejected ref actual.
     pub expr: Option<ExprId>,
     pub loc: Loc,
 }
@@ -370,6 +370,13 @@ pub enum ObjKind {
         value_loc: Option<Loc>,
     },
     Event,
+}
+
+impl ObjKind {
+    /// Includes named event variables (IEEE 1800 §15.5).
+    pub fn is_variable(&self) -> bool {
+        matches!(self, Self::Var | Self::Event)
+    }
 }
 
 /// A net, a variable, a parameter or an event that a scope declares.
@@ -463,6 +470,8 @@ pub struct Design {
     /// can tell a design nothing is missing from.
     unread: Vec<Loc>,
     names: HashMap<(ScopeId, Box<str>), ObjectId>,
+    /// Bound ref port declarations, each mapped to the ultimate variable.
+    ref_bindings: HashMap<ObjectId, ObjectId>,
 }
 
 /// Puts a design together, table by table.
@@ -487,6 +496,7 @@ impl Builder {
                 roots: Vec::new(),
                 unread: Vec::new(),
                 names: HashMap::new(),
+                ref_bindings: HashMap::new(),
             },
         }
     }
@@ -584,6 +594,20 @@ impl Builder {
         self.design.instances[instance.index()].scope = Some(scope);
     }
 
+    pub fn bind_ref_port(
+        &mut self,
+        instance: InstanceId,
+        index: usize,
+        formal: ObjectId,
+        storage: Option<ObjectId>,
+    ) {
+        if let Some(storage) = storage {
+            self.design.ref_bindings.insert(formal, storage);
+        } else {
+            self.design.instances[instance.index()].connections[index].expr = None;
+        }
+    }
+
     /// Gives an instance the time scale its delays are read in.
     pub fn set_time_scale(&mut self, instance: InstanceId, scale: Option<TimeScale>) {
         self.design.instances[instance.index()].time_scale = scale;
@@ -633,6 +657,28 @@ impl Design {
 
     pub fn object(&self, id: ObjectId) -> &Object {
         &self.objects[id.index()]
+    }
+
+    /// The variable whose storage a reference to this declaration reads or writes.
+    /// An ordinary variable or a top-level variable port owns its storage.
+    /// An instantiated `ref` port shares its actual's storage, including
+    /// through other ports. An unbound instance `ref` port or a non-variable
+    /// returns `None`.
+    pub fn variable_storage(&self, id: ObjectId) -> Option<ObjectId> {
+        let object = self.object(id);
+        if !object.kind.is_variable() {
+            return None;
+        }
+        if object.port == Some(Direction::Ref)
+            && self
+                .instance(self.scope(object.scope).instance)
+                .parent
+                .is_some()
+        {
+            self.ref_bindings.get(&id).copied()
+        } else {
+            Some(id)
+        }
     }
 
     pub fn types(&self) -> &[Type] {

@@ -393,6 +393,10 @@ const ICARUS_ONLY: &[(&str, &str, &str)] = &[
 
 const REJECTED: &[&str] = &[
     concat!(
+        "module leaf(ref logic p); endmodule\n",
+        "module top; logic [1:0] actual; leaf u(.p(actual)); endmodule\n",
+    ),
+    concat!(
         "module inner #(localparam A = 1, B = 2, parameter C = 3); endmodule\n",
         "module top; inner #(.B(9)) u(); endmodule\n",
     ),

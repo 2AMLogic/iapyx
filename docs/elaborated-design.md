@@ -123,8 +123,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   to the current net type, even with an explicit data type. An output
   with an explicit data type defaults to a variable. An explicit net
   kind or `var` selects the kind directly (IEEE 1800 §23.2.2.3).
-  A `ref` port keeps its direction and reports the unsupported alias
-  binding until [#192](https://github.com/2AMLogic/iapyx/issues/192) is implemented. A port of the
+  A `ref` port aliases a connected variable of equivalent type (IEEE
+  1800 §6.22.2 and §23.3.3). The port and actual keep their declaration
+  IDs. Given either ID, including the `ExprKind::Ref` in a child
+  assignment, `Design::variable_storage` returns the same storage owner.
+  A rejected reference connection has no storage owner. A port of the
   header that nothing declares is reported. A concatenated port
   expression is reported as unread.
 - **Connections.** Connections bind by order or by name; `.name` stands

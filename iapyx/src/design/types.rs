@@ -185,6 +185,38 @@ impl Type {
         self.element == Element::Error
     }
 
+    /// Type equivalence for the elaborated types (IEEE 1800 §6.22.2).
+    /// Packed integral types compare by width, state space and signedness.
+    /// Fixed unpacked dimensions compare by size in each dimension.
+    pub fn equivalent(&self, other: &Self) -> bool {
+        if self.is_error() || other.is_error() {
+            return false;
+        }
+        if self == other {
+            return true;
+        }
+        if !self
+            .unpacked
+            .iter()
+            .map(Dim::size)
+            .eq(other.unpacked.iter().map(Dim::size))
+        {
+            return false;
+        }
+        if self.is_vector() && other.is_vector() {
+            return self.signed == other.signed
+                && self.element.is_four_state() == other.element.is_four_state()
+                && self
+                    .width()
+                    .is_some_and(|width| Some(width) == other.width());
+        }
+        self.element == other.element
+            || matches!(
+                (self.element, other.element),
+                (Element::Real, Element::RealTime) | (Element::RealTime, Element::Real)
+            )
+    }
+
     /// The bits of one element of the unpacked array: the element's bits
     /// times every packed dimension.
     pub fn width(&self) -> Option<u64> {
@@ -246,10 +278,10 @@ impl Direction {
         }
     }
 
-    /// Whether the port is driven from inside its instance, so that what
-    /// it connects to has to accept a value.
+    /// Whether the port drives a value onto its actual. A ref port
+    /// accesses the actual variable directly.
     pub fn is_driven(self) -> bool {
-        !matches!(self, Direction::Input)
+        matches!(self, Direction::Output | Direction::Inout)
     }
 }
 
