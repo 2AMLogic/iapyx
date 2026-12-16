@@ -578,56 +578,24 @@ fn licence_boundary_problems(md: &str) -> Vec<String> {
     }
 }
 
-/// The text after the opening bracket when `line` opens `key = [`, or `None`.
-fn array_opened<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(key)?.trim_start();
-    let rest = rest.strip_prefix('=')?.trim_start();
-    rest.strip_prefix('[')
-}
-
-/// The quoted strings of a TOML array, up to its closing bracket. A comment
-/// is skipped, so a commented-out entry is not an entry.
-fn array_strings(array: &str) -> Vec<String> {
-    let mut strings = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut commented = false;
-    for character in array.chars() {
-        match character {
-            '\n' => commented = false,
-            '"' if !commented => {
-                if quoted {
-                    strings.push(std::mem::take(&mut current));
-                }
-                quoted = !quoted;
-            }
-            ']' if !quoted && !commented => break,
-            _ if quoted => current.push(character),
-            '#' if !quoted => commented = true,
-            _ => {}
-        }
-    }
-    strings
-}
-
-/// The strings of the `allow` array of the `[licenses]` table of
-/// `deny.toml`, in file order; `None` when there is no such array.
-fn allowed_licences(deny: &str) -> Option<Vec<String>> {
-    let lines: Vec<&str> = deny
-        .lines()
-        .skip_while(|line| line.trim() != "[licenses]")
-        .skip(1)
-        .take_while(|line| !line.trim_start().starts_with('['))
-        .collect();
-    let opened = lines
+/// Read the licence identifiers from `licenses.allow` in file order.
+fn allowed_licences(deny: &str) -> Result<Vec<String>, String> {
+    let config = toml_edit::Document::parse(deny).map_err(|err| format!("{DENY}: {err}"))?;
+    let allow = config
+        .get("licenses")
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|licenses| licenses.get("allow"))
+        .and_then(toml_edit::Item::as_array)
+        .ok_or_else(|| format!("{DENY}: the [licenses] table has no allow array"))?;
+    allow
         .iter()
-        .position(|line| array_opened(line, "allow").is_some())?;
-    let mut array = array_opened(lines[opened], "allow")?.to_owned();
-    for line in &lines[opened + 1..] {
-        array.push('\n');
-        array.push_str(line);
-    }
-    Some(array_strings(&array))
+        .enumerate()
+        .map(|(index, value)| {
+            value.as_str().map(String::from).ok_or_else(|| {
+                format!("{DENY}: licenses.allow entry {} must be a string", index + 1)
+            })
+        })
+        .collect()
 }
 
 /// The parenthesised licence list that the dependency rule of `md` calls the
@@ -648,8 +616,9 @@ fn documented_licences(md: &str) -> Option<Vec<String>> {
 /// The licences one of the two lists names and the other does not, and, when
 /// both name the same licences, the first entry at which they disagree.
 fn licence_list_problems(deny: &str, contributing: &str) -> Vec<String> {
-    let Some(allowed) = allowed_licences(deny) else {
-        return vec![format!("{DENY}: the [licenses] table has no allow array")];
+    let allowed = match allowed_licences(deny) {
+        Ok(allowed) => allowed,
+        Err(problem) => return vec![problem],
     };
     let Some(documented) = documented_licences(contributing) else {
         return vec![format!(
@@ -846,6 +815,27 @@ fn a_licence_list_out_of_step_with_the_allow_list_is_reported() {
 }
 
 #[test]
+fn a_single_quoted_licence_missing_from_contributing_is_reported() {
+    let deny = "[licenses]\nallow = [\"MIT\", 'BSL-1.0']\n";
+    let md = "- A new dependency must be permissively licensed (MIT; the list \
+              `deny.toml` enforces).";
+    assert_eq!(
+        licence_list_problems(deny, md),
+        ["`BSL-1.0` is allowed by deny.toml but missing from the licence list of CONTRIBUTING.md"]
+    );
+}
+
+#[test]
+fn licence_list_extraction_accepts_whitespace_and_table_comments() {
+    for deny in [
+        "[licenses]\n  allow = [\"MIT\"]\n",
+        "[licenses] # dependency licences\nallow = [\"MIT\"]\n",
+    ] {
+        assert_eq!(allowed_licences(deny), Ok(vec!["MIT".to_owned()]), "{deny}");
+    }
+}
+
+#[test]
 fn comments_and_other_tables_are_not_read_as_allowed_licences() {
     let deny = "\
 [sources]
@@ -860,7 +850,10 @@ allow = [
 ]
 ";
     assert_eq!(allowed_licences(deny).unwrap(), ["MIT", "Apache-2.0"]);
-    assert_eq!(allowed_licences("[bans]\nallow = [\"some-crate\"]\n"), None);
+    assert_eq!(
+        allowed_licences("[bans]\nallow = [\"some-crate\"]\n").unwrap_err(),
+        "deny.toml: the [licenses] table has no allow array"
+    );
 }
 
 #[test]
