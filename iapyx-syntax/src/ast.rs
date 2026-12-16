@@ -1088,7 +1088,7 @@ impl ModuleDecl {
 
     /// The keyword that opens the declaration: `module` or `macromodule`.
     pub fn keyword(&self) -> Option<&str> {
-        self.0.first_token_text()
+        direct_token_text(&self.0, &[KW_module, KW_macromodule])
     }
 
     /// The items of the body.
