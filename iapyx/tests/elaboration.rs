@@ -2958,3 +2958,26 @@ fn vectored_and_scalared_net_modifiers_are_reported() {
     }
     assert_eq!(names(&found, "m"), ["v1", "v2", "plain_net"]);
 }
+
+/// A cast to a type parameter in the range of a declaration reads the type
+/// (IEEE 1800 §6.24.1): `T'(19)` is 4 bits wide for `T = bit [3:0]`, so the
+/// range `[T'(19):0]` is `[3:0]`.
+#[test]
+fn a_cast_to_a_type_parameter_is_read_in_a_declaration_range() {
+    use iapyx::design::Dim;
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter type T = bit [3:0];\n",
+        "  wire [T'(19):0] w;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let w = design.object(object(&found, "top.w")).ty;
+    assert_eq!(
+        design.r#type(w).packed,
+        vec![Dim::new(3, 0)],
+        "$bits(w) is 4"
+    );
+}

@@ -1517,6 +1517,9 @@ fn a_string_parameter_keeps_its_text_and_reads_an_integer_as_its_bytes() {
         "  localparam real j = \"a\";\n",
         "  localparam k = string'(65);\n",
         "  localparam m = string'(\"ab\");\n",
+        "  localparam string u = 24'h410042;\n",
+        "  localparam string v = 16'h4100;\n",
+        "  localparam real r = \"ABCDEFGHI\";\n",
         "endmodule\n",
     ));
     assert!(
@@ -1535,6 +1538,8 @@ fn a_string_parameter_keeps_its_text_and_reads_an_integer_as_its_bytes() {
         ("f", "foo"),
         ("k", "A"),
         ("m", "ab"),
+        ("u", "AB"),
+        ("v", "A"),
     ] {
         assert_eq!(value(name), Value::Str(text.to_owned()), "{name}");
     }
@@ -1542,6 +1547,11 @@ fn a_string_parameter_keeps_its_text_and_reads_an_integer_as_its_bytes() {
         assert_eq!(decimal(&design, "top", name), number, "{name}");
     }
     assert_eq!(value("j"), Value::Real(97.0));
+    // The whole literal, nine bytes, is read as an unsigned value.
+    assert_eq!(
+        value("r"),
+        Value::Real(0x41_4243_4445_4647_4849_u128 as f64)
+    );
 }
 
 #[test]

@@ -823,8 +823,8 @@ fn pattern(cx: &mut impl Constants, node: &SyntaxNode, ty: &ResolvedType, of: Su
     }
 }
 
-/// An integral value as a string: its bytes, the zero bytes at the left
-/// dropped (IEEE 1800 §6.16). `what` names the string the value is given to.
+/// An integral value as a string: its bytes, the zero bytes dropped wherever
+/// they stand (IEEE 1800 §6.16). `what` names the string the value is given to.
 pub(crate) fn to_string(
     cx: &mut impl Constants,
     value: Value,
@@ -856,11 +856,9 @@ pub(crate) fn to_string(
                 .fold(0u8, |byte, bit| (byte << 1) | u8::from(*bit == Bit::One))
         })
         .collect();
-    let first = bytes
-        .iter()
-        .position(|&byte| byte != 0)
-        .unwrap_or(bytes.len());
-    match String::from_utf8(bytes[first..].to_vec()) {
+    // A zero byte is no character: it is dropped wherever it stands.
+    let bytes: Vec<u8> = bytes.into_iter().filter(|&byte| byte != 0).collect();
+    match String::from_utf8(bytes) {
         Ok(text) => Value::Str(text),
         Err(_) => {
             cx.report(
@@ -962,7 +960,11 @@ pub(crate) fn convert(
             Value::Real(_) => value,
             Value::Int(_, _) | Value::Str(_) => {
                 let real = match &value {
-                    Value::Str(text) => string_bits(text, 64).to_u128().map(|bits| bits as f64),
+                    // The whole literal, as an unsigned value (IEEE 1364-2005 §2.6.1).
+                    Value::Str(text) => Some(
+                        text.bytes()
+                            .fold(0f64, |value, byte| value * 256.0 + f64::from(byte)),
+                    ),
                     _ => value.to_f64(),
                 };
                 match real {

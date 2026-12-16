@@ -983,10 +983,12 @@ fn scalar(value: &Const) -> Value {
     }
 }
 
-impl eval::Constants for RangeConstants<'_> {
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+impl RangeConstants<'_> {
+    /// The parameter a name denotes in the declaration's scope, with its
+    /// declared packed bounds; reports nothing.
+    fn parameter(&mut self, name: &str) -> Option<(Value, Option<(i128, i128)>)> {
         let design = self.elaborator.design();
-        let constant = self.elaborator.lookup(self.ctx, name).and_then(|id| {
+        self.elaborator.lookup(self.ctx, name).and_then(|id| {
             let object = design.object(id);
             let ObjKind::Param { value, .. } = &object.kind else {
                 return None;
@@ -997,7 +999,17 @@ impl eval::Constants for RangeConstants<'_> {
                 .first()
                 .map(|dim| (i128::from(dim.left), i128::from(dim.right)));
             Some((constant_value(design, ty, value.as_ref()), range))
-        });
+        })
+    }
+}
+
+impl eval::Constants for RangeConstants<'_> {
+    fn lookup(&mut self, name: &str) -> Option<Value> {
+        self.parameter(name).map(|(value, _)| value)
+    }
+
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+        let constant = self.parameter(name);
         if constant.is_none() {
             self.report(
                 at,
