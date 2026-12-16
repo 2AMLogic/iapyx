@@ -975,18 +975,31 @@ impl<'s> Parser<'s> {
     /// One item of a body, then its recovery. A token that may start an
     /// item, and so is left in place by the recovery, but that no item
     /// reads would stop the body: it is wrapped in an `ERROR` node so the
-    /// body goes on. Progress is measured at the next token, not at the
-    /// position: opening the item's node emits the white space before that
-    /// token, which would otherwise pass for progress, and the item would
-    /// be reported a second time on the next pass.
+    /// body goes on. A token no item reads that the recovery skips is
+    /// reported first when the item before it reported nothing. Progress
+    /// is measured at the next token, not at the position: opening the
+    /// item's node emits the white space before that token, which would
+    /// otherwise pass for progress, and the item would be reported a
+    /// second time on the next pass.
     fn body_item(&mut self) {
         let before = self.raw();
         self.module_item();
+        self.report_unread_token();
         self.recover_items();
         if self.raw() == before {
             let error = self.start(ERROR);
             self.bump();
             self.complete(error);
+        }
+    }
+
+    /// Reports the first token the recovery skips after an item of a body
+    /// that reported nothing. The recovery itself is silent, so an item
+    /// that reported keeps its one diagnostic; a token no item reads after
+    /// a good item is a mistake of its own, reported once at the token.
+    fn report_unread_token(&mut self) {
+        if !self.suppress && !self.at_item_start() {
+            self.error(format!("expected a module item, found {}", self.found()));
         }
     }
 

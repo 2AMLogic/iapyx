@@ -1939,6 +1939,101 @@ fn a_list_element_that_reads_nothing_is_reported_once_with_or_without_white_spac
 }
 
 #[test]
+fn a_token_no_item_reads_is_reported_once_after_a_good_item_of_every_body_of_ieee_1800() {
+    // Each pair differs only in the white space before the offending
+    // token, which the recovery's error node emits before it skips.
+    let cases: [(&str, &str, SyntaxKind, SyntaxKind); 3] = [
+        (
+            "module m;\n  logic a;\n  +\nendmodule\n",
+            "module m;\n  logic a;+\nendmodule\n",
+            MODULE_DECL,
+            KW_endmodule,
+        ),
+        (
+            "interface i;\n  logic a;\n  +\nendinterface\n",
+            "interface i;\n  logic a;+\nendinterface\n",
+            INTERFACE_DECL,
+            KW_endinterface,
+        ),
+        (
+            "package p;\n  int a;\n  +\nendpackage\n",
+            "package p;\n  int a;+\nendpackage\n",
+            PACKAGE_DECL,
+            KW_endpackage,
+        ),
+    ];
+    for (spaced, tight, body, closer) in cases {
+        for source in [spaced, tight] {
+            let parsed = parse_systemverilog(source);
+            let rendered = parsed.render("test.sv");
+            let (line, column) = position(source, "+");
+            assert_eq!(
+                rendered,
+                format!("test.sv:{line}:{column}: error: expected a module item, found `+`\n"),
+                "{source}"
+            );
+            assert_eq!(
+                parsed.syntax().text(),
+                source,
+                "the tree does not round-trip"
+            );
+            // The item before the token and the closer after it are whole,
+            // and the token is kept in an error node between them.
+            let body = node(&parsed, body);
+            let items: Vec<_> = body.child_nodes(MODULE_ITEM).map(Item::from_node).collect();
+            assert_eq!(
+                items.iter().map(Item::kind).collect::<Vec<_>>(),
+                [VAR_DECL],
+                "{source}"
+            );
+            let error = body.child_node(ERROR).unwrap();
+            assert_eq!(error.text(), "+", "{source}");
+            assert!(
+                body.children_with_tokens()
+                    .any(|element| element.kind() == closer),
+                "{source}"
+            );
+        }
+    }
+    // An item of the compilation-unit scope (§3.8.1) is read the same
+    // way, and the item after the token is a separate item still.
+    for source in ["int a;\n  +\nint b;\n", "int a;+\nint b;\n"] {
+        let parsed = parse_systemverilog(source);
+        let (line, column) = position(source, "+");
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!("test.sv:{line}:{column}: error: expected a module item, found `+`\n"),
+            "{source}"
+        );
+        assert_eq!(
+            parsed.syntax().text(),
+            source,
+            "the tree does not round-trip"
+        );
+        let items: Vec<Item> = parsed
+            .syntax()
+            .child_nodes(MODULE_ITEM)
+            .map(Item::from_node)
+            .collect();
+        assert_eq!(
+            items.iter().map(Item::kind).collect::<Vec<_>>(),
+            [VAR_DECL, VAR_DECL],
+            "{source}"
+        );
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.syntax().text())
+                .collect::<Vec<_>>(),
+            ["int a;", "int b;"],
+            "{source}"
+        );
+        let error = parsed.syntax().child_node(ERROR).unwrap();
+        assert_eq!(error.text(), "+", "{source}");
+    }
+}
+
+#[test]
 fn an_empty_list_element_is_skipped_without_ending_the_list() {
     for (source, column) in [
         ("interface i;\n  modport m ( , x);\nendinterface\n", 15),

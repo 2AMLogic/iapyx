@@ -1050,6 +1050,45 @@ fn a_stuck_item_is_reported_once_with_or_without_white_space_before_it() {
 }
 
 #[test]
+fn a_token_no_item_reads_is_reported_once_after_a_good_item_of_a_module_body() {
+    // Each pair differs only in the white space before the offending
+    // token, which the recovery's error node emits before it skips.
+    for token in ["+", "#", "?", ")", ","] {
+        for source in [
+            format!("module m;\n  wire w;\n  {token}\nendmodule\n"),
+            format!("module m;\n  wire w;{token}\nendmodule\n"),
+        ] {
+            let parse = parse(&source);
+            let (line, column) = position(&source, token);
+            assert_eq!(
+                parse.render("t.v"),
+                format!("t.v:{line}:{column}: error: expected a module item, found `{token}`\n"),
+                "{source}"
+            );
+            assert_eq!(parse.syntax().text(), source);
+            // The item before the token and the closer after it are whole,
+            // and the token is kept in an error node between them.
+            let module =
+                ast::ModuleDecl::cast(parse.syntax().child_node(MODULE_DECL).unwrap()).unwrap();
+            let items: Vec<Item> = module.items().collect();
+            assert!(
+                matches!(items.as_slice(), [Item::Net(net)] if net.names()[0].name() == Some("w")),
+                "{source}"
+            );
+            let error = module.syntax().child_node(ERROR).unwrap();
+            assert_eq!(error.text(), token, "{source}\n{}", dump(&parse.syntax()));
+            assert!(
+                module
+                    .syntax()
+                    .children_with_tokens()
+                    .any(|element| element.kind() == KW_endmodule),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_lexical_error_is_a_diagnostic_and_the_text_is_kept() {
     let parsed = parse("module m; /* never closed\nendmodule\n");
     assert!(parsed.diagnostics()[0].message.contains("unterminated"));
