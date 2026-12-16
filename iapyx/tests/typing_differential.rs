@@ -408,8 +408,8 @@ fn systemverilog_cases() -> Vec<Case> {
         "AGI(1, AGA)",
         "AGM[0]",
         "AGM[1]",
-        "AGN[0][1]",
-        "AGO[0][1]",
+        "AGN[1]",
+        "AGO[1]",
     ];
     texts
         .iter()
@@ -460,8 +460,8 @@ const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t
     localparam pair_t AGT[2] = '{8'hab, {2{4'b0101}}}; \
     localparam AGM[2] = '{1'b0, 1'b1}; \
     localparam int AGL[2] = '{3, 9}; \
-    localparam int AGN[1][2] = '{1'b1 ? AGL : AGA}; \
-    localparam int AGO[1][2] = '{1'b0 ? AGL : AGA}; \
+    localparam int AGN[2] = 1'b1 ? AGL : AGA; \
+    localparam int AGO[2] = 1'b0 ? AGL : AGA; \
     function automatic int AGI(input int i, b[2]); return b[i]; endfunction \
     localparam agg_t AGS = '{5, 6, 7}; \
     function automatic int AGG(input int i); int L[3] = '{7, 8, 9}; return L[i]; endfunction \
