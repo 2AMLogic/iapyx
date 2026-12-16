@@ -1,8 +1,9 @@
 //! The rules of IEEE 1800-2017 that Verilog-2005 does not have, one test per
 //! rule: the integer atom types and two-state values (§6.3), the packed
 //! structs, unions and enums (§7.2, §7.3, §6.19), typedefs (§6.18), unpacked
-//! arrays and their query functions (§7.4 to §7.10, §20.7), unbased literals
-//! (§5.7.1), time literals (§5.8), casts (§6.24), `inside` (§11.4.13), the
+//! arrays and their query functions (§7.4 to §7.10, §20.7), the assignment
+//! patterns that give array and struct constants their values (§10.9),
+//! unbased literals (§5.7.1), time literals (§5.8), casts (§6.24), `inside` (§11.4.13), the
 //! streaming concatenation (§11.4.14), the logical implication (§11.4.7),
 //! wildcard equality (§11.4.4), and what a constant function may be in
 //! IEEE 1800 (§13.4). The rows of `docs/typing-coverage.md` name these
@@ -594,6 +595,916 @@ fn unpacked_arrays_keep_their_element_and_dimensions() {
             dims: vec![ArrayDimension::Fixed(Range::new(0, 2))],
         })
     );
+}
+
+// ---- assignment patterns (§10.9) ---------------------------------------------------
+
+/// A positional assignment pattern gives a constant of a fixed-size
+/// unpacked array type one value per element, in order from the left bound
+/// of the declared range whichever way it runs (IEEE 1800-2017 §10.9), and
+/// an index reads the element stored there.
+#[test]
+fn positional_assignment_patterns_of_array_constants() {
+    let scope = scope_of_sv(
+        "localparam logic [3:0] D[3:0] = '{4, 3, 2, 1}; localparam logic [3:0] U[0:3] = '{4, 3, 2, 1}; \
+         localparam int O[4:7] = '{10, 20, 30, 40}; localparam int P[7:4] = '{10, 20, 30, 40}; \
+         localparam int A[2] = '{1, 2}; localparam int C[2] = A; \
+         localparam int E = A[1] + A[0]; localparam int F = D[0] * 100 + U[0] * 10 + O[7] + P[4];",
+    );
+    assert_eq!(
+        scope.get("A").unwrap().ty(),
+        Some(&DataType::Array(ArrayType {
+            element: Box::new(DataType::int()),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+        }))
+    );
+    assert_eq!(
+        typed_sv(&scope, "A"),
+        scope.get("A").unwrap().ty().unwrap().clone()
+    );
+    for (expression, expected) in [
+        ("D[3]", "4'b0100"),
+        ("D[2]", "4'b0011"),
+        ("D[1]", "4'b0010"),
+        ("D[0]", "4'b0001"),
+        ("U[0]", "4'b0100"),
+        ("U[1]", "4'b0011"),
+        ("U[2]", "4'b0010"),
+        ("U[3]", "4'b0001"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    assert_eq!(typed_sv(&scope, "A[0]"), DataType::int());
+    assert_eq!(
+        typed_sv(&scope, "D[1]"),
+        DataType::vector(4, Sign::Unsigned)
+    );
+    assert_eq!(eval_sv(&scope, "O[4]").to_i128(), Some(10));
+    assert_eq!(eval_sv(&scope, "O[7]").to_i128(), Some(40));
+    assert_eq!(eval_sv(&scope, "P[7]").to_i128(), Some(10));
+    assert_eq!(eval_sv(&scope, "P[4]").to_i128(), Some(40));
+    assert_eq!(eval_sv(&scope, "C[0]").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "C[1]").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "E").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "F").to_i128(), Some(220));
+    assert_eq!(eval_sv(&scope, "$size(A)").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "$left(D)").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "$right(D)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "$size(D, 2)").to_i128(), Some(4));
+    assert_eq!(
+        eval_sv(&scope, "A").to_string(),
+        format!(
+            "'{{{}, {}}}",
+            Value::int(1, 32, Sign::Signed),
+            Value::int(2, 32, Sign::Signed)
+        )
+    );
+    assert!(!eval_sv(&scope, "A").is_unknown());
+    // An expression over a whole array is not an integral operand.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "A + 1", &mut diagnostics),
+        DataType::Error
+    );
+    assert!(
+        diagnostics.messages()[0].contains("integral"),
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
+#[test]
+fn aggregate_copies_check_declared_types_and_keep_element_order() {
+    let scope = scope_of_sv(
+        "typedef struct { int row[2]; } row_t; \
+         localparam int A[3:2] = '{7, 9}; int B[2] = A; \
+         localparam int M[1][2] = '{A}; localparam row_t R = '{A}; \
+         row_t variable = R; localparam row_t copies[1] = '{R}; \
+         localparam bit signed [31:0] bits[2] = A;",
+    );
+    assert_eq!(typed_sv(&scope, "variable.row[0]"), DataType::int());
+    for (expr, expected) in [
+        ("M[0][0]", 7),
+        ("R.row[1]", 9),
+        ("copies[0].row[1]", 9),
+        ("bits[1]", 9),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+}
+
+#[test]
+fn implicit_array_parameters_give_positional_patterns_a_type() {
+    let scope = scope_of_sv(
+        "localparam A[2] = '{1'b0, 1'b1}; \
+         localparam signed B[3:2] = ('{1'b1, 1'b0}); \
+         localparam P = A[0], Q = A[1];",
+    );
+    let binding = scope.get("A").unwrap();
+    assert_eq!(
+        binding.ty(),
+        Some(&DataType::Array(ArrayType {
+            element: Box::new(DataType::logic()),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+        }))
+    );
+    assert_eq!(
+        eval_sv(&scope, "A"),
+        Value::Array(vec![
+            Value::int(0, 1, Sign::Unsigned),
+            Value::int(1, 1, Sign::Unsigned),
+        ])
+    );
+    assert_eq!(eval_sv(&scope, "P").to_u128(), Some(0));
+    assert_eq!(eval_sv(&scope, "Q").to_u128(), Some(1));
+    assert_eq!(eval_sv(&scope, "B[3]").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "B[2]").to_i128(), Some(0));
+
+    let parse =
+        Language::SystemVerilog.parse("module m; localparam A[2] = '{1'b0, missing}; endmodule");
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert_eq!(diagnostics.errors().len(), 1, "{:?}", diagnostics.all());
+    assert!(scope.get("A").is_none());
+}
+
+#[test]
+fn conditional_of_array_values_keeps_the_array_type_in_patterns() {
+    let scope = scope_of_sv(
+        "localparam int A[2] = '{3, 9}; localparam int B[2] = '{5, 7}; \
+         localparam int S[1][2] = '{1'b1 ? A : B}; \
+         localparam int T[1][2] = '{1'b0 ? A : B}; \
+         logic pick; int V[1][2] = '{pick ? A : B};",
+    );
+    let array = scope.get("A").unwrap().ty().unwrap();
+    assert_eq!(&typed_sv(&scope, "pick ? A : B"), array);
+    assert_eq!(eval_sv(&scope, "S[0][1]").to_i128(), Some(9));
+    assert_eq!(eval_sv(&scope, "T[0][1]").to_i128(), Some(7));
+
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "pick ? A : S", &mut diagnostics),
+        DataType::Error
+    );
+    assert_eq!(diagnostics.errors().len(), 1);
+}
+
+#[test]
+fn array_initializers_check_types_without_storing_runtime_arrays() {
+    let scope = scope_of_sv(
+        "int dynamic_source[]; int dynamic_copy[] = dynamic_source; \
+         localparam int fixed_source[2] = '{3, 4}; \
+         int from_fixed[] = fixed_source; int queue_copy[$:3] = fixed_source; \
+         int from_queue[] = queue_copy; \
+         int map_source[string]; int map_copy[string] = map_source; \
+         int matrix[2][3][4]; typedef int row_t[3][4]; row_t dynamic_rows[] = matrix;",
+    );
+    for name in ["dynamic_copy", "from_fixed", "queue_copy", "from_queue"] {
+        assert_eq!(typed_sv(&scope, &format!("{name}[0]")), DataType::int());
+    }
+    assert_eq!(typed_sv(&scope, "map_copy"), typed_sv(&scope, "map_source"));
+    assert_eq!(typed_sv(&scope, "dynamic_rows[0][0][0]"), DataType::int());
+
+    for declarations in [
+        "int source[2]; byte target[] = source;",
+        "int source[2]; int target[string] = source;",
+        "int source[2][3]; int target[][2] = source;",
+    ] {
+        let parse = Language::SystemVerilog.parse(&format!("module m; {declarations} endmodule"));
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert_eq!(diagnostics.errors().len(), 1, "{declarations}");
+        assert!(diagnostics.errors()[0]
+            .message
+            .contains("the target has type"));
+    }
+}
+
+#[test]
+fn packed_expressions_in_patterns_and_selections_of_their_elements() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] hi, lo; } pair_t; \
+         localparam pair_t T[2] = '{8'hab, {2{4'b0101}}}; \
+         localparam logic [3:0] L[1] = '{{2{2'b01}}}; pair_t V[2]; int i;",
+    );
+    assert_eq!(
+        typed_sv(&scope, "V[i].lo"),
+        DataType::vector(4, Sign::Unsigned)
+    );
+    for (expr, expected) in [
+        ("T[0].lo", 11),
+        ("T[1].hi", 5),
+        ("T[0].lo[1:0]", 3),
+        ("L[0]", 5),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_u128(), Some(expected), "{expr}");
+    }
+}
+
+/// Each value of an assignment pattern is converted to the type the
+/// declaration gives its element (IEEE 1800-2017 §10.8, §10.9): it is
+/// resized and takes the element's signedness and number of states, and an
+/// unbased literal fills the element's width.
+#[test]
+fn assignment_pattern_elements_convert_to_their_declared_types() {
+    let scope = scope_of_sv(
+        "localparam byte B[2] = '{300, -1}; localparam int unsigned W[2] = '{-1, 8'hFF}; \
+         localparam shortint SH[2] = '{70000, -70000}; localparam longint LG[2] = '{1, -1}; \
+         localparam string S[2] = '{\"ab\", 65}; localparam real R[2] = '{1, 2.5}; \
+         localparam int I[2] = '{3.9, -3.9}; localparam logic [3:0] N[2] = '{'1, 'z}; \
+         localparam logic [3:0] L[2] = '{15, -4'sd1}; localparam bit [3:0] K[2] = '{4'b1x01, 4'b1z10}; \
+         localparam int SL[1] = '{\"A\"}; localparam logic signed [7:0] SG[1] = '{8'hFF};",
+    );
+    for (expression, width, bits) in [
+        ("B[0]", 8, "00101100".to_owned()),
+        ("B[1]", 8, "11111111".to_owned()),
+        ("W[0]", 32, "1".repeat(32)),
+        ("W[1]", 32, format!("{:032b}", 255)),
+        ("SH[0]", 16, format!("{:016b}", 4_464)),
+        ("SH[1]", 16, format!("{:016b}", 61_072)),
+        ("LG[0]", 64, format!("{:064b}", 1)),
+        ("LG[1]", 64, "1".repeat(64)),
+        ("N[0]", 4, "1111".to_owned()),
+        ("N[1]", 4, "zzzz".to_owned()),
+        ("L[0]", 4, "1111".to_owned()),
+        ("L[1]", 4, "1111".to_owned()),
+        ("K[0]", 4, "1001".to_owned()),
+        ("K[1]", 4, "1010".to_owned()),
+        ("SL[0]", 32, format!("{:032b}", 65)),
+        ("SG[0]", 8, "11111111".to_owned()),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            format!("{width}'b{bits}"),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "B[1]").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "W[0]").to_i128(), Some(4_294_967_295));
+    assert_eq!(eval_sv(&scope, "W[0]").sign(), Some(Sign::Unsigned));
+    assert_eq!(eval_sv(&scope, "SH[0]").to_i128(), Some(4_464));
+    assert_eq!(eval_sv(&scope, "SH[1]").to_i128(), Some(-4_464));
+    assert_eq!(eval_sv(&scope, "SG[0]").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "S[0]").as_str(), Some("ab"));
+    assert_eq!(eval_sv(&scope, "S[1]").as_str(), Some("A"));
+    assert_eq!(eval_sv(&scope, "S[1] == \"A\""), Value::bit(true));
+    assert_eq!(eval_sv(&scope, "R[0]"), Value::real(1.0));
+    assert_eq!(eval_sv(&scope, "R[1]"), Value::real(2.5));
+    assert_eq!(eval_sv(&scope, "R[1] * 2").as_real(), Some(5.0));
+    assert_eq!(eval_sv(&scope, "I[0]").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "I[1]").to_i128(), Some(-4));
+    assert_eq!(eval_sv(&scope, "LG[1]").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "S").to_string(), "'{\"ab\", \"A\"}");
+    assert_eq!(eval_sv(&scope, "R").to_string(), "'{1, 2.5}");
+}
+
+#[test]
+fn assignment_pattern_elements_keep_the_declared_enum_type() {
+    let enumeration = "typedef enum logic [1:0] { RED, BLUE } color_t;";
+    let scope = scope_of_sv(&format!(
+        "{enumeration} localparam color_t A[2] = '{{BLUE, color_t'(2'd3)}}; \
+         color_t color; color_t colors[1] = '{{color}};",
+    ));
+    assert_eq!(typed_sv(&scope, "A[0]"), typed_sv(&scope, "BLUE"));
+    assert_eq!(typed_sv(&scope, "colors[0]"), typed_sv(&scope, "BLUE"));
+    assert_eq!(eval_sv(&scope, "A[0]").to_u128(), Some(1));
+    assert_eq!(eval_sv(&scope, "A[1]").to_u128(), Some(3));
+
+    for (declaration, item) in [
+        ("localparam color_t A[1] = '{2'd3};", "2'd3"),
+        ("logic [1:0] raw; color_t colors[1] = '{raw};", "raw"),
+        (
+            "typedef enum logic [1:0] { YELLOW, GREEN } other_t; \
+             color_t colors[1] = '{GREEN};",
+            "GREEN",
+        ),
+    ] {
+        let source = format!("module m; {enumeration} {declaration} endmodule");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declaration}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for node in common::module_items(&parse) {
+            scope.add_item(&node, &mut diagnostics);
+        }
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{declaration}: {:?}",
+            diagnostics.messages()
+        );
+        let error = &errors[0];
+        assert!(error
+            .message
+            .contains("this element of the assignment pattern has type"));
+        assert_eq!(
+            &source[error.range.start.as_usize()..error.range.end.as_usize()],
+            item
+        );
+    }
+}
+
+#[test]
+fn assignment_pattern_converts_two_state_packed_struct_elements() {
+    let scope = scope_of_sv(
+        "typedef struct packed { bit [2:0] a; bit b; } pair_t; \
+         typedef struct packed { logic [2:0] a; logic b; } four_state_t; \
+         localparam pair_t A[1] = '{4'b1x1z}; \
+         localparam four_state_t B[1] = '{4'b1x1z};",
+    );
+    assert_eq!(eval_sv(&scope, "A[0]").to_string(), "4'b1010");
+    assert_eq!(eval_sv(&scope, "$isunknown(A[0])"), Value::bit(false));
+    assert_eq!(eval_sv(&scope, "A[0] === 4'b1010"), Value::bit(true));
+    assert_eq!(eval_sv(&scope, "B[0]").to_string(), "4'b1x1z");
+}
+
+#[test]
+fn parenthesized_assignment_patterns_keep_the_initializer_type() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } pair_t; \
+         localparam int A[2] = (('{5, 7})); localparam pair_t P = ('{3, 4}); \
+         int runtime; int V[2] = (('{runtime, 8})); pair_t S = ('{runtime, 6});",
+    );
+    assert_eq!(eval_sv(&scope, "A[1]").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "P.b").to_i128(), Some(4));
+    assert_eq!(typed_sv(&scope, "V[0]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "S.a"), DataType::int());
+}
+
+/// A positional assignment pattern gives a constant of an unpacked struct
+/// type one value per member, in the order of the declaration, each in the
+/// member's type; a member read is the value stored for it (IEEE 1800-2017
+/// §10.9, §7.2).
+#[test]
+fn positional_assignment_patterns_of_struct_constants() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; logic [7:0] c; } s_t; localparam s_t S = '{300, -1, 8'hFF}; \
+         typedef struct { real r; string s; logic [3:0] v; } t_t; localparam t_t T = '{1, \"x\", '1}; \
+         typedef struct packed { logic [3:0] hi, lo; } pair_t; \
+         typedef struct { pair_t p; int q; } outer_t; localparam outer_t O = '{8'hA5, 7}; \
+         localparam s_t CS = S; localparam int SUM = S.b + S.c; localparam int Q = O.p.lo + O.q;",
+    );
+    assert_eq!(typed_sv(&scope, "S.a"), DataType::int());
+    assert_eq!(
+        typed_sv(&scope, "S.b"),
+        vector(ElementType::Byte, Sign::Signed, &[])
+    );
+    assert_eq!(typed_sv(&scope, "S.c"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(eval_sv(&scope, "S.a").to_i128(), Some(300));
+    assert_eq!(eval_sv(&scope, "S.b").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "S.c").to_string(), "8'b11111111");
+    assert_eq!(eval_sv(&scope, "S.c").to_u128(), Some(255));
+    assert_eq!(eval_sv(&scope, "T.r"), Value::real(1.0));
+    assert_eq!(eval_sv(&scope, "T.s").as_str(), Some("x"));
+    assert_eq!(eval_sv(&scope, "T.v").to_string(), "4'b1111");
+    assert_eq!(eval_sv(&scope, "O.p").to_string(), "8'b10100101");
+    assert_eq!(eval_sv(&scope, "O.p.hi").to_string(), "4'b1010");
+    assert_eq!(eval_sv(&scope, "O.p.lo").to_string(), "4'b0101");
+    assert_eq!(eval_sv(&scope, "O.q").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "Q").to_i128(), Some(12));
+    assert_eq!(eval_sv(&scope, "CS.a").to_i128(), Some(300));
+    assert_eq!(eval_sv(&scope, "CS.b").to_i128(), Some(-1));
+    // The sum is evaluated in the 32 bits of its target, with both members
+    // zero-extended, since one of them is unsigned (Table 11-21, §11.6.3).
+    assert_eq!(eval_sv(&scope, "SUM").to_i128(), Some(510));
+    assert_eq!(eval_sv(&scope, "$bits(S)").to_i128(), Some(48));
+    assert_eq!(eval_sv(&scope, "$bits(O)").to_i128(), Some(40));
+    assert_eq!(eval_sv(&scope, "T").to_string(), "'{1, \"x\", 4'b1111}");
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "S.q", &mut diagnostics),
+        DataType::Error
+    );
+    assert!(
+        diagnostics.messages()[0].contains("has no member `q`"),
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
+/// A constant function reads an element of an array: of a constant of the
+/// scope the function was declared in, of a local it initializes with an
+/// assignment pattern or assigns a whole array, of an argument, and of a
+/// local it declares without an initializer, which holds the defaults
+/// (IEEE 1364-2005 §10.3.5; IEEE 1800-2017 §13.4, Table 6-7).
+#[test]
+fn a_constant_function_reads_an_element_of_an_array() {
+    let scope = scope_of_sv(
+        "localparam int A[2] = '{5, 7}; localparam logic [3:0] D[3:0] = '{4, 3, 2, 1}; \
+         function automatic int f(input int i); return A[i]; endfunction \
+         function automatic int d(input int i); return D[i]; endfunction \
+         function automatic int local_init(input int i); int L[3] = '{7, 8, 9}; return L[i]; endfunction \
+         function automatic int local_whole(input int i); int L[3]; L = '{1, 2, 3}; return L[i]; endfunction \
+         function automatic int local_copy(input int i); int L[3] = '{7, 8, 9}; int M[3]; M = L; return M[i]; endfunction \
+         function automatic int local_default(); int L[3]; return L[1]; endfunction \
+         function automatic int local_x(); logic L[2]; return L[1] === 1'bx; endfunction \
+         function automatic int sum(input int a[2]); return a[0] + a[1]; endfunction \
+         function automatic int pick(input logic [3:0] a[4], input int k); return a[k]; endfunction \
+         function automatic int total(); int L[4] = '{1, 2, 3, 4}; int s = 0; \
+         for (int i = 0; i < 4; i++) s += L[i]; return s; endfunction \
+         typedef struct { int a; byte b; } s_t; localparam s_t S = '{20, 3}; \
+         function automatic int read_s(); int v = S.a + S.b; return v; endfunction",
+    );
+    for (call, expected) in [
+        ("f(0)", 5),
+        ("f(1)", 7),
+        ("f(1 + 0)", 7),
+        ("f(2)", 0),
+        ("f(-1)", 0),
+        ("d(0)", 1),
+        ("d(3)", 4),
+        ("d(4)", 0),
+        ("local_init(0)", 7),
+        ("local_init(2)", 9),
+        ("local_whole(0)", 1),
+        ("local_whole(2)", 3),
+        ("local_copy(1)", 8),
+        ("local_default()", 0),
+        ("local_x()", 1),
+        ("sum(A)", 12),
+        ("pick(D, 0)", 4),
+        ("pick(D, 3)", 1),
+        ("total()", 10),
+        ("read_s()", 23),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+    }
+    // An array is passed element by element from the left bound, so the
+    // port's first element is `D[3]` (IEEE 1800-2017 §6.22.1), and only to
+    // a port of the same number of elements.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "pick(A, 1)", &mut diagnostics).is_none());
+    assert!(
+        diagnostics.messages()[0].contains(
+            "the argument `a` of `pick` is a value of type `int $ [0:1]`, and the port has type `logic [3:0] $ [0:3]`"
+        ),
+        "{:?}",
+        diagnostics.messages()
+    );
+    // Assigning an element in a constant function is not read yet, and is
+    // reported at the select `[0]` that names the element.
+    let source = "module m;\nfunction automatic int put(); int L[2] = '{1, 2}; L[0] = 5; return L[0]; endfunction\nlocalparam P = put();\nendmodule\n";
+    let parse = iapyx_syntax::Language::SystemVerilog.parse(source);
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(scope.get("P").is_none());
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{:?}",
+        diagnostics.messages()
+    );
+    let unsupported = diagnostics.unsupported_constructs();
+    assert_eq!(unsupported.len(), 1, "{:?}", diagnostics.messages());
+    assert!(
+        unsupported[0]
+            .message
+            .starts_with("an assignment to an element of an array in a constant function"),
+        "{}",
+        unsupported[0].message
+    );
+    let select = parse
+        .syntax()
+        .descendants()
+        .find(|node| node.text() == "L[0] = 5;")
+        .and_then(|node| {
+            node.descendants().find(|inner| {
+                inner.text() == "L[0]" && inner.kind() == iapyx_syntax::SyntaxKind::PATH_EXPR
+            })
+        })
+        .expect("the path `L[0]`")
+        .descendants()
+        .find(|node| node.kind() == iapyx_syntax::SyntaxKind::SELECT)
+        .expect("the select `[0]`");
+    assert_eq!(unsupported[0].range, select.text_range());
+    assert_eq!(
+        &source[unsupported[0].range.start.as_usize()..unsupported[0].range.end.as_usize()],
+        "[0]"
+    );
+}
+
+#[test]
+fn inherited_port_types_use_each_declarators_dimensions() {
+    let scope = scope_of_sv(
+        "localparam int A[2] = '{1, 2}; \
+         function automatic int f(input int i, b[2], c); return b[i] + c; endfunction \
+         function automatic int g(input int a[2], b[1], c); return a[c] + b[0]; endfunction \
+         localparam int B[1] = '{5}; int V[2]; int i;",
+    );
+    assert_eq!(eval_sv(&scope, "f(1,A,0)").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "g(A,B,1)").to_i128(), Some(7));
+    assert_eq!(typed_sv(&scope, "f(i,V,i)"), DataType::int());
+}
+
+/// An index outside the declared range of an array constant, or one with
+/// an `x` or a `z`, reads the default value of the element type: `x` in a
+/// four-state type, `0` in a two-state one, 0.0 in a real, the empty
+/// string (IEEE 1800-2017 §11.5.1, Table 6-7). An index that is not a
+/// constant types the element and gives no value.
+#[test]
+fn an_index_outside_an_array_constant_reads_the_default_value() {
+    let scope = scope_of_sv(
+        "localparam integer G[2] = '{1, 2}; localparam int I[2] = '{1, 2}; localparam real R[1] = '{1.0}; \
+         localparam string S[1] = '{\"a\"}; localparam logic [3:0] L[2] = '{4'h1, 4'h2}; \
+         localparam bit [3:0] K[2] = '{4'h1, 4'h2}; localparam logic [3:0] U[0:1] = '{4'h1, 4'h2}; \
+         localparam int X = I[7] + 1; localparam integer GX = G[7] + 1; int i;",
+    );
+    let unknown = format!("32'b{}", "x".repeat(32));
+    for expression in ["G[7]", "G[-1]", "G[1'bx]", "G[1'bz]"] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            unknown,
+            "{expression}"
+        );
+    }
+    for expression in [
+        "L[2]",
+        "U[-1]",
+        "U[1'bx]",
+        "U[160'd1 << 140]",
+        "U[-(160'sd1 << 140)]",
+        "U[160'hx000000000000000000000000000000000000001]",
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            "4'bxxxx",
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "U[160'd1]").to_u128(), Some(2));
+    let negative = scope_of_sv("localparam int A[-1:0] = '{5, 6};");
+    assert_eq!(eval_sv(&negative, "A[-160'sd1]").to_i128(), Some(5));
+    assert_eq!(
+        eval_sv(
+            &negative,
+            "A[160'hffffffffffffffffffffffffffffffffffffffff]"
+        )
+        .to_i128(),
+        Some(0)
+    );
+    assert_eq!(eval_sv(&scope, "I[2]").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "I[-3]").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "I[1'bx]").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "K[9]").to_string(), "4'b0000");
+    assert_eq!(eval_sv(&scope, "R[5]").as_real(), Some(0.0));
+    assert_eq!(eval_sv(&scope, "S[5]").as_str(), Some(""));
+    assert_eq!(eval_sv(&scope, "X").to_i128(), Some(1));
+    assert!(eval_sv(&scope, "GX").is_unknown());
+    assert_eq!(typed_sv(&scope, "I[i]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "G[1'bx]"), DataType::integer());
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "I[i]", &mut diagnostics).is_none());
+    assert!(
+        diagnostics.messages()[0].contains("`i` is a variable"),
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
+/// A positional assignment pattern shall have one value per element or
+/// member, and each value shall take its declared type: a pattern with
+/// another count is an error at the pattern, and so is a value of another
+/// kind (IEEE 1800-2017 §10.9, §10.8), as is a whole array assigned to an
+/// array of another shape (§6.22).
+#[test]
+fn assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern() {
+    for (declarations, reported, message) in [
+        (
+            "localparam int A[2] = '{1, 2, 3};",
+            "'{1, 2, 3}",
+            "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
+        ),
+        (
+            "localparam int A[3] = '{1, 2};",
+            "'{1, 2}",
+            "the assignment pattern has 2 values, and `int $ [0:2]` has 3 elements",
+        ),
+        (
+            "localparam int A[1] = '{1, 2};",
+            "'{1, 2}",
+            "the assignment pattern has 2 values, and `int $ [0:0]` has 1 element",
+        ),
+        (
+            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{1};",
+            "'{1}",
+            "the assignment pattern has 1 value, and `struct { int a, byte b }` has 2 members",
+        ),
+        (
+            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{1, 2, 3};",
+            "'{1, 2, 3}",
+            "the assignment pattern has 3 values, and `struct { int a, byte b }` has 2 members",
+        ),
+        (
+            "localparam int A[64'd4294967296:0] = '{1};",
+            "'{1}",
+            "has 4294967297 elements",
+        ),
+        (
+            "localparam int A[2] = '{1,2}; localparam real P = A;",
+            "A",
+            "the target has type `real`",
+        ),
+        (
+            "localparam int A[2] = '{1,2}; localparam byte B[2] = A;",
+            "A",
+            "the target has type `byte $ [0:1]`",
+        ),
+        (
+            "localparam int A[2] = '{1,2}; function automatic real f(input real x); return x; endfunction localparam real P = f(A);",
+            "A",
+            "the port has type `real`",
+        ),
+        (
+            "int A[1]; function automatic int f(input int b[2]); return b[0]; endfunction int v = f(A);",
+            "A",
+            "the port has type `int $ [0:1]`",
+        ),
+        (
+            "localparam int A[2] = 5;",
+            "5",
+            "`5` is a value of type `logic signed [31:0]`, and the target has type `int $ [0:1]`",
+        ),
+        (
+            "typedef struct { int a; byte b; } s_t; localparam s_t S = 5;",
+            "5",
+            "`5` is a value of type `logic signed [31:0]`, and the target has type `struct { int a, byte b }`",
+        ),
+        (
+            "localparam int A[3] = '{1, 2, 3}; localparam int B[2] = A;",
+            "A",
+            "`A` is a value of type `int $ [0:2]`, and the target has type `int $ [0:1]`",
+        ),
+        (
+            "localparam int Z[2] = '{1, 2}; localparam int A[2] = '{1, Z};",
+            "Z",
+            "`Z` is a value of type `int $ [0:1]`, and this element of the assignment pattern has type `int`",
+        ),
+        (
+            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{1, 2};",
+            "2",
+            "`2` is a value of type `logic signed [31:0]`, and this element of the assignment pattern has type `int $ [0:1]`",
+        ),
+        (
+            "localparam int A[2][2] = '{1, 2};",
+            "1",
+            "`1` is a value of type `logic signed [31:0]`, and this element of the assignment pattern has type `int $ [0:1]`",
+        ),
+        (
+            "localparam string S[1] = '{\"a\", \"b\"};",
+            "'{\"a\", \"b\"}",
+            "the assignment pattern has 2 values, and `string $ [0:0]` has 1 element",
+        ),
+    ] {
+        let source = format!("module m;\n{declarations}\nendmodule\n");
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{declarations}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0].message.contains(message),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        // The error is at the pattern, or at the value that cannot take
+        // its type.
+        assert_eq!(
+            &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+            reported,
+            "{declarations}: {}",
+            errors[0].message
+        );
+    }
+    // In the body of a constant function the same rules hold, and the call
+    // that runs it gives no value.
+    let parse = iapyx_syntax::Language::SystemVerilog.parse(
+        "module m;\nfunction automatic int f(); int L[2] = '{1}; return L[0]; endfunction\nlocalparam P = f();\nendmodule\n",
+    );
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(scope.get("P").is_none());
+    assert!(
+        diagnostics.errors().iter().any(|error| error
+            .message
+            .contains("has 1 value, and `int $ [0:1]` has 2 elements")),
+        "{:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(
+        diagnostics.errors().len(),
+        1,
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
+/// The other forms of assignment pattern are not read yet: one with keys
+/// or a `default`, a replication, a nested pattern, a pattern for a value
+/// of another type, and a pattern with no type from its context. Each is
+/// reported as unsupported where it is written.
+#[test]
+fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
+    for (declarations, construct, message) in [
+        (
+            "localparam int A[2] = '{0: 1, 1: 2};",
+            "0: 1",
+            "an assignment pattern with keys",
+        ),
+        (
+            "localparam int A[2] = '{1, default: 0};",
+            "default: 0",
+            "a `default` value in an assignment pattern",
+        ),
+        (
+            "localparam int A[4] = '{2{1, 2}};",
+            "2{1, 2}",
+            "a replication in an assignment pattern",
+        ),
+        (
+            "localparam int A[2][2] = '{'{1, 2}, '{3, 4}};",
+            "'{1, 2}",
+            "a nested assignment pattern",
+        ),
+        (
+            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{1, '{2, 3}};",
+            "'{2, 3}",
+            "a nested assignment pattern",
+        ),
+        (
+            "localparam int A[] = '{1, 2};",
+            "'{1, 2}",
+            "an assignment pattern for a dynamic array",
+        ),
+        (
+            "localparam int A[$] = '{1, 2};",
+            "'{1, 2}",
+            "an assignment pattern for a queue",
+        ),
+        (
+            "localparam int A[*] = '{1, 2};",
+            "'{1, 2}",
+            "an assignment pattern for an associative array",
+        ),
+        (
+            "localparam int A = '{1};",
+            "'{1}",
+            "an assignment pattern for a value of type `int`",
+        ),
+        (
+            "typedef struct packed { logic [3:0] a, b; } p_t; localparam p_t P = '{1, 2};",
+            "'{1, 2}",
+            "an assignment pattern for a value of type `struct packed { logic [3:0] a, logic [3:0] b }`",
+        ),
+        (
+            "typedef union { int a; bit b; } u_t; localparam u_t U = '{1, 0};",
+            "'{1, 0}",
+            "an assignment pattern for a union",
+        ),
+        (
+            "localparam P = '{1, 2};",
+            "'{1, 2}",
+            "an assignment pattern is not supported yet",
+        ),
+    ] {
+        let source = format!("module m;\n{declarations}\nendmodule\n");
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        let unsupported = diagnostics.unsupported_constructs();
+        assert!(!unsupported.is_empty(), "{declarations}: nothing reported");
+        let reported = &unsupported[0];
+        assert!(
+            reported.message.contains(message),
+            "{declarations}: {}",
+            reported.message
+        );
+        assert_eq!(
+            &source[reported.range.start.as_usize()..reported.range.end.as_usize()],
+            construct,
+            "{declarations}: the range is not `{construct}`"
+        );
+    }
+    // A pattern that is not the whole right-hand side of an assignment has
+    // no type from its context either.
+    let scope = scope_of_sv(
+        "localparam [7:0] a = 1; function automatic int f(input int x); return x; endfunction",
+    );
+    for (text, construct) in [
+        ("'{1, 2} == '0", "'{1, 2}"),
+        ("f('{1, 2})", "'{1, 2}"),
+        ("a ? '{1} : a", "'{1}"),
+    ] {
+        let node = expr_sv(&scope, text);
+        let mut diagnostics = Diagnostics::new();
+        let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.type_of(&node)
+        });
+        let unsupported = diagnostics.unsupported_constructs();
+        assert_eq!(unsupported.len(), 1, "{text}: {:?}", diagnostics.messages());
+        assert!(
+            unsupported[0].message.contains("an assignment pattern"),
+            "{text}: {}",
+            unsupported[0].message
+        );
+        let range = unsupported[0].range;
+        let offset = range.start.as_usize() - node.text_range().start.as_usize();
+        assert_eq!(
+            &node.text()[offset..offset + range.len()],
+            construct,
+            "{text}"
+        );
+    }
+}
+
+/// The initializer of a variable or a net is typed, not evaluated: a
+/// positional assignment pattern in one has its values typed in the types
+/// of the elements, and its count and kinds are checked.
+#[test]
+fn assignment_patterns_type_the_initializers_of_variables() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } s_t; int k; \
+         int V[2] = '{1, k}; s_t S = '{k, 2}; wire WB[2] = '{1, 1}; \
+         real R[2] = '{k, 2.5};",
+    );
+    assert_eq!(
+        scope.get("V").unwrap().ty().unwrap().to_string(),
+        "int $ [0:1]"
+    );
+    assert_eq!(typed_sv(&scope, "V[1]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "S.a"), DataType::int());
+    assert_eq!(typed_sv(&scope, "WB[0]"), DataType::logic());
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "V[0]", &mut diagnostics).is_none());
+    assert!(
+        diagnostics.messages()[0].contains("`V` is a variable"),
+        "{:?}",
+        diagnostics.messages()
+    );
+    for (declaration, message) in [
+        (
+            "int W[2] = (('{1, 2, 3}));",
+            "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
+        ),
+        (
+            "int V[1]; int Q[1] = '{V};",
+            "`V` is a value of type `int $ [0:0]`, and this element of the assignment pattern has type `int`",
+        ),
+        ("int E[2] = '{0: 1};", "an assignment pattern with keys"),
+    ] {
+        let source = format!("module m;\n{declaration}\nendmodule\n");
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declaration}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|text| text.contains(message)),
+            "{declaration}: {:?}",
+            diagnostics.messages()
+        );
+    }
 }
 
 /// `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`
@@ -1713,4 +2624,100 @@ fn bits_and_array_queries_take_a_type_keyword() {
         );
         assert_eq!(value.and_then(|v| v.to_i128()), Some(bits), "{call}");
     }
+}
+
+/// The errors that declaring `declarations` in a module reports.
+fn declaration_errors(declarations: &str) -> Vec<String> {
+    let source = format!("module m; {declarations} endmodule");
+    let parse = Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for node in common::module_items(&parse) {
+        scope.add_item(&node, &mut diagnostics);
+    }
+    diagnostics.messages().to_vec()
+}
+
+#[test]
+fn conditional_of_one_enum_type_keeps_the_enum_in_patterns() {
+    let enumeration = "typedef enum logic [1:0] { RED, BLUE } color_t;";
+    let scope = scope_of_sv(&format!(
+        "{enumeration} localparam color_t A[1] = '{{1'b1 ? BLUE : RED}};"
+    ));
+    assert_eq!(eval_sv(&scope, "A[0]").to_u128(), Some(1));
+    for declaration in [
+        "int n; color_t C[1] = '{n ? BLUE : RED};",
+        "typedef struct { color_t c; } s_t; int n; s_t S = '{n ? BLUE : RED};",
+    ] {
+        let errors = declaration_errors(&format!("{enumeration} {declaration}"));
+        assert!(errors.is_empty(), "{declaration}: {errors:?}");
+    }
+    let errors = declaration_errors(&format!(
+        "{enumeration} localparam color_t A[1] = '{{1'b1 ? 2'd1 : 2'd0}};"
+    ));
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+#[test]
+fn chandle_elements_are_checked_in_variable_initializers() {
+    assert_eq!(declaration_errors("chandle A[1] = '{1};").len(), 1);
+    assert_eq!(
+        declaration_errors("localparam chandle A[1] = '{1};").len(),
+        1
+    );
+    assert_eq!(
+        declaration_errors("typedef struct { chandle h; } s_t; s_t S = '{1};").len(),
+        1
+    );
+    assert!(declaration_errors("chandle h; chandle A[1] = '{h};").is_empty());
+}
+
+#[test]
+fn positional_patterns_diagnose_implicit_real_to_string_conversion() {
+    for (declarations, name, offending) in [
+        ("localparam string A[1] = '{2.5};", "A", "2.5"),
+        ("real r; string A[1] = '{r};", "A", "r"),
+        (
+            "typedef struct { string s; } text_t; localparam text_t S = '{2.5};",
+            "S",
+            "2.5",
+        ),
+    ] {
+        let parse = Language::SystemVerilog.parse(&format!("module m; {declarations} endmodule"));
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let [error] = diagnostics.errors() else {
+            panic!("{declarations}: {:?}", diagnostics.all());
+        };
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&parse.source()[start..end], offending);
+        assert!(error
+            .message
+            .contains("assignment pattern has type `string`"));
+        if declarations.contains("localparam") {
+            assert!(scope.get(name).is_none());
+        }
+    }
+    let scope = scope_of_sv("localparam string A[2] = '{\"text\", 8'h41};");
+    assert_eq!(eval_sv(&scope, "A[0]"), Value::Str(b"text".to_vec()));
+    assert_eq!(eval_sv(&scope, "A[1]"), Value::Str(b"A".to_vec()));
+}
+
+#[test]
+fn casting_an_aggregate_is_reported() {
+    let scope = scope_of_sv("typedef logic [15:0] word_t; localparam byte A[2] = '{8'h12, 8'h34};");
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "word_t'(A)", &mut diagnostics), None);
+    assert!(!diagnostics.messages().is_empty());
+}
+
+#[test]
+fn struct_member_defaults_are_reported() {
+    let errors = declaration_errors("typedef struct { int i = 9; } field_t;");
+    assert_eq!(errors.len(), 1, "{errors:?}");
 }

@@ -540,6 +540,13 @@ impl Evaluator<'_> {
                 let Some(item) = ast::DeclItem::cast(name.clone()) else {
                     continue;
                 };
+                if item.value().is_some() {
+                    // The default of a member (§7.2.2) is not kept in the type
+                    // yet; reading the member as its type's default would be wrong.
+                    return self
+                        .unsupported(name.text_range(), "a default value of a struct member")
+                        .ty;
+                }
                 let item_type = self.with_dimensions(&member_type, &item);
                 let width = item_type.bit_width().unwrap_or(0);
                 if packed && !item_type.is_integral() {
@@ -716,8 +723,16 @@ impl Evaluator<'_> {
     /// A type with the unpacked dimensions a declared name adds, the first
     /// written the outermost.
     pub(crate) fn with_dimensions(&mut self, ty: &DataType, item: &ast::DeclItem) -> DataType {
+        self.with_unpackaged(ty, item.dimensions())
+    }
+
+    fn with_unpackaged(
+        &mut self,
+        ty: &DataType,
+        dimensions: impl Iterator<Item = ast::UnpackedDimension>,
+    ) -> DataType {
         let mut dims = Vec::new();
-        for dimension in item.dimensions() {
+        for dimension in dimensions {
             match self.array_dimension(dimension.syntax()) {
                 Some(dimension) => dims.push(dimension),
                 None => return DataType::Error,
@@ -753,8 +768,8 @@ impl Evaluator<'_> {
 
     /// What one assignment of a parameter declaration declares: the name,
     /// and the parameter's type and value (IEEE 1364-2005 §3.11). A parameter
-    /// with no written type has the type of its value; a type parameter
-    /// binds a type. `None` when the value is not a constant.
+    /// with neither a written type nor dimensions has the type of its value;
+    /// a type parameter binds a type. `None` when the value is not a constant.
     pub fn parameter(
         &mut self,
         assign: &ast::ParamAssign,
@@ -770,18 +785,39 @@ impl Evaluator<'_> {
             let ty = self.type_in(&value).unwrap_or(DataType::Error);
             return Some((name, Binding::Type(ty)));
         }
-        let (ty, value) = match written {
-            Some(ty) => (ty.clone(), self.evaluate(&value, Some(ty))),
+        // The unpacked dimensions after the name make the parameter an
+        // array (IEEE 1800-2017 §A.2.1.1, §7.4.2).
+        let mut dimensions = node
+            .child_nodes(SyntaxKind::UNPACKED_DIMENSION)
+            .filter_map(ast::UnpackedDimension::cast)
+            .peekable();
+        let element = match written {
+            Some(ty) => ty.clone(),
+            // The dimensions make an implicit array type with logic
+            // elements, so the pattern can use it as its target (§6.20.2,
+            // §10.9).
+            None if dimensions.peek().is_some() => {
+                DataType::logic().with_sign(signing.unwrap_or_default())
+            }
             None => {
                 // The type of the value, with the signedness the declaration
                 // writes when it writes one (§3.11: `parameter signed P`).
                 let ty = self.type_of(&value);
-                let ty = signing.map_or(ty.clone(), |sign| ty.with_sign(sign));
-                let value = self.evaluate(&value, Some(&ty));
-                (ty, value)
+                match signing {
+                    Some(sign) => ty.with_sign(sign),
+                    None => ty,
+                }
             }
         };
-        Some((name, Binding::constant(ty, value?)))
+        if element == DataType::Error {
+            return None;
+        }
+        let ty = self.with_unpackaged(&element, dimensions);
+        if ty == DataType::Error {
+            return None;
+        }
+        let value = self.evaluate(&value, Some(&ty))?;
+        Some((name, Binding::constant(ty, value)))
     }
 
     /// What one assignment of a `specparam` declaration declares: the name,

@@ -369,6 +369,47 @@ fn systemverilog_cases() -> Vec<Case> {
         "iu + 1",
         "bit8 + 1",
         "$signed(bit8) - 1",
+        // Elements and members of array and struct constants that a
+        // positional assignment pattern gives their values, and the reads
+        // of a constant function.
+        "AGA[0]",
+        "AGA[1]",
+        "AGA[1] + AGA[0]",
+        "AGB[0] + AGB[3]",
+        "AGB[1] * 10",
+        "$size(AGA)",
+        "$size(AGB, 2)",
+        "$left(AGB)",
+        "$right(AGB)",
+        "$high(AGA)",
+        "AGC[0]",
+        "AGC[1]",
+        "AGC[1] + AGC[0]",
+        "AGU[0]",
+        "AGU[1]",
+        "AGU[1] - AGU[0]",
+        "AGS.a",
+        "AGS.b",
+        "AGS.c",
+        "AGS.b + AGS.c",
+        "AGS.a * AGC[0]",
+        "$bits(AGS)",
+        "$bits(AGA[0])",
+        "AGG(0)",
+        "AGG(1)",
+        "AGG(2)",
+        "AGH(1)",
+        "AGP(AGB, 0)",
+        "AGP(AGB, 3)",
+        "AGP(AGB, 3) + AGG(2)",
+        "AGA[160'd1]",
+        "AGT[0].lo",
+        "AGT[1].hi",
+        "AGI(1, AGA)",
+        "AGM[0]",
+        "AGM[1]",
+        "AGN[1]",
+        "AGO[1]",
     ];
     texts
         .iter()
@@ -384,7 +425,8 @@ fn systemverilog_cases() -> Vec<Case> {
 /// `inside`, streaming concatenations, `<->`, `const'` and array queries
 /// on type keywords. In constant expressions it also rejects members of
 /// struct parameters and explicit dimensions on array variable queries.
-/// It aborts on the enum cast.
+/// It aborts on the enum cast, and refuses a parameter of an unpacked array
+/// or struct type, so every case that reads one is Verilator's alone.
 fn verilator_only(case: &Case) -> bool {
     case.text.contains("inside")
         || case.text.contains("{<<")
@@ -397,7 +439,34 @@ fn verilator_only(case: &Case) -> bool {
         || matches!(case.text.as_str(), "$size(int)" | "$dimensions(int)")
         || case.text.contains("(pk, ")
         || case.text.contains("M2")
+        || reads_aggregate(case)
 }
+
+/// Whether a case reads a constant of [`AGGREGATES`]: its names all start
+/// with `AG`, which no other leaf of a case does.
+fn reads_aggregate(case: &Case) -> bool {
+    case.text.contains("AG")
+}
+
+/// Constants of unpacked array and struct types, written with positional
+/// assignment patterns (IEEE 1800-2017 §10.9), and constant functions that
+/// read an element of one. Icarus Verilog 13.0 refuses the declarations
+/// (`sorry: unpacked array parameters are not supported yet`), so they are
+/// written into a module only when a case that Verilator alone checks
+/// reads them.
+const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t; \
+    localparam int AGA[2] = '{1, 2}; localparam logic [3:0] AGB[3:0] = '{4, 3, 2, 1}; \
+    localparam byte AGC[2] = '{300, -1}; localparam int unsigned AGU[2] = '{-1, 8'hFF}; \
+    localparam pair_t AGT[2] = '{8'hab, {2{4'b0101}}}; \
+    localparam AGM[2] = '{1'b0, 1'b1}; \
+    localparam int AGL[2] = '{3, 9}; \
+    localparam int AGN[2] = 1'b1 ? AGL : AGA; \
+    localparam int AGO[2] = 1'b0 ? AGL : AGA; \
+    function automatic int AGI(input int i, b[2]); return b[i]; endfunction \
+    localparam agg_t AGS = '{5, 6, 7}; \
+    function automatic int AGG(input int i); int L[3] = '{7, 8, 9}; return L[i]; endfunction \
+    function automatic int AGH(input int i); return AGA[i] * 10 + AGB[i]; endfunction \
+    function automatic int AGP(input logic [3:0] a[3:0], input int k); return a[k]; endfunction";
 
 const SV_DECLARATIONS: &str = "typedef logic [7:0] byte_t; typedef logic [1:0][3:0] nib_t; \
     typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t; \
@@ -424,6 +493,9 @@ pub fn module(fixture: &Fixture, cases: &[Case]) -> String {
     source.push_str(fixture.functions);
     if cases.iter().any(|case| case.text.contains("M2")) {
         source.push_str(MULTIDIMENSIONAL);
+    }
+    if cases.iter().any(reads_aggregate) {
+        source.push_str(AGGREGATES);
     }
     source.push('\n');
     for case in cases {
@@ -470,7 +542,7 @@ fn expected(
     let _ = &mut diagnostics;
     let bits = |value: &Value| match value {
         Value::Int(bits, _) => Some(bits.to_string()),
-        Value::Real(_) | Value::Str(_) => None,
+        Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => None,
     };
     // `< 0` on an unknown value is x, whatever the signedness.
     let sign = match &own {
