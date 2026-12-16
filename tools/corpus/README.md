@@ -6,9 +6,11 @@ simulators.
 
 | Path | What it is |
 |---|---|
-| [`corpus`](corpus) | The one script: `fetch`, `verify`, `list`, `sizes`, `run`, `ci`, `measure` |
-| [`cocotb_run.py`](cocotb_run.py) | Runs one cocotb bench through `cocotb_tools.runner`, unchanged |
+| [`corpus`](corpus) | The one script: `fetch`, `verify`, `list`, `sizes`, `run`, `ci`, `measure`, `compare` |
+| [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
+| [`cocotb_run.py`](cocotb_run.py) | Runs one cocotb bench through `cocotb_tools.runner`, unchanged; writes a dump when the recipe asks |
 | [`requirements.txt`](requirements.txt) | What the cocotb benches need, at the versions the manifest was measured with |
+| [`../corpus_fixture.py`](../corpus_fixture.py) | The corpus fixtures that the tools' tests share: a design's archive, a manifest entry, a manifest and the fake-simulator install; [`tools/bench`](../bench/README.md)'s tests load it too |
 | `tests/` | Unit and end-to-end tests for the script; they need no network and no real simulator |
 
 ## Requirements
@@ -28,6 +30,8 @@ tools/corpus/corpus sizes [DESIGN...]              # lines or cells to write int
 tools/corpus/corpus run [DESIGN...] [--sim icarus|verilator|both] [--ci] [--repeat N] [--timeout S] [--json]
 tools/corpus/corpus ci [--min N]                   # the ci subset, requiring N under both
 tools/corpus/corpus measure                        # everything, as JSON
+tools/corpus/corpus compare [DESIGN...] [--ci] [--strict|--intersection] [--python PATH] [--json]
+                                                    # the two references on a design, compared
 ```
 
 A design **completes** under a reference when the simulator exits with
@@ -36,6 +40,30 @@ or a cocotb bench ran at least one test with no failure and no error. `run`
 exits 1 when a selected design does not complete and names the log.
 `--manifest PATH` (or `IAPYX_CORPUS_MANIFEST`) reads another manifest; the
 tests use it.
+
+`compare` runs a design under both references and compares the two runs
+with [`tools/result-compare`](../result-compare/README.md): the dumps
+signal by signal, the logs and the `$finish` time, under the rules of
+[`docs/comparison.md`](../../docs/comparison.md). `--known-only` is
+passed unless `--strict`, because Verilator's two-state start differs
+from Icarus's; `--intersection` compares only the signals both dumps
+declare. `compare` exits 1 when a reference did not complete or the runs
+differ, and prints every design first.
+
+A Verilog testbench runs under the dump wrapper, written into
+`build/<name>/compare/<sim>/`: it instantiates the testbench as
+`iapyx_top.tb_i` and dumps from it. A cocotb bench names the design as
+the top module, so it runs unchanged through
+[`cocotb_run.py`](cocotb_run.py) with `"dump": true` in its recipe, and
+each reference writes `build/<name>/compare/<sim>/dump.vcd`: Verilator
+through the trace main cocotb links into every model (the runner's
+`waves` option), Icarus through a dump root added to the design. Both
+references run the bench with `COCOTB_RANDOM_SEED=0`, so they drive the
+same stimulus. The log compared is the simulator's own log
+(`simulator.log`, copied to `output.log`), with `--ignore-line` for the
+line that names the simulator and for the rows of the result table,
+which carry wall-clock times. The cocotb benches need the Python that
+`run` needs (`--python`).
 
 ## How a design is run
 
@@ -59,6 +87,7 @@ time is always a cold build. Every run's log is kept at
 | `IAPYX_CORPUS_PYTHON` | `python3` | The Python that runs the cocotb benches |
 | `IAPYX_CORPUS_JOBS` | `2` | Verilator's parallel build jobs (`-j`) |
 | `IAPYX_CORPUS_SIM_BIN` | unset | A directory holding `iverilog`, `vvp` and `verilator` instead of the oracle's; the tests use it |
+| `IAPYX_RESULT_COMPARE` | unset | The `result-compare` command for `compare`; else the binary on the PATH, else `cargo run -p result-compare` |
 
 A stamp inside each design directory records a digest of the entry's
 source, revision, URL, digest and paths. A changed pin makes the next
@@ -70,11 +99,11 @@ or a design's measured size differs from its entry.
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | A selected run did not complete, or `ci` found fewer than `--min` designs under both references |
+| 1 | A selected run did not complete, `ci` found fewer than `--min` designs under both references, or `compare` found a reference that did not complete or two runs that differ |
 | 2 | Usage error, or an unknown design name |
 | 3 | The manifest is missing or malformed (the message names the entry or line) |
 | 4 | An archive could not be downloaded, its SHA-256 differs, or a fetched design is not at its pin |
-| 5 | The environment lacks something: no oracle script, or a Python without cocotb |
+| 5 | The environment lacks something: no oracle script, a Python without cocotb, or a `result-compare` that prints no report |
 
 ## CI
 

@@ -81,6 +81,15 @@ with the toolchain `rust-toolchain.toml` pins:
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `cargo test --workspace`
 
+Two more workflows run beside them on every pull request:
+[`.github/workflows/oracles.yml`](.github/workflows/oracles.yml) builds the
+pinned references and runs the differential tests, the parser's
+conformance tests against the pinned suite and one chapter of the
+conformance suite, and
+[`.github/workflows/fuzz.yml`](.github/workflows/fuzz.yml) fuzzes the
+preprocessor for one minute on each platform
+([`tools/preproc-fuzz`](tools/preproc-fuzz/README.md)).
+
 A newer push to an open pull request cancels the run it supersedes. The
 vendored tool trees `.loom/`, `.claude/`, `.codex/` and `.agents/` are
 outside the Cargo workspace (`workspace.exclude` in `Cargo.toml`), so the

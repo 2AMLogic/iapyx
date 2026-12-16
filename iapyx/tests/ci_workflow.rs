@@ -148,6 +148,40 @@ fn ci_runs_on_pull_requests_and_on_pushes_to_main() {
     assert_eq!(list(&ci, "branches"), ["main"]);
 }
 
+/// A merge queue runs a workflow's checks on its candidate commit through the
+/// `merge_group` event. A workflow that gates pull requests without declaring
+/// it never reports there, and a required check that never reports stalls the
+/// queue.
+#[test]
+fn workflows_that_gate_pull_requests_also_gate_merge_groups() {
+    if skipped() {
+        return;
+    }
+    let directory = repository_root().join(".github/workflows");
+    let mut checked = 0;
+    for entry in fs::read_dir(&directory).expect("the workflow directory is readable") {
+        let name = entry
+            .expect("a workflow directory entry")
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        if !(name.ends_with(".yml") || name.ends_with(".yaml")) {
+            continue;
+        }
+        let workflow = fields(&read(&format!(".github/workflows/{name}")), ':');
+        if values(&workflow, "pull_request").is_empty() {
+            continue;
+        }
+        checked += 1;
+        assert_eq!(
+            values(&workflow, "merge_group"),
+            [""],
+            "{name} runs on pull requests but declares no merge_group trigger"
+        );
+    }
+    assert!(checked > 0, "no workflow gates pull requests");
+}
+
 #[test]
 fn ci_cancels_superseded_runs_on_pull_requests_and_never_on_main() {
     if skipped() {

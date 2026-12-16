@@ -1,0 +1,24 @@
+# The benchmarks of docs/benchmarks.md as tools/bench/bench runs them: the
+# design set of each, the references that run it and, for the regression, the
+# number of tests. Every design is an entry of corpus/manifest.toml, and the
+# runner times each under the pinned references of tools/oracle/pins.toml.
+
+[[benchmark]]
+name = "rtl-run"
+description = "One design, one testbench, one simulator process"
+designs = ["picorv32-ez", "mulacc-pipelined"]
+sims = ["icarus", "verilator"]
+
+[[benchmark]]
+name = "gate-level-sdf"
+description = "A gate-level netlist simulated with its SDF delays annotated"
+designs = ["gate-bank", "gate-counter"]
+sims = ["icarus"]
+unsupported = { verilator = "has no SDF annotation: it ignores $sdf_annotate and the specify blocks, so its run carries no timing" }
+
+[[benchmark]]
+name = "regression"
+description = "One design under many tests, one simulator process per test, all cores busy"
+designs = ["mulacc-pipelined", "crc32-stream"]
+sims = ["icarus", "verilator"]
+tests = 100

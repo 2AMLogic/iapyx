@@ -1,0 +1,22 @@
+[package]
+name = "iapyx-syntax"
+description = "Hand-written lexer and recursive-descent parser for IEEE 1364-2005 Verilog and the synthesizable half of IEEE 1800 SystemVerilog, producing a lossless syntax tree with a typed view, error recovery and several diagnostics per file."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["verilog", "systemverilog", "parser", "syntax-tree", "eda"]
+categories = ["science", "simulation", "no-std", "parser-implementations"]
+
+[dependencies]
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }
+tempfile = "3"
+
+[[bench]]
+name = "throughput"
+harness = false

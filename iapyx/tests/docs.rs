@@ -21,6 +21,7 @@ const CARGO_MANIFEST: &str = "Cargo.toml";
 const ARCHITECTURE: &str = "docs/architecture.md";
 const BENCHMARKS: &str = "docs/benchmarks.md";
 const SOURCES: &str = "docs/sources.md";
+const BENCHMARKS_TABLE: &str = "tools/bench/benchmarks.toml";
 const SKELETON: [&str; 3] = [ARCHITECTURE, BENCHMARKS, SOURCES];
 const LINKED_DOCS: [&str; 7] = [
     README,
@@ -48,6 +49,7 @@ const SPEC_HEADER: [&str; 5] = ["Source", "Revision", "Licence", "Read on", "Sco
 const STATUSES: [&str; 2] = ["built", "planned"];
 const ACCESS: [&str; 2] = ["open to all", "spec route only"];
 const NONE: &str = "—";
+const MIN_DESIGNS_PER_BENCHMARK: usize = 2;
 
 fn without_code(line: &str) -> String {
     let mut text = String::new();
@@ -467,6 +469,85 @@ fn results_problems(benchmarks: &str) -> Vec<String> {
     problems
 }
 
+/// The name of every `[[benchmark]]` entry of the benchmark table.
+fn benchmark_names(table: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut inside = false;
+    for line in table.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("[[benchmark]]") {
+            inside = true;
+        } else if trimmed.starts_with('[') {
+            inside = false;
+        } else if inside {
+            if let Some(name) = trimmed
+                .strip_prefix("name = \"")
+                .and_then(|rest| rest.strip_suffix('"'))
+            {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names
+}
+
+/// Every benchmark of the table has a section of its own and records for
+/// at least two designs, and every record's design names a benchmark the
+/// table knows.
+fn benchmark_problems(benchmarks: &str, table: &str) -> Vec<String> {
+    let names = benchmark_names(table);
+    let mut problems = Vec::new();
+    if names.is_empty() {
+        return vec![format!("no [[benchmark]] entry in {BENCHMARKS_TABLE}")];
+    }
+    let document_headings = headings(benchmarks);
+    let results = tables(benchmarks).into_iter().find(|candidate| {
+        candidate
+            .header
+            .first()
+            .is_some_and(|cell| cell == "Design")
+    });
+    let mut designs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if let Some(results) = results {
+        for row in &results.rows {
+            let Some(design) = row.first() else {
+                continue;
+            };
+            let Some((benchmark, design)) = design.split_once(": ") else {
+                problems.push(format!("result row {row:?}: Design names no benchmark"));
+                continue;
+            };
+            if !names.contains(&benchmark.to_owned()) {
+                problems.push(format!(
+                    "result row {row:?}: benchmark `{benchmark}` is not in {BENCHMARKS_TABLE}"
+                ));
+                continue;
+            }
+            designs
+                .entry(benchmark.to_owned())
+                .or_default()
+                .insert(design.to_owned());
+        }
+    } else {
+        problems.push("no results table".to_owned());
+    }
+    for name in &names {
+        let section = format!("Benchmark: {name}");
+        if !document_headings.contains(&slug(&section)) {
+            problems.push(format!(
+                "{name} has no `## {section}` section in {BENCHMARKS}"
+            ));
+        }
+        let counted = designs.get(name).map_or(0, BTreeSet::len);
+        if counted < MIN_DESIGNS_PER_BENCHMARK {
+            problems.push(format!(
+                "{name} has records for {counted} design(s); a benchmark is published for at least {MIN_DESIGNS_PER_BENCHMARK}"
+            ));
+        }
+    }
+    problems
+}
+
 fn item_lead(line: &str) -> &str {
     let trimmed = line.trim_start();
     trimmed
@@ -643,6 +724,26 @@ fn every_result_carries_every_listed_field() {
 fn the_changelog_opens_with_unreleased_and_dates_every_release() {
     let problems = changelog_problems(&read(CHANGELOG));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn every_benchmark_has_its_section_and_baselines_for_two_designs() {
+    let problems = benchmark_problems(&read(BENCHMARKS), &read(BENCHMARKS_TABLE));
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_benchmark_without_a_section_or_enough_designs_is_reported() {
+    let table = "[[benchmark]]\nname = \"solo\"\ndescription = \"d\"\n";
+    let md = "## Results\n\n| Design | Stimulus |\n|---|---|\n| solo: a | x |\n| other: b | y |\n";
+    assert_eq!(
+        benchmark_problems(md, table),
+        [
+            "result row [\"other: b\", \"y\"]: benchmark `other` is not in tools/bench/benchmarks.toml",
+            "solo has no `## Benchmark: solo` section in docs/benchmarks.md",
+            "solo has records for 1 design(s); a benchmark is published for at least 2",
+        ]
+    );
 }
 
 #[test]

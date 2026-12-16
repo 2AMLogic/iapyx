@@ -23,9 +23,32 @@ SIM=verilator tools/vpi-trace/trace.sh cocotb venv /tmp/vpi-trace-verilator
 tools/vpi-trace/aggregate.py --calls icarus=/tmp/vpi-trace-icarus/trace.log verilator=/tmp/vpi-trace-verilator/trace.log
 ```
 
-`trace.sh` replaces `libcocotbvpi_<sim>.so` inside the venv with a traced
-copy, so use a throwaway venv. It needs `cc`, `patchelf`, Icarus Verilog and
-Verilator on `PATH`.
+`trace.sh` installs the tracer into the venv: `libcocotbvpi_<sim>.so` is
+replaced by a traced copy (the original is kept as
+`libcocotbvpi_<sim>.so.orig`) and `libvpi_shim.so` is added beside it. Both
+are installed by renaming a freshly built file over the venv's entry, never
+by writing through the file that is there. uv fills a venv with hardlinks
+into its cache, so a `cp` onto the venv's `libcocotbvpi_<sim>.so` would
+patch the cached wheel as well, and every venv later made from that cache
+would get a shim that needs `libvpi_shim.so` and cannot be loaded. The
+rename is what keeps the cache intact; the venv itself is still modified, so
+use one no untraced bench depends on. It needs `cc`, `patchelf`, Icarus
+Verilog and Verilator on `PATH`; put `tools/oracle` first so they are the
+pinned pair the records in `docs/vpi.md` name.
+
+To check that the cache is left intact, run `trace.sh`, then look at the
+cached copy and at a second venv made from the same cache:
+
+```sh
+find "$(uv cache dir)/archive-v0" -name libcocotbvpi_icarus.so -exec readelf -d {} \; | grep -c libvpi_shim
+uv venv venv2 -p 3.12 && uv pip install --python venv2/bin/python cocotb==2.1.0
+venv2/bin/python tools/vpi-trace/run_bench.py icarus tools/vpi-trace/first-bench \
+    /tmp/vpi-trace-second test_first_bench sample_dut /tmp/vpi-trace-second.log
+```
+
+The count is `0` and the bench passes. With the install done by `cp`
+instead, the count is `1` and the bench cannot load cocotb's shim:
+`libvpi_shim.so: cannot open shared object file`.
 
 ## How the tracer works
 

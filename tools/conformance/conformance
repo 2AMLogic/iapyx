@@ -12,7 +12,8 @@ clause. See README.md.
 import argparse
 import concurrent.futures
 import datetime
-import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import platform
@@ -22,11 +23,8 @@ import shutil
 import signal
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -40,7 +38,9 @@ TESTS = "tests"
 THIRD_PARTY = "third_party"
 PIN_KEYS = ("revision", "url", "sha256", "licence")
 STAGES = ("simulation", "elaboration", "parsing", "preprocessing")
-DEFAULT_TYPE = ("parsing", "elaboration")
+# The stages of a test with no `:type:` line; not the default of a run, which
+# `selection` sets to `simulation` when `--type` names none.
+UNTYPED_TEST_STAGES = ("parsing", "elaboration")
 OUTCOMES = ("pass", "fail", "unsupported", "timeout")
 PLACEHOLDERS = ("sources", "file", "include", "defines", "tool_flags", "top", "name", "work")
 TEST_FIELDS = (
@@ -99,6 +99,19 @@ class ConformanceError(Exception):
 
 def note(message):
     print(f"{PROGRAM}: {message}", file=sys.stderr)
+
+
+def pinned_module():
+    """tools/pinned.py, loaded as a module: the pinned-archive fetch and
+    extract every fetching tool shares."""
+    loader = importlib.machinery.SourceFileLoader("pinned", str(HERE.parent / "pinned.py"))
+    spec = importlib.util.spec_from_loader("pinned", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+PINNED = pinned_module()
 
 
 def load_pin(text):
@@ -177,61 +190,20 @@ def suite_home():
     return base / "iapyx" / "conformance"
 
 
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def fetch(dist, pin):
-    dist.mkdir(parents=True, exist_ok=True)
-    name = pin["url"].rstrip("/").rsplit("/", 1)[-1]
-    target = dist / name
-    if target.is_file() and sha256_file(target) == pin["sha256"]:
-        return target
-    note(f"downloading {pin['url']}")
-    partial = target.with_name(target.name + ".part")
     try:
-        response = urllib.request.urlopen(pin["url"], timeout=60)
-        with response, open(partial, "wb") as out:
-            shutil.copyfileobj(response, out)
-    except (urllib.error.URLError, OSError) as err:
-        raise ConformanceError(EXIT_FETCH, f"cannot download {pin['url']}: {err}") from err
-    digest = sha256_file(partial)
-    if digest != pin["sha256"]:
-        partial.unlink()
-        raise ConformanceError(
-            EXIT_FETCH,
-            f"{pin['url']} has sha256 {digest}; suite.toml says {pin['sha256']}",
+        return PINNED.fetch(
+            dist, pin["url"], pin["sha256"], note=note, pin_file="suite.toml"
         )
-    os.replace(partial, target)
-    return target
+    except PINNED.ArchiveError as err:
+        raise ConformanceError(EXIT_FETCH, str(err)) from err
 
 
 def unpack(archive, into):
-    with tarfile.open(archive) as tar:
-        members = tar.getmembers()
-        if hasattr(tarfile, "data_filter"):
-            tar.extractall(into, members=members, filter="data")
-        else:
-            unsafe = [
-                m.name
-                for m in members
-                if Path(m.name).is_absolute() or ".." in Path(m.name).parts
-            ]
-            if unsafe:
-                raise ConformanceError(
-                    EXIT_FETCH, f"{archive}: unsafe archive members {unsafe[:3]}"
-                )
-            tar.extractall(into, members=members)
-    roots = list(into.iterdir())
-    if len(roots) != 1 or not roots[0].is_dir():
-        raise ConformanceError(
-            EXIT_FETCH, f"{archive}: expected exactly one top-level directory"
-        )
-    return roots[0]
+    try:
+        return PINNED.extract(archive, into)
+    except PINNED.ArchiveError as err:
+        raise ConformanceError(EXIT_FETCH, str(err)) from err
 
 
 def installed_suite(pin):
@@ -357,7 +329,7 @@ def make_test(suite, path, libraries, default_timeout=DEFAULT_TIMEOUT):
         "tags": tags,
         "clause": clause,
         "chapter": chapter,
-        "type": meta.get("type", "").split() or list(DEFAULT_TYPE),
+        "type": meta.get("type", "").split() or list(UNTYPED_TEST_STAGES),
         "expected": "fail" if "should_fail_because" in meta else "pass",
         "should_fail_because": meta.get("should_fail_because"),
         "timeout": timeout,

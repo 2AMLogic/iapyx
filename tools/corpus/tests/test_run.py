@@ -1,9 +1,11 @@
 """`run`, `ci` and `list` against the fake simulators: what completes, what does not."""
 
 import json
+import os
+import sys
 import unittest
 
-from support import CorpusCase, design, manifest
+from support import REPO, CorpusCase, design, manifest
 
 
 class Run(CorpusCase):
@@ -98,6 +100,28 @@ class Run(CorpusCase):
         result = self.run_fake(path, "--python", "/bin/false")
         self.assertEqual(result.returncode, 5)
         self.assertIn("requirements.txt", result.stderr)
+
+    def test_a_cocotb_bench_runs_through_the_runner_without_a_dump(self):
+        path = self.fetched_cocotb()
+        result = self.run_fake(path, "--json", "--python", sys.executable, env=self.cocotb_env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)["tiny"]
+        self.assertEqual([report[s]["status"] for s in ("icarus", "verilator")], ["completes"] * 2)
+        self.assertEqual(report["icarus"]["tests"], 1)
+        for sim in ("icarus", "verilator"):
+            build = self.home / "build" / "tiny" / sim
+            self.assertFalse((build / "dump.vcd").exists(), sim)
+            self.assertFalse((build / "iapyx_dump.v").exists(), sim)
+            self.assertFalse(json.loads((build / "recipe.json").read_text())["dump"])
+            call = json.loads((build / "test-call.json").read_text())
+            self.assertEqual((call["waves"], call["suffix"]), (False, None))
+
+    def test_a_relative_python_path_is_resolved_before_the_bench_changes_directory(self):
+        path = self.fetched_cocotb()
+        relative = os.path.relpath(sys.executable, REPO)
+        result = self.run_fake(path, "--json", "--python", relative, env=self.cocotb_env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["tiny"]["icarus"]["status"], "completes")
 
 
 class List(CorpusCase):

@@ -11,8 +11,9 @@
 //! test still runs where only one or none is installed. The `pinned-oracles`
 //! CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a missing simulator fail
 //! the test: there the pinned wrappers are on `PATH`, so a skip would hide a
-//! broken job. The simulator versions are printed so a recorded run names
-//! them.
+//! broken job, and the version each simulator reports must equal the one
+//! `tools/oracle/pins.toml` pins. The simulator versions are printed so a
+//! recorded run names them.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -22,6 +23,9 @@ use std::process::Command;
 
 use iapyx_value::strength::{resolve, Drive, Driver, Strength};
 use iapyx_value::{width, Bit, Sign, Vec4};
+
+#[path = "../../tools/oracle/pin.rs"]
+mod oracle_pin;
 
 /// Operand widths the generated module declares.
 const WIDTHS: [u32; 16] = [1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 24, 31, 32, 40, 65];
@@ -477,10 +481,14 @@ fn find_tool(name: &str) -> Option<PathBuf> {
 
 /// `true` when the reference simulator `name` is on `PATH`; otherwise the
 /// comparisons against it are dropped. With `IAPYX_REQUIRE_ORACLES` set the
-/// test panics instead, since that is where the simulators are guaranteed.
+/// test panics instead, since that is where the simulators are guaranteed,
+/// and the one found must report the pinned version.
 fn have_reference(name: &str, needs: &str) -> bool {
     match find_tool(name) {
-        Some(_) => true,
+        Some(_) => {
+            oracle_pin::require_pin(name);
+            true
+        }
         None if env::var_os("IAPYX_REQUIRE_ORACLES").is_some() => {
             panic!("{name} is not on PATH and IAPYX_REQUIRE_ORACLES is set; {needs}")
         }
@@ -882,17 +890,25 @@ fn strength_resolution_matches_icarus_verilog() {
     );
 }
 
-/// Verilator is two-state and models strength only partly. 5.050 accepts a
+/// Verilator is two-state and models strength only partly. 5.054 accepts a
 /// drive strength whose two sides are equal and resolves known values by
 /// strength; it also accepts an unequal pair such as `(strong1, weak0)` when
 /// the values are decided, but rejects it when a driver's value is `x`,
 /// rejects every `highz` strength, and gives `1` where the standard gives `x`
 /// on a tie. This case set is kept to decided pairs with equal sides, and the
 /// ambiguous strengths are checked against Icarus alone.
+///
+/// 5.054 is the version `tools/oracle/pins.toml` pins. A run under
+/// `IAPYX_REQUIRE_ORACLES` fails unless the Verilator on `PATH` reports it;
+/// without the variable the run takes whatever Verilator is there and only
+/// prints its version, so only a required run measures the build described
+/// here.
 #[test]
 fn strength_resolution_matches_verilator() {
-    if find_tool("verilator").is_none() {
-        eprintln!("SKIP: verilator is not on PATH");
+    if !have_reference(
+        "verilator",
+        "the decided strength cases are compared with Verilator",
+    ) {
         return;
     }
     const LEVELS: [Strength; 4] = [

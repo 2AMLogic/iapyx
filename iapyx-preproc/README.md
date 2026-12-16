@@ -1,0 +1,202 @@
+Compiler directives resolved (IEEE 1364-2005 §19, IEEE 1800-2017 clause 22):
+text macros with arguments and defaults, includes, conditionals, and a
+source map from every byte of the result to the file, line and column it
+came from.
+
+# iapyx-preproc
+
+The preprocessing stage of [iapyx](https://github.com/2AMLogic/iapyx),
+written from the IEEE standards. It takes source text and gives the parser
+text with every directive resolved, in which every position still names the
+file, line and column it came from, through any number of macro expansions.
+
+## What it does
+
+| Directive | Resolved here |
+|---|---|
+| `` `define ``, `` `undef ``, `` `undefineall `` | yes |
+| `` `ifdef ``, `` `ifndef ``, `` `elsif ``, `` `else ``, `` `endif `` | yes |
+| `` `include `` | yes: the file is read and inlined |
+| `` `line ``, `` `__FILE__ ``, `` `__LINE__ `` | yes |
+| `` `timescale ``, `` `default_nettype ``, `` `celldefine ``, `` `endcelldefine ``, `` `unconnected_drive ``, `` `nounconnected_drive ``, `` `begin_keywords ``, `` `end_keywords ``, `` `pragma ``, `` `resetall ``, `` `default_decay_time ``, `` `default_trireg_strength ``, `` `delay_mode_distributed ``, `` `delay_mode_path ``, `` `delay_mode_unit ``, `` `delay_mode_zero `` | checked, then passed through for the parser |
+
+A directive may appear anywhere a token can, including inside a line, as
+`` wire a `ifdef FEATURE , b `endif ; `` does; the preprocessor keeps the
+line structure of the input, so a diagnostic on an untouched line still
+names the line the user wrote.
+
+A block comment on a directive's line that closes on that line is part of
+the line. One that runs past the line ends the directive at its first line
+break, as both references read it (IEEE 1364-2005 §19): the comment is still
+a comment up to its `*/`, and the text after that is source, on the line it
+was written on, so
+
+```verilog
+`timescale 1ns/1ps /* a
+b */ module m; endmodule
+```
+
+is a timescale followed by a module. A block comment that never closes on a
+directive's line is the error `a block comment that starts here is never
+closed`, where the comment starts. The text of a `` `define `` reads a block
+comment whole, whatever lines it spans, as Verilator does. In conditional
+text that is skipped a comment is still a comment: one that never closes, on
+a nested directive's line or in the skipped text, is reported the same way.
+
+Macros follow §19.3.1 and the `define` clause of IEEE 1800: a formal
+argument is substituted where it stands as a whole word, in ordinary text
+and in a `` `" `` macro string, never as part of a longer identifier, and
+never inside an ordinary string literal; a one-line comment is not part of
+the text, a block comment becomes one space; `` `` `` joins what it stands
+between; an omitted or empty actual argument takes its formal's default;
+`` `MACRO `` for a macro with a parameter list is an error, parentheses or
+not; a macro is not expanded inside its own expansion. An actual argument is
+expanded before it is substituted, so `` `CAT(`ONE,2) `` pastes the
+expansion of `` `ONE ``.
+
+`` `elsif `` takes a constant expression here, with text macros expanded in
+it first: integers in every base, reals, strings, the arithmetic, bitwise,
+shift, comparison and logical operators. The standard gives `` `elsif `` a
+text macro identifier and nothing more (IEEE 1800-2017 §22.6); the
+expression is an extension of this crate, and a name alone keeps the
+standard's reading: a name that is not a macro stands for whether a macro
+of that name is defined, so `` `elsif FEATURE `` means what `` `ifdef
+FEATURE `` means. Parentheses and prefix operators nest at most 64 deep in
+an expression, and parentheses at most 256 deep in a `` `pragma ``
+expression; deeper is an error, not a crash. Macro uses, including uses
+nested in a macro's arguments, and `` `include `` files nest at most 256
+levels (`MAX_DEPTH`); deeper is the error ``macros or files are nested too
+deeply``. Icarus Verilog and Verilator accept some programs nested deeper
+than that, so this is a limit of this crate, not of the language.
+
+The standard says an `` `include `` file is found by the tool's own search
+(IEEE 1364-2005 §19.6); this one searches, in order, the path as written,
+the directory of the including file, then each `-I` directory. The `<file>`
+form searches the `-I` directories alone.
+
+## The source map
+
+[`Preprocessed`] holds the text and its [`SourceMap`]. For any byte offset,
+[`SourceMap::position`](SourceMap) gives the file, line and
+column, and [`SourceMap::locate`](SourceMap) adds every macro
+expansion the byte sits in, innermost first, each naming where the macro was
+used and where it was defined. A parser that finds an error at an offset
+calls [`SourceMap::diagnostic`](SourceMap) and gets a
+[`Diagnostic`] with that chain as notes:
+
+```text
+top.v:4:9: error: a macro string that starts with `" is never closed
+top.v:3:9: note: in this expansion of macro `WRAPPER'
+top.v:2:9: note: macro `WRAPPER' defined here
+```
+
+A `` `line `` directive changes what the lines after it report themselves
+as, in diagnostics and in `` `__LINE__ `` and `` `__FILE__ ``, while the
+span still points at the text that was read.
+
+## Command line
+
+```sh
+cargo run -p iapyx-preproc -- -I include -D WIDTH=8 top.v -o top.pp.v
+```
+
+`iapyx-preproc [options] file...` writes the preprocessed text to `-o` or
+stdout, diagnostics to stderr, and exits 1 when any error was reported.
+`-D NAME` and `-D NAME=VALUE` define a macro first, `-I DIR` adds an
+include directory, `--dump-map FILE` writes where every run of the output
+came from.
+
+## Tests and the differential record
+
+`tests/preprocess.rs` runs every directive on in-memory sources and checks
+the map and the diagnostics. `tests/differential.rs` preprocesses twenty-two
+programs this crate, `iverilog -E` and `verilator -E` all accept, and
+compares the token sequences; five more, each with a block comment that
+never closes, on a directive line or in skipped conditional text, both
+references refuse to compile, and this crate reports each one. Run on
+2026-12-15 against Icarus Verilog 13.0 (stable) and Verilator 5.054: every
+program matches both references except where recorded below.
+
+The conformance suite's tests tagged `preprocessing` (100 of them at the
+pinned revision) pass 100 for 100 through `iapyx-preproc`, where the same
+selection gives Icarus Verilog 98 and Verilator 96: both accept a
+`` `resetall `` inside a module and an unterminated string in macro text,
+and Verilator accepts `` `pragma `` without a name. The command is in
+[`tools/conformance/README.md`](../tools/conformance/README.md).
+
+Recorded disagreements with the references:
+
+- Icarus Verilog substitutes a formal argument inside an ordinary string
+  literal. The `` `" `` macro string is the standard's way to allow that;
+  Verilator and this crate leave the literal as written.
+- Neither reference evaluates an `` `elsif `` condition; each reads one
+  macro name, so `` `elsif W > 4 `` is `` `ifdef W `` followed by the text
+  `` > 4 ``, which reaches the output when `W` is defined, while this crate
+  evaluates `` W > 4 ``. A macro use is not a name to either: for
+  `` `elsif `W > 4 ``, Icarus Verilog reports
+  `` `elsif without a macro name ``, and Verilator accepts the spelling but
+  takes the `` `else `` branch without evaluating anything; Verilator
+  rejects the parenthesized `` `elsif (`W > 4) `` with the message
+  `` Syntax error in `ifdef () expression ``. The standard's `` `elsif ``
+  takes a text macro identifier alone (IEEE 1800-2017 §22.6); the constant
+  expression is this crate's extension.
+- A backtick inside an escaped identifier: with `` `define FOO bar ``,
+  `` wire \x`FOO y `` gives `` wire \xbar y `` in Icarus Verilog and this
+  crate, while Verilator leaves `` \x`FOO `` as written.
+  IEEE 1364-2005 §3.7.1 ends an escaped identifier at whitespace and lets
+  it hold any printable character, which leaves whether a `` ` `` inside
+  one starts a macro use to the tool. A formal argument is substituted
+  inside one the same way in all three: `` `M(z) `` for
+  `` `define M(a) \a[0] = 1; `` gives `` \z[0] = 1; ``.
+- Icarus Verilog warns on an undefined macro and expands it to nothing; this
+  crate reports an error, as Verilator does when it compiles.
+- A block comment that runs over several lines inside a `define` (IEEE
+  1364-2005 §19.3.1 says a block comment is one space in macro text and not
+  whether one that spans lines ends the text): Icarus Verilog ends the macro
+  text at the comment's first line, Verilator and this crate replace the
+  whole comment with one space. Before the macro's name, Icarus Verilog
+  reports a malformed `define` where Verilator and this crate read the name
+  after the comment.
+- A block comment that runs over several lines before the argument of
+  `` `ifdef ``, `` `ifndef ``, `` `undef `` or `` `elsif ``: Icarus Verilog
+  and this crate end the directive at the comment's first line break and
+  report the missing argument, Verilator reads the argument after the
+  comment. After the first token of an `` `elsif `` expression all three end
+  the directive there.
+- A block comment on a directive line that never closes: Icarus Verilog ends
+  the text of a `define` there with a warning and elsewhere notices nothing
+  until a module is missing, Verilator and this crate report an error. For
+  such a program `iverilog -E` alone succeeds, so the differential test has
+  both references compile it instead.
+- A block comment that never closes in conditional text that is skipped, so
+  that the group's `` `endif `` falls inside it: all three refuse the
+  program, and each names something else. Icarus Verilog reports the group's
+  missing `` `endif ``, at the `` `ifdef ``; Verilator reports the comment
+  and the `` `ifdef `` left open, both at the end of the file; this crate
+  reports the comment where it starts, as for a directive line, and the
+  missing `` `endif `` as a warning.
+- Icarus Verilog does not read `` `` `` as a paste outside its own narrow
+  cases (`` `W``_x `` becomes `` 8"" ``) and does not accept `` `include
+  <file> ``; Verilator and this crate do.
+- Two macros that expand to each other stop one step apart in both
+  references (`` `A `` gives `B` when `` `define A B `` and `` `define B A ``);
+  this crate leaves the name the recursion comes back to, as it does for a
+  macro that uses itself.
+- Whitespace inside a macro string built from an argument that spans lines:
+  Icarus Verilog folds it to one space, Verilator and this crate keep the
+  argument's own spaces and fold the line break into one.
+
+## Fuzzing
+
+[`tools/preproc-fuzz`](../tools/preproc-fuzz/README.md) splices programs
+from directive fragments and random bytes and preprocesses them for a
+bounded time, checking that nothing panics and that the map stays whole.
+[`.github/workflows/fuzz.yml`](../../.github/workflows/fuzz.yml) runs it
+for a minute on each CI platform.
+
+## Licence boundary
+
+Written from the IEEE standards and the behaviour of the references run as
+external programs; nothing here is copied or translated from another
+simulator. The conformance suite is fetched by pinned reference and never
+committed; see [`CONTRIBUTING.md`](../../CONTRIBUTING.md).

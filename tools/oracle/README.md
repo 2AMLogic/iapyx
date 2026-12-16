@@ -8,6 +8,8 @@ build and run the same pair.
 |---|---|
 | [`pins.toml`](pins.toml) | The one file the versions live in: `version`, `url` and `sha256` per tool |
 | [`oracle`](oracle) | The one script that builds, caches and verifies them |
+| [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
+| [`pin.rs`](pin.rs) | The check that a simulator on `PATH` reports its pinned version, which the value library's and the preprocessor's differential tests and the syntax parser's conformance test each include with `#[path]` |
 | `iverilog`, `vvp`, `verilator` | Symlinks that run the pinned binaries through the script |
 | [`smoke/`](smoke) | A counter design both references run in CI, checked against `expected.txt` |
 | [`tests/`](tests) | Unit and end-to-end tests for the script; they need no network and no real simulator |
@@ -53,13 +55,17 @@ status, so a test harness can call them where it would call `iverilog` or
 
 1. The source archive is downloaded and its SHA-256 compared with `sha256`
    before anything is extracted. A different archive stops the build.
-2. The tool is configured for its final path, built with `make`, installed into
-   a staging directory with `DESTDIR`, then moved into place. A half-finished
-   build is never left where a wrapper can find it.
-3. The installed binary is asked for its version (`-V` for `iverilog`,
-   `--version` for `verilator`) and the answer must equal `version`. This
-   check runs on every `ensure`, every wrapper call and every `smoke`, not
-   only after a build, so a binary that does not match its pin is never run.
+2. The tool is configured for its final path, built with `make` and installed
+   into a staging directory with `DESTDIR`. The staged binary is asked for its
+   version (`-V` for `iverilog`, `--version` for `verilator`) before it is
+   moved into place, and a build that reports anything other than `version`
+   fails there: no install directory and no stamp are left under the wrong
+   version's name. A half-finished build is never left where a wrapper can
+   find it.
+3. The installed binary is asked again for its version and the answer must
+   equal `version`. This check runs on every `ensure`, every wrapper call and
+   every `smoke`, not only after a build, so a binary that does not match its
+   pin is never run.
 4. A stamp inside the install directory records a digest of the tool's pins
    and of the build recipe. Changing either makes the next `ensure` rebuild.
 
@@ -87,7 +93,7 @@ failed build prints their last lines.
 | 1 | A resolved version differs from its pin, or `smoke` output differs from `expected.txt` |
 | 2 | Usage error, or an unknown tool name |
 | 3 | The pins file is missing or malformed (the message names the line) |
-| 4 | The archive could not be downloaded or its SHA-256 differs |
+| 4 | The archive could not be downloaded, its SHA-256 differs, or one of its members is unsafe to unpack |
 | 5 | A build, compile or simulation run failed |
 
 ## CI
@@ -101,15 +107,33 @@ commands and `smoke`.
 
 The `pinned-oracles` job then puts this directory on `PATH`, so `iverilog`,
 `vvp` and `verilator` resolve to the wrappers, sets `IAPYX_REQUIRE_ORACLES=1`
-and runs `cargo test -p iapyx-value --test differential -- --nocapture`: the
-value library's differential tests against the pinned pair. With that
-variable set a simulator missing from `PATH` fails the test, because in that
-job a missing wrapper is a defect and not a machine without the simulator.
-Locally, without the variable, the same tests print `SKIP` for each simulator
-that is not installed and pass. To run them against the pinned builds:
+and runs `cargo test -p iapyx-value --test differential -- --nocapture` and
+`cargo test -p iapyx-preproc --test differential -- --nocapture`: the value
+library's and the preprocessor's differential tests against the pinned pair.
+With that variable set, a simulator missing from `PATH` fails these two
+tests, because in that job a missing wrapper is a defect and not a machine
+without the simulator, and a simulator that reports another version than the
+pinned one fails them too, so a required run never measures another build.
+Locally, without the variable, the same two tests print `SKIP` for each
+simulator that is not installed and pass, whatever version they find.
+
+A third step runs under the same variable: once the pinned conformance suite
+is fetched, `cargo test -p iapyx-syntax --test conformance -- --nocapture`,
+the syntax parser's differential parse of that suite against `iverilog` in
+its Verilog-2005 mode ([`tools/conformance`](../conformance/README.md)). It
+requires `iverilog` and the fetched suite, so a missing one fails the step,
+and, as in the two tests above, an `iverilog` that reports another version
+than the pinned one fails it too; the test prints the version it finds, so
+a recorded run names it. `IAPYX_CONFORMANCE_IVERILOG` overrides the lookup
+of the binary that is measured, and the version check reads that same
+binary. Without
+the variable a missing `iverilog` or suite prints `skipped: ...` and the
+test passes. To run the value and preprocessor tests against the pinned
+builds:
 
 ```sh
 PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx-value --test differential -- --nocapture
+PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx-preproc --test differential -- --nocapture
 ```
 
 ## Bumping a pin
@@ -127,6 +151,15 @@ The conformance baselines under `tools/conformance/baselines/` were measured
 with the previous pin; regenerate both with the commands in
 [`tools/conformance/README.md`](../conformance/README.md#baselines) when the
 pin moves.
+
+The tests also fail while the register, [`docs/sources.md`](../../docs/sources.md),
+a README, or another document under `docs/` still names the previous version
+as a run of a simulator, written beside its name. Re-run what those records
+describe on the new pin and update them with what it gives: a record names
+the version that was actually run. A row of the register whose Revision
+records the revision of a source read for a specification is not a run, and
+is left as it is; so is a specification under `docs/specs/`, which the tests
+do not read.
 
 If the archives behind a tag are ever regenerated upstream, `ensure` fails
 with a digest mismatch instead of building something new. Confirm the tag

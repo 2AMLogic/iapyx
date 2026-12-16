@@ -11,6 +11,7 @@ so a feature lands against a known pass rate per clause.
 | Path | What it is |
 |---|---|
 | [`conformance`](conformance) | The one script: fetch, select, run, summarise |
+| [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
 | [`suite.toml`](suite.toml) | The one file the suite's revision lives in: `revision`, `url`, `sha256` and `licence` |
 | [`baselines/`](baselines) | A summary per reference simulator, produced by the commands below |
 | `tests/` | Unit and end-to-end tests for the script; they need no network and no real simulator |
@@ -60,6 +61,10 @@ Every option below applies to `list` and `run` alike.
 | `--chapter N` | Tests of one IEEE chapter. |
 | `--match REGEX` | Tests whose name matches. |
 | `--shard I/N` | The I-th of N equal parts of the selection, in path order, so a long run spreads over jobs. |
+
+A test with no `:type:` line is treated as `parsing` and `elaboration`, so
+it is not in the default `simulation` selection; `--type all`, `--type
+parsing` or `--type elaboration` selects it.
 
 Tests that need a library the suite archive does not carry are not run; the
 selection line on stderr says how many and which library. At the pinned
@@ -156,15 +161,15 @@ revision, so a committed baseline diffs cleanly.
 | 1 | `--strict` and a test did not pass |
 | 2 | Usage error: an unknown stage, simulator, placeholder or shard |
 | 3 | The pin file is missing or malformed (the message names the line) |
-| 4 | The archive could not be downloaded or its SHA-256 differs |
+| 4 | The archive could not be downloaded, its SHA-256 differs, or one of its members is unsafe to unpack |
 | 5 | The simulator cannot be run |
 
 ## Baselines
 
 [`baselines/iverilog.json`](baselines/iverilog.json) and
 [`baselines/verilator.json`](baselines/verilator.json) are the summaries of
-the default selection against each pinned reference, produced from the
-repository root with:
+the default `simulation` selection (`selection.types` is `["simulation"]` in
+each) against each pinned reference, produced from the repository root with:
 
 ```sh
 tools/conformance/conformance run --simulator iverilog --summary tools/conformance/baselines/iverilog.json
@@ -175,6 +180,24 @@ tools/conformance/conformance summarize tools/conformance/baselines/iverilog.jso
 Each records the suite revision, the simulator's version text, the command
 and the day it ran. `tests/test_baselines.py` fails when a baseline names
 another revision than `suite.toml`, so moving the pin regenerates both.
+
+### The preprocessor's tests
+
+The tests tagged `preprocessing` need no simulation: one passes when the
+simulator accepts it and, for a test that `:should_fail_because:` declares
+illegal, when it rejects it. `iapyx-preproc` runs that selection with its
+preprocessed text written to a file, never to stdout, where the runner would
+read the `:assert:` strings of the source as assertions:
+
+```sh
+cargo build -p iapyx-preproc
+tools/conformance/conformance run --type preprocessing --name iapyx-preproc --strict \
+    --run "target/debug/iapyx-preproc -o {work}/pp.v -I{include} -D{defines} {file}"
+```
+
+At the pinned revision all 100 pass; the `pinned-oracles` CI job runs this
+after fetching the suite. The same selection through `iverilog -E` and
+`verilator -E` passes 98 and 96.
 
 ## Moving the pin
 
@@ -193,9 +216,17 @@ digest is still checked before anything is unpacked.
 
 [`.github/workflows/oracles.yml`](../../.github/workflows/oracles.yml) runs
 on every pull request and on `main`. After building the references it runs
-the tests above, fetches the pinned suite and runs one small chapter through
-both references with `--strict`, so a change to the runner, a pin or a
-reference that breaks the path from fetch to classification fails there.
+the tests above, fetches the pinned suite, runs the syntax parser's
+conformance test and then runs one small chapter through both references
+with `--strict`, so a change to the runner, a pin or a reference that breaks
+the path from fetch to classification fails there. The conformance test is
+the step `Run the syntax parser's conformance test against the pinned suite`:
+`cargo test -p iapyx-syntax --test conformance -- --nocapture` with
+`IAPYX_REQUIRE_ORACLES=1`, so a missing `iverilog` or an unfetched suite
+fails the test instead of skipping it, and an `iverilog` that reports
+another version than the pinned one fails it too. `WorkflowTest` in
+[`tests/test_baselines.py`](tests/test_baselines.py) fails when that step
+leaves the workflow or loses the variable.
 
 ## Licence boundary
 

@@ -157,6 +157,54 @@ status = "completes"
 build = 3.985
 run = { median = 0.002, min = 0.002, max = 0.002 }
 [[design]]
+name = "mulacc-pipelined"
+description = "A pipelined 16 by 16 multiply-accumulator with a 40-bit accumulator, driven by a self-checking Verilog testbench whose +seed plus argument selects the stimulus; written in this repository for the benchmark design set"
+category = "arithmetic"
+level = "rtl"
+testbench = "verilog"
+language = "Verilog-2005"
+vendored = true
+path = "designs/mulacc-pipelined"
+licence = "MIT"
+rtl = ["mulacc_pipelined.v"]
+lines = 76
+top = "t_mulacc_pipelined"
+sources = ["t_mulacc_pipelined.v", "mulacc_pipelined.v"]
+build_args = { verilator = ["-Wno-fatal"] }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.006
+run = { median = 0.277, min = 0.275, max = 0.278 }
+[design.verilator]
+status = "completes"
+build = 3.533
+run = { median = 0.025, min = 0.024, max = 0.025 }
+[[design]]
+name = "crc32-stream"
+description = "A byte-stream CRC-32 with a 16-bit Galois scrambler, one bit per clock, driven by a self-checking Verilog testbench whose +seed plus argument selects the byte stream; written in this repository for the benchmark design set"
+category = "arithmetic"
+level = "rtl"
+testbench = "verilog"
+language = "Verilog-2005"
+vendored = true
+path = "designs/crc32-stream"
+licence = "MIT"
+rtl = ["crc32_stream.v"]
+lines = 58
+top = "t_crc32_stream"
+sources = ["t_crc32_stream.v", "crc32_stream.v"]
+build_args = { verilator = ["-Wno-fatal"] }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.007
+run = { median = 0.529, min = 0.525, max = 0.531 }
+[design.verilator]
+status = "completes"
+build = 3.544
+run = { median = 0.041, min = 0.039, max = 0.041 }
+[[design]]
 name = "cocotb-adder"
 description = "cocotb's adder example: a SystemVerilog adder checked against a Python model by a cocotb test"
 category = "example"
@@ -346,6 +394,32 @@ run = { median = 0.003, min = 0.003, max = 0.005 }
 status = "completes"
 build = 2.962
 run = { median = 0.002, min = 0.002, max = 0.002 }
+[[design]]
+name = "gate-bank"
+description = "Sixty-four of the enabling counters of gate-counter side by side as one flat gate-level netlist of 768 cells, with one SDF file the testbench annotates and a +seed plus argument that selects the enables; written in this repository for the benchmark design set"
+category = "gate"
+level = "gate"
+testbench = "verilog"
+language = "Verilog-2005"
+vendored = true
+path = "designs/gate-bank"
+licence = "MIT"
+rtl = ["bank_gate.v"]
+cells = 768
+top = "bank_gate_tb"
+sources = ["bank_gate_tb.v", "bank_gate.v", "../gates.v"]
+sdf = "bank_gate.sdf"
+gate_library = "../gates.v"
+build_args = { icarus = ["-gspecify", "-ginterconnect"], verilator = ["-Wno-fatal"] }
+ci = true
+[design.icarus]
+status = "completes"
+build = 0.05
+run = { median = 1.536, min = 1.528, max = 1.571 }
+[design.verilator]
+status = "completes"
+build = 3.669
+run = { median = 0.004, min = 0.004, max = 0.004 }
 [[design]]
 name = "axil-ram"
 description = "AXI-Lite RAM"

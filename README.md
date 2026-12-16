@@ -5,9 +5,11 @@ four-state, event-accurate, compiled, and built to run a whole regression
 as one job. Named for the brother of Icarus who kept flying.
 
 **Status: nothing simulates yet.** This repository holds the plan, the
-rules, and the first kernel building block: `iapyx-value`, the four-state
-value layer. No performance claim is made until one is measured and committed
-with its method.
+rules, the kernel's four-state value layer (`iapyx-value`), the preprocessor
+(`iapyx-preproc`) and the first parsing stage, `iapyx-syntax` (the
+Verilog-2005 lexer and parser with a lossless syntax tree, which also
+reads the synthesizable half of SystemVerilog). No performance claim is
+made until one is measured and committed with its method.
 
 ## Why another simulator
 
@@ -83,8 +85,14 @@ keeps both references' baselines.
 
 - [`docs/architecture.md`](docs/architecture.md): the crate layout and the
   path from source text to results.
+- [`docs/syntax.md`](docs/syntax.md): the syntax tree, how it is built,
+  read and extended to SystemVerilog.
+- [`docs/grammar-coverage.md`](docs/grammar-coverage.md): which sections
+  of the grammar of IEEE 1800 the parser reads, as done, partial or not
+  started.
 - [`docs/benchmarks.md`](docs/benchmarks.md): the rules every published
-  performance number follows.
+  performance number follows, the three benchmarks and the reference
+  baselines, run by [`tools/bench`](tools/bench/README.md).
 - [`docs/sources.md`](docs/sources.md): the register of external sources,
   their licences and what may be opened from each.
 - [`CHANGELOG.md`](CHANGELOG.md): the notable changes of each release,
@@ -92,6 +100,9 @@ keeps both references' baselines.
 - [`corpus/README.md`](corpus/README.md): the design corpus of open designs
   with testbenches, pinned in [`corpus/manifest.toml`](corpus/manifest.toml),
   and how it is fetched and run under the references.
+- [`docs/comparison.md`](docs/comparison.md): how two simulation runs are
+  compared, waveforms, output text and exit status, and the rule for the
+  ordering differences the standard leaves open.
 
 ## Licence
 
