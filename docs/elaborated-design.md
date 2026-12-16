@@ -184,12 +184,12 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   parameter, are not read yet. Icarus Verilog 13.0 does not read unpacked
   array parameters, so Verilator 5.054 is the reference for them.
 - **String parameters.** A parameter declared `string` keeps a string
-  (IEEE 1800 §6.16) and takes an integer as its bytes, the zero bytes at
-  the left dropped. A string literal given to an integer parameter is its
-  bytes as an unsigned value (IEEE 1364-2005 §2.6.1), and to a real
-  parameter that value as a real. Icarus Verilog 13.0 rejects an integer
-  given to a `string` parameter; Verilator 5.054 takes its bytes, as
-  elaboration does.
+  (IEEE 1800 §6.16) and takes an integer as its bytes, the zero bytes
+  dropped wherever they stand, leading, embedded or trailing. A string
+  literal given to an integer parameter is its bytes as an unsigned value
+  (IEEE 1364-2005 §2.6.1), and to a real parameter that value as a real.
+  Icarus Verilog 13.0 rejects an integer given to a `string` parameter;
+  Verilator 5.054 takes its bytes, as elaboration does.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over
