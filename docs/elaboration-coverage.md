@@ -62,7 +62,7 @@ standard leaves room, Icarus Verilog 13.0.
 | More positional overrides than parameters | accepts; the extra value is ignored | not measured | reports `too many parameter overrides` | IEEE 1364-2005 §12.2.2 gives one value to each parameter by position; an extra one names none |
 | A `defparam` names no instance | accepts; the defparam is ignored | not measured | reports `no instance named` | IEEE 1364-2005 §12.2.1: the defparam names a parameter of an instance |
 | A parameter declared `bit [3:0]` given `4'bz1x1` | takes it as 5 | keeps the unknown bits, prints `X` | takes it as 5 | IEEE 1800 §6.11.2: a two-state type has no x or z |
-| A `byte` cast of `8'b10xz0101` | turns x and z into zero and prints −123 | Verilator 5.050 prints `X`; 5.054 was not measured for this case | prints −123 | IEEE 1800 §6.11.2 and §6.24.1 specify the two-state cast conversion |
+| A `byte` cast of `8'b10xz0101` | turns x and z into zero and prints −123 | not measured | prints −123 | IEEE 1800 §6.11.2 and §6.24.1 specify the two-state cast conversion |
 | A loop generate step names a localparam the loop body also declares | the step reads the enclosing declaration | the step reads the body's declaration and the loop stops early | the step reads the enclosing declaration | IEEE 1800 §27.4: the loop header is evaluated outside the block it makes |
 | A `defparam` names an element of an instance array by a constant index, `u[N].V` | accepts; only that element is set | rejects: `Unsupported: defparam with arrayed instance` | accepts; only that element is set | IEEE 1364-2005 §12.2.1 and §4.9: the index is a constant expression |
 
