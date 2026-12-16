@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iapyx::design::{
-    BinaryOp, CaseKind, Code, Const, Construct, Direction, Edge, Element, ExprId, ExprKind,
-    ExprKind::*, Found, GateKind, NetType, ObjKind, ProcessKind, Section, Select, Severity,
-    SourceUnit, StmtId, StmtKind, Strength, TimeUnit,
+    BinaryOp, CaseKind, Code, Const, Construct, DefKind, Direction, Edge, Element, ExprId,
+    ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, ProcessKind, Section, Select,
+    Severity, SourceUnit, StmtId, StmtKind, Strength, TimeUnit,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
@@ -1688,6 +1688,122 @@ fn a_specparam_declaration_is_reported_where_it_stands() {
         &found.design.object(object(&found, "top.p")).kind,
         ObjKind::Param { value: Some(value), .. } if value == &Const::int(3, 32, true)
     ));
+}
+
+#[test]
+fn an_attribute_instance_does_not_rename_the_declaration_it_precedes() {
+    let read = |language: Language, text: &str| {
+        let unit = SourceUnit::file("top.v", Arc::from(text));
+        elaborate(
+            vec![SourceFile::with_source(language.parse(text), unit)],
+            None,
+        )
+    };
+    let module = concat!(
+        "{} module leaf(input a, output y);\n",
+        "  assign y = ~a;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  wire a, y;\n",
+        "  leaf u(a, y);\n",
+        "endmodule\n",
+    );
+    let primitive = concat!(
+        "{} primitive leaf(output y, input a);\n",
+        "  table\n",
+        "    0 : 0 ;\n",
+        "    1 : 1 ;\n",
+        "  endtable\n",
+        "endprimitive\n",
+        "module top;\n",
+        "  wire a, y;\n",
+        "  leaf u(y, a);\n",
+        "endmodule\n",
+    );
+    let interface = concat!(
+        "{} interface leaf(input logic a);\n",
+        "  logic y;\n",
+        "  assign y = ~a;\n",
+        "endinterface\n",
+        "module top;\n",
+        "  logic a;\n",
+        "  leaf u(a);\n",
+        "endmodule\n",
+    );
+    let program = concat!(
+        "{} program leaf(input a);\n",
+        "  initial $display(\"%m\");\n",
+        "endprogram\n",
+        "module top;\n",
+        "  wire a;\n",
+        "  leaf u(a);\n",
+        "endmodule\n",
+    );
+    let both = [Language::Verilog2005, Language::SystemVerilog];
+    let reports = |found: &Elaborated| {
+        found
+            .diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.section,
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for (text, kind, languages) in [
+        (module, DefKind::Module, &both[..]),
+        (primitive, DefKind::Udp, &both[..]),
+        (interface, DefKind::Interface, &both[1..]),
+        (program, DefKind::Program, &both[1..]),
+    ] {
+        for &language in languages {
+            let attributed = read(language, &text.replace("{}", "(* keep *) "));
+            let design = &attributed.design;
+            let definition = design.def(design.instance(instance(&attributed, "top.u")).def);
+            assert_eq!(
+                (definition.name.as_str(), definition.kind),
+                ("leaf", kind),
+                "{kind:?} in {language:?}:\n{}",
+                attributed.render()
+            );
+            let bare = read(language, &text.replace("{}", ""));
+            assert_eq!(
+                reports(&attributed),
+                reports(&bare),
+                "{kind:?} in {language:?}"
+            );
+        }
+    }
+    for language in both {
+        let found = read(
+            language,
+            &module.replace("{}", "(* keep *) (* full_case *) "),
+        );
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        assert_eq!(names(&found, "top.u"), ["a", "y"]);
+    }
+}
+
+#[test]
+fn an_attributed_configuration_is_still_reported_where_it_stands() {
+    let text = "(* keep *) config cfg;\n  design work.top;\nendconfig\nmodule top; endmodule\n";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let unit = SourceUnit::file("top.v", Arc::from(text));
+        let found = elaborate(
+            vec![SourceFile::with_source(language.parse(text), unit)],
+            None,
+        );
+        assert_eq!(
+            lines(&found),
+            ["top.v:1:1: error: a configuration (IEEE 1364-2005 Annex A.1.5; IEEE 1800 Annex A.1.5) is not elaborated yet".to_owned()],
+            "{language:?}"
+        );
+        assert_eq!(found.design.roots(), [instance(&found, "top")]);
+    }
 }
 
 // ---- a declaration that lists several ports ---------------------------------
