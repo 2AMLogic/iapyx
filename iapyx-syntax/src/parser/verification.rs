@@ -520,7 +520,7 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `randsequence ( [ name ] ) { production } endsequence` (§18.17).
+    /// `randsequence ( [ name ] ) production { production } endsequence` (§18.17).
     /// The parentheses are written even where no production is named, as
     /// every reference reads them; without them the statement is reported
     /// once and its productions are still read.
@@ -535,6 +535,9 @@ impl<'s> Parser<'s> {
             self.expect(RPAREN);
         } else {
             self.expect(LPAREN);
+        }
+        if self.at_any(&[KW_endsequence, EOF]) {
+            self.error(format!("expected a production, found {}", self.found()));
         }
         self.production += 1;
         while !self.at_any(&[KW_endsequence, EOF]) {
@@ -641,18 +644,23 @@ impl<'s> Parser<'s> {
     /// `endsequence` that closes the statement.
     fn skip_statement_block(&mut self) {
         let mark = self.start(ERROR);
-        let mut depth = 0usize;
-        while !self.at_any(&[EOF, KW_endsequence]) {
-            let kind = self.kind();
-            self.bump();
-            if kind.is_block_start() {
-                depth += 1;
-            } else if kind.is_block_end() {
-                if depth <= 1 {
-                    break;
-                }
-                depth -= 1;
+        self.bump(); // begin or fork
+        let mut blocks = 1usize;
+        let mut sequences = 0usize;
+        while blocks > 0 && !self.at(EOF) {
+            match self.kind() {
+                KW_endsequence if sequences == 0 => break,
+                KW_endsequence => sequences -= 1,
+                KW_randsequence => sequences += 1,
+                // The nested production's "rand join" and statement blocks
+                // belong to that sequence.
+                _ if sequences > 0 => {}
+                KW_disable | KW_wait if self.nth(1) == KW_fork => self.bump(),
+                kind if kind.is_block_start() => blocks += 1,
+                kind if kind.is_block_end() => blocks -= 1,
+                _ => {}
             }
+            self.bump();
         }
         if self.at(COLON) && matches!(self.nth(1), IDENT | ESCAPED_IDENT) {
             self.bump();

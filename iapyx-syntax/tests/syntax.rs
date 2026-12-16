@@ -461,6 +461,50 @@ fn ansi_port_declarations_of_verilog_2005_keep_the_names_after_the_first() {
 }
 
 #[test]
+fn verilog_2005_port_initializers_follow_the_declaration() {
+    for header in ["inout", "input", "output", "output wire"] {
+        let source = format!("module m(output reg x = 0, {header} a, b = 1, {header} c = 2, output reg y = 3); endmodule");
+        let parsed = parse(&source);
+        assert_eq!(
+            parsed.diagnostics().len(),
+            2,
+            "{header}: {}",
+            parsed.render("t.v")
+        );
+        for (diagnostic, initializer) in parsed.diagnostics().iter().zip(["= 1", "= 2"]) {
+            assert_eq!(
+                diagnostic.range.start.as_usize(),
+                source.find(initializer).unwrap()
+            );
+            assert_eq!(parsed.syntax().text_at(diagnostic.range), "=");
+        }
+        assert_eq!(parsed.syntax().text(), source);
+    }
+
+    for header in [
+        "output reg",
+        "output reg signed [3:0]",
+        "output integer",
+        "output time",
+        "output logic",
+    ] {
+        let source = format!("module m({header} a, b = 1, {header} c = 2); endmodule");
+        let parsed = ok(&source);
+        let list = ast::PortList::cast(parsed.syntax().descendant(PORT_LIST).unwrap()).unwrap();
+        let ports: Vec<_> = list
+            .ports()
+            .map(|p| ast::PortDecl::cast(p).unwrap())
+            .collect();
+        assert_eq!(ports.len(), 3);
+        assert_eq!(ports[1].direction(), None);
+        let items: Vec<_> = ports.iter().flat_map(ast::PortDecl::names).collect();
+        assert!(items[0].value().is_none());
+        assert_eq!(items[1].value().unwrap().text(), "1");
+        assert_eq!(items[2].value().unwrap().text(), "2");
+    }
+}
+
+#[test]
 fn items_of_a_module_body_and_their_parts() {
     let source = "\
 module m;

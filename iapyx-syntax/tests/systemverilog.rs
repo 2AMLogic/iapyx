@@ -3319,9 +3319,8 @@ fn randomization_and_constraints() {
 #[test]
 fn a_randsequence_keeps_its_parentheses_and_the_braces_of_its_statements() {
     // IEEE 1800-2017 §18.17 and Annex A: `randsequence ( [ name ] )
-    // { production } endsequence`. The parentheses are written even where
-    // no production is named, as every reference reads them, and the
-    // statements of a production stand in braces.
+    // production { production } endsequence`. An empty selector still needs
+    // its parentheses, and statements in a production stand in braces.
     let parsed = ok(concat!(
         "module m;\n",
         "  int x;\n",
@@ -3379,35 +3378,61 @@ fn a_randsequence_keeps_its_parentheses_and_the_braces_of_its_statements() {
             .collect::<Vec<_>>(),
         ["a", "b"]
     );
+}
 
-    // A block of statements in place of the braces is reported once and
-    // skipped whole; the production after it is read.
-    let source = "module m; initial randsequence (main) main : begin x = 1; end ; second : { x = 2; }; endsequence endmodule";
-    let reported = parse_systemverilog(source);
-    assert_eq!(
-        reported.diagnostics().len(),
-        1,
-        "{}",
-        reported.render("t.sv")
-    );
-    assert_eq!(
-        reported.diagnostics()[0].message,
-        "expected a production item, found `begin`"
-    );
-    assert_eq!(
-        reported.syntax().text(),
-        source,
-        "the tree does not round-trip"
-    );
-    let sequence = ast::RandsequenceStmt::from_syntax(node(&reported, RANDSEQUENCE_STMT));
-    let productions: Vec<_> = sequence.productions().collect();
-    assert_eq!(
-        productions
-            .iter()
-            .map(|production| production.name().unwrap())
-            .collect::<Vec<_>>(),
-        ["main", "second"]
-    );
+#[test]
+fn a_randsequence_requires_a_first_production() {
+    for selector in ["()", "(first)"] {
+        let source = format!("module m; initial randsequence{selector} endsequence endmodule");
+        let parsed = parse_systemverilog(&source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("expected one diagnostic: {}", parsed.render("t.sv"));
+        };
+        assert_eq!(
+            diagnostic.message,
+            "expected a production, found `endsequence`"
+        );
+        assert_eq!(parsed.syntax().text_at(diagnostic.range), "endsequence");
+        let sequence = ast::RandsequenceStmt::from_syntax(node(&parsed, RANDSEQUENCE_STMT));
+        assert_eq!(sequence.productions().count(), 0);
+        assert_eq!(parsed.syntax().text(), source);
+    }
+}
+
+#[test]
+fn a_bare_randsequence_block_leaves_the_next_production_intact() {
+    for block in [
+        "begin x = 1; end",
+        "begin disable fork; end",
+        "begin wait /* children */ fork; end",
+        "fork : jobs begin wait fork; end fork ; join_none join_any : jobs",
+        "begin : outer randsequence() sub : {}; endsequence end : outer",
+        "fork randsequence() sub : rand join a b; a : {}; b : {}; endsequence join",
+    ] {
+        let source = format!(
+            "module m; initial randsequence (p) p : {block} ; second : {{}}; endsequence endmodule"
+        );
+        let parsed = parse_systemverilog(&source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!(
+                "expected one diagnostic for {block}: {}",
+                parsed.render("t.sv")
+            );
+        };
+        let opener = block.split_whitespace().next().unwrap();
+        assert_eq!(
+            diagnostic.message,
+            format!("expected a production item, found `{opener}`")
+        );
+        assert_eq!(node(&parsed, ERROR).text(), block);
+        let sequence = ast::RandsequenceStmt::from_syntax(node(&parsed, RANDSEQUENCE_STMT));
+        let names: Vec<_> = sequence
+            .productions()
+            .map(|p| p.name().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["p", "second"]);
+        assert_eq!(parsed.syntax().text(), source);
+    }
 }
 
 #[test]
