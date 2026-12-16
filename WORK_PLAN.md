@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T02:05:53Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T04:34:46Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -44,10 +44,10 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#11**: [Epic #7] Pass-rate report published on every merge
+- **#16**: [Epic #12] SystemVerilog grammar: classes, assertions, constraints, coverage and the testbench constructs
 - **#18**: [Epic #17] Architecture note: the kernel
 - **#71**: [Epic #2] Release workflow and changelog for the first functional crate version
-- **#140**: Read const casts, tagged payloads, predicate conjunctions and ordered event waits
-- **#147**: Three IEEE 1800 forms are rejected while their coverage rows read as covered
+- **#154**: A stuck UDP table entry recovers past `endtable` and `endprimitive` is reported as a table symbol
 
 ## PRs Awaiting Review
 
@@ -66,12 +66,10 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 Issues carrying `loom:curated`.
 
-- **#140**: Read const casts, tagged payloads, predicate conjunctions and ordered event waits *(curated)*
-- **#147**: Three IEEE 1800 forms are rejected while their coverage rows read as covered *(curated)*
+- **#154**: A stuck UDP table entry recovers past `endtable` and `endprimitive` is reported as a table symbol *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#16**: [Epic #12] SystemVerilog grammar: classes, assertions, constraints, coverage and the testbench constructs *(architect)*
 - **#71**: [Epic #2] Release workflow and changelog for the first functional crate version *(architect)*
 
 ## Epics
@@ -95,7 +93,7 @@ Issues carrying `loom:curated`.
 | Held, no other bucket | 1 |
 | PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 2 |
-| Curated | 2 |
-| Architect / Hermit proposals | 2 |
+| Curated | 1 |
+| Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->

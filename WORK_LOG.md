@@ -12,6 +12,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-16
 
+- **PR #153**: fix(syntax): measure parser progress at the next token
+- **PR #150**: feat: read const casts, tagged payloads, pattern guards, wait_order
+- **PR #152**: fix(syntax): read clocking modports and event as a data type
+- **Issue #151** (closed): A list element that reads nothing is reported twice: progress is measured across a trivia flush
+- **Issue #140** (closed): Read const casts, tagged payloads, predicate conjunctions and ordered event waits
+- **Issue #147** (closed): Three IEEE 1800 forms are rejected while their coverage rows read as covered
 - **PR #148**: test: probe each alternative a grammar-coverage row claims
 - **PR #146**: refactor: share one by-path module loader across the tools' tests
 - **PR #126**: feat: parse the synthesizable half of IEEE 1800 SystemVerilog
