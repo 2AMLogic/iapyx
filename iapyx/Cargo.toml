@@ -1,6 +1,6 @@
 [package]
 name = "iapyx"
-description = "A from-scratch Verilog and SystemVerilog simulator with an elaborator that builds design tables from parsed compilation units."
+description = "A from-scratch Verilog and SystemVerilog simulator with name resolution and elaboration into design tables."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,3 +18,6 @@ iapyx-value = { path = "../iapyx-value" }
 
 [dev-dependencies]
 toml_edit = { version = "0.25.21", default-features = false, features = ["parse"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1.1.6", features = ["process"] }

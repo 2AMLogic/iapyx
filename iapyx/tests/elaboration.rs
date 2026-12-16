@@ -1851,6 +1851,29 @@ fn a_text_macro_left_unexpanded_and_an_attribute_are_read() {
 }
 
 #[test]
+fn a_specparam_declaration_is_reported_where_it_stands() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  specparam delay = 50, rise = 10;\n",
+        "  parameter p = 3;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!(
+            "top.sv:2:3: a specparam declaration ({}) is not elaborated yet",
+            Section::Specify.citation()
+        )]
+    );
+    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Specify]);
+    assert!(matches!(
+        &found.design.object(object(&found, "top.p")).kind,
+        ObjKind::Param { value: Some(value), .. } if value == &Const::int(3, 32, true)
+    ));
+}
+
+#[test]
 fn an_attribute_instance_does_not_rename_the_declaration_it_precedes() {
     let read = |language: Language, text: &str| {
         let unit = SourceUnit::file("top.v", Arc::from(text));
@@ -2141,6 +2164,48 @@ fn an_attribute_instance_before_an_operand_is_a_syntax_error_that_keeps_the_oper
             );
             assert!(found.design.is_complete(), "{file}");
             assert_eq!(statements(&found, "top"), [kept], "{file}");
+        }
+    }
+}
+
+#[test]
+fn an_attribute_instance_keeps_a_macromodule_a_macromodule() {
+    let text = concat!(
+        "{} {keyword} leaf;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf u();\n",
+        "endmodule\n",
+    );
+    let read = |language: Language, text: &str| {
+        let unit = SourceUnit::file("top.v", Arc::from(text));
+        elaborate(
+            vec![SourceFile::with_source(language.parse(text), unit)],
+            None,
+        )
+    };
+    let assert_leaf = |found: &Elaborated, kind: DefKind, context: &str| {
+        let design = &found.design;
+        let definition = design.def(design.instance(instance(found, "top.u")).def);
+        assert_eq!(
+            (definition.name.as_str(), definition.kind),
+            ("leaf", kind),
+            "{context}:\n{}",
+            found.render()
+        );
+    };
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        for (keyword, kind) in [
+            ("module", DefKind::Module),
+            ("macromodule", DefKind::Macromodule),
+        ] {
+            let context = format!("{keyword} in {language:?}");
+            let text = text.replace("{keyword}", keyword);
+            let attributed = read(language, &text.replace("{}", "(* keep *) "));
+            let bare = read(language, &text.replace("{}", ""));
+            assert_leaf(&attributed, kind, &context);
+            assert_leaf(&bare, kind, &context);
+            assert_eq!(lines(&attributed), lines(&bare), "{context}");
         }
     }
 }

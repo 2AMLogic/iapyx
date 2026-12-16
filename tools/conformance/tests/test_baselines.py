@@ -191,6 +191,25 @@ class WorkflowTest(unittest.TestCase):
         for step in syntax:
             self.assertIn('IAPYX_REQUIRE_ORACLES: "1"', step)
 
+    def test_ci_runs_the_elaboration_conformance_test_against_the_pinned_suite(self):
+        steps = WorkflowTest.steps(WorkflowTest.workflow(), "pinned-oracles")
+        elaboration = [
+            step
+            for step in steps
+            if "cargo test -p iapyx --test elaboration_conformance" in step
+        ]
+        self.assertTrue(elaboration, "the job runs elaboration's conformance test")
+        for step in elaboration:
+            self.assertIn(
+                "Run elaboration's conformance test against the pinned suite", step
+            )
+            self.assertIn('IAPYX_REQUIRE_ORACLES: "1"', step)
+            self.assertIn(
+                "tools/conformance/conformance fetch",
+                "\n".join(steps[: steps.index(step)]),
+                "the suite is fetched before it",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

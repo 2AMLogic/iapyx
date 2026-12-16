@@ -613,6 +613,17 @@ fn direct_token_text<'a>(node: &'a SyntaxNode, kinds: &[SyntaxKind]) -> Option<&
         .map(|token| node.text_at(token.text_range()))
 }
 
+fn first_text_past<'a>(node: &'a SyntaxNode, skip: &[SyntaxKind]) -> Option<&'a str> {
+    node.children_with_tokens()
+        .filter(|element| !skip.contains(&element.kind()))
+        .filter_map(|element| match element {
+            SyntaxElement::Node(child) => child.first_token(),
+            SyntaxElement::Token(token) => Some(token),
+        })
+        .find(|token| !token.kind().is_trivia())
+        .map(|token| node.text_at(token.text_range()))
+}
+
 fn port_direction(node: &SyntaxNode) -> Option<&str> {
     direct_tokens(node)
         .find(|token| token.kind().is_port_direction())
@@ -1096,7 +1107,7 @@ impl ModuleDecl {
 
     /// The keyword that opens the declaration: `module` or `macromodule`.
     pub fn keyword(&self) -> Option<&str> {
-        self.0.first_token_text()
+        direct_token_text(&self.0, &[KW_module, KW_macromodule])
     }
 
     /// The items of the body.
@@ -2993,7 +3004,7 @@ impl StructMember {
     /// The member's type as written: a keyword, or the text of a type that
     /// is not one keyword.
     pub fn type_text(&self) -> Option<&str> {
-        self.0.first_token_text()
+        first_text_past(&self.0, &[ATTRIBUTE, KW_rand, KW_randc])
     }
 
     /// The first `[msb:lsb]` of the member's type.
