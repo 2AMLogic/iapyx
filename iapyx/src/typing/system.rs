@@ -86,24 +86,21 @@ enum Dimension {
 }
 
 impl Evaluator<'_> {
-    pub(crate) fn system_function(&mut self, call: &ast::Call, want: bool) -> Evaluated {
-        let node = call.syntax();
-        let Some(callee) = call.callee() else {
-            return self.error(node.text_range(), "the call names nothing");
-        };
-        let name = callee
-            .name()
-            .unwrap_or_default()
-            .trim_start_matches('$')
-            .to_ascii_lowercase();
+    pub(crate) fn system_function(
+        &mut self,
+        callee: &str,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
+        let name = callee.trim_start_matches('$').to_ascii_lowercase();
         if !FUNCTIONS.contains(&name.as_str()) {
             return self.error(
-                node.text_range(),
+                range,
                 format!("`${name}` is not a constant system function"),
             );
         }
-        let args = self.arguments(call);
-        let result = self.dispatch(&name, &args, node.text_range(), want);
+        let result = self.dispatch(&name, args, range, want);
         if want {
             result
         } else {

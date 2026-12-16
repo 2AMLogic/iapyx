@@ -74,6 +74,14 @@ pub trait Resolver {
     /// scope does not know the path.
     fn lookup(&self, path: &[&str]) -> Option<Binding>;
 
+    /// The function `path` names. A scope where a value shadows a function's
+    /// name, as a constant function's own name does inside its body,
+    /// answers with the function rather than the value.
+    fn function(&self, path: &[&str]) -> Option<FunctionDecl> {
+        self.lookup(path)
+            .and_then(|binding| binding.function().cloned())
+    }
+
     /// The scale of time of the scope: what a time literal is measured in.
     fn time_scale(&self) -> TimeScale {
         TimeScale::DEFAULT
@@ -83,6 +91,10 @@ pub trait Resolver {
 impl Resolver for &dyn Resolver {
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         (**self).lookup(path)
+    }
+
+    fn function(&self, path: &[&str]) -> Option<FunctionDecl> {
+        (**self).function(path)
     }
 
     fn time_scale(&self) -> TimeScale {

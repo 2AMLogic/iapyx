@@ -3,7 +3,7 @@
 
 use iapyx_syntax::ast::{self, AstNode, ExprKind};
 use iapyx_syntax::text::TextRange;
-use iapyx_syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
+use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
@@ -195,6 +195,9 @@ impl Evaluator<'_> {
     pub(crate) fn eval(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let depth = self.spendings.depth.get();
         if depth >= self.options.max_depth {
+            if self.spendings.depth_reported.replace(true) {
+                return Self::poison();
+            }
             return self.error(
                 node.text_range(),
                 format!(
@@ -216,11 +219,15 @@ impl Evaluator<'_> {
     fn eval_node(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         match ast::expr_kind(node.clone()) {
             Some(ExprKind::Number(number)) => self.number(&number, ctx),
+            Some(ExprKind::Path(path)) if path.is_system() => {
+                let name = path.name().unwrap_or_default().to_owned();
+                self.system_function(&name, &[], path.syntax().text_range(), want)
+            }
             Some(ExprKind::Path(path)) => self.path(&path, ctx, want),
             Some(ExprKind::Unary(unary)) => self.unary(&unary, ctx, want),
             Some(ExprKind::Binary(binary)) => self.binary(&binary, ctx, want),
             Some(ExprKind::Conditional(conditional)) => self.conditional(&conditional, ctx, want),
-            Some(ExprKind::Concat(concat)) => self.concat(&concat, ctx.zero_replication),
+            Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx.zero_replication),
             Some(ExprKind::Replication(replication)) => {
                 self.replication(&replication, ctx.zero_replication)
             }
@@ -283,6 +290,40 @@ impl Evaluator<'_> {
         self.only_value(evaluated, node.text_range())
     }
 
+    /// Reads an operand: a node, or a string literal, which is a token.
+    pub(crate) fn eval_element(
+        &mut self,
+        element: &SyntaxElement,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        match element {
+            SyntaxElement::Node(node) => self.eval(node, ctx, want),
+            SyntaxElement::Token(token) if token.kind() == SyntaxKind::STRING => {
+                self.string_literal(token, ctx)
+            }
+            SyntaxElement::Token(token) => self.token(token, ctx),
+        }
+    }
+
+    /// Reads an operand as a value: a type used where a value is needed is
+    /// an error.
+    pub(crate) fn value_of_element(
+        &mut self,
+        element: &SyntaxElement,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let evaluated = self.eval_element(element, ctx, want);
+        self.only_value(evaluated, element.text_range())
+    }
+
+    /// The self-determined type of an operand, or [`DataType::Error`] after
+    /// its own diagnostic.
+    pub(crate) fn element_type(&mut self, element: &SyntaxElement) -> DataType {
+        self.value_of_element(element, SELF, false).ty
+    }
+
     /// The self-determined type of an operand, or [`DataType::Error`] after
     /// its own diagnostic.
     pub(crate) fn operand_type(&mut self, node: &SyntaxNode) -> DataType {
@@ -296,7 +337,12 @@ impl Evaluator<'_> {
 
     /// Reads a constant index expression on its own.
     pub(crate) fn index(&mut self, node: &SyntaxNode) -> Index {
-        let evaluated = self.eval(node, SELF, true);
+        self.index_element(&SyntaxElement::Node(node.clone()))
+    }
+
+    /// Reads a constant index expression on its own, from an operand.
+    pub(crate) fn index_element(&mut self, node: &SyntaxElement) -> Index {
+        let evaluated = self.eval_element(node, SELF, true);
         if evaluated.ty == DataType::Error {
             return Index::Broken;
         }
@@ -368,6 +414,12 @@ impl Evaluator<'_> {
 
     fn number(&mut self, number: &ast::Number, ctx: Context) -> Evaluated {
         let node = number.syntax();
+        if node
+            .first_token()
+            .is_some_and(|token| token.kind() == SyntaxKind::UNBASED)
+        {
+            return self.unbased(node, ctx);
+        }
         if number.is_time_literal() {
             return self.time_literal(number, ctx);
         }
@@ -415,6 +467,30 @@ impl Evaluator<'_> {
         }
     }
 
+    /// An unbased unsized literal `'0`, `'1`, `'x` or `'z`: one bit by
+    /// itself, and as wide as its context when it has one, every bit the
+    /// literal's (IEEE 1800-2017 §5.7.1; Table 11-21).
+    fn unbased(&mut self, node: &SyntaxNode, ctx: Context) -> Evaluated {
+        let text = node.first_token_text().unwrap_or_default();
+        let Some(bit) = text
+            .chars()
+            .rev()
+            .next()
+            .map(|c| c.to_ascii_lowercase())
+            .and_then(iapyx_value::Bit::from_char)
+        else {
+            return self.error(
+                node.text_range(),
+                format!("`{text}` is not an unbased literal"),
+            );
+        };
+        let width = ctx.width.unwrap_or(1).max(1);
+        Evaluated::new(
+            DataType::bit(),
+            Some(Value::Int(Vec4::filled(width, bit), Sign::Unsigned)),
+        )
+    }
+
     /// A time literal `10ns`: 64 bits, unsigned, as many precision units of
     /// the scope's scale of time as the literal is (IEEE 1800-2017 §5.8).
     fn time_literal(&mut self, number: &ast::Number, ctx: Context) -> Evaluated {
@@ -441,11 +517,7 @@ impl Evaluator<'_> {
         let Ok(width) = checked_width(8 * text.len() as u32, "a string literal") else {
             return self.error(token.text_range(), "a string literal is too long");
         };
-        let value = if ctx.width.is_some() {
-            integral_leaf(Value::string_bits(&text), width, Sign::Unsigned, ctx)
-        } else {
-            Value::Str(text)
-        };
+        let value = integral_leaf(Value::string_bits(&text), width, Sign::Unsigned, ctx);
         Evaluated::new(
             DataType::Vector(VectorType::of_width(width, Sign::Unsigned)),
             Some(value),
@@ -798,4 +870,16 @@ fn integral_leaf(bits: Vec4, own_width: u32, own_sign: Sign, ctx: Context) -> Va
     let width = ctx.width.unwrap_or(own_width).max(own_width);
     let sign = ctx.sign.unwrap_or(own_sign);
     Value::Int(bits.resized(width, sign), sign)
+}
+
+/// The operands of an expression node: every child that is a node or a
+/// string literal. An operator's node holds its operands, its operator
+/// token and its punctuation; these are the operands alone.
+pub(crate) fn operands(node: &SyntaxNode) -> Vec<SyntaxElement> {
+    node.children_with_tokens()
+        .filter(|element| match element {
+            SyntaxElement::Node(node) => node.kind() != SyntaxKind::ATTRIBUTE,
+            SyntaxElement::Token(token) => token.kind() == SyntaxKind::STRING,
+        })
+        .collect()
 }

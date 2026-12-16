@@ -60,6 +60,12 @@ impl Resolver for Locals<'_> {
     fn time_scale(&self) -> TimeScale {
         self.parent.time_scale()
     }
+
+    /// The function's own name is a variable of the frame; a call of it is
+    /// still a call of the function.
+    fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
+        self.parent.function(path)
+    }
 }
 
 /// What running a statement ended in: the flow, or `Err` when a diagnostic
@@ -155,11 +161,28 @@ impl Evaluator<'_> {
         let ports: Vec<ast::TfPort> = function.ports().collect();
         let mut variables = BTreeMap::new();
         let mut initializers: Vec<(String, DataType, SyntaxNode)> = Vec::new();
+        // What the body declares, by name: a port with no type of its own
+        // has the type of its declaration in the body, as `input n;
+        // integer n;` makes `n` an integer (IEEE 1364-2005 §10.2.1).
+        let mut declared: BTreeMap<String, DataType> = BTreeMap::new();
+        for item in function.items() {
+            if let ast::Item::Var(decl) = ast::Item::from_node(item.clone()) {
+                let ty = self.type_in(decl.syntax()).unwrap_or_else(DataType::logic);
+                for name in decl.names() {
+                    if let Some(text) = name.name() {
+                        declared.insert(text.to_owned(), self.with_dimensions(&ty, &name));
+                    }
+                }
+            }
+        }
         for (index, port) in ports.iter().enumerate() {
             let Some(port_name) = port.name().map(str::to_owned) else {
                 continue;
             };
-            let port_type = self.type_in(port.syntax()).unwrap_or_else(DataType::logic);
+            let port_type = self
+                .type_in(port.syntax())
+                .or_else(|| declared.get(&port_name).cloned())
+                .unwrap_or_else(DataType::logic);
             if port_type == DataType::Error {
                 return None;
             }
@@ -214,12 +237,18 @@ impl Evaluator<'_> {
                         continue;
                     };
                     let item_type = self.with_dimensions(&ty, &declared);
+                    // A port declared again in the body, as `input n;
+                    // integer n;`, keeps the value of its argument.
+                    let start = match variables
+                        .get(&declared_name)
+                        .and_then(|binding| binding.value().cloned())
+                    {
+                        Some(value) => value.convert_to(&item_type),
+                        None => initial(&item_type).unwrap_or(Value::Real(f64::NAN)),
+                    };
                     variables.insert(
                         declared_name.clone(),
-                        Binding::constant(
-                            item_type.clone(),
-                            initial(&item_type).unwrap_or(Value::Real(f64::NAN)),
-                        ),
+                        Binding::constant(item_type.clone(), start),
                     );
                     if let Some(init) = declared.value() {
                         initializers.push((declared_name, item_type, init));

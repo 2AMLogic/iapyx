@@ -35,12 +35,16 @@ impl Evaluator<'_> {
             return self.error(node.text_range(), "the call names nothing");
         };
         if callee.is_system() {
-            return self.system_function(call, want);
+            let name = callee.name().unwrap_or_default().to_owned();
+            let args = self.arguments(call);
+            return self.system_function(&name, &args, node.text_range(), want);
         }
         let segments: Vec<String> = callee.segments().collect();
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();
+        if let Some(function) = self.scope.function(&names) {
+            return self.call_function(call, &function, want);
+        }
         match self.scope.lookup(&names) {
-            Some(Binding::Function(function)) => self.call_function(call, &function, want),
             Some(Binding::Value { ty, .. }) => self.error(
                 node.text_range(),
                 format!(
@@ -52,6 +56,7 @@ impl Evaluator<'_> {
                 node.text_range(),
                 format!("`{ty}` is a type: a cast is written `{ty}'(expression)`"),
             ),
+            Some(Binding::Function(_)) => unreachable!("a function is called above"),
             None => self.error(
                 node.text_range(),
                 format!(

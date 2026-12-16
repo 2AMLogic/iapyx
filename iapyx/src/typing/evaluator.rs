@@ -45,9 +45,12 @@ use crate::typing::value::Value;
 /// What an evaluation may spend before it stops and reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
-    /// How deeply an expression may nest. Each level is a recursive step,
-    /// so a deeper tree is refused rather than allowed to overflow the
-    /// stack.
+    /// How deeply an expression may nest. Each level is a recursive step
+    /// with a frame of its own, so a deeper expression is reported rather
+    /// than allowed to overflow the stack. The default is the parser's own
+    /// limit of nested expressions, 200; a long chain of operators builds a
+    /// tree as deep as it is long, past what that limit sees, and a driver
+    /// on a thread with a larger stack may raise this.
     pub max_depth: u32,
     /// The scale of time of a scope that declares none; a [`Resolver`] that
     /// names one is obeyed instead.
@@ -61,7 +64,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            max_depth: 512,
+            max_depth: 200,
             time_scale: TimeScale::DEFAULT,
             max_steps: 1_000_000,
             max_call_depth: 64,
@@ -73,6 +76,8 @@ impl Default for Options {
 #[derive(Debug, Default)]
 pub(crate) struct Spendings {
     pub(crate) depth: Cell<u32>,
+    /// Whether this evaluation reported the depth limit already.
+    pub(crate) depth_reported: Cell<bool>,
     pub(crate) steps: Cell<u64>,
     pub(crate) calls: Cell<u32>,
 }
