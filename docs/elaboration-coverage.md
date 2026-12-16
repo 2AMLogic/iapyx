@@ -44,9 +44,9 @@ table, or a named test does not exist.
 
 ## Where the references disagree
 
-Both pinned references ran every program of the differential test; the
-programs where they disagree with each other are recorded here with the
-clause that decides. Elaboration follows the standard and, where the
+The differential test checks agreement between both pinned references and
+iapyx. The cases where the references disagree are compared with Icarus
+Verilog in the test and recorded here. Elaboration follows the standard and, where the
 standard leaves room, Icarus Verilog 13.0.
 
 | Construct | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
@@ -56,6 +56,8 @@ standard leaves room, Icarus Verilog 13.0.
 | A `defparam` names an instance inside a loop generate block | accepts and applies it | rejects: `Unsupported: defparam with arrayed instance` | accepts and applies it | IEEE 1364-2005 §12.4.1 and §4.9: the block of an iteration is named, and a hierarchical name may name it |
 | An `x` or `z` digit in a case generate arm | accepts; the arm matches by case equality | rejects: `Use of x/? constant in generate case statement` | accepts; the arm matches by case equality | IEEE 1364-2005 §12.4.3: the arms compare with the case equality |
 | An implicit generate name collides with a declaration, e.g. `genblk1` | adds leading zeroes, e.g. `genblk01` | rejects: `Variable has same name as generate block` | adds leading zeroes | IEEE 1800 §27.6 specifies adding a zero to the front of the number until the name is unique |
+| An unsized based literal wider than 32 bits, `'h1_0000_0000` | evaluates to 4294967296 | evaluates to 0 | evaluates to 4294967296 | IEEE 1800 §5.7.1 sets 32 bits as a minimum |
+| A 9-bit parameter overridden with `8'd255 + 8'd1` by an instance or a defparam | keeps the carry, 256 | evaluates to 0 | keeps the carry, 256 | IEEE 1800 §6.20.2 and §11.8 describe typed parameters and expression sizing |
 | A generate condition with a one and an unknown bit, `2'b1x` | takes it as false | not measured | takes it as true | IEEE 1364-2005 §5.1.1: a vector with a one bit is true |
 | More positional overrides than parameters | accepts; the extra value is ignored | not measured | reports `too many parameter overrides` | IEEE 1364-2005 §12.2.2 gives one value to each parameter by position; an extra one names none |
 | A `defparam` names no instance | accepts; the defparam is ignored | not measured | reports `no instance named` | IEEE 1364-2005 §12.2.1: the defparam names a parameter of an instance |

@@ -160,24 +160,16 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
     (
         "packed parameter contexts and selects",
         concat!(
-            "module leaf #(parameter [8:0] P = 0, parameter [7:0] M = 0);\n",
-            "  initial $display(\"%m P=%0d M=%0d\", P, M);\n",
-            "endmodule\n",
             "module top;\n",
             "  localparam LIT = 8'hF;\n",
-            "  localparam WIDE = 'h1_0000_0000;\n",
             "  localparam [8:0] SUM = 8'd255 + 8'd1;\n",
             "  localparam [7:0] MASK = '1;\n",
             "  localparam C = 1 ? 4'd3 : 8'd4;\n",
             "  localparam [4:1] R = 4'b1000;\n",
             "  localparam [1:4] A = 4'b1010;\n",
             "  localparam [1:-2] N = 4'b0010;\n",
-            "  leaf #(.P(8'd255 + 8'd1), .M('1)) u();\n",
-            "  leaf v();\n",
-            "  defparam v.P = 8'd255 + 8'd1;\n",
-            "  defparam v.M = '1;\n",
-            "  initial $display(\"%m LIT=%0d WIDE=%0d SUM=%0d MASK=%0d C=%0d CBITS=%0d R=%0d A=%0d N=%0d\",\n",
-            "                   LIT, WIDE, SUM, MASK, C, $bits(C), R[4], A[1:3], N[-1]);\n",
+            "  initial $display(\"%m LIT=%0d SUM=%0d MASK=%0d C=%0d CBITS=%0d R=%0d A=%0d N=%0d\",\n",
+            "                   LIT, SUM, MASK, C, $bits(C), R[4], A[1:3], N[-1]);\n",
             "endmodule\n",
         ),
         Language::SystemVerilog,
@@ -203,8 +195,8 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
     ),
 ];
 
-/// Programs Icarus Verilog accepts and Verilator does not, with the reason
-/// recorded: elaboration follows Icarus Verilog and the standard.
+/// Programs where iapyx follows Icarus Verilog and Verilator rejects the
+/// program or prints different values.
 const ICARUS_ONLY: &[(&str, &str, &str)] = &[
     (
         "implicit generate names collide with declarations",
@@ -217,6 +209,23 @@ const ICARUS_ONLY: &[(&str, &str, &str)] = &[
             "endmodule\n",
         ),
         "Icarus Verilog adds leading zeroes to the implicit names (IEEE 1800 §27.6); Verilator reports `Variable has same name as generate block`",
+    ),
+    (
+        "wide unsized literal and packed parameter overrides",
+        concat!(
+            "module leaf #(parameter [8:0] P = 0, parameter [7:0] M = 0);\n",
+            "  initial $display(\"%m P=%0d M=%0d\", P, M);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  localparam WIDE = 'h1_0000_0000;\n",
+            "  leaf #(.P(8'd255 + 8'd1), .M('1)) u();\n",
+            "  leaf v();\n",
+            "  defparam v.P = 8'd255 + 8'd1;\n",
+            "  defparam v.M = '1;\n",
+            "  initial $display(\"%m WIDE=%0d\", WIDE);\n",
+            "endmodule\n",
+        ),
+        "Icarus Verilog keeps the wide literal and the carry in the 9-bit parameter overrides; Verilator prints zero in both cases",
     ),
     (
         "defparam over an instance override",
