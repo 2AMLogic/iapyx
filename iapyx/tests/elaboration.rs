@@ -1949,6 +1949,48 @@ fn an_attribute_instance_does_not_rename_the_declaration_it_precedes() {
 }
 
 #[test]
+fn an_attribute_instance_keeps_a_macromodule_a_macromodule() {
+    let text = concat!(
+        "{} {keyword} leaf;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf u();\n",
+        "endmodule\n",
+    );
+    let read = |language: Language, text: &str| {
+        let unit = SourceUnit::file("top.v", Arc::from(text));
+        elaborate(
+            vec![SourceFile::with_source(language.parse(text), unit)],
+            None,
+        )
+    };
+    let assert_leaf = |found: &Elaborated, kind: DefKind, context: &str| {
+        let design = &found.design;
+        let definition = design.def(design.instance(instance(found, "top.u")).def);
+        assert_eq!(
+            (definition.name.as_str(), definition.kind),
+            ("leaf", kind),
+            "{context}:\n{}",
+            found.render()
+        );
+    };
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        for (keyword, kind) in [
+            ("module", DefKind::Module),
+            ("macromodule", DefKind::Macromodule),
+        ] {
+            let context = format!("{keyword} in {language:?}");
+            let text = text.replace("{keyword}", keyword);
+            let attributed = read(language, &text.replace("{}", "(* keep *) "));
+            let bare = read(language, &text.replace("{}", ""));
+            assert_leaf(&attributed, kind, &context);
+            assert_leaf(&bare, kind, &context);
+            assert_eq!(lines(&attributed), lines(&bare), "{context}");
+        }
+    }
+}
+
+#[test]
 fn an_attributed_configuration_is_still_reported_where_it_stands() {
     let text = "(* keep *) config cfg;\n  design work.top;\nendconfig\nmodule top; endmodule\n";
     for language in [Language::Verilog2005, Language::SystemVerilog] {
