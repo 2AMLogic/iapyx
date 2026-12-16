@@ -131,13 +131,3 @@ impl Path {
         text
     }
 }
-
-/// Whether a `DATA_TYPE` names its type by one identifier, `bus` in
-/// `bus b ;`, without a package scope.
-pub(crate) fn single_name(node: &SyntaxNode) -> Option<SyntaxNode> {
-    let path = parse(node);
-    match path.segments.len() {
-        1 => path.segments.into_iter().next().map(|segment| segment.node),
-        _ => None,
-    }
-}

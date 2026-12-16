@@ -1629,19 +1629,22 @@ impl<'s> Parser<'s> {
     }
 
     /// The clauses of a `for` header that assign: `name = value {, ...}`
-    /// with any assignment operator, or `lvalue ++`.
+    /// with any assignment operator, or pre- and post-increment/decrement.
     pub(super) fn for_step(&mut self) {
         loop {
             let before = self.raw();
             let assign = self.start(BLOCKING_ASSIGN);
+            let prefix = self.eat(PLUS2) || self.eat(DASH2);
             self.lvalue();
-            if self.at_any(&[PLUS2, DASH2]) {
-                self.bump();
-            } else if self.kind() == EQ || is_compound_assignment(self.kind()) {
-                self.bump();
-                self.expr();
-            } else {
-                self.expect(EQ);
+            if !prefix {
+                if self.at_any(&[PLUS2, DASH2]) {
+                    self.bump();
+                } else if self.kind() == EQ || is_compound_assignment(self.kind()) {
+                    self.bump();
+                    self.expr();
+                } else {
+                    self.expect(EQ);
+                }
             }
             self.complete(assign);
             if !self.eat(COMMA) || self.raw() == before || self.at(RPAREN) {

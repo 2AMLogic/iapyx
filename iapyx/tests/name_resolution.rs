@@ -1048,3 +1048,252 @@ fn shared_labels_resolve_inside_each_conditional_branch() {
     }
     assert_eq!(symbols.len(), 3);
 }
+
+#[test]
+fn instance_arrays_and_interface_port_arrays_require_an_index() {
+    let design = resolve(concat!(
+        "module leaf; wire s; endmodule\n",
+        "interface bus; logic s; modport reader(input s); endinterface\n",
+        "module reader(bus.reader p[1:0]); initial $display(p.s, p[0].s); endmodule\n",
+        "module top; leaf u[1:0](); bus b[1:0](); reader r(b);\n",
+        "initial $display(u.s, u[0].s, b.s, b[0].s, r.p.s, r.p[0].s); endmodule",
+    ));
+    let diagnostics = rendered(&design);
+    assert_eq!(diagnostics.len(), 4, "{}", design.render());
+    for (path, selected, owner) in [
+        ("p.s", "p[0].s", "bus"),
+        ("u.s", "u[0].s", "leaf"),
+        ("b.s", "b[0].s", "bus"),
+        ("r.p.s", "r.p[0].s", "bus"),
+    ] {
+        assert!(diagnostics.iter().any(|message| {
+            message.contains("requires an index") && message.ends_with(&format!("({path})"))
+        }));
+        assert_eq!(reference(&design, path).target, None);
+        assert_eq!(
+            target(&design, selected),
+            Target::Symbol(design.symbols_of(body(&design, owner))["s"]),
+        );
+    }
+}
+
+#[test]
+fn dotted_package_paths_cannot_expose_private_imports() {
+    let design = resolve(concat!(
+        "package p; parameter V=1; endpackage\n",
+        "package q; import p::V; parameter W=2; endpackage\n",
+        "module top; initial $display(q.V, q::W); endmodule",
+    ));
+    one_error(&design, &["t.sv:3:", "`q` is a package", "q.V"]);
+    assert_eq!(reference(&design, "q.V").target, None);
+    assert_eq!(
+        target(&design, "q::W"),
+        Target::Symbol(design.symbols_of(body(&design, "q"))["W"]),
+    );
+}
+
+#[test]
+fn a_single_item_generate_loop_has_its_own_genvar_and_body_scope() {
+    let design = resolve(concat!(
+        "module leaf #(parameter V=0) (); endmodule\n",
+        "module top; for (genvar i=0; i<2; ++i) leaf #(.V(i)) u();\n",
+        "initial $display(i); endmodule",
+    ));
+    one_error(&design, &["t.sv:3:", "`i` is not declared"]);
+    let top = body(&design, "top");
+    let loop_scope = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.kind == ScopeKind::GenerateLoop && scope.parent == Some(top))
+        .unwrap();
+    let genvar = design.symbols_of(loop_scope)["i"];
+    assert_eq!(design.symbol(genvar).kind, SymbolKind::Genvar);
+    assert!(design.lookup(top, "u").is_none());
+    let (_, child) = top_and_child(&design);
+    assert_eq!(design.instance(child).scope, loop_scope);
+    let bindings: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "i" && reference.scope == loop_scope)
+        .map(|reference| reference.target)
+        .collect();
+    assert_eq!(bindings, vec![Some(Target::Symbol(genvar)); 4]);
+}
+
+#[test]
+fn qualified_types_and_alias_chains_keep_the_original_members() {
+    let design = resolve(concat!(
+        "package p; typedef struct packed {logic flag;} rec_t; ",
+        "typedef rec_t pkg_alias_t; endpackage\n",
+        "module top; typedef p::pkg_alias_t alias_t; typedef alias_t alias2_t; ",
+        "p::rec_t direct; alias2_t via_alias; ",
+        "wire a=direct.flag; wire b=via_alias.flag; endmodule",
+    ));
+    clean(&design);
+    let original = design.symbols_of(body(&design, "p"))["rec_t"];
+    let members = design.symbol(original).members.unwrap();
+    let field = design.symbols_of(members)["flag"];
+    assert_eq!(target(&design, "p::rec_t"), Target::Symbol(original));
+    assert_eq!(target(&design, "direct.flag"), Target::Member(field));
+    assert_eq!(target(&design, "via_alias.flag"), Target::Member(field));
+}
+
+#[test]
+fn modport_aliases_bind_in_the_modport_and_the_backing_expression_binds_in_the_interface() {
+    let design = resolve(concat!(
+        "interface bus; logic s, v; modport m(input .v(s)); modport n(input v); endinterface\n",
+        "module leaf(bus.m bus, bus.n other); initial $display(bus.v, other.v, bus.s); endmodule",
+    ));
+    one_error(&design, &["`s` is not declared in modport `m`", "bus.s"]);
+    let body = body(&design, "bus");
+    assert_eq!(
+        target(&design, "s"),
+        Target::Symbol(design.symbols_of(body)["s"])
+    );
+    assert_eq!(
+        target(&design, "other.v"),
+        Target::Symbol(design.symbols_of(body)["v"])
+    );
+    let Target::Symbol(alias) = target(&design, "bus.v") else {
+        panic!("expected a modport alias");
+    };
+    assert_eq!(design.symbol(alias).name, "v");
+    assert_eq!(design.symbol(alias).node.text(), ".v(s)");
+}
+
+#[test]
+fn an_interface_type_and_its_port_can_share_a_name() {
+    let design = resolve(concat!(
+        "interface bus; logic s; modport m(input s); endinterface\n",
+        "module leaf(bus.m bus); wire a=bus.s; endmodule\n",
+        "module plain(bus bus); wire a=bus.s; endmodule",
+    ));
+    clean(&design);
+    let signal = Target::Symbol(design.symbols_of(body(&design, "bus"))["s"]);
+    assert_eq!(
+        design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == "bus.s")
+            .map(|r| r.target)
+            .collect::<Vec<_>>(),
+        vec![Some(signal), Some(signal)],
+    );
+}
+
+#[test]
+fn package_enum_literals_are_importable_with_their_declaration_identity() {
+    let design = resolve(concat!(
+        "package p; typedef enum {IDLE, BUSY} state_t; endpackage\n",
+        "module top; import p::*; state_t s; initial s=IDLE; ",
+        "initial s=p::BUSY; endmodule",
+    ));
+    clean(&design);
+    let package = design.symbols_of(body(&design, "p"));
+    assert_eq!(target(&design, "IDLE"), Target::Symbol(package["IDLE"]));
+    assert_eq!(target(&design, "p::BUSY"), Target::Symbol(package["BUSY"]));
+}
+
+#[test]
+fn an_unknown_array_method_is_diagnosed_at_the_member() {
+    let design = resolve("module top; int a[2]; initial a.nonexistent(); endmodule");
+    one_error(
+        &design,
+        &[
+            "t.sv:1:33:",
+            "`a` is a variable and has no member `nonexistent`",
+        ],
+    );
+    assert_eq!(reference(&design, "a.nonexistent").target, None);
+}
+
+#[test]
+fn static_subprogram_locals_are_reachable_only_through_their_scopes() {
+    let design = resolve(concat!(
+        "module top; function int f(); int local_v; return local_v; endfunction\n",
+        "task static t(); int val; endtask\n",
+        "initial $display(f.local_v, top.t.val, local_v); endmodule",
+    ));
+    one_error(&design, &["t.sv:3:", "`local_v` is not declared"]);
+    for (path, name, local) in [("f.local_v", "f", "local_v"), ("top.t.val", "t", "val")] {
+        let subprogram = design
+            .scopes()
+            .iter()
+            .find(|scope| scope.name.as_deref() == Some(name))
+            .unwrap();
+        assert_eq!(
+            target(&design, path),
+            Target::Symbol(subprogram.symbols[local])
+        );
+    }
+}
+
+#[test]
+fn an_automatic_subprogram_local_cannot_be_reached_hierarchically() {
+    let design = resolve(concat!(
+        "module automatic top; function int f(); int local_v; return local_v; endfunction\n",
+        "initial $display(f.local_v); endmodule",
+    ));
+    one_error(&design, &["t.sv:2:", "automatic local", "f.local_v"]);
+    assert_eq!(reference(&design, "f.local_v").target, None);
+}
+
+#[test]
+fn a_subprogram_local_can_override_the_default_lifetime() {
+    let design = resolve(concat!(
+        "module top; function automatic int f(); static int kept; return kept; endfunction\n",
+        "task static t(); automatic int temporary; endtask\n",
+        "initial $display(f.kept, t.temporary); endmodule",
+    ));
+    one_error(&design, &["t.sv:3:", "automatic local", "t.temporary"]);
+    assert!(matches!(target(&design, "f.kept"), Target::Symbol(_)));
+    assert_eq!(reference(&design, "t.temporary").target, None);
+}
+
+#[test]
+fn a_non_ansi_output_can_have_a_separate_net_or_variable_declaration() {
+    for declaration in ["output y; wire y;", "reg y; output y;"] {
+        let source = format!("module top(y); {declaration} endmodule");
+        let design = Design::resolve(vec![SourceFile::verilog2005("legacy.v", &source)]);
+        clean(&design);
+        let port = design.symbols_of(body(&design, "top"))["y"];
+        assert!(matches!(design.symbol(port).kind, SymbolKind::Port { .. }));
+        assert_eq!(target(&design, "y"), Target::Symbol(port));
+    }
+
+    let design = resolve("module top(y); output y; wire y; wire y; endmodule");
+    one_error(&design, &["`y` is already declared in this scope"]);
+    let design = resolve("module top(output y); wire y; endmodule");
+    one_error(&design, &["`y` is already declared in this scope"]);
+}
+
+#[test]
+fn an_implicit_net_in_a_continuous_assignment_reports_the_limitation_at_the_lvalue() {
+    let source = concat!(
+        "`default_nettype wire\n",
+        "module top(output y);\n",
+        "assign x=1'b0;\n",
+        "assign y=x;\n",
+        "endmodule",
+    );
+    let design = Design::resolve(vec![SourceFile::verilog2005("legacy.v", source)]);
+    let diagnostics = rendered(&design);
+    assert_eq!(diagnostics.len(), 2, "{}", design.render());
+    assert!(diagnostics[0].starts_with("legacy.v:3:8: error:"));
+    assert!(diagnostics[0].contains("implicit nets in continuous assignments"));
+    assert!(diagnostics[1].starts_with("legacy.v:4:10: error:"));
+    assert_eq!(reference(&design, "x").target, None);
+}
+
+#[test]
+fn an_enum_range_reports_that_it_requires_constant_evaluation() {
+    let design = resolve("module top; typedef enum { BUSY[3] } state_t; endmodule");
+    one_error(
+        &design,
+        &[
+            "t.sv:1:",
+            "range of enum literal `BUSY` requires constant evaluation",
+        ],
+    );
+    assert!(design.lookup(body(&design, "top"), "BUSY").is_none());
+}

@@ -244,6 +244,7 @@ impl Builder {
                 self.resolve_types(scope);
                 self.resolve_base(scope);
             }
+            self.resolve_type_members();
             for scope in scopes {
                 self.resolve_names(scope);
             }
@@ -253,6 +254,7 @@ impl Builder {
             self.resolve_imports(scope);
             self.resolve_types(scope);
         }
+        self.resolve_type_members();
         self.resolve_targets();
         self.check_recursion();
         self.build_instances();
@@ -501,7 +503,32 @@ impl Builder {
                     }
                 }
             } else {
-                self.lookup(scope, &name)
+                let interface = self.definitions.get(&name).copied().filter(|&symbol| {
+                    matches!(self.symbols[symbol].kind, SymbolKind::Element(element)
+                        if self.elements[element].kind == ElementKind::Interface)
+                });
+                let lexical = self.lookup(scope, &name);
+                let data_type =
+                    lexical
+                        .as_ref()
+                        .is_ok_and(|&symbol| match self.symbols[symbol].kind {
+                            SymbolKind::Typedef { .. } => true,
+                            SymbolKind::Element(element) => {
+                                self.elements[element].kind == ElementKind::Class
+                            }
+                            _ => false,
+                        });
+                match interface {
+                    Some(symbol)
+                        if is_port
+                            || (pending.interface_candidate
+                                && !data_type
+                                && !matches!(lexical, Err(Miss::Ambiguous(_)))) =>
+                    {
+                        Ok(symbol)
+                    }
+                    _ => lexical,
+                }
             };
             match binding {
                 Ok(symbol) => {
@@ -554,18 +581,13 @@ impl Builder {
                         SymbolKind::Element(element)
                             if self.elements[element].kind == ElementKind::Class =>
                         {
-                            let members = self.symbols[symbol].members;
                             for &declared in &pending.symbols {
-                                if self.symbols[declared].kind.is_value() {
-                                    self.symbols[declared].members = members;
-                                }
+                                self.type_bindings.insert(declared, symbol);
                             }
                         }
-                        SymbolKind::Typedef { members } => {
+                        SymbolKind::Typedef { .. } => {
                             for &declared in &pending.symbols {
-                                if self.symbols[declared].kind.is_value() {
-                                    self.symbols[declared].members = members;
-                                }
+                                self.type_bindings.insert(declared, symbol);
                             }
                             if is_port {
                                 self.error(
@@ -613,6 +635,41 @@ impl Builder {
                 target: target.map(Target::Symbol),
                 instance: None,
             });
+        }
+    }
+
+    /// Follow named types once their declarations in this group are bound.
+    /// Every alias and value in a chain uses the original member scope.
+    fn resolve_type_members(&mut self) {
+        while let Some((first, mut target)) = self.type_bindings.pop_first() {
+            let mut declarations = vec![first];
+            while let Some(next) = self.type_bindings.remove(&target) {
+                declarations.push(target);
+                target = next;
+            }
+            if declarations.contains(&target) {
+                let declaration = &self.symbols[target];
+                self.error(
+                    declaration.file,
+                    declaration.node.text_range(),
+                    format!("cyclic type alias `{}`", declaration.name),
+                );
+                continue;
+            }
+            let members = self.symbols[target].members;
+            for symbol in declarations {
+                let declaration = &mut self.symbols[symbol];
+                match &mut declaration.kind {
+                    SymbolKind::Typedef {
+                        members: alias_members,
+                    } => {
+                        *alias_members = members;
+                        declaration.members = members;
+                    }
+                    kind if kind.is_value() => declaration.members = members,
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -912,9 +969,11 @@ impl Builder {
                     }
                 }
                 GENERATE_FOR => {
-                    let inner = self.loop_scope(&child).unwrap_or(scope);
-                    self.walk(inner, file, &child);
+                    if let Some(inner) = self.loop_scope(&child) {
+                        self.walk(inner, file, &child);
+                    }
                 }
+                NET_ASSIGN => self.walk_net_assignment(scope, file, &child),
                 BIND_DECL => self.error(
                     file,
                     child.text_range(),
@@ -929,6 +988,41 @@ impl Builder {
                 IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
                 _ => self.walk(scope, file, &child),
             }
+        }
+    }
+
+    fn walk_net_assignment(&mut self, scope: ScopeId, file: FileId, assignment: &SyntaxNode) {
+        for child in assignment.children() {
+            let Some(node) = child
+                .child_node(PATH_EXPR)
+                .filter(|_| child.kind() == LVALUE)
+            else {
+                self.walk(scope, file, &child);
+                continue;
+            };
+            let parsed = path::parse(&node);
+            let missing_net = matches!(parsed.segments.as_slice(), [name]
+                if !name.system && name.keyword.is_none() && name.selects.is_empty()
+                    && self.lookup(scope, &name.text) == Err(Miss::NotFound));
+            if !missing_net {
+                self.walk(scope, file, &child);
+                continue;
+            }
+            self.error(
+                file,
+                node.text_range(),
+                format!(
+                    "`{}` is not declared; implicit nets in continuous assignments are not resolved yet",
+                    parsed.text()
+                ),
+            );
+            self.references.push(Reference {
+                node,
+                scope,
+                file,
+                target: None,
+                instance: None,
+            });
         }
     }
 
@@ -1020,24 +1114,10 @@ impl Builder {
             };
             let segment = &parsed.segments[index];
             let previous = &parsed.segments[index - 1];
-            if previous.selects.is_empty()
-                && matches!(&current, Cursor::Scope(scope, _) if self.scopes[*scope].kind == ScopeKind::GenerateLoop)
-            {
-                self.error(
-                    file,
-                    previous.node.text_range(),
-                    format!(
-                        "loop generate block `{}` requires an index ({text})",
-                        previous.text
-                    ),
-                );
+            if let Some(problem) = self.indexed(&current, previous, &text) {
+                let node = previous.selects.first().unwrap_or(&previous.node);
+                self.error(file, node.text_range(), problem);
                 return (None, last_instance);
-            }
-            if !previous.selects.is_empty() {
-                if let Some(problem) = self.indexed(&current, previous, &text) {
-                    self.error(file, previous.selects[0].text_range(), problem);
-                    return (None, last_instance);
-                }
             }
             if let Cursor::Instance(id) = current {
                 last_instance = Some(id);
@@ -1074,9 +1154,24 @@ impl Builder {
             .position(|instance| instance.element == Some(element))
     }
 
-    /// The message for indexing what cannot be indexed; `None` when the
-    /// index is a select of a value or of an array.
+    /// The diagnostic for an invalid or missing index before descending.
     fn indexed(&self, cursor: &Cursor, previous: &Segment, text: &str) -> Option<String> {
+        if previous.selects.is_empty() {
+            let kind = match cursor {
+                Cursor::Instance(id) if self.instances[*id].array => "instance array",
+                Cursor::Scope(scope, _) if self.scopes[*scope].kind == ScopeKind::GenerateLoop => {
+                    "loop generate block"
+                }
+                Cursor::Interface { port, .. } if self.symbols[*port].array => {
+                    "interface port array"
+                }
+                _ => return None,
+            };
+            return Some(format!(
+                "{kind} `{}` requires an index ({text})",
+                previous.text
+            ));
+        }
         match cursor {
             Cursor::Instance(id) => {
                 let instance = &self.instances[*id];
@@ -1329,7 +1424,14 @@ impl Builder {
                 }
             }
             Cursor::Symbol(symbol) => {
-                match self.symbols[symbol].members {
+                let declaration = &self.symbols[symbol];
+                let members = declaration.members.filter(|&scope| {
+                    !matches!(
+                        self.scopes[scope].kind,
+                        ScopeKind::Function | ScopeKind::Task
+                    )
+                });
+                match members {
                     Some(members) => match self.scopes[members].symbols.get(&segment.text) {
                         Some(&member) => Some(Cursor::Member(member)),
                         None => {
@@ -1472,6 +1574,17 @@ impl Builder {
                 };
                 let interface_name = self.elements[interface].name.clone();
                 let body = self.elements[interface].scope;
+                let declaration = match &modport {
+                    // An unknown modport was diagnosed at its declaration.
+                    Some(name) => Some(self.elements[interface].modports.get(name)?),
+                    None => None,
+                };
+                if let Some(&alias) = declaration
+                    .and_then(|declaration| declaration.aliases)
+                    .and_then(|scope| self.scopes[scope].symbols.get(&segment.text))
+                {
+                    return Some(Cursor::Symbol(alias));
+                }
                 let Some(&symbol) = self.scopes[body].symbols.get(&segment.text) else {
                     self.error(
                         file,
@@ -1483,9 +1596,7 @@ impl Builder {
                     );
                     return None;
                 };
-                if let Some(modport) = &modport {
-                    // An unknown modport was diagnosed at its declaration.
-                    let declaration = self.elements[interface].modports.get(modport)?;
+                if let (Some(modport), Some(declaration)) = (&modport, declaration) {
                     let name = segment.text.as_str();
                     let reachable = match self.symbols[symbol].kind {
                         SymbolKind::Net | SymbolKind::Var | SymbolKind::Port { .. } => {
@@ -1527,6 +1638,41 @@ impl Builder {
                 self.error(file, segment.node.text_range(), format!("selecting the active generate block `{label}` requires elaboration ({text})"));
                 None
             }
+            Cursor::Symbol(symbol) | Cursor::Member(symbol)
+                if matches!(
+                    self.symbols[symbol].kind,
+                    SymbolKind::Function | SymbolKind::Task
+                ) =>
+            {
+                let declaration = &self.symbols[symbol];
+                if let Some(scope) = declaration.members {
+                    let inner = &self.scopes[scope];
+                    if let Some(&member) = inner.symbols.get(&segment.text) {
+                        let automatic = self
+                            .variable_lifetimes
+                            .get(&member)
+                            .copied()
+                            .unwrap_or_else(|| self.automatic_subprogram(scope));
+                        if !automatic {
+                            return self.cursor_of(member, None);
+                        }
+                        self.error(file, segment.node.text_range(), format!(
+                            "automatic local `{}` in {} `{}` cannot be reached hierarchically ({text})",
+                            segment.text,
+                            inner.kind.as_str(),
+                            declaration.name,
+                        ));
+                        return None;
+                    }
+                }
+                let owner = &declaration.name;
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!("`{}` is not declared in `{owner}` ({text})", segment.text),
+                );
+                None
+            }
             Cursor::Symbol(symbol) | Cursor::Member(symbol) => {
                 self.member_of_value(symbol, segment, file, text, is_call)
             }
@@ -1559,7 +1705,6 @@ impl Builder {
             None if is_call && BUILTIN_METHODS.contains(&segment.text.as_str()) => {
                 Some(Cursor::Builtin)
             }
-            None if is_call && self.symbols[symbol].array => Some(Cursor::Builtin),
             None => {
                 self.error(
                     file,
@@ -1572,6 +1717,28 @@ impl Builder {
                 None
             }
         }
+    }
+
+    fn automatic_subprogram(&self, scope: ScopeId) -> bool {
+        for id in std::iter::successors(Some(scope), |&id| self.scopes[id].parent) {
+            let current = &self.scopes[id];
+            if current.kind == ScopeKind::Class {
+                return true;
+            }
+            let Some(node) = &current.node else {
+                continue;
+            };
+            let header = node
+                .child_node(MODULE_HEADER)
+                .unwrap_or_else(|| node.clone());
+            if let Some(lifetime) = header
+                .children_with_tokens()
+                .find(|item| item.kind().is_lifetime())
+            {
+                return lifetime.kind() == KW_automatic;
+            }
+        }
+        false
     }
 
     /// Where a symbol lets a hierarchical name go.
@@ -1595,6 +1762,9 @@ impl Builder {
                 .members
                 .map(|scope| Cursor::Scope(scope, instance)),
             SymbolKind::Element(element) => {
+                if self.elements[*element].kind == ElementKind::Package {
+                    return Some(Cursor::Package(*element));
+                }
                 if self.elements[*element].kind.is_instantiated() {
                     return None;
                 }

@@ -65,6 +65,10 @@ pub(crate) struct Builder {
     pub(super) definitions: BTreeMap<String, SymbolId>,
     pub(super) targets: Vec<PendingTarget>,
     pub(super) types: Vec<Vec<PendingType>>,
+    pub(super) type_bindings: BTreeMap<SymbolId, SymbolId>,
+    pub(super) variable_lifetimes: BTreeMap<SymbolId, bool>,
+    /// Non-ANSI ports whose net or variable declaration may appear separately.
+    split_ports: BTreeSet<SymbolId>,
     /// The type names the third pass has read, so that the walk of names
     /// does not read them again.
     pub(super) typed: Vec<SyntaxNode>,
@@ -92,6 +96,9 @@ impl Builder {
             definitions: BTreeMap::new(),
             targets: Vec::new(),
             types: Vec::new(),
+            type_bindings: BTreeMap::new(),
+            variable_lifetimes: BTreeMap::new(),
+            split_ports: BTreeSet::new(),
             typed: Vec::new(),
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
@@ -212,6 +219,11 @@ impl Builder {
         };
         if let Some(&first) = names.get(name) {
             let first_kind = self.symbols[first].kind.clone();
+            if let SymbolKind::Port { direction } = first_kind {
+                if split_port_type(direction, &kind) && self.split_ports.remove(&first) {
+                    return Some(first);
+                }
+            }
             let both_imports = matches!(
                 (&first_kind, &kind),
                 (SymbolKind::Imported { .. }, SymbolKind::Imported { .. })
@@ -410,7 +422,7 @@ impl Builder {
                 }) {
                     items.extend(port.names());
                 }
-                self.declare_port(scope, file, &header, direction, items);
+                self.declare_port(scope, file, &header, direction, items, false);
             }
         }
     }
@@ -436,6 +448,7 @@ impl Builder {
         port: &ast::PortDecl,
         direction: Direction,
         items: Vec<ast::DeclItem>,
+        body_declaration: bool,
     ) {
         let node = port.syntax();
         let generic = node.first_token().is_some_and(|t| t.kind() == KW_interface);
@@ -464,20 +477,42 @@ impl Builder {
         } else {
             SymbolKind::Port { direction }
         };
+        let split = body_declaration
+            && port.direction().is_some()
+            && port.net_type().is_none()
+            && !port.is_var()
+            && named.is_none()
+            && data_type.is_none();
         let mut symbols = Vec::new();
+        let mut members = None;
         for item in items {
-            let Some(symbol) = self.declare(
-                scope,
-                item.name().unwrap_or_default(),
-                kind.clone(),
-                item.syntax().clone(),
-                file,
-            ) else {
-                continue;
+            let name = item.name().unwrap_or_default();
+            let bare_name = name.strip_prefix('\\').unwrap_or(name);
+            let prior = self.scopes[scope]
+                .symbols
+                .get(bare_name)
+                .copied()
+                .filter(|&symbol| split && split_port_type(direction, &self.symbols[symbol].kind));
+            let symbol = if let Some(symbol) = prior {
+                let declaration = &mut self.symbols[symbol];
+                declaration.kind = kind.clone();
+                declaration.node = item.syntax().clone();
+                symbol
+            } else {
+                let Some(symbol) =
+                    self.declare(scope, name, kind.clone(), item.syntax().clone(), file)
+                else {
+                    continue;
+                };
+                if split {
+                    self.split_ports.insert(symbol);
+                }
+                symbol
             };
-            self.symbols[symbol].array = item.dimensions().next().is_some();
+            self.symbols[symbol].array |= item.dimensions().next().is_some();
             if let Some(ty) = &data_type {
-                self.symbols[symbol].members = self.inline_members(scope, file, symbol, ty);
+                self.symbols[symbol].members =
+                    *members.get_or_insert_with(|| self.inline_members(scope, file, symbol, ty));
             }
             symbols.push(symbol);
         }
@@ -514,11 +549,29 @@ impl Builder {
             return Some(self.member_scope(ScopeKind::Struct, scope, file, owner, names));
         }
         if let Some(enumeration) = data_type.enum_decl() {
-            let names = enumeration
-                .names()
-                .filter_map(|name| name.name().map(str::to_owned))
-                .collect::<Vec<_>>();
-            return Some(self.member_scope(ScopeKind::Enum, scope, file, owner, names));
+            let members = self.new_scope(ScopeKind::Enum, None, Some(scope), None, file);
+            self.scopes[members].owner = Some(owner);
+            for literal in enumeration.names() {
+                if let Some(name) = literal.name() {
+                    if let Some(range) = literal.range() {
+                        self.error(
+                            file,
+                            range.text_range(),
+                            format!("expanding the range of enum literal `{name}` requires constant evaluation"),
+                        );
+                        continue;
+                    }
+                    let node = literal.syntax().clone();
+                    if let Some(symbol) =
+                        self.declare(scope, name, SymbolKind::EnumLiteral, node, file)
+                    {
+                        self.scopes[members]
+                            .symbols
+                            .insert(self.symbols[symbol].name.clone(), symbol);
+                    }
+                }
+            }
+            return Some(members);
         }
         None
     }
@@ -555,7 +608,7 @@ impl Builder {
                     .direction()
                     .and_then(Direction::parse)
                     .unwrap_or(Direction::Inout);
-                self.declare_port(scope, file, &port, direction, port.names());
+                self.declare_port(scope, file, &port, direction, port.names(), true);
             }
             Item::Param(param) => {
                 let local = param.keyword() == Some("localparam");
@@ -569,7 +622,7 @@ impl Builder {
                     if let Some(symbol) =
                         self.declare(scope, name, SymbolKind::Net, item.syntax().clone(), file)
                     {
-                        self.symbols[symbol].array = item.dimensions().next().is_some();
+                        self.symbols[symbol].array |= item.dimensions().next().is_some();
                     }
                 }
             }
@@ -758,8 +811,10 @@ impl Builder {
         let named = data_type
             .as_ref()
             .and_then(|data_type| data_type.type_name())
-            .and_then(|path| path::single_name(path.syntax()));
+            .map(|path| path.syntax().clone());
+        let automatic = var.lifetime().map(|lifetime| lifetime == "automatic");
         let mut symbols = Vec::new();
+        let mut members = None;
         for item in var.names() {
             let name = item.name().unwrap_or_default();
             let Some(symbol) =
@@ -767,11 +822,14 @@ impl Builder {
             else {
                 continue;
             };
-            self.symbols[symbol].array = item.dimensions().next().is_some();
+            self.symbols[symbol].array |= item.dimensions().next().is_some();
+            if let Some(automatic) = automatic {
+                self.variable_lifetimes.insert(symbol, automatic);
+            }
             if named.is_none() {
                 if let Some(data_type) = &data_type {
-                    self.symbols[symbol].members =
-                        self.inline_members(scope, file, symbol, data_type);
+                    self.symbols[symbol].members = *members
+                        .get_or_insert_with(|| self.inline_members(scope, file, symbol, data_type));
                 }
             }
             symbols.push(symbol);
@@ -801,7 +859,13 @@ impl Builder {
         let Some(data_type) = typedef.data_type() else {
             return;
         };
-        if let Some(members) = self.inline_members(scope, file, symbol, &data_type) {
+        if let Some(named) = data_type.type_name() {
+            self.types[scope].push(PendingType {
+                node: named.syntax().clone(),
+                symbols: vec![symbol],
+                interface_candidate: false,
+            });
+        } else if let Some(members) = self.inline_members(scope, file, symbol, &data_type) {
             self.symbols[symbol].members = Some(members);
             self.symbols[symbol].kind = SymbolKind::Typedef {
                 members: Some(members),
@@ -850,6 +914,16 @@ impl Builder {
         let mut ports = BTreeMap::new();
         let mut subprograms = BTreeSet::new();
         let mut clocking = BTreeSet::new();
+        let Some(owner) = self.declare(
+            scope,
+            &name,
+            SymbolKind::Modport,
+            item.syntax().clone(),
+            file,
+        ) else {
+            return;
+        };
+        let mut aliases = None;
         for port in item.ports() {
             if port.is_import() || port.is_export() {
                 if let Some(name) = port.name() {
@@ -862,23 +936,39 @@ impl Builder {
             } else if let Some(direction) = port.direction().and_then(Direction::parse) {
                 for declared in port.names() {
                     if let Some(name) = declared.name() {
+                        let name = name.strip_prefix('\\').unwrap_or(name);
                         ports.insert(name.to_owned(), direction);
+                        let node = declared.syntax();
+                        if node.first_token().is_some_and(|token| token.kind() == DOT) {
+                            let alias_scope = *aliases.get_or_insert_with(|| {
+                                let scope = self.new_scope(
+                                    ScopeKind::Modport,
+                                    Some(self.symbols[owner].name.clone()),
+                                    Some(scope),
+                                    None,
+                                    file,
+                                );
+                                self.scopes[scope].owner = Some(owner);
+                                scope
+                            });
+                            self.declare(
+                                alias_scope,
+                                name,
+                                SymbolKind::ModportAlias,
+                                node.clone(),
+                                file,
+                            );
+                        }
                     }
                 }
             }
         }
-        self.declare(
-            scope,
-            &name,
-            SymbolKind::Modport,
-            item.syntax().clone(),
-            file,
-        );
         self.elements[element].modports.insert(
             name,
             Modport {
                 node: item.syntax().clone(),
                 ports,
+                aliases,
                 subprograms,
                 clocking,
             },
@@ -909,6 +999,9 @@ impl Builder {
         };
         let inner = self.new_scope(kind, Some(name), Some(scope), Some(node.clone()), file);
         self.scopes[inner].owner = Some(symbol);
+        if matches!(kind, ScopeKind::Function | ScopeKind::Task) {
+            self.symbols[symbol].members = Some(inner);
+        }
         for port in node.descendants().filter(|node| node.kind() == TF_PORT) {
             if let Some(name) = TfPort::from_syntax(port.clone()).name() {
                 let name = name.to_owned();
@@ -990,20 +1083,17 @@ impl Builder {
                 let Some(body) = generate.body() else {
                     return;
                 };
-                if body.kind() != GENERATE_BLOCK {
-                    if let Some(item) = GenerateItem::cast(body) {
-                        self.declare_generate_item(scope, file, &item);
-                    }
-                    return;
-                }
-
-                let block = GenerateBlock::from_syntax(body.clone());
-                let name = block.name().map(str::to_owned);
+                let block = GenerateBlock::cast(body.clone());
+                let name = block
+                    .as_ref()
+                    .and_then(|block| block.name())
+                    .map(str::to_owned);
+                let scope_node = if block.is_some() { &body } else { node };
                 let inner = self.new_scope(
                     ScopeKind::GenerateLoop,
                     name.clone(),
                     Some(scope),
-                    Some(body.clone()),
+                    Some(scope_node.clone()),
                     file,
                 );
                 if let Some(name) = &name {
@@ -1030,7 +1120,11 @@ impl Builder {
                         }
                     }
                 }
-                for item in block.items().collect::<Vec<_>>() {
+                if let Some(block) = block {
+                    for item in block.items() {
+                        self.declare_generate_item(inner, file, &item);
+                    }
+                } else if let Some(item) = GenerateItem::cast(body) {
                     self.declare_generate_item(inner, file, &item);
                 }
             }
@@ -1242,6 +1336,11 @@ impl Builder {
     pub(super) fn element_of(&self, scope: ScopeId) -> Option<ElementId> {
         element_of(self, scope)
     }
+}
+
+fn split_port_type(direction: Direction, kind: &SymbolKind) -> bool {
+    matches!(kind, SymbolKind::Net)
+        || (direction == Direction::Output && matches!(kind, SymbolKind::Var))
 }
 
 /// The element a scope is the body of, or is written in.

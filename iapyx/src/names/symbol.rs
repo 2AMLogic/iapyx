@@ -70,6 +70,8 @@ pub struct Modport {
     pub node: SyntaxNode,
     /// Each net or variable by name, with the direction the modport gives it.
     pub ports: BTreeMap<String, Direction>,
+    /// Scope of the explicit aliases declared by this modport.
+    pub aliases: Option<ScopeId>,
     /// Each task or function the modport imports or exports.
     pub subprograms: BTreeSet<String>,
     /// Each clocking block the modport names.
@@ -132,13 +134,15 @@ pub enum ScopeKind {
     Block,
     /// A named or unnamed `begin ... end` of a conditional or case generate.
     GenerateBlock,
-    /// The `begin ... end` of a loop generate; each iteration is a scope of
-    /// its own, named `block[index]` (IEEE 1800 clause 27).
+    /// The body of a loop generate; each iteration is a scope of its own
+    /// (IEEE 1800 clause 27).
     GenerateLoop,
     /// The members of a struct or a union.
     Struct,
     /// The names of an enum.
     Enum,
+    /// The aliases declared by a modport.
+    Modport,
 }
 
 impl ScopeKind {
@@ -157,6 +161,7 @@ impl ScopeKind {
             Self::GenerateLoop => "loop generate block",
             Self::Struct => "struct",
             Self::Enum => "enum",
+            Self::Modport => "modport",
         }
     }
 }
@@ -241,6 +246,7 @@ pub enum SymbolKind {
     Specparam,
     Event,
     Genvar,
+    EnumLiteral,
     /// A typedef; `members` is the scope of its struct, union or enum
     /// members.
     Typedef {
@@ -267,6 +273,7 @@ pub enum SymbolKind {
     /// Mutually exclusive generate blocks that declare the same label.
     ConditionalScope(Vec<ScopeId>),
     Modport,
+    ModportAlias,
     Clocking,
     /// The label of a statement.
     Label,
@@ -309,6 +316,7 @@ impl SymbolKind {
             Self::Specparam => "a specparam",
             Self::Event => "an event",
             Self::Genvar => "a genvar",
+            Self::EnumLiteral => "an enum literal",
             Self::Typedef { .. } => "a type",
             Self::Function => "a function",
             Self::Task => "a task",
@@ -317,6 +325,7 @@ impl SymbolKind {
             Self::InterfacePort { .. } => "an interface port",
             Self::Scope | Self::ConditionalScope(_) => "a named block",
             Self::Modport => "a modport",
+            Self::ModportAlias => "a modport alias",
             Self::Clocking => "a clocking block",
             Self::Label => "a statement label",
             Self::Let => "a let declaration",
@@ -341,8 +350,7 @@ pub struct Symbol {
     pub file: FileId,
     /// The declaration of the name.
     pub node: SyntaxNode,
-    /// The scope of the declared type's members, when the type has any: a
-    /// typedef of a struct, a union, an enum or a class.
+    /// The scope of the declared type's members or of a subprogram's locals.
     pub members: Option<ScopeId>,
     /// Whether the name is declared as an unpacked array.
     pub array: bool,
