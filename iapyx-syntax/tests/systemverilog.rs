@@ -4241,6 +4241,106 @@ fn type_arguments_and_parameterized_scopes() {
 }
 
 #[test]
+fn parameter_arguments_can_be_specialized_class_types() {
+    let parsed = ok(concat!(
+        "class C #(type T = int); endclass\n",
+        "class D #(type T = int); localparam int N = 2; endclass\n",
+        "package pk; class E #(type T = int); endclass endpackage\n",
+        "module m;\n",
+        "  C #(D#(int)) a;\n",
+        "  C #(pk::E#(bit)) b;\n",
+        "  C #(.T(pk::E#(bit))) c;\n",
+        "  C #(pk::E) d;\n",
+        "  other #(D#(int)::N + 1) u();\n",
+        "endmodule\n",
+    ));
+    let items = items(&parsed);
+    for (item, path, parameters) in [
+        (&items[0], "D", "#(int)"),
+        (&items[1], "pk::E", "#(bit)"),
+        (&items[2], "pk::E", "#(bit)"),
+    ] {
+        let Item::Var(decl) = item else {
+            panic!("expected a variable declaration");
+        };
+        let outer = decl.data_type().unwrap().class_type().unwrap();
+        let argument = outer.parameters().unwrap().descendant(DATA_TYPE).unwrap();
+        let inner = ast::DataType::cast(argument).unwrap().class_type().unwrap();
+        assert_eq!(inner.path().unwrap().text(), path);
+        assert_eq!(inner.parameters().unwrap().text(), parameters);
+    }
+    let Item::Var(plain) = &items[3] else {
+        panic!("expected a variable declaration");
+    };
+    let plain = plain.data_type().unwrap().class_type().unwrap();
+    let params = plain.parameters().unwrap();
+    assert_eq!(params.descendant(PATH_EXPR).unwrap().text(), "pk::E");
+    let expression = node(&parsed, BINARY_EXPR);
+    assert_eq!(expression.text(), "D#(int)::N + 1");
+}
+
+#[test]
+fn coverpoints_keep_the_type_separate_from_the_label() {
+    let parsed = ok(concat!(
+        "package pk; typedef logic [7:0] sample_t; endpackage\n",
+        "module m(input int a);\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a;\n",
+        "    int pb: coverpoint a;\n",
+        "    pk::sample_t pc: coverpoint a;\n",
+        "    signed [7:0] pd: coverpoint a;\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    let group = ast::CovergroupDecl::cast(node(&parsed, COVERGROUP_DECL)).unwrap();
+    let points: Vec<_> = group.coverpoints().collect();
+    assert_eq!(points.len(), 4);
+    for (point, (label, ty)) in points.iter().zip([
+        ("pa", None),
+        ("pb", Some("int")),
+        ("pc", Some("pk::sample_t")),
+        ("pd", Some("signed [7:0]")),
+    ]) {
+        assert_eq!(point.label(), Some(label));
+        let data_type = point.data_type();
+        assert_eq!(data_type.as_ref().map(AstNode::text), ty);
+        assert_eq!(point.expression().unwrap().text(), "a");
+    }
+}
+
+#[test]
+fn a_cross_bin_filter_follows_the_intersect_range_list() {
+    let source = |selection: &str| {
+        format!(
+            "module m(input int a, b); covergroup cg; ca: coverpoint a; cb: coverpoint b; \
+             cross ca, cb {{ bins sel = {selection}; }} endgroup endmodule"
+        )
+    };
+    for selection in [
+        "binsof(ca) with (ca < 2)",
+        "binsof(ca) intersect {1} with (ca < 2)",
+        "binsof(ca) intersect {1} with (ca < 2) matches 1",
+        "binsof(ca) intersect {1} && binsof(cb) with (ca < 2)",
+    ] {
+        let parsed = ok(&source(selection));
+        let group = ast::CovergroupDecl::cast(node(&parsed, COVERGROUP_DECL)).unwrap();
+        let cross = group.crosses().next().unwrap();
+        let bin = cross.bins().next().unwrap();
+        assert_eq!(bin.name(), Some("sel"));
+        let expression = bin.syntax().child_node(EXPR).unwrap();
+        assert_eq!(expression.text(), selection);
+        assert_eq!(expression.descendant(BINARY_EXPR).unwrap().text(), "ca < 2");
+    }
+    let inverted = source("binsof(ca) with (ca < 2) intersect {1}");
+    let parsed = parse_systemverilog(&inverted);
+    assert_eq!(parsed.syntax().text(), inverted);
+    assert_eq!(
+        parsed.diagnostics()[0].message,
+        "expected `;`, found `intersect`"
+    );
+}
+
+#[test]
 fn a_labeled_coverage_cross_keeps_its_coverpoints() {
     let parsed = ok(concat!(
         "module m(input bit a, b);\n",

@@ -849,7 +849,7 @@ pub enum SyntaxKind {
     DEFAULT_DISABLE_DECL,
     /// One item of a clocking block (§A.1.4 `clocking_item`).
     CLOCKING_ITEM,
-    /// The `#10ns`, `posedge #1step` or `##2` skew of a clocking direction
+    /// The `#10ns` or `posedge #1step` skew of a clocking direction
     /// (§A.1.4 `clocking_skew`).
     CLOCKING_SKEW,
     /// The statement `clocking cb ; { statement } endclocking` (§A.6.1,

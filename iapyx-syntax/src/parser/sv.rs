@@ -524,7 +524,7 @@ impl<'s> Parser<'s> {
             IDENT | ESCAPED_IDENT | COLON2 => true,
             HASH | LBRACKET => self
                 .after_named_type()
-                .is_some_and(|n| matches!(self.nth(n), IDENT | ESCAPED_IDENT)),
+                .is_some_and(|(n, _)| matches!(self.nth(n), IDENT | ESCAPED_IDENT)),
             _ => false,
         }
     }
@@ -1272,7 +1272,7 @@ impl<'s> Parser<'s> {
     /// instantiation's second name is followed by its array and its
     /// connections; a statement's name by an operator.
     pub(super) fn sv_at_declaration(&self) -> bool {
-        let Some(n) = self.after_named_type() else {
+        let Some((n, _)) = self.after_named_type() else {
             return false;
         };
         if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
@@ -1283,24 +1283,34 @@ impl<'s> Parser<'s> {
         !matches!(self.nth(after), LPAREN | HASH)
     }
 
-    /// The token after a possibly specialized, scoped type name and its
-    /// packed dimensions.
-    fn after_named_type(&self) -> Option<usize> {
+    /// A parameter argument is a type when its final name is specialized.
+    /// A specialization in a qualifying scope can also occur in a value
+    /// expression, as in `C#(int)::N + 1`.
+    pub(super) fn sv_at_parameterized_type_argument(&self) -> bool {
+        self.sv_at_class_type()
+            && self.after_named_type().is_some_and(|(n, specialized)| {
+                specialized && matches!(self.nth(n), COMMA | RPAREN)
+            })
+    }
+
+    /// The token after a scoped type name and its packed dimensions, and
+    /// whether its final name has a parameter value assignment.
+    fn after_named_type(&self) -> Option<(usize, bool)> {
         let mut n = 0usize;
         loop {
             if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
                 return None;
             }
             n += 1;
-            if self.nth(n) == HASH && self.nth(n + 1) == LPAREN {
+            let specialized = self.nth(n) == HASH && self.nth(n + 1) == LPAREN;
+            if specialized {
                 n = self.after_balanced_parens(n + 1);
             }
             if self.nth(n) != COLON2 {
-                break;
+                return Some((self.after_balanced_brackets(n), specialized));
             }
             n += 1;
         }
-        Some(self.after_balanced_brackets(n))
     }
 
     /// The index of the first token after the balanced `( ... )` that

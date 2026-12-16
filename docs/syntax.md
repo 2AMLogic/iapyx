@@ -330,14 +330,16 @@ the file still parses.
 - Parameterized class types and virtual interface types have a
   `CLASS_TYPE` node inside the declaration's `DATA_TYPE`. A type argument
   can be named, as in `Box#(.T(int))`, or include packed dimensions, as
-  in `Box#(logic [7:0])`. A specialization can qualify another name, as
-  in `Box#(int)::value_t`. `ClassType::name` returns the last segment,
+  in `Box#(logic [7:0])`. A specialized class can itself be a type
+  argument, as in `Box#(pkg::Inner#(bit))`. A specialization can qualify
+  another name, as in `Box#(int)::value_t`. `ClassType::name` returns the last segment,
   and `ClassType::modport` returns `rd` for `virtual bus#(4).rd`.
 - The lexer reads `|=>` as `|` then `=>`, `|->` as `|` then `->`, and
   `##`, `#-#` and `#=#` as the tokens they are made of; the parser reads
   each as one property operator. The nonblocking event trigger `->>` is
-  likewise `->` then `>` (§15.5.1), and `#1step`, the input skew of a
-  clocking block, is the number `1` and an identifier (§14.4).
+  likewise `->` then `>` (§15.5.1). For the `#1step` input skew of a
+  clocking block, `CLOCKING_SKEW` holds `DELAY_CONTROL` for `#1` and
+  the identifier token `step` (§14.4).
 - Value and type parameters in module and class headers may omit their
   defaults, as in `#(int N, type T)`. Body declarations require defaults.
   A comma can continue a list of type parameters, as in `#(type T = int,
@@ -350,6 +352,9 @@ the file still parses.
 - The header of a `for` may declare several variables, each with its own
   type: `for (int i = 0, bit c = 1; ...)` (§A.6.8).
 - A covergroup's items stand between its header's `;` and `endgroup`.
+  For `int pa: coverpoint a;`, `CoverpointDecl::data_type` gives `int`
+  and `CoverpointDecl::label` gives `pa`. A cross bin's `with` filter
+  follows the `intersect` range list (§19).
   For `ab: cross pa, pb;`, `CrossDecl::label` gives `ab` and
   `CrossDecl::identifiers` gives `pa` and `pb` (§19).
 - In `randomize() with (x, y) { x < y; }`, the `WITH_CLAUSE` holds the

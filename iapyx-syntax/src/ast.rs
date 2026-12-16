@@ -4687,6 +4687,11 @@ impl CoverpointDecl {
         self.0.child_text(NAME)
     }
 
+    /// The type written before the coverpoint's label, if present.
+    pub fn data_type(&self) -> Option<DataType> {
+        DataType::cast(self.0.child_node(DATA_TYPE)?)
+    }
+
     /// The expression sampled.
     pub fn expression(&self) -> Option<Expr> {
         first_expr(&self.0)

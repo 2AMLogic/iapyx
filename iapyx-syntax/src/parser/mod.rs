@@ -1684,7 +1684,11 @@ impl<'s> Parser<'s> {
 
     /// An ordered or named parameter value (§A.4.1.2 `param_expression`).
     fn param_value(&mut self) {
-        if self.is_sv()
+        if self.is_sv() && self.sv_at_parameterized_type_argument() {
+            let ty = self.start(DATA_TYPE);
+            self.named_type();
+            self.complete(ty);
+        } else if self.is_sv()
             && ((self.kind().is_data_type_keyword() && self.nth(1) != APOSTROPHE)
                 || self.at_any(&[KW_event, KW_struct, KW_union, KW_enum, KW_virtual]))
         {

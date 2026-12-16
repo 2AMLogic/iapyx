@@ -248,10 +248,10 @@ impl<'s> Parser<'s> {
         let mark = self.start(CONSTRAINT_BLOCK);
         self.expect(LBRACE);
         while !self.at_any(&[RBRACE, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             self.constraint_item();
-            if self.pos == before {
+            if self.raw() == before {
                 break;
             }
         }
@@ -342,10 +342,10 @@ impl<'s> Parser<'s> {
             let block = self.start(CONSTRAINT_BLOCK);
             self.bump();
             while !self.at_any(&[RBRACE, EOF]) {
-                let before = self.pos;
+                let before = self.raw();
                 self.reset_suppress();
                 self.constraint_item();
-                if self.pos == before {
+                if self.raw() == before {
                     break;
                 }
             }
@@ -425,7 +425,7 @@ impl<'s> Parser<'s> {
         let mark = self.start(RANDCASE_STMT);
         self.bump();
         while !self.at_any(&[KW_endcase, EOF]) && !self.at_end_of_description() {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             if self.at(KW_default) {
                 let default = self.start(CASE_DEFAULT);
@@ -445,7 +445,7 @@ impl<'s> Parser<'s> {
                 self.recover_stmts();
                 self.complete(error);
             }
-            if self.pos == before {
+            if self.raw() == before {
                 let error = self.start(ERROR);
                 self.bump();
                 self.complete(error);
@@ -466,10 +466,10 @@ impl<'s> Parser<'s> {
         }
         self.production += 1;
         while !self.at_any(&[KW_endsequence, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             self.production_decl();
-            if self.pos == before {
+            if self.raw() == before {
                 let error = self.start(ERROR);
                 self.bump();
                 self.complete(error);
@@ -520,11 +520,11 @@ impl<'s> Parser<'s> {
         if self.at(LBRACE) {
             self.bump();
             while !self.at_any(&[RBRACE, EOF]) {
-                let before = self.pos;
+                let before = self.raw();
                 self.reset_suppress();
                 self.statement();
                 self.recover_stmts();
-                if self.pos == before {
+                if self.raw() == before {
                     let error = self.start(ERROR);
                     self.bump();
                     self.complete(error);
@@ -543,9 +543,9 @@ impl<'s> Parser<'s> {
     /// previous one when a `|` stands between them.
     fn production_sequence(&mut self) {
         while !self.at_any(&[SEMI, RBRACE, KW_else, EOF]) && !self.at_end_of_description() {
-            let before = self.pos;
+            let before = self.raw();
             self.production_alternative();
-            if self.pos == before {
+            if self.raw() == before {
                 break;
             }
         }
@@ -680,7 +680,7 @@ impl<'s> Parser<'s> {
         self.bump();
         self.paren_expr();
         while !self.at_any(&[KW_endcase, EOF]) && !self.at(SEMI) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             if self.at(KW_default) {
                 let default = self.start(CASE_DEFAULT);
@@ -704,7 +704,7 @@ impl<'s> Parser<'s> {
                 break;
             }
             self.eat(SEMI);
-            if self.pos == before {
+            if self.raw() == before {
                 break;
             }
         }
@@ -827,7 +827,7 @@ impl<'s> Parser<'s> {
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             let port = self.start(TF_PORT);
             self.assertion_port_type();
@@ -837,7 +837,7 @@ impl<'s> Parser<'s> {
                 self.expr();
             }
             self.complete(port);
-            if !self.eat(COMMA) || self.pos == before {
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
         }
@@ -1310,7 +1310,7 @@ impl<'s> Parser<'s> {
         self.bump();
         self.paren_expr();
         while !self.at_any(&[KW_endcase, EOF]) && !self.at_end_of_description() {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             if self.at(KW_default) {
                 let default = self.start(CASE_DEFAULT);
@@ -1335,7 +1335,7 @@ impl<'s> Parser<'s> {
                 self.error(format!("expected a case item, found {}", self.found()));
                 break;
             }
-            if self.pos == before {
+            if self.raw() == before {
                 break;
             }
         }
@@ -1460,12 +1460,12 @@ impl<'s> Parser<'s> {
             self.expect(SEMI);
         }
         while !self.at_any(&[RBRACE, KW_endclocking, EOF]) && self.at_clocking_item() {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             let item = self.start(CLOCKING_ITEM);
             self.clocking_item();
             self.complete(item);
-            if self.pos == before {
+            if self.raw() == before {
                 break;
             }
         }
@@ -1585,10 +1585,10 @@ impl<'s> Parser<'s> {
         self.name();
         self.expect(SEMI);
         while !self.at_any(&[KW_endclocking, EOF]) && !self.at_end_of_description() {
-            let before = self.pos;
+            let before = self.raw();
             self.statement();
             self.recover_stmts();
-            if self.pos == before {
+            if self.raw() == before {
                 let error = self.start(ERROR);
                 self.bump();
                 self.complete(error);
@@ -1620,10 +1620,10 @@ impl<'s> Parser<'s> {
                 self.covergroup_sample();
             }
             while !self.at_any(&[RPAREN, EOF]) {
-                let before = self.pos;
+                let before = self.raw();
                 self.reset_suppress();
                 self.sv_tf_port(true);
-                if !self.eat(COMMA) || self.pos == before {
+                if !self.eat(COMMA) || self.raw() == before {
                     break;
                 }
             }
@@ -1638,10 +1638,10 @@ impl<'s> Parser<'s> {
         // The items stand between the `;` and the `endgroup`, in no block.
         self.expect(SEMI);
         while !self.at_any(&[KW_endgroup, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             self.covergroup_item();
-            if self.pos == before {
+            if self.raw() == before {
                 break;
             }
         }
@@ -1668,15 +1668,20 @@ impl<'s> Parser<'s> {
         self.attributes();
         match self.kind() {
             IDENT | ESCAPED_IDENT if self.nth(1) == COLON => match self.nth(2) {
-                KW_coverpoint => self.coverpoint_decl(),
+                KW_coverpoint => self.coverpoint_decl(false),
                 KW_cross => self.cross_decl(),
                 _ => self.error("expected `coverpoint` or `cross` after the label"),
             },
-            _ if self.at_word("option") || self.at_word("type_option") => self.coverage_option(),
-            KW_coverpoint => self.coverpoint_decl(),
+            _ if self.nth(1) == DOT && (self.at_word("option") || self.at_word("type_option")) => {
+                self.coverage_option();
+            }
+            KW_coverpoint => self.coverpoint_decl(false),
             KW_bins | KW_wildcard | KW_ignore_bins | KW_illegal_bins => self.bins_decl(),
             KW_cross => self.cross_decl(),
             SEMI => self.bump(),
+            _ if self.sv_at_data_type() || self.at_any(&[KW_signed, KW_unsigned, LBRACKET]) => {
+                self.coverpoint_decl(true);
+            }
             _ => {
                 self.error(format!(
                     "expected a coverage option, a coverpoint or a cross, found {}",
@@ -1715,16 +1720,23 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `coverpoint` (§A.1.5, §19.5): `[name :] expression [iff (
+    /// `coverpoint` (§A.1.5, §19.5): `[[type] name :] coverpoint expression [iff (
     /// expression )] { bins } ;`, where the braces may hold one `bins`
     /// declaration directly.
-    fn coverpoint_decl(&mut self) {
+    fn coverpoint_decl(&mut self, typed: bool) {
         let mark = self.start(COVERPOINT_DECL);
-        if self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == COLON {
-            // `label : coverpoint`: the coverpoint's name before it.
-            self.name();
-            self.bump();
+        if typed {
+            // Built-in and implicit types normally emit their tokens into
+            // the declaration. Give them a DATA_TYPE child here as well.
+            let wrap = self.kind().is_data_type_keyword()
+                || self.at_any(&[KW_event, KW_signed, KW_unsigned, LBRACKET]);
+            let ty = wrap.then(|| self.start(DATA_TYPE));
+            self.sv_data_type_or_implicit();
+            if let Some(ty) = ty {
+                self.complete(ty);
+            }
         }
+        self.opt_statement_label();
         self.expect(KW_coverpoint);
         self.expr();
         if self.eat(KW_iff) {
@@ -1779,10 +1791,10 @@ impl<'s> Parser<'s> {
     fn bins_block(&mut self) {
         self.expect(LBRACE);
         while !self.at_any(&[RBRACE, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             self.covergroup_item();
-            if self.pos == before {
+            if self.raw() == before {
                 break;
             }
         }
@@ -1902,14 +1914,22 @@ impl<'s> Parser<'s> {
     }
 
     /// A `select_expression` (§A.1.5): an expression, a `binsof`
-    /// condition and its `&&`, `||` and `!`, optionally qualified by
-    /// `with ( { option } )`.
+    /// condition with an optional `intersect` range list, or a combination
+    /// of conditions. A `with` filter follows the condition's range list.
     fn select_expression(&mut self) {
         let mark = self.start(EXPR);
         loop {
             // `binsof ( x )` and the conditions joined to it by `&&` and
             // `||`, which the expression reads.
             self.cond_expr(ExprContext::Normal);
+            // `intersect { ... }` is part of the select condition.
+            if self.eat(KW_intersect) {
+                if self.at(LBRACE) {
+                    self.range_list();
+                } else {
+                    self.cond_expr(ExprContext::Normal);
+                }
+            }
             if self.at(KW_with) && self.nth(1) == LPAREN {
                 self.bump();
                 self.bump();
@@ -1919,13 +1939,8 @@ impl<'s> Parser<'s> {
                     self.expr();
                 }
                 self.expect(RPAREN);
-            }
-            // `intersect { ... }`: the values the condition selects.
-            if self.eat(KW_intersect) {
-                if self.at(LBRACE) {
-                    self.range_list();
-                } else {
-                    self.cond_expr(ExprContext::Normal);
+                if self.eat(KW_matches) {
+                    self.expr();
                 }
             }
             // A condition may follow: `binsof(a) intersect { ... } && binsof(b)`.
