@@ -2988,3 +2988,51 @@ fn wait_order_waits_for_its_events_in_order() {
     assert!(verilog.is_ok());
     assert_eq!(node(&verilog, TASK_ENABLE).text(), "wait_order(a, b);");
 }
+
+#[test]
+fn a_stray_token_before_a_missing_closer_leaves_both_reported() {
+    // The report of the skipped token does not hide a closer that is missing
+    // on its own: both are reported, the token first.
+    for source in [
+        "module m; initial begin x = 1; +\n",
+        "module m; function f; x = 1; +\n",
+        "module m; task t; x = 1; +\n",
+    ] {
+        let parse = parse_systemverilog(source);
+        let rendered = parse.render("t.v");
+        let diagnostics = parse.diagnostics();
+        assert_eq!(diagnostics.len(), 2, "{source}\n{rendered}");
+        assert_eq!(
+            diagnostics[0].message, "expected a statement, found `+`",
+            "{rendered}"
+        );
+        let plus = parse.line_index().span(source, diagnostics[0].range.start);
+        assert_eq!(
+            (plus.line, plus.column),
+            position(source, "+"),
+            "{rendered}"
+        );
+        let closer = parse.line_index().span(source, diagnostics[1].range.start);
+        assert_eq!((closer.line, closer.column), (2, 1), "{rendered}");
+        assert_eq!(parse.syntax().text(), source);
+    }
+}
+
+#[test]
+fn a_stray_token_the_lexer_reported_is_reported_once() {
+    // The lexer reports these before parsing; the recovery adds nothing.
+    for source in [
+        "module m;\n  initial begin\n    x = 1;\n    \u{a7}\n    y = 2;\n  end\nendmodule\n",
+        "module m;\n  initial begin\n    x = 1;\n    \"open\n    y = 2;\n  end\nendmodule\n",
+    ] {
+        let parse = parse_systemverilog(source);
+        let rendered = parse.render("t.v");
+        let diagnostics = parse.diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{source}\n{rendered}");
+        assert!(
+            !diagnostics[0].message.starts_with("expected a statement"),
+            "{rendered}"
+        );
+        assert_eq!(parse.syntax().text(), source);
+    }
+}

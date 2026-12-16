@@ -445,15 +445,24 @@ impl<'s> Parser<'s> {
 
     /// Skips to the next statement boundary inside an `ERROR` node, eating
     /// a `;` that ends the bad statement. The first token skipped is
-    /// reported, unless the construct before it was reported already: a
-    /// statement that reads nothing of the token does not report it, so
-    /// after a good statement the token would otherwise be skipped in
-    /// silence.
+    /// reported, unless the construct before it was reported already or the
+    /// lexer reported the token: a statement that reads nothing of the
+    /// token does not report it, so after a good statement the token would
+    /// otherwise be skipped in silence. The report does not set `suppress`,
+    /// so an independently missing closer after the skipped tokens is still
+    /// reported.
     fn recover_stmts(&mut self) {
         if self.at_stmt_boundary() {
             return;
         }
-        self.error(format!("expected a statement, found {}", self.found()));
+        let range = self.range();
+        let covered = self.diagnostics.iter().any(|d| {
+            d.range.start == range.start || (d.range.start < range.end && range.start < d.range.end)
+        });
+        if !self.suppress && !covered {
+            let message = format!("expected a statement, found {}", self.found());
+            self.diagnostics.push(Diagnostic::error(range, message));
+        }
         let mark = self.start(ERROR);
         while !self.at_stmt_boundary() {
             self.bump();
