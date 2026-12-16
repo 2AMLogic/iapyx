@@ -13,8 +13,8 @@ use super::eval::{self, Constants};
 use super::param::{self, Declared, ResolvedType};
 use super::value::Value;
 use super::{
-    render_path, DefinitionKind, Diagnostic, GenerateConstruct, Origin, Parameter, Scope, ScopeId,
-    ScopeKind, ScopeSegment,
+    loc, render_path, Code, DefinitionKind, Diagnostic, GenerateConstruct, Origin, Parameter,
+    Scope, ScopeId, ScopeKind, ScopeSegment, Section,
 };
 
 /// The most iterations a loop generate construct may take, and the most
@@ -92,12 +92,15 @@ struct Site<'a> {
     overrides: &'a [Override],
     root: bool,
     node: Option<SyntaxNode>,
+    instantiation: Option<ast::Instantiation>,
 }
 
 /// What an instantiation names: a definition, or a gate type.
-struct Target {
+struct Target<'a> {
     definition: Option<usize>,
     name: String,
+    instantiation: &'a ast::Instantiation,
+    overrides: Vec<Override>,
 }
 
 /// A generate block to elaborate: named or `genblk<number>`.
@@ -114,7 +117,7 @@ struct Override {
     node: SyntaxNode,
 }
 
-pub(super) fn run(design: &mut super::Design, top: Option<&str>) {
+pub(super) fn run(design: &mut super::Plan, top: Option<&str>) {
     let mut builder = Builder {
         scopes: Vec::new(),
         roots: Vec::new(),
@@ -149,13 +152,9 @@ pub(super) fn run(design: &mut super::Design, top: Option<&str>) {
             })
             .collect();
         for (node, file, target) in unapplied {
-            builder.diagnostics.push(Diagnostic {
-                file,
-                range: node.text_range(),
-                message: format!(
+            builder.diagnostics.push(Diagnostic::error(Code::Parameter, loc(file, node.text_range()), format!(
                     "the defparam target `{target}` is no longer in the design after the defparams were applied"
-                ),
-            });
+                )));
         }
     }
     builder
@@ -169,20 +168,23 @@ pub(super) fn run(design: &mut super::Design, top: Option<&str>) {
                 .params
                 .into_iter()
                 .map(|param| Parameter {
-                    name: param.declared.name,
+                    name: param.declared.name.clone(),
+                    declared: param.declared.clone(),
                     value: param.resolved.unwrap_or(Value::Error),
                     packed_range: param.ty.range(),
                     local: param.declared.local,
                     origin: param.origin,
-                    node: param
+                    value_loc: param
                         .origin_node
                         .as_ref()
-                        .map(|(node, _)| node.clone())
-                        .or_else(|| param.declared.default.clone()),
-                    file: param
-                        .origin_node
-                        .as_ref()
-                        .map_or(state.scope.file, |(_, file)| *file),
+                        .map(|(node, file)| super::loc(*file, node.text_range()))
+                        .or_else(|| {
+                            param
+                                .declared
+                                .default
+                                .as_ref()
+                                .map(|node| super::loc(state.scope.file, node.text_range()))
+                        }),
                 })
                 .collect(),
             ..state.scope
@@ -222,7 +224,7 @@ fn lvalue_name(node: &SyntaxNode) -> Option<String> {
 
 struct Context<'a> {
     builder: &'a mut Builder,
-    design: &'a super::Design,
+    design: &'a super::Plan,
     scope: ScopeId,
 }
 
@@ -264,11 +266,27 @@ impl Constants for Context<'_> {
 
     fn report(&mut self, node: &SyntaxNode, message: String) {
         let file = self.builder.scopes[self.scope].scope.file;
-        self.builder.diagnostics.push(Diagnostic {
+        self.builder.report(node, file, message);
+    }
+
+    fn unsupported(&mut self, node: &SyntaxNode, what: &str) {
+        let file = self.builder.scopes[self.scope].scope.file;
+        self.builder.unsupported(
+            node,
             file,
-            range: node.text_range(),
-            message,
-        });
+            Section::Typing,
+            &format!("not supported yet in a constant expression: {what}"),
+        );
+    }
+
+    fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
+        let file = self.builder.scopes[self.scope].scope.file;
+        self.builder.unsupported(
+            node,
+            file,
+            Section::Parameters,
+            &format!("not supported yet: {what}"),
+        );
     }
 }
 
@@ -292,7 +310,7 @@ struct Builder {
 }
 
 impl Builder {
-    fn pass(&mut self, design: &super::Design, top: Option<&str>) {
+    fn pass(&mut self, design: &super::Plan, top: Option<&str>) {
         self.scopes.clear();
         self.roots.clear();
         for definition in self.root_definitions(design, top) {
@@ -306,6 +324,7 @@ impl Builder {
                     overrides: &[],
                     root: true,
                     node: None,
+                    instantiation: None,
                 },
             );
         }
@@ -313,17 +332,20 @@ impl Builder {
 
     /// The definitions elaboration starts from: `top` when it is named, else
     /// every module no other module instantiates (IEEE 1364-2005 §12.1.3).
-    fn root_definitions(&mut self, design: &super::Design, top: Option<&str>) -> Vec<usize> {
+    fn root_definitions(&mut self, design: &super::Plan, top: Option<&str>) -> Vec<usize> {
         let file = design.files.len().saturating_sub(1);
         if let Some(top) = top {
             return match design.definition(top) {
                 Some(definition) => vec![definition],
                 None => {
-                    self.diagnostics.push(Diagnostic {
-                        file,
-                        range: iapyx_syntax::TextRange::empty(iapyx_syntax::TextSize::new(0)),
-                        message: format!("no module named `{top}` to elaborate"),
-                    });
+                    self.diagnostics.push(Diagnostic::error(
+                        Code::Definition,
+                        loc(
+                            file,
+                            iapyx_syntax::TextRange::empty(iapyx_syntax::TextSize::new(0)),
+                        ),
+                        format!("no module named `{top}` to elaborate"),
+                    ));
                     Vec::new()
                 }
             };
@@ -400,11 +422,18 @@ impl Builder {
     }
 
     fn report(&mut self, node: &SyntaxNode, file: usize, message: String) {
-        self.diagnostics.push(Diagnostic {
-            file,
-            range: node.text_range(),
+        self.diagnostics.push(Diagnostic::error(
+            Code::Parameter,
+            loc(file, node.text_range()),
             message,
-        });
+        ));
+    }
+
+    fn unsupported(&mut self, node: &SyntaxNode, file: usize, section: Section, message: &str) {
+        self.diagnostics.push(
+            Diagnostic::error(Code::Unsupported, loc(file, node.text_range()), message)
+                .in_section(section),
+        );
     }
 
     fn file(&self, scope: ScopeId) -> usize {
@@ -413,7 +442,7 @@ impl Builder {
 
     fn resolve(
         &mut self,
-        design: &super::Design,
+        design: &super::Plan,
         scope: ScopeId,
         index: usize,
         at: Option<&SyntaxNode>,
@@ -505,30 +534,64 @@ impl Builder {
         param.resolved = Some(value);
     }
 
-    fn resolve_all(&mut self, design: &super::Design, scope: ScopeId) {
+    fn resolve_all(&mut self, design: &super::Plan, scope: ScopeId) {
         for index in 0..self.scopes[scope].params.len() {
             self.resolve(design, scope, index, None);
         }
     }
 
-    fn instantiate(&mut self, design: &super::Design, parent: Option<ScopeId>, site: Site<'_>) {
+    fn instantiate(&mut self, design: &super::Plan, parent: Option<ScopeId>, site: Site<'_>) {
         let Site {
             segment,
             definition,
             overrides,
             root,
             node,
+            instantiation,
         } = site;
+        let module = &design.definitions[definition];
+        if module.params.is_empty() {
+            let mut ancestor = parent;
+            while let Some(id) = ancestor {
+                let scope = &self.scopes[id].scope;
+                let same_definition = match scope.kind {
+                    ScopeKind::Top => scope.name == module.name,
+                    ScopeKind::Instance {
+                        definition: enclosing,
+                    } => enclosing == definition,
+                    _ => false,
+                };
+                if same_definition {
+                    let file = self.file(parent.expect("recursive instance has a parent"));
+                    let location = node
+                        .as_ref()
+                        .expect("recursive instance has a source node")
+                        .child_node(NAME)
+                        .map_or_else(
+                            || node.as_ref().unwrap().text_range(),
+                            |name| name.text_range(),
+                        );
+                    self.diagnostics.push(Diagnostic::error(
+                        Code::Recursion,
+                        loc(file, location),
+                        format!("the module `{}` instantiates itself", module.name),
+                    ));
+                    return;
+                }
+                ancestor = scope.parent;
+            }
+        }
         if self.depth >= MAX_DEPTH {
             let file = parent.map_or(design.definitions[definition].file, |parent| {
                 self.file(parent)
             });
             let node = node.unwrap_or_else(|| design.files[file].parse.syntax());
-            self.report(
-                &node,
-                file,
+            self.diagnostics.push(Diagnostic::error(
+                Code::Recursion,
+                loc(file, node.text_range()),
                 format!("`{segment}` instantiates a module more than {MAX_DEPTH} levels deep"),
-            );
+            ));
+
             return;
         }
         let kind = if root {
@@ -546,6 +609,8 @@ impl Builder {
             params: Vec::new(),
             genvars: Vec::new(),
             processes: Vec::new(),
+            items: Vec::new(),
+            instantiation,
             node,
         });
         if root {
@@ -672,9 +737,10 @@ impl Builder {
         }
     }
 
-    fn elab_items(&mut self, design: &super::Design, scope: ScopeId, items: &[GenerateKind]) {
+    fn elab_items(&mut self, design: &super::Plan, scope: ScopeId, items: &[GenerateKind]) {
         let file = self.file(scope);
         let before = self.scopes[scope].params.len();
+        self.scopes[scope].scope.items = items.to_vec();
         let mut scope_names = HashSet::new();
         let mut duplicates = HashSet::new();
         for item in items {
@@ -781,18 +847,23 @@ impl Builder {
                 GenerateKind::Item(Item::Defparam(dp)) if !self.applying => {
                     self.defparam(design, scope, dp)
                 }
-                GenerateKind::Item(Item::Bind(node)) => {
-                    self.report(node, file, "not supported yet: a bind directive".to_owned())
-                }
-                GenerateKind::Item(Item::Clocking(block)) => self.report(
-                    block.syntax(),
+                GenerateKind::Item(Item::Bind(node)) => self.unsupported(
+                    node,
                     file,
-                    "not supported yet: a clocking block".to_owned(),
+                    Section::Bind,
+                    "not supported yet: a bind directive",
                 ),
-                GenerateKind::Item(Item::Specify(block)) => self.report(
+                GenerateKind::Item(Item::Clocking(block)) => self.unsupported(
                     block.syntax(),
                     file,
-                    "not supported yet: a specify block and its specparams".to_owned(),
+                    Section::Clocking,
+                    "not supported yet: a clocking block",
+                ),
+                GenerateKind::Item(Item::Specify(block)) => self.unsupported(
+                    block.syntax(),
+                    file,
+                    Section::Specify,
+                    "not supported yet: a specify block and its specparams",
                 ),
                 GenerateKind::Item(_) => {}
                 nested => self.generate_kind(
@@ -842,7 +913,7 @@ impl Builder {
 
     /// Evaluates an expression in `scope` and takes its truth; `None` for an
     /// error or an ambiguous value.
-    fn truth(&mut self, design: &super::Design, scope: ScopeId, node: &SyntaxNode) -> Option<bool> {
+    fn truth(&mut self, design: &super::Plan, scope: ScopeId, node: &SyntaxNode) -> Option<bool> {
         let mut cx = Context {
             builder: self,
             design,
@@ -853,7 +924,7 @@ impl Builder {
 
     fn generate(
         &mut self,
-        design: &super::Design,
+        design: &super::Plan,
         scope: ScopeId,
         node: SyntaxNode,
         number: Option<u32>,
@@ -893,10 +964,11 @@ impl Builder {
                 match selector {
                     Value::Error => return,
                     Value::Real(_) => {
-                        self.report(
+                        self.unsupported(
                             &selector_node,
                             file,
-                            "not supported yet: a real generate case selector".to_owned(),
+                            Section::Generate,
+                            "not supported yet: a real generate case selector",
                         );
                         return;
                     }
@@ -926,7 +998,7 @@ impl Builder {
                             (Value::Str(a), Value::Str(b)) => *a == b,
                             (_, Value::Error) => return,
                             _ => {
-                                self.report(&pattern, file, "not supported yet: comparing different types in a generate case".to_owned());
+                                self.unsupported(&pattern, file, Section::Generate, "not supported yet: comparing different types in a generate case");
                                 return;
                             }
                         };
@@ -957,7 +1029,7 @@ impl Builder {
 
     fn generate_for(
         &mut self,
-        design: &super::Design,
+        design: &super::Plan,
         scope: ScopeId,
         node: &SyntaxNode,
         number: u32,
@@ -1005,10 +1077,11 @@ impl Builder {
             return;
         }
         if parts.next().is_some() {
-            self.report(
+            self.unsupported(
                 node,
                 file,
-                "not supported yet: multiple assignments in a loop generate header".to_owned(),
+                Section::Generate,
+                "not supported yet: multiple assignments in a loop generate header",
             );
             return;
         }
@@ -1098,6 +1171,8 @@ impl Builder {
                 params: Vec::new(),
                 genvars: Vec::new(),
                 processes: Vec::new(),
+                items: Vec::new(),
+                instantiation: None,
                 node: Some(node.clone()),
             });
             if self.truth(design, id, &condition) != Some(true) {
@@ -1130,7 +1205,7 @@ impl Builder {
     #[allow(clippy::too_many_arguments)]
     fn loop_step(
         &mut self,
-        design: &super::Design,
+        design: &super::Plan,
         scope: ScopeId,
         step: &ast::BlockingAssign,
         operator: iapyx_syntax::SyntaxKind,
@@ -1205,7 +1280,7 @@ impl Builder {
 
     fn generate_item(
         &mut self,
-        design: &super::Design,
+        design: &super::Plan,
         scope: ScopeId,
         item: ast::GenerateItem,
         number: Option<u32>,
@@ -1218,7 +1293,7 @@ impl Builder {
     /// item that forms an unnamed block of its own.
     fn generate_kind(
         &mut self,
-        design: &super::Design,
+        design: &super::Plan,
         scope: ScopeId,
         kind: GenerateKind,
         number: Option<u32>,
@@ -1266,10 +1341,11 @@ impl Builder {
             GenerateKind::CheckerItem(item) => {
                 let node = item.syntax().clone();
                 let file = self.file(scope);
-                self.report(
+                self.unsupported(
                     &node,
                     file,
-                    "not supported yet: a checker item in a generate block".to_owned(),
+                    Section::Checkers,
+                    "not supported yet: a checker item in a generate block",
                 );
             }
         }
@@ -1280,7 +1356,7 @@ impl Builder {
     /// §27.5, §27.6).
     fn generate_scope(
         &mut self,
-        design: &super::Design,
+        design: &super::Plan,
         parent: ScopeId,
         block: Block,
         number: Option<u32>,
@@ -1314,6 +1390,8 @@ impl Builder {
             params: Vec::new(),
             genvars: Vec::new(),
             processes: Vec::new(),
+            items: Vec::new(),
+            instantiation: None,
             node: Some(node),
         });
         self.elab_items(design, id, items);
@@ -1321,7 +1399,7 @@ impl Builder {
 
     fn instantiation(
         &mut self,
-        design: &super::Design,
+        design: &super::Plan,
         scope: ScopeId,
         inst: &ast::Instantiation,
         duplicates: &HashSet<TextRange>,
@@ -1337,10 +1415,11 @@ impl Builder {
                 .syntax()
                 .child_node(PATH_EXPR)
                 .unwrap_or_else(|| inst.syntax().clone());
-            self.report(
+            self.unsupported(
                 &node,
                 file,
-                "not supported yet: an instantiation through a scoped name".to_owned(),
+                Section::Hierarchy,
+                "not supported yet: an instantiation through a scoped name",
             );
             return;
         };
@@ -1350,22 +1429,28 @@ impl Builder {
             match design.definition(&target) {
                 Some(definition) => Some(definition),
                 None => {
-                    self.report(inst.syntax(), file, format!("no module named `{target}`"));
+                    self.diagnostics.push(Diagnostic::error(
+                        Code::Definition,
+                        loc(file, inst.syntax().text_range()),
+                        format!("the design defines no module `{target}`"),
+                    ));
                     return;
                 }
             }
         };
-        let target = Target {
-            definition,
-            name: target,
-        };
-        let overrides: Vec<Override> = inst
+        let overrides = inst
             .params()
             .map(|params| self.parse_overrides(scope, &params))
             .unwrap_or_default();
+        let target = Target {
+            definition,
+            name: target,
+            instantiation: inst,
+            overrides,
+        };
         for instance in inst.instances() {
             if !duplicates.contains(&instance.syntax().text_range()) {
-                self.instance_array(design, scope, &instance, &target, &overrides);
+                self.instance_array(design, scope, &instance, &target);
             }
         }
     }
@@ -1403,32 +1488,39 @@ impl Builder {
 
     fn instance_array(
         &mut self,
-        design: &super::Design,
+        design: &super::Plan,
         scope: ScopeId,
         instance: &ast::Instance,
-        target: &Target,
-        overrides: &[Override],
+        target: &Target<'_>,
     ) {
         let file = self.file(scope);
-        let Some(name) = instance.name() else {
-            return;
-        };
+        let name = instance.name().unwrap_or_default();
+        if let Some(definition) = target.definition {
+            if name.is_empty() && design.definitions[definition].kind != DefinitionKind::Primitive {
+                self.diagnostics.push(Diagnostic::error(
+                    Code::Definition,
+                    loc(file, instance.syntax().text_range()),
+                    format!("an instance of `{}` without a name", target.name),
+                ));
+                return;
+            }
+        }
         let Some(array) = instance.array() else {
             self.one_instance(
                 design,
                 scope,
                 ScopeSegment::new(name, None),
                 target,
-                overrides,
                 instance.syntax().clone(),
             );
             return;
         };
         if let Some(extra) = instance.syntax().child_nodes(DIMENSION).nth(1) {
-            self.report(
+            self.unsupported(
                 &extra,
                 file,
-                "not supported yet: a multidimensional instance array".to_owned(),
+                Section::InstanceArrays,
+                "not supported yet: a multidimensional instance array",
             );
             return;
         }
@@ -1483,7 +1575,6 @@ impl Builder {
                         scope,
                         ScopeSegment::new(name, Some(index)),
                         target,
-                        overrides,
                         instance.syntax().clone(),
                     );
                 }
@@ -1498,11 +1589,10 @@ impl Builder {
 
     fn one_instance(
         &mut self,
-        design: &super::Design,
+        design: &super::Plan,
         scope: ScopeId,
         segment: ScopeSegment,
-        target: &Target,
-        overrides: &[Override],
+        target: &Target<'_>,
         node: SyntaxNode,
     ) {
         match target.definition {
@@ -1512,9 +1602,10 @@ impl Builder {
                 Site {
                     segment,
                     definition,
-                    overrides,
+                    overrides: &target.overrides,
                     root: false,
                     node: Some(node),
+                    instantiation: Some(target.instantiation.clone()),
                 },
             ),
             None => {
@@ -1530,6 +1621,8 @@ impl Builder {
                     params: Vec::new(),
                     genvars: Vec::new(),
                     processes: Vec::new(),
+                    items: Vec::new(),
+                    instantiation: Some(target.instantiation.clone()),
                     node: Some(node),
                 });
             }
@@ -1541,7 +1634,7 @@ impl Builder {
     /// (IEEE 1364-2005 §12.2.1), so `u[N]` names the element `u[1]`.
     fn defparam_segments(
         &mut self,
-        design: &super::Design,
+        design: &super::Plan,
         scope: ScopeId,
         path: &SyntaxNode,
     ) -> Option<Vec<ScopeSegment>> {
@@ -1556,22 +1649,26 @@ impl Builder {
                     let current = segments.last_mut()?;
                     let indexes: Vec<SyntaxNode> = child.children().filter(is_expression).collect();
                     let [index] = indexes.as_slice() else {
-                        self.defparam_diagnostics.push(Diagnostic {
-                            file,
-                            range: child.text_range(),
-                            message: "not supported yet: a part select in a defparam target"
-                                .to_owned(),
-                        });
+                        self.defparam_diagnostics.push(
+                            Diagnostic::error(
+                                Code::Unsupported,
+                                loc(file, child.text_range()),
+                                "not supported yet: a part select in a defparam target".to_owned(),
+                            )
+                            .in_section(Section::Parameters),
+                        );
                         return None;
                     };
                     if current.index.is_some() {
-                        self.defparam_diagnostics.push(Diagnostic {
-                            file,
-                            range: child.text_range(),
-                            message:
+                        self.defparam_diagnostics.push(
+                            Diagnostic::error(
+                                Code::Unsupported,
+                                loc(file, child.text_range()),
                                 "not supported yet: multiple indices on a defparam target segment"
                                     .to_owned(),
-                        });
+                            )
+                            .in_section(Section::Parameters),
+                        );
                         return None;
                     }
                     let before = self.diagnostics.len();
@@ -1589,12 +1686,12 @@ impl Builder {
                         Some(value) => current.index = Some(value),
                         None => {
                             if !matches!(value, Value::Error) {
-                                self.defparam_diagnostics.push(Diagnostic {
-                                    file,
-                                    range: index.text_range(),
-                                    message: "an index of a defparam target that is not a constant integer"
+                                self.defparam_diagnostics.push(Diagnostic::error(
+                                    Code::Parameter,
+                                    loc(file, index.text_range()),
+                                    "an index of a defparam target that is not a constant integer"
                                         .to_owned(),
-                                });
+                                ));
                             }
                             return None;
                         }
@@ -1606,18 +1703,18 @@ impl Builder {
         Some(segments)
     }
 
-    fn defparam(&mut self, design: &super::Design, scope: ScopeId, dp: &ast::Defparam) {
+    fn defparam(&mut self, design: &super::Plan, scope: ScopeId, dp: &ast::Defparam) {
         let file = self.file(scope);
         for item in dp.items() {
             let Some(path) = item
                 .child_node(LVALUE)
                 .and_then(|lvalue| lvalue.child_node(PATH_EXPR))
             else {
-                self.defparam_diagnostics.push(Diagnostic {
-                    file,
-                    range: item.text_range(),
-                    message: "a defparam whose target is not a hierarchical name".to_owned(),
-                });
+                self.defparam_diagnostics.push(Diagnostic::error(
+                    Code::Parameter,
+                    loc(file, item.text_range()),
+                    "a defparam whose target is not a hierarchical name".to_owned(),
+                ));
                 continue;
             };
             let Some(value_node) = item.children().find(is_expression) else {
@@ -1647,7 +1744,7 @@ impl Builder {
 
     /// Finds the scope each defparam names and records its value by absolute
     /// target.
-    fn resolve_defparams(&mut self, design: &super::Design) {
+    fn resolve_defparams(&mut self, design: &super::Plan) {
         let mut found: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
         let mut diagnostics = Vec::new();
         let defparams = std::mem::take(&mut self.defparams);
@@ -1656,11 +1753,11 @@ impl Builder {
                 continue;
             };
             if parameter.index.is_some() {
-                diagnostics.push(Diagnostic {
-                    file: defparam.file,
-                    range: defparam.node.text_range(),
-                    message: "a defparam shall target a whole parameter".to_owned(),
-                });
+                diagnostics.push(Diagnostic::error(
+                    Code::Parameter,
+                    loc(defparam.file, defparam.node.text_range()),
+                    "a defparam shall target a whole parameter".to_owned(),
+                ));
                 continue;
             }
             let last = &parameter.identifier;
@@ -1684,15 +1781,15 @@ impl Builder {
                 at = at.and_then(|id| self.children_named(id, segment));
             }
             let Some(target) = at else {
-                diagnostics.push(Diagnostic {
-                    file: defparam.file,
-                    range: defparam.node.text_range(),
-                    message: format!(
+                diagnostics.push(Diagnostic::error(
+                    Code::Parameter,
+                    loc(defparam.file, defparam.node.text_range()),
+                    format!(
                         "no instance named `{}` in the scope `{}`",
                         render_path(&defparam.segments),
                         self.path(defparam.scope)
                     ),
-                });
+                ));
                 continue;
             };
             let scope = &self.scopes[target].scope;
@@ -1702,34 +1799,34 @@ impl Builder {
                 _ => None,
             };
             let Some(definition) = definition else {
-                diagnostics.push(Diagnostic {
-                    file: defparam.file,
-                    range: defparam.node.text_range(),
-                    message: format!(
+                diagnostics.push(Diagnostic::error(
+                    Code::Parameter,
+                    loc(defparam.file, defparam.node.text_range()),
+                    format!(
                         "`{}` is not a module instance: a defparam shall name a parameter of one",
                         render_path(&defparam.segments)
                     ),
-                });
+                ));
                 continue;
             };
             let module = &design.definitions[definition];
             let Some(param) = module.params.iter().find(|param| param.name == *last) else {
-                diagnostics.push(Diagnostic {
-                    file: defparam.file,
-                    range: defparam.node.text_range(),
-                    message: format!("no parameter named `{last}` in `{}`", module.name),
-                });
+                diagnostics.push(Diagnostic::error(
+                    Code::Parameter,
+                    loc(defparam.file, defparam.node.text_range()),
+                    format!("no parameter named `{last}` in `{}`", module.name),
+                ));
                 continue;
             };
             if param.local {
-                diagnostics.push(Diagnostic {
-                    file: defparam.file,
-                    range: defparam.node.text_range(),
-                    message: format!(
+                diagnostics.push(Diagnostic::error(
+                    Code::Parameter,
+                    loc(defparam.file, defparam.node.text_range()),
+                    format!(
                         "`{last}` is a localparam of `{}` and cannot be overridden by a defparam",
                         module.name
                     ),
-                });
+                ));
                 continue;
             }
             let width = self.scopes[target]

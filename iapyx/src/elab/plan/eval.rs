@@ -18,6 +18,7 @@ use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
 use super::value::Value;
+use crate::elab::expr::decimal_magnitude;
 
 /// What an expression may ask of the scope it is written in.
 pub trait Constants {
@@ -27,6 +28,17 @@ pub trait Constants {
 
     /// Reports an error at `node`.
     fn report(&mut self, node: &SyntaxNode, message: String);
+
+    fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
+        self.unsupported(node, what);
+    }
+
+    fn unsupported(&mut self, node: &SyntaxNode, what: &str) {
+        self.report(
+            node,
+            format!("not supported yet in a constant expression: {what}"),
+        );
+    }
 }
 
 /// Evaluates `node` as a constant expression.
@@ -232,10 +244,7 @@ fn is_expression(node: &SyntaxNode) -> bool {
 }
 
 fn unsupported(cx: &mut impl Constants, node: &SyntaxNode, what: &str) -> Value {
-    cx.report(
-        node,
-        format!("not supported yet in a constant expression: {what}"),
-    );
+    cx.unsupported(node, what);
     Value::Error
 }
 
@@ -321,19 +330,20 @@ fn literal(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         .chars()
         .filter(|c| *c != '_')
         .collect();
-    text.parse::<u128>()
-        .map_err(|_| ())
-        .map(|magnitude| {
-            let width = if magnitude <= u32::MAX as u128 {
-                32
-            } else if magnitude <= u64::MAX as u128 {
-                64
-            } else {
-                128
-            };
-            Value::Int(Vec4::from_u128(width, magnitude), Sign::Signed)
-        })
-        .unwrap_or_else(|()| unsupported(cx, node, "an integer literal wider than 128 bits"))
+    match decimal_magnitude(&text, 4096) {
+        Ok(bits) if bits.len() < 4096 => {
+            let width = (bits.len() as u32 + 1).max(32);
+            Value::Int(
+                Vec4::from_bits(&bits).resized(width, Sign::Unsigned),
+                Sign::Signed,
+            )
+        }
+        _ => unsupported(
+            cx,
+            node,
+            "an integer literal wider than 4096 bits or with an invalid digit",
+        ),
+    }
 }
 
 /// A based number, sized or not (IEEE 1364-2005 §2.5.1).
@@ -379,21 +389,17 @@ fn based(
         if let Some(fill) = fill {
             return Value::Int(Vec4::filled(declared.unwrap_or(32), fill), sign_of(signed));
         }
-        let Some(magnitude) = digits.parse::<u128>().ok() else {
-            return unsupported(
-                cx,
-                node,
-                "a decimal based number that is not readable or wider than 128 bits",
-            );
+        let Ok(bits) = decimal_magnitude(&digits, declared.unwrap_or(4096)) else {
+            return unsupported(cx, node, "this based decimal literal");
         };
-        // An unsized based number is at least 32 bits and grows to hold its
-        // digits (IEEE 1364-2005 §2.5.1).
-        let width = declared.unwrap_or_else(|| match 128 - magnitude.leading_zeros() {
-            0..=32 => 32,
-            33..=64 => 64,
-            _ => 128,
-        });
-        return Value::Int(Vec4::from_u128(width, magnitude), sign_of(signed));
+        if declared.is_none() && bits.len() > 4096 {
+            return unsupported(cx, node, "a based decimal literal wider than 4096 bits");
+        }
+        let width = declared.unwrap_or_else(|| (bits.len() as u32).max(32));
+        return Value::Int(
+            Vec4::from_bits(&bits).resized(width, Sign::Unsigned),
+            sign_of(signed),
+        );
     }
     let mut bits: Vec<Bit> = Vec::new();
     for character in digits.chars() {
