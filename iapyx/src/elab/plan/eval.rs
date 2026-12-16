@@ -269,14 +269,14 @@ fn sign_of(signed: bool) -> Sign {
 }
 
 /// The text of a string literal without its quotes, its escapes read
-/// (IEEE 1364-2005 §2.6).
+/// (IEEE 1364-2005 §2.6; IEEE 1800-2017 §5.9.2).
 pub(super) fn unescape(literal: &str) -> String {
     let body = literal
         .strip_prefix('"')
         .and_then(|body| body.strip_suffix('"'))
         .unwrap_or(literal);
     let mut out = String::new();
-    let mut characters = body.chars();
+    let mut characters = body.chars().peekable();
     while let Some(character) = characters.next() {
         if character != '\\' {
             if character != '\n' && character != '\r' {
@@ -293,10 +293,23 @@ pub(super) fn unescape(literal: &str) -> String {
             Some('f') => out.push('\u{0c}'),
             Some('a') => out.push('\u{07}'),
             Some('d') => out.push('$'),
+            Some('x') => {
+                if let Some(first) = characters.peek().and_then(|digit| digit.to_digit(16)) {
+                    characters.next();
+                    let mut value = first as u8;
+                    if let Some(second) = characters.peek().and_then(|digit| digit.to_digit(16)) {
+                        characters.next();
+                        value = value * 16 + second as u8;
+                    }
+                    out.push(char::from(value));
+                } else {
+                    out.push_str("\\x");
+                }
+            }
             Some(digit @ '0'..='7') => {
                 let mut value = digit.to_digit(8).unwrap_or(0);
                 for _ in 0..2 {
-                    match characters.clone().next() {
+                    match characters.peek() {
                         Some(next @ '0'..='7') => {
                             value = value * 8 + next.to_digit(8).unwrap_or(0);
                             characters.next();

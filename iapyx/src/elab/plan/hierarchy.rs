@@ -975,7 +975,7 @@ impl Builder {
             scope,
         };
         match eval::eval(&mut cx, node) {
-            Value::Error | Value::Str(_) => Err(node.text_range()),
+            Value::Error => Err(node.text_range()),
             value => Ok(value.truth().unwrap_or(false)),
         }
     }

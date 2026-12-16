@@ -277,6 +277,19 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
         Language::SystemVerilog,
     ),
     (
+        "hexadecimal string escapes in generate and ternary conditions",
+        r#"module top;
+  localparam ZERO = ("\x00") ? 1 : 0;
+  localparam MIXED = ("\x00A") ? 1 : 0;
+  if ("\x00") begin : wrong_zero initial $display("%m"); end
+  else begin : zero initial $display("%m"); end
+  if ("\x00A") begin : mixed initial $display("%m"); end
+  else begin : wrong_mixed initial $display("%m"); end
+  initial $display("%m %0d %0d", ZERO, MIXED);
+endmodule"#,
+        Language::SystemVerilog,
+    ),
+    (
         "attribute instances after operators",
         concat!(
             "module top;\n",
