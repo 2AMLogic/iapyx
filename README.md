@@ -8,11 +8,12 @@ as one job. Named for the brother of Icarus who kept flying.
 rules, the kernel's four-state value layer (`iapyx-value`), the preprocessor
 (`iapyx-preproc`), the first parsing stage, `iapyx-syntax` (the
 Verilog-2005 lexer and parser with a lossless syntax tree, which also
-reads SystemVerilog, its synthesizable half and its verification half),
-and the first parts of elaboration in `iapyx`. The crate builds the
-instance hierarchy, resolves parameters, `defparam` and generate
-constructs, types expressions and evaluates constant expressions. No
-performance claim is made until one is measured and committed with its method.
+reads SystemVerilog, its synthesizable half and its verification
+half), and the elaborator in `iapyx`. The crate types expressions,
+evaluates constants, resolves instance hierarchies, parameters, `defparam`
+and generate constructs, and lowers ports, objects and processes into the
+design tables. No performance claim is made until one is measured and
+committed with its method.
 
 ## Why another simulator
 
@@ -96,9 +97,11 @@ keeps both references' baselines.
 - [`docs/typing.md`](docs/typing.md) covers the type system, expression
   typing and constant evaluation. [`docs/typing-coverage.md`](docs/typing-coverage.md)
   lists the rules implemented and where the reference simulators disagree.
-- [`docs/elaboration-coverage.md`](docs/elaboration-coverage.md) tracks
-  elaboration by section of IEEE 1364 and 1800 and documents the instance
-  tree and reference disagreements.
+- [`docs/elaborated-design.md`](docs/elaborated-design.md): the design tables
+  and source locations the kernel can read directly.
+- [`docs/elaboration-coverage.md`](docs/elaboration-coverage.md): which
+  sections of IEEE 1364 and 1800 elaboration reads, the instance tree it
+  builds, and where the two references disagree.
 - [`docs/benchmarks.md`](docs/benchmarks.md): the rules every published
   performance number follows, the three benchmarks and the reference
   baselines, run by [`tools/bench`](tools/bench/README.md).
