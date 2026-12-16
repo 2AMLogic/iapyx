@@ -25,11 +25,12 @@ which productions are read is in
   `always_ff`, `always_latch` and `final`, the extended operators and
   assignment forms (`inside`, `matches`, casts, streaming concatenation,
   assignment patterns, `++` and `--`, the compound assignments), the new
-  statements (`do`, `foreach`, `return`, `break`, `continue`), tasks and
-  functions with their new argument forms, and generate constructs in a
-  body or a region. The verification half, classes, assertions,
-  constraints and coverage, is not read yet: each construct is reported
-  by name and skipped whole, and the rest of the file is parsed.
+  statements (`do`, `foreach`, `return`, `break`, `continue`,
+  `wait_order`), tasks and functions with their new argument forms, and
+  generate constructs in a body or a region. The verification half,
+  classes, assertions, constraints and coverage, is not read yet: each
+  construct is reported by name and skipped whole, and the rest of the
+  file is parsed.
   [`docs/grammar-coverage.md`](../docs/grammar-coverage.md) lists every
   section as done, partial or not started.
 - **A lossless tree.** Every byte of the source is in exactly one token,

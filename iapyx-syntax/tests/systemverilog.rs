@@ -71,6 +71,7 @@ impl Named for StmtKind {
             StmtKind::Delay(..) => "delay",
             StmtKind::Event(..) => "event",
             StmtKind::Wait(_) => "wait",
+            StmtKind::WaitOrder(_) => "wait-order",
             StmtKind::Disable(_) => "disable",
             StmtKind::Trigger(_) => "trigger",
             StmtKind::ProcdAssign(_) => "procd",
@@ -444,6 +445,16 @@ fn the_tokens_ieee_1800_adds() {
         vec![IDENT, PLUS2, PLUS, IDENT, IDENT, DASH2, DASH, IDENT]
     );
     assert_eq!(sv_kinds(":: : ::"), vec![COLON2, COLON, COLON2]);
+    // The pattern guard `&&&` is one token of IEEE 1800 (§12.6.1), as both
+    // references read it; Verilog-2005 has no such token.
+    assert_eq!(
+        sv_kinds("a &&& b a && &b"),
+        vec![IDENT, AND3, IDENT, IDENT, AND2, AMP, IDENT]
+    );
+    assert_eq!(
+        kinds("a &&& b", Language::Verilog2005),
+        vec![IDENT, AND2, AMP, IDENT]
+    );
 }
 
 #[test]
@@ -1459,7 +1470,8 @@ fn expressions_of_ieee_1800() {
     assert_eq!(expr("e.name()").kind(), CALL);
     let tagged = ast::TaggedExpr::cast(expr("tagged valid (10)")).unwrap();
     assert_eq!(tagged.member().unwrap().name(), Some("valid"));
-    assert_eq!(tagged.value().unwrap().text(), "10");
+    // The parentheses are the payload's own (§11.9).
+    assert_eq!(tagged.value().unwrap().text(), "(10)");
     assert_eq!(expr("b matches 1").kind(), MATCHES_EXPR);
     let postfix = ast::PostfixExpr::cast(expr("c++")).unwrap();
     assert_eq!(postfix.operator(), Some("++"));
@@ -1766,7 +1778,7 @@ fn deeply_nested_patterns_and_streams_are_reported_not_a_crash() {
 
 #[test]
 fn the_tree_round_trips_a_file_that_uses_every_added_construct() {
-    let source = "`timescale 1ns/1ps\ninterface bus #(parameter W = 8) (input logic clk);\n  logic [W-1:0] data;\n  modport m (input clk, output data);\nendinterface : bus\npackage p;\n  typedef enum { A, B } e_t;\n  function automatic int f(int x); return x + 1; endfunction\nendpackage : p\nmodule top import p::*; (input logic clk, output logic [7:0] q);\n  timeunit 1ns;\n  struct packed { logic [3:0] lo, hi; } s;\n  e_t state;\n  int mem[0:3], dyn[], q[$];\n  wire logic [7:0] w = '{default: '0};\n  always_ff @(posedge clk iff en) q <= #1ns mem[0] + 8'(s);\n  initial begin : blk\n    int i;\n    for (int j = 0; j < 4; j++) mem[j] = j;\n    do begin i++; end while (i < 3);\n    foreach (mem[k]) $display(\"%d\", mem[k]);\n    if (i inside {1, [2:3]}) q = {<< 8 {w}};\n    else void'(p::f(i));\n  end : blk\n  final $finish;\nendmodule : top\n";
+    let source = "`timescale 1ns/1ps\ninterface bus #(parameter W = 8) (input logic clk);\n  logic [W-1:0] data;\n  modport m (input clk, output data);\nendinterface : bus\npackage p;\n  typedef enum { A, B } e_t;\n  function automatic int f(int x); return x + 1; endfunction\nendpackage : p\nmodule top import p::*; (input logic clk, output logic [7:0] q);\n  timeunit 1ns;\n  struct packed { logic [3:0] lo, hi; } s;\n  e_t state;\n  typedef union tagged { void Empty; int Word; } u_t;\n  u_t u;\n  event done, ack;\n  int mem[0:3], dyn[], q[$];\n  wire logic [7:0] w = '{default: '0};\n  always_ff @(posedge clk iff en) q <= #1ns mem[0] + 8'(s);\n  initial begin : blk\n    int i;\n    for (int j = 0; j < 4; j++) mem[j] = j;\n    do begin i++; end while (i < 3);\n    foreach (mem[k]) $display(\"%d\", mem[k]);\n    if (i inside {1, [2:3]}) q = {<< 8 {w}};\n    else void'(p::f(i));\n    i = const'(3);\n    u = tagged Word i;\n    if (u matches tagged Word .v &&& (v > 0)) i = 1;\n    wait_order(done, ack) i = 1; else i = 0;\n  end : blk\n  final $finish;\nendmodule : top\n";
     let parsed = ok(source);
     assert_eq!(parsed.syntax().text(), source);
     let tokens: Vec<String> = parsed
@@ -2050,4 +2062,349 @@ fn a_pattern_binds_a_name_or_a_wildcard_under_tagged_and_in_a_case_arm() {
         "  end\n",
         "endmodule\n",
     ));
+}
+
+#[test]
+fn a_const_cast_reads_as_a_cast() {
+    // `const' ( expression )` casts to a constant type (§6.24). Verilator
+    // 5.054 accepts it; Icarus Verilog 13.0 reports a syntax error, on
+    // `const'(3)` as on `const'(3 + n)` and `const'(n)`.
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  int n;\n",
+        "  initial begin\n",
+        "    n = const'(3);\n",
+        "    n = int'(3);\n",
+        "    n = const'(3 + n);\n",
+        "    n = const'(n);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let casts: Vec<_> = ast::SourceFile::cast(parsed.syntax())
+        .unwrap()
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == CAST_EXPR)
+        .filter_map(ast::CastExpr::cast)
+        .map(|cast| {
+            (
+                cast.type_text().map(str::to_owned),
+                cast.expression().unwrap().text().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        casts,
+        [
+            (Some("const".to_owned()), "(3)".to_owned()),
+            (Some("int".to_owned()), "(3)".to_owned()),
+            (Some("const".to_owned()), "(3 + n)".to_owned()),
+            (Some("const".to_owned()), "(n)".to_owned()),
+        ]
+    );
+    // The type of the cast is `const` alone: `const signed'(3)` is no
+    // cast of A.8.1, and both references reject it.
+    assert!(
+        !parse_systemverilog("module m; int n; initial n = const signed'(3); endmodule\n").is_ok()
+    );
+    // Verilog-2005 has no cast to a word: `const` names an identifier and
+    // the apostrophe is no token of the language.
+    assert!(!parse("module m; int n; initial n = const'(3); endmodule\n").is_ok());
+}
+
+#[test]
+fn a_tagged_union_expression_takes_a_bare_payload() {
+    // `tagged member [expression]` (§11.9): the payload stands bare, in
+    // parentheses or as an assignment pattern. Neither reference reads
+    // tagged unions: Icarus Verilog 13.0 reports a syntax error and
+    // Verilator 5.054 reports them unsupported, for the typedef itself.
+    let parsed = ok(concat!(
+        "typedef union tagged { void Empty; int Word; struct { int x; int y; } P; } u;\n",
+        "module m;\n",
+        "  u v;\n",
+        "  int x, r;\n",
+        "  initial begin\n",
+        "    v = tagged Word 5;\n",
+        "    v = tagged Word (x + 1);\n",
+        "    v = tagged Word -1;\n",
+        "    v = tagged Empty;\n",
+        "    v = tagged P '{ x: 1, y: 2 };\n",
+        "    r = f(tagged Word 1, x);\n",
+        "    if (v == tagged Word 1) r = 1;\n",
+        // A tagged pattern under `matches` is read by the pattern rules,
+        // and keeps the same payload nodes.
+        "    if (v matches tagged Word 5) r = 2;\n",
+        "    if (v matches tagged Word (1)) r = 2;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let tagged: Vec<ast::TaggedExpr> = ast::SourceFile::cast(parsed.syntax())
+        .unwrap()
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == TAGGED_EXPR)
+        .filter_map(ast::TaggedExpr::cast)
+        .collect();
+    assert_eq!(
+        tagged.iter().map(|t| t.text()).collect::<Vec<_>>(),
+        [
+            "tagged Word 5",
+            "tagged Word (x + 1)",
+            "tagged Word -1",
+            "tagged Empty",
+            "tagged P '{ x: 1, y: 2 }",
+            "tagged Word 1",
+            "tagged Word 1",
+            "tagged Word 5",
+            "tagged Word (1)",
+        ]
+    );
+    assert_eq!(
+        tagged
+            .iter()
+            .map(|t| t.member().unwrap().name().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        ["Word", "Word", "Word", "Empty", "P", "Word", "Word", "Word", "Word"]
+    );
+    assert_eq!(
+        tagged
+            .iter()
+            .map(|t| t.value().map(|value| value.text().to_owned()))
+            .collect::<Vec<_>>(),
+        [
+            Some("5".to_owned()),
+            Some("(x + 1)".to_owned()),
+            Some("-1".to_owned()),
+            None,
+            Some("'{ x: 1, y: 2 }".to_owned()),
+            Some("1".to_owned()),
+            Some("1".to_owned()),
+            Some("5".to_owned()),
+            Some("(1)".to_owned()),
+        ]
+    );
+    // The payload is an expression of the tree, its parentheses its own.
+    assert_eq!(
+        tagged
+            .iter()
+            .map(|t| t.value().map(|v| v.node().unwrap().kind()))
+            .collect::<Vec<_>>(),
+        [
+            Some(NUMBER),
+            Some(PAREN_EXPR),
+            Some(UNARY_EXPR),
+            None,
+            Some(ASSIGN_PATTERN),
+            Some(NUMBER),
+            Some(NUMBER),
+            Some(NUMBER),
+            Some(PAREN_EXPR),
+        ]
+    );
+    let pattern = ast::AssignPattern::cast(tagged[4].value().unwrap().node().unwrap().clone());
+    assert_eq!(pattern.unwrap().items().count(), 2);
+}
+
+#[test]
+fn a_pattern_guard_keeps_the_match_with_its_guard() {
+    // `expression matches pattern &&& expression` (§12.6.3): the guard is
+    // part of the `matches` expression and binds like the right operand of
+    // `&&`. Both references read `&&&` as one token; Verilator 5.054 then
+    // reports the expression unsupported, and Icarus Verilog 13.0 reads
+    // neither `matches` nor tagged unions.
+    let parsed = ok(concat!(
+        "typedef union tagged { int Word; } u;\n",
+        "module m;\n",
+        "  u v;\n",
+        "  int x, y, r;\n",
+        "  initial begin\n",
+        "    if (v matches tagged Word .x &&& (x > 0)) ;\n",
+        "    if (v matches 1 &&& x > 0 && y) ;\n",
+        "    if (v matches 1 &&& x > 0 ? x : y) ;\n",
+        "    if (v matches 1 && &y) ;\n",
+        "    case (v) matches\n",
+        "      tagged Word .x &&& (x > 0): r = 1;\n",
+        "      default: ;\n",
+        "    endcase\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let matches: Vec<ast::MatchesExpr> = ast::SourceFile::cast(parsed.syntax())
+        .unwrap()
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == MATCHES_EXPR)
+        .filter_map(ast::MatchesExpr::cast)
+        .collect();
+    assert_eq!(
+        matches.iter().map(|m| m.text()).collect::<Vec<_>>(),
+        [
+            "v matches tagged Word .x &&& (x > 0)",
+            "v matches 1 &&& x > 0",
+            "v matches 1 &&& x > 0",
+            // `&& &y` is the operator `&&` with a reduction, outside the
+            // `matches` expression.
+            "v matches 1",
+        ]
+    );
+    assert_eq!(matches[0].operand().unwrap().text(), "v");
+    assert_eq!(matches[0].pattern().unwrap().text(), "tagged Word .x");
+    // The guard is a node of its own, and `&& &y` with a space is still
+    // the operator `&&` with a reduction.
+    assert_eq!(
+        matches
+            .iter()
+            .map(|m| m.guard().as_ref().map(|guard| guard.text().to_owned()))
+            .collect::<Vec<_>>(),
+        [
+            Some("(x > 0)".to_owned()),
+            Some("x > 0".to_owned()),
+            Some("x > 0".to_owned()),
+            None,
+        ]
+    );
+    assert_eq!(
+        matches
+            .iter()
+            .map(|m| m.syntax().child_nodes(PATTERN_GUARD).count())
+            .collect::<Vec<_>>(),
+        [1, 1, 1, 0]
+    );
+    let unary: Vec<String> = ast::SourceFile::cast(parsed.syntax())
+        .unwrap()
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == UNARY_EXPR)
+        .map(|node| node.text().to_owned())
+        .collect();
+    assert_eq!(unary, ["&y".to_owned()]);
+    assert_eq!(
+        parsed
+            .syntax()
+            .descendant_tokens()
+            .filter(|token| token.kind() == AND3)
+            .count(),
+        4
+    );
+    // The guard binds like the right operand of `&&`: what follows at that
+    // precedence or looser belongs to the enclosing expression.
+    let of_text = |kind: SyntaxKind, text: &str| -> SyntaxNode {
+        parsed
+            .syntax()
+            .descendants()
+            .find(|node| node.kind() == kind && node.text() == text)
+            .unwrap_or_else(|| panic!("no {kind:?} with the text {text:?}"))
+    };
+    let operands = |text: &str| -> Vec<String> {
+        ast::exprs(&of_text(BINARY_EXPR, text))
+            .map(|operand| operand.text().to_owned())
+            .collect()
+    };
+    assert_eq!(
+        operands("v matches 1 &&& x > 0 && y"),
+        ["v matches 1 &&& x > 0", "y"]
+    );
+    assert_eq!(operands("v matches 1 && &y"), ["v matches 1", "&y"]);
+    let conditional = node(&parsed, CONDITIONAL_EXPR);
+    assert_eq!(conditional.text(), "v matches 1 &&& x > 0 ? x : y");
+    assert_eq!(
+        ast::exprs(&conditional)
+            .map(|operand| operand.text().to_owned())
+            .collect::<Vec<_>>(),
+        ["v matches 1 &&& x > 0", "x", "y"]
+    );
+    // A case arm's guard is the same node, apart from the arm's patterns.
+    let arm = ast::CaseItem::cast(node(&parsed, CASE_ITEM)).unwrap();
+    assert_eq!(
+        arm.patterns()
+            .map(|pattern| pattern.text().to_owned())
+            .collect::<Vec<_>>(),
+        ["tagged Word .x"]
+    );
+    assert_eq!(arm.guard().unwrap().text(), "(x > 0)");
+    assert_eq!(arm.statement().unwrap().text(), "r = 1;");
+    // `&&&` follows a pattern only: `x &&& y` is not an expression, as
+    // both references refuse it.
+    assert!(
+        !parse_systemverilog("module m; int x, y, r; initial r = x &&& y; endmodule\n").is_ok()
+    );
+}
+
+#[test]
+fn wait_order_waits_for_its_events_in_order() {
+    // `wait_order ( event {, event} ) action_block` (§15.5.4): the action
+    // is a statement, or one followed by `else` and another. Verilator
+    // 5.054 reports the statement unsupported and Icarus Verilog 13.0 a
+    // syntax error, on each of the four forms.
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  event a, b, c;\n",
+        "  int r;\n",
+        "  initial begin\n",
+        "    wait_order(a, b);\n",
+        "    wait_order(a, b, c) r = 1; else r = 0;\n",
+        "    wait_order(a, b) else r = 2;\n",
+        "    wait_order(top.a, b) begin r = 3; end\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let block = ast::SeqBlock::cast(node(&parsed, SEQ_BLOCK)).unwrap();
+    let shapes: Vec<&str> = block.statements().map(|stmt| stmt.kind().name()).collect();
+    assert_eq!(
+        shapes,
+        ["wait-order", "wait-order", "wait-order", "wait-order"]
+    );
+    let orders: Vec<ast::WaitOrderStmt> = ast::SourceFile::cast(parsed.syntax())
+        .unwrap()
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == WAIT_ORDER_STMT)
+        .filter_map(ast::WaitOrderStmt::cast)
+        .collect();
+    assert_eq!(orders.len(), 4);
+    let events = |at: usize| -> Vec<String> {
+        orders[at]
+            .events()
+            .map(|event| event.text().to_owned())
+            .collect()
+    };
+    assert_eq!(events(0), ["a", "b"]);
+    assert_eq!(events(1), ["a", "b", "c"]);
+    assert_eq!(events(3), ["top.a", "b"]);
+    let actions: Vec<(Option<String>, Option<String>)> = orders
+        .iter()
+        .map(|order| {
+            (
+                order.action().map(|stmt| stmt.text().to_owned()),
+                order.else_action().map(|stmt| stmt.text().to_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            (None, None),
+            (Some("r = 1;".to_owned()), Some("r = 0;".to_owned())),
+            (None, Some("r = 2;".to_owned())),
+            (Some("begin r = 3; end".to_owned()), None),
+        ]
+    );
+    assert!(matches!(
+        orders[1].else_action().unwrap().kind(),
+        StmtKind::Blocking(_)
+    ));
+    assert!(matches!(
+        orders[3].action().unwrap().kind(),
+        StmtKind::Seq(_)
+    ));
+    // An empty action is the null statement, not a statement of the view.
+    assert_eq!(node(&parsed, NULL_STMT).text(), ";");
+    // The events are separated by commas, and the header closes.
+    assert!(
+        !parse_systemverilog("module m; event a, b; initial wait_order(a b); endmodule\n").is_ok()
+    );
+    // Verilog-2005 has no such keyword: the same text calls a task.
+    let verilog = parse("module m; event a, b; initial wait_order(a, b); endmodule\n");
+    assert!(verilog.is_ok());
+    assert_eq!(node(&verilog, TASK_ENABLE).text(), "wait_order(a, b);");
 }

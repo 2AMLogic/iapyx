@@ -353,6 +353,10 @@ node_type!(
     WaitStmt = WAIT_STMT
 );
 node_type!(
+    /// A `wait_order` statement, with the events it waits for in order.
+    WaitOrderStmt = WAIT_ORDER_STMT
+);
+node_type!(
     /// A `disable` statement.
     DisableStmt = DISABLE_STMT
 );
@@ -761,6 +765,8 @@ pub enum StmtKind {
     /// `@event statement`, the statement being possibly empty.
     Event(EventControl, Option<Box<Stmt>>),
     Wait(WaitStmt),
+    /// `wait_order ( events ) statement [else statement]`.
+    WaitOrder(WaitOrderStmt),
     Disable(DisableStmt),
     Trigger(EventTrigger),
     ProcdAssign(ProcdAssign),
@@ -813,6 +819,7 @@ impl AstNode for Stmt {
                 REPEAT_STMT => StmtKind::Repeat(RepeatStmt::from_syntax(child)),
                 FOREVER_STMT => StmtKind::Forever(ForeverStmt::from_syntax(child)),
                 WAIT_STMT => StmtKind::Wait(WaitStmt::from_syntax(child)),
+                WAIT_ORDER_STMT => StmtKind::WaitOrder(WaitOrderStmt::from_syntax(child)),
                 DISABLE_STMT => StmtKind::Disable(DisableStmt::from_syntax(child)),
                 EVENT_TRIGGER => StmtKind::Trigger(EventTrigger::from_syntax(child)),
                 PROCD_ASSIGN => StmtKind::ProcdAssign(ProcdAssign::from_syntax(child)),
@@ -2164,6 +2171,14 @@ impl CaseItem {
         exprs(&self.0)
     }
 
+    /// The guard after `&&&` (§12.6.1), evaluated only when the pattern
+    /// matched, when the arm has one.
+    pub fn guard(&self) -> Option<SyntaxNode> {
+        self.0
+            .child_node(PATTERN_GUARD)
+            .and_then(|g| exprs(&g).next())
+    }
+
     /// The statement of the arm.
     pub fn statement(&self) -> Option<Stmt> {
         Stmt::cast(self.0.child_node(STMT)?)
@@ -2229,6 +2244,41 @@ impl WaitStmt {
     /// The body of the wait.
     pub fn body(&self) -> Option<Stmt> {
         Stmt::cast(self.0.child_node(STMT)?)
+    }
+}
+
+impl WaitOrderStmt {
+    /// The events waited for, in the order they have to trigger.
+    pub fn events(&self) -> impl Iterator<Item = PathExpr> + use<> {
+        self.0.children().filter_map(PathExpr::cast)
+    }
+
+    /// The statement that runs when they trigger in order, when there is
+    /// one and it is not empty.
+    pub fn action(&self) -> Option<Stmt> {
+        self.actions().0
+    }
+
+    /// The statement after `else`, which runs when one of them triggers out
+    /// of order, when there is one and it is not empty.
+    pub fn else_action(&self) -> Option<Stmt> {
+        self.actions().1
+    }
+
+    /// The statement before `else` and the one after it.
+    fn actions(&self) -> (Option<Stmt>, Option<Stmt>) {
+        let else_at = direct_tokens(&self.0)
+            .find(|token| token.kind() == KW_else)
+            .map_or(self.0.text_range().end, |token| token.text_range().start);
+        let mut actions = (None, None);
+        for statement in self.0.children().filter_map(Stmt::cast) {
+            if statement.syntax().text_range().end <= else_at {
+                actions.0 = Some(statement);
+            } else {
+                actions.1 = Some(statement);
+            }
+        }
+        actions
     }
 }
 
@@ -2467,7 +2517,7 @@ node_type!(
     NewExpr = NEW_EXPR
 );
 node_type!(
-    /// `tagged member [( expression )]`.
+    /// A tagged union expression, `tagged member [expression]`.
     TaggedExpr = TAGGED_EXPR
 );
 node_type!(
@@ -2998,6 +3048,14 @@ impl MatchesExpr {
     pub fn pattern(&self) -> Option<SyntaxNode> {
         self.0.children().nth(1)
     }
+
+    /// The guard after `&&&` (§12.6.3), evaluated only when the pattern
+    /// matched, when there is one.
+    pub fn guard(&self) -> Option<SyntaxNode> {
+        self.0
+            .child_node(PATTERN_GUARD)
+            .and_then(|g| exprs(&g).next())
+    }
 }
 
 impl InsideExpr {
@@ -3108,9 +3166,10 @@ impl TaggedExpr {
         PathExpr::cast(self.0.child_node(PATH_EXPR)?)
     }
 
-    /// The value tagged with the member, when there is one.
+    /// The value tagged with the member, when there is one: `5` in
+    /// `tagged Word 5` and `(5)` as written in `tagged Word (5)`.
     pub fn value(&self) -> Option<Expr> {
-        first_expr(&self.0.child_node(ARG_LIST)?.child_node(ARG)?)
+        expr_of(self.0.children().nth(1)?)
     }
 }
 

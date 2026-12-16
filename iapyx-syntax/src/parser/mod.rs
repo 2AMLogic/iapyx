@@ -2928,7 +2928,7 @@ impl<'s> Parser<'s> {
     }
 
     /// The right side of `inside` and `matches` (§A.8.1, §11.4.13, §12.6.3):
-    /// a list in braces, or a pattern.
+    /// a list in braces, or a pattern with its optional guard.
     fn keyword_binary(&mut self, lhs_start: usize, kind: SyntaxKind) {
         self.events.insert(
             lhs_start,
@@ -2950,6 +2950,7 @@ impl<'s> Parser<'s> {
             self.expect(RBRACE);
         } else {
             self.pattern();
+            self.matches_guard();
         }
         self.events.push(Event::Finish);
     }

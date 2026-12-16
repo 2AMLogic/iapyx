@@ -43,11 +43,13 @@ standard allows (§22.14); the keywords of 1364-2005 stand for every
 generation of 1364 the directive may name. Read as Verilog-2005, the
 directive has no effect.
 
-IEEE 1800 adds four tokens besides its keywords: the apostrophe that
+IEEE 1800 adds six tokens besides its keywords: the apostrophe that
 opens an assignment pattern `'{ ... }` or a cast `int'(x)`, which
 Verilog-2005 reports as a stray `'`; the scope operator `::`; `++` and
-`--`, which Verilog-2005 reads as two signs; and the time literal, a
-number and its unit standing directly after it, `1ns`, `2.1ms` (§5.8).
+`--`, which Verilog-2005 reads as two signs; the time literal, a number
+and its unit standing directly after it, `1ns`, `2.1ms` (§5.8); the
+equivalence operator `<->` (§11.4.7); and the pattern guard `&&&`
+(§12.6.1), which Verilog-2005 reads as `&&` then `&`.
 
 A production of the verification half of IEEE 1800, a class, a program
 block, a sequence, an assertion, a clocking block or a covergroup, is
@@ -212,6 +214,35 @@ the file still parses.
   and what follows `matches` is a pattern, which binds as one operand:
   `a matches b ? x : y` is `(a matches b) ? x : y`. A pattern that is a
   constant expression ends at the `:` of its case arm.
+- `&&&` is one token of IEEE 1800, as both references read it;
+  Verilog-2005 reads `a &&& b` as `a && &b`. It follows a pattern, in a
+  `case ... matches` arm (§12.6.1) and after the `matches` operator
+  (§12.6.3), and is a `PATTERN_GUARD` node, the guard, which is evaluated
+  only when the pattern matched. Under `matches` the guard binds like the
+  right operand of `&&` (§11.3.2), so `a matches p &&& b || c` is
+  `(a matches p &&& b) || c`; `a matches p && &b`, with a space, is the
+  operator `&&` with a reduction. Elsewhere `&&&` is no expression: both
+  references refuse `x &&& y`. Verilator 5.054 reads the token and reports
+  the expression unsupported; in a case arm it refuses the guard
+  ("unexpected `&&&`"), which A.6.7.1 allows. Icarus Verilog 13.0 reads
+  neither `matches` nor tagged unions.
+- `const' ( expression )` is a cast whose type is `const` (§6.24): a
+  `CAST_EXPR` whose type text is `const`. `const signed'(x)` is no cast
+  of A.8.1. Verilator 5.054 accepts the constant cast; Icarus Verilog
+  13.0 reports a syntax error on it, and both reject `const signed'`.
+- `tagged member [expression]` (§11.9) takes its payload bare, in
+  parentheses or as an assignment pattern, each an expression child of
+  the `TAGGED_EXPR`, the parentheses the payload's own; a tagged pattern
+  under `matches` keeps its pattern. Neither reference reads tagged
+  unions: Icarus Verilog 13.0 reports a syntax error and Verilator 5.054
+  reports them unsupported, so the standard alone decides the tree.
+- `wait_order ( event {, event} ) statement [else statement]` (§15.5.4)
+  is a `WAIT_ORDER_STMT` whose events are `PATH_EXPR` nodes; the
+  statement before `else` and the one after it are the two statements
+  the view gives. An empty action is the null statement, as an empty
+  branch of an `if` is. Verilator 5.054 parses the four forms and reports
+  the statement unsupported; Icarus Verilog 13.0 reports a syntax error
+  on each.
 - The key of an assignment pattern's element is found by a bounded look
   ahead: a `:` before the next `,` or `}` at the element's depth that is
   not the `:` of a conditional operator. The look ahead stops after 256
