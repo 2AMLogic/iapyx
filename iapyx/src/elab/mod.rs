@@ -85,6 +85,8 @@ pub struct Definition {
     /// header's first, in the order they are declared. A parameter declared
     /// inside a generate block belongs to the block's scopes instead.
     pub params: Vec<Declared>,
+    has_parameter_ports: bool,
+    port_names: Vec<String>,
     /// The items of the body, in order.
     pub items: Vec<Item>,
 }
@@ -136,6 +138,7 @@ pub enum Origin {
 pub struct Parameter {
     pub name: String,
     pub value: Value,
+    packed_range: Option<(i128, i128)>,
     /// A `localparam`.
     pub local: bool,
     pub origin: Origin,
@@ -246,6 +249,8 @@ impl Design {
                 name,
                 file,
                 params: Vec::new(),
+                has_parameter_ports: false,
+                port_names: Vec::new(),
                 items: Vec::new(),
             };
             if kind != DefinitionKind::Primitive {
@@ -255,7 +260,35 @@ impl Design {
                         .collect(),
                     _ => ast::ModuleDecl::from_syntax(node.clone()).items().collect(),
                 };
-                definition.params = definition_params(&node, kind, &items);
+                let header = match kind {
+                    DefinitionKind::Interface => ast::InterfaceDecl::from_syntax(node).header(),
+                    _ => ast::ModuleDecl::from_syntax(node).header(),
+                };
+                if let Some(header) = header {
+                    if let Some(params) = header.params() {
+                        definition.has_parameter_ports = true;
+                        definition.params.extend(param::collect(&params, true));
+                    }
+                    if let Some(ports) = header.ports() {
+                        for port in ports.ports() {
+                            if let Some(name) = ast::Port::cast(port.clone())
+                                .and_then(|port| port.name().map(str::to_owned))
+                            {
+                                definition.port_names.push(name);
+                            }
+                            definition.port_names.extend(
+                                port.child_nodes(iapyx_syntax::SyntaxKind::DECL_ITEM)
+                                    .filter_map(ast::DeclItem::cast)
+                                    .filter_map(|decl| decl.name().map(str::to_owned)),
+                            );
+                        }
+                    }
+                }
+                for item in body_items(&items) {
+                    if let ast::GenerateKind::Item(Item::Param(decl)) = item {
+                        definition.params.extend(param::collect(&decl, false));
+                    }
+                }
                 definition.items = items;
             }
             design.definitions.push(definition);
@@ -381,25 +414,10 @@ fn kind_name(kind: DefinitionKind) -> &'static str {
     }
 }
 
-/// The parameters of a definition: those of the header and those declared
-/// directly in the body (IEEE 1364-2005 A.1.2, A.2.1).
-fn definition_params(
-    node: &iapyx_syntax::SyntaxNode,
-    kind: DefinitionKind,
-    items: &[Item],
-) -> Vec<Declared> {
-    let mut params = Vec::new();
-    let header = match kind {
-        DefinitionKind::Interface => ast::InterfaceDecl::from_syntax(node.clone()).header(),
-        _ => ast::ModuleDecl::from_syntax(node.clone()).header(),
-    };
-    if let Some(header) = header.and_then(|header| header.params()) {
-        params.extend(param::collect(&header, true));
-    }
-    for item in items {
-        if let Item::Param(decl) = item {
-            params.extend(param::collect(decl, false));
-        }
-    }
-    params
+// A generate region contributes its items directly to the enclosing scope.
+fn body_items(items: &[Item]) -> impl Iterator<Item = ast::GenerateKind> + '_ {
+    items.iter().flat_map(|item| match item {
+        Item::Generate(region) => region.items().map(|item| item.kind()).collect(),
+        item => vec![ast::GenerateKind::Item(item.clone())],
+    })
 }

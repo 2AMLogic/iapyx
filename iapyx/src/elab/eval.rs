@@ -2,10 +2,9 @@
 //! of a range bound and of a generate condition (IEEE 1364-2005 §12.2.2,
 //! §12.4; IEEE 1800 §6.20.2, §27.3, §27.4).
 //!
-//! An expression is evaluated self-determined (IEEE 1800 §11.8.2): every
-//! operand keeps its own width and signedness and each operator gives its
-//! result the width and signedness of Table 11-21. The operators run on
-//! [`Vec4`], so `x` and `z` propagate as they do at run time.
+//! Context-determined integral operands use the enclosing expression's width
+//! and signedness (IEEE 1800 §11.8.2). Self-determined operands, including
+//! concatenation elements and shift counts, keep their own type.
 //!
 //! What a name means is left to [`Constants`]: the scope the expression is
 //! written in answers for a simple identifier. Anything else the tree may
@@ -13,18 +12,17 @@
 //! later stage, is reported where it stands and gives [`Value::Error`].
 
 use iapyx_syntax::ast::AstNode;
-use iapyx_syntax::SyntaxElement;
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::SyntaxNode;
+use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::value::Value;
 
 /// What an expression may ask of the scope it is written in.
 pub trait Constants {
-    /// The constant a simple identifier names in this scope, when it names
-    /// one. A name that names nothing is reported and gives `None`.
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Value>;
+    /// The constant and its declared packed bounds, when present.
+    /// A name that names nothing is reported and gives `None`.
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)>;
 
     /// Reports an error at `node`.
     fn report(&mut self, node: &SyntaxNode, message: String);
@@ -32,35 +30,171 @@ pub trait Constants {
 
 /// Evaluates `node` as a constant expression.
 pub fn eval(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
-    match node.kind() {
+    eval_with_width(cx, node, None)
+}
+
+pub(super) fn eval_with_width(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    width: Option<u32>,
+) -> Value {
+    prepare(cx, node).evaluate(width)
+}
+
+/// The operands of an integral expression are prepared once so the result type
+/// can flow back down through them before any width-dependent operation runs.
+enum Prepared {
+    Value(Value),
+    Integral(Integral),
+}
+
+struct Integral {
+    width: u32,
+    sign: Sign,
+    kind: IntegralKind,
+}
+
+enum IntegralKind {
+    Bits(Vec4),
+    Fill(Bit),
+    Unary(SyntaxKind, Box<Integral>),
+    Binary(SyntaxKind, Box<(Integral, Integral)>),
+    ShiftOrPower(SyntaxKind, Box<Integral>, Box<Integral>),
+    Select(Bit, Box<(Integral, Integral)>),
+}
+
+impl Prepared {
+    fn evaluate(self, width: Option<u32>) -> Value {
+        match self.into_integral() {
+            Ok(value) => {
+                let width = value.width.max(width.unwrap_or(0));
+                let sign = value.sign;
+                Value::Int(value.bits(width, sign), sign)
+            }
+            Err(value) => value,
+        }
+    }
+
+    fn into_integral(self) -> Result<Integral, Value> {
+        match self {
+            Self::Integral(integral) => Ok(integral),
+            Self::Value(Value::Int(bits, sign)) => Ok(Integral {
+                width: bits.width(),
+                sign,
+                kind: IntegralKind::Bits(bits),
+            }),
+            Self::Value(value) => Err(value),
+        }
+    }
+}
+
+impl Integral {
+    fn bits(self, width: u32, sign: Sign) -> Vec4 {
+        match self.kind {
+            IntegralKind::Bits(bits) => bits.resized(width, sign),
+            IntegralKind::Fill(fill) => Vec4::filled(width, fill),
+            IntegralKind::Unary(op, operand) => {
+                let bits = operand.bits(width, sign);
+                match op {
+                    PLUS => bits,
+                    DASH => bits.neg(width, sign),
+                    TILDE => bits.not(width, sign),
+                    _ => unreachable!("context-determined unary operator"),
+                }
+            }
+            IntegralKind::Binary(op, operands) => {
+                let (lhs, rhs) = *operands;
+                integral_binary(
+                    op,
+                    &lhs.bits(width, sign),
+                    &rhs.bits(width, sign),
+                    width,
+                    sign,
+                    sign,
+                )
+                .expect("context-determined integral binary operator")
+                .0
+            }
+            IntegralKind::ShiftOrPower(op, lhs, rhs) => {
+                let rhs_sign = rhs.sign;
+                let rhs_width = rhs.width;
+                integral_binary(
+                    op,
+                    &lhs.bits(width, sign),
+                    &rhs.bits(rhs_width, rhs_sign),
+                    width,
+                    sign,
+                    rhs_sign,
+                )
+                .expect("shift or power")
+                .0
+            }
+            IntegralKind::Select(condition, arms) => {
+                let (then, otherwise) = *arms;
+                match condition {
+                    Bit::One => then.bits(width, sign),
+                    Bit::Zero => otherwise.bits(width, sign),
+                    _ => Vec4::select(
+                        &Vec4::from_bits(&[condition]),
+                        &then.bits(width, sign),
+                        &otherwise.bits(width, sign),
+                        width,
+                        sign,
+                    ),
+                }
+            }
+        }
+    }
+}
+
+fn prepare(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
+    let value = match node.kind() {
         EXPR => match node
             .children_with_tokens()
             .find(|element| !element.is_trivia())
         {
-            Some(SyntaxElement::Node(inner)) => eval(cx, &inner),
-            Some(SyntaxElement::Token(token)) => {
-                if token.kind() == STRING {
-                    Value::Str(unescape(token.text()))
-                } else {
-                    unsupported(cx, node, "a lone token in a constant expression")
-                }
+            Some(SyntaxElement::Node(inner)) => return prepare(cx, &inner),
+            Some(SyntaxElement::Token(token)) if token.kind() == STRING => {
+                Value::Str(unescape(token.text()))
             }
+            Some(_) => unsupported(cx, node, "a lone token in a constant expression"),
             None => Value::Error,
         },
-        PAREN_EXPR => node
-            .children()
-            .next()
-            .map_or(Value::Error, |inner| eval(cx, &inner)),
-        // A `min:typ:max` range gives its typical value.
-        MIN_TYP_MAX => node
-            .children()
-            .nth(1)
-            .map_or(Value::Error, |inner| eval(cx, &inner)),
+        PAREN_EXPR | MIN_TYP_MAX => {
+            match node.children().nth(usize::from(node.kind() == MIN_TYP_MAX)) {
+                Some(inner) => return prepare(cx, &inner),
+                None => Value::Error,
+            }
+        }
+        NUMBER
+            if node
+                .first_token()
+                .is_some_and(|token| token.kind() == UNBASED) =>
+        {
+            let fill = match node.text().trim_end() {
+                "'0" => Bit::Zero,
+                "'1" => Bit::One,
+                "'x" | "'X" => Bit::X,
+                _ => Bit::Z,
+            };
+            return Prepared::Integral(Integral {
+                width: 1,
+                sign: Sign::Unsigned,
+                kind: IntegralKind::Fill(fill),
+            });
+        }
+        UNARY_EXPR => return unary(cx, node),
+        BINARY_EXPR => return binary_expr(cx, node),
+        CONDITIONAL_EXPR => return conditional(cx, node),
+        _ => eval_leaf(cx, node),
+    };
+    Prepared::Value(value)
+}
+
+fn eval_leaf(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+    match node.kind() {
         NUMBER => literal(cx, node),
         PATH_EXPR => path(cx, node),
-        UNARY_EXPR => unary(cx, node),
-        BINARY_EXPR => binary_expr(cx, node),
-        CONDITIONAL_EXPR => conditional(cx, node),
         CONCAT => concat(cx, node),
         REPLICATION => match replication(cx, node) {
             Ok(Some(bits)) => Value::Int(bits, Sign::Unsigned),
@@ -176,18 +310,6 @@ fn literal(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
             .parse::<f64>()
             .map_or_else(|_| unsupported(cx, node, "this real literal"), Value::Real);
     }
-    if node
-        .first_token()
-        .is_some_and(|token| token.kind() == UNBASED)
-    {
-        let fill = match node.text().trim_end() {
-            "'0" => Bit::Zero,
-            "'1" => Bit::One,
-            "'x" | "'X" => Bit::X,
-            _ => Bit::Z,
-        };
-        return Value::Int(Vec4::from_bits(&[fill]), Sign::Unsigned);
-    }
     if let Some(base) = number.base() {
         return based(cx, node, &number, base);
     }
@@ -297,20 +419,16 @@ fn based(
     if bits.is_empty() {
         return unsupported(cx, node, "a based number without digits");
     }
-    if let Some(size) = declared {
-        if bits.len() > size as usize {
-            bits.drain(..bits.len() - size as usize);
-        } else if bits.len() < size as usize {
-            // A number shorter than its size is filled from its leftmost bit,
-            // which is 0 unless it is x or z (IEEE 1364-2005 §4.8.1).
-            let missing = size as usize - bits.len();
-            bits.splice(..0, std::iter::repeat_n(bits[0], missing));
-        }
-    } else {
-        // An unsized based number is at least 32 bits and grows to hold its
-        // digits (IEEE 1364-2005 §2.5.1).
-        let missing = 32 - bits.len();
-        bits.splice(..0, std::iter::repeat_n(bits[0], missing));
+    let size = declared.map_or_else(|| bits.len().max(32), |size| size as usize);
+    if bits.len() > size {
+        bits.drain(..bits.len() - size);
+    } else if bits.len() < size {
+        // Only an x or z leading digit supplies padding (IEEE 1364-2005 §2.5.1).
+        let fill = match bits[0] {
+            Bit::X | Bit::Z => bits[0],
+            _ => Bit::Zero,
+        };
+        bits.splice(..0, std::iter::repeat_n(fill, size - bits.len()));
     }
     Value::Int(Vec4::from_bits(&bits), sign_of(signed))
 }
@@ -336,7 +454,7 @@ fn path(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let Some(name) = names[0].first_token_text() else {
         return Value::Error;
     };
-    let value = match cx.constant(name, node) {
+    let (value, range) = match cx.constant(name, node) {
         Some(value) => value,
         None => return Value::Error,
     };
@@ -346,13 +464,18 @@ fn path(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let selects: Vec<SyntaxNode> = node.child_nodes(SELECT).collect();
     match selects.as_slice() {
         [] => value,
-        [select] => part_select(cx, &value, select),
+        [select] => part_select(cx, &value, range, select),
         _ => unsupported(cx, node, "a multi-dimensional select of a constant"),
     }
 }
 
 /// `[msb:lsb]` or `[index]` of an integral constant.
-fn part_select(cx: &mut impl Constants, value: &Value, select: &SyntaxNode) -> Value {
+fn part_select(
+    cx: &mut impl Constants,
+    value: &Value,
+    range: Option<(i128, i128)>,
+    select: &SyntaxNode,
+) -> Value {
     let Value::Int(bits, _) = value else {
         return unsupported(cx, select, "a select of a value that is not an integer");
     };
@@ -377,62 +500,103 @@ fn part_select(cx: &mut impl Constants, value: &Value, select: &SyntaxNode) -> V
         Some(value @ Value::Int(_, _)) => value.to_i128(),
         _ => None,
     };
-    let msb = as_bound(first.as_ref());
-    let lsb = as_bound(second.as_ref().or(first.as_ref()));
-    let fits = |bound: i128| (0..=u32::MAX as i128).contains(&bound);
-    match (msb, lsb) {
-        (Some(msb), Some(lsb)) if !fits(msb) || !fits(lsb) => {
-            unsupported(cx, select, "a select of a constant out of range")
-        }
-        (Some(msb), Some(lsb)) => bits.part_select(msb as u32, lsb as u32).map_or_else(
-            || unsupported(cx, select, "a reversed select of a constant"),
-            |selected| Value::Int(selected, Sign::Unsigned),
-        ),
-        _ => unsupported(
+    let (Some(left), Some(right)) = (
+        as_bound(first.as_ref()),
+        as_bound(second.as_ref().or(first.as_ref())),
+    ) else {
+        return unsupported(
             cx,
             select,
             "a select whose bound is not a known constant integer",
-        ),
+        );
+    };
+    let (decl_left, decl_right) = range.unwrap_or((i128::from(bits.width()) - 1, 0));
+    let offset = |index: i128| {
+        if decl_left >= decl_right {
+            index.saturating_sub(decl_right)
+        } else {
+            decl_right.saturating_sub(index)
+        }
+    };
+    let high = offset(left);
+    let low = offset(right);
+    if (decl_left >= decl_right && left < right) || (decl_left < decl_right && left > right) {
+        return unsupported(cx, select, "a reversed select of a constant");
     }
+    let span = left.abs_diff(right);
+    if span >= 1 << 22 {
+        return unsupported(cx, select, "a select wider than 2^22 bits");
+    }
+    let width = span as u32 + 1;
+    let selected = if high < 0 || low >= i128::from(bits.width()) {
+        Vec4::filled(width, Bit::X)
+    } else if low >= 0 {
+        bits.part_select(high as u32, low as u32)
+            .expect("ordered, bounded offsets")
+    } else {
+        let base = Value::integer(low);
+        bits.part_select_indexed(
+            base.bits().expect("integer offset"),
+            Sign::Signed,
+            width,
+            true,
+        )
+    };
+    Value::Int(selected, Sign::Unsigned)
 }
 
-fn unary(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
-    let Some(operator) = node
-        .children_with_tokens()
-        .filter_map(SyntaxElement::into_token)
-        .find(|token| !token.is_trivia())
-    else {
-        return Value::Error;
-    };
-    let Some(operand) = node.children().next() else {
-        return Value::Error;
-    };
-    let operand = eval(cx, &operand);
+fn unary(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
+    if let (Some(op), Some(operand)) = (operator(node), node.children().next()) {
+        let operand = prepare(cx, &operand);
+        if matches!(op, PLUS | DASH | TILDE) {
+            match operand.into_integral() {
+                Ok(operand) => {
+                    return Prepared::Integral(Integral {
+                        width: operand.width,
+                        sign: operand.sign,
+                        kind: IntegralKind::Unary(op, Box::new(operand)),
+                    })
+                }
+                Err(value) => return Prepared::Value(unary_value(cx, node, op, value)),
+            }
+        }
+        return Prepared::Value(unary_value(cx, node, op, operand.evaluate(None)));
+    }
+    Prepared::Value(Value::Error)
+}
+
+fn unary_value(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    op: SyntaxKind,
+    operand: Value,
+) -> Value {
     match operand {
         Value::Error => Value::Error,
-        Value::Real(real) => match operator.kind() {
+        Value::Real(real) => match op {
             PLUS => Value::Real(real),
             DASH => Value::Real(-real),
             _ => unsupported(cx, node, "this operator on a real operand"),
         },
         Value::Str(_) => unsupported(cx, node, "this operator on a string"),
-        Value::Int(bits, sign) => {
-            let w = bits.width();
-            match operator.kind() {
-                PLUS => Value::Int(bits, sign),
-                DASH => Value::Int(bits.neg(w, sign), sign),
-                TILDE => Value::Int(bits.not(w, sign), sign),
-                BANG => bit(bits.logical_not()),
-                AMP => bit(bits.reduce_and()),
-                TILDE_AMP => bit(bits.reduce_nand()),
-                PIPE => bit(bits.reduce_or()),
-                TILDE_PIPE => bit(bits.reduce_nor()),
-                CARET => bit(bits.reduce_xor()),
-                TILDE_CARET | CARET_TILDE => bit(bits.reduce_xnor()),
-                _ => unsupported(cx, node, "this unary operator"),
-            }
-        }
+        Value::Int(bits, _) => match op {
+            BANG => bit(bits.logical_not()),
+            AMP => bit(bits.reduce_and()),
+            TILDE_AMP => bit(bits.reduce_nand()),
+            PIPE => bit(bits.reduce_or()),
+            TILDE_PIPE => bit(bits.reduce_nor()),
+            CARET => bit(bits.reduce_xor()),
+            TILDE_CARET | CARET_TILDE => bit(bits.reduce_xnor()),
+            _ => unsupported(cx, node, "this unary operator"),
+        },
     }
+}
+
+fn operator(node: &SyntaxNode) -> Option<SyntaxKind> {
+    node.children_with_tokens()
+        .filter_map(SyntaxElement::into_token)
+        .find(|token| !token.is_trivia())
+        .map(|token| token.kind())
 }
 
 /// `a -> b` and `a <-> b`, one bit (IEEE 1800 §11.4.7).
@@ -446,20 +610,90 @@ fn implication(a: &Vec4, b: &Vec4, equivalent: bool) -> Bit {
     both.logical_or(&neither)
 }
 
-fn binary_expr(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
-    let children: Vec<SyntaxNode> = node.children().take(2).collect();
-    let Some(operator) = node
-        .children_with_tokens()
-        .filter_map(SyntaxElement::into_token)
-        .find(|token| !token.is_trivia())
+fn binary_expr(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
+    let mut children = node.children();
+    let (Some(op), Some(lhs), Some(rhs)) = (operator(node), children.next(), children.next())
     else {
-        return unsupported(cx, node, "a binary expression without an operator");
+        return Prepared::Value(unsupported(cx, node, "an incomplete binary expression"));
     };
-    let (Some(lhs), Some(rhs)) = (children.first(), children.get(1)) else {
-        return unsupported(cx, node, "an incomplete binary expression");
+    let lhs = prepare(cx, &lhs);
+    let rhs = prepare(cx, &rhs);
+    let ordinary = matches!(
+        op,
+        PLUS | DASH | STAR | SLASH | PERCENT | AMP | PIPE | CARET | TILDE_CARET | CARET_TILDE
+    );
+    let lhs_determined = matches!(op, POW | SHL | ASHL | SHR | ASHR);
+    let comparison = matches!(op, EQ2 | NE | EQ3 | NE3 | LT | LE | GT | GE);
+    if ordinary || lhs_determined || comparison {
+        let to_value = |operand| match operand {
+            Ok(integral) => Prepared::Integral(integral).evaluate(None),
+            Err(value) => value,
+        };
+        match (lhs.into_integral(), rhs.into_integral()) {
+            (Ok(lhs), Ok(rhs)) if lhs_determined => Prepared::Integral(Integral {
+                width: lhs.width,
+                sign: lhs.sign,
+                kind: IntegralKind::ShiftOrPower(op, Box::new(lhs), Box::new(rhs)),
+            }),
+            (Ok(lhs), Ok(rhs)) => {
+                let width = width::binary(lhs.width, rhs.width);
+                let sign = expression_sign([lhs.sign, rhs.sign]);
+                if comparison {
+                    let lhs = Value::Int(lhs.bits(width, sign), sign);
+                    let rhs = Value::Int(rhs.bits(width, sign), sign);
+                    return Prepared::Value(binary_value(cx, node, op, lhs, rhs));
+                }
+                Prepared::Integral(Integral {
+                    width,
+                    sign,
+                    kind: IntegralKind::Binary(op, Box::new((lhs, rhs))),
+                })
+            }
+            (lhs, rhs) => Prepared::Value(binary_value(cx, node, op, to_value(lhs), to_value(rhs))),
+        }
+    } else {
+        Prepared::Value(binary_value(
+            cx,
+            node,
+            op,
+            lhs.evaluate(None),
+            rhs.evaluate(None),
+        ))
+    }
+}
+
+pub(super) fn compound_assignment(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    op: SyntaxKind,
+    lhs: Value,
+    rhs: Value,
+) -> Value {
+    let op = match op {
+        PLUS_EQ => PLUS,
+        DASH_EQ => DASH,
+        STAR_EQ => STAR,
+        SLASH_EQ => SLASH,
+        PERCENT_EQ => PERCENT,
+        AMP_EQ => AMP,
+        PIPE_EQ => PIPE,
+        CARET_EQ => CARET,
+        SHL_EQ => SHL,
+        SHR_EQ => SHR,
+        ASHL_EQ => ASHL,
+        ASHR_EQ => ASHR,
+        _ => return unsupported(cx, node, "this loop generate step"),
     };
-    let lhs = eval(cx, lhs);
-    let rhs = eval(cx, rhs);
+    binary_value(cx, node, op, lhs, rhs)
+}
+
+fn binary_value(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    op: SyntaxKind,
+    lhs: Value,
+    rhs: Value,
+) -> Value {
     if matches!(lhs, Value::Error) || matches!(rhs, Value::Error) {
         return Value::Error;
     }
@@ -469,7 +703,7 @@ fn binary_expr(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     if matches!(lhs, Value::Real(_)) || matches!(rhs, Value::Real(_)) {
         let a = lhs.to_f64().unwrap_or(0.0);
         let b = rhs.to_f64().unwrap_or(0.0);
-        return match operator.kind() {
+        return match op {
             PLUS => Value::Real(a + b),
             DASH => Value::Real(a - b),
             STAR => Value::Real(a * b),
@@ -494,17 +728,7 @@ fn binary_expr(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     };
     let sign = expression_sign([*a_sign, *b_sign]);
     let w = width::binary(a.width(), b.width());
-    match operator.kind() {
-        PLUS => Value::Int(a.add(b, w, sign), sign),
-        DASH => Value::Int(a.sub(b, w, sign), sign),
-        STAR => Value::Int(a.mul(b, w, sign), sign),
-        SLASH => Value::Int(a.div(b, w, sign), sign),
-        PERCENT => Value::Int(a.rem(b, w, sign), sign),
-        POW => Value::Int(a.pow(b, a.width(), *a_sign, *b_sign), *a_sign),
-        AMP => Value::Int(a.and(b, w, sign), sign),
-        PIPE => Value::Int(a.or(b, w, sign), sign),
-        CARET => Value::Int(a.xor(b, w, sign), sign),
-        TILDE_CARET | CARET_TILDE => Value::Int(a.xnor(b, w, sign), sign),
+    match op {
         EQ2 => bit(a.eq(b, sign)),
         NE => bit(a.ne(b, sign)),
         EQ3 => bit(a.case_eq(b, sign)),
@@ -517,11 +741,40 @@ fn binary_expr(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         OR2 => bit(a.logical_or(b)),
         ARROW => bit(implication(a, b, false)),
         EQUIV => bit(implication(a, b, true)),
-        SHL | ASHL => Value::Int(a.shl(b, a.width(), *a_sign), *a_sign),
-        SHR => Value::Int(a.shr(b, a.width(), *a_sign), *a_sign),
-        ASHR => Value::Int(a.shr_arithmetic(b, a.width(), *a_sign), *a_sign),
-        _ => unsupported(cx, node, "this binary operator"),
+        POW | SHL | ASHL | SHR | ASHR => integral_binary(op, a, b, a.width(), *a_sign, *b_sign)
+            .map_or(Value::Error, |(bits, sign)| Value::Int(bits, sign)),
+        _ => integral_binary(op, a, b, w, sign, sign).map_or_else(
+            || unsupported(cx, node, "this binary operator"),
+            |(bits, sign)| Value::Int(bits, sign),
+        ),
     }
+}
+
+fn integral_binary(
+    op: SyntaxKind,
+    a: &Vec4,
+    b: &Vec4,
+    width: u32,
+    sign: Sign,
+    rhs_sign: Sign,
+) -> Option<(Vec4, Sign)> {
+    let bits = match op {
+        PLUS => a.add(b, width, sign),
+        DASH => a.sub(b, width, sign),
+        STAR => a.mul(b, width, sign),
+        SLASH => a.div(b, width, sign),
+        PERCENT => a.rem(b, width, sign),
+        POW => a.pow(b, width, sign, rhs_sign),
+        AMP => a.and(b, width, sign),
+        PIPE => a.or(b, width, sign),
+        CARET => a.xor(b, width, sign),
+        TILDE_CARET | CARET_TILDE => a.xnor(b, width, sign),
+        SHL | ASHL => a.shl(b, width, sign),
+        SHR => a.shr(b, width, sign),
+        ASHR => a.shr_arithmetic(b, width, sign),
+        _ => return None,
+    };
+    Some((bits, sign))
 }
 
 fn real_comparison(truth: bool) -> Value {
@@ -530,44 +783,78 @@ fn real_comparison(truth: bool) -> Value {
 
 /// `c ? a : b` (IEEE 1364-2005 §5.1.9): the result is as wide as the wider
 /// branch, and an ambiguous condition merges the branches bit by bit.
-fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
     let mut children = node.children();
     let (Some(condition), Some(then), Some(otherwise)) =
         (children.next(), children.next(), children.next())
     else {
-        return unsupported(cx, node, "an incomplete conditional expression");
-    };
-    let condition = eval(cx, &condition);
-    let then = eval(cx, &then);
-    let otherwise = eval(cx, &otherwise);
-    if matches!(condition, Value::Error)
-        || matches!(then, Value::Error)
-        || matches!(otherwise, Value::Error)
-    {
-        return Value::Error;
-    }
-    match condition.truth() {
-        Some(true) => return then,
-        Some(false) => return otherwise,
-        None => {}
-    }
-    match (&then, &otherwise) {
-        (Value::Int(t, t_sign), Value::Int(f, f_sign)) => {
-            let sign = expression_sign([*t_sign, *f_sign]);
-            let w = width::conditional(t.width(), f.width());
-            let Value::Int(c, _) = &condition else {
-                return Value::Error;
-            };
-            Value::Int(Vec4::select(c, t, f, w, sign), sign)
-        }
-        (Value::Real(_), _) | (_, Value::Real(_)) => Value::Real(0.0),
-        (Value::Str(a), Value::Str(b)) if a == b => then,
-        _ => unsupported(
+        return Prepared::Value(unsupported(
             cx,
             node,
-            "a conditional whose branches differ under an ambiguous condition",
-        ),
+            "an incomplete conditional expression",
+        ));
+    };
+    let condition = eval(cx, &condition);
+    let then = prepare(cx, &then).into_integral();
+    let otherwise = prepare(cx, &otherwise).into_integral();
+    if matches!(condition, Value::Error)
+        || matches!(then, Err(Value::Error))
+        || matches!(otherwise, Err(Value::Error))
+    {
+        return Prepared::Value(Value::Error);
     }
+    let truth = condition.truth();
+    let value = match (then, otherwise) {
+        (Ok(then), Ok(otherwise)) => {
+            let width = width::conditional(then.width, otherwise.width);
+            let sign = expression_sign([then.sign, otherwise.sign]);
+            let condition = match truth {
+                Some(true) => Bit::One,
+                Some(false) => Bit::Zero,
+                None => Bit::X,
+            };
+            return Prepared::Integral(Integral {
+                width,
+                sign,
+                kind: IntegralKind::Select(condition, Box::new((then, otherwise))),
+            });
+        }
+        (then, otherwise) => {
+            let to_value = |operand| match operand {
+                Ok(integral) => Prepared::Integral(integral).evaluate(None),
+                Err(value) => value,
+            };
+            let then = to_value(then);
+            let otherwise = to_value(otherwise);
+            let real = matches!(then, Value::Real(_)) || matches!(otherwise, Value::Real(_));
+            let selected = match truth {
+                Some(true) => then,
+                Some(false) => otherwise,
+                None if real => Value::Real(0.0),
+                None if then == otherwise => then,
+                None => unsupported(
+                    cx,
+                    node,
+                    "a conditional whose branches differ under an ambiguous condition",
+                ),
+            };
+            if real {
+                selected.to_f64().map_or_else(
+                    || {
+                        unsupported(
+                            cx,
+                            node,
+                            "a real conditional with a non-numeric branch value",
+                        )
+                    },
+                    Value::Real,
+                )
+            } else {
+                selected
+            }
+        }
+    };
+    Prepared::Value(value)
 }
 
 fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {

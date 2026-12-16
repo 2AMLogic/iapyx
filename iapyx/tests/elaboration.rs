@@ -550,3 +550,129 @@ fn every_module_nobody_instantiates_is_a_root_and_a_named_top_is_the_only_one() 
         "top.sv:1:1: error: no module named `nowhere` to elaborate"
     );
 }
+
+#[test]
+fn generate_regions_share_the_enclosing_scope_and_genvar_steps_build_each_iteration() {
+    let design = design(concat!(
+        "module legacy; parameter N = 3; endmodule\n",
+        "module top;\n",
+        "  localparam OUTER = K + 1;\n",
+        "  for (g = 1; g >= 0; g--) begin : descending end\n",
+        "  generate\n",
+        "    genvar g;\n",
+        "    localparam K = 3;\n",
+        "    if (K == 3) begin : active legacy #(9) u(); end\n",
+        "    for (genvar i = 0; i < 2; i++) begin : ascending end\n",
+        "    for (genvar j = 0; j < 4; j += 2) begin : stride end\n",
+        "  endgenerate\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(
+        paths(&design),
+        [
+            "top",
+            "top.descending[1]",
+            "top.descending[0]",
+            "top.active",
+            "top.active.u",
+            "top.ascending[0]",
+            "top.ascending[1]",
+            "top.stride[0]",
+            "top.stride[2]",
+        ]
+    );
+    assert_eq!(decimal(&design, "top.active.u", "N"), "9");
+    assert_eq!(decimal(&design, "top", "OUTER"), "4");
+}
+
+#[test]
+fn implicit_generate_names_avoid_declarations_in_the_same_scope() {
+    let design = design(concat!(
+        "module top;\n",
+        "  if (1) begin initial $display(\"%m\"); end\n",
+        "  for (genvar i = 0; i < 1; i++) begin initial $display(\"%m\"); end\n",
+        "  localparam genblk1 = 1, genblk01 = 1;\n",
+        "  wire genblk2;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(paths(&design), ["top", "top.genblk001", "top.genblk02[0]"]);
+}
+
+#[test]
+fn packed_parameter_context_sets_expression_width_and_select_bounds() {
+    let design = design(concat!(
+        "module inner #(parameter [8:0] P = 0, parameter [7:0] MASK = 0); endmodule\n",
+        "module top;\n",
+        "  inner #(.P(8'd255 + 8'd1), .MASK('1)) u();\n",
+        "  localparam LIT = 8'hF;\n",
+        "  localparam WIDE = 'h1_0000_0000;\n",
+        "  localparam [8:0] SUM = (8'd255 + 8'd1) | 8'd0;\n",
+        "  localparam [7:0] MASK = ('1);\n",
+        "  localparam [7:0] BITWISE = '1 ^ 8'h0f;\n",
+        "  localparam C = 1 ? 4'd3 : 8'd4;\n",
+        "  localparam CBITS = $bits(C);\n",
+        "  localparam [4:1] R = 4'b1000;\n",
+        "  localparam [1:4] ASC = 4'b1010;\n",
+        "  localparam [1:-2] NEG = 4'b0010;\n",
+        "  localparam RBIT = R[4], ASLICE = ASC[1:3], NBIT = NEG[-1];\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, expected) in [
+        ("LIT", "15"),
+        ("WIDE", "4294967296"),
+        ("SUM", "256"),
+        ("MASK", "255"),
+        ("BITWISE", "240"),
+        ("C", "3"),
+        ("CBITS", "8"),
+        ("RBIT", "1"),
+        ("ASLICE", "5"),
+        ("NBIT", "1"),
+    ] {
+        assert_eq!(decimal(&design, "top", name), expected, "{name}");
+    }
+    assert_eq!(decimal(&design, "top.u", "P"), "256");
+    assert_eq!(decimal(&design, "top.u", "MASK"), "255");
+}
+
+#[test]
+fn defparam_rhs_errors_survive_the_second_pass() {
+    let design = design(concat!(
+        "module child #(parameter A = 1, parameter B = 2);\n",
+        "  defparam A = 5;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  child u();\n",
+        "  defparam u.B = 3;\n",
+        "  defparam u.B = MISSING;\n",
+        "  specify specparam D = 2; endspecify\n",
+        "endmodule\n",
+    ));
+    assert_eq!(decimal(&design, "top.u", "A"), "5");
+    assert_eq!(decimal(&design, "top.u", "B"), "3");
+    let rendered = design.render_diagnostics();
+    assert!(
+        rendered.contains("top.sv:7:18: error: `MISSING` does not name a parameter"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("top.sv:8:3: error: not supported yet: a specify block"),
+        "{rendered}"
+    );
+    assert_eq!(rendered.lines().count(), 2, "{rendered}");
+}

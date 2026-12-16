@@ -122,7 +122,7 @@ impl Probe<'_> {
 }
 
 impl Constants for Probe<'_> {
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Value> {
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
         let scope = &self.design.scopes[self.scope];
         if let ScopeKind::Generate {
             genvar: Some((variable, value)),
@@ -130,11 +130,11 @@ impl Constants for Probe<'_> {
         } = &scope.kind
         {
             if variable == name {
-                return Some(Value::integer(*value));
+                return Some((Value::integer(*value), None));
             }
         }
         match self.design.parameter(self.scope, name) {
-            Some(parameter) => Some(parameter.value.clone()),
+            Some(parameter) => Some((parameter.value.clone(), parameter.packed_range)),
             None => {
                 self.report(
                     at,

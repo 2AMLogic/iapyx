@@ -142,6 +142,47 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
         Language::SystemVerilog,
     ),
     (
+        "generate region declarations, genvar updates, and legacy overrides",
+        concat!(
+            "module legacy; parameter N = 3; initial $display(\"%m N=%0d\", N); endmodule\n",
+            "module top;\n",
+            "  generate\n",
+            "    localparam K = 3;\n",
+            "    if (K == 3) begin : active legacy #(9) u(); end\n",
+            "    for (genvar i = 0; i < 2; i++) begin : g initial $display(\"%m\"); end\n",
+            "    for (genvar j = 1; j >= 0; j--) begin : down initial $display(\"%m\"); end\n",
+            "    for (genvar k = 0; k < 4; k += 2) begin : stride initial $display(\"%m\"); end\n",
+            "  endgenerate\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "packed parameter contexts and selects",
+        concat!(
+            "module leaf #(parameter [8:0] P = 0, parameter [7:0] M = 0);\n",
+            "  initial $display(\"%m P=%0d M=%0d\", P, M);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  localparam LIT = 8'hF;\n",
+            "  localparam WIDE = 'h1_0000_0000;\n",
+            "  localparam [8:0] SUM = 8'd255 + 8'd1;\n",
+            "  localparam [7:0] MASK = '1;\n",
+            "  localparam C = 1 ? 4'd3 : 8'd4;\n",
+            "  localparam [4:1] R = 4'b1000;\n",
+            "  localparam [1:4] A = 4'b1010;\n",
+            "  localparam [1:-2] N = 4'b0010;\n",
+            "  leaf #(.P(8'd255 + 8'd1), .M('1)) u();\n",
+            "  leaf v();\n",
+            "  defparam v.P = 8'd255 + 8'd1;\n",
+            "  defparam v.M = '1;\n",
+            "  initial $display(\"%m LIT=%0d WIDE=%0d SUM=%0d MASK=%0d C=%0d CBITS=%0d R=%0d A=%0d N=%0d\",\n",
+            "                   LIT, WIDE, SUM, MASK, C, $bits(C), R[4], A[1:3], N[-1]);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
         "gates",
         concat!(
             "module leaf; initial $display(\"%m\"); endmodule\n",
@@ -165,6 +206,18 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
 /// Programs Icarus Verilog accepts and Verilator does not, with the reason
 /// recorded: elaboration follows Icarus Verilog and the standard.
 const ICARUS_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "implicit generate names collide with declarations",
+        concat!(
+            "module top;\n",
+            "  if (1) begin initial $display(\"%m\"); end\n",
+            "  for (genvar i = 0; i < 1; i++) begin initial $display(\"%m\"); end\n",
+            "  localparam genblk1 = 1, genblk01 = 1;\n",
+            "  wire genblk2;\n",
+            "endmodule\n",
+        ),
+        "Icarus Verilog adds leading zeroes to the implicit names (IEEE 1800 §27.6); Verilator reports `Variable has same name as generate block`",
+    ),
     (
         "defparam over an instance override",
         concat!(
@@ -234,6 +287,14 @@ const REJECTED: &[&str] = &[
         "module top; inner u(); endmodule\n",
     ),
     "module top; parameter A = B, B = A; endmodule\n",
+    concat!(
+        "module leaf #(parameter A = 1, parameter B = 2); endmodule\n",
+        "module top;\n",
+        "  leaf u();\n",
+        "  defparam u.A = 3;\n",
+        "  defparam u.B = MISSING;\n",
+        "endmodule\n",
+    ),
 ];
 
 fn simulator(name: &str, flag: &str) -> Option<(PathBuf, String)> {

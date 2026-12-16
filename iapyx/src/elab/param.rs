@@ -136,17 +136,97 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
     }
 }
 
-/// A value in the type its declaration gives (IEEE 1364-2005 §12.2.2, §4.8):
-/// resized to a range or an integer type, converted to a real, or kept as
-/// the expression gave it.
-pub fn convert(cx: &mut impl Constants, value: Value, ty: &ParamType, node: &SyntaxNode) -> Value {
+#[derive(Clone, Copy)]
+pub(super) enum ResolvedType {
+    Inferred,
+    Real,
+    Integral {
+        width: u32,
+        sign: Sign,
+        range: Option<(i128, i128)>,
+    },
+    Error,
+}
+
+impl ResolvedType {
+    pub(super) fn width(self) -> Option<u32> {
+        match self {
+            Self::Integral { width, .. } => Some(width),
+            _ => None,
+        }
+    }
+
+    pub(super) fn range(self) -> Option<(i128, i128)> {
+        match self {
+            Self::Integral { range, .. } => range,
+            _ => None,
+        }
+    }
+}
+
+/// Resolve packed bounds in the declaring scope before evaluating the value.
+pub(super) fn resolve_type(
+    cx: &mut impl Constants,
+    ty: &ParamType,
+    node: &SyntaxNode,
+) -> ResolvedType {
     match ty {
-        ParamType::Inferred => value,
+        ParamType::Inferred => ResolvedType::Inferred,
         ParamType::Unsupported(what) => {
             cx.report(node, format!("not supported yet: {what}"));
-            Value::Error
+            ResolvedType::Error
         }
-        ParamType::Real => match value {
+        ParamType::Real => ResolvedType::Real,
+        ParamType::Integer { keyword } => {
+            let (width, sign) = eval::integer_type(keyword).unwrap_or((32, Sign::Signed));
+            ResolvedType::Integral {
+                width,
+                sign,
+                range: None,
+            }
+        }
+        ParamType::Range { msb, lsb, signed } => {
+            let msb = eval::eval(cx, msb);
+            let lsb = eval::eval(cx, lsb);
+            let (Some(left), Some(right)) = (msb.to_i128(), lsb.to_i128()) else {
+                if !matches!(msb, Value::Error) && !matches!(lsb, Value::Error) {
+                    cx.report(
+                        node,
+                        "a parameter range whose bounds are not constant integers".to_owned(),
+                    );
+                }
+                return ResolvedType::Error;
+            };
+            let span = left.abs_diff(right);
+            if span >= 1 << 22 {
+                cx.report(node, "a parameter range wider than 2^22 bits".to_owned());
+                return ResolvedType::Error;
+            }
+            ResolvedType::Integral {
+                width: span as u32 + 1,
+                sign: if *signed {
+                    Sign::Signed
+                } else {
+                    Sign::Unsigned
+                },
+                range: Some((left, right)),
+            }
+        }
+    }
+}
+
+/// Convert an evaluated expression to the parameter's declared type.
+pub(super) fn convert(
+    cx: &mut impl Constants,
+    value: Value,
+    ty: ResolvedType,
+    node: &SyntaxNode,
+) -> Value {
+    match ty {
+        ResolvedType::Inferred => value,
+        ResolvedType::Error => Value::Error,
+        ResolvedType::Integral { width, sign, .. } => to_integer(cx, value, width, sign, node),
+        ResolvedType::Real => match value {
             Value::Real(_) => value,
             Value::Int(_, _) => match value.to_f64() {
                 Some(real) => Value::Real(real),
@@ -164,46 +244,6 @@ pub fn convert(cx: &mut impl Constants, value: Value, ty: &ParamType, node: &Syn
             }
             Value::Error => Value::Error,
         },
-        ParamType::Integer { keyword } => {
-            let (width, sign) = eval::integer_type(keyword).unwrap_or((32, Sign::Signed));
-            to_integer(cx, value, width, sign, node)
-        }
-        ParamType::Range { msb, lsb, signed } => {
-            let msb = eval::eval(cx, msb);
-            let lsb = eval::eval(cx, lsb);
-            let (Some(msb), Some(lsb)) = (msb.to_i128(), lsb.to_i128()) else {
-                if !matches!(msb, Value::Error) && !matches!(lsb, Value::Error) {
-                    cx.report(
-                        node,
-                        "a parameter range whose bounds are not constant integers".to_owned(),
-                    );
-                }
-                return Value::Error;
-            };
-            let Some(span) = msb.checked_sub(lsb).map(|span| span.unsigned_abs()) else {
-                return Value::Error;
-            };
-            match span
-                .checked_add(1)
-                .and_then(|width| u32::try_from(width).ok())
-            {
-                Some(width) if width <= 1 << 22 => to_integer(
-                    cx,
-                    value,
-                    width,
-                    if *signed {
-                        Sign::Signed
-                    } else {
-                        Sign::Unsigned
-                    },
-                    node,
-                ),
-                _ => {
-                    cx.report(node, "a parameter range wider than 2^22 bits".to_owned());
-                    Value::Error
-                }
-            }
-        }
     }
 }
 
