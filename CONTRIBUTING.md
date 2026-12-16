@@ -160,10 +160,10 @@ never on a pull request. It runs the pull-request gates first: the three
 cargo commands above on both runners, then every check of the licence gate,
 where the spec-route check compares the tagged commit against `origin/main`,
 so a tag is expected on a `main` commit. It then checks that the tag, the
-crates and the changelog agree, packages the crates the workflow names with
-`cargo package`, and attaches them to a GitHub release for the tag, with the
-release's own section of the changelog as its notes. Nothing is published
-until all of that has passed.
+crates and the changelog agree, uses Cargo metadata to package every
+workspace crate with unrestricted publishing, and attaches them to a GitHub
+release for the tag, with the release's own section of the changelog as its
+notes. Nothing is published until all of that has passed.
 
 A dry run is the same workflow started by hand: its Run workflow button on
 the Actions tab, or `gh workflow run release.yml --ref <branch>`. It runs

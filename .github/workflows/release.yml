@@ -87,7 +87,15 @@ jobs:
           fi
 
       - name: Package the crates
-        run: cargo package -p iapyx -p iapyx-value
+        shell: bash
+        run: |
+          package_args=$(cargo metadata --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.publish == null) | "--package=\(.name)"') || {
+              echo "Could not select publishable workspace crates" >&2
+              exit 1
+            }
+          mapfile -t crates <<< "$package_args"
+          cargo package "${crates[@]}"
 
       - name: Show the packages
         run: ls -l target/package/*.crate
