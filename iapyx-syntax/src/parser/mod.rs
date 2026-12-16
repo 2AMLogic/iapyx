@@ -14,9 +14,11 @@
 //! opaque item, so a file that has not been preprocessed still parses.
 //!
 //! The productions of Verilog-2005 are in this file; the productions IEEE
-//! 1800 adds are in [`sv`], reached from the places a construct of either
-//! language may appear. A production the two languages share, a module
-//! header or a continuous assignment, is parsed here for both.
+//! 1800 adds to its synthesizable half are in `sv` and those of its
+//! verification half in `verification`, reached from the places a
+//! construct of either language may appear. A production the two
+//! languages share, a module header or a continuous assignment, is parsed
+//! here for both.
 
 mod sv;
 mod verification;

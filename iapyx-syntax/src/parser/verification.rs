@@ -44,6 +44,10 @@ impl<'s> Parser<'s> {
     pub(super) fn class_decl(&mut self) {
         let mark = self.start(CLASS_DECL);
         self.attributes();
+        if !self.enter_nest() {
+            self.complete(mark);
+            return;
+        }
         if !self.eat(KW_interface) {
             self.eat(KW_virtual);
         }
@@ -80,6 +84,7 @@ impl<'s> Parser<'s> {
         }
         self.expect(KW_endclass);
         self.end_label();
+        self.leave_nest();
         self.complete(mark);
     }
 
@@ -234,9 +239,14 @@ impl<'s> Parser<'s> {
     }
 
     fn constraint_item(&mut self) {
+        if !self.enter() {
+            self.error("constraints nested too deeply");
+            return;
+        }
         let item = self.start(CONSTRAINT_ITEM);
         self.constraint_expression();
         self.complete(item);
+        self.leave();
     }
 
     /// One `constraint_expression` (§A.2.4, §18.5): an expression, with an

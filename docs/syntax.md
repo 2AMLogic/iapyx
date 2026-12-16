@@ -49,13 +49,26 @@ Verilog-2005 reports as a stray `'`; the scope operator `::`; `++` and
 `--`, which Verilog-2005 reads as two signs; and the time literal, a
 number and its unit standing directly after it, `1ns`, `2.1ms` (§5.8).
 
-A production of the verification half of IEEE 1800, a class, a program
-block, a sequence, an assertion, a clocking block or a covergroup, is
-not read yet ([grammar-coverage.md](grammar-coverage.md)). It is not
-skipped silently either: the parser reports it by name, `class` is a
-SystemVerilog declaration this parser does not read yet, and skips it
-whole, to the keyword that closes it, so the rest of the file is parsed
-and one file reports one such diagnostic per construct.
+The verification half of IEEE 1800, the classes, the assertions, the
+constraints, the coverage, the clocking blocks and the program blocks,
+is read by the productions in `parser/verification.rs`, each into a node
+of its own kind ([grammar-coverage.md](grammar-coverage.md)). What is
+left, the checker of §17, is not skipped silently either: the parser
+reports it by name, `checker` is a SystemVerilog declaration this parser
+does not read yet, and skips it whole, to the keyword that closes it, so
+the rest of the file is parsed and one file reports one such diagnostic
+per construct.
+
+A property or a sequence expression is read in layers over the boolean
+expression: the sequence operators `##`, `throughout`, `within`,
+`intersect`, `and` and `or` bind tighter than the property operators,
+the implications `|->` and `|=>` group to the right over the `until`
+family, and `implies` and `iff` bind loosest of all (§16.12). A prefix
+operator, `not`, `always`, `nexttime` or an abort form, applies to the
+whole property that follows it. While one is being read the parser is in
+its property context: a parenthesised expression inside it is read as a
+property again, and a `[` after an operand may open a repetition, `[*3]`,
+rather than a select.
 
 ## Lossless by construction
 
@@ -228,10 +241,33 @@ the file still parses.
   an empty concatenation `{}` is the empty queue or string (§5.11).
 - `(lvalue = expression)` and `(lvalue += expression)` are assignments
   within an expression, in parentheses (§11.3.6).
-- A construct the verification half defines in the middle of a file is
-  skipped to its end keyword, `class` to `endclass`, counting the nested
-  ones; a statement of that half is skipped to its `;`, or to the end of
-  a block it opened.
+- A `checker` in the middle of a file is skipped to its `endchecker`,
+  counting the nested ones; a statement of the checker half is skipped to
+  its `;`, or to the end of a block it opened.
+- A method may be declared outside its class, `function void C::m()`, and
+  the name keeps its scope in one `NAME` node; a constructor is `function
+  new`, and its label after `endfunction` may be `new` (§8.7, §8.24). A
+  method qualified with `extern` or `pure` is a prototype that ends at
+  the `;` of its header; any other method has a body, which `endfunction`
+  or `endtask` closes, even when it is empty.
+- A class type with its parameter values, `C #(T)` or `pkg::C #(T)`, and
+  a `virtual` class or `virtual interface` as a type are a `CLASS_TYPE`
+  node inside the declaration's `DATA_TYPE`; the view finds the name
+  through it.
+- The lexer reads `|=>` as `|` then `=>`, `|->` as `|` then `->`, and
+  `##`, `#-#` and `#=#` as the tokens they are made of; the parser reads
+  each as one property operator. The nonblocking event trigger `->>` is
+  likewise `->` then `>` (§15.5.1), and `#1step`, the input skew of a
+  clocking block, is the number `1` and an identifier (§14.4).
+- A parameter of a header's list may have no default value, `#(int N,
+  int P)` of a class, where a `parameter` in a body may not. The value of
+  a type parameter may be a data type that is one keyword,
+  `localparam type T2 = int`, or a class type with its values.
+- The header of a `for` may declare several variables, each with its own
+  type: `for (int i = 0, bit c = 1; ...)` (§A.6.8).
+- A covergroup is closed by `endgroup` with no block: its items stand
+  between the `;` of its event and that keyword, a coverpoint's bins in a
+  `{ ... }` of their own (§19).
 
 ## Evidence from the suite
 
@@ -261,11 +297,11 @@ reports no syntax error in it; an elaboration error, an unsupported
 construct or a type error comes after a parse that succeeded. Icarus
 Verilog refuses many legal constructs of IEEE 1800 for their syntax, so
 a file either reference parses is required, and a test that declares
-itself illegal (`:should_fail_because:`) is not. The four files that a
-reference parses and this parser rejects are the test's `SV_DEFERRED`,
-each with the keyword of the verification half it uses, and the test
-reports an entry whose file no longer needs it. The numbers are in the
-crate's README.
+itself illegal (`:should_fail_because:`) is not. A file that a reference
+parses and this parser rejects goes into the test's `SV_DEFERRED` with
+the construct it uses, and the test reports an entry whose file no
+longer needs it; at the pinned revision the list is empty. The numbers
+are in the crate's README.
 
 ## Growing into SystemVerilog
 
@@ -287,9 +323,8 @@ crate's README.
   `.*` port connection, and a `parameter` inside a block.
 - What is read of IEEE 1800 and what is not is tracked by grammar
   section in [grammar-coverage.md](grammar-coverage.md), with a test
-  that keeps the table true. The verification half of the language, the
-  classes, the assertions, the constraints, the coverage and the
-  testbench constructs, is the part not read yet.
+  that keeps the table true. Of the verification half of the language only
+  the checker is not read yet.
 
 ## Measuring
 
