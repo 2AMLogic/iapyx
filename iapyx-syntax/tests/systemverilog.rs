@@ -5461,3 +5461,20 @@ fn open_ended_ranges_have_no_exact_count() {
         .collect();
     assert_eq!(counts, [Some("3".into()), None, None, None]);
 }
+
+#[test]
+fn a_nested_program_parses_after_other_items_and_after_another_program() {
+    for source in [
+        "module top; wire w; program p1; initial $display(\"1\"); endprogram assign w = 1'b0; endmodule",
+        "module top; program p1; initial $display(\"1\"); endprogram program p3; initial $display(\"3\"); endprogram endmodule",
+        "interface ifc; logic x; program p; initial $display(\"i\"); endprogram endinterface",
+    ] {
+        let parsed = ok(source);
+        let programs = parsed
+            .syntax()
+            .descendants()
+            .filter(|n| n.kind() == PROGRAM_DECL)
+            .count();
+        assert_eq!(programs, source.matches("endprogram").count(), "{source}");
+    }
+}

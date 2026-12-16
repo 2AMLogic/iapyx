@@ -1297,13 +1297,14 @@ impl SyntaxKind {
     }
 
     /// Whether a keyword opens an item of the verification half of IEEE
-    /// 1800, in a body or in a class: a class, a clocking block, a
-    /// property, a sequence, a covergroup, a constraint, or a method or a
+    /// 1800, in a body or in a class: a class, a program, a clocking
+    /// block, a property, a sequence, a covergroup, a constraint, or a method or a
     /// property of a class with its qualifiers.
     pub fn is_verification_item(self) -> bool {
         matches!(
             self,
             Self::KW_class
+                | Self::KW_program
                 | Self::KW_clocking
                 | Self::KW_property
                 | Self::KW_sequence

@@ -3921,7 +3921,9 @@ impl ConstraintItem {
         SolveBefore::cast(self.0.child_node(SOLVE_BEFORE)?)
     }
 
-    /// The `if`, the `foreach` or the `unique` constraint, when it is one.
+    /// The `if` or `foreach` constraint, when it is one. A `unique`
+    /// constraint starts no node of its own: its keyword and expressions
+    /// sit directly under the item.
     pub fn conditional(&self) -> Option<SyntaxNode> {
         self.0.child_node(PROPERTY_IF)
     }
@@ -4356,9 +4358,10 @@ impl SequenceRepeat {
         has_direct_token(&self.0, DOLLAR)
     }
 
-    /// Whether the repetition is any number of times, `[*]`.
+    /// Whether the repetition is any number of times, `[*]`; `[+]` is
+    /// one or more and reports `false` here (see `is_one_or_more`).
     pub fn is_unbounded(&self) -> bool {
-        exprs(&self.0).next().is_none() && !self.is_open()
+        exprs(&self.0).next().is_none() && !self.is_open() && !self.is_one_or_more()
     }
 
     /// Whether the repetition is `[+]`, one or more times.
