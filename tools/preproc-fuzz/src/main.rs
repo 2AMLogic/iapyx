@@ -153,8 +153,11 @@ fn check(text: &str) -> Result<(), String> {
         for position in std::iter::once(&diagnostic.primary)
             .chain(diagnostic.notes.iter().map(|note| &note.position))
         {
-            let file = result.map.file(position.span.file);
-            let physical = file.line_of(position.span.start as usize);
+            let Some(span) = position.span else {
+                return Err(format!("a diagnostic names no line: {position}"));
+            };
+            let file = result.map.file(span.file);
+            let physical = file.line_of(span.start as usize);
             if physical == 0 || physical as usize > file.text().lines().count() + 1 {
                 return Err(format!("a diagnostic names {} outside its file", position));
             }
