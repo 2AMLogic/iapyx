@@ -661,18 +661,27 @@ impl<'s> Parser<'s> {
     /// data_type name {dimension} [= value] {, ...} ;`, in the node `kind`.
     pub(super) fn sv_data_declaration(&mut self, kind: SyntaxKind) {
         let mark = self.start(kind);
-        self.sv_data_declaration_body();
+        self.sv_data_declaration_body(true);
         self.expect(SEMI);
         self.complete(mark);
     }
 
-    /// The data declaration without the `;` that ends it, for the header
-    /// of a `for` (§12.7.1 `for_variable_declaration`).
-    pub(super) fn sv_data_declaration_body(&mut self) {
+    /// The data declaration without the `;` that ends it. A `var` may
+    /// stand without a data type, which is then implicit (§A.2.1.1
+    /// `var_data_type`), wherever `implicit_type` holds: a declaration of
+    /// a body. The header of a `for` requires the type (§12.7.1
+    /// `for_variable_declaration`).
+    pub(super) fn sv_data_declaration_body(&mut self, implicit_type: bool) {
+        let mut var = false;
         while self.at_any(&[KW_const, KW_var]) || self.kind().is_lifetime() {
+            var |= self.at(KW_var);
             self.bump();
         }
-        self.sv_data_type();
+        if var && implicit_type {
+            self.sv_data_type_or_implicit();
+        } else {
+            self.sv_data_type();
+        }
         self.decl_items();
     }
 
@@ -1615,7 +1624,7 @@ impl<'s> Parser<'s> {
             // 0, bit c = 1; ...)` (§A.6.8 `for_variable_declaration`).
             loop {
                 let mark = self.start(VAR_DECL);
-                self.sv_data_declaration_body();
+                self.sv_data_declaration_body(false);
                 self.complete(mark);
                 if !self.at(COMMA) || !(self.nth(1) == KW_var || self.nth(1).is_data_type_keyword())
                 {

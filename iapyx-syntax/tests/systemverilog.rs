@@ -739,6 +739,62 @@ fn declarations_and_their_types() {
 }
 
 #[test]
+fn var_may_stand_without_a_data_type() {
+    // IEEE 1800-2017 §A.2.1.1: the data type after `var` may be left out,
+    // and is then implicit; a type named after `var` stays the type.
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  var v;\n",
+        "  var u = 1, w;\n",
+        "  typedef logic T;\n",
+        "  var T t;\n",
+        "  initial begin\n",
+        "    var inner;\n",
+        "    inner = 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let declarations: Vec<ast::VarDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == VAR_DECL)
+        .filter_map(ast::VarDecl::cast)
+        .collect();
+    assert_eq!(declarations.len(), 4);
+    let by_name = |name: &str| -> ast::VarDecl {
+        declarations
+            .iter()
+            .find(|decl| decl.names().iter().any(|item| item.name() == Some(name)))
+            .unwrap()
+            .clone()
+    };
+    for implicit in ["v", "u", "inner"] {
+        let declaration = by_name(implicit);
+        assert!(declaration.is_var(), "{implicit}");
+        assert!(declaration.data_type().is_none(), "{implicit}");
+        assert!(declaration.range().is_none(), "{implicit}");
+    }
+    let u = by_name("u");
+    assert_eq!(u.text(), "var u = 1, w;");
+    assert_eq!(u.names().len(), 2);
+    let t = by_name("t");
+    assert_eq!(
+        t.data_type().unwrap().type_name().unwrap().name(),
+        Some("T")
+    );
+
+    // Without `var` a declaration still names its type, and the header of
+    // a `for` names one after `var` (§12.7.1).
+    for source in [
+        "module m; const c = 1; endmodule",
+        "module m; initial for (var i = 0; i < 2; i++) ; endmodule",
+    ] {
+        let reported = parse_systemverilog(source);
+        assert!(!reported.is_ok(), "{source}");
+    }
+}
+
+#[test]
 fn structs_unions_enums_and_typedefs() {
     let parsed = ok(concat!(
         "module m;\n",
@@ -3258,6 +3314,125 @@ fn randomization_and_constraints() {
     assert_eq!(productions[3].name(), Some("set"));
     assert_eq!(productions[3].ports().unwrap().exprs().count(), 0);
     assert_eq!(productions[3].item().unwrap().statements().count(), 1);
+}
+
+#[test]
+fn a_randsequence_keeps_its_parentheses_and_the_braces_of_its_statements() {
+    // IEEE 1800-2017 §18.17 and Annex A: `randsequence ( [ name ] )
+    // production { production } endsequence`. An empty selector still needs
+    // its parentheses, and statements in a production stand in braces.
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  int x;\n",
+        "  initial randsequence() main : { begin x = 1; end } ; endsequence\n",
+        "  initial randsequence (start) first : { x = 1; }; second : { x = 2; }; endsequence\n",
+        "endmodule\n",
+    ));
+    let sequences: Vec<ast::RandsequenceStmt> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == RANDSEQUENCE_STMT)
+        .map(ast::RandsequenceStmt::from_syntax)
+        .collect();
+    assert_eq!(sequences.len(), 2);
+    assert_eq!(sequences[0].root(), None);
+    let empty: Vec<_> = sequences[0].productions().collect();
+    assert_eq!(empty.len(), 1);
+    assert_eq!(empty[0].name(), Some("main"));
+    let statements: Vec<_> = empty[0].item().unwrap().statements().collect();
+    assert_eq!(statements.len(), 1);
+    assert!(matches!(statements[0].kind(), StmtKind::Seq(_)));
+    assert_eq!(sequences[1].root(), Some("start"));
+    let named: Vec<_> = sequences[1].productions().collect();
+    assert_eq!(
+        named
+            .iter()
+            .map(|production| production.name().unwrap())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+
+    // Without the parentheses the statement is reported once, at the name
+    // of the first production, and the productions are still read.
+    let source =
+        "module m; initial randsequence a : { x = 1; }; b : { x = 2; }; endsequence endmodule";
+    let reported = parse_systemverilog(source);
+    assert_eq!(
+        reported.diagnostics().len(),
+        1,
+        "{}",
+        reported.render("t.sv")
+    );
+    assert_eq!(reported.diagnostics()[0].message, "expected `(`, found `a`");
+    assert_eq!(
+        reported.syntax().text(),
+        source,
+        "the tree does not round-trip"
+    );
+    let sequence = ast::RandsequenceStmt::from_syntax(node(&reported, RANDSEQUENCE_STMT));
+    let productions: Vec<_> = sequence.productions().collect();
+    assert_eq!(
+        productions
+            .iter()
+            .map(|production| production.name().unwrap())
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+}
+
+#[test]
+fn a_randsequence_requires_a_first_production() {
+    for selector in ["()", "(first)"] {
+        let source = format!("module m; initial randsequence{selector} endsequence endmodule");
+        let parsed = parse_systemverilog(&source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!("expected one diagnostic: {}", parsed.render("t.sv"));
+        };
+        assert_eq!(
+            diagnostic.message,
+            "expected a production, found `endsequence`"
+        );
+        assert_eq!(parsed.syntax().text_at(diagnostic.range), "endsequence");
+        let sequence = ast::RandsequenceStmt::from_syntax(node(&parsed, RANDSEQUENCE_STMT));
+        assert_eq!(sequence.productions().count(), 0);
+        assert_eq!(parsed.syntax().text(), source);
+    }
+}
+
+#[test]
+fn a_bare_randsequence_block_leaves_the_next_production_intact() {
+    for block in [
+        "begin x = 1; end",
+        "begin disable fork; end",
+        "begin wait /* children */ fork; end",
+        "fork : jobs begin wait fork; end fork ; join_none join_any : jobs",
+        "begin : outer randsequence() sub : {}; endsequence end : outer",
+        "fork randsequence() sub : rand join a b; a : {}; b : {}; endsequence join",
+    ] {
+        let source = format!(
+            "module m; initial randsequence (p) p : {block} ; second : {{}}; endsequence endmodule"
+        );
+        let parsed = parse_systemverilog(&source);
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!(
+                "expected one diagnostic for {block}: {}",
+                parsed.render("t.sv")
+            );
+        };
+        let opener = block.split_whitespace().next().unwrap();
+        assert_eq!(
+            diagnostic.message,
+            format!("expected a production item, found `{opener}`")
+        );
+        assert_eq!(node(&parsed, ERROR).text(), block);
+        let sequence = ast::RandsequenceStmt::from_syntax(node(&parsed, RANDSEQUENCE_STMT));
+        let names: Vec<_> = sequence
+            .productions()
+            .map(|p| p.name().unwrap().to_owned())
+            .collect();
+        assert_eq!(names, ["p", "second"]);
+        assert_eq!(parsed.syntax().text(), source);
+    }
 }
 
 #[test]

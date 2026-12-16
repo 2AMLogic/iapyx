@@ -406,6 +406,105 @@ fn a_module_header_its_ports_and_parameters_read_through_the_typed_view() {
 }
 
 #[test]
+fn ansi_port_declarations_of_verilog_2005_keep_the_names_after_the_first() {
+    // IEEE 1364-2005 §12.3.3, §A.1.3: one direction declares several
+    // ports, and each name after the first is a declarator of the tree
+    // shape IEEE 1800 gives it, with no direction of its own.
+    let source = "module m(input a, b, output reg [7:0] y, z);\nendmodule\n";
+    let parsed = ok(source);
+    let port_list = |parsed: &iapyx_syntax::Parse| parsed.syntax().descendant(PORT_LIST).unwrap();
+    let ports: Vec<_> = ast::PortList::cast(port_list(&parsed))
+        .unwrap()
+        .ports()
+        .map(|port| ast::PortDecl::cast(port).unwrap())
+        .collect();
+    assert_eq!(ports.len(), 4);
+    assert_eq!(
+        ports
+            .iter()
+            .map(ast::PortDecl::direction)
+            .collect::<Vec<_>>(),
+        [Some("input"), None, Some("output"), None]
+    );
+    let names: Vec<_> = ports.iter().flat_map(ast::PortDecl::names).collect();
+    assert_eq!(
+        names
+            .iter()
+            .map(|item| item.name().unwrap())
+            .collect::<Vec<_>>(),
+        ["a", "b", "y", "z"]
+    );
+    assert_eq!(ports[2].net_type(), Some("reg"));
+    assert_eq!(ports[2].range().unwrap().text(), "[7:0]");
+    assert!(ports[1].range().is_none() && ports[3].range().is_none());
+
+    // The same header read as IEEE 1800 has the same tree.
+    let shared = "module m(input a, b, output y, z);\nendmodule\n";
+    let verilog = ok(shared);
+    let systemverilog = iapyx_syntax::parse_systemverilog(shared);
+    assert!(systemverilog.is_ok(), "{}", systemverilog.render("t.sv"));
+    assert_eq!(dump(&port_list(&verilog)), dump(&port_list(&systemverilog)));
+
+    // A non-ANSI header keeps its bare ports (§12.3.2).
+    let non_ansi = ok("module m(a, b, y);\n  input a, b;\n  output y;\nendmodule\n");
+    let list = ast::PortList::cast(port_list(&non_ansi)).unwrap();
+    assert_eq!(
+        list.ports().map(|port| port.kind()).collect::<Vec<_>>(),
+        [PORT, PORT, PORT]
+    );
+    assert_eq!(
+        list.ports()
+            .map(|port| port.text().to_string())
+            .collect::<Vec<_>>(),
+        ["a", "b", "y"]
+    );
+}
+
+#[test]
+fn verilog_2005_port_initializers_follow_the_declaration() {
+    for header in ["inout", "input", "output", "output wire"] {
+        let source = format!("module m(output reg x = 0, {header} a, b = 1, {header} c = 2, output reg y = 3); endmodule");
+        let parsed = parse(&source);
+        assert_eq!(
+            parsed.diagnostics().len(),
+            2,
+            "{header}: {}",
+            parsed.render("t.v")
+        );
+        for (diagnostic, initializer) in parsed.diagnostics().iter().zip(["= 1", "= 2"]) {
+            assert_eq!(
+                diagnostic.range.start.as_usize(),
+                source.find(initializer).unwrap()
+            );
+            assert_eq!(parsed.syntax().text_at(diagnostic.range), "=");
+        }
+        assert_eq!(parsed.syntax().text(), source);
+    }
+
+    for header in [
+        "output reg",
+        "output reg signed [3:0]",
+        "output integer",
+        "output time",
+        "output logic",
+    ] {
+        let source = format!("module m({header} a, b = 1, {header} c = 2); endmodule");
+        let parsed = ok(&source);
+        let list = ast::PortList::cast(parsed.syntax().descendant(PORT_LIST).unwrap()).unwrap();
+        let ports: Vec<_> = list
+            .ports()
+            .map(|p| ast::PortDecl::cast(p).unwrap())
+            .collect();
+        assert_eq!(ports.len(), 3);
+        assert_eq!(ports[1].direction(), None);
+        let items: Vec<_> = ports.iter().flat_map(ast::PortDecl::names).collect();
+        assert!(items[0].value().is_none());
+        assert_eq!(items[1].value().unwrap().text(), "1");
+        assert_eq!(items[2].value().unwrap().text(), "2");
+    }
+}
+
+#[test]
 fn items_of_a_module_body_and_their_parts() {
     let source = "\
 module m;
@@ -1181,8 +1280,8 @@ fn a_verification_item_stopped_at_the_token_it_reported_is_reported_once_there()
             reported: &["]"],
         },
         PartlyReadItem {
-            spaced: "module m;\n  int x;\n  initial randsequence a : b ] endsequence\nendmodule\n",
-            tight: "module m;\n  int x;\n  initial randsequence a : b] endsequence\nendmodule\n",
+            spaced: "module m;\n  int x;\n  initial randsequence (a) a : b ] endsequence\nendmodule\n",
+            tight: "module m;\n  int x;\n  initial randsequence (a) a : b] endsequence\nendmodule\n",
             message: "expected an expression, found `]`",
             construct: RANDSEQUENCE_STMT,
             closer: KW_endsequence,
@@ -1190,9 +1289,9 @@ fn a_verification_item_stopped_at_the_token_it_reported_is_reported_once_there()
         },
         PartlyReadItem {
             spaced:
-                "module m;\n  int x;\n  initial randsequence a : { x = (1) else } ; endsequence\nendmodule\n",
+                "module m;\n  int x;\n  initial randsequence (a) a : { x = (1) else } ; endsequence\nendmodule\n",
             tight:
-                "module m;\n  int x;\n  initial randsequence a : { x = (1)else } ; endsequence\nendmodule\n",
+                "module m;\n  int x;\n  initial randsequence (a) a : { x = (1)else } ; endsequence\nendmodule\n",
             message: "expected `;`, found `else`",
             construct: PRODUCTION_ITEM,
             closer: RBRACE,
@@ -1200,9 +1299,9 @@ fn a_verification_item_stopped_at_the_token_it_reported_is_reported_once_there()
         },
         PartlyReadItem {
             spaced:
-                "module m;\n  int x;\n  initial randsequence a : case (x) 1 : b := ] endcase ; endsequence\nendmodule\n",
+                "module m;\n  int x;\n  initial randsequence (a) a : case (x) 1 : b := ] endcase ; endsequence\nendmodule\n",
             tight:
-                "module m;\n  int x;\n  initial randsequence a : case (x) 1 : b :=] endcase ; endsequence\nendmodule\n",
+                "module m;\n  int x;\n  initial randsequence (a) a : case (x) 1 : b :=] endcase ; endsequence\nendmodule\n",
             message: "expected an expression, found `]`",
             construct: RANDSEQUENCE_STMT,
             closer: KW_endsequence,
@@ -1801,17 +1900,17 @@ fn the_item_before_a_closer_is_reported_once_and_the_closer_closes_its_construct
             KW_endsequence,
         ),
         (
-            "module m; initial randsequence p: { x = 1 }; endsequence endmodule",
+            "module m; initial randsequence (p) p: { x = 1 }; endsequence endmodule",
             PRODUCTION_ITEM,
             RBRACE,
         ),
         (
-            "module m; initial randsequence p: { } b endsequence endmodule",
+            "module m; initial randsequence (p) p: { } b endsequence endmodule",
             RANDSEQUENCE_STMT,
             KW_endsequence,
         ),
         (
-            "module m; initial randsequence p: case (x) 0: b + endcase; endsequence endmodule",
+            "module m; initial randsequence (p) p: case (x) 0: b + endcase; endsequence endmodule",
             PROPERTY_CASE,
             KW_endcase,
         ),
