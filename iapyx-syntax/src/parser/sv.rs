@@ -886,6 +886,22 @@ impl<'s> Parser<'s> {
             && matches!(self.nth(3), IDENT | ESCAPED_IDENT)
     }
 
+    /// A port of an interface declared in a body: `bus.modport p, q ;`
+    /// (§A.1.3 `interface_port_declaration`), read as the header reads
+    /// `bus.modport p` in its port list.
+    fn interface_port_decl(&mut self) {
+        let mark = self.start(PORT_DECL);
+        self.name();
+        self.bump();
+        self.name();
+        self.sv_header_port_item();
+        while self.eat(COMMA) {
+            self.sv_header_port_item();
+        }
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
     /// Whether the `n`-th token ahead opens a port name: `.name` or a
     /// name.
     fn nth_is_port_name(&self, n: usize) -> bool {
@@ -1179,6 +1195,10 @@ impl<'s> Parser<'s> {
             {
                 self.assertion_after(2)
             }
+            // An interface port declared in the body of a module whose port
+            // list names it, the form without ANSI declarations:
+            // `bus.slave p ;` (§A.1.3 `interface_port_declaration`).
+            IDENT | ESCAPED_IDENT if self.sv_at_modport_name() => self.interface_port_decl(),
             IDENT | ESCAPED_IDENT if self.sv_at_declaration() => self.sv_typed_decl(),
             _ => return false,
         }

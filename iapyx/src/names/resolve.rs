@@ -1,0 +1,1623 @@
+//! The third pass: package imports, instantiation targets, the instance
+//! tree, and every name the files use.
+//!
+//! The order of a name search is the one IEEE 1800 §23.8 gives, read a
+//! scope at a time: what the scope declares, then what it explicitly
+//! imports (an explicit import is a symbol of the scope), then what its
+//! wildcard imports export, and only then the enclosing scope. Icarus
+//! Verilog 13.0 reads it the same way: a wildcard import of a block hides
+//! a declaration of the enclosing module.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use iapyx_syntax::ast::{AstNode, ClassDecl};
+use iapyx_syntax::syntax::SyntaxNode;
+use iapyx_syntax::SyntaxKind::*;
+
+use super::build::Builder;
+use super::path::{Link, Path, Segment};
+use super::symbol::{
+    Element as DesignElement, ElementKind, Export, Instance, Scope, ScopeKind, SymbolKind,
+};
+use super::{
+    opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, SymbolId, Target,
+    ROOT,
+};
+
+/// Why a name was not found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Miss {
+    NotFound,
+    /// More than one wildcard import exports the name, from these packages.
+    Ambiguous(Vec<ElementId>),
+}
+
+/// The methods every value of a built-in type has, the array methods of
+/// IEEE 1800 §7.12 and the string methods of §6.16.9 among them; a call of
+/// one of them names nothing a scope declares.
+const BUILTIN_METHODS: &[&str] = &[
+    "randomize",
+    "srandom",
+    "size",
+    "len",
+    "delete",
+    "insert",
+    "pop_front",
+    "pop_back",
+    "push_front",
+    "push_back",
+    "shuffle",
+    "sort",
+    "rsort",
+    "reverse",
+    "sum",
+    "product",
+    "and",
+    "or",
+    "xor",
+    "unique",
+    "unique_index",
+    "find",
+    "find_index",
+    "find_first",
+    "find_first_index",
+    "find_last",
+    "find_last_index",
+    "min",
+    "max",
+    "exists",
+    "num",
+    "first",
+    "last",
+    "next",
+    "prev",
+    "atoi",
+    "atohex",
+    "atooct",
+    "atobin",
+    "atoreal",
+    "itoa",
+    "hextoa",
+    "octtoa",
+    "bintoa",
+    "realtoa",
+    "strlen",
+    "puts",
+    "getc",
+    "putc",
+    "substr",
+    "compare",
+    "icompare",
+];
+
+/// Where a hierarchical name has got to.
+#[derive(Clone, Debug)]
+enum Cursor {
+    /// A name that is not looked inside: a net, a variable, a parameter, a
+    /// function.
+    Symbol(SymbolId),
+    /// A member of a value: a struct member, an enum name or a class member.
+    Member(SymbolId),
+    Scope(ScopeId, Option<InstanceId>),
+    Instance(InstanceId),
+    /// A port of an interface, with the interface and the modport it names.
+    Interface {
+        port: SymbolId,
+        interface: Option<ElementId>,
+        modport: Option<String>,
+    },
+    Package(ElementId),
+    Builtin,
+}
+
+struct Tables<'a> {
+    scopes: &'a [Scope],
+    elements: &'a [DesignElement],
+}
+
+/// What an instance is declared as.
+struct Declaration {
+    symbol: Option<SymbolId>,
+    scope: ScopeId,
+    name: String,
+    array: bool,
+}
+
+/// Finds the simple name `name` as seen from `start`: each scope up to
+/// `$unit`, its declarations, then its wildcard imports (§23.8).
+fn lookup(t: &Tables, start: ScopeId, name: &str) -> Result<SymbolId, Miss> {
+    let mut scope = Some(start);
+    while let Some(id) = scope {
+        if let Some(&symbol) = t.scopes[id].symbols.get(name) {
+            return Ok(symbol);
+        }
+        let mut found: Vec<(ElementId, SymbolId)> = Vec::new();
+        for import in &t.scopes[id].wildcard_imports {
+            if let Some(package) = import.package {
+                if let Some(symbol) = exported(t, package, name, &mut BTreeSet::new()) {
+                    if !found.iter().any(|&(_, other)| other == symbol) {
+                        found.push((package, symbol));
+                    }
+                }
+            }
+        }
+        if found.len() == 1 {
+            return Ok(found[0].1);
+        }
+        if found.len() > 1 {
+            return Err(Miss::Ambiguous(
+                found.iter().map(|&found| found.0).collect(),
+            ));
+        }
+        scope = t.scopes[id].parent;
+    }
+    Err(Miss::NotFound)
+}
+
+/// The symbol the package `package` exports under `name`: what it declares,
+/// what it explicitly imported, and what it exports (IEEE 1800 clause 26).
+/// A name it only wildcard-imported stays its own.
+fn exported(
+    t: &Tables,
+    package: ElementId,
+    name: &str,
+    seen: &mut BTreeSet<ElementId>,
+) -> Option<SymbolId> {
+    if !seen.insert(package) {
+        return None;
+    }
+    let element = &t.elements[package];
+    if let Some(&symbol) = t.scopes[element.scope].symbols.get(name) {
+        return Some(symbol);
+    }
+    for export in &element.exports {
+        match &export.item {
+            Some(item) if item == name => {
+                if let Some(&symbol) = t.scopes[t.elements[export.package].scope].symbols.get(name)
+                {
+                    return Some(symbol);
+                }
+            }
+            Some(_) => {}
+            None => {
+                if let Some(symbol) = exported(t, export.package, name, seen) {
+                    return Some(symbol);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn join(names: &[&str]) -> String {
+    match names.len() {
+        0 => String::new(),
+        1 => format!("`{}`", names[0]),
+        2 => format!("`{}` and `{}`", names[0], names[1]),
+        _ => format!(
+            "{} and `{}`",
+            names[..names.len() - 1]
+                .iter()
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            names[names.len() - 1]
+        ),
+    }
+}
+
+/// The package and the name an import or an export item writes.
+fn import_parts(item: &SyntaxNode) -> (Option<String>, Option<String>, bool) {
+    let mut paths = item.child_nodes(PATH_EXPR);
+    let package = paths
+        .next()
+        .and_then(|path| path.child_node(PATH_NAME))
+        .and_then(|name| path::identifier(&name));
+    let rest = paths
+        .next()
+        .and_then(|path| path.child_node(PATH_NAME))
+        .and_then(|name| path::identifier(&name));
+    let wildcard = item.descendant_tokens().any(|token| token.kind() == STAR);
+    (package, rest, wildcard)
+}
+
+impl Builder {
+    fn tables(&self) -> Tables<'_> {
+        Tables {
+            scopes: &self.scopes,
+            elements: &self.elements,
+        }
+    }
+
+    pub(crate) fn resolve(&mut self) {
+        self.instances.push(Instance::new(
+            "$root".to_owned(),
+            None,
+            None,
+            None,
+            self.unit,
+            false,
+        ));
+        self.resolve_imports();
+        self.resolve_exports();
+        self.resolve_types();
+        self.resolve_targets();
+        self.check_recursion();
+        self.build_instances();
+        self.resolve_bases();
+        self.resolve_names();
+    }
+
+    fn lookup(&self, scope: ScopeId, name: &str) -> Result<SymbolId, Miss> {
+        lookup(&self.tables(), scope, name)
+    }
+
+    fn miss(&mut self, file: FileId, node: &SyntaxNode, name: &str, miss: Miss) {
+        let range = node.text_range();
+        match miss {
+            Miss::NotFound => self.error(
+                file,
+                range,
+                format!(
+                    "`{name}` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"
+                ),
+            ),
+            Miss::Ambiguous(packages) => {
+                let names: Vec<&str> = packages
+                    .iter()
+                    .map(|&package| self.elements[package].name.as_str())
+                    .collect();
+                self.error(
+                    file,
+                    range,
+                    format!("`{name}` is ambiguous: it is exported by {}", join(&names)),
+                );
+            }
+        }
+    }
+
+    fn resolve_imports(&mut self) {
+        for scope in 0..self.scopes.len() {
+            let file = self.scopes[scope].file;
+            for index in 0..self.scopes[scope].wildcard_imports.len() {
+                if self.scopes[scope].wildcard_imports[index].package.is_some() {
+                    continue;
+                }
+                let node = self.scopes[scope].wildcard_imports[index].node.clone();
+                let (package, _, _) = import_parts(&node);
+                let package =
+                    package.and_then(|package| self.package(scope, file, &package, &node));
+                self.scopes[scope].wildcard_imports[index].package = package;
+            }
+            let imports: Vec<SymbolId> = self.scopes[scope]
+                .symbols
+                .values()
+                .copied()
+                .filter(|&symbol| matches!(self.symbols[symbol].kind, SymbolKind::Imported { .. }))
+                .collect();
+            for symbol in imports {
+                let node = self.symbols[symbol].node.clone();
+                let name = self.symbols[symbol].name.clone();
+                let SymbolKind::Imported { package: resolved } = self.symbols[symbol].kind.clone()
+                else {
+                    continue;
+                };
+                let (package, _, _) = import_parts(&node);
+                let package = resolved.or_else(|| {
+                    package.and_then(|package| self.package(scope, file, &package, &node))
+                });
+                self.symbols[symbol].kind = SymbolKind::Imported { package };
+                if let Some(package) = package {
+                    if exported(&self.tables(), package, &name, &mut BTreeSet::new()).is_none() {
+                        self.error(
+                            file,
+                            node.text_range(),
+                            format!(
+                                "`{name}` is not exported by package `{}`",
+                                self.elements[package].name
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The package `name` names as seen from `scope`; an error when it
+    /// names none.
+    fn package(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        name: &str,
+        node: &SyntaxNode,
+    ) -> Option<ElementId> {
+        match self.lookup(scope, name) {
+            Ok(symbol) => match self.symbols[symbol].kind {
+                SymbolKind::Element(element)
+                    if self.elements[element].kind == ElementKind::Package =>
+                {
+                    Some(element)
+                }
+                SymbolKind::Element(element) => {
+                    let what = self.elements[element].kind.with_article();
+                    self.error(
+                        file,
+                        node.text_range(),
+                        format!("`{name}` is {what}, not a package"),
+                    );
+                    None
+                }
+                _ => {
+                    let what = self.symbols[symbol].kind.as_str();
+                    self.error(
+                        file,
+                        node.text_range(),
+                        format!("`{name}` is {what}, not a package"),
+                    );
+                    None
+                }
+            },
+            Err(miss) => {
+                self.miss(file, node, name, miss);
+                None
+            }
+        }
+    }
+
+    fn resolve_exports(&mut self) {
+        for scope in 0..self.scopes.len() {
+            let Some(element) = self.scopes[scope].element else {
+                continue;
+            };
+            if self.elements[element].kind != ElementKind::Package {
+                continue;
+            }
+            let file = self.scopes[scope].file;
+            let exports = self.scopes[scope].exports.clone();
+            for declaration in exports {
+                for item in declaration.child_nodes(IMPORT_ITEM) {
+                    let (package, rest, wildcard) = import_parts(&item);
+                    let package =
+                        package.and_then(|package| self.package(scope, file, &package, &item));
+                    if let Some(package) = package {
+                        let item_name = if wildcard { None } else { rest };
+                        self.elements[element].exports.push(Export::new(
+                            package,
+                            item_name,
+                            item.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decides what a declaration with a named type declares: an instance
+    /// when the type is an interface, a value with members when the type is
+    /// a typedef or a class.
+    fn resolve_types(&mut self) {
+        let types = std::mem::take(&mut self.types);
+        for pending in types {
+            let Some(&first) = pending.symbols.first() else {
+                continue;
+            };
+            let scope = self.symbols[first].scope;
+            let file = self.symbols[first].file;
+            let Some(name) = path::identifier(&pending.node) else {
+                continue;
+            };
+            let is_port = pending.symbols.iter().any(|&symbol| {
+                matches!(self.symbols[symbol].kind, SymbolKind::InterfacePort { .. })
+            });
+            let mut target = None;
+            match self.lookup(scope, &name) {
+                Ok(symbol) => {
+                    target = Some(symbol);
+                    match self.symbols[symbol].kind {
+                        SymbolKind::Element(element)
+                            if self.elements[element].kind == ElementKind::Interface =>
+                        {
+                            for &declared in &pending.symbols {
+                                let current = self.symbols[declared].kind.clone();
+                                match &current {
+                                    SymbolKind::Var => {
+                                        self.symbols[declared].kind = SymbolKind::Instance {
+                                            target: Some(element),
+                                            gate: false,
+                                        };
+                                    }
+                                    SymbolKind::InterfacePort { modport, .. } => {
+                                        self.symbols[declared].kind = SymbolKind::InterfacePort {
+                                            interface: Some(element),
+                                            modport: modport.clone(),
+                                            generic: false,
+                                        };
+                                        if let Some(modport) = &modport {
+                                            if !self.elements[element]
+                                                .modports
+                                                .contains_key(modport)
+                                            {
+                                                let node = self.symbols[declared].node.clone();
+                                                let interface = self.elements[element].name.clone();
+                                                self.error(
+                                                    file,
+                                                    node.text_range(),
+                                                    format!("interface `{interface}` has no modport `{modport}`"),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        SymbolKind::Element(element)
+                            if self.elements[element].kind == ElementKind::Class =>
+                        {
+                            let members = self.symbols[symbol].members;
+                            for &declared in &pending.symbols {
+                                if self.symbols[declared].kind.is_value() {
+                                    self.symbols[declared].members = members;
+                                }
+                            }
+                        }
+                        SymbolKind::Typedef { members } => {
+                            for &declared in &pending.symbols {
+                                if self.symbols[declared].kind.is_value() {
+                                    self.symbols[declared].members = members;
+                                }
+                            }
+                            if is_port {
+                                self.error(
+                                    file,
+                                    pending.node.text_range(),
+                                    format!("`{name}` is a type, not an interface"),
+                                );
+                            }
+                        }
+                        _ => {
+                            let message = match &self.symbols[symbol].kind {
+                                SymbolKind::Element(element) => {
+                                    let what = self.elements[*element].kind.with_article();
+                                    if is_port {
+                                        format!("`{name}` is {what}, not an interface")
+                                    } else {
+                                        format!("`{name}` is {what}, not a type")
+                                    }
+                                }
+                                other => format!("`{name}` is {}, not a type", other.as_str()),
+                            };
+                            self.error(file, pending.node.text_range(), message);
+                        }
+                    }
+                }
+                Err(miss) => {
+                    if is_port && miss == Miss::NotFound {
+                        self.error(
+                            file,
+                            pending.node.text_range(),
+                            format!(
+                                "`{name}` is not declared: no interface of that name is declared"
+                            ),
+                        );
+                    } else {
+                        self.miss(file, &pending.node, &name, miss);
+                    }
+                }
+            }
+            self.typed.push(pending.node.clone());
+            self.references.push(Reference {
+                node: pending.node,
+                scope,
+                file,
+                target: target.map(Target::Symbol),
+                instance: None,
+            });
+        }
+    }
+
+    /// The module, interface or program each instantiation instantiates.
+    fn resolve_targets(&mut self) {
+        let targets = std::mem::take(&mut self.targets);
+        for pending in targets {
+            let file = self.symbols[pending.symbol].file;
+            let Some(name) = path::identifier(&pending.node) else {
+                continue;
+            };
+            let node = pending.node.clone();
+            match self.lookup(pending.scope, &name) {
+                Ok(symbol) => match &self.symbols[symbol].kind {
+                    SymbolKind::Element(element)
+                        if self.elements[*element].kind.is_instantiated() =>
+                    {
+                        self.symbols[pending.symbol].kind = SymbolKind::Instance {
+                            target: Some(*element),
+                            gate: false,
+                        };
+                        self.references.push(Reference {
+                            node: pending.node,
+                            scope: pending.scope,
+                            file,
+                            target: Some(Target::Symbol(symbol)),
+                            instance: None,
+                        });
+                    }
+                    SymbolKind::Element(element) => {
+                        let what = self.elements[*element].kind.with_article();
+                        self.error(
+                            file,
+                            pending.node.text_range(),
+                            format!("`{name}` is {what} and cannot be instantiated"),
+                        );
+                    }
+                    other => {
+                        self.error(
+                            file,
+                            pending.node.text_range(),
+                            format!("`{name}` is {} and cannot be instantiated", other.as_str()),
+                        );
+                    }
+                },
+                Err(Miss::NotFound) => {
+                    self.error(
+                        file,
+                        pending.node.text_range(),
+                        format!("unknown module type `{name}`"),
+                    );
+                }
+                Err(miss) => self.miss(file, &pending.node, &name, miss),
+            }
+            self.typed.push(node);
+        }
+    }
+
+    /// An element that contains itself, through the instantiations of the
+    /// elements it instantiates, is reported where the cycle closes.
+    fn check_recursion(&mut self) {
+        let mut done = BTreeSet::new();
+        for element in 0..self.elements.len() {
+            if done.contains(&element) {
+                continue;
+            }
+            let mut path = Vec::new();
+            self.visit(element, &mut path, &mut done);
+        }
+    }
+
+    fn visit(
+        &mut self,
+        element: ElementId,
+        path: &mut Vec<ElementId>,
+        done: &mut BTreeSet<ElementId>,
+    ) {
+        if path.contains(&element) || done.contains(&element) {
+            return;
+        }
+        path.push(element);
+        let scopes = self.elements[element].scopes.clone();
+        for scope in scopes {
+            let symbols: Vec<SymbolId> = self.scopes[scope].symbols.values().copied().collect();
+            for symbol in symbols {
+                let SymbolKind::Instance {
+                    target: Some(child),
+                    gate: false,
+                } = self.symbols[symbol].kind.clone()
+                else {
+                    continue;
+                };
+                if path.contains(&child) {
+                    let file = self.symbols[symbol].file;
+                    let node = self.symbols[symbol].node.clone();
+                    let name = self.symbols[symbol].name.clone();
+                    let module = self.elements[child].name.clone();
+                    self.error(
+                        file,
+                        node.text_range(),
+                        format!(
+                            "`{name}` instantiates `{module}`, which is being instantiated above it: an element cannot contain itself"
+                        ),
+                    );
+                    continue;
+                }
+                self.visit(child, path, done);
+            }
+        }
+        path.pop();
+        done.insert(element);
+    }
+
+    /// The static instance tree under `$root`: every module, interface and
+    /// program nothing else instantiates is a top-level instance, and each
+    /// instance contains an instance per instantiation its element writes.
+    fn build_instances(&mut self) {
+        let instantiated: BTreeSet<ElementId> = self
+            .symbols
+            .iter()
+            .filter_map(|symbol| match symbol.kind {
+                SymbolKind::Instance {
+                    target: Some(element),
+                    ..
+                } => Some(element),
+                _ => None,
+            })
+            .collect();
+        for element in 0..self.elements.len() {
+            if !self.elements[element].kind.is_instantiated() || instantiated.contains(&element) {
+                continue;
+            }
+            let declaration = Declaration {
+                symbol: None,
+                scope: self.elements[element].scope,
+                name: self.elements[element].name.clone(),
+                array: false,
+            };
+            let mut path = Vec::new();
+            self.instantiate(element, declaration, Some(ROOT), &mut path);
+        }
+    }
+
+    fn instantiate(
+        &mut self,
+        element: ElementId,
+        declaration: Declaration,
+        parent: Option<InstanceId>,
+        path: &mut Vec<ElementId>,
+    ) {
+        let Declaration {
+            symbol,
+            scope,
+            name,
+            array,
+        } = declaration;
+        if path.contains(&element) {
+            if let Some(symbol) = symbol {
+                let file = self.symbols[symbol].file;
+                let node = self.symbols[symbol].node.clone();
+                let module = self.elements[element].name.clone();
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "`{name}` instantiates `{module}`, which is being instantiated above it: an element cannot contain itself"
+                    ),
+                );
+            }
+            return;
+        }
+        let id = self.instances.len();
+        self.instances.push(Instance::new(
+            name,
+            symbol,
+            Some(element),
+            parent,
+            scope,
+            array,
+        ));
+        path.push(element);
+        let scopes = self.elements[element].scopes.clone();
+        for scope in scopes {
+            let symbols: Vec<(String, SymbolId)> = self.scopes[scope]
+                .symbols
+                .iter()
+                .map(|(name, &symbol)| (name.clone(), symbol))
+                .collect();
+            for (name, symbol) in symbols {
+                if let SymbolKind::Instance {
+                    target: Some(child),
+                    gate: false,
+                } = self.symbols[symbol].kind.clone()
+                {
+                    let declaration = Declaration {
+                        symbol: Some(symbol),
+                        scope,
+                        name,
+                        array: self.symbols[symbol].array,
+                    };
+                    self.instantiate(child, declaration, Some(id), path);
+                }
+            }
+        }
+        path.pop();
+    }
+
+    /// The base class of each class with an `extends` clause.
+    fn resolve_bases(&mut self) {
+        for element in 0..self.elements.len() {
+            if self.elements[element].kind != ElementKind::Class {
+                continue;
+            }
+            let node = self.elements[element].node.clone();
+            let Some(base) = ClassDecl::from_syntax(node).extends().next() else {
+                continue;
+            };
+            let Some(path) = base.path() else {
+                continue;
+            };
+            let scope = self.scopes[self.elements[element].scope]
+                .parent
+                .unwrap_or(self.unit);
+            let file = self.elements[element].file;
+            let Some(name) = path
+                .syntax()
+                .child_node(PATH_NAME)
+                .and_then(|name| path::identifier(&name))
+            else {
+                continue;
+            };
+            match self.lookup(scope, &name) {
+                Ok(symbol) => match self.symbols[symbol].kind {
+                    SymbolKind::Element(base) if self.elements[base].kind == ElementKind::Class => {
+                        self.elements[element].base = Some(base);
+                    }
+                    _ => {
+                        self.error(
+                            file,
+                            path.syntax().text_range(),
+                            format!("`{name}` is not a class and cannot be extended"),
+                        );
+                    }
+                },
+                Err(miss) => self.miss(file, path.syntax(), &name, miss),
+            }
+        }
+    }
+
+    fn resolve_names(&mut self) {
+        for scope in 0..self.scopes.len() {
+            let file = self.scopes[scope].file;
+            if self.scopes[scope].kind == ScopeKind::Unit {
+                for file in 0..self.files.len() {
+                    let root = self.files[file].parse.syntax();
+                    for item in root.children().collect::<Vec<_>>() {
+                        match item.kind() {
+                            CONFIG_DECL => self.error(
+                                file,
+                                item.text_range(),
+                                "a configuration is not resolved by name resolution yet".to_owned(),
+                            ),
+                            MODULE_ITEM => self.walk(self.unit, file, &item),
+                            _ => {}
+                        }
+                    }
+                }
+                continue;
+            }
+            if matches!(self.scopes[scope].kind, ScopeKind::Struct | ScopeKind::Enum) {
+                continue;
+            }
+            if let Some(element) = self.scopes[scope].element {
+                let kind = self.elements[element].kind;
+                if kind == ElementKind::Checker {
+                    self.error(
+                        file,
+                        self.elements[element].node.text_range(),
+                        "a checker is not resolved by name resolution yet".to_owned(),
+                    );
+                    continue;
+                }
+                if !kind.is_instantiated()
+                    && kind != ElementKind::Package
+                    && kind != ElementKind::Class
+                {
+                    continue;
+                }
+            }
+            let Some(node) = self.scopes[scope].node.clone() else {
+                continue;
+            };
+            self.walk(scope, file, &node);
+        }
+    }
+
+    /// Resolves every name under `node` as written in `scope`, and does not
+    /// enter a construct that opens a scope: that scope is walked on its
+    /// own.
+    fn walk(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+        for child in node.children() {
+            match child.kind() {
+                PATH_EXPR => self.reference(scope, file, child, false),
+                CALL => {
+                    for inner in child.children() {
+                        if inner.kind() == PATH_EXPR {
+                            self.reference(scope, file, inner, true);
+                        } else {
+                            self.walk(scope, file, &inner);
+                        }
+                    }
+                }
+                GENERATE_FOR => {
+                    let inner = self.loop_scope(&child).unwrap_or(scope);
+                    self.walk(inner, file, &child);
+                }
+                BIND_DECL => self.error(
+                    file,
+                    child.text_range(),
+                    "a `bind` directive is not resolved by name resolution yet".to_owned(),
+                ),
+                COVERGROUP_DECL => self.error(
+                    file,
+                    child.text_range(),
+                    "a covergroup is not resolved by name resolution yet".to_owned(),
+                ),
+                kind if opens_scope(kind) => {}
+                IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
+                _ => self.walk(scope, file, &child),
+            }
+        }
+    }
+
+    /// The scope of the block of the loop generate `node`, whose genvar the
+    /// loop header uses.
+    fn loop_scope(&self, node: &SyntaxNode) -> Option<ScopeId> {
+        let block = node.child_node(GENERATE_BLOCK)?;
+        self.scopes.iter().position(|candidate| {
+            candidate.kind == ScopeKind::GenerateLoop && candidate.node.as_ref() == Some(&block)
+        })
+    }
+
+    fn reference(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode, is_call: bool) {
+        if self.typed.contains(&node) || node.children().any(|child| self.typed.contains(&child)) {
+            return;
+        }
+        let parsed = path::parse(&node);
+        let (target, instance) = self.resolve_path(scope, file, &node, &parsed, is_call);
+        self.references.push(Reference {
+            node,
+            scope,
+            file,
+            target,
+            instance,
+        });
+    }
+
+    fn resolve_path(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        parsed: &Path,
+        is_call: bool,
+    ) -> (Option<Target>, Option<InstanceId>) {
+        let mut segments = parsed.segments.iter();
+        let Some(first) = segments.next() else {
+            return (Some(Target::Builtin), None);
+        };
+        if segments.next().is_none() {
+            return match first.keyword {
+                Some("this") | Some("super") => (Some(Target::Builtin), None),
+                _ if first.system => (Some(Target::Builtin), None),
+                _ => match self.lookup(scope, &first.text) {
+                    Ok(symbol) => (Some(Target::Symbol(symbol)), None),
+                    Err(miss) => {
+                        self.miss(file, node, &first.text, miss);
+                        (None, None)
+                    }
+                },
+            };
+        }
+        let text = parsed.text();
+        let mut cursor = match first.keyword {
+            Some("local") if parsed.links[0] == Link::Scope => {
+                Some(Cursor::Scope(scope, self.site(scope)))
+            }
+            Some("this") if parsed.links[0] == Link::Member => {
+                self.class_context(scope, file, first, &text, false)
+            }
+            Some("super") if parsed.links[0] == Link::Member => {
+                self.class_context(scope, file, first, &text, true)
+            }
+            _ if first.system && first.text == "$root" => Some(Cursor::Instance(ROOT)),
+            _ if first.system => {
+                self.error(
+                    file,
+                    first.node.text_range(),
+                    format!(
+                        "`{}` is a system name and has no member ({text})",
+                        first.text
+                    ),
+                );
+                return (None, None);
+            }
+            _ if parsed.links[0] == Link::Scope => self.scope_link(scope, file, &text, first),
+            _ => self.head(scope, file, &text, first),
+        };
+        let mut last_instance = None;
+        for index in 1..parsed.segments.len() {
+            let Some(current) = cursor else {
+                break;
+            };
+            let segment = &parsed.segments[index];
+            let previous = &parsed.segments[index - 1];
+            if !previous.selects.is_empty() {
+                if let Some(problem) = self.indexed(&current, previous, &text) {
+                    self.error(file, previous.selects[0].text_range(), problem);
+                    return (None, last_instance);
+                }
+            }
+            if let Cursor::Instance(id) = current {
+                last_instance = Some(id);
+            }
+            let link = parsed.links[index - 1];
+            let call = is_call && index == parsed.segments.len() - 1;
+            cursor = match link {
+                Link::Scope => self.step_scope(current, segment, file, &text),
+                Link::Member => self.step_member(current, segment, file, &text, call),
+            };
+        }
+        let target = cursor.as_ref().map(|cursor| match cursor {
+            Cursor::Symbol(symbol) => Target::Symbol(*symbol),
+            Cursor::Member(symbol) => Target::Member(*symbol),
+            Cursor::Scope(scope, _) => Target::Scope(*scope),
+            Cursor::Instance(instance) => Target::Instance(*instance),
+            Cursor::Interface { port, .. } => Target::Symbol(*port),
+            Cursor::Package(package) => Target::Scope(self.elements[*package].scope),
+            Cursor::Builtin => Target::Builtin,
+        });
+        let instance = match cursor {
+            Some(Cursor::Instance(id)) => Some(id),
+            _ => last_instance,
+        };
+        (target, instance)
+    }
+
+    /// The instance the element of `scope` is instantiated as; the first in
+    /// the tree when the element is instantiated more than once.
+    fn site(&self, scope: ScopeId) -> Option<InstanceId> {
+        let element = self.element_of(scope)?;
+        self.instances
+            .iter()
+            .position(|instance| instance.element == Some(element))
+    }
+
+    /// Whether a scope lies in a loop generate, so that a hierarchical name
+    /// indexes what it declares.
+    fn in_loop(&self, scope: ScopeId) -> bool {
+        let mut scope = Some(scope);
+        while let Some(id) = scope {
+            if self.scopes[id].kind == ScopeKind::GenerateLoop {
+                return true;
+            }
+            if self.scopes[id].element.is_some() {
+                return false;
+            }
+            scope = self.scopes[id].parent;
+        }
+        false
+    }
+
+    /// The message for indexing what cannot be indexed; `None` when the
+    /// index is a select of a value or of an array.
+    fn indexed(&self, cursor: &Cursor, previous: &Segment, text: &str) -> Option<String> {
+        match cursor {
+            Cursor::Instance(id) => {
+                let instance = &self.instances[*id];
+                if instance.array || self.in_loop(instance.scope) {
+                    None
+                } else {
+                    Some(format!(
+                        "`{}` is not an array and cannot be indexed ({text})",
+                        previous.text
+                    ))
+                }
+            }
+            Cursor::Scope(scope, _) => {
+                if self.scopes[*scope].kind == ScopeKind::GenerateLoop {
+                    None
+                } else {
+                    Some(format!(
+                        "`{}` is not a loop generate block and cannot be indexed ({text})",
+                        previous.text
+                    ))
+                }
+            }
+            Cursor::Interface { port, .. } => {
+                if self.symbols[*port].array {
+                    None
+                } else {
+                    Some(format!(
+                        "`{}` is not an array and cannot be indexed ({text})",
+                        previous.text
+                    ))
+                }
+            }
+            Cursor::Package(_) => Some(format!("a package cannot be indexed ({text})")),
+            Cursor::Symbol(_) | Cursor::Member(_) | Cursor::Builtin => None,
+        }
+    }
+
+    fn describe_scope(&self, scope: ScopeId) -> String {
+        let scope = &self.scopes[scope];
+        match &scope.name {
+            Some(name) => format!("{} `{name}`", scope.kind.as_str()),
+            None => scope.kind.as_str().to_owned(),
+        }
+    }
+
+    /// The first name of `a.b`, searched where the name is written and
+    /// then upward through the enclosing instances (§25.3).
+    fn head(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        text: &str,
+        first: &Segment,
+    ) -> Option<Cursor> {
+        match self.lookup(scope, &first.text) {
+            Ok(symbol) => self.cursor_of(symbol, self.site(scope)),
+            Err(Miss::NotFound) => self.upward(scope, file, text, first),
+            Err(miss) => {
+                self.miss(file, &first.node, &first.text, miss);
+                None
+            }
+        }
+    }
+
+    /// Upward name referencing: the scopes that enclose the instance of the
+    /// element the name is written in, instance by instance, then the
+    /// top-level instances under `$root` (IEEE 1800 §25.3).
+    fn upward(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        text: &str,
+        first: &Segment,
+    ) -> Option<Cursor> {
+        let name = first.text.as_str();
+        if let Some(site) = self.site(scope) {
+            let mut lexical = Some(self.instances[site].scope);
+            while let Some(id) = lexical {
+                if let Some(&symbol) = self.scopes[id].symbols.get(name) {
+                    return self.cursor_of(symbol, self.instances[site].parent);
+                }
+                if self.scopes[id].element.is_some() {
+                    break;
+                }
+                lexical = self.scopes[id].parent;
+            }
+            let mut ancestor = self.instances[site].parent;
+            while let Some(id) = ancestor {
+                let Some(element) = self.instances[id].element else {
+                    break;
+                };
+                let body = self.elements[element].scope;
+                if let Some(&symbol) = self.scopes[body].symbols.get(name) {
+                    return self.cursor_of(symbol, Some(id));
+                }
+                ancestor = self.instances[id].parent;
+            }
+        }
+        let tops = self.top_instances();
+        if let Some(&top) = tops.get(name) {
+            return Some(Cursor::Instance(top));
+        }
+        self.error(
+            file,
+            first.node.text_range(),
+            format!(
+                "`{name}` is not declared: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance ({text})"
+            ),
+        );
+        None
+    }
+
+    /// The instance directly under `$root` named `name`.
+    fn children_of_root(&self, name: &str) -> Option<InstanceId> {
+        self.instances
+            .iter()
+            .enumerate()
+            .find(|(_, instance)| instance.parent == Some(ROOT) && instance.name == name)
+            .map(|(id, _)| id)
+    }
+
+    /// The top-level instances by name.
+    fn top_instances(&self) -> BTreeMap<&str, InstanceId> {
+        self.instances
+            .iter()
+            .enumerate()
+            .filter(|(_, instance)| instance.parent == Some(ROOT))
+            .map(|(id, instance)| (instance.name.as_str(), id))
+            .collect()
+    }
+
+    /// What the name after `::` is read in.
+    fn scope_link(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        text: &str,
+        first: &Segment,
+    ) -> Option<Cursor> {
+        match self.lookup(scope, &first.text) {
+            Ok(symbol) => match self.symbols[symbol].kind {
+                SymbolKind::Element(element)
+                    if self.elements[element].kind == ElementKind::Package =>
+                {
+                    Some(Cursor::Package(element))
+                }
+                SymbolKind::Element(element)
+                    if self.elements[element].kind == ElementKind::Class =>
+                {
+                    Some(Cursor::Scope(self.elements[element].scope, None))
+                }
+                SymbolKind::Typedef {
+                    members: Some(members),
+                } => Some(Cursor::Scope(members, None)),
+                SymbolKind::Element(element) => {
+                    let what = self.elements[element].kind.with_article();
+                    self.error(
+                        file,
+                        first.node.text_range(),
+                        format!(
+                            "`{}` is {what}, not a package, a type or a class ({text})",
+                            first.text
+                        ),
+                    );
+                    None
+                }
+                _ => {
+                    let what = self.symbols[symbol].kind.as_str();
+                    self.error(
+                        file,
+                        first.node.text_range(),
+                        format!(
+                            "`{}` is {what}; `::` needs a package, a type or a class ({text})",
+                            first.text
+                        ),
+                    );
+                    None
+                }
+            },
+            Err(miss) => {
+                self.miss(file, &first.node, &first.text, miss);
+                None
+            }
+        }
+    }
+
+    fn step_scope(
+        &mut self,
+        cursor: Cursor,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+    ) -> Option<Cursor> {
+        match cursor {
+            Cursor::Package(package) => {
+                match exported(&self.tables(), package, &segment.text, &mut BTreeSet::new()) {
+                    Some(symbol) => self.cursor_of(symbol, None),
+                    None => {
+                        let name = self.elements[package].name.clone();
+                        self.error(
+                            file,
+                            segment.node.text_range(),
+                            format!(
+                                "`{}` is not exported by package `{name}` ({text})",
+                                segment.text
+                            ),
+                        );
+                        None
+                    }
+                }
+            }
+            Cursor::Scope(scope, instance) => {
+                let found = self.scopes[scope]
+                    .symbols
+                    .get(&segment.text)
+                    .copied()
+                    .or_else(|| {
+                        (self.scopes[scope].kind == ScopeKind::Class)
+                            .then(|| self.scopes[scope].element)
+                            .flatten()
+                            .and_then(|element| self.class_member(element, &segment.text))
+                    });
+                match found {
+                    Some(symbol) => {
+                        if self.scopes[scope].kind == ScopeKind::Enum {
+                            Some(Cursor::Member(symbol))
+                        } else {
+                            self.cursor_of(symbol, instance)
+                        }
+                    }
+                    None => {
+                        let where_ = self.describe_scope(scope);
+                        self.error(
+                            file,
+                            segment.node.text_range(),
+                            format!("`{}` is not declared in {where_} ({text})", segment.text),
+                        );
+                        None
+                    }
+                }
+            }
+            Cursor::Symbol(symbol) => {
+                match self.symbols[symbol].members {
+                    Some(members) => match self.scopes[members].symbols.get(&segment.text) {
+                        Some(&member) => Some(Cursor::Member(member)),
+                        None => {
+                            let owner = self.symbols[symbol].name.clone();
+                            self.error(
+                                file,
+                                segment.node.text_range(),
+                                format!("`{owner}` has no name `{}` ({text})", segment.text),
+                            );
+                            None
+                        }
+                    },
+                    None => {
+                        let owner = self.symbols[symbol].name.clone();
+                        let what = self.symbols[symbol].kind.as_str();
+                        self.error(
+                        file,
+                        segment.node.text_range(),
+                        format!("`{owner}` is {what}; `::` needs a package, a type or a class ({text})"),
+                    );
+                        None
+                    }
+                }
+            }
+            Cursor::Interface { port, .. } | Cursor::Member(port) => {
+                let owner = self.symbols[port].name.clone();
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!("`{owner}` is not a scope; `::` needs a package, a type or a class ({text})"),
+                );
+                None
+            }
+            Cursor::Instance(_) | Cursor::Builtin => {
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!("`::` needs a package, a type or a class ({text})"),
+                );
+                None
+            }
+        }
+    }
+
+    fn step_member(
+        &mut self,
+        cursor: Cursor,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+        is_call: bool,
+    ) -> Option<Cursor> {
+        match cursor {
+            Cursor::Scope(scope, instance) => {
+                let found = self.scopes[scope]
+                    .symbols
+                    .get(&segment.text)
+                    .copied()
+                    .or_else(|| {
+                        (self.scopes[scope].kind == ScopeKind::Class)
+                            .then(|| self.scopes[scope].element)
+                            .flatten()
+                            .and_then(|element| self.class_member(element, &segment.text))
+                    });
+                match found {
+                    Some(symbol) => self.cursor_of(symbol, instance),
+                    None => {
+                        let where_ = self.describe_scope(scope);
+                        self.error(
+                            file,
+                            segment.node.text_range(),
+                            format!("`{}` is not declared in {where_} ({text})", segment.text),
+                        );
+                        None
+                    }
+                }
+            }
+            Cursor::Instance(ROOT) => match self.children_of_root(&segment.text) {
+                Some(child) => Some(Cursor::Instance(child)),
+                None => {
+                    self.error(
+                        file,
+                        segment.node.text_range(),
+                        format!(
+                            "`$root` has no top-level instance `{}` ({text})",
+                            segment.text
+                        ),
+                    );
+                    None
+                }
+            },
+            Cursor::Instance(id) => {
+                let instance = self.instances[id].name.clone();
+                let Some(element) = self.instances[id].element else {
+                    self.error(
+                        file,
+                        segment.node.text_range(),
+                        format!("`{instance}` is a gate or an instance of an unknown module, and cannot be looked inside ({text})"),
+                    );
+                    return None;
+                };
+                let body = self.elements[element].scope;
+                match self.scopes[body].symbols.get(&segment.text) {
+                    Some(&symbol) => self.cursor_of(symbol, Some(id)),
+                    None => {
+                        self.error(
+                            file,
+                            segment.node.text_range(),
+                            format!(
+                                "`{}` is not declared in `{instance}` ({text})",
+                                segment.text
+                            ),
+                        );
+                        None
+                    }
+                }
+            }
+            Cursor::Interface {
+                port,
+                interface,
+                modport,
+            } => {
+                let port_name = self.symbols[port].name.clone();
+                let generic = matches!(
+                    self.symbols[port].kind,
+                    SymbolKind::InterfacePort { generic: true, .. }
+                );
+                let Some(interface) = interface else {
+                    if !generic {
+                        return None;
+                    }
+                    self.error(
+                        file,
+                        segment.node.text_range(),
+                        format!(
+                            "`{port_name}` is a port of an interface whose type is known only through its connection, which is not resolved yet ({text})"
+                        ),
+                    );
+                    return None;
+                };
+                let interface_name = self.elements[interface].name.clone();
+                let body = self.elements[interface].scope;
+                let Some(&symbol) = self.scopes[body].symbols.get(&segment.text) else {
+                    self.error(
+                        file,
+                        segment.node.text_range(),
+                        format!(
+                            "`{}` is not declared in interface `{interface_name}` ({text})",
+                            segment.text
+                        ),
+                    );
+                    return None;
+                };
+                if let Some(modport) = &modport {
+                    let declaration = &self.elements[interface].modports[modport];
+                    let name = segment.text.as_str();
+                    let reachable = match self.symbols[symbol].kind {
+                        SymbolKind::Net | SymbolKind::Var | SymbolKind::Port { .. } => {
+                            declaration.ports.contains_key(name)
+                        }
+                        SymbolKind::Function | SymbolKind::Task => {
+                            declaration.subprograms.contains(name)
+                        }
+                        SymbolKind::Clocking => declaration.clocking.contains(name),
+                        _ => true,
+                    };
+                    if !reachable {
+                        self.error(
+                            file,
+                            segment.node.text_range(),
+                            format!(
+                                "`{}` is not declared in modport `{modport}` of interface `{interface_name}`, the port `{port_name}` names ({text})",
+                                segment.text
+                            ),
+                        );
+                        return None;
+                    }
+                }
+                Some(Cursor::Symbol(symbol))
+            }
+            Cursor::Package(package) => {
+                let name = self.elements[package].name.clone();
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!("`{name}` is a package; its names are read with `::` ({text})"),
+                );
+                None
+            }
+            Cursor::Symbol(symbol) | Cursor::Member(symbol) => {
+                self.member_of_value(symbol, segment, file, text, is_call)
+            }
+            Cursor::Builtin => None,
+        }
+    }
+
+    /// A member of a value, through the type its declaration names.
+    fn member_of_value(
+        &mut self,
+        symbol: SymbolId,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+        is_call: bool,
+    ) -> Option<Cursor> {
+        let owner = self.symbols[symbol].name.clone();
+        let what = self.symbols[symbol].kind.as_str();
+        let member = self.symbols[symbol].members.and_then(|members| {
+            if self.scopes[members].kind == ScopeKind::Class {
+                self.scopes[members]
+                    .element
+                    .and_then(|element| self.class_member(element, &segment.text))
+            } else {
+                self.scopes[members].symbols.get(&segment.text).copied()
+            }
+        });
+        match member {
+            Some(member) => Some(Cursor::Member(member)),
+            None if is_call && BUILTIN_METHODS.contains(&segment.text.as_str()) => {
+                Some(Cursor::Builtin)
+            }
+            None if is_call && self.symbols[symbol].array => Some(Cursor::Builtin),
+            None => {
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!(
+                        "`{owner}` is {what} and has no member `{}` ({text})",
+                        segment.text
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    /// Where a symbol lets a hierarchical name go.
+    fn cursor_of(&self, symbol: SymbolId, instance: Option<InstanceId>) -> Option<Cursor> {
+        match &self.symbols[symbol].kind {
+            SymbolKind::Instance { .. } => instance
+                .and_then(|instance| {
+                    self.instances.iter().position(|child| {
+                        child.parent == Some(instance) && child.symbol == Some(symbol)
+                    })
+                })
+                .or_else(|| {
+                    self.instances
+                        .iter()
+                        .position(|child| child.symbol == Some(symbol))
+                })
+                .map(Cursor::Instance),
+            SymbolKind::InterfacePort {
+                interface, modport, ..
+            } => Some(Cursor::Interface {
+                port: symbol,
+                interface: *interface,
+                modport: modport.clone(),
+            }),
+            SymbolKind::Scope => self.symbols[symbol]
+                .members
+                .map(|scope| Cursor::Scope(scope, instance)),
+            SymbolKind::Element(element) => {
+                if self.elements[*element].kind.is_instantiated() {
+                    if let Some(site) = self
+                        .instances
+                        .iter()
+                        .position(|child| child.element == Some(*element))
+                    {
+                        return Some(Cursor::Instance(site));
+                    }
+                }
+                Some(Cursor::Scope(self.elements[*element].scope, None))
+            }
+            _ => Some(Cursor::Symbol(symbol)),
+        }
+    }
+
+    /// The scope a `this` or `super` name is read in: the class the name is
+    /// written in, or its base class (IEEE 1800 §8).
+    fn class_context(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        first: &Segment,
+        text: &str,
+        is_super: bool,
+    ) -> Option<Cursor> {
+        let mut current = Some(scope);
+        let mut class = None;
+        while let Some(id) = current {
+            if self.scopes[id].kind == ScopeKind::Class {
+                class = Some(id);
+                break;
+            }
+            current = self.scopes[id].parent;
+        }
+        let Some(class) = class else {
+            let keyword = if is_super { "super" } else { "this" };
+            self.error(
+                file,
+                first.node.text_range(),
+                format!("`{keyword}` is used outside a class ({text})"),
+            );
+            return None;
+        };
+        if !is_super {
+            return Some(Cursor::Scope(class, None));
+        }
+        let element = self.scopes[class].element?;
+        match self.elements[element].base {
+            Some(base) => Some(Cursor::Scope(self.elements[base].scope, None)),
+            None => {
+                let name = self.elements[element].name.clone();
+                self.error(
+                    file,
+                    first.node.text_range(),
+                    format!("`super` is used in class `{name}`, which has no base class ({text})"),
+                );
+                None
+            }
+        }
+    }
+
+    /// A member of a class, its base classes included.
+    fn class_member(&self, element: ElementId, name: &str) -> Option<SymbolId> {
+        let mut element = Some(element);
+        let mut seen = BTreeSet::new();
+        while let Some(current) = element {
+            if !seen.insert(current) {
+                return None;
+            }
+            if let Some(&symbol) = self.scopes[self.elements[current].scope].symbols.get(name) {
+                return Some(symbol);
+            }
+            element = self.elements[current].base;
+        }
+        None
+    }
+}
+
+impl Design {
+    fn tables(&self) -> Tables<'_> {
+        Tables {
+            scopes: &self.scopes,
+            elements: &self.elements,
+        }
+    }
+}
+
+pub(crate) fn lookup_lexical(
+    design: &Design,
+    scope: ScopeId,
+    name: &str,
+) -> Result<SymbolId, Miss> {
+    lookup(&design.tables(), scope, name)
+}
+
+/// The design element named `name` at the compilation unit.
+pub(crate) fn element_named(builder: &Builder, name: &str) -> Option<ElementId> {
+    match builder.scopes[builder.unit]
+        .symbols
+        .get(name)
+        .map(|&symbol| builder.symbols[symbol].kind.clone())
+    {
+        Some(SymbolKind::Element(element)) => Some(element),
+        _ => None,
+    }
+}
+
+/// The packages whose wildcard import, in the scopes from `scope` out to
+/// `$unit`, exports `name`.
+pub(crate) fn wildcard_sources(design: &Design, scope: ScopeId, name: &str) -> Vec<ElementId> {
+    let mut sources = Vec::new();
+    let mut current = Some(scope);
+    while let Some(id) = current {
+        if design.scopes[id].symbols.contains_key(name) {
+            break;
+        }
+        for import in &design.scopes[id].wildcard_imports {
+            if let Some(package) = import.package {
+                if exported(&design.tables(), package, name, &mut BTreeSet::new()).is_some() {
+                    sources.push(package);
+                }
+            }
+        }
+        current = design.scopes[id].parent;
+    }
+    sources
+}

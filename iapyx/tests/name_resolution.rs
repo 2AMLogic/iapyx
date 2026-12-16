@@ -1,0 +1,852 @@
+//! Name resolution: each rule of IEEE 1800 that `iapyx::names` implements,
+//! with the diagnostic a violation gets. The rules are tracked by language
+//! section in `docs/name-resolution-coverage.md`.
+
+use iapyx::names::{Design, ElementKind, ScopeKind, SourceFile, SymbolKind, Target, ROOT};
+
+/// The design of one file read as IEEE 1800 SystemVerilog.
+fn resolve(text: &str) -> Design {
+    Design::resolve_one("t.sv", text)
+}
+
+/// Every diagnostic rendered as `file:line:column: error: message`.
+fn rendered(design: &Design) -> Vec<String> {
+    design
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| design.render_diagnostic(diagnostic))
+        .collect()
+}
+
+/// Fails when any name of the design did not resolve.
+fn clean(design: &Design) {
+    assert!(
+        design.diagnostics().is_empty(),
+        "unexpected diagnostics:\n{}",
+        design.render()
+    );
+}
+
+/// Fails unless exactly one diagnostic is reported and its rendering
+/// contains each fragment of `expected`.
+fn one_error(design: &Design, expected: &[&str]) {
+    let rendered = rendered(design);
+    assert_eq!(rendered.len(), 1, "{}", rendered.join("\n"));
+    for fragment in expected {
+        assert!(
+            rendered[0].contains(fragment),
+            "{} does not contain {fragment:?}",
+            rendered[0]
+        );
+    }
+}
+
+/// The first name of the design written as `text`.
+fn reference<'a>(design: &'a Design, text: &str) -> &'a iapyx::names::Reference {
+    design
+        .references()
+        .iter()
+        .find(|reference| reference.node.text() == text)
+        .unwrap_or_else(|| panic!("no name {text:?} in {}", design))
+}
+
+/// What the name `text` resolved to, when it resolved.
+fn target(design: &Design, text: &str) -> Target {
+    reference(design, text)
+        .target
+        .unwrap_or_else(|| panic!("{text:?} did not resolve:\n{}", design.render()))
+}
+
+/// The element named `name` at the compilation unit.
+fn element(design: &Design, name: &str) -> usize {
+    design
+        .elements()
+        .iter()
+        .position(|element| {
+            design.scopes()[element.scope].parent == Some(design.unit()) && element.name == name
+        })
+        .unwrap_or_else(|| panic!("no element {name:?}"))
+}
+
+/// The scope of the body of the element named `name`.
+fn body(design: &Design, name: &str) -> usize {
+    design.element_by_id(element(design, name)).scope
+}
+
+/// The name of what `name` in the scope of `element` declares.
+fn declared(design: &Design, element: usize, name: &str) -> SymbolKind {
+    let scope = design.element_by_id(element).scope;
+    let _ = scope;
+    let symbol = design
+        .symbols_of(scope)
+        .get(name)
+        .copied()
+        .or_else(|| design.lookup(scope, name))
+        .unwrap_or_else(|| {
+            panic!(
+                "{name:?} is not declared in {}",
+                design.element_by_id(element).name
+            )
+        });
+    design.symbol(symbol).kind.clone()
+}
+
+/// The only instance under `$root`, and its only child.
+fn top_and_child(design: &Design) -> (usize, usize) {
+    let tops: Vec<_> = design.children(ROOT).collect();
+    assert_eq!(tops.len(), 1, "expected one top-level instance");
+    let children: Vec<_> = design.children(tops[0]).collect();
+    assert_eq!(children.len(), 1, "expected one instance under the top");
+    (tops[0], children[0])
+}
+
+// ---- scopes (§23.8, §23.9)
+
+#[test]
+fn a_name_is_found_in_its_own_scope_before_an_enclosing_one() {
+    let design = resolve(
+        "module top; integer x; initial begin : blk integer x; x = 1; end x = 2; endmodule",
+    );
+    clean(&design);
+    let top = body(&design, "top");
+    let outer = *design.symbols_of(top).get("x").unwrap();
+    let inner = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.name.as_deref() == Some("blk"))
+        .unwrap();
+    let inner_x = *design.symbols_of(inner).get("x").unwrap();
+    let in_scope = |scope, text: &str| {
+        design
+            .references()
+            .iter()
+            .find(|reference| reference.scope == scope && reference.node.text() == text)
+            .unwrap()
+            .target
+    };
+    assert_eq!(in_scope(inner, "x"), Some(Target::Symbol(inner_x)));
+    assert_eq!(in_scope(top, "x"), Some(Target::Symbol(outer)));
+}
+
+#[test]
+fn a_name_is_found_in_each_enclosing_scope_up_to_the_unit() {
+    let design = resolve(concat!(
+        "parameter P = 1; localparam L = 2; wire uw; int uv; ",
+        "module top; wire w; initial begin int i; i = P + L + uv; end endmodule",
+    ));
+    clean(&design);
+    let unit = design.unit();
+    for name in ["P", "L", "uw", "uv"] {
+        let symbol = design
+            .lookup(unit, name)
+            .unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(design.symbol(symbol).scope, unit);
+    }
+    assert_eq!(
+        declared(&design, element(&design, "top"), "w"),
+        SymbolKind::Net
+    );
+    assert!(design.lookup(body(&design, "top"), "i").is_none());
+}
+
+#[test]
+fn a_name_no_scope_declares_is_reported_with_its_position() {
+    let design = resolve("module top;\n  initial $display(nope);\nendmodule");
+    one_error(
+        &design,
+        &["t.sv:2:20: error: `nope` is not declared: no declaration in this scope"],
+    );
+    assert_eq!(reference(&design, "nope").target, None);
+}
+
+#[test]
+fn a_declaration_is_found_whatever_the_file_it_is_declared_in() {
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "module top; child u(); wire w; endmodule"),
+        SourceFile::systemverilog("b.sv", "module child; initial $display(top.w); endmodule"),
+    ]);
+    clean(&design);
+    assert!(matches!(target(&design, "top.w"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_name_declared_twice_in_a_scope_is_reported() {
+    let design = resolve("module top; integer i;\n integer i; endmodule");
+    one_error(
+        &design,
+        &[
+            "t.sv:2:10: error: `i` is already declared in this scope as a variable; the first declaration is at 1:21",
+        ],
+    );
+}
+
+#[test]
+fn an_escaped_identifier_is_the_identifier_it_escapes() {
+    let design = resolve("module top; wire \\a+b ; assign \\a+b = 1; endmodule");
+    clean(&design);
+    let top = element(&design, "top");
+    assert_eq!(declared(&design, top, "a+b"), SymbolKind::Net);
+}
+
+#[test]
+fn a_named_block_is_a_scope_and_a_name() {
+    let design = resolve(
+        "module top; initial begin : blk integer i; i = 1; end initial $display(blk.i, i); endmodule",
+    );
+    one_error(&design, &["`i` is not declared"]);
+    assert!(matches!(target(&design, "blk.i"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_for_loop_header_declares_its_variables_for_its_body() {
+    let design = resolve(
+        "module top; initial for (int i = 0, j = 1; i < 2; i++) begin automatic int k; k = i + j; end endmodule",
+    );
+    clean(&design);
+    assert!(design.lookup(body(&design, "top"), "i").is_none());
+}
+
+#[test]
+fn a_function_declares_its_ports_and_its_locals() {
+    let design =
+        resolve("module top; function int f(int a); int b; return a + b; endfunction endmodule");
+    clean(&design);
+    let top = element(&design, "top");
+    assert_eq!(declared(&design, top, "f"), SymbolKind::Function);
+    assert!(design.lookup(body(&design, "top"), "a").is_none());
+    assert!(design.lookup(body(&design, "top"), "b").is_none());
+}
+
+#[test]
+fn a_label_of_a_statement_is_a_name_a_disable_uses() {
+    let design = resolve(
+        "module top; initial begin step: for (int i = 0; i < 2; i++) disable step; end endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "step"), Target::Symbol(_)));
+}
+
+// ---- packages (clause 26)
+
+#[test]
+fn an_explicit_import_brings_one_name_into_its_scope_only() {
+    let design = resolve(
+        "package p; int v = 1; int w = 2; endpackage module m; initial begin import p::v; $display(v); end endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "v"), Target::Symbol(_)));
+    let design = resolve(
+        "package p; int v = 1; endpackage module m; initial begin import p::v; end initial $display(v); endmodule",
+    );
+    one_error(&design, &["`v` is not declared"]);
+}
+
+#[test]
+fn a_wildcard_import_brings_the_exported_names_in() {
+    let design = resolve(
+        "package p; int v = 1; typedef int T; endpackage module m; import p::*; T x = v; endmodule",
+    );
+    clean(&design);
+    let module = element(&design, "m");
+    assert_eq!(declared(&design, module, "x"), SymbolKind::Var);
+}
+
+#[test]
+fn a_local_declaration_hides_a_wildcard_import() {
+    let design = resolve(
+        "package p; int v = 1; endpackage module m; import p::*; int v = 2; initial $display(v); endmodule",
+    );
+    clean(&design);
+    let local = *design.symbols_of(body(&design, "m")).get("v").unwrap();
+    assert_eq!(target(&design, "v"), Target::Symbol(local));
+}
+
+#[test]
+fn an_import_of_an_inner_scope_hides_a_declaration_of_an_outer_scope() {
+    let design = resolve(
+        "package p; int v = 1; endpackage module m; int v = 2; initial begin import p::*; $display(v); end endmodule",
+    );
+    clean(&design);
+    let local = *design.symbols_of(body(&design, "m")).get("v").unwrap();
+    assert_ne!(target(&design, "v"), Target::Symbol(local));
+    let design = resolve(
+        "package p; int v = 1; endpackage int v = 3; module m; import p::v; initial $display(v); endmodule",
+    );
+    clean(&design);
+    assert!(design.lookup(design.unit(), "v").is_some());
+    assert_ne!(
+        target(&design, "v"),
+        Target::Symbol(design.lookup(design.unit(), "v").unwrap())
+    );
+}
+
+#[test]
+fn an_explicit_import_hides_a_wildcard_import() {
+    let design = resolve(
+        "package p; int v = 1; endpackage package q; int v = 2; endpackage module m; import p::v; import q::*; initial $display(v); endmodule",
+    );
+    clean(&design);
+    let imported = *design.symbols_of(body(&design, "m")).get("v").unwrap();
+    assert_eq!(target(&design, "v"), Target::Symbol(imported));
+}
+
+#[test]
+fn a_name_two_wildcard_imports_export_is_ambiguous() {
+    let design = resolve(
+        "package a; int v; endpackage package b; int v; endpackage module m; import a::*, b::*; initial $display(v); endmodule",
+    );
+    one_error(
+        &design,
+        &["`v` is ambiguous: it is exported by `a` and `b`"],
+    );
+    assert_eq!(design.wildcard_sources(body(&design, "m"), "v").len(), 2);
+}
+
+#[test]
+fn the_same_name_through_two_wildcard_imports_is_not_ambiguous() {
+    let design = resolve(
+        "package p; int v; endpackage package q; import p::*; export p::*; endpackage module m; import p::*, q::*; initial $display(v); endmodule",
+    );
+    clean(&design);
+}
+
+#[test]
+fn an_explicit_import_of_a_name_the_package_does_not_export_is_reported() {
+    let design = resolve("package a; int v; endpackage module m; import a::w; endmodule");
+    one_error(
+        &design,
+        &["t.sv:1:47: error: `w` is not exported by package `a`"],
+    );
+}
+
+#[test]
+fn a_qualified_name_is_read_in_the_package() {
+    let design = resolve(
+        "package a; localparam int W = 8; endpackage module m; wire [a::W-1:0] w; initial $display(a::W); endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "a::W"), Target::Symbol(_)));
+    assert_eq!(
+        target(&design, "a::W"),
+        Target::Symbol(*design.symbols_of(body(&design, "a")).get("W").unwrap())
+    );
+}
+
+#[test]
+fn a_qualified_name_the_package_does_not_export_is_reported() {
+    let design =
+        resolve("package a; int v; endpackage module m; initial $display(a::w); endmodule");
+    one_error(&design, &["`w` is not exported by package `a` (a::w)"]);
+}
+
+#[test]
+fn a_name_that_is_not_a_package_is_reported() {
+    let design = resolve("module b; endmodule module m; initial $display(b::v); endmodule");
+    one_error(
+        &design,
+        &["`b` is a module, not a package, a type or a class (b::v)"],
+    );
+    let design = resolve("module m; import a::*; endmodule");
+    one_error(&design, &["`a` is not declared"]);
+}
+
+#[test]
+fn a_package_exports_what_it_declares_and_what_it_exports() {
+    let design = resolve(
+        "package p; int v; endpackage package q; import p::*; export p::*; endpackage module m; import q::*; int x = v; endmodule",
+    );
+    clean(&design);
+    let design = resolve(
+        "package p; int v; endpackage package q; import p::*; endpackage module m; import q::*; int x = v; endmodule",
+    );
+    one_error(&design, &["`v` is not declared"]);
+}
+
+#[test]
+fn an_explicit_import_and_a_declaration_of_the_same_name_are_reported() {
+    let design = resolve("package a; int v; endpackage module m; import a::v;\n int v; endmodule");
+    one_error(
+        &design,
+        &["t.sv:2:6: error: `v` is imported into this scope and also declared here"],
+    );
+}
+
+#[test]
+fn the_same_explicit_import_twice_is_one() {
+    let design =
+        resolve("package a; int v; endpackage module m; import a::v; import a::v; endmodule");
+    clean(&design);
+}
+
+// ---- hierarchical names (§25.3, §25.4)
+
+#[test]
+fn a_hierarchical_name_reads_downward_through_an_instance() {
+    let design = resolve(
+        "module m; parameter P = 1; integer q; endmodule module top; m u(); initial $display(u.P, u.q, u.r); endmodule",
+    );
+    one_error(&design, &["`r` is not declared in `u` (u.r)"]);
+    assert!(matches!(target(&design, "u.P"), Target::Symbol(_)));
+    let (_, child) = top_and_child(&design);
+    assert_eq!(reference(&design, "u.P").instance, Some(child));
+}
+
+#[test]
+fn the_first_name_is_searched_upward_through_the_enclosing_instances() {
+    let design = resolve(
+        "module top; wire [3:0] w; child c(); endmodule module child; wire z; assign z = top.w[1]; endmodule",
+    );
+    clean(&design);
+    let design = resolve(
+        "module top; integer x; child c(); endmodule module child; initial $display($root.top.x); endmodule",
+    );
+    clean(&design);
+    assert_eq!(
+        reference(&design, "$root.top.x").instance,
+        Some(top_and_child(&design).0)
+    );
+}
+
+#[test]
+fn a_module_finds_itself_and_its_siblings_under_root() {
+    let design = resolve(
+        "module top; integer x; initial $display(top.x, $root.top.x); endmodule module other; wire y; initial $display(other.y); endmodule",
+    );
+    clean(&design);
+}
+
+#[test]
+fn a_name_no_enclosing_instance_declares_is_reported_once() {
+    let design = resolve("module m; wire z; assign z = top.w[1]; endmodule");
+    one_error(
+        &design,
+        &["`top` is not declared: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (top.w[1])"],
+    );
+}
+
+#[test]
+fn a_name_of_an_enclosing_module_is_not_reachable_by_its_simple_name() {
+    let design = resolve(
+        "module top; integer x; child c(); endmodule module child; initial $display(x); endmodule",
+    );
+    one_error(&design, &["`x` is not declared"]);
+}
+
+#[test]
+fn a_downward_name_is_searched_in_the_scope_it_reaches_only() {
+    let design = resolve(
+        "module m; int y = 7; initial $display(top.m.y); endmodule module top; m u(); endmodule",
+    );
+    one_error(&design, &["`m` is not declared in `top` (top.m.y)"]);
+}
+
+#[test]
+fn an_instance_array_is_indexed_and_a_scalar_instance_is_not() {
+    let design = resolve(
+        "module child; wire z; endmodule module top; child u[1:0](); child s(); wire y = u[1].z; endmodule",
+    );
+    clean(&design);
+    assert!(reference(&design, "u[1].z").instance.is_some());
+    let design = resolve(
+        "module child; wire z; endmodule module top; child u(); wire y = u[1].z; endmodule",
+    );
+    one_error(
+        &design,
+        &["`u` is not an array and cannot be indexed (u[1].z)"],
+    );
+}
+
+#[test]
+fn a_loop_generate_block_is_named_with_its_index() {
+    let design = resolve(
+        "module top; genvar i; for (i = 0; i < 2; i++) begin : b wire x; end initial $display(b[1].x); endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "b[1].x"), Target::Symbol(_)));
+    let design = resolve(
+        "module top; for (genvar i = 0; i < 2; i++) begin : b if (1) begin : c wire x; end end initial $display(b[0].c.x); endmodule",
+    );
+    clean(&design);
+}
+
+#[test]
+fn a_generate_block_without_iterations_cannot_be_indexed() {
+    let design =
+        resolve("module top; if (1) begin : c wire x; end initial $display(c[0].x); endmodule");
+    one_error(
+        &design,
+        &["`c` is not a loop generate block and cannot be indexed (c[0].x)"],
+    );
+}
+
+#[test]
+fn a_name_inside_a_generate_block_is_reached_through_the_block() {
+    let design =
+        resolve("module top; if (1) begin : c wire x; end initial $display(c.x, x); endmodule");
+    one_error(&design, &["t.sv:1:64: error: `x` is not declared"]);
+}
+
+#[test]
+fn an_item_of_a_generate_construct_without_a_block_belongs_to_the_enclosing_scope() {
+    let design =
+        resolve("module top; parameter P = 1; if (P) wire t; else wire v; assign t = v; endmodule");
+    clean(&design);
+    let top = element(&design, "top");
+    assert_eq!(declared(&design, top, "t"), SymbolKind::Net);
+    assert_eq!(declared(&design, top, "v"), SymbolKind::Net);
+}
+
+#[test]
+fn the_genvar_of_a_loop_header_belongs_to_the_loop() {
+    let design =
+        resolve("module top; for (genvar i = 0; i < 2; i++) begin : b wire x = i; end endmodule");
+    clean(&design);
+    assert!(design.lookup(body(&design, "top"), "i").is_none());
+}
+
+#[test]
+fn an_unknown_module_type_is_reported() {
+    let design = resolve("module top; child c(); endmodule");
+    one_error(&design, &["t.sv:1:13: error: unknown module type `child`"]);
+}
+
+#[test]
+fn a_recursive_instantiation_is_reported() {
+    let design = resolve("module a; b x(); endmodule module b; a y(); endmodule");
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 1, "{}", rendered.join("\n"));
+    assert!(
+        rendered[0].contains("instantiates `a`, which is being instantiated above it"),
+        "{}",
+        rendered[0]
+    );
+}
+
+#[test]
+fn every_element_nothing_instantiates_is_a_top_level_instance() {
+    let design = resolve(
+        "module top; m u(); m v[3:0](); endmodule module m; wire w; endmodule module other; endmodule",
+    );
+    clean(&design);
+    let tops: Vec<_> = design.children(ROOT).collect();
+    assert_eq!(
+        tops.iter()
+            .map(|&top| design.instance(top).name.as_str())
+            .collect::<Vec<_>>(),
+        ["top", "other"]
+    );
+    let top = tops[0];
+    let under: Vec<_> = design.children(top).collect();
+    assert_eq!(under.len(), 2);
+    assert_eq!(design.instance(under[1]).name, "v");
+    assert!(design.instance(under[1]).array);
+    assert_eq!(design.instance_path(under[0]), ["top", "u"]);
+    assert_eq!(design.instance_path(top), ["top"]);
+}
+
+#[test]
+fn a_defparam_names_a_parameter_through_the_hierarchy() {
+    let design = resolve(
+        "module m; parameter P = 1; endmodule module top; m u(); defparam u.P = 3; endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "u.P"), Target::Symbol(_)));
+    let top = element(&design, "top");
+    assert_eq!(
+        declared(&design, top, "u"),
+        SymbolKind::Instance {
+            target: Some(element(&design, "m")),
+            gate: false
+        }
+    );
+}
+
+#[test]
+fn a_member_of_a_value_is_read_through_the_type_its_declaration_names() {
+    let design = resolve(
+        "module top; struct packed { logic a; logic b; } st; typedef enum { RED, GREEN } color_t; color_t c; initial $display(st.a, c.RED, color_t::GREEN); endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "st.a"), Target::Member(_)));
+    assert!(matches!(
+        target(&design, "color_t::GREEN"),
+        Target::Member(_)
+    ));
+}
+
+#[test]
+fn a_member_a_value_does_not_have_is_reported() {
+    let design = resolve("module top; wire [3:0] w; initial $display(w.x); endmodule");
+    one_error(&design, &["`w` is a net and has no member `x` (w.x)"]);
+}
+
+#[test]
+fn a_call_of_a_builtin_method_is_not_a_name() {
+    let design = resolve(
+        "module top; int a[4]; string s; initial $display(a.size(), a.sum(), s.len()); endmodule",
+    );
+    clean(&design);
+    assert_eq!(target(&design, "a.size"), Target::Builtin);
+}
+
+// ---- interfaces and modports (§25.8, clause 15)
+
+#[test]
+fn an_interface_port_declares_its_interface_and_its_modport() {
+    let design = resolve(
+        "interface bus; logic ready; logic valid; modport slave (input ready, output valid); endinterface module top(bus.slave b); assign b.valid = b.ready; endmodule",
+    );
+    clean(&design);
+    let bus = element(&design, "bus");
+    let top = element(&design, "top");
+    assert_eq!(
+        declared(&design, top, "b"),
+        SymbolKind::InterfacePort {
+            interface: Some(bus),
+            modport: Some("slave".into()),
+            generic: false
+        }
+    );
+    assert!(matches!(target(&design, "b.ready"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_member_behind_a_modport_is_declared_in_the_modport() {
+    let design = resolve(
+        "interface bus; logic a; logic b; modport m (input a); endinterface module top(bus.m p); initial $display(p.a, p.b); endmodule",
+    );
+    one_error(
+        &design,
+        &["`b` is not declared in modport `m` of interface `bus`, the port `p` names (p.b)"],
+    );
+}
+
+#[test]
+fn a_subprogram_behind_a_modport_is_imported_in_the_modport() {
+    let design = resolve(
+        "interface bus; function f(input int x); return x; endfunction modport m (import f); modport n (); endinterface module top(bus.m p, bus.n q); initial $display(p.f(1), q.f(1)); endmodule",
+    );
+    one_error(
+        &design,
+        &["`f` is not declared in modport `n` of interface `bus`, the port `q` names (q.f)"],
+    );
+}
+
+#[test]
+fn a_parameter_of_an_interface_is_reachable_through_a_modport() {
+    let design = resolve(
+        "interface bus; parameter W = 2; modport m (); endinterface module top(bus.m p); wire [p.W-1:0] x; endmodule",
+    );
+    clean(&design);
+}
+
+#[test]
+fn a_member_of_an_interface_port_without_a_modport_is_declared_in_the_interface() {
+    let design = resolve(
+        "interface bus; logic a; endinterface module top(bus p, bus q[2]); assign q[1].a = p.a; endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "q[1].a"), Target::Symbol(_)));
+}
+
+#[test]
+fn an_unknown_modport_is_reported() {
+    let design = resolve("interface bus; endinterface module top(bus.nope p); endmodule");
+    one_error(
+        &design,
+        &["t.sv:1:49: error: interface `bus` has no modport `nope`"],
+    );
+}
+
+#[test]
+fn an_unknown_interface_type_is_reported() {
+    let design = resolve("module top(busx p); endmodule");
+    one_error(
+        &design,
+        &["t.sv:1:12: error: `busx` is not declared: no interface of that name is declared"],
+    );
+}
+
+#[test]
+fn an_interface_instance_declared_in_a_module_is_an_instance() {
+    let design = resolve(
+        "interface bus; logic x, y; endinterface module top; bus b1; bus b2[2]; initial $display(b1.x, b2[1].y); endmodule",
+    );
+    clean(&design);
+    let top = element(&design, "top");
+    assert_eq!(
+        declared(&design, top, "b1"),
+        SymbolKind::Instance {
+            target: Some(element(&design, "bus")),
+            gate: false
+        }
+    );
+    let top_instance = design.children(ROOT).next().unwrap();
+    let under: Vec<_> = design.children(top_instance).collect();
+    assert_eq!(
+        under
+            .iter()
+            .map(|&id| design.instance(id).name.as_str())
+            .collect::<Vec<_>>(),
+        ["b1", "b2"]
+    );
+    assert!(design.instance(under[1]).array);
+}
+
+#[test]
+fn a_type_that_is_not_an_interface_declares_a_variable() {
+    let design = resolve("typedef int my_t; module top; my_t v; initial $display(v); endmodule");
+    clean(&design);
+    let top = element(&design, "top");
+    assert_eq!(declared(&design, top, "v"), SymbolKind::Var);
+}
+
+#[test]
+fn an_interface_port_declared_in_a_body_names_its_interface() {
+    let design = resolve(
+        "interface bus; logic x; modport slave (input x); endinterface module top2(p, q); bus.slave p; input q; endmodule module top; bus b(); top2 t(.p(b)); endmodule",
+    );
+    clean(&design);
+    let top2 = element(&design, "top2");
+    assert_eq!(
+        declared(&design, top2, "p"),
+        SymbolKind::InterfacePort {
+            interface: Some(element(&design, "bus")),
+            modport: Some("slave".into()),
+            generic: false
+        }
+    );
+}
+
+#[test]
+fn an_interface_instantiated_in_a_generate_block_is_reached_through_the_block() {
+    let design = resolve(concat!(
+        "interface bus; logic s; modport m (input s); endinterface ",
+        "module leaf(bus.m p); wire w = p.s; endmodule ",
+        "module top; for (genvar i = 0; i < 2; i++) begin : blk bus ib; leaf u(.p(ib)); end ",
+        "initial $display(blk[1].ib.s, blk[0].u.w, blk[0].u.p.s); endmodule",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "blk[0].u.w"), Target::Symbol(_)));
+    assert!(matches!(target(&design, "blk[1].ib.s"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_generic_interface_port_is_known_through_its_connection_only() {
+    let design = resolve("module top(interface ib); assign ib.x = 1; endmodule");
+    one_error(
+        &design,
+        &["`ib` is a port of an interface whose type is known only through its connection"],
+    );
+}
+
+#[test]
+fn a_modport_of_an_interface_is_a_name_of_its_scope() {
+    let design = resolve(
+        "interface bus; logic a; modport m (input a); endinterface module top(virtual bus.m v); endmodule",
+    );
+    clean(&design);
+    let bus = element(&design, "bus");
+    assert_eq!(declared(&design, bus, "m"), SymbolKind::Modport);
+    assert_eq!(design.element_by_id(bus).kind, ElementKind::Interface);
+}
+
+// ---- classes (§8), to the extent resolved
+
+#[test]
+fn a_member_of_a_class_variable_is_read_in_its_class() {
+    let design = resolve(
+        "class C; int p; function int f(); return p; endfunction endclass module top; C h; initial $display(h.p, h.f()); endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "h.p"), Target::Member(_)));
+}
+
+#[test]
+fn a_member_a_class_does_not_have_is_reported_through_its_base_classes() {
+    let design = resolve(
+        "class A; int p; endclass class B extends A; int q; endclass module top; B b; initial $display(b.p, b.r); endmodule",
+    );
+    one_error(&design, &["`b` is a variable and has no member `r` (b.r)"]);
+}
+
+#[test]
+fn this_and_super_are_read_in_the_class_a_name_is_written_in() {
+    let design = resolve(
+        "class A; int p; endclass class B extends A; int q; function int f(); return this.q + super.p; endfunction endclass module top; initial $display(this.q); endmodule",
+    );
+    one_error(&design, &["`this` is used outside a class (this.q)"]);
+}
+
+// ---- constructs name resolution does not read yet
+
+#[test]
+fn bind_config_covergroup_and_checker_report_what_is_not_resolved_yet() {
+    let design = resolve(concat!(
+        "module top; endmodule bind top sub s(); ",
+        "covergroup cg; endgroup checker chk; endchecker ",
+    ));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 3, "{}", rendered.join("\n"));
+    assert!(rendered
+        .iter()
+        .any(|line| line.contains("a `bind` directive is not resolved")));
+    assert!(rendered
+        .iter()
+        .any(|line| line.contains("a covergroup is not resolved")));
+    assert!(rendered
+        .iter()
+        .any(|line| line.contains("a checker is not resolved")));
+}
+
+#[test]
+fn a_configuration_is_not_resolved_yet() {
+    let design = resolve("config cfg; design top; endconfig module top; endmodule");
+    let rendered = rendered(&design);
+    assert!(
+        rendered
+            .iter()
+            .any(|line| line.contains("a configuration is not resolved")),
+        "{}",
+        rendered.join("\n")
+    );
+}
+
+// ---- the other language
+
+#[test]
+fn verilog_2005_is_read_with_its_own_keywords() {
+    let design = Design::resolve(vec![SourceFile::verilog2005(
+        "t.v",
+        "module top; reg logic; always @(posedge clk) logic = 1'b1; endmodule",
+    )]);
+    one_error(&design, &["t.v:1:41: error: `clk` is not declared"]);
+}
+
+#[test]
+fn a_scope_of_each_kind_is_built() {
+    let design = resolve(
+        "package p; endpackage interface i; endinterface module top; task t; begin : b end endtask initial begin end for (int i = 0; i < 2; i++) begin end if (1) begin : g end for (genvar k = 0; k < 2; k++) begin : l end endmodule",
+    );
+    let kinds: Vec<ScopeKind> = design.scopes().iter().map(|scope| scope.kind).collect();
+    for kind in [
+        ScopeKind::Unit,
+        ScopeKind::Package,
+        ScopeKind::Interface,
+        ScopeKind::Module,
+        ScopeKind::Task,
+        ScopeKind::Block,
+        ScopeKind::GenerateBlock,
+        ScopeKind::GenerateLoop,
+    ] {
+        assert!(
+            kinds.contains(&kind),
+            "no scope of kind {:?}",
+            kind.as_str()
+        );
+    }
+    assert_eq!(
+        design.element_by_id(element(&design, "top")).scopes.len(),
+        7
+    );
+}

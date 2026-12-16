@@ -1,6 +1,6 @@
 [package]
 name = "iapyx"
-description = "A from-scratch Verilog and SystemVerilog simulator. Placeholder release: no functionality yet."
+description = "A from-scratch Verilog and SystemVerilog simulator: name resolution over the syntax tree, and the stages to come."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,6 +10,9 @@ authors.workspace = true
 readme = "README.md"
 keywords = ["verilog", "systemverilog", "simulation", "eda", "hdl"]
 categories = ["science", "simulation"]
+
+[dependencies]
+iapyx-syntax = { path = "../iapyx-syntax" }
 
 [dev-dependencies]
 toml_edit = { version = "0.25.21", default-features = false, features = ["parse"] }
