@@ -105,6 +105,21 @@ pub enum Target {
     Builtin,
 }
 
+/// What a hierarchical name resolved to in one instance of the element it is
+/// written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Site {
+    /// The instance the upward search started from: an instance of the
+    /// element the name is written in, or `$root` when that element is never
+    /// instantiated.
+    pub instance: InstanceId,
+    /// What the name resolved to in that instance; `None` when it did not
+    /// resolve there, in which case a diagnostic names the instance.
+    pub target: Option<Target>,
+    /// The instance the name descended through in that instance.
+    pub descended: Option<InstanceId>,
+}
+
 /// A name of the source and what it resolved to.
 #[derive(Clone, Debug)]
 pub struct Reference {
@@ -115,10 +130,16 @@ pub struct Reference {
     /// The file the name is in.
     pub file: FileId,
     /// What it resolved to; `None` when it did not resolve, in which case a
-    /// diagnostic says why.
+    /// diagnostic says why. For a name searched upward through instances it
+    /// is what the name resolved to in the first of them.
     pub target: Option<Target>,
     /// The instance a hierarchical name descended through, when it did.
     pub instance: Option<InstanceId>,
+    /// An upward search of the first name, through every instance of the
+    /// element the name is written in (IEEE 1800 §23.8): what the name
+    /// resolved to in each, in the order of the instance tree. `target` and
+    /// `instance` are those of the first. Empty for every other name.
+    pub sites: Vec<Site>,
 }
 
 /// A name that did not resolve, with its file and range.
@@ -223,15 +244,8 @@ impl Design {
 
     /// The path of instance names from `$root` to `instance`, `$root` and
     /// the compilation unit excluded.
-    pub fn instance_path(&self, mut instance: InstanceId) -> Vec<&str> {
-        let mut path = Vec::new();
-        while instance != ROOT {
-            let node = &self.instances[instance];
-            path.push(node.name.as_str());
-            instance = node.parent.unwrap_or(ROOT);
-        }
-        path.reverse();
-        path
+    pub fn instance_path(&self, instance: InstanceId) -> Vec<&str> {
+        instance_path(&self.instances, instance)
     }
 
     /// Every name of the files in source order within each scope, with what
@@ -304,6 +318,19 @@ impl fmt::Display for Design {
             self.diagnostics.len()
         )
     }
+}
+
+/// The names of the instances from `$root` down to `instance`, `$root`
+/// excluded.
+pub(crate) fn instance_path(instances: &[Instance], mut instance: InstanceId) -> Vec<&str> {
+    let mut path = Vec::new();
+    while instance != ROOT {
+        let node = &instances[instance];
+        path.push(node.name.as_str());
+        instance = node.parent.unwrap_or(ROOT);
+    }
+    path.reverse();
+    path
 }
 
 /// Whether a node opens a scope of its own, so that the names inside it are

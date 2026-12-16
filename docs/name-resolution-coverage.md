@@ -33,7 +33,7 @@ nothing, or the totals below disagree with the table.
 | §23.8 | A name is visible in its whole scope, before and after its declaration | partial | A name used before the declaration of a net or a variable in the same scope is not reported. Icarus Verilog 13.0 reports it, `Net z is not defined in this context`, for a net declared after its use. | `lookup` | |
 | §26.3–§26.6 | Explicit imports bind the original declaration. Distinct declarations with the same imported name conflict. A named export can import a wildcard candidate. Wildcard exports expose actual imports, and an explicit import stays private until exported. Package names require `::` qualification. See the pinned simulator results below. | partial | The resolver collects declarations before binding uses. It does not diagnose a later declaration conflicting with a wildcard import that an earlier use made visible (§26.3). | `resolve_imports`, `resolve_exports`, `exported` | `tests/name_resolution.rs::an_explicit_import_brings_one_name_into_its_scope_only`, `tests/name_resolution.rs::a_wildcard_import_brings_the_exported_names_in`, `tests/name_resolution.rs::a_name_two_wildcard_imports_export_is_ambiguous`, `tests/name_resolution.rs::the_same_name_through_two_wildcard_imports_is_not_ambiguous`, `tests/name_resolution.rs::an_explicit_import_of_a_name_the_package_does_not_export_is_reported`, `tests/name_resolution.rs::a_qualified_name_is_read_in_the_package`, `tests/name_resolution.rs::a_qualified_name_the_package_does_not_export_is_reported`, `tests/name_resolution.rs::a_name_that_is_not_a_package_is_reported`, `tests/name_resolution.rs::a_package_exports_what_it_declares_and_what_it_exports`, `tests/name_resolution.rs::explicit_imports_retain_the_original_declaration`, `tests/name_resolution.rs::distinct_explicit_imports_collide`, `tests/name_resolution.rs::an_explicit_import_is_private_until_exported`, `tests/name_resolution.rs::a_named_export_imports_its_candidate_and_retains_its_origin`, `tests/name_resolution.rs::dotted_package_paths_cannot_expose_private_imports` |
 | §23.8 | Upward name referencing: the first name of a hierarchical name is searched where it is written, in the scopes that enclose the instance's declaration, then in each enclosing instance; a simple name does not leave its element | done |  | `upward`, `head` | `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances`, `tests/name_resolution.rs::a_module_finds_itself_and_its_siblings_under_root`, `tests/name_resolution.rs::a_name_no_enclosing_instance_declares_is_reported_once`, `tests/name_resolution.rs::a_name_of_an_enclosing_module_is_not_reachable_by_its_simple_name`, `tests/name_resolution.rs::a_definition_name_only_reaches_an_enclosing_or_top_instance` |
-| §23.8 | Upward name referencing through the generate scopes that enclose the instance's declaration | partial | An element instantiated in more than one place is searched through its first instance only; a name that resolves in one instance and not in another is not reported. | `upward` | `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances` |
+| §23.8 | Upward name referencing through every instance of an element instantiated more than once, including through the generate scopes that enclose each instance's declaration. Each instance resolves the name through the instances that enclose it, so one name may denote a different declaration in each; a name that resolves in one instance and not in another is reported in each instance that does not find it, and one no instance finds is reported once. An instance array is one instance. See the upward reference probes below. | done |  | `upward`, `search_upward`, `follow_each` | `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances`, `tests/name_resolution.rs::an_upward_name_is_searched_through_every_instance_of_its_element`, `tests/name_resolution.rs::an_upward_name_may_denote_a_different_declaration_in_each_instance`, `tests/name_resolution.rs::an_upward_name_that_does_not_resolve_in_one_instance_is_reported_there`, `tests/name_resolution.rs::an_upward_name_one_instance_cannot_find_is_reported_as_missing_from_that_instance`, `tests/name_resolution.rs::an_upward_name_missing_from_several_instances_names_each`, `tests/name_resolution.rs::an_upward_name_is_reported_once_for_each_way_it_fails`, `tests/name_resolution.rs::an_upward_name_no_instance_finds_is_reported_once`, `tests/name_resolution.rs::every_instance_of_an_element_is_a_site_wherever_it_is_instantiated`, `tests/name_resolution.rs::a_lexically_found_first_name_has_no_sites_and_an_array_is_one_site`, `tests/name_resolution.rs::an_element_instantiated_once_is_searched_through_that_instance` |
 | §23.6 | `$root` names the top of the instance tree; every element nothing instantiates is a top-level instance under it | done |  | `resolve_path`, `build_instances`, `children_of_root` | `tests/name_resolution.rs::the_first_name_is_searched_upward_through_the_enclosing_instances`, `tests/name_resolution.rs::a_module_finds_itself_and_its_siblings_under_root`, `tests/name_resolution.rs::every_element_nothing_instantiates_is_a_top_level_instance` |
 | §23.6, §23.7 | Downward names follow module instances, generate blocks, and named blocks. Descending through an instance array requires one single-element index per dimension. A member of a gate instance or an instance with an unknown module type reports an error at the member. `defparam` follows the same hierarchy. | done |  | `step_member`, `step_scope`, `indexed` | `tests/name_resolution.rs::a_hierarchical_name_reads_downward_through_an_instance`, `tests/name_resolution.rs::a_downward_name_is_searched_in_the_scope_it_reaches_only`, `tests/name_resolution.rs::an_instance_array_is_indexed_and_a_scalar_instance_is_not`, `tests/name_resolution.rs::a_defparam_names_a_parameter_through_the_hierarchy`, `tests/name_resolution.rs::select_expressions_resolve_in_the_referencing_scope`, `tests/name_resolution.rs::instance_arrays_and_interface_port_arrays_require_an_index`, `tests/name_resolution.rs::a_member_of_a_gate_instance_is_diagnosed_at_the_reference`, `tests/name_resolution.rs::a_member_of_an_instance_with_an_unknown_type_is_diagnosed`, `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension` |
 | §27.4, §27.5 | A loop generate label requires an index on descent. The genvar in the loop header is visible in the header and body, including single-item bodies. Conditional alternatives may share a label, including directly nested conditional branches. Each branch has a distinct scope, including a single unlabelled item in an `if` or `case`. | partial | A reference from outside alternatives with the same label reports that choosing the active branch requires generate elaboration. Implicit generate block names such as `genblk1` are not synthesized. | `declare_generate`, `declare_generate_item`, `loop_scope` | `tests/name_resolution.rs::a_loop_generate_block_is_named_with_its_index`, `tests/name_resolution.rs::a_generate_block_without_iterations_cannot_be_indexed`, `tests/name_resolution.rs::a_name_inside_a_generate_block_is_reached_through_the_block`, `tests/name_resolution.rs::single_item_conditional_branches_have_distinct_scopes`, `tests/name_resolution.rs::the_genvar_of_a_loop_header_belongs_to_the_loop`, `tests/name_resolution.rs::conditional_alternatives_can_share_a_label`, `tests/name_resolution.rs::descending_through_a_loop_generate_requires_its_index`, `tests/name_resolution.rs::shared_labels_resolve_inside_each_conditional_branch`, `tests/name_resolution.rs::a_single_item_generate_loop_has_its_own_genvar_and_body_scope`, `tests/name_resolution.rs::hierarchical_descent_requires_one_single_index_per_dimension` |
@@ -52,7 +52,7 @@ nothing, or the totals below disagree with the table.
 
 ## Totals
 
-21 rows: 8 done, 10 partial, 3 not started.
+21 rows: 9 done, 9 partial, 3 not started.
 
 ## Package probes against the pinned simulators
 
@@ -86,11 +86,38 @@ modport was declared in an interface instantiated by
 | `modport m(clocking missing)` | The identifier names an interface clocking block (§25.5.5). | Construct unsupported | Reject |
 | Read `R.flag` from a local parameter declared with a packed struct type | Member lookup follows the parameter's declared type (§6.20.2, §7.2). | Reject | Accept |
 
+## Upward reference probes against the pinned simulators
+
+Each probe has the one top `top`, which instantiates `child` under two or
+three parents, and reads `l.q` in `child`. Icarus Verilog 13.0 ran with
+`-g2012 -s top` and Verilator 5.054 with
+`--lint-only --timing -Wno-fatal --top-module top`;
+`iapyx/tests/name_resolution_differential.rs` runs the same programs.
+Icarus Verilog reports the instance a name fails in, `Unable to bind
+l.q in top.b.c`; the resolver's diagnostic names the same instances and
+reports a name every instance fails to find once.
+
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
+|---|---|---|---|
+| Each parent instantiates `leaf l()`, one parent `leaf2 l()` | Each instance resolves the name through its own enclosing instances, so one name may denote a different declaration in each (§23.8). | Accept | Accept |
+| One parent declares `wire l` | The name resolves in one instance and not in another; the others do not make it legal. | Reject | Reject |
+| One parent declares nothing | A name found by some instances and not others is reported in those that do not find it. | Reject | Reject |
+| No parent declares `l` | The name is not declared in any enclosing instance. | Reject | Reject |
+
+A reference written `$root.top.l.q` (§23.6) is a syntax error to Icarus
+Verilog 13.0 and is accepted by Verilator 5.054. Icarus Verilog does not read
+the `$root` prefix in that position, so this is not a disagreement about the
+rule, and the resolver follows the standard.
+
 ## How the table is kept true
 
 - A rule that becomes done adds its test to the table in the same change;
   a rule that starts to be resolved moves out of the `not started` rows.
 - The package probes use both versions in `tools/oracle/pins.toml`.
   Other simulator observations in this table identify the version probed.
-- A differential test of name resolution against the references does not
-  run in CI yet; the rules rest on the standard and on the probes.
+- `iapyx/tests/name_resolution_differential.rs` runs programs the pinned
+  references accept, and programs they refuse, through name resolution and
+  through both simulators in the `pinned-oracles` job of
+  `.github/workflows/oracles.yml`. The upward references of the §23.8 rows
+  are checked against both; the other rules rest on the standard and on the
+  probes.

@@ -58,6 +58,8 @@ pub(crate) struct Builder {
     pub scopes: Vec<Scope>,
     pub symbols: Vec<Symbol>,
     pub instances: Vec<Instance>,
+    /// The instances of each element, in the order of the instance tree.
+    pub(super) sites_of: Vec<Vec<InstanceId>>,
     pub references: Vec<Reference>,
     pub diagnostics: Vec<Diagnostic>,
     pub(super) explicit_imports: Vec<Vec<(SymbolId, SyntaxNode, FileId)>>,
@@ -93,6 +95,7 @@ impl Builder {
             scopes: Vec::new(),
             symbols: Vec::new(),
             instances: Vec::new(),
+            sites_of: Vec::new(),
             references: Vec::new(),
             diagnostics: Vec::new(),
             explicit_imports: Vec::new(),
@@ -1142,6 +1145,7 @@ impl Builder {
                     file,
                     target: target.filter(|_| valid).map(super::Target::Symbol),
                     instance: None,
+                    sites: Vec::new(),
                 });
             }
         }

@@ -108,14 +108,15 @@ commands and `smoke`.
 The `pinned-oracles` job then puts this directory on `PATH`, so `iverilog`,
 `vvp` and `verilator` resolve to the wrappers, sets `IAPYX_REQUIRE_ORACLES=1`
 and runs `cargo test -p iapyx-value --test differential -- --nocapture`,
-`cargo test -p iapyx-preproc --test differential -- --nocapture` and
-`cargo test -p iapyx --test elaboration_differential -- --nocapture`: the
-value library's, the preprocessor's and elaboration's differential tests
-against the pinned pair. With that variable set, a simulator missing from
+`cargo test -p iapyx-preproc --test differential -- --nocapture`,
+`cargo test -p iapyx --test elaboration_differential -- --nocapture` and
+`cargo test -p iapyx --test name_resolution_differential -- --nocapture`: the
+value library's, the preprocessor's, elaboration's and name resolution's
+differential tests against the pinned pair. With that variable set, a simulator missing from
 `PATH` fails these tests, because in that job a missing wrapper is a defect and not a machine
 without the simulator, and a simulator that reports another version than the
 pinned one fails them too, so a required run never measures another build.
-Locally, without the variable, the same three tests print `SKIP` for each
+Locally, without the variable, the same four tests print `SKIP` for each
 simulator that is not installed and pass, whatever version they find.
 
 A third step runs under the same variable: once the pinned conformance suite
