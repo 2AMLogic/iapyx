@@ -680,6 +680,7 @@ impl Evaluator<'_> {
         &mut self,
         assign: &ast::ParamAssign,
         written: Option<&DataType>,
+        signing: Option<Sign>,
     ) -> Option<(String, Binding)> {
         let node = assign.syntax();
         let name = name_of(node)?;
@@ -693,12 +694,49 @@ impl Evaluator<'_> {
         let (ty, value) = match written {
             Some(ty) => (ty.clone(), self.evaluate(&value, Some(ty))),
             None => {
+                // The type of the value, with the signedness the declaration
+                // writes when it writes one (§3.11: `parameter signed P`).
                 let ty = self.type_of(&value);
+                let ty = signing.map_or(ty.clone(), |sign| ty.with_sign(sign));
                 let value = self.evaluate(&value, Some(&ty));
                 (ty, value)
             }
         };
         Some((name, Binding::constant(ty, value?)))
+    }
+
+    /// Whether a declaration writes a signing and nothing else of a type, as
+    /// `parameter signed P = 1` does: the parameter then has the type of its
+    /// value, signed.
+    pub(crate) fn signing_only(&mut self, node: &SyntaxNode) -> Option<Sign> {
+        let mut signing = None;
+        for element in node.children_with_tokens() {
+            if element.is_trivia() || is_declaration_keyword(element.kind()) {
+                continue;
+            }
+            match &element {
+                SyntaxElement::Node(child) => match child.kind() {
+                    SyntaxKind::SIGNING => {
+                        signing = Some(if child.first_token_text() == Some("signed") {
+                            Sign::Signed
+                        } else {
+                            Sign::Unsigned
+                        });
+                    }
+                    // The assignments and the type of another form end it.
+                    SyntaxKind::PARAM_ASSIGN | SyntaxKind::NAME => break,
+                    _ => return None,
+                },
+                SyntaxElement::Token(token) => match token.kind() {
+                    SyntaxKind::KW_signed => signing = Some(Sign::Signed),
+                    SyntaxKind::KW_unsigned => signing = Some(Sign::Unsigned),
+                    kind if is_declaration_keyword(kind) => {}
+                    SyntaxKind::NAME | SyntaxKind::EQ => break,
+                    _ => return None,
+                },
+            }
+        }
+        signing
     }
 
     /// A function's return type: what `function` writes before the name, or
@@ -754,9 +792,14 @@ fn bindings_of(
     let mut bindings = Vec::new();
     match item {
         ast::Item::Param(decl) => {
-            let written = evaluator.type_in(decl.syntax());
+            let signing = evaluator.signing_only(decl.syntax());
+            let written = if signing.is_some() {
+                None
+            } else {
+                evaluator.type_in(decl.syntax())
+            };
             for assign in decl.assignments() {
-                if let Some(binding) = evaluator.parameter(&assign, written.as_ref()) {
+                if let Some(binding) = evaluator.parameter(&assign, written.as_ref(), signing) {
                     bindings.push(binding);
                 }
             }

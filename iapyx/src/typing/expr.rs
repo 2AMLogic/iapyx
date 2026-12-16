@@ -479,7 +479,7 @@ impl Evaluator<'_> {
         };
         let width = ctx.width.unwrap_or(1).max(1);
         Evaluated::new(
-            DataType::bit(),
+            DataType::logic(),
             Some(Value::Int(Vec4::filled(width, bit), Sign::Unsigned)),
         )
     }

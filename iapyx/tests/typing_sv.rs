@@ -95,8 +95,8 @@ fn two_state_types_turn_x_and_z_into_zero() {
 #[test]
 fn unbased_unsized_literals_fill_the_context() {
     let scope = scope_of_sv("localparam [3:0] a = 4'h3;");
-    assert_eq!(typed_sv(&scope, "'1"), DataType::bit());
-    assert_eq!(typed_sv(&scope, "'x"), DataType::bit());
+    assert_eq!(typed_sv(&scope, "'1"), DataType::logic());
+    assert_eq!(typed_sv(&scope, "'x"), DataType::logic());
     assert_eq!(eval_sv(&scope, "'1").to_string(), "1'b1");
     assert_eq!(eval_sv(&scope, "'x").to_string(), "1'bx");
     assert_eq!(eval_sv(&scope, "'z").to_string(), "1'bz");
@@ -530,7 +530,7 @@ fn array_query_functions_read_the_dimensions() {
         ("$right(a)", 3),
         ("$high(a)", 3),
         ("$low(a)", 0),
-        ("$increment(a)", 1),
+        ("$increment(a)", -1),
         ("$dimensions(a)", 1),
         ("$unpacked_dimensions(a)", 1),
         ("$size(c)", 2),
@@ -538,13 +538,13 @@ fn array_query_functions_read_the_dimensions() {
         ("$right(c)", 3),
         ("$high(c)", 3),
         ("$low(c)", 2),
-        ("$increment(c)", 1),
+        ("$increment(c)", -1),
         ("$size(c, 2)", 8),
         ("$left(c, 2)", 7),
         ("$right(c, 2)", 0),
         ("$high(c, 2)", 7),
         ("$low(c, 2)", 0),
-        ("$increment(c, 2)", -1),
+        ("$increment(c, 2)", 1),
         ("$size(p)", 2),
         ("$size(p, 2)", 4),
         ("$size(p, 3)", 8),

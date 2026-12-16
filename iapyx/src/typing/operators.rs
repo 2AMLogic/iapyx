@@ -129,23 +129,23 @@ impl Evaluator<'_> {
                 ),
             );
         }
-        let value = match bits_of(&evaluated.value) {
-            Some(bits) => {
-                let width = bits.width();
-                let sign = evaluated
-                    .value
-                    .as_ref()
-                    .and_then(|value| value.sign())
-                    .unwrap_or(Sign::Unsigned);
-                let bits = match operator {
-                    "-" => bits.neg(width, sign),
-                    "~" => bits.not(width, sign),
-                    _ => bits,
-                };
-                Some(Value::Int(bits, sign))
-            }
-            None => None,
-        };
+        // The operand is taken to the width of the evaluation before the
+        // operator runs (Table 5-22: `L(i)`, context-determined): `~x` in a
+        // 12-bit target inverts the 12 bits `x` was extended to.
+        let own_width = evaluated.ty.bit_width().unwrap_or(1);
+        let sign = ctx
+            .sign
+            .unwrap_or_else(|| evaluated.ty.sign().unwrap_or_default());
+        let at_width = ctx.width.unwrap_or(own_width).max(own_width);
+        let value = bits_of(&evaluated.value).map(|bits| {
+            let bits = bits.resized(at_width, sign);
+            let bits = match operator {
+                "-" => bits.neg(at_width, sign),
+                "~" => bits.not(at_width, sign),
+                _ => bits,
+            };
+            Value::Int(bits, sign)
+        });
         Evaluated::new(evaluated.ty, value)
     }
 
@@ -295,16 +295,22 @@ impl Evaluator<'_> {
                 "the expression is too wide",
             );
         };
-        let sign = signs_together(
+        let own_sign = signs_together(
             first.sign().unwrap_or_default(),
             second.sign().unwrap_or_default(),
         );
         if !want {
-            return Evaluated::new(DataType::Vector(VectorType::of_width(width, sign)), None);
+            return Evaluated::new(
+                DataType::Vector(VectorType::of_width(width, own_sign)),
+                None,
+            );
         }
+        // The type is signed when both operands are; the evaluation takes the
+        // signedness of the whole expression the operator is in (§5.5.1).
+        let sign = ctx.sign.unwrap_or(own_sign);
         let at = Context {
             width: Some(ctx.width.map_or(width, |context| context.max(width))),
-            sign: Some(ctx.sign.unwrap_or(sign)),
+            sign: Some(sign),
             zero_replication: false,
         };
         let left = self.eval_element(lhs, at, want);
@@ -312,27 +318,34 @@ impl Evaluator<'_> {
         if left.ty == DataType::Error || right.ty == DataType::Error {
             return Self::poison();
         }
+        // The operands are taken to the width of the evaluation, whichever
+        // gave them their own width: a concatenation or a comparison keeps
+        // its width inside a wider expression.
+        let at_width = at.width.unwrap_or(width);
         let value = match (bits_of(&left.value), bits_of(&right.value)) {
             (Some(left), Some(right)) => {
-                let width = left.width();
+                let (left, right) = (left.resized(at_width, sign), right.resized(at_width, sign));
                 Some(Value::Int(
                     match kind {
-                        SyntaxKind::PLUS => left.add(&right, width, sign),
-                        SyntaxKind::DASH => left.sub(&right, width, sign),
-                        SyntaxKind::STAR => left.mul(&right, width, sign),
-                        SyntaxKind::SLASH => left.div(&right, width, sign),
-                        SyntaxKind::PERCENT => left.rem(&right, width, sign),
-                        SyntaxKind::AMP => left.and(&right, width, sign),
-                        SyntaxKind::PIPE => left.or(&right, width, sign),
-                        SyntaxKind::CARET => left.xor(&right, width, sign),
-                        _ => left.xnor(&right, width, sign),
+                        SyntaxKind::PLUS => left.add(&right, at_width, sign),
+                        SyntaxKind::DASH => left.sub(&right, at_width, sign),
+                        SyntaxKind::STAR => left.mul(&right, at_width, sign),
+                        SyntaxKind::SLASH => left.div(&right, at_width, sign),
+                        SyntaxKind::PERCENT => left.rem(&right, at_width, sign),
+                        SyntaxKind::AMP => left.and(&right, at_width, sign),
+                        SyntaxKind::PIPE => left.or(&right, at_width, sign),
+                        SyntaxKind::CARET => left.xor(&right, at_width, sign),
+                        _ => left.xnor(&right, at_width, sign),
                     },
                     sign,
                 ))
             }
             _ => None,
         };
-        Evaluated::new(DataType::Vector(VectorType::of_width(width, sign)), value)
+        Evaluated::new(
+            DataType::Vector(VectorType::of_width(width, own_sign)),
+            value,
+        )
     }
 
     /// `i ** j`: the base is context-determined and the exponent is
@@ -370,14 +383,18 @@ impl Evaluator<'_> {
         let Some(width) = first.bit_width() else {
             return self.error(lhs.text_range(), format!("`{first}` has no bits"));
         };
-        let sign = first.sign().unwrap_or_default();
+        let own_sign = first.sign().unwrap_or_default();
         let exponent_sign = second.sign().unwrap_or_default();
         if !want {
-            return Evaluated::new(DataType::Vector(VectorType::of_width(width, sign)), None);
+            return Evaluated::new(
+                DataType::Vector(VectorType::of_width(width, own_sign)),
+                None,
+            );
         }
+        let sign = ctx.sign.unwrap_or(own_sign);
         let at = Context {
             width: Some(ctx.width.map_or(width, |context| context.max(width))),
-            sign: Some(ctx.sign.unwrap_or(sign)),
+            sign: Some(sign),
             zero_replication: false,
         };
         let left = self.eval_element(lhs, at, want);
@@ -386,13 +403,21 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         let value = match (bits_of(&left.value), bits_of(&right.value)) {
-            (Some(left), Some(right)) => Some(Value::Int(
-                left.pow(&right, left.width(), sign, exponent_sign),
-                sign,
-            )),
+            (Some(left), Some(right)) => {
+                // The base is taken to the width of the evaluation.
+                let at_width = at.width.unwrap_or(width);
+                Some(Value::Int(
+                    left.resized(at_width, sign)
+                        .pow(&right, at_width, sign, exponent_sign),
+                    sign,
+                ))
+            }
             _ => None,
         };
-        Evaluated::new(DataType::Vector(VectorType::of_width(width, sign)), value)
+        Evaluated::new(
+            DataType::Vector(VectorType::of_width(width, own_sign)),
+            value,
+        )
     }
 
     /// `i << j`, `i >> j`, `i <<< j` and `i >>> j`: the value is
@@ -422,13 +447,19 @@ impl Evaluator<'_> {
         let Some(width) = first.bit_width() else {
             return self.error(lhs.text_range(), format!("`{first}` has no bits"));
         };
-        let sign = first.sign().unwrap_or_default();
+        let own_sign = first.sign().unwrap_or_default();
         if !want {
-            return Evaluated::new(DataType::Vector(VectorType::of_width(width, sign)), None);
+            return Evaluated::new(
+                DataType::Vector(VectorType::of_width(width, own_sign)),
+                None,
+            );
         }
+        // `>>>` fills with the sign bit when the whole expression is signed;
+        // in an unsigned one it is a logical shift (§5.1.10).
+        let sign = ctx.sign.unwrap_or(own_sign);
         let at = Context {
             width: Some(ctx.width.map_or(width, |context| context.max(width))),
-            sign: Some(ctx.sign.unwrap_or(sign)),
+            sign: Some(sign),
             zero_replication: false,
         };
         let left = self.eval_element(lhs, at, want);
@@ -438,7 +469,8 @@ impl Evaluator<'_> {
         }
         let value = match (bits_of(&left.value), bits_of(&right.value)) {
             (Some(left), Some(right)) => {
-                let width = left.width();
+                let width = at.width.unwrap_or(width);
+                let left = left.resized(width, sign);
                 Some(Value::Int(
                     match kind {
                         SyntaxKind::SHL | SyntaxKind::ASHL => left.shl(&right, width, sign),
@@ -450,7 +482,10 @@ impl Evaluator<'_> {
             }
             _ => None,
         };
-        Evaluated::new(DataType::Vector(VectorType::of_width(width, sign)), value)
+        Evaluated::new(
+            DataType::Vector(VectorType::of_width(width, own_sign)),
+            value,
+        )
     }
 
     /// `< <= > >= == != === !== ==? !=?`: one bit, from operands evaluated
@@ -575,23 +610,26 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         let bit = match (bits_of(&left.value), bits_of(&right.value)) {
-            (Some(left), Some(right)) => Some(match kind {
-                SyntaxKind::LT => left.lt(&right, sign),
-                SyntaxKind::LE => left.le(&right, sign),
-                SyntaxKind::GT => left.gt(&right, sign),
-                SyntaxKind::GE => left.ge(&right, sign),
-                SyntaxKind::EQ2 => left.eq(&right, sign),
-                SyntaxKind::NE => left.ne(&right, sign),
-                SyntaxKind::EQ3 => left.case_eq(&right, sign),
-                SyntaxKind::NE3 => left.case_ne(&right, sign),
-                SyntaxKind::EQ_QUESTION => wildcard_eq(&left, &right),
-                _ => match wildcard_eq(&left, &right) {
-                    Bit::Zero => Bit::One,
-                    Bit::One => Bit::Zero,
-                    Bit::X => Bit::X,
-                    Bit::Z => Bit::X,
-                },
-            }),
+            (Some(left), Some(right)) if true => {
+                let (left, right) = (left.resized(width, sign), right.resized(width, sign));
+                Some(match kind {
+                    SyntaxKind::LT => left.lt(&right, sign),
+                    SyntaxKind::LE => left.le(&right, sign),
+                    SyntaxKind::GT => left.gt(&right, sign),
+                    SyntaxKind::GE => left.ge(&right, sign),
+                    SyntaxKind::EQ2 => left.eq(&right, sign),
+                    SyntaxKind::NE => left.ne(&right, sign),
+                    SyntaxKind::EQ3 => left.case_eq(&right, sign),
+                    SyntaxKind::NE3 => left.case_ne(&right, sign),
+                    SyntaxKind::EQ_QUESTION => wildcard_eq(&left, &right),
+                    _ => match wildcard_eq(&left, &right) {
+                        Bit::Zero => Bit::One,
+                        Bit::One => Bit::Zero,
+                        Bit::X => Bit::X,
+                        Bit::Z => Bit::X,
+                    },
+                })
+            }
             _ => None,
         };
         flag(bit)
@@ -735,16 +773,20 @@ impl Evaluator<'_> {
         let Ok(width) = checked_width(true_width.max(false_width), "the conditional") else {
             return self.error(node.text_range(), "the conditional is too wide");
         };
-        let sign = signs_together(
+        let own_sign = signs_together(
             true_type.sign().unwrap_or_default(),
             false_type.sign().unwrap_or_default(),
         );
         if !want {
-            return Evaluated::new(DataType::Vector(VectorType::of_width(width, sign)), None);
+            return Evaluated::new(
+                DataType::Vector(VectorType::of_width(width, own_sign)),
+                None,
+            );
         }
+        let sign = ctx.sign.unwrap_or(own_sign);
         let at = Context {
             width: Some(ctx.width.map_or(width, |context| context.max(width))),
-            sign: Some(ctx.sign.unwrap_or(sign)),
+            sign: Some(sign),
             zero_replication: false,
         };
         let left = self.eval_element(if_true, at, want);
@@ -758,15 +800,25 @@ impl Evaluator<'_> {
             bits_of(&right.value),
         ) {
             (Some(condition), Some(left), Some(right)) => {
-                let at = left.width();
+                // The branches are taken to the width of the evaluation.
+                let at = at.width.unwrap_or(width);
                 Some(Value::Int(
-                    Vec4::select(&condition, &left, &right, at, sign),
+                    Vec4::select(
+                        &condition,
+                        &left.resized(at, sign),
+                        &right.resized(at, sign),
+                        at,
+                        sign,
+                    ),
                     sign,
                 ))
             }
             _ => None,
         };
-        Evaluated::new(DataType::Vector(VectorType::of_width(width, sign)), value)
+        Evaluated::new(
+            DataType::Vector(VectorType::of_width(width, own_sign)),
+            value,
+        )
     }
 
     // ---- concatenation and replication (§5.1.9, §5.1.10; §11.4.12) ----

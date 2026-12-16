@@ -478,6 +478,26 @@ impl DataType {
         }
     }
 
+    /// The type with another signedness, when it is integral: a vector, a
+    /// packed struct or an enum; any other type as it is.
+    pub fn with_sign(&self, sign: Sign) -> DataType {
+        match self {
+            Self::Vector(vector) => Self::Vector(VectorType {
+                sign,
+                ..vector.clone()
+            }),
+            Self::Struct(record) if record.packed => Self::Struct(StructType {
+                sign,
+                ..record.clone()
+            }),
+            Self::Enum(enumeration) => Self::Enum(EnumType {
+                base: Box::new(enumeration.base.with_sign(sign)),
+                names: enumeration.names.clone(),
+            }),
+            other => other.clone(),
+        }
+    }
+
     /// The first unpacked dimension, when the type is an array.
     pub fn array(&self) -> Option<&ArrayType> {
         match self {

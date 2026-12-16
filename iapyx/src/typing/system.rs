@@ -380,7 +380,10 @@ impl Evaluator<'_> {
                     "right" => int(range.right),
                     "high" => int(high),
                     "low" => int(low),
-                    _ => int(i128::from(range.left <= range.right) * 2 - 1),
+                    // A dimension written `[left:right]` with `left` at or
+                    // above `right` counts up, as `[3:0]` does; `[0:3]`
+                    // counts down (§7.6.6, as both references read it).
+                    _ => int(if range.left >= range.right { 1 } else { -1 }),
                 }
             }
         }
