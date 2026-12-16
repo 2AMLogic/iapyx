@@ -1178,6 +1178,148 @@ fn a_stuck_item_is_reported_once_with_or_without_white_space_before_it() {
     }
 }
 
+/// Whether `keyword` is a token directly under `node`: the construct
+/// closed with it, and no recovery inside swallowed it.
+fn closes_with(node: &SyntaxNode, keyword: SyntaxKind) -> bool {
+    node.children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .any(|token| token.kind() == keyword)
+}
+
+#[test]
+fn a_stuck_item_does_not_recover_past_the_keyword_that_closes_its_construct() {
+    // Each pair differs only in the white space before the offending
+    // token. It is reported once, and the recovery leaves the keyword
+    // that closes the construct for the construct to read.
+    let cases: [(&str, &str, &str, SyntaxKind, SyntaxKind); 2] = [
+        (
+            "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1;\n    +\n  endtable\nendprimitive\n",
+            "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1;+\n  endtable\nendprimitive\n",
+            "expected a table symbol, found `+`",
+            UDP_DECL,
+            KW_endprimitive,
+        ),
+        (
+            "config c;\n  design top;\n  +\nendconfig\nmodule later; endmodule\n",
+            "config c;\n  design top;+\nendconfig\nmodule later; endmodule\n",
+            "expected a configuration clause, found `+`",
+            CONFIG_DECL,
+            KW_endconfig,
+        ),
+    ];
+    for (spaced, tight, message, construct, closer) in cases {
+        for source in [spaced, tight] {
+            let parse = parse(source);
+            let diagnostics = parse.diagnostics();
+            assert_eq!(diagnostics.len(), 1, "{source}\n{}", parse.render("t.v"));
+            assert_eq!(diagnostics[0].message, message, "{source}");
+            let span = parse.line_index().span(source, diagnostics[0].range.start);
+            assert_eq!((span.line, span.column), position(source, "+"), "{source}");
+            let root = parse.syntax();
+            let node = root.child_node(construct).unwrap();
+            assert!(closes_with(&node, closer), "{source}\n{}", dump(&root));
+            assert_eq!(root.text(), source);
+        }
+    }
+    // `endtable` closes the table inside the primitive.
+    let parsed = parse(
+        "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1;\n    +\n  endtable\nendprimitive\n",
+    );
+    let table = parsed.syntax().descendant(UDP_TABLE).unwrap();
+    assert!(
+        closes_with(&table, KW_endtable),
+        "{}",
+        dump(&parsed.syntax())
+    );
+    // The module after the configuration is a description of its own.
+    let parsed = parse("config c;\n  design top;\n  +\nendconfig\nmodule later; endmodule\n");
+    let later = ast::ModuleDecl::cast(parsed.syntax().child_node(MODULE_DECL).unwrap()).unwrap();
+    assert_eq!(later.name(), Some("later"));
+}
+
+#[test]
+fn the_item_before_a_closer_is_reported_once_and_the_closer_closes_its_construct() {
+    // An item that lacks its `;` is reported at the keyword that follows
+    // it, once, in every construct whose items recover to an item
+    // boundary, and that keyword still closes the construct.
+    let cases: [(&str, SyntaxKind, SyntaxKind); 6] = [
+        (
+            "module m;\n  wire w\nendmodule\n",
+            MODULE_DECL,
+            KW_endmodule,
+        ),
+        (
+            "module m;\n  specify\n    (a => b) = 1\n  endspecify\nendmodule\n",
+            SPECIFY_BLOCK,
+            KW_endspecify,
+        ),
+        (
+            "module m;\n  generate\n    wire w\n  endgenerate\nendmodule\n",
+            GENERATE_REGION,
+            KW_endgenerate,
+        ),
+        (
+            "module m;\n  generate\n    begin : b\n      wire w\n    end\n  endgenerate\nendmodule\n",
+            GENERATE_BLOCK,
+            KW_end,
+        ),
+        (
+            "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1\n  endtable\nendprimitive\n",
+            UDP_TABLE,
+            KW_endtable,
+        ),
+        (
+            "config c;\n  design top\nendconfig\n",
+            CONFIG_DECL,
+            KW_endconfig,
+        ),
+    ];
+    let systemverilog: [(&str, SyntaxKind, SyntaxKind); 2] = [
+        (
+            "interface i;\n  logic a\nendinterface\n",
+            INTERFACE_DECL,
+            KW_endinterface,
+        ),
+        (
+            "package p;\n  logic a\nendpackage\n",
+            PACKAGE_DECL,
+            KW_endpackage,
+        ),
+    ];
+    for (source, construct, closer) in cases {
+        let parse = parse(source);
+        assert_eq!(
+            parse.diagnostics().len(),
+            1,
+            "{source}\n{}",
+            parse.render("t.v")
+        );
+        let node = parse.syntax().descendant(construct).unwrap();
+        assert!(
+            closes_with(&node, closer),
+            "{source}\n{}",
+            dump(&parse.syntax())
+        );
+        assert_eq!(parse.syntax().text(), source);
+    }
+    for (source, construct, closer) in systemverilog {
+        let parse = iapyx_syntax::parse_systemverilog(source);
+        assert_eq!(
+            parse.diagnostics().len(),
+            1,
+            "{source}\n{}",
+            parse.render("t.sv")
+        );
+        let node = parse.syntax().descendant(construct).unwrap();
+        assert!(
+            closes_with(&node, closer),
+            "{source}\n{}",
+            dump(&parse.syntax())
+        );
+        assert_eq!(parse.syntax().text(), source);
+    }
+}
+
 #[test]
 fn a_lexical_error_is_a_diagnostic_and_the_text_is_kept() {
     let parsed = parse("module m; /* never closed\nendmodule\n");
