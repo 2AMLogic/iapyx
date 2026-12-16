@@ -1517,6 +1517,139 @@ fn generated_instances_use_their_evaluated_parameters_and_parent_scope() {
     assert_eq!(paths, ["top.g[0]", "top.g[1]"]);
 }
 
+/// A type parameter, an unpacked array parameter and a `string` parameter
+/// are read into the design: the type parameter names the type of the
+/// declarations that use it, the array holds its elements in order, and the
+/// string keeps its text.
+#[test]
+fn type_array_and_string_parameters_are_read_into_the_design() {
+    use iapyx::design::{Dim, ParameterOrigin, Type};
+
+    let top = concat!(
+        "module leaf #(type T = int, parameter logic [31:0] p [3:0] = '{1, 2, 3, 4}, ",
+        "parameter string s = \"d\") ();\n",
+        "endmodule\n",
+        "module top #(type T = int) (input T a, output logic [7:0] y);\n",
+        "  parameter type U = logic [7:0];\n",
+        "  T x;\n",
+        "  U z;\n",
+        "  wire [$bits(T) - 1:0] w = a;\n",
+        "  parameter logic [31:0] p [3:0] = '{1, 2, 3, 4};\n",
+        "  parameter q [1:0] = '{1, 0};\n",
+        "  localparam string s = \"bar\";\n",
+        "  leaf #(bit [3:0], '{5, 6, 7, 8}, \"e\") u ();\n",
+        "  leaf #(.p(p), .T(U)) v ();\n",
+        "  leaf n ();\n",
+        "  assign y = x[7:0];\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let type_of = |path: &str| design.object(object(&found, path)).ty;
+    let ty = |path: &str| design.r#type(type_of(path)).clone();
+    assert_eq!(ty("top.T"), Type::of(Element::Int));
+    assert_eq!(ty("top.U"), Type::logic(vec![Dim::new(7, 0)], false));
+    assert_eq!(ty("top.x"), Type::of(Element::Int));
+    assert_eq!(ty("top.z"), Type::logic(vec![Dim::new(7, 0)], false));
+    assert_eq!(ty("top.a"), Type::of(Element::Int));
+    assert_eq!(ty("top.w"), Type::logic(vec![Dim::new(31, 0)], false));
+    assert_eq!(
+        ty("top.p"),
+        Type {
+            element: Element::Logic,
+            packed: vec![Dim::new(31, 0)],
+            unpacked: vec![Dim::new(3, 0)],
+            signed: false,
+        }
+    );
+    assert_eq!(
+        ty("top.q"),
+        Type {
+            element: Element::Logic,
+            packed: Vec::new(),
+            unpacked: vec![Dim::new(1, 0)],
+            signed: false,
+        }
+    );
+    assert_eq!(ty("top.s"), Type::of(Element::String));
+    assert_eq!(
+        ty("top.u.T"),
+        Type {
+            element: Element::Bit,
+            packed: vec![Dim::new(3, 0)],
+            unpacked: Vec::new(),
+            signed: false,
+        }
+    );
+    assert_eq!(ty("top.v.T"), Type::logic(vec![Dim::new(7, 0)], false));
+    assert_eq!(ty("top.n.T"), Type::of(Element::Int));
+    let parameter = |path: &str| match &design.object(object(&found, path)).kind {
+        ObjKind::Param { value, origin, .. } => (value.clone(), *origin),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    // A type parameter's value is the type its object names.
+    assert_eq!(parameter("top.T").0, Some(Const::Type(type_of("top.T"))));
+    assert_eq!(parameter("top.T").1, ParameterOrigin::Default);
+    assert_eq!(parameter("top.u.T").1, ParameterOrigin::Positional);
+    assert_eq!(parameter("top.v.T").1, ParameterOrigin::Named);
+    assert_eq!(
+        parameter("top.u.T").0,
+        Some(Const::Type(type_of("top.u.T")))
+    );
+    let numbers = |from: u64, width: u32| {
+        Some(Const::Array(
+            (from..from + 4)
+                .map(|n| Const::int(n, width, false))
+                .collect(),
+        ))
+    };
+    assert_eq!(parameter("top.p").0, numbers(1, 32));
+    assert_eq!(parameter("top.u.p").0, numbers(5, 32));
+    assert_eq!(parameter("top.v.p").0, numbers(1, 32));
+    assert_eq!(
+        parameter("top.q").0,
+        Some(Const::Array(vec![
+            Const::int(1, 1, false),
+            Const::int(0, 1, false)
+        ]))
+    );
+    assert_eq!(parameter("top.s").0, Some(Const::Str(b"bar".to_vec())));
+    assert_eq!(parameter("top.u.s").0, Some(Const::Str(b"e".to_vec())));
+    // A data type or an assignment pattern written as an override has no
+    // expression; its value is on the child's parameter.
+    let written = |path: &str| {
+        design
+            .instance(instance(&found, path))
+            .params
+            .iter()
+            .map(|override_value| (override_value.name.clone(), override_value.value))
+            .collect::<Vec<_>>()
+    };
+    let u = written("top.u");
+    assert_eq!(u.len(), 3);
+    assert_eq!((u[0].0.as_deref(), u[0].1), (None, None));
+    assert_eq!((u[1].0.as_deref(), u[1].1), (None, None));
+    assert_eq!(u[2].0.as_deref(), None);
+    let ExprKind::Const(Const::Str(text)) = &design.expr(u[2].1.unwrap()).kind else {
+        panic!("the override `\"e\"`");
+    };
+    assert_eq!(text, b"e");
+    let v = written("top.v");
+    assert_eq!(v[0].0.as_deref(), Some("p"));
+    let ExprKind::Ref(array) = design.expr(v[0].1.unwrap()).kind else {
+        panic!("the override `p` names the array parameter `p`");
+    };
+    assert_eq!(design.object_path(array), "top.p");
+    assert_eq!(v[1].0.as_deref(), Some("T"));
+    let ExprKind::Ref(source) = design.expr(v[1].1.unwrap()).kind else {
+        panic!("the override `U` names the type parameter `U`");
+    };
+    assert_eq!(design.object_path(source), "top.U");
+    assert!(written("top.n").is_empty());
+}
+
 #[test]
 fn the_top_modules_are_the_modules_nothing_instantiates() {
     let text = concat!(
@@ -1762,7 +1895,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  constraint other::c { x > 0; }\n",
         "  wire [3:0] r [0:fnc(gi)];\n",
         "  specify specparam t = 1; endspecify\n",
-        "  parameter type T = int;\n",
+        "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
         "  task tsk; input a; $display(a); endtask\n",
         "  initial begin\n",

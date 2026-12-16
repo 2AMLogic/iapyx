@@ -307,7 +307,7 @@ impl Section {
                 "IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28"
             }
             Section::Ports => "IEEE 1364-2005 §12.3; IEEE 1800 clause 23",
-            Section::Parameters => "IEEE 1364-2005 §12.2; IEEE 1800 §23.10",
+            Section::Parameters => "IEEE 1364-2005 §12.2; IEEE 1800 §6.7, §6.20, §23.10",
             Section::Generate => "IEEE 1364-2005 §12.4; IEEE 1800 clause 27",
             Section::Names => "IEEE 1364-2005 §12.5; IEEE 1800 clause 23",
             Section::ContinuousAssign => "IEEE 1364-2005 §6.1; IEEE 1800 clause 10",

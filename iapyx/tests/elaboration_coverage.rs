@@ -184,7 +184,7 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "parameters",
-            SV_UNREAD("module top; parameter type T = int; endmodule\n"),
+            SV_UNREAD("module top; parameter struct packed { logic a; } P = 1; endmodule\n"),
         ),
         (
             "generate",
