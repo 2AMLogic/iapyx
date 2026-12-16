@@ -855,7 +855,7 @@ allow-registry = [\"https://github.com/rust-lang/crates.io-index\"]
 # `Unicode-3.0` was admitted in #1.
 allow = [
     \"MIT\",
-    # \"GPL-3.0\" is not permissive.
+    # \"Example-Only\",
     \"Apache-2.0\", # the exception is an entry of its own
 ]
 ";
