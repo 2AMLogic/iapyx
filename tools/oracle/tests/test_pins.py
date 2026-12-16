@@ -29,6 +29,11 @@ NAMED_VERSION = re.compile(
     r"v?(\d+(?:[._]\d+)+)",
     re.IGNORECASE,
 )
+# Markdown emphasis, removed before the match above so that a document
+# cannot keep a naming out of it with `Verilator **5.050**` or
+# `_Verilator_ 5.050`. A `_` inside a word is not emphasis, so the one in
+# `iverilog v13_0` stays.
+EMPHASIS = re.compile(r"\*|(?<!\w)_+|_+(?!\w)")
 PIN_OF = {
     "verilator": "verilator",
     "icarus verilog": "iverilog",
@@ -149,7 +154,7 @@ def version_problems(relative, text, pins):
             return [f"{relative}: no table with the header {list(REGISTER_HEADER)}"]
     problems = []
     for number, line in enumerate(text.split("\n"), 1):
-        for name, version in NAMED_VERSION.findall(line):
+        for name, version in NAMED_VERSION.findall(EMPHASIS.sub("", line)):
             tool = PIN_OF[name.lower()]
             if version.replace("_", ".") != pins[tool]["version"]:
                 problems.append(
@@ -332,6 +337,33 @@ class RecordedVersionTest(unittest.TestCase):
                 " pins.toml pins iverilog 13.0"
             ],
         )
+        for text in (
+            "Verilator **5.050**\n",
+            "Verilator *5.050*\n",
+            "Verilator _5.050_\n",
+            "Verilator __5.050__\n",
+            "**Verilator** 5.050\n",
+            "_Verilator_ 5.050\n",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    version_problems(
+                        "README.md", "Run on Monday.\n" + text, self.PINS
+                    ),
+                    [
+                        "README.md:2: names a run of Verilator 5.050;"
+                        " pins.toml pins verilator 5.054"
+                    ],
+                )
+        for text in ("iverilog v12_0\n", "iverilog **v12_0**\n"):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    version_problems("README.md", text, self.PINS),
+                    [
+                        "README.md:1: names a run of iverilog 12_0;"
+                        " pins.toml pins iverilog 13.0"
+                    ],
+                )
 
     def test_a_version_that_is_not_a_run_passes(self):
         for text in (
