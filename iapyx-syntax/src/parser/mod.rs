@@ -1106,7 +1106,7 @@ impl<'s> Parser<'s> {
     fn body_item(&mut self) {
         let before = self.raw();
         self.module_item();
-        self.report_unread_token();
+        self.report_unread_token("module item");
         self.recover_items();
         if self.raw() == before {
             let error = self.start(ERROR);
@@ -1117,11 +1117,11 @@ impl<'s> Parser<'s> {
 
     /// Reports the first token recovery skips after a body item, unless the
     /// item reported an error or the lexer already diagnosed that token.
-    fn report_unread_token(&mut self) {
+    fn report_unread_token(&mut self, expected: &str) {
         if self.suppress || self.at_item_start() || self.lexer_reported(self.range().start) {
             return;
         }
-        self.error(format!("expected a module item, found {}", self.found()));
+        self.error(format!("expected a {expected}, found {}", self.found()));
     }
 
     /// A `module_or_generate_item` (§A.4.1) after its attributes.
@@ -3046,6 +3046,11 @@ impl<'s> Parser<'s> {
     /// A hierarchical identifier without selects: `top.u1.block`.
     fn hier_name(&mut self) {
         let mark = self.start(PATH_EXPR);
+        self.hier_name_segments();
+        self.complete(mark);
+    }
+
+    fn hier_name_segments(&mut self) {
         loop {
             let part = self.start(PATH_NAME);
             if self.at_any(&[IDENT, ESCAPED_IDENT]) {
@@ -3058,7 +3063,6 @@ impl<'s> Parser<'s> {
                 break;
             }
         }
-        self.complete(mark);
     }
 
     /// `$task(args) ;` (§A.6.1 `system_task_enable`).
@@ -3468,6 +3472,26 @@ impl<'s> Parser<'s> {
     fn path_from(&mut self, system: bool) {
         let call = self.start(CALL);
         let mark = self.start(PATH_EXPR);
+        self.path_segments(system);
+        self.complete(mark);
+        let mut called = false;
+        if self.at_paren_expr() {
+            self.call_args(system);
+            called = true;
+        }
+        if self.is_sv() && self.at(KW_with) && matches!(self.nth(1), LPAREN | LBRACKET | LBRACE) {
+            self.opt_with_clause();
+            called = true;
+        }
+        if called {
+            self.complete(call);
+        } else {
+            self.events.remove(call);
+        }
+    }
+
+    /// The segments and selects of a path, up to its optional call arguments.
+    fn path_segments(&mut self, system: bool) {
         loop {
             let part = self.start(PATH_NAME);
             if system
@@ -3506,21 +3530,6 @@ impl<'s> Parser<'s> {
                 self.complete(part);
                 break;
             }
-        }
-        self.complete(mark);
-        let mut called = false;
-        if self.at_paren_expr() {
-            self.call_args(system);
-            called = true;
-        }
-        if self.is_sv() && self.at(KW_with) && matches!(self.nth(1), LPAREN | LBRACKET | LBRACE) {
-            self.opt_with_clause();
-            called = true;
-        }
-        if called {
-            self.complete(call);
-        } else {
-            self.events.remove(call);
         }
     }
 

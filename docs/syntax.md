@@ -92,6 +92,10 @@ conditions can carry a distribution. For example, in
 `a dist {0 := 1, 1 := 3} ##1 b`, the first operand is a `DistExpr` that
 contains both weights.
 
+For `cover (ready) count++;`, `ImmediateAssertion::body()` returns the
+increment statement. It also returns the null statement for `cover (ready);`.
+The same accessor works for the deferred forms `cover #0` and `cover final`.
+
 ## Lossless by construction
 
 Every byte of the source is in exactly one token of the tree, white space,

@@ -4261,6 +4261,11 @@ impl ImmediateAssertion {
     pub fn action(&self) -> Option<ActionBlock> {
         ActionBlock::cast(self.0.child_node(ACTION_BLOCK)?)
     }
+
+    /// The statement of an immediate `cover`, including a null statement.
+    pub fn body(&self) -> Option<Stmt> {
+        self.0.children().find_map(stmt_or_null)
+    }
 }
 
 /// A statement node, a null statement included: the `;` that stands alone

@@ -1247,7 +1247,7 @@ impl<'s> Parser<'s> {
             // A concurrent assertion is an item of a body (§A.4.1), and a
             // deferred immediate assertion stands there as the references
             // read it.
-            KW_assert | KW_assume | KW_cover | KW_restrict => self.assertion(self.kind()),
+            KW_assert | KW_assume | KW_cover | KW_restrict => self.assertion_after(0),
             // `label : assert property ...`: the optional label is part of
             // the assertion item (§A.6.10, §16.14).
             IDENT | ESCAPED_IDENT
@@ -1419,7 +1419,7 @@ impl<'s> Parser<'s> {
                 self.statement_cycle_delay();
                 self.statement_or_null();
             }
-            KW_assert | KW_assume | KW_cover | KW_restrict => self.assertion(self.kind()),
+            KW_assert | KW_assume | KW_cover | KW_restrict => self.assertion_after(0),
             KW_expect => self.expect_stmt(),
             _ if self.production > 0 && self.production_statement() => {}
             _ => return false,
@@ -1427,17 +1427,11 @@ impl<'s> Parser<'s> {
         true
     }
 
-    /// An assertion statement (§A.6.15, §16): `assert`, `assume` or
-    /// `cover`, immediate or, before `property` or `sequence`, concurrent.
-    fn assertion(&mut self, _kind: SyntaxKind) {
-        self.assertion_after(0);
-    }
-
     /// The assertion whose keyword stands `label` tokens ahead, the tokens
     /// before it being its `name :` label (none, or two).
     fn assertion_after(&mut self, label: usize) {
         let kind = self.nth(label);
-        if self.nth(label + 1) == KW_property || self.nth(label + 1) == KW_sequence {
+        if kind == KW_restrict || matches!(self.nth(label + 1), KW_property | KW_sequence) {
             self.concurrent_assertion(kind);
         } else {
             self.immediate_assertion();
@@ -1521,28 +1515,7 @@ impl<'s> Parser<'s> {
     /// `foreach ( array [ loop variables ] ) statement` (§A.6.1, §12.7.3).
     fn foreach_stmt(&mut self) {
         let mark = self.start(FOREACH_STMT);
-        self.bump();
-        self.expect(LPAREN);
-        if self.at_any(&[IDENT, ESCAPED_IDENT]) {
-            self.hier_name();
-        } else {
-            self.error("expected the array of the `foreach`");
-        }
-        self.expect(LBRACKET);
-        loop {
-            if self.eat(COMMA) {
-                continue;
-            }
-            if !self.at_any(&[IDENT, ESCAPED_IDENT]) {
-                break;
-            }
-            self.name();
-            if !self.at(COMMA) {
-                break;
-            }
-        }
-        self.expect(RBRACKET);
-        self.expect(RPAREN);
+        self.foreach_header();
         self.statement_or_null();
         self.complete(mark);
     }

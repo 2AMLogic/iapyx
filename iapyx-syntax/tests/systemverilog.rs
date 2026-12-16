@@ -5112,6 +5112,9 @@ fn an_immediate_cover_leaves_the_else_to_the_enclosing_if() {
              endmodule"
         ));
         let assertion = node(&parsed, IMMEDIATE_ASSERTION);
+        let immediate = ast::ImmediateAssertion::from_syntax(assertion.clone());
+        assert_eq!(immediate.body().unwrap().text(), "y = 2;");
+        assert!(immediate.action().is_none());
         assert!(
             !assertion.descendant_tokens().any(|t| t.kind() == KW_else),
             "{cover}: the else is inside the cover"
@@ -5123,6 +5126,9 @@ fn an_immediate_cover_leaves_the_else_to_the_enclosing_if() {
                 .any(|child| child.kind() == KW_else),
             "{cover}: the if has no else"
         );
+        let parsed = ok(&format!("module m; logic x; initial {cover}; endmodule"));
+        let immediate = ast::ImmediateAssertion::from_syntax(node(&parsed, IMMEDIATE_ASSERTION));
+        assert!(matches!(immediate.body().unwrap().kind(), StmtKind::Null));
     }
     // The assert and assume forms keep their action block's `else`.
     let parsed = ok("module m; logic x; initial assert (x) $display(); else $error(); endmodule");
@@ -5216,6 +5222,14 @@ fn malformed_dpi_declarations_are_rejected() {
         "import \"DPI-C\" pure task t();",
         "export \"DPI-C\" context task t;",
         "export \"DPI-C\" function int f(input int a);",
+        "export \"DPI-C\" function C::f;",
+        "export \"DPI-C\" task C::t;",
+        "export \"DPI-C\" c_name = function new;",
+        "export \"DPI-C\" task new;",
+        "import \"DPI-C\" function new();",
+        "import \"DPI-C\" task new();",
+        "import \"DPI-C\" function int C::f();",
+        "import \"DPI-C\" task C::t();",
     ] {
         let wrapped = format!("module m; {source} endmodule");
         assert!(!parse_systemverilog(&wrapped).is_ok(), "{source}");
@@ -5223,9 +5237,130 @@ fn malformed_dpi_declarations_are_rejected() {
     for source in [
         "import \"DPI-C\" context task t();",
         "import \"DPI-C\" pure function int f(int a);",
+        "import \"DPI-C\" c_name = function pkg::word_t sv_f();",
+        "import \"DPI-C\" task \\new ();",
         "export \"DPI-C\" c_name = function sv_f;",
         "export \"DPI-C\" task sv_t;",
     ] {
         ok(&format!("module m; {source} endmodule"));
     }
+}
+
+#[test]
+fn packed_implicit_types_in_assertion_ports() {
+    for decl in ["property", "sequence"] {
+        for signing in ["", "signed ", "unsigned "] {
+            let parsed = ok(&format!(
+                "module m(input logic clk, input logic [3:0] a);
+                 {decl} p({signing}[3:0] v); v == 2; end{decl}
+                 assert property (@(posedge clk) p(a)); endmodule"
+            ));
+            let port = ast::TfPort::from_syntax(node(&parsed, TF_PORT));
+            assert_eq!(port.name(), Some("v"));
+            assert_eq!(port.syntax().child_node(DIMENSION).unwrap().text(), "[3:0]");
+        }
+    }
+}
+
+#[test]
+fn class_handles_in_solve_and_foreach_paths() {
+    for handle in ["this", "super", "this.super"] {
+        let parsed = ok(&format!(
+            "class Base; rand int a, b, arr[2][3]; endclass
+             class C extends Base;
+               constraint c {{
+                 solve {handle}.a before {handle}.b;
+                 foreach ({handle}.arr[i,j]) arr[i][j] > 0;
+               }}
+               function void f(); foreach ({handle}.arr[i,j]) arr[i][j]++; endfunction
+             endclass"
+        ));
+        let solve = ast::SolveBefore::from_syntax(node(&parsed, SOLVE_BEFORE));
+        assert_eq!(solve.solved()[0].text(), format!("{handle}.a"));
+        assert_eq!(solve.before()[0].text(), format!("{handle}.b"));
+        let constraint = node(&parsed, PROPERTY_IF);
+        assert_eq!(
+            constraint.child_node(PATH_EXPR).unwrap().text(),
+            format!("{handle}.arr")
+        );
+        let stmt = ast::ForeachStmt::from_syntax(node(&parsed, FOREACH_STMT));
+        assert_eq!(
+            stmt.array().unwrap().segments().collect::<Vec<_>>(),
+            handle.split('.').chain(["arr"]).collect::<Vec<_>>()
+        );
+        assert_eq!(stmt.loop_variables(), ["i", "j"]);
+    }
+    for invalid in [
+        "solve this before b;",
+        "solve a before super;",
+        "solve this.super before b;",
+    ] {
+        let source = format!("class C; rand int a, b; constraint c {{ {invalid} }} endclass");
+        assert!(!parse_systemverilog(&source).is_ok(), "{invalid}");
+    }
+}
+
+#[test]
+fn class_recovery_reports_a_stray_token_and_keeps_the_next_member() {
+    let source = "class C; int a; + int b; endclass";
+    let parsed = parse_systemverilog(source);
+    assert_eq!(parsed.syntax().text(), source);
+    let [diagnostic] = parsed.diagnostics() else {
+        panic!("expected one diagnostic: {}", parsed.render("test.sv"));
+    };
+    let (start, end) = diagnostic.range.as_usize();
+    assert_eq!(&source[start..end], "+");
+    let class = ast::ClassDecl::from_syntax(node(&parsed, CLASS_DECL));
+    assert_eq!(
+        class
+            .items()
+            .map(|member| member.text().to_owned())
+            .collect::<Vec<_>>(),
+        ["int a;", "int b;"]
+    );
+}
+
+#[test]
+fn assertion_keywords_select_the_permitted_forms() {
+    for keyword in ["assert", "assume", "restrict", "cover"] {
+        let item = format!("{keyword} sequence (@(posedge clk) a);");
+        for prefix in ["", "initial "] {
+            let source = format!("module m(input clk, a); {prefix}{item} endmodule");
+            assert_eq!(
+                parse_systemverilog(&source).is_ok(),
+                keyword == "cover",
+                "{source}"
+            );
+        }
+    }
+    for keyword in ["assert", "assume", "cover"] {
+        for delay in ["#2", "#0 + 1", "#(0)", "#0ns", "#1'd0"] {
+            let source = format!("module m(input a); initial {keyword} {delay} (a); endmodule");
+            assert!(!parse_systemverilog(&source).is_ok(), "{source}");
+        }
+        for zero in ["#0", "# 00", "#0_0"] {
+            ok(&format!(
+                "module m(input a); initial {keyword} {zero} (a); endmodule"
+            ));
+        }
+    }
+    assert!(!parse_systemverilog("module m; initial restrict (1); endmodule").is_ok());
+    ok("module m(input clk, a); initial restrict property (@(posedge clk) a); endmodule");
+}
+
+#[test]
+fn constraint_qualifiers_and_unique_lists_follow_their_productions() {
+    for declaration in [
+        "pure extern constraint c;",
+        "static static constraint c { 1; }",
+        "static extern constraint c;",
+        "extern constraint c { 1; }",
+        "pure constraint c { 1; }",
+        "constraint c { unique a; }",
+        "constraint c { unique {}; }",
+    ] {
+        let source = format!("virtual class C; rand int a; {declaration} endclass");
+        assert!(!parse_systemverilog(&source).is_ok(), "{declaration}");
+    }
+    ok("class C; constraint c; static constraint d; endclass");
 }

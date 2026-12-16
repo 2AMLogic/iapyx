@@ -78,6 +78,7 @@ impl<'s> Parser<'s> {
             self.attributes();
             self.class_item();
             self.complete(item);
+            self.report_unread_token("class item");
             self.recover_items();
             if self.raw() == before {
                 let error = self.start(ERROR);
@@ -202,10 +203,10 @@ impl<'s> Parser<'s> {
 
     /// A method (§A.1.2 `class_method`, §8.24): a function or a task with
     /// its body, or a prototype that ends at the `;` of its header when
-    /// `prototype` is set (an `extern`, a `pure virtual` or an imported
-    /// method). The name may be scoped, `C::m` for a method declared
+    /// `prototype` is set (an `extern` or `pure virtual` method).
+    /// The name may be scoped, `C::m` for a method declared
     /// outside its class, and a constructor is `function new`.
-    pub(super) fn method_decl(&mut self, prototype: bool) {
+    fn method_decl(&mut self, prototype: bool) {
         if self.at(KW_function) {
             self.function_decl_mode(prototype);
         } else {
@@ -227,22 +228,35 @@ impl<'s> Parser<'s> {
     }
 
     /// `constraint_declaration` (§A.1.2, §18.5.1): `[static] constraint
-    /// [class_scope ::] name { ... }`, or the prototypes `[pure] [static]
-    /// constraint name ;` and `extern constraint name ;`.
+    /// [class_scope ::] name { ... }`, or a prototype
+    /// `[pure | extern] [static] constraint name ;`.
     pub(super) fn constraint_decl(&mut self) {
         let mark = self.start(CONSTRAINT_DECL);
-        while self.at(KW_static) || self.at(KW_pure) || self.at(KW_extern) {
+        let prototype = self.eat(KW_pure) || self.eat(KW_extern);
+        self.eat(KW_static);
+        while self.at_any(&[KW_static, KW_pure, KW_extern]) {
+            self.error("expected `constraint` after its qualifiers");
             self.bump();
         }
         self.expect(KW_constraint);
-        if self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == COLON2 {
+        let scoped = self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == COLON2;
+        if scoped {
+            if prototype {
+                self.error("expected an unqualified constraint prototype name");
+            }
             self.scoped_name();
         } else {
             self.name();
         }
         if self.at(LBRACE) {
+            if prototype {
+                self.error("expected `;` after the constraint prototype");
+            }
             self.constraint_block();
         } else {
+            if scoped {
+                self.error("expected a block for the out-of-class constraint");
+            }
             self.expect(SEMI);
         }
         self.complete(mark);
@@ -293,21 +307,15 @@ impl<'s> Parser<'s> {
             }
             KW_unique => {
                 self.bump();
-                if self.at(LBRACE) {
-                    self.bump();
-                    // `uniqueness_constraint ::= unique { range_list }`
-                    // (§18.5.5): values and ranges, not only names.
-                    loop {
-                        self.value_range_or_expr();
-                        if !self.eat(COMMA) {
-                            break;
-                        }
+                self.expect(LBRACE);
+                loop {
+                    self.value_range_or_expr();
+                    if !self.eat(COMMA) {
+                        break;
                     }
-                    self.expect(RBRACE);
-                    self.expect(SEMI);
-                } else {
-                    self.constraint_set();
                 }
+                self.expect(RBRACE);
+                self.expect(SEMI);
             }
             KW_disable if self.nth(1) == KW_soft => {
                 self.bump();
@@ -368,11 +376,19 @@ impl<'s> Parser<'s> {
     /// The `solve` and `before` variable lists: names separated by blanks
     /// or commas, as tools read them.
     fn constraint_variables(&mut self) {
-        while self.at_any(&[IDENT, ESCAPED_IDENT]) || self.at(COMMA) {
-            if self.at(COMMA) {
-                self.bump();
+        loop {
+            let var = self.start(LVALUE);
+            let path = self.start(PATH_EXPR);
+            self.class_handle_prefix();
+            if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                self.path_segments(false);
             } else {
-                self.lvalue();
+                self.error("expected a constraint variable");
+            }
+            self.complete(path);
+            self.complete(var);
+            if !self.eat(COMMA) && !self.at_any(&[IDENT, ESCAPED_IDENT, KW_this, KW_super]) {
+                break;
             }
         }
     }
@@ -737,16 +753,28 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
+    /// The optional `this.`, `super.` or `this.super.` at the start
+    /// of a variable or array path.
+    fn class_handle_prefix(&mut self) {
+        for handle in [KW_this, KW_super] {
+            if self.at(handle) {
+                let part = self.start(PATH_NAME);
+                self.bump();
+                self.complete(part);
+                self.expect(DOT);
+            }
+        }
+    }
+
     /// The `foreach ( array [ variables ] )` of a statement or of a
     /// constraint (§A.6.1, §A.2.4).
-    fn foreach_header(&mut self) {
+    pub(super) fn foreach_header(&mut self) {
         self.bump();
         self.expect(LPAREN);
-        if self.at_any(&[IDENT, ESCAPED_IDENT]) {
-            self.hier_name();
-        } else {
-            self.error("expected the array of the `foreach`");
-        }
+        let array = self.start(PATH_EXPR);
+        self.class_handle_prefix();
+        self.hier_name_segments();
+        self.complete(array);
         self.expect(LBRACKET);
         loop {
             if self.eat(COMMA) {
@@ -875,14 +903,11 @@ impl<'s> Parser<'s> {
     }
 
     /// The type of an assertion port when it has one: `sequence`,
-    /// `property`, `untyped`, or a data type a declared name follows.
+    /// `property`, `untyped`, or an explicit or implicit data type.
     fn assertion_port_type(&mut self) {
         match self.kind() {
             KW_sequence | KW_property | KW_untyped => self.bump(),
-            KW_type if self.nth(1) == LPAREN => self.sv_data_type(),
-            kind if kind.is_data_type_keyword() => self.sv_data_type(),
-            IDENT | ESCAPED_IDENT if self.sv_at_type_name() => self.sv_data_type(),
-            _ => {}
+            _ => self.sv_data_type_or_implicit(),
         }
     }
 
@@ -1469,7 +1494,23 @@ impl<'s> Parser<'s> {
         let cover = self.at(KW_cover);
         self.bump();
         if self.at(HASH) {
-            self.delay_control();
+            let delay = self.start(DELAY_CONTROL);
+            self.bump();
+            if self.at(INT_NUMBER) {
+                let number = self.start(NUMBER);
+                if !self
+                    .text()
+                    .bytes()
+                    .all(|digit| matches!(digit, b'0' | b'_'))
+                {
+                    self.error("expected `#0` for a deferred immediate assertion");
+                }
+                self.bump();
+                self.complete(number);
+            } else {
+                self.error("expected `0` after `#` in a deferred immediate assertion");
+            }
+            self.complete(delay);
         } else {
             self.eat(KW_final);
         }
@@ -1513,6 +1554,9 @@ impl<'s> Parser<'s> {
         self.opt_statement_label();
         self.bump(); // assert, assume, cover or restrict
         let sequence = self.at(KW_sequence);
+        if sequence && kind != KW_cover {
+            self.error("only `cover` permits `sequence` here");
+        }
         self.expect(if sequence { KW_sequence } else { KW_property });
         let complete = if sequence {
             // `cover sequence ( [clocking_event] [disable iff ( ... )]
@@ -2130,7 +2174,7 @@ impl<'s> Parser<'s> {
             if pure && self.at(KW_task) {
                 self.error("a `pure` DPI import is a function, not a task");
             }
-            self.method_decl(true);
+            self.dpi_subroutine(true);
         }
         self.complete(mark);
     }
@@ -2153,17 +2197,26 @@ impl<'s> Parser<'s> {
             return;
         }
         let method = self.start(CLASS_METHOD);
-        let decl = self.start(if self.at(KW_function) {
-            FUNCTION_DECL
-        } else {
-            TASK_DECL
-        });
-        self.bump();
-        self.method_name();
-        self.expect(SEMI);
-        self.complete(decl);
+        self.dpi_subroutine(false);
         self.complete(method);
         self.complete(mark);
+    }
+
+    /// A DPI import gives a prototype, an export just its keyword and
+    /// identifier. Both take an ordinary subroutine name (§35.5).
+    fn dpi_subroutine(&mut self, import: bool) {
+        let function = self.at(KW_function);
+        let decl = self.start(if function { FUNCTION_DECL } else { TASK_DECL });
+        self.bump();
+        if import && function {
+            self.function_return_type();
+        }
+        self.name();
+        if import && self.at_paren_expr() {
+            self.tf_header_ports();
+        }
+        self.expect(SEMI);
+        self.complete(decl);
     }
 
     /// The optional C name a DPI declaration gives: `c_identifier =`.
