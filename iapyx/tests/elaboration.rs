@@ -474,7 +474,7 @@ fn integer_literals_take_the_size_the_base_and_the_digits_give() {
             (32, bits(32, 255), false),
             (9, bits(9, 3), true),
             (4, bits(4, 15), true),
-            (32, bits(32, 1 << 31), true),
+            (33, bits(33, 1 << 31), true),
             (35, bits(35, 1 << 33), true),
             (3, bits(3, 1), false),
             (4, "xxxx".to_owned(), false),
@@ -1957,4 +1957,83 @@ fn a_wide_plain_decimal_keeps_its_magnitude() {
         })
         .expect("a continuous assignment");
     assert_eq!(value, (34, bits(34, 1 << 32), true));
+}
+
+#[test]
+fn an_input_port_default_is_reported_and_does_not_drive_connected_instances() {
+    let found = plain(concat!(
+        "module child(input logic a = 1'b1, output wire q); assign q = a; endmodule\n",
+        "module top; wire connected, openport;\n",
+        "  child u(1'b0, connected), v(, openport);\n",
+        "endmodule\n",
+    ));
+    assert!(!found.design.is_complete());
+    assert!(
+        found.render().contains("default value"),
+        "{}",
+        found.render()
+    );
+    for path in ["top.u", "top.v"] {
+        let drives_a =
+            found
+                .design
+                .processes_of(instance(&found, path))
+                .any(|process| match &found.design.process(process).kind {
+                    ProcessKind::Continuous { assigns, .. } => assigns.iter().any(|assign| {
+                        found.design.expr_text(assign.lhs) == "a"
+                            && found.design.expr_text(assign.rhs) == "1'd1"
+                    }),
+                    _ => false,
+                });
+        assert!(!drives_a, "{path} drives its input with the default");
+    }
+}
+
+#[test]
+fn unsized_decimals_keep_a_clear_sign_bit_on_both_sides_of_the_boundary() {
+    let found =
+        plain("module m; wire [63:0] a = 2147483647, b = 2147483648, c = 4294967295; endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let values: Vec<_> = found
+        .design
+        .processes_of(instance(&found, "m"))
+        .filter_map(|process| match &found.design.process(process).kind {
+            ProcessKind::Continuous { assigns, .. } => Some(integer(&found, assigns[0].rhs)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        values,
+        [
+            (32, bits(32, (1 << 31) - 1), true),
+            (33, bits(33, 1 << 31), true),
+            (33, bits(33, (1 << 32) - 1), true),
+        ]
+    );
+}
+
+#[test]
+fn a_select_in_a_non_ansi_port_header_is_reported() {
+    for select in ["bus[1]", "bus[0]"] {
+        let found = plain(&format!(
+            "module child({select}); input [1:0] bus; endmodule\nmodule top; child u(1'b1); endmodule"
+        ));
+        assert!(!found.design.is_complete(), "{select}");
+        assert!(found.render().contains("select"), "{}", found.render());
+    }
+}
+
+#[test]
+fn an_escaped_reference_keeps_the_space_that_ends_it() {
+    let found = plain(
+        "module m; reg [1:0] \\a.b ; initial begin $display(\"%b\", \\a.b [1]); \\a.b [0] = 1; end endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (_, body) = procedural(&found, "m", 0);
+    let text = found.design.stmt_text(body);
+    assert!(text.contains("\\a.b [1]"), "{text}");
+    let again = plain(&format!(
+        "module m; reg [1:0] \\a.b ; initial {text} endmodule"
+    ));
+    assert!(again.diagnostics.is_empty(), "{}", again.render());
 }

@@ -843,7 +843,15 @@ impl Design {
         match &expr.kind {
             ExprKind::Unsupported => out.push_str("<unsupported>"),
             ExprKind::Const(value) => self.write_const(out, value),
-            ExprKind::Ref(object) => out.push_str(&self.object(*object).name),
+            ExprKind::Ref(object) => {
+                let name = &self.object(*object).name;
+                out.push_str(name);
+                // An escaped identifier ends at white space, so `\a.b [1]`
+                // keeps the space that ends it (IEEE 1364-2005 §2.7.1).
+                if name.starts_with('\\') {
+                    out.push(' ');
+                }
+            }
             ExprKind::Unary { op, operand } => {
                 out.push_str(op.symbol());
                 let mut text = String::new();

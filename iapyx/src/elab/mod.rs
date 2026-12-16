@@ -507,6 +507,20 @@ impl Elaborator<'_> {
                     if names.is_empty() {
                         continue;
                     }
+                    // `bus[1]` binds one bit of `bus`; the design keeps only
+                    // the name, so the select is reported (IEEE 1364-2005
+                    // §12.3.2).
+                    if node
+                        .descendant_tokens()
+                        .any(|token| token.kind() == LBRACKET)
+                    {
+                        let loc = self.loc(&node);
+                        self.unsupported(
+                            Section::Ports,
+                            loc,
+                            "a bit or part select in a port of the header",
+                        );
+                    }
                     for name in names {
                         let name = name.first_token_text().unwrap_or_default().to_owned();
                         ports.push(Port {

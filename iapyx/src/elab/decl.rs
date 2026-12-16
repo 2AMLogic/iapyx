@@ -12,6 +12,7 @@ use iapyx_syntax::SyntaxElement::{Node, Token};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
+use super::expr::expression_children;
 use super::{direction_of, element_of, interface_port, net_type, Ctx, DefId, Elaborator};
 use crate::design::{
     Code, Const, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind, Object,
@@ -146,6 +147,24 @@ impl Elaborator<'_> {
             }
             // An initializer in the header, `output reg q = 1`, runs like
             // one in the body (IEEE 1364-2005 §12.3.3).
+            // An input's default applies only to a connection left out
+            // (IEEE 1800 §23.2.2.4); the design has no such binding yet,
+            // and driving it would override a connected actual.
+            if direction == Some(Direction::Input) {
+                for item in node.child_nodes(DECL_ITEM) {
+                    if expression_children(&item).is_empty() {
+                        continue;
+                    }
+                    let loc = self.loc(&item);
+                    let name = item.child_text(NAME).unwrap_or_default().to_owned();
+                    self.unsupported(
+                        Section::Ports,
+                        loc,
+                        &format!("the default value of the input port `{name}`"),
+                    );
+                }
+                continue;
+            }
             self.declaration_assignments(ctx, &node, view.net.is_none());
         }
     }
