@@ -2215,3 +2215,79 @@ fn the_enum_name_method_resolves_and_a_misspelling_does_not() {
         &["no member `nam`"],
     );
 }
+
+#[test]
+fn a_generate_branch_a_constant_condition_does_not_take_has_no_instances() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child; wire z; assign z = l.q; endmodule ",
+        "module top; if (1) begin : live leaf l(); child c(); end ",
+        "if (0) begin : dead child c(); end endmodule",
+    ));
+    clean(&design);
+    assert_eq!(reference(&design, "l.q").sites.len(), 1);
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child; wire z; assign z = l.q; endmodule ",
+        "module top; if (0) begin : dead leaf l(); end else begin : live child c(); end endmodule",
+    ));
+    one_error(&design, &["`l` is not declared: "]);
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child; wire z; assign z = l.q; endmodule ",
+        "module top; case (2) 1: begin : one child c(); end 2: begin : two leaf l(); child c(); end ",
+        "default: begin : other child d(); end endcase endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_failing_generated_instance_is_named_through_its_generate_blocks() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child; wire z; assign z = l.q; endmodule ",
+        "module top; if (1) begin : live leaf l(); child c(); end ",
+        "if (1) begin : dead child c(); end endmodule",
+    ));
+    one_error(
+        &design,
+        &["`l` is not declared in the instance `top.dead.c`: "],
+    );
+}
+
+#[test]
+fn a_member_every_parent_lacks_is_reported_once() {
+    let design = resolve(concat!(
+        "module leaf; wire r; endmodule ",
+        "module parent; leaf l(); child c(); endmodule ",
+        "module top; parent a(); parent b(); endmodule ",
+        "module child; wire z; assign z = l.q; endmodule",
+    ));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 1, "{}", rendered.join("\n"));
+    assert_eq!(reference(&design, "l.q").sites.len(), 2);
+}
+
+#[test]
+fn named_arguments_are_bound_for_each_upward_callee() {
+    let source = concat!(
+        "module leaf1; function int f(int x); return x; endfunction endmodule ",
+        "module leaf2; function int f(int y); return y; endfunction endmodule ",
+        "module p1; leaf1 l(); child c(); endmodule ",
+        "module p2; leaf2 l(); child c(); endmodule ",
+        "module child; int z; initial z = l.f(.x(1)); endmodule ",
+    );
+    for top in [
+        "module top; p1 a(); p2 b(); endmodule",
+        "module top; p2 a(); p1 b(); endmodule",
+    ] {
+        let design = resolve(&format!("{source}{top}"));
+        let rendered = rendered(&design);
+        assert_eq!(rendered.len(), 1, "{}", rendered.join("\n"));
+        assert!(
+            rendered[0].contains("argument `x` is not declared by `f`"),
+            "{}",
+            rendered[0]
+        );
+    }
+}

@@ -981,6 +981,9 @@ impl Builder {
                     gate: false,
                 } = self.symbols[symbol].kind.clone()
                 {
+                    if self.inactive(scope) {
+                        continue;
+                    }
                     let declaration = Declaration {
                         symbol: Some(symbol),
                         scope,
@@ -992,6 +995,14 @@ impl Builder {
             }
         }
         path.pop();
+    }
+
+    /// Whether a generate branch a constant condition does not take encloses
+    /// `scope`, so that nothing declared in it is elaborated.
+    fn inactive(&self, scope: ScopeId) -> bool {
+        std::iter::successors(Some(scope), |&scope| self.scopes[scope].parent)
+            .take_while(|&scope| self.scopes[scope].element.is_none())
+            .any(|scope| self.inactive_scopes.contains(&scope))
     }
 
     /// The base class of each class with an `extends` clause.
@@ -1118,20 +1129,18 @@ impl Builder {
             match child.kind() {
                 PATH_EXPR => self.reference(scope, file, child, false),
                 CALL => {
-                    let mut callee = None;
+                    let mut callees = Callees::default();
                     for inner in child.children() {
                         if inner.kind() == PATH_EXPR {
                             let before = self.references.len();
                             self.reference(scope, file, inner, true);
-                            callee = self.references[before..].last().and_then(|reference| {
-                                match reference.target {
-                                    Some(Target::Symbol(id) | Target::Member(id)) => Some(id),
-                                    _ => None,
-                                }
-                            });
+                            callees = self.references[before..]
+                                .last()
+                                .map(callees_of)
+                                .unwrap_or_default();
                         } else {
                             if inner.kind() == ARG_LIST {
-                                self.named_arguments(scope, file, &inner, callee);
+                                self.named_arguments(scope, file, &inner, &callees);
                             }
                             self.walk(scope, file, &inner);
                         }
@@ -1306,20 +1315,24 @@ impl Builder {
         scope: ScopeId,
         file: FileId,
         arguments: &SyntaxNode,
-        callee: Option<SymbolId>,
+        callees: &Callees,
     ) {
-        let Some(callee) = callee.filter(|&id| {
-            matches!(
-                self.symbols[id].kind,
-                SymbolKind::Function | SymbolKind::Task
-            )
-        }) else {
+        // Each callee an upward name found is bound on its own (§23.8): the
+        // formals of one need not be those of another.
+        let callees: Vec<(SymbolId, SymbolId, &Vec<InstanceId>)> = callees
+            .found
+            .iter()
+            .filter(|(id, _)| {
+                matches!(
+                    self.symbols[*id].kind,
+                    SymbolKind::Function | SymbolKind::Task
+                )
+            })
+            .filter_map(|(id, instances)| Some((*id, self.symbols[*id].members?, instances)))
+            .collect();
+        if callees.is_empty() {
             return;
-        };
-        let Some(formals) = self.symbols[callee].members else {
-            return;
-        };
-        let owner = self.symbols[callee].name.clone();
+        }
         for argument in arguments.child_nodes(ARG) {
             let dot = argument
                 .children_with_tokens()
@@ -1330,20 +1343,29 @@ impl Builder {
             let Some(text) = path::identifier(&name) else {
                 continue;
             };
-            // Both header and body formals retain their TF_PORT declaration.
-            let formal = self.scopes[formals]
-                .symbols
-                .get(&text)
-                .copied()
-                .filter(|&symbol| self.symbols[symbol].node.kind() == TF_PORT);
-            if formal.is_none() {
-                self.error(
-                    file,
-                    name.text_range(),
-                    format!("argument `{text}` is not declared by `{owner}`"),
-                );
+            let mut bound = None;
+            let mut missing: Vec<(SymbolId, &Vec<InstanceId>)> = Vec::new();
+            for &(callee, formals, instances) in &callees {
+                // Both header and body formals retain their TF_PORT declaration.
+                let formal = self.scopes[formals]
+                    .symbols
+                    .get(&text)
+                    .copied()
+                    .filter(|&symbol| self.symbols[symbol].node.kind() == TF_PORT);
+                match formal {
+                    Some(formal) => bound = bound.or(Some(formal)),
+                    None => missing.push((callee, instances)),
+                }
             }
-            self.connection_reference(scope, file, name, formal);
+            for (callee, instances) in missing {
+                let owner = self.symbols[callee].name.clone();
+                let mut message = format!("argument `{text}` is not declared by `{owner}`");
+                if callees.len() > 1 && !instances.is_empty() {
+                    message = format!("{message} {}", self.among(instances));
+                }
+                self.error(file, name.text_range(), message);
+            }
+            self.connection_reference(scope, file, name, bound);
         }
     }
 
@@ -1671,22 +1693,38 @@ impl Builder {
                 None => groups.push((cursor.clone(), vec![index])),
             }
         }
+        // Each group is read on its own, and its diagnostics held back: groups
+        // that fail the same way report once, naming the instances of all of
+        // them (§23.8).
         let mut read = vec![None; total];
+        let mut failures: Vec<(Vec<super::Diagnostic>, Cursor, Vec<usize>)> = Vec::new();
         for (cursor, indices) in groups {
             let Some(cursor) = cursor else {
                 continue;
             };
-            let mut text = text.to_owned();
-            if indices.len() < total {
-                let instances: Vec<InstanceId> =
-                    indices.iter().map(|&index| found[index].0).collect();
-                let where_ = self.among(&instances);
-                text = format!("{text} {where_}");
-            }
-            let resolved = self.follow(cursor, parsed, file, &text, is_call);
-            for index in indices {
+            let before = self.diagnostics.len();
+            let resolved = self.follow(cursor.clone(), parsed, file, text, is_call);
+            let reported: Vec<super::Diagnostic> = self.diagnostics.drain(before..).collect();
+            for &index in &indices {
                 read[index] = Some(resolved);
             }
+            if reported.is_empty() {
+                continue;
+            }
+            match failures.iter_mut().find(|(first, _, _)| *first == reported) {
+                Some((_, _, covered)) => covered.extend(indices),
+                None => failures.push((reported, cursor, indices)),
+            }
+        }
+        for (reported, cursor, mut covered) in failures {
+            if covered.len() == total {
+                self.diagnostics.extend(reported);
+                continue;
+            }
+            covered.sort_unstable();
+            let instances: Vec<InstanceId> = covered.iter().map(|&index| found[index].0).collect();
+            let named = format!("{text} {}", self.among(&instances));
+            self.follow(cursor, parsed, file, &named, is_call);
         }
         let (target, instance) = read[0].unwrap_or((None, None));
         let sites = found
@@ -1713,7 +1751,7 @@ impl Builder {
     fn among(&self, instances: &[InstanceId]) -> String {
         let paths: Vec<String> = instances
             .iter()
-            .map(|&instance| self.instance_path(instance).join("."))
+            .map(|&instance| self.hierarchical_path(instance))
             .collect();
         let names: Vec<&str> = paths.iter().map(String::as_str).collect();
         if names.len() == 1 {
@@ -1723,8 +1761,29 @@ impl Builder {
         }
     }
 
-    fn instance_path(&self, instance: InstanceId) -> Vec<&str> {
-        super::instance_path(&self.instances, instance)
+    /// The path of an instance as a hierarchical name writes it, through the
+    /// named generate blocks it is declared in (§27.6): `top.dead.c`, not
+    /// `top.c`, when `c` is declared in the block `dead` of `top`.
+    fn hierarchical_path(&self, mut instance: InstanceId) -> String {
+        let mut names: Vec<&str> = Vec::new();
+        while instance != ROOT {
+            let node = &self.instances[instance];
+            names.push(node.name.as_str());
+            let blocks =
+                std::iter::successors(Some(node.scope), |&scope| self.scopes[scope].parent)
+                    .take_while(|&scope| self.scopes[scope].element.is_none())
+                    .filter(|&scope| {
+                        matches!(
+                            self.scopes[scope].kind,
+                            ScopeKind::GenerateBlock | ScopeKind::GenerateLoop
+                        )
+                    })
+                    .filter_map(|scope| self.scopes[scope].name.as_deref());
+            names.extend(blocks);
+            instance = node.parent.unwrap_or(ROOT);
+        }
+        names.reverse();
+        names.join(".")
     }
 
     /// The instance the element of `scope` is instantiated as; the first in
@@ -2526,4 +2585,32 @@ pub(crate) fn wildcard_sources(design: &Design, scope: ScopeId, name: &str) -> V
         current = design.scopes[id].parent;
     }
     sources
+}
+
+/// The functions or tasks an upward call name found, each with the instances
+/// that found it; one function with no instances for any other name.
+#[derive(Default)]
+struct Callees {
+    found: Vec<(SymbolId, Vec<InstanceId>)>,
+}
+
+fn callees_of(reference: &Reference) -> Callees {
+    let callee = |target: Option<Target>| match target {
+        Some(Target::Symbol(id) | Target::Member(id)) => Some(id),
+        _ => None,
+    };
+    let mut found: Vec<(SymbolId, Vec<InstanceId>)> = Vec::new();
+    if reference.sites.is_empty() {
+        found.extend(callee(reference.target).map(|id| (id, Vec::new())));
+    }
+    for site in &reference.sites {
+        let Some(id) = callee(site.target) else {
+            continue;
+        };
+        match found.iter_mut().find(|(first, _)| *first == id) {
+            Some((_, instances)) => instances.push(site.instance),
+            None => found.push((id, vec![site.instance])),
+        }
+    }
+    Callees { found }
 }
