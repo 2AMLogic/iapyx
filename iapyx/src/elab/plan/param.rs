@@ -637,14 +637,36 @@ fn is_a_name(node: &SyntaxNode) -> bool {
     eval::single_name(node).is_some()
 }
 
-/// The value a default, an override or a defparam gives a parameter, in the
-/// parameter's type. What cannot take the type is reported, naming the
-/// parameter (IEEE 1800 §6.7 for an array, §6.20.3 for a type parameter).
+/// The value a default or an instance override gives a parameter, in the
+/// parameter's type.
 pub(crate) fn evaluate(
     cx: &mut impl Constants,
     node: &SyntaxNode,
     ty: &ResolvedType,
     of: Subject,
+) -> Value {
+    evaluate_value(cx, node, ty, of, false)
+}
+
+/// Read a defparam in its source scope. Defer conversion to an integral type
+/// until the target's declared range is resolved again.
+pub(super) fn evaluate_defparam(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    ty: &ResolvedType,
+    of: Subject,
+) -> Value {
+    evaluate_value(cx, node, ty, of, true)
+}
+
+/// Report values that cannot take the given type, naming the parameter
+/// (IEEE 1800 §6.7 for an array, §6.20.3 for a type parameter).
+fn evaluate_value(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    ty: &ResolvedType,
+    of: Subject,
+    defer_integral_conversion: bool,
 ) -> Value {
     let (name, module) = of;
     let takes_a_type = format!("the type parameter `{name}` of `{module}` takes a data type");
@@ -707,7 +729,8 @@ pub(crate) fn evaluate(
             if form == ASSIGN_PATTERN {
                 return pattern(cx, inner.as_ref().unwrap_or(node), ty, of);
             }
-            let value = eval::eval_with_width(cx, node, ty.width());
+            let width = ty.width();
+            let value = eval::eval_with_width(cx, node, width);
             match value {
                 Value::Type(_) => {
                     let report = if is_a_name(node) {
@@ -725,6 +748,7 @@ pub(crate) fn evaluate(
                     cx.report(node, report);
                     Value::Error
                 }
+                value if defer_integral_conversion && width.is_some() => value,
                 value => convert(cx, value, ty, node),
             }
         }

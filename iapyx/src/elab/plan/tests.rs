@@ -84,6 +84,28 @@ fn a_parameter_takes_its_default_its_override_or_a_defparam() {
 }
 
 #[test]
+fn a_defparam_uses_the_range_set_by_another_defparam() {
+    let design = design(concat!(
+        "module inner #(parameter W = 8, parameter [W-1:0] P = 0); endmodule\n",
+        "module top;\n",
+        "  inner narrow();\n",
+        "  inner wide();\n",
+        "  defparam narrow.W = 4;\n",
+        "  defparam narrow.P = 8'hFF;\n",
+        "  defparam wide.W = 12;\n",
+        "  defparam wide.P = 12'hFFF;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(decimal(&design, "top.narrow", "P"), "15");
+    assert_eq!(decimal(&design, "top.wide", "P"), "4095");
+}
+
+#[test]
 fn a_parameter_is_evaluated_with_the_width_and_sign_of_its_declaration() {
     let design = design(concat!(
         "module top;\n",

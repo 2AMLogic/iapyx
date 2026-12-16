@@ -525,9 +525,10 @@ impl Builder {
         let of = (name.as_str(), module.as_str());
 
         // An override is read where the instantiation is, a default where the
-        // parameter stands; each in the parameter's type.
+        // parameter stands. Convert a stored defparam using the type resolved
+        // here, since another defparam can change its bounds.
         let value = match given {
-            Some(Given::Defparam(value)) => Some(value),
+            Some(Given::Defparam(value)) => Some(param::convert(&mut cx, value, &ty, &decl)),
             Some(Given::Instance { value, scope }) => {
                 let mut cx = Context {
                     builder: self,
@@ -1932,7 +1933,7 @@ impl Builder {
                 scope: defparam.scope,
             };
             let value = match ty {
-                Some(ty) => param::evaluate(
+                Some(ty) => param::evaluate_defparam(
                     &mut cx,
                     &defparam.expr,
                     &ty,
