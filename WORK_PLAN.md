@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T17:50:44Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T19:20:57Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -49,16 +49,13 @@ Issues currently being built (`loom:building`).
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
-- **#192**: Bind SystemVerilog reference ports to their actual variables
-- **#199**: An attribute instance on a module declaration is read as the module's name
+- **#201**: fix(syntax): an attribute instance deletes an expression operand silently
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#188**: feat(names): resolve scopes, packages, hierarchical names and interfaces
-- **#200**: test: check elaboration against the pinned suite and both references
-- **#205**: fix(syntax): read a module's name from its header, not its attributes
+- **#211**: feat: resolve upward names through every instance of an element
 
 ## Approved (Awaiting Merge)
 
@@ -72,8 +69,8 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 Issues carrying `loom:curated`.
 
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
-- **#192**: Bind SystemVerilog reference ports to their actual variables *(curated)*
-- **#199**: An attribute instance on a module declaration is read as the module's name *(curated)*
+- **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
+- **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
 - **#201**: fix(syntax): an attribute instance deletes an expression operand silently *(curated)*
 
 ## Proposed (Architect / Hermit)
@@ -97,9 +94,9 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 8 |
-| Held, no other bucket | 1 |
-| PRs awaiting review | 3 |
+| In Progress (`loom:building`) | 7 |
+| Held, no other bucket | 0 |
+| PRs awaiting review | 1 |
 | Approved PRs awaiting merge | 2 |
 | Curated | 4 |
 | Architect / Hermit proposals | 1 |
