@@ -1121,11 +1121,11 @@ fn an_item_that_starts_at_a_reported_token_keeps_its_own_diagnostics() {
     assert_eq!(parse.syntax().text(), source);
 }
 
-/// A row of the table of a partly read item of the verification half:
-/// the source with white space before the offending token and the same
-/// source without it, the diagnostic the token receives, the construct
-/// the recovery still closes and the token that closes it, and the tokens
-/// reported, the offending one first.
+/// A row of the table of a partly read item of a loop over items or
+/// statements: the source with white space before the offending token and
+/// the same source without it, the diagnostic the token receives, the
+/// construct the recovery still closes and the token that closes it, and
+/// the tokens reported, the offending one first.
 struct PartlyReadItem {
     spaced: &'static str,
     tight: &'static str,
@@ -1319,6 +1319,157 @@ fn a_verification_item_stopped_at_the_token_it_reported_is_reported_once_there()
         "{}",
         dump(&parse.syntax())
     );
+}
+
+#[test]
+fn a_block_statement_or_case_item_stopped_at_the_token_it_reported_is_reported_once_there() {
+    // An item of the two loops of the synthesizable half that read
+    // statements or arms, the statements of a block and the arms of a
+    // case, may read symbols before a token it cannot read, report that
+    // token and leave it in place. The loop offers the token once more,
+    // and nothing reports it again: a block offers it to a statement that
+    // reads nothing of it, and a case to its recovery, `recover_stmts`.
+    // Each pair of a row differs only in the white space before the
+    // offending token.
+    let cases: [PartlyReadItem; 2] = [
+        PartlyReadItem {
+            spaced: "module m;\n  int x;\n  initial begin x = 1 else end\nendmodule\n",
+            tight: "module m;\n  int x;\n  initial begin x = 1else end\nendmodule\n",
+            message: "expected `;`, found `else`",
+            construct: SEQ_BLOCK,
+            closer: KW_end,
+            reported: &["else"],
+        },
+        PartlyReadItem {
+            spaced: "module m;\n  int x;\n  initial case (x) 1 : x = 1 ] endcase\nendmodule\n",
+            tight: "module m;\n  int x;\n  initial case (x) 1 : x = 1] endcase\nendmodule\n",
+            message: "expected `;`, found `]`",
+            construct: CASE_STMT,
+            closer: KW_endcase,
+            reported: &["]"],
+        },
+    ];
+    for case in cases {
+        for source in [case.spaced, case.tight] {
+            let parse = iapyx_syntax::parse_systemverilog(source);
+            let rendered = parse.render("t.sv");
+            let expected: Vec<_> = case
+                .reported
+                .iter()
+                .map(|needle| position(source, needle))
+                .collect();
+            assert_eq!(
+                reported_positions(&parse, source),
+                expected,
+                "{source}\n{rendered}"
+            );
+            assert_eq!(parse.diagnostics()[0].message, case.message, "{source}");
+            // The keyword that closes the construct still closes it.
+            let node = parse.syntax().descendant(case.construct).unwrap();
+            assert!(
+                closes_with(&node, case.closer),
+                "{source}\n{}",
+                dump(&parse.syntax())
+            );
+            assert_eq!(parse.syntax().text(), source);
+        }
+    }
+    // The items after the offending token are read whole, and the
+    // construct still closes. A block keeps the statement that read
+    // nothing of the token as a node of its own before the token.
+    let source = "module m;\n  int x, y;\n  initial begin x = 1 else y = 2; end\nendmodule\n";
+    let parse = iapyx_syntax::parse_systemverilog(source);
+    assert_eq!(
+        reported_positions(&parse, source),
+        [position(source, "else")],
+        "{}",
+        parse.render("t.sv")
+    );
+    let block = parse.syntax().descendant(SEQ_BLOCK).unwrap();
+    assert!(closes_with(&block, KW_end), "{}", dump(&parse.syntax()));
+    let read: Vec<(SyntaxKind, String)> = block
+        .children()
+        .filter(|child| matches!(child.kind(), STMT | ERROR))
+        .map(|child| (child.kind(), child.text().to_string()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (STMT, "x = 1".to_string()),
+            (STMT, String::new()),
+            (ERROR, "else".to_string()),
+            (STMT, "y = 2;".to_string())
+        ],
+        "{}",
+        dump(&parse.syntax())
+    );
+    let source =
+        "module m;\n  int x, y;\n  initial case (x) 1 : x = 1 ] y : x = 2; endcase\nendmodule\n";
+    let parse = iapyx_syntax::parse_systemverilog(source);
+    assert_eq!(
+        reported_positions(&parse, source),
+        [position(source, "]")],
+        "{}",
+        parse.render("t.sv")
+    );
+    let case = parse.syntax().descendant(CASE_STMT).unwrap();
+    assert!(closes_with(&case, KW_endcase), "{}", dump(&parse.syntax()));
+    let read: Vec<(SyntaxKind, String)> = case
+        .children()
+        .filter(|child| matches!(child.kind(), CASE_ITEM | CASE_DEFAULT | ERROR))
+        .map(|child| (child.kind(), child.text().to_string()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (CASE_ITEM, "1 : x = 1".to_string()),
+            (ERROR, "]".to_string()),
+            (CASE_ITEM, "y : x = 2;".to_string())
+        ],
+        "{}",
+        dump(&parse.syntax())
+    );
+    // The offending token may start the next item, which is read whole
+    // and keeps the diagnostics of its own.
+    let cases: [(&str, &str, &str, &str, SyntaxKind, &str); 2] = [
+        (
+            "module m;\n  int x;\n  initial begin x = 1 if (x) y = ; end\nendmodule\n",
+            "if",
+            "; end",
+            "expected `;`, found `if`",
+            IF_STMT,
+            "if (x) y = ;",
+        ),
+        (
+            "module m;\n  int x;\n  initial case (x) 1 : x = 1 default : y = ; endcase\nendmodule\n",
+            "default",
+            "; endcase",
+            "expected `;`, found `default`",
+            CASE_DEFAULT,
+            "default : y = ;",
+        ),
+    ];
+    for (source, start, own, first, item, text) in cases {
+        let parse = iapyx_syntax::parse_systemverilog(source);
+        let rendered = parse.render("t.sv");
+        assert_eq!(
+            reported_positions(&parse, source),
+            [position(source, start), position(source, own)],
+            "{source}\n{rendered}"
+        );
+        let messages: Vec<&str> = parse
+            .diagnostics()
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect();
+        assert_eq!(
+            messages,
+            [first, "expected an expression, found `;`"],
+            "{source}\n{rendered}"
+        );
+        let node = parse.syntax().descendant(item).unwrap();
+        assert_eq!(node.text(), text, "{source}\n{}", dump(&parse.syntax()));
+    }
 }
 
 #[test]

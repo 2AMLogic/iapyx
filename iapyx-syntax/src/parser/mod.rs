@@ -2853,6 +2853,7 @@ impl<'s> Parser<'s> {
     fn block_statements(&mut self, ends: &[SyntaxKind]) {
         while !ends.contains(&self.kind()) && !self.at(EOF) && !self.at_end_of_description() {
             let before = self.raw();
+            self.begin_item();
             self.statement();
             self.recover_stmts();
             if self.raw() == before {
@@ -2902,7 +2903,7 @@ impl<'s> Parser<'s> {
     fn case_items(&mut self, generate: bool, inside: bool, matches: bool) {
         while !self.at_any(&[KW_endcase, EOF]) && !self.at_end_of_description() {
             let before = self.raw();
-            self.reset_suppress();
+            self.begin_item();
             if self.at(KW_default) {
                 let mark = self.start(CASE_DEFAULT);
                 self.bump();
