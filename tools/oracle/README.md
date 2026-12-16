@@ -107,11 +107,12 @@ commands and `smoke`.
 
 The `pinned-oracles` job then puts this directory on `PATH`, so `iverilog`,
 `vvp` and `verilator` resolve to the wrappers, sets `IAPYX_REQUIRE_ORACLES=1`
-and runs `cargo test -p iapyx-value --test differential -- --nocapture` and
-`cargo test -p iapyx-preproc --test differential -- --nocapture`: the value
-library's and the preprocessor's differential tests against the pinned pair.
-With that variable set, a simulator missing from `PATH` fails these two
-tests, because in that job a missing wrapper is a defect and not a machine
+and runs `cargo test -p iapyx-value --test differential -- --nocapture`,
+`cargo test -p iapyx-preproc --test differential -- --nocapture` and
+`cargo test -p iapyx --test elaboration_differential -- --nocapture`: the
+value library's, the preprocessor's and elaboration's differential tests
+against the pinned pair. With that variable set, a simulator missing from
+`PATH` fails these tests, because in that job a missing wrapper is a defect and not a machine
 without the simulator, and a simulator that reports another version than the
 pinned one fails them too, so a required run never measures another build.
 Locally, without the variable, the same two tests print `SKIP` for each

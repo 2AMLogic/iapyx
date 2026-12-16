@@ -1,0 +1,800 @@
+//! Constant expressions evaluated at elaboration: the value of a parameter,
+//! of a range bound and of a generate condition (IEEE 1364-2005 §12.2.2,
+//! §12.4; IEEE 1800 §6.20.2, §27.3, §27.4).
+//!
+//! An expression is evaluated self-determined (IEEE 1800 §11.8.2): every
+//! operand keeps its own width and signedness and each operator gives its
+//! result the width and signedness of Table 11-21. The operators run on
+//! [`Vec4`], so `x` and `z` propagate as they do at run time.
+//!
+//! What a name means is left to [`Constants`]: the scope the expression is
+//! written in answers for a simple identifier. Anything else the tree may
+//! hold, a hierarchical name, a constant function call or a construct of a
+//! later stage, is reported where it stands and gives [`Value::Error`].
+
+use iapyx_syntax::ast::AstNode;
+use iapyx_syntax::SyntaxElement;
+use iapyx_syntax::SyntaxKind::*;
+use iapyx_syntax::SyntaxNode;
+use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
+
+use super::value::Value;
+
+/// What an expression may ask of the scope it is written in.
+pub trait Constants {
+    /// The constant a simple identifier names in this scope, when it names
+    /// one. A name that names nothing is reported and gives `None`.
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Value>;
+
+    /// Reports an error at `node`.
+    fn report(&mut self, node: &SyntaxNode, message: String);
+}
+
+/// Evaluates `node` as a constant expression.
+pub fn eval(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+    match node.kind() {
+        EXPR => match node
+            .children_with_tokens()
+            .find(|element| !element.is_trivia())
+        {
+            Some(SyntaxElement::Node(inner)) => eval(cx, &inner),
+            Some(SyntaxElement::Token(token)) => {
+                if token.kind() == STRING {
+                    Value::Str(unescape(token.text()))
+                } else {
+                    unsupported(cx, node, "a lone token in a constant expression")
+                }
+            }
+            None => Value::Error,
+        },
+        PAREN_EXPR => node
+            .children()
+            .next()
+            .map_or(Value::Error, |inner| eval(cx, &inner)),
+        // A `min:typ:max` range gives its typical value.
+        MIN_TYP_MAX => node
+            .children()
+            .nth(1)
+            .map_or(Value::Error, |inner| eval(cx, &inner)),
+        NUMBER => literal(cx, node),
+        PATH_EXPR => path(cx, node),
+        UNARY_EXPR => unary(cx, node),
+        BINARY_EXPR => binary_expr(cx, node),
+        CONDITIONAL_EXPR => conditional(cx, node),
+        CONCAT => concat(cx, node),
+        REPLICATION => match replication(cx, node) {
+            Ok(Some(bits)) => Value::Int(bits, Sign::Unsigned),
+            Ok(None) => unsupported(
+                cx,
+                node,
+                "a replication with a zero count outside a concatenation with other operands",
+            ),
+            Err(value) => value,
+        },
+        CALL => call(cx, node),
+        INSIDE_EXPR => unsupported(cx, node, "an `inside` expression"),
+        MATCHES_EXPR => unsupported(cx, node, "a `matches` expression"),
+        ASSIGN_PATTERN => unsupported(cx, node, "an assignment pattern"),
+        STREAM_CONCAT => unsupported(cx, node, "a streaming concatenation"),
+        CAST_EXPR => cast(cx, node),
+        TYPE_EXPR => unsupported(cx, node, "a `type(...)` expression"),
+        NEW_EXPR => unsupported(cx, node, "`new`"),
+        TAGGED_EXPR => unsupported(cx, node, "a tagged union expression"),
+        POSTFIX_EXPR => unsupported(cx, node, "an increment or a decrement"),
+        DIST_EXPR | SEQUENCE_EXPR | PROPERTY_EXPR | PROPERTY_IF | PROPERTY_CASE | CYCLE_DELAY
+        | FIRST_MATCH_EXPR | COND_PREDICATE => {
+            unsupported(cx, node, "an assertion or a constraint expression")
+        }
+        MACRO_ITEM => unsupported(cx, node, "a text macro"),
+        ERROR => Value::Error,
+        _ => unsupported(cx, node, "this expression"),
+    }
+}
+
+/// Whether a child of a node is an operand.
+fn is_expression(node: &SyntaxNode) -> bool {
+    node.kind() == EXPR || iapyx_syntax::ast::expr_kind(node.clone()).is_some()
+}
+
+fn unsupported(cx: &mut impl Constants, node: &SyntaxNode, what: &str) -> Value {
+    cx.report(
+        node,
+        format!("not supported yet in a constant expression: {what}"),
+    );
+    Value::Error
+}
+
+fn bit(bit: Bit) -> Value {
+    Value::Int(Vec4::from_bits(&[bit]), Sign::Unsigned)
+}
+
+fn sign_of(signed: bool) -> Sign {
+    if signed {
+        Sign::Signed
+    } else {
+        Sign::Unsigned
+    }
+}
+
+/// The text of a string literal without its quotes, its escapes read
+/// (IEEE 1364-2005 §2.6).
+pub(super) fn unescape(literal: &str) -> String {
+    let body = literal
+        .strip_prefix('"')
+        .and_then(|body| body.strip_suffix('"'))
+        .unwrap_or(literal);
+    let mut out = String::new();
+    let mut characters = body.chars();
+    while let Some(character) = characters.next() {
+        if character != '\\' {
+            if character != '\n' && character != '\r' {
+                out.push(character);
+            }
+            continue;
+        }
+        match characters.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some('v') => out.push('\u{0b}'),
+            Some('f') => out.push('\u{0c}'),
+            Some('a') => out.push('\u{07}'),
+            Some('d') => out.push('$'),
+            Some(digit @ '0'..='7') => {
+                let mut value = digit.to_digit(8).unwrap_or(0);
+                for _ in 0..2 {
+                    match characters.clone().next() {
+                        Some(next @ '0'..='7') => {
+                            value = value * 8 + next.to_digit(8).unwrap_or(0);
+                            characters.next();
+                        }
+                        _ => break,
+                    }
+                }
+                out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+            }
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// A number literal (IEEE 1364-2005 §2.5, §4.8; IEEE 1800 §5.7).
+fn literal(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+    let number = iapyx_syntax::ast::Number::from_syntax(node.clone());
+    if number.is_time_literal() {
+        return unsupported(cx, node, "a time literal");
+    }
+    if number.is_real() {
+        let text: String = node.text().chars().filter(|&c| c != '_').collect();
+        return text
+            .parse::<f64>()
+            .map_or_else(|_| unsupported(cx, node, "this real literal"), Value::Real);
+    }
+    if node
+        .first_token()
+        .is_some_and(|token| token.kind() == UNBASED)
+    {
+        let fill = match node.text().trim_end() {
+            "'0" => Bit::Zero,
+            "'1" => Bit::One,
+            "'x" | "'X" => Bit::X,
+            _ => Bit::Z,
+        };
+        return Value::Int(Vec4::from_bits(&[fill]), Sign::Unsigned);
+    }
+    if let Some(base) = number.base() {
+        return based(cx, node, &number, base);
+    }
+    let text: String = node
+        .first_token()
+        .map(|token| token.text().to_owned())
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| *c != '_')
+        .collect();
+    text.parse::<u128>()
+        .map_err(|_| ())
+        .map(|magnitude| {
+            let width = if magnitude <= u32::MAX as u128 {
+                32
+            } else if magnitude <= u64::MAX as u128 {
+                64
+            } else {
+                128
+            };
+            Value::Int(Vec4::from_u128(width, magnitude), Sign::Signed)
+        })
+        .unwrap_or_else(|()| unsupported(cx, node, "an integer literal wider than 128 bits"))
+}
+
+/// A based number, sized or not (IEEE 1364-2005 §2.5.1).
+fn based(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    number: &iapyx_syntax::ast::Number,
+    base: &str,
+) -> Value {
+    let signed = base.contains(['s', 'S']);
+    let radix: u32 = match base.chars().rev().find(char::is_ascii_alphabetic) {
+        Some('d') | Some('D') => 10,
+        Some('h') | Some('H') => 16,
+        Some('o') | Some('O') => 8,
+        _ => 2,
+    };
+    let digits: String = number
+        .digits()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| *c != '_' && !c.is_whitespace())
+        .collect();
+    let declared: Option<u32> = number.size().and_then(|size| {
+        size.chars()
+            .filter(|c| *c != '_')
+            .collect::<String>()
+            .parse()
+            .ok()
+    });
+    if matches!(declared, Some(0)) {
+        return unsupported(cx, node, "a based number of zero bits");
+    }
+    if matches!(declared, Some(size) if size > 4096) {
+        return unsupported(cx, node, "a based number wider than 4096 bits");
+    }
+    if radix == 10 {
+        // A decimal number has no x or z digits; an unknown digit makes the whole value unknown.
+        let fill = digits.chars().find_map(|character| match character {
+            'x' | 'X' | '?' => Some(Bit::X),
+            'z' | 'Z' => Some(Bit::Z),
+            _ => None,
+        });
+        if let Some(fill) = fill {
+            return Value::Int(Vec4::filled(declared.unwrap_or(32), fill), sign_of(signed));
+        }
+        let Some(magnitude) = digits.parse::<u128>().ok() else {
+            return unsupported(
+                cx,
+                node,
+                "a decimal based number that is not readable or wider than 128 bits",
+            );
+        };
+        // An unsized based number is at least 32 bits and grows to hold its
+        // digits (IEEE 1364-2005 §2.5.1).
+        let width = declared.unwrap_or_else(|| match 128 - magnitude.leading_zeros() {
+            0..=32 => 32,
+            33..=64 => 64,
+            _ => 128,
+        });
+        return Value::Int(Vec4::from_u128(width, magnitude), sign_of(signed));
+    }
+    let mut bits: Vec<Bit> = Vec::new();
+    for character in digits.chars() {
+        let fill = match character {
+            'x' | 'X' | '?' => Some(Bit::X),
+            'z' | 'Z' => Some(Bit::Z),
+            _ => None,
+        };
+        if let Some(fill) = fill {
+            bits.extend(std::iter::repeat_n(fill, radix.ilog2() as usize));
+            continue;
+        }
+        let Some(value) = character.to_digit(radix) else {
+            return unsupported(cx, node, "this based number");
+        };
+        for shift in (0..radix.ilog2()).rev() {
+            bits.push(if value >> shift & 1 == 1 {
+                Bit::One
+            } else {
+                Bit::Zero
+            });
+        }
+    }
+    if bits.is_empty() {
+        return unsupported(cx, node, "a based number without digits");
+    }
+    if let Some(size) = declared {
+        if bits.len() > size as usize {
+            bits.drain(..bits.len() - size as usize);
+        } else if bits.len() < size as usize {
+            // A number shorter than its size is filled from its leftmost bit,
+            // which is 0 unless it is x or z (IEEE 1364-2005 §4.8.1).
+            let missing = size as usize - bits.len();
+            bits.splice(..0, std::iter::repeat_n(bits[0], missing));
+        }
+    } else {
+        // An unsized based number is at least 32 bits and grows to hold its
+        // digits (IEEE 1364-2005 §2.5.1).
+        let missing = 32 - bits.len();
+        bits.splice(..0, std::iter::repeat_n(bits[0], missing));
+    }
+    Value::Int(Vec4::from_bits(&bits), sign_of(signed))
+}
+
+/// A simple identifier, with an optional constant part select (IEEE 1364-2005
+/// §5.2).
+fn path(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+    let names: Vec<SyntaxNode> = node.child_nodes(PATH_NAME).collect();
+    if node
+        .first_token()
+        .is_some_and(|token| token.kind() == SYSTEM_IDENT)
+    {
+        return unsupported(cx, node, "a system name");
+    }
+    if names.len() != 1 {
+        let text: String = node.text().split_whitespace().collect();
+        return unsupported(
+            cx,
+            node,
+            &format!("a hierarchical or scoped name in a constant expression (`{text}`)"),
+        );
+    }
+    let Some(name) = names[0].first_token_text() else {
+        return Value::Error;
+    };
+    let value = match cx.constant(name, node) {
+        Some(value) => value,
+        None => return Value::Error,
+    };
+    if matches!(value, Value::Error) {
+        return value;
+    }
+    let selects: Vec<SyntaxNode> = node.child_nodes(SELECT).collect();
+    match selects.as_slice() {
+        [] => value,
+        [select] => part_select(cx, &value, select),
+        _ => unsupported(cx, node, "a multi-dimensional select of a constant"),
+    }
+}
+
+/// `[msb:lsb]` or `[index]` of an integral constant.
+fn part_select(cx: &mut impl Constants, value: &Value, select: &SyntaxNode) -> Value {
+    let Value::Int(bits, _) = value else {
+        return unsupported(cx, select, "a select of a value that is not an integer");
+    };
+    if select
+        .children_with_tokens()
+        .filter_map(SyntaxElement::into_token)
+        .any(|token| matches!(token.kind(), PLUS_COLON | DASH_COLON))
+    {
+        return unsupported(cx, select, "an indexed part select of a constant");
+    }
+    let bounds: Vec<SyntaxNode> = select.children().filter(is_expression).collect();
+    let first = bounds.first().map(|bound| eval(cx, bound));
+    let second = bounds.get(1).map(|bound| eval(cx, bound));
+    if [&first, &second]
+        .into_iter()
+        .flatten()
+        .any(|value| matches!(value, Value::Error))
+    {
+        return Value::Error;
+    }
+    let as_bound = |value: Option<&Value>| match value {
+        Some(value @ Value::Int(_, _)) => value.to_i128(),
+        _ => None,
+    };
+    let msb = as_bound(first.as_ref());
+    let lsb = as_bound(second.as_ref().or(first.as_ref()));
+    let fits = |bound: i128| (0..=u32::MAX as i128).contains(&bound);
+    match (msb, lsb) {
+        (Some(msb), Some(lsb)) if !fits(msb) || !fits(lsb) => {
+            unsupported(cx, select, "a select of a constant out of range")
+        }
+        (Some(msb), Some(lsb)) => bits.part_select(msb as u32, lsb as u32).map_or_else(
+            || unsupported(cx, select, "a reversed select of a constant"),
+            |selected| Value::Int(selected, Sign::Unsigned),
+        ),
+        _ => unsupported(
+            cx,
+            select,
+            "a select whose bound is not a known constant integer",
+        ),
+    }
+}
+
+fn unary(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+    let Some(operator) = node
+        .children_with_tokens()
+        .filter_map(SyntaxElement::into_token)
+        .find(|token| !token.is_trivia())
+    else {
+        return Value::Error;
+    };
+    let Some(operand) = node.children().next() else {
+        return Value::Error;
+    };
+    let operand = eval(cx, &operand);
+    match operand {
+        Value::Error => Value::Error,
+        Value::Real(real) => match operator.kind() {
+            PLUS => Value::Real(real),
+            DASH => Value::Real(-real),
+            _ => unsupported(cx, node, "this operator on a real operand"),
+        },
+        Value::Str(_) => unsupported(cx, node, "this operator on a string"),
+        Value::Int(bits, sign) => {
+            let w = bits.width();
+            match operator.kind() {
+                PLUS => Value::Int(bits, sign),
+                DASH => Value::Int(bits.neg(w, sign), sign),
+                TILDE => Value::Int(bits.not(w, sign), sign),
+                BANG => bit(bits.logical_not()),
+                AMP => bit(bits.reduce_and()),
+                TILDE_AMP => bit(bits.reduce_nand()),
+                PIPE => bit(bits.reduce_or()),
+                TILDE_PIPE => bit(bits.reduce_nor()),
+                CARET => bit(bits.reduce_xor()),
+                TILDE_CARET | CARET_TILDE => bit(bits.reduce_xnor()),
+                _ => unsupported(cx, node, "this unary operator"),
+            }
+        }
+    }
+}
+
+/// `a -> b` and `a <-> b`, one bit (IEEE 1800 §11.4.7).
+fn implication(a: &Vec4, b: &Vec4, equivalent: bool) -> Bit {
+    let one_bit = |bit: Bit| Vec4::from_bits(&[bit]);
+    if !equivalent {
+        return one_bit(a.logical_not()).logical_or(b);
+    }
+    let both = one_bit(a.logical_and(b));
+    let neither = one_bit(one_bit(a.logical_or(b)).logical_not());
+    both.logical_or(&neither)
+}
+
+fn binary_expr(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+    let children: Vec<SyntaxNode> = node.children().take(2).collect();
+    let Some(operator) = node
+        .children_with_tokens()
+        .filter_map(SyntaxElement::into_token)
+        .find(|token| !token.is_trivia())
+    else {
+        return unsupported(cx, node, "a binary expression without an operator");
+    };
+    let (Some(lhs), Some(rhs)) = (children.first(), children.get(1)) else {
+        return unsupported(cx, node, "an incomplete binary expression");
+    };
+    let lhs = eval(cx, lhs);
+    let rhs = eval(cx, rhs);
+    if matches!(lhs, Value::Error) || matches!(rhs, Value::Error) {
+        return Value::Error;
+    }
+    if matches!(lhs, Value::Str(_)) || matches!(rhs, Value::Str(_)) {
+        return unsupported(cx, node, "a string operand of this operator");
+    }
+    if matches!(lhs, Value::Real(_)) || matches!(rhs, Value::Real(_)) {
+        let a = lhs.to_f64().unwrap_or(0.0);
+        let b = rhs.to_f64().unwrap_or(0.0);
+        return match operator.kind() {
+            PLUS => Value::Real(a + b),
+            DASH => Value::Real(a - b),
+            STAR => Value::Real(a * b),
+            SLASH => Value::Real(a / b),
+            PERCENT => Value::Real(a % b),
+            POW => Value::Real(a.powf(b)),
+            EQ2 => real_comparison(a == b),
+            NE => real_comparison(a != b),
+            LT => real_comparison(a < b),
+            LE => real_comparison(a <= b),
+            GT => real_comparison(a > b),
+            GE => real_comparison(a >= b),
+            AND2 => real_comparison(a != 0.0 && b != 0.0),
+            OR2 => real_comparison(a != 0.0 || b != 0.0),
+            ARROW => real_comparison(a == 0.0 || b != 0.0),
+            EQUIV => real_comparison((a == 0.0) == (b == 0.0)),
+            _ => unsupported(cx, node, "this operator on real operands"),
+        };
+    }
+    let (Value::Int(a, a_sign), Value::Int(b, b_sign)) = (&lhs, &rhs) else {
+        return Value::Error;
+    };
+    let sign = expression_sign([*a_sign, *b_sign]);
+    let w = width::binary(a.width(), b.width());
+    match operator.kind() {
+        PLUS => Value::Int(a.add(b, w, sign), sign),
+        DASH => Value::Int(a.sub(b, w, sign), sign),
+        STAR => Value::Int(a.mul(b, w, sign), sign),
+        SLASH => Value::Int(a.div(b, w, sign), sign),
+        PERCENT => Value::Int(a.rem(b, w, sign), sign),
+        POW => Value::Int(a.pow(b, a.width(), *a_sign, *b_sign), *a_sign),
+        AMP => Value::Int(a.and(b, w, sign), sign),
+        PIPE => Value::Int(a.or(b, w, sign), sign),
+        CARET => Value::Int(a.xor(b, w, sign), sign),
+        TILDE_CARET | CARET_TILDE => Value::Int(a.xnor(b, w, sign), sign),
+        EQ2 => bit(a.eq(b, sign)),
+        NE => bit(a.ne(b, sign)),
+        EQ3 => bit(a.case_eq(b, sign)),
+        NE3 => bit(a.case_ne(b, sign)),
+        LT => bit(a.lt(b, sign)),
+        LE => bit(a.le(b, sign)),
+        GT => bit(a.gt(b, sign)),
+        GE => bit(a.ge(b, sign)),
+        AND2 => bit(a.logical_and(b)),
+        OR2 => bit(a.logical_or(b)),
+        ARROW => bit(implication(a, b, false)),
+        EQUIV => bit(implication(a, b, true)),
+        SHL | ASHL => Value::Int(a.shl(b, a.width(), *a_sign), *a_sign),
+        SHR => Value::Int(a.shr(b, a.width(), *a_sign), *a_sign),
+        ASHR => Value::Int(a.shr_arithmetic(b, a.width(), *a_sign), *a_sign),
+        _ => unsupported(cx, node, "this binary operator"),
+    }
+}
+
+fn real_comparison(truth: bool) -> Value {
+    bit(if truth { Bit::One } else { Bit::Zero })
+}
+
+/// `c ? a : b` (IEEE 1364-2005 §5.1.9): the result is as wide as the wider
+/// branch, and an ambiguous condition merges the branches bit by bit.
+fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+    let mut children = node.children();
+    let (Some(condition), Some(then), Some(otherwise)) =
+        (children.next(), children.next(), children.next())
+    else {
+        return unsupported(cx, node, "an incomplete conditional expression");
+    };
+    let condition = eval(cx, &condition);
+    let then = eval(cx, &then);
+    let otherwise = eval(cx, &otherwise);
+    if matches!(condition, Value::Error)
+        || matches!(then, Value::Error)
+        || matches!(otherwise, Value::Error)
+    {
+        return Value::Error;
+    }
+    match condition.truth() {
+        Some(true) => return then,
+        Some(false) => return otherwise,
+        None => {}
+    }
+    match (&then, &otherwise) {
+        (Value::Int(t, t_sign), Value::Int(f, f_sign)) => {
+            let sign = expression_sign([*t_sign, *f_sign]);
+            let w = width::conditional(t.width(), f.width());
+            let Value::Int(c, _) = &condition else {
+                return Value::Error;
+            };
+            Value::Int(Vec4::select(c, t, f, w, sign), sign)
+        }
+        (Value::Real(_), _) | (_, Value::Real(_)) => Value::Real(0.0),
+        (Value::Str(a), Value::Str(b)) if a == b => then,
+        _ => unsupported(
+            cx,
+            node,
+            "a conditional whose branches differ under an ambiguous condition",
+        ),
+    }
+}
+
+fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+    let mut parts: Vec<Vec4> = Vec::new();
+    for operand in node.children().filter(is_expression) {
+        if operand.kind() == REPLICATION {
+            match replication(cx, &operand) {
+                Ok(Some(bits)) => {
+                    parts.push(bits);
+                    continue;
+                }
+                Ok(None) => continue,
+                Err(value) => return value,
+            }
+        }
+        match eval(cx, &operand) {
+            Value::Int(bits, _) => parts.push(bits),
+            Value::Real(_) | Value::Str(_) => {
+                return unsupported(
+                    cx,
+                    &operand,
+                    "a real or a string operand in a concatenation",
+                )
+            }
+            Value::Error => return Value::Error,
+        }
+    }
+    let Some(total) = width::concat(&parts.iter().map(Vec4::width).collect::<Vec<_>>()) else {
+        return unsupported(cx, node, "a concatenation wider than 2^32 bits");
+    };
+    if total > 1 << 22 {
+        return unsupported(cx, node, "a concatenation wider than 2^22 bits");
+    }
+    let references: Vec<&Vec4> = parts.iter().collect();
+    Value::Int(Vec4::concat(&references), Sign::Unsigned)
+}
+
+/// `{n{...}}`: `Ok(None)` for a count of zero, which is legal inside a
+/// concatenation only.
+fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<Vec4>, Value> {
+    let count = node
+        .children()
+        .next()
+        .map(|count| eval(cx, &count))
+        .unwrap_or(Value::Error);
+    let Value::Int(count_bits, _) = &count else {
+        return Err(match count {
+            Value::Error => Value::Error,
+            _ => unsupported(
+                cx,
+                node,
+                "a replication whose count is not a constant integer",
+            ),
+        });
+    };
+    let Some(count) = count_bits
+        .to_u128()
+        .and_then(|count| u32::try_from(count).ok())
+        .filter(|count| *count > 0)
+    else {
+        if !count_bits.is_two_state() || count_bits.width() > 32 {
+            return Err(unsupported(
+                cx,
+                node,
+                "a replication whose count is not a known nonnegative integer",
+            ));
+        }
+        return Ok(None);
+    };
+    let Some(inner) = node.child_node(CONCAT) else {
+        return Err(Value::Error);
+    };
+    let mut parts: Vec<Vec4> = Vec::new();
+    for operand in inner.children().filter(is_expression) {
+        match eval(cx, &operand) {
+            Value::Int(bits, _) => parts.push(bits),
+            Value::Real(_) | Value::Str(_) => {
+                return Err(unsupported(
+                    cx,
+                    &operand,
+                    "a real or a string operand in a replication",
+                ))
+            }
+            Value::Error => return Err(Value::Error),
+        }
+    }
+    let unit = width::concat(&parts.iter().map(Vec4::width).collect::<Vec<_>>());
+    let total = unit.and_then(|unit| width::replication(unit, count));
+    match total {
+        Some(total) if total <= 1 << 22 => {
+            let references: Vec<&Vec4> = parts.iter().collect();
+            Ok(Some(Vec4::concat(&references).replicate(count)))
+        }
+        Some(_) => Err(unsupported(cx, node, "a replication wider than 2^22 bits")),
+        None => Err(unsupported(cx, node, "a replication whose width overflows")),
+    }
+}
+
+fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+    let cast = iapyx_syntax::ast::CastExpr::from_syntax(node.clone());
+    let type_text = cast
+        .syntax()
+        .children_with_tokens()
+        .take_while(|element| element.kind() != APOSTROPHE)
+        .filter_map(|element| match element {
+            SyntaxElement::Token(token) if !token.is_trivia() => Some(token.text().to_owned()),
+            SyntaxElement::Node(inner) => Some(inner.text().to_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let Some(inner) = cast
+        .syntax()
+        .child_node(PAREN_EXPR)
+        .and_then(|p| p.children().next())
+    else {
+        return Value::Error;
+    };
+    let value = eval(cx, &inner);
+    match (type_text.trim(), value) {
+        (_, Value::Error) => Value::Error,
+        ("signed", Value::Int(bits, _)) => Value::Int(bits, Sign::Signed),
+        ("unsigned", Value::Int(bits, _)) => Value::Int(bits, Sign::Unsigned),
+        (name, value @ Value::Int(_, _)) if integer_type(name).is_some() => {
+            convert_int(cx, node, value, name)
+        }
+        ("real", value) if !matches!(value, Value::Str(_)) => {
+            value.to_f64().map_or(Value::Error, Value::Real)
+        }
+        _ => unsupported(cx, node, "this cast"),
+    }
+}
+
+/// The width of an integer type keyword (IEEE 1800 §6.3), with its signedness.
+pub fn integer_type(name: &str) -> Option<(u32, Sign)> {
+    Some(match name {
+        "bit" | "logic" | "reg" => (1, Sign::Unsigned),
+        "byte" => (8, Sign::Signed),
+        "shortint" => (16, Sign::Signed),
+        "int" | "integer" => (32, Sign::Signed),
+        "longint" => (64, Sign::Signed),
+        "time" => (64, Sign::Unsigned),
+        _ => return None,
+    })
+}
+
+/// A value coerced to an integer type: resized, and rounded when it is real
+/// (IEEE 1364-2005 §4.8.2, §5.4.1).
+pub fn convert_int(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    value: Value,
+    type_name: &str,
+) -> Value {
+    let Some((width, sign)) = integer_type(type_name) else {
+        return unsupported(cx, node, "a cast to a type that is not an integer type");
+    };
+    match value {
+        Value::Int(bits, _) => Value::Int(bits.resized(width, sign), sign),
+        Value::Real(real) => Value::Int(Vec4::from_u128(width, round_real(real) as u128), sign),
+        other => other,
+    }
+}
+
+/// A real rounded to an integer, to the nearest, away from zero at a half
+/// (IEEE 1364-2005 §4.8.2).
+pub fn round_real(real: f64) -> i128 {
+    if real >= 0.0 {
+        (real + 0.5).floor() as i128
+    } else {
+        (real - 0.5).ceil() as i128
+    }
+}
+
+fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+    let call = iapyx_syntax::ast::Call::from_syntax(node.clone());
+    let Some(callee) = call.callee() else {
+        return Value::Error;
+    };
+    let Some(name) = callee.name() else {
+        return Value::Error;
+    };
+    if !callee.is_system() {
+        return unsupported(
+            cx,
+            node,
+            &format!("a call to the function `{name}` in a constant expression"),
+        );
+    }
+    let arguments: Vec<_> = call
+        .args()
+        .map(|args| args.args().filter_map(|arg| arg.expr()).collect())
+        .unwrap_or_default();
+    let [argument] = arguments.as_slice() else {
+        return unsupported(
+            cx,
+            node,
+            &format!("`{name}` with another number of arguments than one"),
+        );
+    };
+    let Some(argument) = argument.node() else {
+        return Value::Error;
+    };
+    let value = eval(cx, argument);
+    match value {
+        Value::Error => Value::Error,
+        _ if name == "$clog2" => {
+            let magnitude = match &value {
+                Value::Int(bits, _) if !bits.is_two_state() => {
+                    return Value::Int(Vec4::unknown(32), Sign::Signed)
+                }
+                Value::Real(real) => round_real(*real),
+                _ => value.to_i128().unwrap_or(i128::MAX),
+            };
+            Value::integer(match magnitude.saturating_sub(1).checked_ilog2() {
+                Some(bits) => i128::from(bits) + 1,
+                None => 0,
+            })
+        }
+        _ if name == "$bits" => match value {
+            Value::Int(bits, _) => Value::integer(i128::from(bits.width())),
+            _ => unsupported(
+                cx,
+                argument,
+                "`$bits` of an expression whose type is not known yet",
+            ),
+        },
+        _ => unsupported(cx, node, &format!("the system function `{name}`")),
+    }
+}

@@ -1,0 +1,552 @@
+//! Elaboration through its public API: parameters with their overrides,
+//! the names of generate blocks and instance arrays, `defparam`, and the
+//! diagnostics for what cannot be elaborated. The paths asserted here are the
+//! ones the pinned references print for the same designs (Icarus Verilog 13.0
+//! with `-g2012` and `-g2005`, Verilator 5.054 with `--binary --timing`);
+//! `tests/elaboration_differential.rs` runs the references themselves.
+
+use iapyx::elab::{elaborate, Origin, ScopeKind, SourceFile, Value};
+use iapyx_syntax::{parse_systemverilog, Language};
+
+fn design(source: &str) -> iapyx::elab::Design {
+    let files = vec![SourceFile::new("top.sv", parse_systemverilog(source))];
+    elaborate(files, None)
+}
+
+fn paths(design: &iapyx::elab::Design) -> Vec<String> {
+    design.scopes().map(|scope| design.path(scope)).collect()
+}
+
+fn decimal(design: &iapyx::elab::Design, path: &str, name: &str) -> String {
+    let scope = design
+        .find(path)
+        .unwrap_or_else(|| panic!("no scope `{path}` in {:?}", paths(design)));
+    design
+        .parameter(scope, name)
+        .unwrap_or_else(|| panic!("no parameter `{name}` in `{path}`"))
+        .value
+        .format_decimal()
+}
+
+#[test]
+fn a_parameter_takes_its_default_its_override_or_a_defparam() {
+    let design = design(concat!(
+        "module inner #(parameter A = 1, localparam C = A * 2, parameter integer D = 5);\n",
+        "  localparam L = C + A;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter K = 3;\n",
+        "  inner u0();\n",
+        "  inner #(K) u1();\n",
+        "  inner #(.A(2), .D(300)) u2();\n",
+        "  defparam u0.A = 7;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(decimal(&design, "top.u0", "A"), "7");
+    assert_eq!(decimal(&design, "top.u0", "C"), "14");
+    assert_eq!(decimal(&design, "top.u0", "L"), "21");
+    assert_eq!(decimal(&design, "top.u1", "A"), "3");
+    assert_eq!(decimal(&design, "top.u1", "D"), "5");
+    assert_eq!(decimal(&design, "top.u2", "A"), "2");
+    assert_eq!(decimal(&design, "top.u2", "C"), "4");
+    assert_eq!(decimal(&design, "top.u2", "D"), "300");
+    assert_eq!(decimal(&design, "top", "K"), "3");
+    let origins: Vec<Origin> = design
+        .scopes()
+        .flat_map(|scope| design.scopes[scope].params.iter().map(|param| param.origin))
+        .collect();
+    assert_eq!(
+        origins
+            .iter()
+            .filter(|origin| **origin == Origin::Defparam)
+            .count(),
+        1
+    );
+    assert_eq!(
+        origins
+            .iter()
+            .filter(|origin| **origin == Origin::Positional)
+            .count(),
+        1
+    );
+    assert_eq!(
+        origins
+            .iter()
+            .filter(|origin| **origin == Origin::Named)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_parameter_is_evaluated_with_the_width_and_sign_of_its_declaration() {
+    let design = design(concat!(
+        "module top;\n",
+        "  parameter [7:0] T = 300;\n",
+        "  parameter signed [3:0] S = -2;\n",
+        "  parameter U = S >>> 1;\n",
+        "  parameter [15:0] X = 8'shFF;\n",
+        "  parameter integer I = 2.5 * 2;\n",
+        "  parameter real R = 7 / 2;\n",
+        "  parameter Q = 7.0 / 2;\n",
+        "  parameter M = -7 / 2;\n",
+        "  parameter N = -7 % 2;\n",
+        "  parameter O = 8'd255 + 1;\n",
+        "  parameter P = 8'sd255 > 0;\n",
+        "  parameter W = 8'd255 > 0;\n",
+        "  parameter Y = {4'hA, 4'b1010};\n",
+        "  parameter Z = {2{4'hA}};\n",
+        "  parameter AA = $clog2(8) + $clog2(7) + $clog2(1);\n",
+        "  parameter AB = $bits(8'd3);\n",
+        "  parameter AC = ~|8'h00;\n",
+        "  parameter AD = ^4'b1010;\n",
+        "  parameter AE = 1 << 40;\n",
+        "  parameter AF = 64'd1 << 40;\n",
+        "  parameter AG = 4'sd15;\n",
+        "  parameter AH = T[3:1];\n",
+        "  parameter AI = 2 ** 10;\n",
+        "  parameter AJ = 2 ** -1;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, value) in [
+        ("T", "44"),
+        ("S", "-2"),
+        ("U", "-1"),
+        ("X", "65535"),
+        ("I", "5"),
+        ("M", "-3"),
+        ("N", "-1"),
+        ("O", "256"),
+        ("P", "0"),
+        ("W", "1"),
+        ("Y", "170"),
+        ("Z", "170"),
+        ("AA", "6"),
+        ("AB", "8"),
+        ("AC", "1"),
+        ("AD", "0"),
+        ("AE", "0"),
+        ("AF", "1099511627776"),
+        ("AG", "-1"),
+        ("AH", "6"),
+        ("AI", "1024"),
+        ("AJ", "0"),
+    ] {
+        assert_eq!(decimal(&design, "top", name), value, "{name}");
+    }
+    let scope = design.find("top").unwrap();
+    assert_eq!(
+        design.parameter(scope, "R").unwrap().value,
+        Value::Real(3.0)
+    );
+    assert_eq!(
+        design.parameter(scope, "Q").unwrap().value,
+        Value::Real(3.5)
+    );
+    let width = |name: &str| match &design.parameter(scope, name).unwrap().value {
+        Value::Int(bits, _) => bits.width(),
+        other => panic!("{name}: {other:?}"),
+    };
+    assert_eq!(width("T"), 8);
+    assert_eq!(width("Y"), 8);
+    assert_eq!(width("AA"), 32);
+    let sign = |name: &str| match &design.parameter(scope, name).unwrap().value {
+        Value::Int(bits, iapyx_value::Sign::Signed) => (bits.width(), true),
+        Value::Int(bits, _) => (bits.width(), false),
+        other => panic!("{name}: {other:?}"),
+    };
+    assert_eq!(sign("S"), (4, true));
+    assert_eq!(sign("AG"), (4, true));
+    assert_eq!(sign("M"), (32, true));
+    assert_eq!(sign("X"), (16, false));
+}
+
+#[test]
+fn an_unknown_bit_propagates_through_a_constant_expression() {
+    let design = design(concat!(
+        "module top;\n",
+        "  parameter A = 8'hx + 1;\n",
+        "  parameter B = 1'b1 ? 4'h5 : 4'hx;\n",
+        "  parameter C = 1'bx ? 4'h5 : 4'hA;\n",
+        "  parameter D = 8'hzz;\n",
+        "  parameter E = 7 / 0;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for name in ["A", "C", "D", "E"] {
+        assert_eq!(
+            decimal(&design, "top", name),
+            if name == "D" { "z" } else { "x" },
+            "{name}"
+        );
+    }
+    assert_eq!(decimal(&design, "top", "B"), "5");
+}
+
+#[test]
+fn generate_blocks_are_named_as_the_references_name_them() {
+    let design = design(concat!(
+        "module top;\n",
+        "  parameter A = 0;\n",
+        "  if (A) begin : nm_a initial $display(\"a %m\"); end else begin initial $display(\"b %m\"); end\n",
+        "  if (!A) begin : nm_c initial $display(\"c %m\"); end else begin initial $display(\"d %m\"); end\n",
+        "  if (!A) begin if (!A) begin initial $display(\"e %m\"); end end\n",
+        "  if (!A) begin if (A) begin : inner_n initial $display(\"f %m\"); end else begin initial $display(\"g %m\"); end end\n",
+        "  case (A) 0: begin : cz initial $display(\"h %m\"); end 1: begin initial $display(\"i %m\"); end default: begin initial $display(\"j %m\"); end endcase\n",
+        "  if (!A) begin initial $display(\"k %m\"); if (A) begin : deep initial $display(\"l %m\"); end else begin initial $display(\"m %m\"); end end\n",
+        "  if (!A) initial $display(\"n %m\");\n",
+        "  initial $display(\"top %m\");\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(
+        design.probe_lines().unwrap(),
+        [
+            "top top",
+            "b top.genblk1",
+            "c top.nm_c",
+            "e top.genblk3.genblk1",
+            "g top.genblk4.genblk1",
+            "h top.cz",
+            "k top.genblk6",
+            "m top.genblk6.genblk1",
+            "n top.genblk7",
+        ]
+    );
+}
+
+#[test]
+fn an_unknown_condition_takes_the_else_branch_and_an_unknown_arm_matches_by_case_equality() {
+    let design = design(concat!(
+        "module top;\n",
+        "  parameter [1:0] A = 2'b1x;\n",
+        "  if (A == 2'b10) begin initial $display(\"then %m\"); end else begin initial $display(\"else %m\"); end\n",
+        "  if (A) begin initial $display(\"truth %m\"); end\n",
+        "  case (A) 2'b1x: begin : arm initial $display(\"case_x %m\"); end default: begin initial $display(\"default %m\"); end endcase\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    // A vector with a one bit is true whatever its other bits are (IEEE 1364-2005 §5.1.1).
+    assert_eq!(
+        design.probe_lines().unwrap(),
+        ["else top.genblk1", "truth top.genblk2", "case_x top.arm"]
+    );
+}
+
+#[test]
+fn instance_arrays_and_loop_iterations_are_scopes_named_with_their_index() {
+    let design = design(concat!(
+        "module leaf; initial $display(\"%m\"); endmodule\n",
+        "module top;\n",
+        "  parameter N = 2;\n",
+        "  localparam M = N * 2;\n",
+        "  leaf arr[2:0]();\n",
+        "  leaf up[0:1]();\n",
+        "  genvar i;\n",
+        "  for (i = 0; i < N; i = i + 1) begin\n",
+        "    leaf u_a();\n",
+        "    for (genvar j = 0; j < i; j = j + 1) begin : inner_loop\n",
+        "      localparam K = i * 10 + j;\n",
+        "      leaf u_b();\n",
+        "    end\n",
+        "  end\n",
+        "  for (genvar k = 0; k < M; k = k + 1) begin : arrayed\n",
+        "    leaf u_c();\n",
+        "  end\n",
+        "  and g(out, a, b);\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(
+        paths(&design),
+        [
+            "top",
+            "top.arr[0]",
+            "top.arr[1]",
+            "top.arr[2]",
+            "top.up[0]",
+            "top.up[1]",
+            "top.genblk1[0]",
+            "top.genblk1[0].u_a",
+            "top.genblk1[1]",
+            "top.genblk1[1].u_a",
+            "top.genblk1[1].inner_loop[0]",
+            "top.genblk1[1].inner_loop[0].u_b",
+            "top.arrayed[0]",
+            "top.arrayed[0].u_c",
+            "top.arrayed[1]",
+            "top.arrayed[1].u_c",
+            "top.arrayed[2]",
+            "top.arrayed[2].u_c",
+            "top.arrayed[3]",
+            "top.arrayed[3].u_c",
+            "top.g",
+        ]
+    );
+    assert_eq!(
+        design
+            .find("top.genblk1[1].inner_loop[0]")
+            .map(|scope| design.path(scope))
+            .as_deref(),
+        Some("top.genblk1[1].inner_loop[0]")
+    );
+    assert_eq!(design.find("top.genblk1[0].inner_loop[0]"), None);
+    let block = design.find("top.genblk1[1].inner_loop[0]").unwrap();
+    assert_eq!(decimal(&design, "top.genblk1[1].inner_loop[0]", "K"), "10");
+    assert!(matches!(
+        design.scopes[block].kind,
+        ScopeKind::Generate { named: true, .. }
+    ));
+    assert!(matches!(
+        design.scopes[design.find("top.genblk1[0]").unwrap()].kind,
+        ScopeKind::Generate { named: false, .. }
+    ));
+    assert!(matches!(
+        design.scopes[design.find("top.g").unwrap()].kind,
+        ScopeKind::Gate { .. }
+    ));
+}
+
+#[test]
+fn a_parameter_declared_in_a_generate_block_is_seen_only_below_it() {
+    let design = design(concat!(
+        "module top;\n",
+        "  if (1) begin : blk\n",
+        "    localparam K = 3;\n",
+        "    parameter Q = K + 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(decimal(&design, "top.blk", "Q"), "4");
+    assert_eq!(design.parameter(design.find("top").unwrap(), "K"), None);
+}
+
+#[test]
+fn a_defparam_finds_its_target_through_the_hierarchy() {
+    let design = design(concat!(
+        "module inner #(parameter A = 1, parameter B = A + 1);\n",
+        "  localparam C = A * 10;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter P = 5;\n",
+        "  for (genvar i = 0; i < 2; i = i + 1) begin : blk\n",
+        "    inner u();\n",
+        "  end\n",
+        "  defparam blk[1].u.A = P;\n",
+        "  defparam top.blk[0].u.B = 100;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(decimal(&design, "top.blk[1].u", "A"), "5");
+    assert_eq!(decimal(&design, "top.blk[1].u", "B"), "6");
+    assert_eq!(decimal(&design, "top.blk[1].u", "C"), "50");
+    assert_eq!(decimal(&design, "top.blk[0].u", "B"), "100");
+    assert_eq!(decimal(&design, "top.blk[0].u", "A"), "1");
+}
+
+#[test]
+fn every_bad_elaboration_is_reported_with_its_file_line_and_column() {
+    let source = concat!(
+        "module inner #(parameter A, localparam C = 1);\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter X = Y;\n",
+        "  parameter P = Q, Q = P;\n",
+        "  inner #(8) u0();\n",
+        "  inner #(.C(2)) u1();\n",
+        "  inner #(1, 2, 3) u2();\n",
+        "  inner #(.Z(1)) u3();\n",
+        "  missing u4();\n",
+        "  defparam u0.C = 3;\n",
+        "  defparam u0.nope = 3;\n",
+        "  defparam ghost.A = 3;\n",
+        "  parameter type T = int;\n",
+        "  parameter H = top.X;\n",
+        "  parameter F = func(1);\n",
+        "endmodule\n",
+    );
+    let files = vec![SourceFile::new("top.sv", parse_systemverilog(source))];
+    let design = elaborate(files, None);
+    let rendered = design.render_diagnostics();
+    for (line, column, message) in [
+        (4, 17, "`Y` does not name a parameter"),
+        (5, 24, "`P` is used in its own definition"),
+        (
+            7,
+            11,
+            "`C` is a localparam of `inner` and cannot be overridden",
+        ),
+        (7, 18, "parameter `A` has no value: `u1` gives no override"),
+        (
+            8,
+            14,
+            "too many parameter overrides: `inner` takes at most 1",
+        ),
+        (9, 11, "no parameter named `Z` in `inner`"),
+        (9, 18, "parameter `A` has no value: `u3` gives no override"),
+        (10, 3, "no module named `missing`"),
+        (
+            11,
+            12,
+            "`C` is a localparam of `inner` and cannot be overridden by a defparam",
+        ),
+        (12, 12, "no parameter named `nope` in `inner`"),
+        (13, 12, "no instance named `ghost.A`"),
+        (14, 18, "not supported yet: a type parameter"),
+        (
+            15,
+            17,
+            "not supported yet in a constant expression: a hierarchical or scoped name",
+        ),
+        (
+            16,
+            17,
+            "not supported yet in a constant expression: a call to the function `func`",
+        ),
+    ] {
+        let expected = format!("top.sv:{line}:{column}: error: {message}");
+        assert!(
+            rendered
+                .lines()
+                .any(|rendered| rendered.starts_with(&expected)),
+            "missing `{expected}` in:\n{rendered}"
+        );
+    }
+    assert_eq!(rendered.lines().count(), 15, "{rendered}");
+}
+
+#[test]
+fn a_recursive_instantiation_and_an_endless_loop_are_reported_not_followed() {
+    let recursive = design(concat!("module top;\n", "  top self();\n", "endmodule\n",));
+    let rendered = recursive.render_diagnostics();
+    assert_eq!(rendered.lines().count(), 1, "{rendered}");
+    assert!(
+        rendered
+            .contains("top.sv:2:7: error: `self` instantiates a module more than 200 levels deep"),
+        "{rendered}"
+    );
+    let design = design(concat!(
+        "module top;\n",
+        "  for (genvar i = 0; i != 1; i = i + 2) begin : loop\n",
+        "    wire w;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let rendered = design.render_diagnostics();
+    assert!(
+        rendered.contains(
+            "top.sv:2:3: error: the loop generate construct takes more than 100000 iterations"
+        ),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn a_design_read_as_verilog_2005_elaborates_the_same_hierarchy() {
+    let source = concat!(
+        "module leaf; initial $display(\"%m\"); endmodule\n",
+        "module top;\n",
+        "  parameter W = 2;\n",
+        "  wire [W-1:0] a, b, c;\n",
+        "  and g0(c[0], a[0], b[0]);\n",
+        "  and g1[1:0](c, a, b);\n",
+        "  generate\n",
+        "    if (W == 2) begin : two leaf u(); end\n",
+        "    else begin : other leaf v(); end\n",
+        "  endgenerate\n",
+        "  initial $display(\"%m\");\n",
+        "endmodule\n",
+    );
+    let files = vec![SourceFile::new(
+        "top.v",
+        Language::Verilog2005.parse(source),
+    )];
+    let design = elaborate(files, Some("top"));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(
+        paths(&design),
+        [
+            "top",
+            "top.g0",
+            "top.g1[0]",
+            "top.g1[1]",
+            "top.two",
+            "top.two.u"
+        ]
+    );
+    assert_eq!(design.probe_lines().unwrap(), ["top", "top.two.u"]);
+}
+
+#[test]
+fn every_module_nobody_instantiates_is_a_root_and_a_named_top_is_the_only_one() {
+    let source = concat!(
+        "module leaf; endmodule\n",
+        "module mid; leaf u(); endmodule\n",
+        "module unused; leaf u(); endmodule\n",
+    );
+    let files = vec![SourceFile::new("top.sv", parse_systemverilog(source))];
+    let design = elaborate(files, None);
+    assert_eq!(
+        design
+            .roots
+            .iter()
+            .map(|root| design.path(*root))
+            .collect::<Vec<_>>(),
+        ["mid", "unused"]
+    );
+    let files = vec![SourceFile::new("top.sv", parse_systemverilog(source))];
+    let design = elaborate(files, Some("mid"));
+    assert_eq!(
+        design
+            .roots
+            .iter()
+            .map(|root| design.path(*root))
+            .collect::<Vec<_>>(),
+        ["mid"]
+    );
+    let files = vec![SourceFile::new("top.sv", parse_systemverilog(source))];
+    let design = elaborate(files, Some("nowhere"));
+    assert_eq!(
+        design.render_diagnostics().trim(),
+        "top.sv:1:1: error: no module named `nowhere` to elaborate"
+    );
+}
