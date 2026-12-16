@@ -152,6 +152,7 @@ name = "iapyx"
 version = "0.0.0"
 dependencies = [
  "iapyx-syntax",
+ "iapyx-value",
  "toml_edit",
 ]
 

@@ -2,8 +2,9 @@
 
 **Status: nothing simulates yet.** The workspace holds the kernel's value
 layer, the preprocessor and the lexer and parser for Verilog-2005 and
-SystemVerilog, and the `iapyx` crate holds the first stage of
-elaboration, name resolution. This document is the map the engine is
+SystemVerilog. The `iapyx` crate resolves names and elaborates the
+hierarchy of instances with its parameters and generate blocks.
+This document is the map the engine is
 built into: the crates, the path data takes from source text to results, and
 the rules that keep the map true to the repository as code lands.
 
@@ -20,7 +21,7 @@ workspace member as `Cargo.toml` names it.
 
 | Crate | Stage | Status | What it does |
 |---|---|---|---|
-| `iapyx` | driver | built | The published crate. It holds name resolution over the syntax tree, the first stage of elaboration ([`names`](../iapyx/src/names/mod.rs), tracked by language section in [name-resolution-coverage.md](name-resolution-coverage.md)). A stage that has no crate of its own yet starts here. |
+| `iapyx` | driver | built | The published crate. It holds [name resolution](../iapyx/src/names/mod.rs) over the syntax tree and elaborates the instance hierarchy. Coverage is tracked by language section for [name resolution](name-resolution-coverage.md) and [elaboration](elaboration-coverage.md). A stage that has no crate of its own yet starts here. |
 | `tools/preproc-fuzz` | tool | built | The fuzz target of `iapyx-preproc`: random directive soup preprocessed for a bounded time in CI, with the source map checked on every input. It takes no part in a run. |
 | `tools/result-compare` | tool | built | Compares two simulation runs: value change dumps signal by signal at each time with four-state values, `$display` output as text under a normalisation list, and exit status and `$finish` time ([README](../tools/result-compare/README.md), [rules](comparison.md)). It takes no part in a run. |
 | `tools/timing-census` | tool | built | Counts the gate-level timing and SDF constructs in pinned cell libraries; the census behind [`gate-level.md`](gate-level.md). It takes no part in a run. |
@@ -84,7 +85,9 @@ piece of behaviour implements is cited where it is implemented. By stage:
   [grammar-coverage.md](grammar-coverage.md) lists as read, and cites
   them in the code.
 - Elaboration and compilation: hierarchy, parameters and generate
-  constructs, assignments, gate and switch types, specify blocks.
+  constructs, each tracked by section in
+  [elaboration-coverage.md](elaboration-coverage.md), then assignments, gate
+  and switch types and specify blocks.
 - Annotation: IEEE 1497, Standard Delay Format.
 - Simulation: the scheduling semantics (IEEE 1800, clause 4), four-state
   logic and strengths.

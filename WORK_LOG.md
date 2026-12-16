@@ -12,6 +12,8 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-16
 
+- **PR #187**: fix(syntax): report once the token a function or task body stopped at
+- **Issue #184** (closed): A function or task body reports a token twice when a statement stopped at the token it reported
 - **PR #185**: fix(syntax): report once the token a statement or case arm stopped at
 - **PR #183**: feat(syntax): read checkers with their ports and items
 - **PR #177**: fix(syntax): report once the token a verification item stopped at

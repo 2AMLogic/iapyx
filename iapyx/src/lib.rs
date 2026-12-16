@@ -1,8 +1,10 @@
 //! iapyx: a from-scratch Verilog and SystemVerilog simulator.
 //!
-//! This release holds the crate name, the plan and the first stage of
-//! elaboration: [`names`], name resolution over the syntax tree of
-//! `iapyx-syntax`. See <https://github.com/2AMLogic/iapyx> for the plan
-//! and status.
+//! [`names`] resolves scopes, packages, hierarchical names and interfaces
+//! over the syntax tree. [`elab`] elaborates the instance hierarchy,
+//! evaluates parameters and localparams per instance, selects generate
+//! scopes and applies `defparam` overrides.
+//! See <https://github.com/2AMLogic/iapyx> for the plan and status.
 
+pub mod elab;
 pub mod names;
