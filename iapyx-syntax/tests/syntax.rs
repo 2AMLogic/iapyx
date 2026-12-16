@@ -1121,6 +1121,206 @@ fn an_item_that_starts_at_a_reported_token_keeps_its_own_diagnostics() {
     assert_eq!(parse.syntax().text(), source);
 }
 
+/// A row of the table of a partly read item of the verification half:
+/// the source with white space before the offending token and the same
+/// source without it, the diagnostic the token receives, the construct
+/// the recovery still closes and the token that closes it, and the tokens
+/// reported, the offending one first.
+struct PartlyReadItem {
+    spaced: &'static str,
+    tight: &'static str,
+    message: &'static str,
+    construct: SyntaxKind,
+    closer: SyntaxKind,
+    reported: &'static [&'static str],
+}
+
+#[test]
+fn a_verification_item_stopped_at_the_token_it_reported_is_reported_once_there() {
+    // An item of a loop of the verification half may read symbols before
+    // a token it cannot read, report that token and leave it in place.
+    // The loop offers the token once more, and nothing reports it again.
+    // Each row is a loop of `verification.rs` that can do so, and the pair
+    // of a row differs only in the white space before the offending
+    // token. The tokens the recovery reports after the offending one are
+    // each at a token of their own. A loop that stops at the offending
+    // token leaves its closer to the recovery around it, so the construct
+    // checked is the one the recovery still closes, the loop's own or the
+    // one around it.
+    let cases: [PartlyReadItem; 11] = [
+        PartlyReadItem {
+            spaced: "class C;\n  int x = 1 module\nendclass\n",
+            tight: "class C;\n  int x = 1module\nendclass\n",
+            message: "expected `;`, found `module`",
+            construct: CLASS_DECL,
+            closer: KW_endclass,
+            reported: &["module"],
+        },
+        PartlyReadItem {
+            spaced: "class C;\n  rand int x;\n  constraint c { x == 1 ) }\nendclass\n",
+            tight: "class C;\n  rand int x;\n  constraint c { x == 1) }\nendclass\n",
+            message: "expected `;`, found `)`",
+            construct: CLASS_DECL,
+            closer: KW_endclass,
+            reported: &[")"],
+        },
+        PartlyReadItem {
+            spaced: "class C;\n  rand int x;\n  constraint c { x -> { x == 1 ) } }\nendclass\n",
+            tight: "class C;\n  rand int x;\n  constraint c { x -> { x == 1) } }\nendclass\n",
+            message: "expected `;`, found `)`",
+            construct: CLASS_DECL,
+            closer: KW_endclass,
+            reported: &[")"],
+        },
+        PartlyReadItem {
+            spaced: "module m;\n  int x;\n  initial randcase 1 : x = 1 ] endcase\nendmodule\n",
+            tight: "module m;\n  int x;\n  initial randcase 1 : x = 1] endcase\nendmodule\n",
+            message: "expected `;`, found `]`",
+            construct: RANDCASE_STMT,
+            closer: KW_endcase,
+            reported: &["]"],
+        },
+        PartlyReadItem {
+            spaced: "module m;\n  int x;\n  initial randsequence a : b ] endsequence\nendmodule\n",
+            tight: "module m;\n  int x;\n  initial randsequence a : b] endsequence\nendmodule\n",
+            message: "expected an expression, found `]`",
+            construct: RANDSEQUENCE_STMT,
+            closer: KW_endsequence,
+            reported: &["]"],
+        },
+        PartlyReadItem {
+            spaced:
+                "module m;\n  int x;\n  initial randsequence a : { x = (1) else } ; endsequence\nendmodule\n",
+            tight:
+                "module m;\n  int x;\n  initial randsequence a : { x = (1)else } ; endsequence\nendmodule\n",
+            message: "expected `;`, found `else`",
+            construct: PRODUCTION_ITEM,
+            closer: RBRACE,
+            reported: &["else"],
+        },
+        PartlyReadItem {
+            spaced:
+                "module m;\n  int x;\n  initial randsequence a : case (x) 1 : b := ] endcase ; endsequence\nendmodule\n",
+            tight:
+                "module m;\n  int x;\n  initial randsequence a : case (x) 1 : b :=] endcase ; endsequence\nendmodule\n",
+            message: "expected an expression, found `]`",
+            construct: RANDSEQUENCE_STMT,
+            closer: KW_endsequence,
+            reported: &["]", "endcase", "; endsequence"],
+        },
+        PartlyReadItem {
+            spaced:
+                "module m;\n  logic x, y;\n  property p;\n    case (x) 1 : x |-> y ##1 ] endcase\n  endproperty\nendmodule\n",
+            tight:
+                "module m;\n  logic x, y;\n  property p;\n    case (x) 1 : x |-> y ##1] endcase\n  endproperty\nendmodule\n",
+            message: "expected an expression, found `]`",
+            construct: MODULE_DECL,
+            closer: KW_endmodule,
+            reported: &["]", "endproperty"],
+        },
+        PartlyReadItem {
+            spaced:
+                "module m;\n  int x;\n  initial clocking cb ;\n    x = (1) else\n  endclocking\nendmodule\n",
+            tight:
+                "module m;\n  int x;\n  initial clocking cb ;\n    x = (1)else\n  endclocking\nendmodule\n",
+            message: "expected `;`, found `else`",
+            construct: CLOCKING_BLOCK,
+            closer: KW_endclocking,
+            reported: &["else"],
+        },
+        PartlyReadItem {
+            spaced: "module m;\n  int x;\n  covergroup cg;\n    option.member = 1 ]\n  endgroup\nendmodule\n",
+            tight: "module m;\n  int x;\n  covergroup cg;\n    option.member = 1]\n  endgroup\nendmodule\n",
+            message: "expected `;`, found `]`",
+            construct: COVERGROUP_DECL,
+            closer: KW_endgroup,
+            reported: &["]"],
+        },
+        PartlyReadItem {
+            spaced:
+                "module m;\n  int x;\n  covergroup cg;\n    cp: coverpoint x { bins tl[] = (1 => 2), 5; }\n  endgroup\nendmodule\n",
+            tight:
+                "module m;\n  int x;\n  covergroup cg;\n    cp: coverpoint x { bins tl[] = (1 => 2),5; }\n  endgroup\nendmodule\n",
+            message: "expected `;`, found `,`",
+            construct: COVERPOINT_DECL,
+            closer: RBRACE,
+            reported: &[","],
+        },
+    ];
+    for case in cases {
+        for source in [case.spaced, case.tight] {
+            let parse = iapyx_syntax::parse_systemverilog(source);
+            let rendered = parse.render("t.sv");
+            let expected: Vec<_> = case
+                .reported
+                .iter()
+                .map(|needle| position(source, needle))
+                .collect();
+            assert_eq!(
+                reported_positions(&parse, source),
+                expected,
+                "{source}\n{rendered}"
+            );
+            assert_eq!(parse.diagnostics()[0].message, case.message, "{source}");
+            // The keyword that closes the construct still closes it.
+            let node = parse.syntax().descendant(case.construct).unwrap();
+            assert!(
+                closes_with(&node, case.closer),
+                "{source}\n{}",
+                dump(&parse.syntax())
+            );
+            assert_eq!(parse.syntax().text(), source);
+        }
+    }
+    // The items after the offending token are read whole, and the group
+    // still closes.
+    let source = "module m;\n  int x, y;\n  covergroup cg;\n    cp: coverpoint x { bins tl[] = (1 => 2), 5; }\n    cp2: coverpoint y;\n  endgroup\nendmodule\n";
+    let parse = iapyx_syntax::parse_systemverilog(source);
+    assert_eq!(
+        reported_positions(&parse, source),
+        [position(source, ", 5;")],
+        "{}",
+        parse.render("t.sv")
+    );
+    let points: Vec<_> = parse
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == COVERPOINT_DECL)
+        .map(|node| node.text().to_string())
+        .collect();
+    assert_eq!(
+        points,
+        [
+            "cp: coverpoint x { bins tl[] = (1 => 2), 5; }",
+            "cp2: coverpoint y;"
+        ],
+        "{}",
+        dump(&parse.syntax())
+    );
+    // The offending token may start the next item, which is read whole
+    // and keeps the diagnostics of its own.
+    let source = "class C;\n  int x = 1 rand int y\nendclass\n";
+    let parse = iapyx_syntax::parse_systemverilog(source);
+    assert_eq!(
+        reported_positions(&parse, source),
+        [position(source, "rand"), position(source, "endclass")],
+        "{}",
+        parse.render("t.sv")
+    );
+    let properties: Vec<_> = parse
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == VAR_DECL)
+        .map(|node| node.text().to_string())
+        .collect();
+    assert_eq!(
+        properties,
+        ["int x = 1", "rand int y"],
+        "{}",
+        dump(&parse.syntax())
+    );
+}
+
 #[test]
 fn a_stuck_item_is_reported_once_with_or_without_white_space_before_it() {
     // Each pair differs only in the white space before the offending

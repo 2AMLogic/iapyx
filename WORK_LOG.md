@@ -12,6 +12,16 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-16
 
+- **PR #155**: feat(syntax): read the verification half of IEEE 1800
+- **PR #172**: fix: strip markdown emphasis before the pin-drift check matches
+- **PR #170**: docs: add --all-features to the documented cargo-deny command
+- **PR #163**: fix(syntax): report a stray token skipped after a good statement
+- **PR #165**: chore: admit Apache-2.0 WITH LLVM-exception for Cranelift
+- **Issue #16** (closed): [Epic #12] SystemVerilog grammar: classes, assertions, constraints, coverage and the testbench constructs
+- **Issue #171** (closed): The pin-drift check misses an unpinned run whose version carries markdown emphasis
+- **Issue #166** (closed): Licence gate: the documented local cargo-deny command omits the --all-features CI uses
+- **Issue #160** (closed): A token no statement reads is skipped without a diagnostic after a good statement of a block
+- **Issue #53** (closed): Admit Apache-2.0 WITH LLVM-exception, or rule it out, for the Cranelift JIT dependency
 - **PR #161**: fix(syntax): report a token skipped after a good item of a body
 - **PR #162**: fix(syntax): report once the token a partly read item stopped at
 - **PR #159**: fix(syntax): stop item recovery at endtable and endconfig

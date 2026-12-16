@@ -336,14 +336,15 @@ impl<'s> Parser<'s> {
             .is_ok()
     }
 
-    /// Starts an item of a loop that recovers with `recover_stuck`. The
-    /// item before may have stopped at the token now offered after
+    /// Starts an item of a loop over items or statements. The item
+    /// before may have stopped at the token now offered after
     /// reporting it, having read symbols before it, as an entry that
     /// lacks its `;` does. The loop cannot tell whether the item reads
     /// the token, so it offers the token once more, and no diagnostic
     /// names it again: the item reads it as the start of the next item,
-    /// or leaves it for `recover_stuck`. What the item reports at the
-    /// tokens after this one is recorded as usual.
+    /// or leaves it to the loop's recovery, `recover_stuck` or its
+    /// like. What the item reports at the tokens after this one is
+    /// recorded as usual.
     fn begin_item(&mut self) {
         self.reset_suppress();
         self.offered_again = (self.reported_at == Some(self.raw())).then_some(self.raw());
@@ -509,18 +510,22 @@ impl<'s> Parser<'s> {
 
     /// Skips to the next statement boundary inside an `ERROR` node, eating
     /// a `;` that ends the bad statement. The first token skipped is
-    /// reported, unless the construct before it was reported already or the
-    /// lexer reported the token: a statement that reads nothing of the
-    /// token does not report it, so after a good statement the token would
-    /// otherwise be skipped in silence. The report does not set `suppress`,
-    /// so an independently missing closer after the skipped tokens is still
-    /// reported.
+    /// reported, unless the construct before it was reported already, the
+    /// lexer reported the token, or a loop offered the token again after
+    /// the item before reported it (see `begin_item`): a statement that
+    /// reads nothing of the token does not report it, so after a good
+    /// statement the token would otherwise be skipped in silence. The
+    /// report does not set `suppress`, so an independently missing closer
+    /// after the skipped tokens is still reported.
     fn recover_stmts(&mut self) {
         if self.at_stmt_boundary() {
             return;
         }
         let range = self.range();
-        if !self.suppress && !self.lexer_reported(range.start) {
+        if !self.suppress
+            && self.offered_again != Some(self.raw())
+            && !self.lexer_reported(range.start)
+        {
             let message = format!("expected a statement, found {}", self.found());
             self.diagnostics.push(Diagnostic::error(range, message));
         }

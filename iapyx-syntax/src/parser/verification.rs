@@ -97,7 +97,7 @@ impl<'s> Parser<'s> {
         self.expect(SEMI);
         while !self.at_any(&[KW_endclass, EOF]) {
             let before = self.raw();
-            self.reset_suppress();
+            self.begin_item();
             let item = self.start(CLASS_ITEM);
             self.attributes();
             self.class_item();
@@ -293,7 +293,7 @@ impl<'s> Parser<'s> {
         self.expect(LBRACE);
         while !self.at_any(&[RBRACE, EOF]) {
             let before = self.raw();
-            self.reset_suppress();
+            self.begin_item();
             self.constraint_item();
             if self.raw() == before {
                 break;
@@ -384,7 +384,7 @@ impl<'s> Parser<'s> {
             self.bump();
             while !self.at_any(&[RBRACE, EOF]) {
                 let before = self.raw();
-                self.reset_suppress();
+                self.begin_item();
                 self.constraint_item();
                 if self.raw() == before {
                     break;
@@ -491,7 +491,7 @@ impl<'s> Parser<'s> {
         self.bump();
         while !self.at_any(&[KW_endcase, EOF]) && !self.at_end_of_description() {
             let before = self.raw();
-            self.reset_suppress();
+            self.begin_item();
             if self.at(KW_default) {
                 let default = self.start(CASE_DEFAULT);
                 self.bump();
@@ -532,7 +532,7 @@ impl<'s> Parser<'s> {
         self.production += 1;
         while !self.at_any(&[KW_endsequence, EOF]) {
             let before = self.raw();
-            self.reset_suppress();
+            self.begin_item();
             self.production_decl();
             if self.raw() == before {
                 let error = self.start(ERROR);
@@ -586,7 +586,7 @@ impl<'s> Parser<'s> {
             self.bump();
             while !self.at_any(&[RBRACE, EOF]) {
                 let before = self.raw();
-                self.reset_suppress();
+                self.begin_item();
                 self.statement();
                 self.recover_stmts();
                 if self.raw() == before {
@@ -746,7 +746,7 @@ impl<'s> Parser<'s> {
         self.paren_expr();
         while !self.at_any(&[KW_endcase, EOF]) && !self.at(SEMI) {
             let before = self.raw();
-            self.reset_suppress();
+            self.begin_item();
             if self.at(KW_default) {
                 let default = self.start(CASE_DEFAULT);
                 self.bump();
@@ -1526,7 +1526,7 @@ impl<'s> Parser<'s> {
         self.paren_expression_or_dist();
         while !self.at_any(&[KW_endcase, EOF]) && !self.at_end_of_description() {
             let before = self.raw();
-            self.reset_suppress();
+            self.begin_item();
             if self.at(KW_default) {
                 let default = self.start(CASE_DEFAULT);
                 self.bump();
@@ -1828,6 +1828,7 @@ impl<'s> Parser<'s> {
         self.expect(SEMI);
         while !self.at_any(&[KW_endclocking, EOF]) && !self.at_end_of_description() {
             let before = self.raw();
+            self.begin_item();
             self.statement();
             self.recover_stmts();
             if self.raw() == before {
@@ -2097,7 +2098,7 @@ impl<'s> Parser<'s> {
         self.expect(SEMI);
         while !self.at_any(&[KW_endgroup, EOF]) {
             let before = self.raw();
-            self.reset_suppress();
+            self.begin_item();
             self.covergroup_item();
             if self.raw() == before {
                 break;
@@ -2250,7 +2251,7 @@ impl<'s> Parser<'s> {
         self.expect(LBRACE);
         while !self.at_any(&[RBRACE, EOF]) {
             let before = self.raw();
-            self.reset_suppress();
+            self.begin_item();
             self.covergroup_item();
             if self.raw() == before {
                 break;

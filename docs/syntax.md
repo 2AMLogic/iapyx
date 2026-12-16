@@ -393,6 +393,16 @@ the file still parses.
   For the `#1step` input skew of a
   clocking block, `CLOCKING_SKEW` holds `DELAY_CONTROL` for `#1` and
   the identifier token `step` (§14.4).
+- IEEE 1800-2017 §A.2.10 requires a sequence on the left of `|->`,
+  `|=>`, `#-#` and `#=#`. The parser accepts `a and b |-> b` and
+  `(a ##1 b) |-> b`. It reports `expected a sequence operand, found a property`
+  for `not a |-> b`, `(not a) |-> b` and `strong(a) |-> b`.
+  Verilator 5.054 (`--lint-only --timing -Wno-fatal`) accepts both
+  `not` forms and both sequence antecedents without diagnostics. It
+  accepts `strong(a)` as a complete property and reports a syntax error
+  at `|->` in `strong(a) |-> b`.
+  Icarus Verilog 13.0 (`-g2012 -tnull`) reports a syntax error in the
+  module's property declaration even for the valid control `a |-> b`.
 - Value and type parameters in module and class headers may omit their
   defaults, as in `#(int N, type T)`. Body declarations require defaults.
   A comma can continue a list of type parameters, as in `#(type T = int,
