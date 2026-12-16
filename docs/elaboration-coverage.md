@@ -35,7 +35,7 @@ table, or a named test does not exist.
 | 1364-2005 §4.8, §5.1, §5.4, §5.5; 1800 §11.8 | Constant expressions: literals, the arithmetic, bitwise, logical, reduction, shift, comparison, power, conditional, concatenation and replication operators with the width and signedness of the standard's tables, `x` and `z` propagation, real arithmetic and conversions, a select of a parameter, `min:typ:max`, `signed'( ... )` and `unsigned'( ... )`, `$clog2`, `$bits` of a parameter | partial | Calls of constant functions (1364-2005 §12.2.3; 1800 §13.4.1), the constant system functions other than `$clog2` and `$bits` (`$size`, `$high`, `$left` and the rest, 1800 clause 20), a size cast `N'( ... )`, an indexed part select `+:` and `-:`, `inside`, `let` names, assignment patterns, streaming concatenation, tagged unions, a time literal, a string in an operator | `tests/elaboration.rs::a_parameter_is_evaluated_with_the_width_and_sign_of_its_declaration`, `tests/elaboration.rs::an_unknown_bit_propagates_through_a_constant_expression`, `tests/elaboration.rs::every_bad_elaboration_is_reported_with_its_file_line_and_column`, `tests/elaboration_differential.rs::the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters` |
 | 1364-2005 §4.9; 1800 §23.6 | Hierarchical names: a path with indices looked up in the tree, `top.blk[1].u`, the first segment of a `defparam` target searched upward through the enclosing scopes | partial | A hierarchical name inside a constant expression (`parameter Q = u0.P`), `$root`, a scoped name `pkg::name` (1800 §26.3), upward references from a port | `tests/elaboration.rs::instance_arrays_and_loop_iterations_are_scopes_named_with_their_index`, `tests/elaboration.rs::a_defparam_finds_its_target_through_the_hierarchy` |
 | 1364-2005 §13; 1800 clause 25 | `config`, `library`, `liblist`, `use lib.cell` | not started | The whole clause: a configuration is not read, and a module is found by its name alone. | |
-| 1364-2005 clause 14; 1800 clause 31 | `specify` blocks and `specparam` | not started | `specparam` is not evaluated; a specify block is reported at its source location. | `tests/elaboration.rs::defparam_rhs_errors_survive_the_second_pass` |
+| 1364-2005 clause 14; 1800 clause 31 | `specify` blocks and `specparam` | not started | `specparam` is not evaluated; a specify block is reported at its source location. | |
 | 1800 clause 25, clause 17, clause 14 | `bind`, checker instantiation, clocking blocks | not started | Each is a later stage's; a checker item in a generate block is reported. | |
 
 ## Totals
@@ -67,4 +67,5 @@ standard leaves room, Icarus Verilog 13.0.
   program that uses the row.
 - A construct a row lists as not elaborated has a diagnostic with its source
   location, and `every_bad_elaboration_is_reported_with_its_file_line_and_column`
-  asserts one of them.
+  asserts one of them. `defparam_rhs_errors_survive_the_second_pass` also
+  asserts the diagnostic location for a specify block.
