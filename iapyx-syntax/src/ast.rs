@@ -2353,7 +2353,8 @@ node_type!(
 );
 node_type!(
     /// One port of a modport: a direction with its names, an imported or
-    /// exported task or function, or a clocking block's name.
+    /// exported task or function, or the `clocking` keyword and the name of
+    /// a clocking block.
     ModportPort = MODPORT_PORT
 );
 node_type!(
@@ -2569,6 +2570,12 @@ impl ModportPort {
     /// Whether the port exports a task or function to the module.
     pub fn is_export(&self) -> bool {
         has_direct_token(&self.0, KW_export)
+    }
+
+    /// Whether the port is the name of a clocking block the modport uses
+    /// (§A.2.9 `modport_clocking_declaration`).
+    pub fn is_clocking(&self) -> bool {
+        has_direct_token(&self.0, KW_clocking)
     }
 
     /// The names the port declares, when it declares names.
