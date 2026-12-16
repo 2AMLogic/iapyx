@@ -132,16 +132,14 @@ shrinking the set required to parse.
 
 ### IEEE 1800
 
-Run on 2026-12-16 by
-`cargo test -p iapyx-syntax --test conformance systemverilog -- --nocapture`,
-with the suite fetched and both references on `PATH`:
+On 2026-12-16, CI ran
+`cargo test -p iapyx-syntax --test conformance -- --nocapture --test-threads=1`
+with the suite fetched and both references pinned by `tools/oracle/pins.toml`.
+[Conformance run](https://github.com/2AMLogic/iapyx/actions/runs/49746149991/job/153246157397)
 
-- Icarus Verilog 13.0 (stable) (v13_0) with `-g2012`, the version
-  `tools/oracle/pins.toml` pins, and Verilator **5.050** with
-  `--lint-only --timing -Wno-fatal`. The pinned Verilator 5.054 was not
-  built on the host of this run; the `pinned-oracles` CI job runs the
-  same test at the pin, and its numbers are the record when they differ.
-- 940 tests in the covered directories (the twenty `chapter` directories
+- Icarus Verilog 13.0 (stable) (v13_0) ran with `-g2012` and
+  Verilator 5.054 with `--lint-only --timing -Wno-fatal`.
+- 940 tests in the covered directories (the nineteen `chapter` directories
   whose subject the parser reads and ten `generic` directories): 629
   parsed by both references, 210 by Verilator alone, 0 by Icarus Verilog
   alone, 101 by neither. Among those 101 are the tests that declare
