@@ -6,12 +6,13 @@ as one job. Named for the brother of Icarus who kept flying.
 
 **Status: nothing simulates yet.** This repository holds the plan, the
 rules, the kernel's four-state value layer (`iapyx-value`), the preprocessor
-(`iapyx-preproc`) and the first parsing stage, `iapyx-syntax` (the
+(`iapyx-preproc`), the first parsing stage, `iapyx-syntax` (the
 Verilog-2005 lexer and parser with a lossless syntax tree, which also
 reads SystemVerilog, its synthesizable half and its verification half),
-and, in `iapyx`, the typing of expressions and the evaluation of constant
-expressions, the first part of elaboration. No performance claim is
-made until one is measured and committed with its method.
+and the first parts of elaboration in `iapyx`. The crate builds the
+instance hierarchy, resolves parameters, `defparam` and generate
+constructs, types expressions and evaluates constant expressions. No
+performance claim is made until one is measured and committed with its method.
 
 ## Why another simulator
 
@@ -92,10 +93,12 @@ keeps both references' baselines.
 - [`docs/grammar-coverage.md`](docs/grammar-coverage.md): which sections
   of the grammar of IEEE 1800 the parser reads, as done, partial or not
   started.
-- [`docs/typing.md`](docs/typing.md): the type system, the typing of an
-  expression and the evaluation of a constant one, the first part of
-  elaboration; [`docs/typing-coverage.md`](docs/typing-coverage.md) lists
-  which rules are read and where the reference simulators disagree.
+- [`docs/typing.md`](docs/typing.md) covers the type system, expression
+  typing and constant evaluation. [`docs/typing-coverage.md`](docs/typing-coverage.md)
+  lists the rules implemented and where the reference simulators disagree.
+- [`docs/elaboration-coverage.md`](docs/elaboration-coverage.md) tracks
+  elaboration by section of IEEE 1364 and 1800 and documents the instance
+  tree and reference disagreements.
 - [`docs/benchmarks.md`](docs/benchmarks.md): the rules every published
   performance number follows, the three benchmarks and the reference
   baselines, run by [`tools/bench`](tools/bench/README.md).
