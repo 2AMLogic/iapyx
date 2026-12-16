@@ -2361,6 +2361,49 @@ fn an_unevaluable_generate_control_reports_its_location() {
 }
 
 #[test]
+fn a_string_literal_generate_condition_selects_the_arm_its_vector_value_decides() {
+    // A string literal in an expression is an unsigned vector of eight bits
+    // a character, and a generate condition is true when it is nonzero
+    // (IEEE 1800-2017 §5.9, §11.4.7, §27.5).
+    let design = resolve(concat!(
+        "module top; wire w; ",
+        "if (\"abc\") begin : g wire y; end ",
+        "assign w = g.y; endmodule",
+    ));
+    clean(&design);
+    let Target::Symbol(symbol) = target(&design, "g.y") else {
+        panic!("`g.y` does not name a declaration");
+    };
+    let top = body(&design, "top");
+    let block = design
+        .scopes()
+        .iter()
+        .enumerate()
+        .find(|(_, scope)| scope.parent == Some(top) && scope.name.as_deref() == Some("g"))
+        .map(|(id, _)| id)
+        .expect("the generate block `g`");
+    assert_eq!(design.symbol(symbol).scope, block);
+
+    // An empty string is a zero vector, so the else arm is the active one.
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child; wire z; assign z = l.q; endmodule ",
+        "module top; if (\"\") begin : gone leaf l(); child c(); end ",
+        "else begin : live child c(); end endmodule",
+    ));
+    one_error(&design, &["`l` is not declared"]);
+    let sites = &reference(&design, "l.q").sites;
+    assert_eq!(sites.len(), 1);
+    assert_eq!(
+        design
+            .scope(design.instance(sites[0].instance).scope)
+            .name
+            .as_deref(),
+        Some("live")
+    );
+}
+
+#[test]
 fn an_unnamed_generate_block_identifies_the_failing_instance() {
     let design = resolve(concat!(
         "module leaf; wire q; endmodule module child; wire z = l.q; endmodule ",

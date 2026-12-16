@@ -109,6 +109,15 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module child; wire z; assign z = l.q; endmodule\n",
         ),
     ),
+    (
+        "string_generate_condition",
+        concat!(
+            "module top; wire w;\n",
+            "  if (\"abc\") begin : g wire y; end\n",
+            "  assign w = g.y;\n",
+            "endmodule\n",
+        ),
+    ),
 ];
 
 /// Programs both references refuse, and what name resolution says of each.
