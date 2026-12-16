@@ -677,6 +677,47 @@ fn positional_assignment_patterns_of_array_constants() {
     );
 }
 
+#[test]
+fn aggregate_copies_check_declared_types_and_keep_element_order() {
+    let scope = scope_of_sv(
+        "typedef struct { int row[2]; } row_t; \
+         localparam int A[3:2] = '{7, 9}; int B[2] = A; \
+         localparam int M[1][2] = '{A}; localparam row_t R = '{A}; \
+         row_t variable = R; localparam row_t copies[1] = '{R}; \
+         localparam bit signed [31:0] bits[2] = A;",
+    );
+    assert_eq!(typed_sv(&scope, "variable.row[0]"), DataType::int());
+    for (expr, expected) in [
+        ("M[0][0]", 7),
+        ("R.row[1]", 9),
+        ("copies[0].row[1]", 9),
+        ("bits[1]", 9),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+}
+
+#[test]
+fn packed_expressions_in_patterns_and_selections_of_their_elements() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] hi, lo; } pair_t; \
+         localparam pair_t T[2] = '{8'hab, {2{4'b0101}}}; \
+         localparam logic [3:0] L[1] = '{{2{2'b01}}}; pair_t V[2]; int i;",
+    );
+    assert_eq!(
+        typed_sv(&scope, "V[i].lo"),
+        DataType::vector(4, Sign::Unsigned)
+    );
+    for (expr, expected) in [
+        ("T[0].lo", 11),
+        ("T[1].hi", 5),
+        ("T[0].lo[1:0]", 3),
+        ("L[0]", 5),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_u128(), Some(expected), "{expr}");
+    }
+}
+
 /// Each value of an assignment pattern is converted to the type the
 /// declaration gives its element (IEEE 1800-2017 §10.8, §10.9): it is
 /// resized and takes the element's signedness and number of states, and an
@@ -889,6 +930,19 @@ fn a_constant_function_reads_an_element_of_an_array() {
     );
 }
 
+#[test]
+fn inherited_port_types_use_each_declarators_dimensions() {
+    let scope = scope_of_sv(
+        "localparam int A[2] = '{1, 2}; \
+         function automatic int f(input int i, b[2], c); return b[i] + c; endfunction \
+         function automatic int g(input int a[2], b[1], c); return a[c] + b[0]; endfunction \
+         localparam int B[1] = '{5}; int V[2]; int i;",
+    );
+    assert_eq!(eval_sv(&scope, "f(1,A,0)").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "g(A,B,1)").to_i128(), Some(7));
+    assert_eq!(typed_sv(&scope, "f(i,V,i)"), DataType::int());
+}
+
 /// An index outside the declared range of an array constant, or one with
 /// an `x` or a `z`, reads the default value of the element type: `x` in a
 /// four-state type, `0` in a two-state one, 0.0 in a real, the empty
@@ -910,13 +964,31 @@ fn an_index_outside_an_array_constant_reads_the_default_value() {
             "{expression}"
         );
     }
-    for expression in ["L[2]", "U[-1]", "U[1'bx]"] {
+    for expression in [
+        "L[2]",
+        "U[-1]",
+        "U[1'bx]",
+        "U[160'd1 << 140]",
+        "U[-(160'sd1 << 140)]",
+        "U[160'hx000000000000000000000000000000000000001]",
+    ] {
         assert_eq!(
             eval_sv(&scope, expression).to_string(),
             "4'bxxxx",
             "{expression}"
         );
     }
+    assert_eq!(eval_sv(&scope, "U[160'd1]").to_u128(), Some(2));
+    let negative = scope_of_sv("localparam int A[-1:0] = '{5, 6};");
+    assert_eq!(eval_sv(&negative, "A[-160'sd1]").to_i128(), Some(5));
+    assert_eq!(
+        eval_sv(
+            &negative,
+            "A[160'hffffffffffffffffffffffffffffffffffffffff]"
+        )
+        .to_i128(),
+        Some(0)
+    );
     assert_eq!(eval_sv(&scope, "I[2]").to_i128(), Some(0));
     assert_eq!(eval_sv(&scope, "I[-3]").to_i128(), Some(0));
     assert_eq!(eval_sv(&scope, "I[1'bx]").to_i128(), Some(0));
@@ -968,6 +1040,31 @@ fn assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern() {
             "typedef struct { int a; byte b; } s_t; localparam s_t S = '{1, 2, 3};",
             "'{1, 2, 3}",
             "the assignment pattern has 3 values, and `struct { int a, byte b }` has 2 members",
+        ),
+        (
+            "localparam int A[64'd4294967296:0] = '{1};",
+            "'{1}",
+            "has 4294967297 elements",
+        ),
+        (
+            "localparam int A[2] = '{1,2}; localparam real P = A;",
+            "A",
+            "the target has type `real`",
+        ),
+        (
+            "localparam int A[2] = '{1,2}; localparam byte B[2] = A;",
+            "A",
+            "the target has type `byte $ [0:1]`",
+        ),
+        (
+            "localparam int A[2] = '{1,2}; function automatic real f(input real x); return x; endfunction localparam real P = f(A);",
+            "A",
+            "the port has type `real`",
+        ),
+        (
+            "int A[1]; function automatic int f(input int b[2]); return b[0]; endfunction int v = f(A);",
+            "A",
+            "the port has type `int $ [0:1]`",
         ),
         (
             "localparam int A[2] = 5;",

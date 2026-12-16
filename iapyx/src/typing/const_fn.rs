@@ -187,33 +187,32 @@ impl Evaluator<'_> {
         }
         // A port with no type of its own has the type of the port before it,
         // as `input int a, b` makes `b` an `int` too (IEEE 1800-2017 §13.3).
-        let mut previous = None;
+        let mut previous = DataType::logic();
         for (port, actual) in ports.iter().zip(actuals) {
             let Some(port_name) = port.name().map(str::to_owned) else {
                 continue;
             };
-            let base = self.in_scope(declaring_scope).type_in(port.syntax());
-            // The dimensions after the name make the port an array, as
-            // `input int a[2]` does (IEEE 1800-2017 §13.3, §7.4.2).
-            let own = base.clone().map(|ty| {
-                let mut signature = self.in_scope(declaring_scope);
-                match port
-                    .syntax()
-                    .child_nodes(SyntaxKind::DECL_ITEM)
-                    .find_map(ast::DeclItem::cast)
-                {
-                    Some(item) => signature.with_dimensions(&ty, &item),
-                    None => ty,
-                }
-            });
-            let port_type = own
-                .clone()
-                .or_else(|| declared.get(&port_name).cloned())
-                .or_else(|| previous.clone())
-                .unwrap_or_else(DataType::logic);
-            if base.is_some() {
+            let mut signature = self.in_scope(declaring_scope);
+            let explicit = signature.type_in(port.syntax());
+            // Inherit the base type only. Each ANSI declarator supplies its
+            // own unpacked dimensions. A separate body declaration already
+            // includes the dimensions of its declarator.
+            let body_type = declared.get(&port_name).filter(|_| explicit.is_none());
+            if let Some(base) = explicit {
                 previous = base;
             }
+            let port_type = if let Some(ty) = body_type {
+                ty.clone()
+            } else {
+                match port
+                    .syntax()
+                    .child_node(SyntaxKind::DECL_ITEM)
+                    .and_then(ast::DeclItem::cast)
+                {
+                    Some(item) => signature.with_dimensions(&previous, &item),
+                    None => previous.clone(),
+                }
+            };
             if port_type == DataType::Error {
                 return None;
             }
@@ -246,12 +245,7 @@ impl Evaluator<'_> {
                 );
                 return None;
             }
-            let value = evaluated.value.map(|v| v.convert_to(&port_type));
-            // An aggregate is passed only to a port of the same dimensions
-            // and members, and nothing else is (IEEE 1800-2017 §10.8).
-            if value.as_ref().is_some_and(|value| {
-                (port_type.is_aggregate() || value.is_aggregate()) && !value.fits(&port_type)
-            }) {
+            if evaluated.incompatible_aggregate(&port_type) {
                 self.diags.error(
                     supplied_range,
                     format!(
@@ -261,6 +255,7 @@ impl Evaluator<'_> {
                 );
                 return None;
             }
+            let value = evaluated.value.map(|v| v.convert_to(&port_type));
             variables.insert(
                 port_name,
                 Binding::Value {

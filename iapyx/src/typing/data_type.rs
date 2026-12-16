@@ -25,9 +25,16 @@ impl Range {
         Self { left, right }
     }
 
-    /// How many elements the range has.
+    /// Exact cardinality, unless the range spans all 2^128 index values.
+    pub(crate) fn checked_len(&self) -> Option<u128> {
+        self.left.abs_diff(self.right).checked_add(1)
+    }
+
+    /// The width for packed-width arithmetic, saturating at its representation limit.
     pub fn width(&self) -> u32 {
-        self.left.abs_diff(self.right) as u32 + 1
+        u32::try_from(self.left.abs_diff(self.right))
+            .unwrap_or(u32::MAX)
+            .saturating_add(1)
     }
 
     /// Whether the left bound is the smaller one.
@@ -40,12 +47,10 @@ impl Range {
     /// an index outside the range (IEEE 1364-2005 §3.10: the left bound is
     /// the first element, whichever way the range runs).
     pub fn position(&self, index: i128) -> Option<usize> {
-        let offset = if self.is_ascending() {
-            index.checked_sub(self.left).filter(|&offset| offset >= 0)?
-        } else {
-            self.left.checked_sub(index).filter(|&offset| offset >= 0)?
-        };
-        (offset < self.width() as i128).then_some(offset as usize)
+        if !(self.left.min(self.right)..=self.left.max(self.right)).contains(&index) {
+            return None;
+        }
+        usize::try_from(self.left.abs_diff(index)).ok()
     }
 }
 
@@ -358,7 +363,7 @@ impl ArrayType {
         let mut count = 1u128;
         for dim in &self.dims {
             match dim {
-                ArrayDimension::Fixed(range) => count = count.checked_mul(range.width() as u128)?,
+                ArrayDimension::Fixed(range) => count = count.checked_mul(range.checked_len()?)?,
                 _ => return None,
             }
         }
@@ -476,6 +481,31 @@ impl DataType {
         )
     }
 
+    /// Equivalent types for an unpacked aggregate assignment (§6.22.2, §7.6).
+    /// Fixed array dimensions correspond by length, regardless of their bounds.
+    pub(crate) fn equivalent_element(&self, from: &Self) -> bool {
+        match (self, from) {
+            (Self::Named(_) | Self::Error, _) | (_, Self::Named(_) | Self::Error) => true,
+            (Self::Array(a), Self::Array(b)) => matches!(
+                (a.dims.first(), b.dims.first()),
+                (Some(ArrayDimension::Fixed(x)), Some(ArrayDimension::Fixed(y)))
+                    if x.left.abs_diff(x.right) == y.left.abs_diff(y.right)
+                        && a.element_type().equivalent_element(&b.element_type())
+            ),
+            (Self::Enum(_), _) | (_, Self::Enum(_)) => self == from,
+            (a, b) if a.is_integral() && b.is_integral() => {
+                a.bit_width() == b.bit_width()
+                    && a.sign() == b.sign()
+                    && a.is_two_state() == b.is_two_state()
+            }
+            (
+                Self::Real(RealType::Real | RealType::Realtime),
+                Self::Real(RealType::Real | RealType::Realtime),
+            ) => true,
+            _ => self == from,
+        }
+    }
+
     /// The bits a value of the type holds: the width of an integral type,
     /// 64 or 32 of a real, 8 of a string, and the sum over the parts of an
     /// aggregate. `None` when an aggregate has a dimension that is not
@@ -487,7 +517,9 @@ impl DataType {
                 let ArrayDimension::Fixed(range) = array.dims.first()? else {
                     return None;
                 };
-                u128::from(range.width()).checked_mul(array.element_type().value_bits()?)
+                range
+                    .checked_len()?
+                    .checked_mul(array.element_type().value_bits()?)
             }
             Self::Struct(StructType {
                 packed: false,
@@ -721,6 +753,11 @@ mod tests {
 
     #[test]
     fn ranges_arrays_and_display() {
+        assert_eq!(Range::new(i128::MIN, i128::MAX).checked_len(), None);
+        assert_eq!(
+            Range::new(i128::MAX, i128::MIN + 1).checked_len(),
+            Some(u128::MAX)
+        );
         assert_eq!(Range::new(7, 0).width(), 8);
         assert_eq!(Range::new(0, 7).width(), 8);
         assert_eq!(Range::new(-3, 3).width(), 7);

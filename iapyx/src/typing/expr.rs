@@ -332,56 +332,55 @@ impl Evaluator<'_> {
 
     /// Reads a constant index expression on its own, from an operand.
     pub(crate) fn index_element(&mut self, node: &SyntaxElement) -> Index {
-        self.index_element_for(node, true)
+        self.index_element_for(node, true).unwrap_or_else(|| {
+            self.diags
+                .error(node.text_range(), "the number is too large for an index");
+            Index::Broken
+        })
     }
 
     /// Reads an index that is only typed, not evaluated, when `want` is not
     /// set: a bit-select of a variable by a variable is typed without a value.
     pub(crate) fn index_for(&mut self, node: &SyntaxNode, want: bool) -> Index {
+        // An index outside i128 is outside every representable declared range.
         self.index_element_for(&SyntaxElement::Node(node.clone()), want)
+            .unwrap_or(Index::Unknown)
     }
 
-    fn index_element_for(&mut self, node: &SyntaxElement, want: bool) -> Index {
+    /// A known number outside i128 returns None so a selection can read
+    /// its default, while a declaration can diagnose an unrepresentable bound.
+    fn index_element_for(&mut self, node: &SyntaxElement, want: bool) -> Option<Index> {
         let evaluated = self.eval_element(node, SELF, want);
         if evaluated.ty == DataType::Error {
-            return Index::Broken;
+            return Some(Index::Broken);
         }
         if !evaluated.ty.is_integral() {
             self.diags.error(
                 node.text_range(),
                 format!("`{}` is not an integer", evaluated.ty),
             );
-            return Index::Broken;
+            return Some(Index::Broken);
         }
         let Some(value) = evaluated.value else {
-            return if want { Index::Broken } else { Index::Unknown };
+            return Some(if want { Index::Broken } else { Index::Unknown });
         };
         let Value::Int(bits, sign) = value else {
-            return Index::Broken;
+            return Some(Index::Broken);
         };
         if !bits.is_two_state() {
-            return Index::Unknown;
+            return Some(Index::Unknown);
         }
-        match bits.to_u128() {
-            Some(number) => Index::Known {
-                number: match sign {
-                    Sign::Signed => {
-                        let width = bits.width();
-                        if width < 128 && number >> (width - 1) & 1 == 1 {
-                            (number | (u128::MAX << width)) as i128
-                        } else {
-                            number as i128
-                        }
-                    }
-                    Sign::Unsigned => i128::try_from(number).unwrap_or(i128::MAX),
-                },
-            },
-            None => {
-                self.diags
-                    .error(node.text_range(), "the number is too large for an index");
-                Index::Broken
-            }
+        let width = bits.width();
+        let extension = if sign.is_signed() && width > 0 {
+            bits.bit(width - 1)
+        } else {
+            Bit::Zero
+        };
+        if (127..width).any(|bit| bits.bit(bit) != extension) {
+            return None;
         }
+        let number = bits.resized(128, sign).to_u128()? as i128;
+        Some(Index::Known { number })
     }
 
     // ---- leaves ---------------------------------------------------------------
@@ -530,8 +529,14 @@ impl Evaluator<'_> {
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
         let node = path.syntax();
-        let segments: Vec<String> = path.segments().collect();
-        let names: Vec<&str> = segments.iter().map(String::as_str).collect();
+        // Only uninterrupted names can identify a binding. An index and
+        // everything after it select from that binding's value.
+        let names: Vec<_> = node
+            .children()
+            .take_while(|child| child.kind() != SyntaxKind::SELECT)
+            .filter(|child| child.kind() == SyntaxKind::PATH_NAME)
+            .filter_map(|child| Some(node.text_at(child.first_token()?.text_range())))
+            .collect();
         let mut found = None;
         for len in (1..=names.len()).rev() {
             if let Some(binding) = self.scope.lookup(&names[..len]) {
@@ -547,12 +552,15 @@ impl Evaluator<'_> {
                     node.text_range(),
                     "a constant function shall not read a hierarchical name",
                 )
-            } else if segments.len() > 1 {
+            } else if path.segments().count() > 1 {
                 self.unsupported(node.text_range(), "a name in another scope")
             } else {
                 self.error(
                     node.text_range(),
-                    format!("`{}` is not a name this scope knows", segments[0]),
+                    format!(
+                        "`{}` is not a name this scope knows",
+                        names.first().copied().unwrap_or_default()
+                    ),
                 )
             };
         };
@@ -611,53 +619,16 @@ impl Evaluator<'_> {
         // A type's member, as `state_t::A`, was read above; what follows
         // selects from it.
         let rest = if is_type_binding { len + 1 } else { len };
-        for segment in &names[rest.min(names.len())..] {
-            let DataType::Struct(record) = &ty else {
-                // The methods of a string, an enum, a real or an array are
-                // not read yet; a name after a value of such a type is one.
-                return match ty {
-                    DataType::String
-                    | DataType::Enum(_)
-                    | DataType::Real(_)
-                    | DataType::Array(_)
-                    | DataType::Chandle
-                    | DataType::Event => self.unsupported(
-                        member_range(node, segment),
-                        format!("a method of a value of type `{ty}`"),
-                    ),
-                    _ => self.error(
-                        node.text_range(),
-                        format!("`{ty}` has no member `{segment}`"),
-                    ),
-                };
+        let suffix = node
+            .children()
+            .filter(|child| matches!(child.kind(), SyntaxKind::PATH_NAME | SyntaxKind::SELECT))
+            .skip(rest);
+        for child in suffix {
+            let selected = if child.kind() == SyntaxKind::SELECT {
+                self.select(&ty, value, &child, want)
+            } else {
+                self.select_member(&ty, value, &child)
             };
-            let Some((index, member)) = record
-                .members
-                .iter()
-                .enumerate()
-                .find(|(_, member)| member.name == *segment)
-            else {
-                return self.error(
-                    node.text_range(),
-                    format!("`{ty}` has no member `{segment}`"),
-                );
-            };
-            let member_type = member.ty.clone();
-            let (offset, width) = (member.offset, member.ty.bit_width().unwrap_or(0));
-            value = match value.take() {
-                Some(Value::Int(bits, _)) if member_type.bit_width().is_some() => Some(Value::Int(
-                    bits.part_select(offset + width - 1, offset)
-                        .unwrap_or_else(|| Vec4::unknown(width)),
-                    member_type.sign().unwrap_or(Sign::Unsigned),
-                )),
-                // A member of an unpacked struct is a value of its own.
-                Some(Value::Struct(members)) => members.into_iter().nth(index),
-                _ => None,
-            };
-            ty = member_type;
-        }
-        for select in path.selects() {
-            let selected = self.select(&ty, value.clone(), &select, want);
             if selected.ty == DataType::Error {
                 return selected;
             }
@@ -665,6 +636,58 @@ impl Evaluator<'_> {
             value = selected.value;
         }
         self.leaf(ty, value, ctx)
+    }
+
+    fn select_member(
+        &mut self,
+        ty: &DataType,
+        value: Option<Value>,
+        node: &SyntaxNode,
+    ) -> Evaluated {
+        let segment = node.first_token_text().unwrap_or_default();
+        let DataType::Struct(record) = ty else {
+            // The methods of a string, an enum, a real or an array are
+            // not read yet; a name after a value of such a type is one.
+            return match ty {
+                DataType::String
+                | DataType::Enum(_)
+                | DataType::Real(_)
+                | DataType::Array(_)
+                | DataType::Chandle
+                | DataType::Event => self.unsupported(
+                    node.text_range(),
+                    format!("a method of a value of type `{ty}`"),
+                ),
+                _ => self.error(
+                    node.text_range(),
+                    format!("`{ty}` has no member `{segment}`"),
+                ),
+            };
+        };
+        let Some((index, member)) = record
+            .members
+            .iter()
+            .enumerate()
+            .find(|(_, member)| member.name == segment)
+        else {
+            return self.error(
+                node.text_range(),
+                format!("`{ty}` has no member `{segment}`"),
+            );
+        };
+        let member_type = member.ty.clone();
+        let (offset, width) = (member.offset, member.ty.bit_width().unwrap_or(0));
+        let value = match value {
+            Some(Value::Int(bits, _)) if member_type.bit_width().is_some() => Some(Value::Int(
+                bits.part_select(offset + width - 1, offset)
+                    .unwrap_or_else(|| Vec4::unknown(width)),
+                member_type.sign().unwrap_or(Sign::Unsigned),
+            )),
+            // A member of an unpacked struct is a value of its own.
+            Some(Value::Struct(members)) => members.into_iter().nth(index),
+            _ => None,
+        };
+        Evaluated::new(member_type, value)
     }
 
     /// A leaf read in its context: an integral value is extended to the
@@ -943,12 +966,4 @@ pub(crate) fn operands(node: &SyntaxNode) -> Vec<SyntaxElement> {
             SyntaxElement::Token(token) => token.kind() == SyntaxKind::STRING,
         })
         .collect()
-}
-
-/// The range of the segment `segment` of a path, for a diagnostic about it:
-/// the whole path when the segment is not found in it.
-fn member_range(node: &SyntaxNode, segment: &str) -> TextRange {
-    node.descendants()
-        .find(|inner| inner.kind() == SyntaxKind::PATH_NAME && inner.text() == segment)
-        .map_or_else(|| node.text_range(), |inner| inner.text_range())
 }

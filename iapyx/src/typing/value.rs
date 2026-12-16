@@ -261,15 +261,19 @@ impl Value {
                 }
             }
             DataType::Array(array) => match self {
-                Value::Array(elements) if self.fits(target) => Value::Array(
-                    elements
-                        .iter()
-                        .map(|value| value.convert_to(&array.element_type()))
-                        .collect(),
-                ),
+                Value::Array(elements) if self.fits(target) => {
+                    let element = array.element_type();
+                    Value::Array(
+                        elements
+                            .iter()
+                            .map(|value| value.convert_to(&element))
+                            .collect(),
+                    )
+                }
                 _ => self.clone(),
             },
             DataType::Enum(enumeration) => self.convert_to(&enumeration.base),
+            DataType::Real(_) if self.is_aggregate() => self.clone(),
             DataType::Real(RealType::Shortreal) => {
                 let rounded = match self {
                     Value::Int(bits, sign) => shortreal_of_bits(bits, *sign),
@@ -317,13 +321,14 @@ impl Value {
             Value::Str(_) => target.bit_width().is_some() || *target == DataType::String,
             Value::Array(elements) => match target {
                 DataType::Array(array) => {
-                    matches!(
-                        array.dims.first(),
-                        Some(ArrayDimension::Fixed(range))
-                            if range.width() as usize == elements.len()
-                    ) && elements
-                        .iter()
-                        .all(|value| value.fits(&array.element_type()))
+                    let Some(ArrayDimension::Fixed(range)) = array.dims.first() else {
+                        return false;
+                    };
+                    if range.checked_len() != Some(elements.len() as u128) {
+                        return false;
+                    }
+                    let element = array.element_type();
+                    elements.iter().all(|value| value.fits(&element))
                 }
                 _ => false,
             },
@@ -368,7 +373,7 @@ impl Value {
                     DataType::Array(array) => match array.dims.first() {
                         Some(ArrayDimension::Fixed(range)) => Some(Value::Array(vec![
                             Value::initial(&array.element_type())?;
-                            range.width() as usize
+                            usize::try_from(range.checked_len()?).ok()?
                         ])),
                         _ => None,
                     },
@@ -708,6 +713,8 @@ mod tests {
         assert!(!Value::Array(vec![converted.clone(), converted.clone()]).fits(&pair));
         assert!(!Value::int(1, 32, Sign::Signed).fits(&pair));
         assert!(!converted.fits(&DataType::int()));
+        assert_eq!(converted.convert_to(&DataType::real()), converted);
+        assert_eq!(converted.convert_to(&DataType::shortreal()), converted);
         assert!(!converted.fits(&DataType::Struct(StructType {
             packed: false,
             union: false,

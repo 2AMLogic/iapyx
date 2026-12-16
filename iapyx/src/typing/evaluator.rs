@@ -36,7 +36,6 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::Sign;
 
-use crate::typing::constructs::takes_aggregate;
 use crate::typing::data_type::DataType;
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::literal::MAX_WIDTH;
@@ -135,6 +134,18 @@ impl Evaluated {
         }
     }
 
+    /// Check the declared types even when only typing. When evaluating,
+    /// also check the aggregate shape supplied by the resolver before conversion.
+    pub(crate) fn incompatible_aggregate(&self, target: &DataType) -> bool {
+        if (target.is_aggregate() || self.ty.is_aggregate()) && !target.equivalent_element(&self.ty)
+        {
+            return true;
+        }
+        self.value.as_ref().is_some_and(|value| {
+            (target.is_aggregate() || value.is_aggregate()) && !value.fits(target)
+        })
+    }
+
     pub(crate) fn error() -> Self {
         Self::new(DataType::Error, None)
     }
@@ -185,25 +196,18 @@ impl<'a> Evaluator<'a> {
     /// cannot take an aggregate target.
     pub fn evaluate(&mut self, expr: &SyntaxNode, target: Option<&DataType>) -> Option<Value> {
         if let Some(evaluated) = self.assignment_pattern(expr, target, true) {
-            let value = evaluated.value?;
-            return Some(match target {
-                Some(target) => value.convert_to(target),
-                None => value,
-            });
+            return evaluated.value;
         }
         let context = target.map_or(SELF, Context::of_target);
         let result = self.eval(expr, context, true);
-        match (result.value, target) {
-            (Some(value), Some(target)) => {
-                let converted = value.convert_to(target);
-                if (target.is_aggregate() || converted.is_aggregate()) && !converted.fits(target) {
-                    self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
-                    return None;
-                }
-                Some(converted)
-            }
-            (value, _) => value,
+        let Some(target) = target else {
+            return result.value;
+        };
+        if result.incompatible_aggregate(target) {
+            self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
+            return None;
         }
+        result.value.map(|value| value.convert_to(target))
     }
 
     /// Types `expr` as the right-hand side of an assignment to `target`
@@ -216,10 +220,7 @@ impl<'a> Evaluator<'a> {
             return;
         }
         let result = self.eval(expr, Context::of_target(target), false);
-        if result.ty != DataType::Error
-            && (target.is_aggregate() || result.ty.is_aggregate())
-            && !takes_aggregate(target, &result.ty)
-        {
+        if result.incompatible_aggregate(target) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
         }
     }

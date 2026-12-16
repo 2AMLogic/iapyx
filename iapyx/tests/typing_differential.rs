@@ -402,6 +402,10 @@ fn systemverilog_cases() -> Vec<Case> {
         "AGP(AGB, 0)",
         "AGP(AGB, 3)",
         "AGP(AGB, 3) + AGG(2)",
+        "AGA[160'd1]",
+        "AGT[0].lo",
+        "AGT[1].hi",
+        "AGI(1, AGA)",
     ];
     texts
         .iter()
@@ -449,6 +453,8 @@ fn reads_aggregate(case: &Case) -> bool {
 const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t; \
     localparam int AGA[2] = '{1, 2}; localparam logic [3:0] AGB[3:0] = '{4, 3, 2, 1}; \
     localparam byte AGC[2] = '{300, -1}; localparam int unsigned AGU[2] = '{-1, 8'hFF}; \
+    localparam pair_t AGT[2] = '{8'hab, {2{4'b0101}}}; \
+    function automatic int AGI(input int i, b[2]); return b[i]; endfunction \
     localparam agg_t AGS = '{5, 6, 7}; \
     function automatic int AGG(input int i); int L[3] = '{7, 8, 9}; return L[i]; endfunction \
     function automatic int AGH(input int i); return AGA[i] * 10 + AGB[i]; endfunction \

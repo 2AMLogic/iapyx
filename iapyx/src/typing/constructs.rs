@@ -337,47 +337,61 @@ impl Evaluator<'_> {
         let Some(target) = target.filter(|target| **target != DataType::Error) else {
             return self.unsupported(node.text_range(), "an assignment pattern");
         };
-        let mut members = false;
-        let parts: Vec<DataType> = match target {
+        match target {
             DataType::Array(array) => match array.dims.first() {
                 Some(ArrayDimension::Fixed(range)) => {
-                    vec![array.element_type(); range.width() as usize]
+                    let Some(count) = range.checked_len() else {
+                        return self.error(node.text_range(), "the array has too many elements");
+                    };
+                    let element = array.element_type();
+                    self.positional_pattern(
+                        pattern,
+                        target,
+                        count,
+                        std::iter::repeat(&element),
+                        want,
+                    )
                 }
-                Some(ArrayDimension::Dynamic) => {
-                    return self.unsupported(
-                        node.text_range(),
-                        "an assignment pattern for a dynamic array",
-                    );
-                }
+                Some(ArrayDimension::Dynamic) => self.unsupported(
+                    node.text_range(),
+                    "an assignment pattern for a dynamic array",
+                ),
                 Some(ArrayDimension::Queue { .. }) => {
-                    return self
-                        .unsupported(node.text_range(), "an assignment pattern for a queue");
+                    self.unsupported(node.text_range(), "an assignment pattern for a queue")
                 }
-                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => {
-                    return self.unsupported(
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => self
+                    .unsupported(
                         node.text_range(),
                         "an assignment pattern for an associative array",
-                    );
-                }
+                    ),
             },
             DataType::Struct(record) if record.union => {
-                return self.unsupported(node.text_range(), "an assignment pattern for a union");
+                self.unsupported(node.text_range(), "an assignment pattern for a union")
             }
-            DataType::Struct(record) if !record.packed => {
-                members = true;
-                record
-                    .members
-                    .iter()
-                    .map(|member| member.ty.clone())
-                    .collect()
-            }
-            other => {
-                return self.unsupported(
-                    node.text_range(),
-                    format!("an assignment pattern for a value of type `{other}`"),
-                );
-            }
-        };
+            DataType::Struct(record) if !record.packed => self.positional_pattern(
+                pattern,
+                target,
+                record.members.len() as u128,
+                record.members.iter().map(|member| &member.ty),
+                want,
+            ),
+            other => self.unsupported(
+                node.text_range(),
+                format!("an assignment pattern for a value of type `{other}`"),
+            ),
+        }
+    }
+
+    fn positional_pattern<'a>(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        target: &DataType,
+        count: u128,
+        parts: impl Iterator<Item = &'a DataType>,
+        want: bool,
+    ) -> Evaluated {
+        let node = pattern.syntax();
+        let members = matches!(target, DataType::Struct(_));
         let items: Vec<ast::PatternItem> = pattern.items().collect();
         // A pattern of another form is reported before its count is read.
         for item in &items {
@@ -385,14 +399,14 @@ impl Evaluator<'_> {
                 return self.unsupported(item.syntax().text_range(), construct);
             }
         }
-        if items.len() != parts.len() {
+        if items.len() as u128 != count {
             let values = items.len();
             return self.error(
                 node.text_range(),
                 format!(
                     "the assignment pattern has {values} value{}, and `{target}` has {} {}",
                     if values == 1 { "" } else { "s" },
-                    parts.len(),
+                    count,
                     if members { "members" } else { "elements" },
                 ),
             );
@@ -402,15 +416,17 @@ impl Evaluator<'_> {
                 return self.error(node.text_range(), message);
             }
         }
-        let mut values = Vec::with_capacity(parts.len());
-        for (item, part) in items.iter().zip(&parts) {
+        let mut values = Vec::new();
+        for (item, part) in items.iter().zip(parts) {
             let value = self.pattern_value(item, part, want);
             if value.ty == DataType::Error {
                 return value;
             }
-            values.push(value.value);
+            if let Some(value) = value.value {
+                values.push(value);
+            }
         }
-        let values = values.into_iter().collect::<Option<Vec<_>>>();
+        let values = want.then_some(values);
         Evaluated::new(
             target.clone(),
             if members {
@@ -442,8 +458,7 @@ impl Evaluator<'_> {
         }
         // An aggregate takes an aggregate of the same type (IEEE 1800-2017
         // §6.22.2), typed or evaluated.
-        if (ty.is_aggregate() || evaluated.ty.is_aggregate()) && !takes_aggregate(ty, &evaluated.ty)
-        {
+        if evaluated.incompatible_aggregate(ty) {
             return self.mismatch(node.text_range(), node.text(), &evaluated.ty, ty);
         }
         if !want {
@@ -477,38 +492,6 @@ impl Evaluator<'_> {
     }
 }
 
-/// Whether a type takes an aggregate of type `from`, as [`Value::fits`]
-/// reads a value of it: an array of as many elements in its first fixed
-/// dimension and an element that takes the other's, or a struct whose
-/// members take the other's one by one (IEEE 1800-2017 §6.22.1).
-pub(crate) fn takes_aggregate(ty: &DataType, from: &DataType) -> bool {
-    match (ty, from) {
-        (DataType::Named(_) | DataType::Error, _) | (_, DataType::Named(_) | DataType::Error) => {
-            true
-        }
-        (DataType::Array(to), DataType::Array(from)) => {
-            matches!(
-                (to.dims.first(), from.dims.first()),
-                (Some(ArrayDimension::Fixed(a)), Some(ArrayDimension::Fixed(b)))
-                    if a.width() == b.width()
-            ) && takes_aggregate(&to.element_type(), &from.element_type())
-        }
-        (DataType::Struct(to), DataType::Struct(from)) => {
-            !to.packed
-                && !to.union
-                && !from.packed
-                && !from.union
-                && to.members.len() == from.members.len()
-                && to
-                    .members
-                    .iter()
-                    .zip(&from.members)
-                    .all(|(to, from)| takes_aggregate(&to.ty, &from.ty))
-        }
-        _ => false,
-    }
-}
-
 /// The form of an element of an assignment pattern that is not a bare
 /// value, when it is one: a key before a `:` or a `.name` on its own, a
 /// `default`, a replication or a pattern of its own (IEEE 1800-2017 §10.9).
@@ -525,9 +508,18 @@ fn pattern_form(item: &ast::PatternItem) -> Option<&'static str> {
         });
     }
     let value = item.value()?;
-    match value.node().map(|inner| inner.kind()) {
-        Some(SyntaxKind::ASSIGN_PATTERN) => Some("a nested assignment pattern"),
-        Some(SyntaxKind::REPLICATION) => Some("a replication in an assignment pattern"),
+    let inner = value.node()?;
+    match inner.kind() {
+        SyntaxKind::ASSIGN_PATTERN => Some("a nested assignment pattern"),
+        // A replicated concatenation has its own outer braces. The count
+        // in a replicated pattern stands directly inside the pattern's braces.
+        SyntaxKind::REPLICATION
+            if !inner
+                .children_with_tokens()
+                .any(|child| child.kind() == SyntaxKind::LBRACE) =>
+        {
+            Some("a replication in an assignment pattern")
+        }
         _ => None,
     }
 }
