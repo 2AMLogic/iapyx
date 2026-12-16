@@ -32,10 +32,8 @@ which productions are read is in
   their methods, constructors, inheritance and parameter values,
   constraints and randomization (`randcase`, `randsequence`, `randomize
   ... with`), immediate and concurrent assertions with properties and
-  sequences, clocking blocks and their statements, covergroups, and
-  `import`/`export "DPI-C"`. Only the checker (§17) is not read yet: it
-  is reported by name and skipped whole, and the rest of the file is
-  parsed.
+  sequences, clocking blocks and their statements, covergroups, checkers
+  with their ports and items (§17), and `import`/`export "DPI-C"`.
   [`docs/grammar-coverage.md`](../docs/grammar-coverage.md) lists every
   section as done, partial or not started.
 - **A lossless tree.** Every byte of the source is in exactly one token,
@@ -201,15 +199,16 @@ is made for it beyond these numbers.
 - `tests/systemverilog.rs`: the same for IEEE 1800: its keywords and
   tokens, the constructs it adds through the typed view, those of its
   verification half (classes, constraints, assertions, clocking blocks,
-  covergroups, the DPI declarations), what is reported as not read yet,
-  and the same text read as both languages.
+  covergroups, checkers, the DPI declarations), what is reported as not
+  read yet, and the same text read as both languages.
 - `tests/grammar_coverage.rs`: `docs/grammar-coverage.md` names a reader
   and a test for every row that reads something, its totals agree with
   its rows, and every alternative a row with probes names agrees with
   what the parser does to its probe.
 - `tests/conformance.rs`: the Verilog-2005 set of the conformance suite
   against Icarus Verilog, the SystemVerilog set of the covered directories
-  against both references, and the round trip of every file of the suite
+  against both references, the probes of the checker (§17) against both,
+  and the round trip of every file of the suite
   in each language. The tests skip when a simulator is missing or the
   suite has not been fetched. The `pinned-oracles` CI job sets
   `IAPYX_REQUIRE_ORACLES` to fail in either case and to check the selected

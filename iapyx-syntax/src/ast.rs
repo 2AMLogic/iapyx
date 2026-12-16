@@ -617,7 +617,7 @@ fn name_of(node: &SyntaxNode) -> Option<&str> {
 }
 
 /// A description of a source file: a module, a primitive, a configuration,
-/// an interface, a package, a program or a class.
+/// an interface, a package, a program, a class or a checker.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Description {
     Module(ModuleDecl),
@@ -627,6 +627,7 @@ pub enum Description {
     Package(PackageDecl),
     Program(ProgramDecl),
     Class(ClassDecl),
+    Checker(CheckerDecl),
 }
 
 impl Description {
@@ -639,6 +640,7 @@ impl Description {
             Description::Package(package) => package.syntax(),
             Description::Program(program) => program.syntax(),
             Description::Class(class) => class.syntax(),
+            Description::Checker(checker) => checker.syntax(),
         }
     }
 
@@ -652,6 +654,7 @@ impl Description {
             Description::Package(package) => package.name(),
             Description::Program(program) => program.name(),
             Description::Class(class) => class.name(),
+            Description::Checker(checker) => checker.name(),
         }
     }
 }
@@ -704,6 +707,8 @@ pub enum Item {
     Constraint(ConstraintDecl),
     /// A covergroup declaration (§19).
     Covergroup(CovergroupDecl),
+    /// A checker declaration (§17).
+    Checker(CheckerDecl),
     /// A concurrent assertion that stands in a body (§16.12), or a
     /// deferred immediate assertion that stands there.
     Assertion(SyntaxNode),
@@ -754,6 +759,7 @@ impl Item {
             SEQUENCE_DECL => Item::Sequence(SequenceDecl::from_syntax(inner)),
             CONSTRAINT_DECL => Item::Constraint(ConstraintDecl::from_syntax(inner)),
             COVERGROUP_DECL => Item::Covergroup(CovergroupDecl::from_syntax(inner)),
+            CHECKER_DECL => Item::Checker(CheckerDecl::from_syntax(inner)),
             CONCURRENT_ASSERTION | IMMEDIATE_ASSERTION => Item::Assertion(inner),
             DPI_IMPORT_DECL | DPI_EXPORT_DECL => Item::Dpi(inner),
             _ => Item::Error(node),
@@ -791,6 +797,7 @@ impl Item {
             Item::Sequence(node) => node.syntax(),
             Item::Constraint(node) => node.syntax(),
             Item::Covergroup(node) => node.syntax(),
+            Item::Checker(node) => node.syntax(),
             Item::Assertion(node) => node,
             Item::Dpi(node) => node,
             Item::Error(node) => node,
@@ -832,6 +839,7 @@ impl Item {
             Item::Sequence(_) => SEQUENCE_DECL,
             Item::Constraint(_) => CONSTRAINT_DECL,
             Item::Covergroup(_) => COVERGROUP_DECL,
+            Item::Checker(_) => CHECKER_DECL,
             Item::Assertion(node) => node.kind(),
             Item::Dpi(node) => node.kind(),
             Item::Error(_) => ERROR,
@@ -1041,6 +1049,7 @@ impl SourceFile {
             PACKAGE_DECL => Some(Description::Package(PackageDecl::from_syntax(node))),
             PROGRAM_DECL => Some(Description::Program(ProgramDecl::from_syntax(node))),
             CLASS_DECL => Some(Description::Class(ClassDecl::from_syntax(node))),
+            CHECKER_DECL => Some(Description::Checker(CheckerDecl::from_syntax(node))),
             _ => None,
         })
     }
@@ -1357,6 +1366,16 @@ impl VarDecl {
             .any(|token| token.kind() == KW_var)
     }
 
+    /// Whether the declaration is of a random variable, `rand` or `randc`
+    /// (IEEE 1800 §18.4): a property of a class or a variable of a checker
+    /// (§17).
+    pub fn is_rand(&self) -> bool {
+        self.0
+            .descendant_tokens()
+            .take_while(|token| !matches!(token.kind(), DECL_ITEM | DATA_TYPE))
+            .any(|token| matches!(token.kind(), KW_rand | KW_randc))
+    }
+
     /// The lifetime the declaration names: `automatic` or `static`.
     pub fn lifetime(&self) -> Option<&str> {
         self.0
@@ -1592,9 +1611,15 @@ impl TaskDecl {
 }
 
 impl TfPort {
-    /// The port's name.
+    /// The port's name. An attribute before the port names none of its
+    /// own: a name inside a declaration is the port's.
     pub fn name(&self) -> Option<&str> {
-        name_of(&self.0).or_else(|| self.0.descendant_text(NAME))
+        self.0
+            .child_node(DECL_ITEM)
+            .and_then(|item| item.child_node(NAME))
+            .map(|name| self.0.text_at(name.text_range()))
+            .or_else(|| name_of(&self.0))
+            .or_else(|| self.0.descendant_text(NAME))
     }
 
     /// The direction: `input`, `output`, `inout`, `ref` or none.
@@ -3593,6 +3618,15 @@ node_type!(
     /// `export "DPI-C" ...` (§A.2.3, §35.5).
     DpiExportDecl = DPI_EXPORT_DECL
 );
+node_type!(
+    /// `checker name [ ( ports ) ] ; { item } endchecker [: name]` (§A.1.5,
+    /// §17).
+    CheckerDecl = CHECKER_DECL
+);
+node_type!(
+    /// One item of a checker body (§A.1.5 `checker_item`).
+    CheckerItem = CHECKER_ITEM
+);
 
 impl ProgramDecl {
     /// The header up to and including its `;`.
@@ -4870,5 +4904,109 @@ impl DpiExportDecl {
         self.0
             .child_node(CLASS_METHOD)
             .and_then(|method| ClassMethod::from_syntax(method).body())
+    }
+}
+
+impl CheckerDecl {
+    /// The checker's name.
+    pub fn name(&self) -> Option<&str> {
+        self.0.child_text(NAME)
+    }
+
+    /// The ports of the checker, `ArgList::ports` giving each as a `TfPort`
+    /// with its direction and its default (§17.2).
+    pub fn ports(&self) -> Option<ArgList> {
+        ArgList::cast(self.0.child_node(ARG_LIST)?)
+    }
+
+    /// The items of the body.
+    pub fn items(&self) -> impl Iterator<Item = CheckerItem> + use<> {
+        self.0
+            .child_nodes(CHECKER_ITEM)
+            .map(CheckerItem::from_syntax)
+    }
+
+    /// The `: name` after `endchecker`, when there is one.
+    pub fn end_label(&self) -> Option<&str> {
+        last_name_text(&self.0)
+    }
+}
+
+/// A checker item, by what it declares (§A.1.5).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CheckerItemKind {
+    /// A data declaration, a random variable included.
+    Data(VarDecl),
+    /// A `typedef`, a `data_declaration` alternative (§A.2.1.1).
+    Typedef(TypedefDecl),
+    /// A package import, a `data_declaration` alternative.
+    Import(ImportDecl),
+    /// A `nettype` declaration, a `data_declaration` alternative.
+    Nettype(SyntaxNode),
+    /// A function.
+    Function(FunctionDecl),
+    /// A checker declared in the checker.
+    Checker(CheckerDecl),
+    /// A property declaration.
+    Property(PropertyDecl),
+    /// A sequence declaration.
+    Sequence(SequenceDecl),
+    /// A `let` declaration.
+    Let(SyntaxNode),
+    /// A covergroup.
+    Covergroup(CovergroupDecl),
+    /// A `genvar` declaration.
+    Genvar(SyntaxNode),
+    /// A clocking block, `default clocking` or `global clocking`.
+    Clocking(ClockingDecl),
+    /// `default disable iff ( expression ) ;` (§16.15).
+    DefaultDisable(DefaultDisableDecl),
+    /// A concurrent assertion, or a deferred immediate assertion (§16.4),
+    /// that stands in the body.
+    Assertion(SyntaxNode),
+    /// A generate construct that stands in the body: an `if`, a `case`, a
+    /// `for` or a region.
+    Generate(SyntaxNode),
+    /// An elaboration system task: `$fatal`, `$error`, `$warning` or `$info`
+    /// (§20.2).
+    Task(TaskEnable),
+    /// The parser could not read this item.
+    Error(SyntaxNode),
+}
+
+impl CheckerItem {
+    /// The first child node that is not an attribute.
+    fn inner(&self) -> Option<SyntaxNode> {
+        self.0.children().find(|child| child.kind() != ATTRIBUTE)
+    }
+
+    /// What the item declares.
+    pub fn kind(&self) -> CheckerItemKind {
+        let Some(inner) = self.inner() else {
+            return CheckerItemKind::Error(self.0.clone());
+        };
+        match inner.kind() {
+            VAR_DECL => CheckerItemKind::Data(VarDecl::from_syntax(inner)),
+            TYPEDEF_DECL => CheckerItemKind::Typedef(TypedefDecl::from_syntax(inner)),
+            IMPORT_DECL => CheckerItemKind::Import(ImportDecl::from_syntax(inner)),
+            NETTYPE_DECL => CheckerItemKind::Nettype(inner),
+            FUNCTION_DECL => CheckerItemKind::Function(FunctionDecl::from_syntax(inner)),
+            CHECKER_DECL => CheckerItemKind::Checker(CheckerDecl::from_syntax(inner)),
+            PROPERTY_DECL => CheckerItemKind::Property(PropertyDecl::from_syntax(inner)),
+            SEQUENCE_DECL => CheckerItemKind::Sequence(SequenceDecl::from_syntax(inner)),
+            LET_DECL => CheckerItemKind::Let(inner),
+            COVERGROUP_DECL => CheckerItemKind::Covergroup(CovergroupDecl::from_syntax(inner)),
+            GENVAR_DECL => CheckerItemKind::Genvar(inner),
+            CLOCKING_DECL => CheckerItemKind::Clocking(ClockingDecl::from_syntax(inner)),
+            DEFAULT_DISABLE_DECL => {
+                CheckerItemKind::DefaultDisable(DefaultDisableDecl::from_syntax(inner))
+            }
+            CONCURRENT_ASSERTION | IMMEDIATE_ASSERTION => CheckerItemKind::Assertion(inner),
+            GENERATE_IF | GENERATE_CASE | GENERATE_FOR | GENERATE_REGION => {
+                CheckerItemKind::Generate(inner)
+            }
+            TASK_ENABLE => CheckerItemKind::Task(TaskEnable::from_syntax(inner)),
+            _ => CheckerItemKind::Error(inner),
+        }
     }
 }

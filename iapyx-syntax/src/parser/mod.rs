@@ -434,7 +434,6 @@ impl<'s> Parser<'s> {
             | KW_default | KW_global => true,
             kind if kind.is_verification_item()
                 || kind.is_verification_end()
-                || kind.is_unsupported_item()
                 || kind.is_lifetime() =>
             {
                 true

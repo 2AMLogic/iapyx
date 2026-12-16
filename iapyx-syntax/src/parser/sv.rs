@@ -8,7 +8,8 @@
 //! header or a continuous assignment, stays in the parent module and is
 //! parsed there for both languages. The productions of the verification
 //! half of the language (classes, assertions, constraints, coverage,
-//! clocking) are in [`super::verification`], reached from here as well.
+//! clocking, checkers) are in [`super::verification`], reached from here
+//! as well.
 
 use alloc::format;
 
@@ -23,8 +24,8 @@ enum DescriptionStart {
     Interface,
     Package,
     Program,
+    Checker,
     ExternProgram,
-    Unsupported,
     Item,
 }
 
@@ -104,17 +105,14 @@ impl<'s> Parser<'s> {
         let Some(start) = start else {
             return false;
         };
-        if attributed && start == DescriptionStart::Unsupported {
-            return false;
-        }
         self.reset_suppress();
         match start {
             DescriptionStart::Class => self.class_decl(),
             DescriptionStart::Interface => self.description(INTERFACE_DECL, KW_endinterface),
             DescriptionStart::Package => self.package_decl(),
             DescriptionStart::Program => self.program_decl(),
+            DescriptionStart::Checker => self.checker_decl(),
             DescriptionStart::ExternProgram => self.extern_program_decl(),
-            DescriptionStart::Unsupported => self.unsupported_description(),
             DescriptionStart::Item => self.unit_item(),
         }
         true
@@ -130,8 +128,8 @@ impl<'s> Parser<'s> {
             KW_interface => Interface,
             KW_package => Package,
             KW_program => Program,
+            KW_checker => Checker,
             KW_extern if self.nth(1) == KW_program => ExternProgram,
-            kind if kind.is_unsupported_description() => Unsupported,
             KW_clocking | KW_property | KW_sequence | KW_covergroup | KW_constraint
             | KW_virtual | KW_extern | KW_pure => Item,
             KW_timeunit | KW_timeprecision | KW_typedef | KW_import | KW_export | KW_parameter
@@ -157,81 +155,6 @@ impl<'s> Parser<'s> {
             || (self.at(KW_virtual)
                 && (self.nth(1) == KW_class
                     || (self.nth(1) == KW_interface && self.nth(2) == KW_class)))
-    }
-
-    /// Reports a description of the verification half of IEEE 1800 that is
-    /// not parsed yet, naming it, and skips it to its end keyword.
-    pub(super) fn unsupported_description(&mut self) {
-        self.unsupported("declaration", self.unsupported_end(self.kind()), false);
-    }
-
-    /// The keyword that closes a description this parser does not read, or
-    /// `None` when it closes with a semicolon.
-    fn unsupported_end(&self, kind: SyntaxKind) -> Option<SyntaxKind> {
-        Some(match kind {
-            KW_checker => KW_endchecker,
-            _ => return None,
-        })
-    }
-
-    /// Reports a construct this parser does not read yet, naming it, and
-    /// skips it: to the keyword that closes it, nested constructs of the
-    /// kind counted, to the end of the statement, or to the next item
-    /// boundary when nothing closes it.
-    pub(super) fn unsupported(&mut self, what: &str, end: Option<SyntaxKind>, statement: bool) {
-        let start = self.kind();
-        let name = start.name();
-        self.error(format!(
-            "`{name}` is a SystemVerilog {what} this parser does not read yet"
-        ));
-        let error = self.start(ERROR);
-        match end {
-            Some(end) => {
-                let mut depth = 0usize;
-                while !self.at(EOF) {
-                    let kind = self.kind();
-                    self.bump();
-                    if kind == start {
-                        depth += 1;
-                    } else if kind == end {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
-                    }
-                }
-            }
-            None if statement => self.skip_to_statement_end(),
-            None => self.recover_items(),
-        }
-        self.complete(error);
-    }
-
-    /// Skips to the end of the statement at the current token: its `;`, or
-    /// the keyword that closes a block it opened, blocks counted so a `;`
-    /// inside one does not end it (§9.3).
-    pub(super) fn skip_to_statement_end(&mut self) {
-        let mut depth = 0usize;
-        while !self.at(EOF) {
-            let kind = self.kind();
-            if kind.is_block_start() || kind.is_case_keyword() {
-                depth += 1;
-            } else if kind.is_block_end() || kind == KW_endcase {
-                if depth == 0 {
-                    return;
-                }
-                depth -= 1;
-                self.bump();
-                if depth == 0 {
-                    return;
-                }
-                continue;
-            }
-            self.bump();
-            if kind == SEMI && depth == 0 {
-                return;
-            }
-        }
     }
 
     /// `package name ; { item } endpackage [: name]` (§A.1.1, §26.1).
@@ -808,7 +731,7 @@ impl<'s> Parser<'s> {
 
     /// `nettype data_type name [dimension] [with [function|task] [data_type]
     /// name [ ( ports ) ]] ;` (§A.2.1.1, §6.6.7).
-    fn nettype_decl(&mut self) {
+    pub(super) fn nettype_decl(&mut self) {
         let mark = self.start(NETTYPE_DECL);
         self.bump();
         self.sv_data_type();
@@ -1238,6 +1161,7 @@ impl<'s> Parser<'s> {
             kind if kind.is_case_keyword() => self.generate_case(),
             KW_for => self.generate_for(),
             KW_class | KW_interface | KW_virtual if self.sv_at_class_decl() => self.class_decl(),
+            KW_checker => self.checker_decl(),
             KW_clocking => self.clocking_decl(),
             KW_default if self.nth(1) == KW_clocking => self.clocking_decl(),
             KW_default if self.nth(1) == KW_disable => self.default_disable_decl(),
@@ -1260,17 +1184,10 @@ impl<'s> Parser<'s> {
             {
                 self.assertion_after(2)
             }
-            kind if kind.is_unsupported_item() => self.unsupported_item(),
             IDENT | ESCAPED_IDENT if self.sv_at_declaration() => self.sv_typed_decl(),
             _ => return false,
         }
         true
-    }
-
-    /// Reports an item of the verification half of IEEE 1800 that is not
-    /// parsed yet, naming it, and skips it.
-    fn unsupported_item(&mut self) {
-        self.unsupported("declaration", self.unsupported_end(self.kind()), false);
     }
 
     /// Whether an identifier at the start of an item opens a declaration
@@ -1754,10 +1671,8 @@ impl<'s> Parser<'s> {
                 self.opt_signing();
                 self.packed_dimensions();
             }
-            kind if kind.is_unsupported_item()
-                || matches!(kind, KW_cover | KW_randcase | KW_randsequence) =>
-            {
-                let name = kind.name();
+            KW_cover | KW_randcase | KW_randsequence => {
+                let name = self.kind().name();
                 self.error(format!(
                     "`{name}` is a SystemVerilog construct this parser does not read in an expression"
                 ));

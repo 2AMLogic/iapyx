@@ -35,6 +35,10 @@
 //! that binary, and the files of [`SV_DEFERRED`] are the exception: a
 //! construct of the verification half of the language that is not read
 //! yet, of which the suite holds none at the pinned revision.
+//!
+//! The suite holds no chapter for checkers (§17), so the third test probes
+//! their forms by hand ([`CHECKER_PROBES`]): every probe parses here, and a
+//! probe a reference parses must.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -607,13 +611,11 @@ fn sv_icarus(binary: &Path, tests: &Path, file: &Path) -> Outcome {
     }
 }
 
-/// What Verilator does with a file: its lint reads the whole grammar and
-/// reports a syntax error as such, and everything it refuses after parsing,
-/// an unsupported construct or a type it cannot elaborate, as another
-/// error.
-fn sv_verilator(binary: &Path, tests: &Path, file: &Path) -> Outcome {
+/// What Verilator does with a file, and whether what it reports after
+/// parsing is a construct it does not support, its `%Error-UNSUPPORTED`.
+fn sv_verilator_detailed(binary: &Path, tests: &Path, file: &Path) -> (Outcome, bool) {
     let Ok(source) = fs::read_to_string(file) else {
-        return Outcome::SyntaxError;
+        return (Outcome::SyntaxError, false);
     };
     let mut command = Command::new(binary);
     command.args(["--lint-only", "--timing", "-Wno-fatal"]);
@@ -626,20 +628,31 @@ fn sv_verilator(binary: &Path, tests: &Path, file: &Path) -> Outcome {
         .current_dir(tests)
         .stderr(Stdio::piped());
     match command.output() {
-        Ok(output) if output.status.success() => Outcome::Parses,
+        Ok(output) if output.status.success() => (Outcome::Parses, false),
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let syntax = stderr
                 .lines()
                 .any(|line| line.contains("%Error") && line.contains("syntax error"));
+            let unsupported = stderr
+                .lines()
+                .any(|line| line.contains("%Error-UNSUPPORTED"));
             if syntax {
-                Outcome::SyntaxError
+                (Outcome::SyntaxError, unsupported)
             } else {
-                Outcome::ElaborationFailure
+                (Outcome::ElaborationFailure, unsupported)
             }
         }
-        Err(_) => Outcome::SyntaxError,
+        Err(_) => (Outcome::SyntaxError, false),
     }
+}
+
+/// What Verilator does with a file: its lint reads the whole grammar and
+/// reports a syntax error as such, and everything it refuses after parsing,
+/// an unsupported construct or a type it cannot elaborate, as another
+/// error.
+fn sv_verilator(binary: &Path, tests: &Path, file: &Path) -> Outcome {
+    sv_verilator_detailed(binary, tests, file).0
 }
 
 /// Whether a test declares itself illegal (`:should_fail_because:`), which
@@ -857,6 +870,398 @@ fn every_systemverilog_test_of_the_covered_directories_parses() {
         "files of the suite that do not round-trip"
     );
     let _ = fs::remove_dir_all(&scratch);
+}
+
+// ---- checkers (§17) ---------------------------------------------------------
+//
+// The suite holds no chapter for checkers, so their forms are probed by
+// hand. Each probe of `CHECKER_PROBES` is a checker with what it exercises,
+// and the references read it in their SystemVerilog modes, as above: a
+// probe a reference parses must parse here. What a reference reports is
+// kept apart, because it says different things about a form. A syntax error
+// refuses the form. Verilator's unsupported construct, its
+// `%Error-UNSUPPORTED`, and its other errors come after a parse that
+// succeeded, so the probe counts as parsed; the two are recorded apart
+// here, and in `docs/syntax.md`.
+
+/// Probes of the checker of §17 (§A.1.5), each with what it exercises.
+const CHECKER_PROBES: [(&str, &str); 21] = [
+    (
+        "a checker at the compilation-unit scope, its ports, an assertion and its end label",
+        "checker check_valid(input bit clk, input bit valid);\n\
+         assert property (@(posedge clk) valid);\n\
+         endchecker : check_valid\n\
+         module top(input bit clk, valid);\n\
+         check_valid u(clk, valid);\n\
+         endmodule\n",
+    ),
+    (
+        "a checker in a module, with no end label",
+        "module top(input logic a);\n\
+         checker c;\n\
+         int x;\n\
+         endchecker\n\
+         int y;\n\
+         endmodule\n",
+    ),
+    (
+        "ports of each direction and formal type, with an attribute and a packed dimension",
+        "checker c ((* keep *) input logic [3:0] a, output bit b, untyped u, sequence s, \
+         property p, logic q);\n\
+         int x;\n\
+         endchecker : c\n\
+         module top(input logic [3:0] a, output bit b);\n\
+         c u1(a, b, a, a, a, a);\n\
+         endmodule\n",
+    ),
+    (
+        "port defaults: a constant, a port's name, a sequence and a property",
+        "checker c (input logic a, input logic b = 0, input logic c = a, \
+         input logic d = a ##1 b, input logic e = a |-> b);\n\
+         int x;\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "a random variable",
+        "checker c (input logic a);\n\
+         rand int r;\n\
+         int x;\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "data declarations: const, static, var, a typedef, a named type, an unpacked \
+         dimension and a queue",
+        "checker c (input logic a);\n\
+         int x;\n\
+         const int k = 1;\n\
+         static int s;\n\
+         var logic v;\n\
+         typedef logic [7:0] byte_t;\n\
+         byte_t b;\n\
+         byte_t arr [4];\n\
+         int q[$];\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "a `nettype` declaration",
+        "checker c (input logic a);\n\
+         nettype logic nt;\n\
+         int x;\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "an `event` variable",
+        "checker c (input logic a);\n\
+         event e;\n\
+         int x;\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "a package import and the type it brings",
+        "package p;\n\
+         typedef int word_t;\n\
+         endpackage : p\n\
+         checker c (input logic a);\n\
+         import p::*;\n\
+         word_t w;\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "a function with its lifetime and its end label",
+        "checker c (input logic a);\n\
+         function automatic int f(int y);\n\
+         return y + 1;\n\
+         endfunction : f\n\
+         int x;\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "a checker in a checker",
+        "checker outer (input logic a);\n\
+         checker inner (input logic b);\n\
+         int x;\n\
+         endchecker : inner\n\
+         int y;\n\
+         endchecker : outer\n\
+         module top(input logic a);\n\
+         outer u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "a property and a sequence declared in the body, with ports",
+        "checker c (input logic clk, input logic a);\n\
+         sequence s1 (logic x);\n\
+         x ##1 !x;\n\
+         endsequence : s1\n\
+         property p1 (logic x);\n\
+         @(posedge clk) x |=> !x;\n\
+         endproperty : p1\n\
+         int y;\n\
+         endchecker : c\n\
+         module top(input logic clk, a);\n\
+         c u1(clk, a);\n\
+         endmodule\n",
+    ),
+    (
+        "`let` declarations in the body and a use of each",
+        "checker c (input logic clk, input logic a);\n\
+         let is_hi(x) = x == 1;\n\
+         let big = a > 2;\n\
+         a2: assert property (@(posedge clk) is_hi(a));\n\
+         a3: assert property (@(posedge clk) big);\n\
+         endchecker : c\n\
+         module top(input logic clk, a);\n\
+         c u1(clk, a);\n\
+         endmodule\n",
+    ),
+    (
+        "a covergroup with a coverage option, bins and a cross",
+        "checker c (input logic clk, input logic [1:0] a);\n\
+         covergroup cg @(posedge clk);\n\
+         option.per_instance = 1;\n\
+         cp: coverpoint a { bins lo = {[0:1]}; bins hi = {[2:3]}; }\n\
+         x: cross cp, cp { ignore_bins i = binsof(cp) intersect {0}; }\n\
+         endgroup : cg\n\
+         int y;\n\
+         endchecker : c\n\
+         module top(input logic clk, input logic [1:0] a);\n\
+         c u1(clk, a);\n\
+         endmodule\n",
+    ),
+    (
+        "a genvar, and the generate constructs: a loop, a conditional, a case and a region",
+        "checker c (input logic clk, input logic a);\n\
+         genvar i;\n\
+         for (i = 0; i < 2; i++) begin : g\n\
+         int x;\n\
+         end\n\
+         if (1) begin : h\n\
+         int y;\n\
+         end else begin : k\n\
+         int z;\n\
+         end\n\
+         case (1) 1: begin : c1 int w; end default: begin : c2 int v; end endcase\n\
+         generate\n\
+         int q;\n\
+         endgenerate\n\
+         for (genvar j = 0; j < 2; j++) begin : g2\n\
+         assert property (@(posedge clk) a);\n\
+         end\n\
+         endchecker : c\n\
+         module top(input logic clk, a);\n\
+         c u1(clk, a);\n\
+         endmodule\n",
+    ),
+    (
+        "a default disable condition, a clocking block, a default clocking block and a \
+         global one",
+        "checker c (input logic clk, input logic rst);\n\
+         int x;\n\
+         default disable iff (rst);\n\
+         clocking cb @(posedge clk); input x; endclocking\n\
+         default clocking db @(posedge clk); input x; endclocking\n\
+         global clocking gb @(posedge clk); endclocking\n\
+         a1: assert property (@(posedge clk) x);\n\
+         endchecker : c\n\
+         module top(input logic clk, rst);\n\
+         c u1(clk, rst);\n\
+         endmodule\n",
+    ),
+    (
+        "assertions in the body: a labelled concurrent assertion, deferred immediate \
+         assertions, and the cover, assume and restrict forms",
+        "checker c (input logic clk, input logic a);\n\
+         int x;\n\
+         a1: assert property (@(posedge clk) a) else $error(\"no\");\n\
+         assert #0 (x == 0);\n\
+         c1: cover final (a);\n\
+         restrict property (@(posedge clk) a);\n\
+         cover property (@(posedge clk) !a);\n\
+         assume property (@(posedge clk) a);\n\
+         endchecker : c\n\
+         module top(input logic clk, a);\n\
+         c u1(clk, a);\n\
+         endmodule\n",
+    ),
+    (
+        "the elaboration system tasks",
+        "checker c (input logic a);\n\
+         $error(\"in checker\");\n\
+         $warning(\"w\");\n\
+         $fatal(1, \"bye\");\n\
+         $info(\"hi\");\n\
+         $fatal;\n\
+         endchecker : c\n\
+         module top(input logic a);\n\
+         c u1(a);\n\
+         endmodule\n",
+    ),
+    (
+        "an empty checker, with and without empty parentheses",
+        "checker c;\n\
+         endchecker\n\
+         checker d ();\n\
+         endchecker : d\n\
+         module top;\n\
+         c u1();\n\
+         endmodule\n",
+    ),
+    (
+        "attributes on the declaration, on a port and on an item",
+        "(* kind = \"chk\" *)\n\
+         checker c ((* keep *) input logic clk, input logic a);\n\
+         (* note *) int x;\n\
+         (* keep *) a1: assert property (@(posedge clk) a);\n\
+         endchecker : c\n\
+         module top(input logic clk, a);\n\
+         c u1(clk, a);\n\
+         endmodule\n",
+    ),
+    (
+        "a checker declared in a generate block of a module",
+        "module top(input logic a);\n\
+         if (1) begin : g\n\
+         checker d (input logic b);\n\
+         int y;\n\
+         endchecker : d\n\
+         d u2(a);\n\
+         end\n\
+         int x;\n\
+         endmodule\n",
+    ),
+];
+
+/// What a reference does with a checker probe.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Verdict {
+    /// Parsed, and nothing reported.
+    Clean,
+    /// Parsed, and then reported as a construct the reference does not support.
+    Unsupported,
+    /// Parsed, and then refused by a stage after parsing.
+    Later,
+    /// Refused for its syntax.
+    SyntaxError,
+}
+
+impl Verdict {
+    /// Whether the reference's parser read the probe.
+    fn parsed(self) -> bool {
+        !matches!(self, Verdict::SyntaxError)
+    }
+}
+
+/// What Icarus Verilog does with a checker probe.
+fn checker_icarus(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
+    match sv_icarus(binary, scratch, file) {
+        Outcome::Parses => Verdict::Clean,
+        Outcome::SyntaxError => Verdict::SyntaxError,
+        Outcome::ElaborationFailure => Verdict::Later,
+    }
+}
+
+/// What Verilator does with a checker probe.
+fn checker_verilator(binary: &Path, scratch: &Path, file: &Path) -> Verdict {
+    match sv_verilator_detailed(binary, scratch, file) {
+        (Outcome::Parses, _) => Verdict::Clean,
+        (Outcome::SyntaxError, _) => Verdict::SyntaxError,
+        (Outcome::ElaborationFailure, true) => Verdict::Unsupported,
+        (Outcome::ElaborationFailure, false) => Verdict::Later,
+    }
+}
+
+#[test]
+fn every_checker_probe_a_reference_parses_is_parsed() {
+    // The forms the checker row of the coverage table claims are read,
+    // references or not.
+    let mut unread = Vec::new();
+    for (name, source) in CHECKER_PROBES {
+        let parsed = iapyx_syntax::parse_systemverilog(source);
+        if !parsed.is_ok() || parsed.syntax().text() != source {
+            unread.push(format!("{name}:\n{}", parsed.render("probe.sv")));
+        }
+    }
+    assert!(
+        unread.is_empty(),
+        "checker probes this parser does not read:\n{}",
+        unread.join("\n")
+    );
+    let (Some(iverilog), Some(verilator)) = (iverilog(), verilator()) else {
+        eprintln!("skipped: Icarus Verilog or Verilator is not on PATH");
+        assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
+        return;
+    };
+    for (name, binary) in [("Icarus Verilog", &iverilog), ("Verilator", &verilator)] {
+        let version = Command::new(binary)
+            .arg(if name == "Verilator" {
+                "--version"
+            } else {
+                "-V"
+            })
+            .output()
+            .map(|output| {
+                let text = [output.stdout, output.stderr].concat();
+                String::from_utf8_lossy(&text).into_owned()
+            })
+            .unwrap_or_default();
+        let first = version
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        eprintln!("oracle: {first}");
+    }
+    let scratch = std::env::temp_dir().join(format!(
+        "iapyx-syntax-conformance-checkers-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&scratch).unwrap();
+    let mut failures = Vec::new();
+    for (index, (name, source)) in CHECKER_PROBES.iter().enumerate() {
+        let file = scratch.join(format!("probe{index}.sv"));
+        fs::write(&file, source).unwrap();
+        let icarus = checker_icarus(&iverilog, &scratch, &file);
+        let verilator = checker_verilator(&verilator, &scratch, &file);
+        let _ = fs::remove_file(&file);
+        eprintln!("  {name}: Icarus Verilog {icarus:?}, Verilator {verilator:?}");
+        if icarus.parsed() || verilator.parsed() {
+            let parsed = iapyx_syntax::parse_systemverilog(source);
+            if !parsed.is_ok() {
+                failures.push(format!(
+                    "{name}: {}",
+                    parsed.render("probe.sv").lines().next().unwrap_or_default()
+                ));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&scratch);
+    assert!(
+        failures.is_empty(),
+        "{} checker probes a reference parses did not parse:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 /// `Some(true)` when `source` parses as IEEE 1800 without a diagnostic;

@@ -2,7 +2,7 @@
 
 **Status: nothing simulates yet.** The workspace holds the kernel's value
 layer, the preprocessor and the lexer and parser for Verilog-2005 and
-SystemVerilog (all but the checker), and the `iapyx` crate holds a
+SystemVerilog, and the `iapyx` crate holds a
 placeholder. This document is the map the engine is
 built into: the crates, the path data takes from source text to results, and
 the rules that keep the map true to the repository as code lands.
@@ -25,7 +25,7 @@ workspace member as `Cargo.toml` names it.
 | `tools/result-compare` | tool | built | Compares two simulation runs: value change dumps signal by signal at each time with four-state values, `$display` output as text under a normalisation list, and exit status and `$finish` time ([README](../tools/result-compare/README.md), [rules](comparison.md)). It takes no part in a run. |
 | `tools/timing-census` | tool | built | Counts the gate-level timing and SDF constructs in pinned cell libraries; the census behind [`gate-level.md`](gate-level.md). It takes no part in a run. |
 | `iapyx-preproc` | preprocessing | built | Compiler directives resolved: macros, includes, conditionals and `line`, with a source map back to the original text ([README](../iapyx-preproc/README.md)). |
-| `iapyx-syntax` | parsing | built | A hand-written lexer and parser for IEEE 1364-2005 and for IEEE 1800, its synthesizable half and all of its verification half but the checker, producing a lossless syntax tree, a typed view over it, and one diagnostic per bad construct with its line and column. See [syntax.md](syntax.md) and [grammar-coverage.md](grammar-coverage.md). |
+| `iapyx-syntax` | parsing | built | A hand-written lexer and parser for IEEE 1364-2005 and for IEEE 1800, its synthesizable half and all of its verification half, producing a lossless syntax tree, a typed view over it, and one diagnostic per bad construct with its line and column. See [syntax.md](syntax.md) and [grammar-coverage.md](grammar-coverage.md). |
 | `iapyx-value` | kernel values | built | Four-state vectors as two bit-planes, the operators of the standard, and net strengths. |
 
 *Built* means the crate is a workspace member today. *Planned* means a

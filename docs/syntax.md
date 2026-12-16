@@ -56,14 +56,13 @@ IEEE 1364 (§A.7.5.2). Verilog-2005 therefore refuses `y = a &&& b;` rather
 than reading `a && &b`, as the pinned Icarus Verilog does.
 
 The verification half of IEEE 1800, the classes, the assertions, the
-constraints, the coverage, the clocking blocks and the program blocks,
-is read by the productions in `parser/verification.rs`, each into a node
-of its own kind ([grammar-coverage.md](grammar-coverage.md)). What is
-left, the checker of §17, is not skipped silently either: the parser
-reports it by name, `checker` is a SystemVerilog declaration this parser
-does not read yet, and skips it whole, to the keyword that closes it, so
-the rest of the file is parsed and one file reports one such diagnostic
-per construct.
+constraints, the coverage, the clocking blocks, the checkers and the
+program blocks, is read by the productions in `parser/verification.rs`,
+each into a node of its own kind
+([grammar-coverage.md](grammar-coverage.md)). A keyword that opens a
+construct no production reads where it stands is reported by name rather
+than skipped silently, so the rest of the file is parsed and one file
+reports one such diagnostic per construct.
 
 A property or a sequence expression is read in layers over the boolean
 expression. Sequence delays and the `throughout`, `within` and
@@ -326,9 +325,51 @@ the file still parses.
   an empty concatenation `{}` is the empty queue or string (§5.11).
 - `(lvalue = expression)` and `(lvalue += expression)` are assignments
   within an expression, in parentheses (§11.3.6).
-- A `checker` in the middle of a file is skipped to its `endchecker`,
-  counting the nested ones; a statement of the checker half is skipped to
-  its `;`, or to the end of a block it opened.
+- A checker (§17, §A.1.5) is a `CHECKER_DECL`: `checker name [ ( ports )
+  ] ; { item } endchecker [: name]`, a description of the compilation
+  unit or an item wherever a module's body takes one. A port is a
+  `TF_PORT` with its attributes, an optional `input` or `output`
+  direction, a `property_formal_type` (`data_type_or_implicit`,
+  `sequence`, `property` or `untyped`) and an optional default read as a
+  `property_actual_arg` (§A.2.10), so a sequence or a property may be the
+  default. `CheckerDecl::ports` gives them as `ArgList::ports` does for a
+  property, with `TfPort::direction` and `TfPort::default_value`; a
+  default is the value of the port's `DECL_ITEM`, so an attribute before
+  the port is not taken for its name. Each item of the body is a
+  `CHECKER_ITEM`, and `CheckerItem::kind` says what it declares: a data
+  declaration, a `rand` variable included (`VarDecl::is_rand`), a
+  `typedef`, a package import, a `nettype`, a function, a nested checker,
+  a property, a sequence, a `let`, a covergroup, a `genvar`, a clocking
+  block, a `default disable iff`, an assertion that stands in the body, a
+  generate construct or an elaboration system task. `CheckerDecl::name`
+  and `CheckerDecl::end_label` give its names. A checker takes no
+  parameter port list: `checker c #(...)` is reported once, and the list
+  is kept.
+- What a module's body admits and a checker does not, a task, a process,
+  a parameter, a net or an instantiation, is reported once and then read
+  as the item it would be, so it is skipped whole and the body goes on
+  after it. An immediate assertion in a checker body is deferred (§16.4):
+  `assert (x);` is reported, and `assert #0 (x);` and `assert final (x);`
+  are read. Inside a checker's generate blocks the items are read as a
+  module's are. `overload_declaration`, which A.1.5 lists among the
+  checker items, is not read.
+- The references disagree on the checker, and Icarus Verilog 13.0 is no
+  oracle for it: `-g2012` reports a syntax error on every checker.
+  Verilator 5.054 (`--lint-only --timing -Wno-fatal`) reads the
+  declaration and every item above, and reports some of them unsupported
+  after the parse: a checker below the compilation-unit scope, a port of
+  `sequence` or `property` type, a port default, a `rand` variable, a
+  `nettype` declaration and a checker in a checker. It refuses for its
+  syntax what A.1.5 does not list, a task, a parameter, a net
+  declaration, an instantiation, a class and an `overload_declaration`
+  among them, and it refuses `randc` in a checker. It accepts `initial`
+  and `always` in a checker body, which the list of checker items does
+  not have: this parser reports them, as the standard decides. A checker
+  is instantiated where a module is: Verilator requires the instance's
+  name, `c u1(a);`, and refuses `c (a);`, and this parser reads both as
+  it reads a module instantiation. The probes are `CHECKER_PROBES` of
+  `tests/conformance.rs`, and a probe a reference parses is required to
+  parse.
 - A class declaration can specify its lifetime before the name, as in
   `class automatic C` or `class static C`.
 - A method may be declared outside its class, `function void C::m()`, and
@@ -415,6 +456,16 @@ the construct it uses, and the test reports an entry whose file no
 longer needs it; at the pinned revision the list is empty. The numbers
 are in the crate's README.
 
+The suite holds no chapter for checkers (§17), so their forms are probed
+by hand. `CHECKER_PROBES` of `tests/conformance.rs` holds a checker for
+each form the A.1.5 rows claim, and the test runs both references on each
+of them the way the suite test does: every probe parses here, and a probe
+a reference parses is required to parse. Icarus Verilog 13.0 refuses every
+checker for its syntax. Verilator 5.054 reads all twenty-one: it reports
+seven unsupported after the parse, and accepts the other fourteen. The
+test prints each verdict, and the disagreements are under "Forms of IEEE
+1800 that look like gaps".
+
 ## Growing into SystemVerilog
 
 - Every token and keyword is a variant of `SyntaxKind`, and the keyword
@@ -435,8 +486,8 @@ are in the crate's README.
   `.*` port connection, and a `parameter` inside a block.
 - What is read of IEEE 1800 and what is not is tracked by grammar
   section in [grammar-coverage.md](grammar-coverage.md), with a test
-  that keeps the table true. Of the verification half of the language only
-  the checker is not read yet.
+  that keeps the table true. No construct of the verification half is
+  left unread as a whole; what is not read of it is named by its row.
 
 ## Measuring
 

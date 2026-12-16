@@ -1,7 +1,7 @@
 //! The productions of the verification half of IEEE 1800: program blocks
 //! (§24), classes (§8), constraints and randomization (§18), assertions,
-//! properties and sequences (§16), clocking blocks (§14), covergroups (§19)
-//! and the direct programming interface (§35).
+//! properties and sequences (§16), clocking blocks (§14), checkers (§17),
+//! covergroups (§19) and the direct programming interface (§35).
 //!
 //! Like [`super::sv`], every function here is reached from the shared
 //! productions in the parent module, at the place a construct may appear.
@@ -1840,6 +1840,222 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
+    // ---- checkers ---------------------------------------------------------------
+
+    /// `checker_declaration` (§A.1.5, §17.2): `checker name [ ( ports ) ] ;
+    /// { item } endchecker [: name]`. The items stand between the `;` and
+    /// the `endchecker`, each in a node of its own.
+    pub(super) fn checker_decl(&mut self) {
+        let mark = self.start(CHECKER_DECL);
+        self.attributes();
+        if !self.enter_nest() {
+            self.complete(mark);
+            return;
+        }
+        self.bump();
+        self.name();
+        if self.at(HASH) {
+            // A checker takes no parameters (§17.2). The list is read, and
+            // reported once, rather than left to the items.
+            self.error("a checker has no parameter port list");
+            self.param_list_paren();
+        }
+        if self.at_paren_expr() {
+            self.checker_ports();
+        }
+        self.expect(SEMI);
+        while !self.at_checker_end() {
+            let before = self.raw();
+            self.begin_item();
+            let item = self.start(CHECKER_ITEM);
+            self.checker_item();
+            self.complete(item);
+            // A system task call opens an item here and nowhere else: the
+            // next item reads it whole, as an elaboration system task or as
+            // one a checker does not admit. Item recovery would take the
+            // call for junk, a token at a time.
+            if !self.at(SYSTEM_IDENT) {
+                self.report_unread_token("checker item");
+                self.recover_items();
+            }
+            if self.raw() == before {
+                let error = self.start(ERROR);
+                self.bump();
+                self.complete(error);
+            }
+        }
+        self.expect(KW_endchecker);
+        self.end_label();
+        self.leave_nest();
+        self.complete(mark);
+    }
+
+    /// Whether an elaboration system task stands here, `$fatal`, `$error`,
+    /// `$warning` or `$info` (§20.2): an item a checker's body admits.
+    fn at_elaboration_task(&self) -> bool {
+        self.at(SYSTEM_IDENT) && is_elaboration_task(self.text())
+    }
+
+    /// Whether the item loop of a checker body ends here: its `endchecker`,
+    /// the keyword that closes the construct around the body, or the start
+    /// of a new description. A nested checker is none of these: its items
+    /// are read by its own declaration.
+    fn at_checker_end(&self) -> bool {
+        matches!(
+            self.kind(),
+            EOF | KW_endmodule
+                | KW_endgenerate
+                | KW_endfunction
+                | KW_endtask
+                | KW_end
+                | KW_endcase
+                | KW_endprimitive
+                | KW_endspecify
+                | KW_endconfig
+                | KW_endtable
+        ) || self.kind().is_verification_end()
+            || self.at_end_of_description()
+    }
+
+    /// `( checker_port_list )`: the ports of a checker (§A.1.5). A port is
+    /// a `checker_port_item`: its attributes, an optional `input` or
+    /// `output` direction, a `property_formal_type` and its name with its
+    /// dimensions, and an optional default read as a `property_actual_arg`
+    /// (§A.2.10), which a sequence or a property may be.
+    fn checker_ports(&mut self) {
+        let list = self.start(ARG_LIST);
+        self.expect(LPAREN);
+        while !self.at_any(&[RPAREN, EOF]) {
+            let before = self.raw();
+            self.reset_suppress();
+            let port = self.start(TF_PORT);
+            self.attributes();
+            if self.at_any(&[KW_input, KW_output]) {
+                self.bump();
+            }
+            self.assertion_port_type();
+            let item = self.start(DECL_ITEM);
+            self.name();
+            self.unpacked_dimensions();
+            if self.eat(EQ) {
+                self.assertion_expr(AssertionContext::Property);
+            }
+            self.complete(item);
+            self.complete(port);
+            if !self.eat(COMMA) || self.raw() == before {
+                break;
+            }
+        }
+        self.expect(RPAREN);
+        self.complete(list);
+    }
+
+    /// One `checker_item` (§A.1.5): a `checker_or_generate_item_declaration`
+    /// or a `checker_generate_item`, and an assertion that stands in the
+    /// body (§A.6.15). What a module's body admits and a checker does not,
+    /// a task, a process or a parameter, is reported and then read as the
+    /// module item it would be, so it is skipped whole and the body goes on
+    /// at its end.
+    fn checker_item(&mut self) {
+        self.attributes();
+        match self.kind() {
+            SEMI => self.bump(),
+            KW_property => self.property_decl(),
+            KW_sequence => self.sequence_decl(),
+            KW_let => self.let_decl(),
+            KW_covergroup => self.covergroup_decl(),
+            KW_checker => self.checker_decl(),
+            KW_function => self.function_decl(),
+            KW_genvar => self.simple_decl(GENVAR_DECL),
+            KW_clocking => self.clocking_decl(),
+            KW_default if self.nth(1) == KW_clocking => self.clocking_decl(),
+            KW_default if self.nth(1) == KW_disable => self.default_disable_decl(),
+            KW_global if self.nth(1) == KW_clocking => self.clocking_decl(),
+            // The generate constructs of `checker_generate_item` (§A.4.2)
+            // and the elaboration system task (§20.2).
+            KW_if => self.generate_if(),
+            kind if kind.is_case_keyword() => self.generate_case(),
+            KW_for => self.generate_for(),
+            KW_generate => self.generate_region(),
+            _ if self.at_elaboration_task() => self.system_task_enable(),
+            // An assertion item with its optional label, `name : assert ...`
+            // (§A.6.10).
+            IDENT | ESCAPED_IDENT
+                if self.nth(1) == COLON
+                    && matches!(self.nth(2), KW_assert | KW_assume | KW_cover | KW_restrict) =>
+            {
+                self.checker_assertion(2)
+            }
+            KW_assert | KW_assume | KW_cover | KW_restrict => self.checker_assertion(0),
+            // The `data_declaration` alternatives (§A.2.1.1) and a random
+            // variable of a checker (§18).
+            KW_typedef => self.typedef_decl(),
+            KW_import if self.nth(1) != STRING => self.import_decl(),
+            KW_nettype => self.nettype_decl(),
+            KW_rand | KW_randc => self.rand_decl(),
+            KW_var | KW_const | KW_static | KW_automatic | KW_struct | KW_union | KW_enum
+            | KW_event => self.sv_data_declaration(VAR_DECL),
+            KW_type if self.nth(1) == LPAREN => self.sv_data_declaration(VAR_DECL),
+            KW_virtual => self.sv_data_declaration(VAR_DECL),
+            kind if kind.is_data_type_keyword() => self.var_decl(),
+            IDENT | ESCAPED_IDENT if self.sv_at_declaration() => self.sv_typed_decl(),
+            // A method prototype of a class, `extern` or `pure virtual`, is
+            // a class item, not a checker item. It is read to the `;` of
+            // its header, so a body after it is not taken for statements.
+            KW_extern | KW_pure => {
+                self.error(format!("expected a checker item, found {}", self.found()));
+                while self.at_any(&[
+                    KW_extern,
+                    KW_pure,
+                    KW_virtual,
+                    KW_static,
+                    KW_protected,
+                    KW_local,
+                ]) {
+                    self.bump();
+                }
+                self.method_decl(true);
+            }
+            // A call of another system task is a statement, not an item.
+            SYSTEM_IDENT => {
+                self.error(format!("expected a checker item, found {}", self.found()));
+                self.system_task_enable();
+            }
+            _ => {
+                self.error(format!("expected a checker item, found {}", self.found()));
+                self.item_content();
+            }
+        }
+    }
+
+    /// A random variable of a checker (§18): `[rand | randc]
+    /// data_declaration`, the qualifier a token of the declaration.
+    fn rand_decl(&mut self) {
+        let mark = self.start(VAR_DECL);
+        self.bump();
+        self.sv_data_declaration_body();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// An assertion that stands in a checker body (§A.6.15): a concurrent
+    /// assertion, or an immediate assertion in its deferred forms, `#0` and
+    /// `final` (§16.4). The tokens before the assertion's keyword, `label`
+    /// of them, are its label.
+    fn checker_assertion(&mut self, label: usize) {
+        let kind = self.nth(label);
+        if kind == KW_restrict || matches!(self.nth(label + 1), KW_property | KW_sequence) {
+            self.concurrent_assertion(kind);
+        } else {
+            if !matches!(self.nth(label + 1), HASH | KW_final) {
+                self.error(
+                    "expected `#0` or `final`: only a deferred immediate assertion stands in a checker body",
+                );
+            }
+            self.immediate_assertion();
+        }
+    }
+
     // ---- covergroups ------------------------------------------------------------
 
     /// `covergroup_declaration` (§A.1.5, §19): `covergroup name [ ( [event]
@@ -2299,4 +2515,10 @@ impl<'s> Parser<'s> {
             self.bump();
         }
     }
+}
+
+/// Whether a system identifier names an elaboration system task (§20.2):
+/// `$fatal`, `$error`, `$warning` or `$info`.
+fn is_elaboration_task(name: &str) -> bool {
+    matches!(name, "$fatal" | "$error" | "$warning" | "$info")
 }

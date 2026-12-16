@@ -874,6 +874,11 @@ pub enum SyntaxKind {
     DPI_IMPORT_DECL,
     /// `export "DPI-C" [context] function|task name ;` (§A.2.3, §35.5).
     DPI_EXPORT_DECL,
+    /// `checker name [ ( ports ) ] ; { item } endchecker [: name]` (§A.1.5,
+    /// §17).
+    CHECKER_DECL,
+    /// One item of a checker body (§A.1.5 `checker_item`).
+    CHECKER_ITEM,
 }
 
 use crate::Language;
@@ -1290,21 +1295,16 @@ impl SyntaxKind {
         matches!(self, Self::KW_unique | Self::KW_unique0 | Self::KW_priority)
     }
 
-    /// Whether a keyword opens a description of IEEE 1800 that the parser
-    /// does not read yet: a checker (§17).
-    pub fn is_unsupported_description(self) -> bool {
-        self == Self::KW_checker
-    }
-
     /// Whether a keyword opens an item of the verification half of IEEE
-    /// 1800, in a body or in a class: a class, a program, a clocking
-    /// block, a property, a sequence, a covergroup, a constraint, or a method or a
-    /// property of a class with its qualifiers.
+    /// 1800, in a body or in a class: a class, a program, a checker, a
+    /// clocking block, a property, a sequence, a covergroup, a constraint,
+    /// or a method or a property of a class with its qualifiers.
     pub fn is_verification_item(self) -> bool {
         matches!(
             self,
             Self::KW_class
                 | Self::KW_program
+                | Self::KW_checker
                 | Self::KW_clocking
                 | Self::KW_property
                 | Self::KW_sequence
@@ -1337,13 +1337,6 @@ impl SyntaxKind {
                 | Self::KW_endgroup
                 | Self::KW_endchecker
         )
-    }
-
-    /// Whether a keyword opens a construct of the verification half of IEEE
-    /// 1800, in a body or in an expression, that the parser does not read
-    /// yet.
-    pub fn is_unsupported_item(self) -> bool {
-        self.is_unsupported_description()
     }
 
     /// Whether a keyword names a gate type (§7.1) or a switch type (§7.1.5).

@@ -63,7 +63,8 @@ totals below disagree with the table.
 | A.1.5 | `covergroup_declaration`, `coverpoint` with an optional typed label, labeled or unlabeled `cross`, `bins_or_options` in all six alternatives (a bin array with an empty or sized `[ ]`, a `{ range list }` with a `with ( expr )` filter, a `trans_list` of several `( trans_set )`, a set expression, `default`, `default sequence`, each with its trailing `iff ( expr )`), a `with` filter after the `intersect` range list of a cross bin, `coverage_option` (§19) | partial | No test of the suite covers the row. The `@@( ... )` event of IEEE 1800-2009 is not read. | `covergroup_decl`, `coverpoint_decl`, `cross_decl`, `bins_decl` | `tests/systemverilog.rs::covergroups_and_the_direct_programming_interface`, `tests/systemverilog.rs::a_labeled_coverage_cross_keeps_its_coverpoints`, `tests/systemverilog.rs::coverpoints_keep_the_type_separate_from_the_label`, `tests/systemverilog.rs::a_cross_bin_filter_follows_the_intersect_range_list`, `tests/systemverilog.rs::a_coverpoint_bin_reads_its_size_filter_guard_and_transition_list` |
 | A.1.5 | `property_declaration`, `sequence_declaration`, `property_port_list` and `sequence_port_list` with attributes and optional `local` directions, `assertion_variable_declaration` (§16.7, §16.15) | done | | `property_decl`, `sequence_decl`, `assertion_ports` | `tests/systemverilog.rs::assertions_properties_and_sequences`, `tests/systemverilog.rs::an_omitted_end_label_is_not_the_declared_name`, `tests/systemverilog.rs::assertion_ports_keep_local_directions_and_declaration_boundaries`, `tests/systemverilog.rs::assertion_locals_read_the_whole_type`, `tests/systemverilog.rs::assertion_port_defaults_use_the_assertion_grammar`, `tests/systemverilog.rs::scoped_values_start_assertion_bodies` |
 | A.2.10 | `property_spec`, `property_expr`, `sequence_expr`, `cycle_delay_range`, `sequence_match_item`: repetitions and `first_match` in sequences, `if` and `case` in properties, `strong` and `weak` over a sequence, and property operators (§16.9, §16.12) | done | | `property_spec`, `property_iff` | `tests/systemverilog.rs::assertions_properties_and_sequences`, `tests/systemverilog.rs::and_binds_tighter_than_or_in_a_sequence`, `tests/systemverilog.rs::not_is_an_operand_of_the_binary_property_operators`, `tests/systemverilog.rs::a_sequence_repetition_and_a_cycle_delay_are_read_by_the_view`, `tests/systemverilog.rs::deeply_nested_sequence_prefixes_are_reported_not_a_crash`, `tests/systemverilog.rs::property_prefixes_bind_as_operands_on_either_side`, `tests/systemverilog.rs::delayed_assertions_expose_the_operator_and_its_operands`, `tests/systemverilog.rs::sequence_match_items_include_calls_assignments_and_increments`, `tests/systemverilog.rs::property_cases_keep_property_operands`, `tests/systemverilog.rs::sequence_operands_exclude_property_operators`, `tests/systemverilog.rs::strength_operators_take_a_sequence_operand`, `tests/systemverilog.rs::strength_keywords_are_reserved_in_sequences` |
-| A.1.5 | `checker_declaration` and the checker items of §17 | not started | The whole checker, the one construct of the verification half not read yet. | | |
+| A.1.5 | `checker_declaration`: `checker name [ ( ports ) ] ; { item } endchecker [: name]`, its port list of `checker_port_item`s, each with its attributes, the `input` or `output` of `checker_port_direction`, a `property_formal_type` (`data_type_or_implicit`, `sequence`, `property` or `untyped`) and a default that is a `property_actual_arg`, a sequence or a property (§A.2.10) | done | | `checker_decl` | `tests/systemverilog.rs::checkers_are_read_at_the_compilation_unit_and_in_a_module`, `tests/systemverilog.rs::checker_ports_keep_their_directions_types_and_defaults` |
+| A.1.5 | `checker_item`, by what a checker's body admits: `data_declaration`, `rand data_declaration`, `function_declaration`, `checker_declaration`, `assertion_item_declaration`, `covergroup_declaration`, `genvar_declaration`, `clocking_declaration`, `default disable iff statement ;`, `assertion_item`, `loop_generate_construct`, `conditional_generate_construct`, `generate_region`, `elaboration_system_task` (§17) | partial | `overload_declaration`, which neither reference parses. No test of the suite covers the row. | `checker_item` | `tests/systemverilog.rs::checker_items_are_read_by_their_kinds`, `tests/conformance.rs::every_checker_probe_a_reference_parses_is_parsed` |
 | A.3 | `gate_instantiation`, `udp_instantiation`, with strengths and delays | done | | `gate_instantiation` | `tests/syntax.rs::primitives_configurations_and_delays` |
 | A.4.1 | `module_instantiation`, `hierarchical_instance`, `list_of_port_connections` with `.*`, `.name` and `.name(expr)` | done | | `instantiation`, `port_connections` | `tests/syntax.rs::items_of_a_module_body_and_their_parts` |
 | A.4.2 | `generate_region`, `conditional_generate_construct`, `case_generate_construct`, `loop_generate_construct`, `generate_block`, `genvar_initialization`, in a region or directly in a body | done | | `generate_region`, `generate_if`, `generate_case`, `generate_for` | `tests/systemverilog.rs::generate_constructs_need_no_generate_keyword` |
@@ -93,10 +94,12 @@ totals below disagree with the table.
 
 ## Totals
 
-60 rows: 57 done, 2 partial, 1 not started.
+61 rows: 58 done, 3 partial, 0 not started.
 
-The checker of §17 is the one construct of the verification half that is
-not read; a covergroup is read without a test of the suite to show it.
+No construct of the verification half is left unread. A covergroup, a
+checker and the direct programming interface are read without a test of the
+suite to show them; the checker has probes of its own that the references
+read.
 
 ## How the table is kept true
 
@@ -106,8 +109,10 @@ not read; a covergroup is read without a test of the suite to show it.
   construct the parser does not read are its `SV_DEFERRED`, each checked to
   still need it. At the pinned revision the suite holds no chapter for
   checkers (§17), functional coverage (§19) or the direct programming
-  interface (§35), so those rows rest on their own tests. The record of a
-  run is in the crate's README.
+  interface (§35), so those rows rest on their own tests; the checker also
+  on the probes of the conformance test, which both references read in
+  their SystemVerilog modes, a probe a reference parses being required to
+  parse. The record of a run is in the crate's README.
 - A row that becomes done adds its test to the table in the same change;
   a row of the verification half that starts to be read moves out of the
   `not started` rows and gains a test.
@@ -133,7 +138,15 @@ forward `typedef` (§6.18), by name or by a keyword before the name,
 written with `name` standing for the type's identifier. Each probe is
 the declaration in a module's body, and a read one must parse into a
 single `TYPEDEF_DECL` that is a forward declaration of `t` and covers
-the whole probe. A row gains probes with an entry in the test's
+the whole probe.
+
+The A.1.5 `checker_item` row is the other: its alternatives are what a
+checker's body admits, each probe is the item in a checker's body, and a
+read one must parse into that checker's single `CHECKER_ITEM`. What a
+checker does not admit, a task, a process or a parameter, is no
+alternative of the production and has no probe.
+
+A row gains probes with an entry in the test's
 `PROBED_ROWS`: the section and the production that find the row, what
 the probe of a read alternative must parse into, and each alternative as
 the table writes it and as the text of its probe.

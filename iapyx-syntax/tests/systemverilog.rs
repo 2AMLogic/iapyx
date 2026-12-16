@@ -3,7 +3,9 @@
 //! Verilog-2005 through the typed view, what is reported as not read yet,
 //! and what stays Verilog-2005 when the same text is read as that.
 
-use iapyx_syntax::ast::{self, AstNode, Description, Expr, ExprKind, Item, Stmt, StmtKind};
+use iapyx_syntax::ast::{
+    self, AstNode, CheckerItemKind, Description, Expr, ExprKind, Item, Stmt, StmtKind,
+};
 use iapyx_syntax::{
     dump, lex, lex_in, parse, parse_systemverilog, Language,
     SyntaxKind::{self, *},
@@ -1701,42 +1703,15 @@ fn generate_constructs_need_no_generate_keyword() {
 
 #[test]
 fn what_is_not_read_yet_is_reported_by_name_and_the_rest_is_parsed() {
-    let parsed = parse_systemverilog(concat!(
-        "module m;\n",
-        "  checker c;\n",
-        "    int x;\n",
-        "  endchecker\n",
-        "  int y;\n",
-        "endmodule\n",
-        "module n; int z; endmodule\n",
-    ));
-    let rendered = parsed.render("test.sv");
-    assert_eq!(parsed.diagnostics().len(), 1, "{rendered}");
-    assert!(
-        rendered.contains("`checker` is a SystemVerilog declaration this parser does not read yet"),
-        "{rendered}"
-    );
-    let module = ast::ModuleDecl::cast(node(&parsed, MODULE_DECL)).unwrap();
-    let items: Vec<Item> = module.items().collect();
-    assert_eq!(
-        items.iter().map(Item::kind).collect::<Vec<_>>(),
-        [ERROR, VAR_DECL]
-    );
-    let descriptions = ast::SourceFile::cast(parsed.syntax())
-        .unwrap()
-        .descriptions()
-        .count();
-    assert_eq!(descriptions, 2);
-    assert_eq!(parsed.syntax().text(), parsed.source());
-    // The unsupported construct is skipped whole, to its end keyword.
-    assert!(node(&parsed, ERROR).text().starts_with("checker c;"));
-    assert!(node(&parsed, ERROR).text().ends_with("endchecker"));
     // A keyword that opens a statement of the verification half in an
-    // expression is reported the same way.
+    // expression is reported by name.
     let expression = parse_systemverilog("module m; initial x = cover; endmodule");
     assert!(expression.render("test.sv").contains(
         "`cover` is a SystemVerilog construct this parser does not read in an expression"
     ));
+    // A keyword that opens a declaration is not an operand either.
+    let operand = parse_systemverilog("module m; initial x = checker; endmodule");
+    assert!(!operand.is_ok());
     ok("module m; initial r = y.randomize() with { x > 0; }; endmodule");
     // What the verification half adds to a body is read, each construct
     // into a node of its own kind.
@@ -1749,6 +1724,9 @@ fn what_is_not_read_yet_is_reported_by_name_and_the_rest_is_parsed() {
         "  sequence s;\n",
         "    @(posedge clk) a ##1 b;\n",
         "  endsequence\n",
+        "  checker c;\n",
+        "    int x;\n",
+        "  endchecker\n",
         "  initial begin\n",
         "    assert (y == 0) else $error(\"bad\");\n",
         "    y = 1;\n",
@@ -1774,6 +1752,33 @@ fn what_is_not_read_yet_is_reported_by_name_and_the_rest_is_parsed() {
     assert_eq!(of_kind(SEQUENCE_DECL).len(), 1);
     assert_eq!(of_kind(IMMEDIATE_ASSERTION).len(), 1);
     assert_eq!(of_kind(PROGRAM_DECL).len(), 1);
+    assert_eq!(
+        of_kind(CHECKER_DECL)
+            .iter()
+            .map(|node| node.text())
+            .collect::<Vec<_>>(),
+        ["checker c;\n    int x;\n  endchecker"]
+    );
+    assert_eq!(
+        of_kind(CHECKER_ITEM)
+            .iter()
+            .map(|node| node.text())
+            .collect::<Vec<_>>(),
+        ["int x;"]
+    );
+    let descriptions = ast::SourceFile::cast(read.syntax())
+        .unwrap()
+        .descriptions()
+        .count();
+    assert_eq!(descriptions, 3);
+    assert_eq!(read.syntax().text(), read.source());
+    assert_eq!(
+        ast::SourceFile::cast(read.syntax())
+            .unwrap()
+            .all_errors()
+            .count(),
+        0
+    );
 }
 
 #[test]
@@ -5477,4 +5482,585 @@ fn a_nested_program_parses_after_other_items_and_after_another_program() {
             .count();
         assert_eq!(programs, source.matches("endprogram").count(), "{source}");
     }
+}
+
+#[test]
+fn checkers_are_read_at_the_compilation_unit_and_in_a_module() {
+    // §A.1.5 `checker_declaration`: a description at the compilation-unit
+    // scope, an item of a body, and a checker in a checker.
+    let source = concat!(
+        "checker check_valid(input bit clk, input bit valid);\n",
+        "  assert property (@(posedge clk) valid);\n",
+        "endchecker : check_valid\n",
+        "module top(input bit clk, valid);\n",
+        "  check_valid u(clk, valid);\n",
+        "  checker inner;\n",
+        "    checker innermost;\n",
+        "    endchecker\n",
+        "    int x;\n",
+        "  endchecker\n",
+        "  int y;\n",
+        "endmodule\n",
+        "checker c;\n",
+        "endchecker\n",
+        "module last; endmodule\n",
+    );
+    let parsed = ok(source);
+    let descriptions: Vec<Description> = ast::SourceFile::cast(parsed.syntax())
+        .unwrap()
+        .descriptions()
+        .collect();
+    let [Description::Checker(unit), Description::Module(module), Description::Checker(empty), Description::Module(last)] =
+        descriptions.as_slice()
+    else {
+        panic!("unexpected descriptions: {descriptions:?}");
+    };
+    assert_eq!(unit.name(), Some("check_valid"));
+    assert_eq!(unit.end_label(), Some("check_valid"));
+    assert_eq!(
+        unit.text(),
+        "checker check_valid(input bit clk, input bit valid);\n  assert property (@(posedge clk) valid);\nendchecker : check_valid"
+    );
+    let unit_items: Vec<ast::CheckerItem> = unit.items().collect();
+    assert_eq!(unit_items.len(), 1);
+    assert!(matches!(
+        unit_items[0].kind(),
+        CheckerItemKind::Assertion(node) if node.kind() == CONCURRENT_ASSERTION
+    ));
+    assert_eq!(descriptions[1].name(), Some("top"));
+    assert_eq!(descriptions[3].name(), Some("last"));
+    assert_eq!(last.items().count(), 0);
+
+    let items: Vec<Item> = module.items().collect();
+    assert_eq!(
+        items.iter().map(Item::kind).collect::<Vec<_>>(),
+        [INSTANTIATION, CHECKER_DECL, VAR_DECL]
+    );
+    let Item::Checker(inner) = &items[1] else {
+        panic!("the checker is not an item of the module: {items:?}");
+    };
+    assert_eq!(inner.name(), Some("inner"));
+    assert!(inner.ports().is_none());
+    assert_eq!(inner.end_label(), None);
+    assert_eq!(
+        inner.text(),
+        "checker inner;\n    checker innermost;\n    endchecker\n    int x;\n  endchecker"
+    );
+    let inner_items: Vec<ast::CheckerItem> = inner.items().collect();
+    assert_eq!(inner_items.len(), 2);
+    let CheckerItemKind::Checker(nested) = inner_items[0].kind() else {
+        panic!(
+            "the first item is not a nested checker: {:?}",
+            inner_items[0].kind()
+        );
+    };
+    assert_eq!(nested.name(), Some("innermost"));
+    assert_eq!(nested.text(), "checker innermost;\n    endchecker");
+    assert_eq!(nested.items().count(), 0);
+    assert!(matches!(
+        inner_items[1].kind(),
+        CheckerItemKind::Data(decl) if decl.names().len() == 1
+    ));
+    assert_eq!(items[2].syntax().text(), "int y;");
+
+    assert_eq!(empty.name(), Some("c"));
+    assert!(empty.ports().is_none());
+    assert_eq!(empty.items().count(), 0);
+    assert_eq!(empty.end_label(), None);
+    assert_eq!(empty.text(), "checker c;\nendchecker");
+}
+
+#[test]
+fn checker_ports_keep_their_directions_types_and_defaults() {
+    // §A.1.5 `checker_port_item`: `[input | output] property_formal_type
+    // name [property_actual_arg]`.
+    let parsed = ok(concat!(
+        "checker c ((* keep *) input logic [3:0] a, output bit b, untyped u,\n",
+        "            sequence s, property p, logic q = 1, input logic r = a,\n",
+        "            input logic [1:0] v [2], input logic t = a |-> b,\n",
+        "            input logic w = a ##1 b);\n",
+        "endchecker\n",
+    ));
+    let checker = ast::CheckerDecl::cast(node(&parsed, CHECKER_DECL)).unwrap();
+    let ports: Vec<ast::TfPort> = checker.ports().unwrap().ports().collect();
+    let port = |name: &str| {
+        ports
+            .iter()
+            .find(|port| port.name() == Some(name))
+            .unwrap_or_else(|| panic!("no port {name}"))
+    };
+    assert_eq!(ports.len(), 10);
+    assert_eq!(
+        ports.iter().map(|p| p.name()).collect::<Vec<_>>(),
+        [
+            Some("a"),
+            Some("b"),
+            Some("u"),
+            Some("s"),
+            Some("p"),
+            Some("q"),
+            Some("r"),
+            Some("v"),
+            Some("t"),
+            Some("w")
+        ]
+    );
+    assert_eq!(port("a").direction(), Some("input"));
+    assert_eq!(port("b").direction(), Some("output"));
+    for undirected in ["u", "s", "p", "q"] {
+        assert_eq!(port(undirected).direction(), None, "{undirected}");
+        assert!(!port(undirected).is_local(), "{undirected}");
+    }
+    assert_eq!(
+        port("a").syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* keep *)"
+    );
+    assert_eq!(
+        port("a").syntax().child_node(DIMENSION).unwrap().text(),
+        "[3:0]"
+    );
+    assert_eq!(port("u").text(), "untyped u");
+    assert_eq!(port("s").text(), "sequence s");
+    assert_eq!(port("p").text(), "property p");
+    assert_eq!(port("q").text(), "logic q = 1");
+    assert_eq!(
+        port("v")
+            .syntax()
+            .descendant(UNPACKED_DIMENSION)
+            .unwrap()
+            .text(),
+        "[2]"
+    );
+    assert_eq!(port("a").default_value(), None);
+    assert_eq!(port("q").default_value().unwrap().text(), "1");
+    assert_eq!(port("r").default_value().unwrap().text(), "a");
+    let property = port("t").default_value().unwrap();
+    assert_eq!(property.kind(), PROPERTY_EXPR);
+    assert_eq!(property.text(), "a |-> b");
+    let sequence = port("w").default_value().unwrap();
+    assert_eq!(sequence.kind(), SEQUENCE_EXPR);
+    assert_eq!(sequence.text(), "a ##1 b");
+    // A checker takes no parameter port list (§17.2): one diagnostic.
+    let header = "checker c #(parameter int N = 1) (input logic a);\nendchecker\n";
+    let parsed = round_trip(header);
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:1:11: error: a checker has no parameter port list\n"
+    );
+    assert_eq!(parsed.diagnostics().len(), 1);
+
+    // No other direction and no `local` makes a port.
+    for (header, diagnostic) in [
+        (
+            "checker c (inout logic a);\nendchecker\n",
+            "test.sv:1:12: error: expected a name\n",
+        ),
+        (
+            "checker c (local input logic a);\nendchecker\n",
+            "test.sv:1:12: error: expected a name\n",
+        ),
+    ] {
+        let parsed = round_trip(header);
+        let rendered = parsed.render("test.sv");
+        assert!(rendered.starts_with(diagnostic), "{header}{rendered}");
+        assert!(!parsed.is_ok(), "{header}");
+    }
+}
+
+/// What each item of a checker body declares, as a word.
+fn checker_item_words(items: &[ast::CheckerItem]) -> Vec<&'static str> {
+    items
+        .iter()
+        .map(|item| match item.kind() {
+            CheckerItemKind::Data(_) => "data",
+            CheckerItemKind::Typedef(_) => "typedef",
+            CheckerItemKind::Import(_) => "import",
+            CheckerItemKind::Nettype(_) => "nettype",
+            CheckerItemKind::Function(_) => "function",
+            CheckerItemKind::Checker(_) => "checker",
+            CheckerItemKind::Property(_) => "property",
+            CheckerItemKind::Sequence(_) => "sequence",
+            CheckerItemKind::Let(_) => "let",
+            CheckerItemKind::Covergroup(_) => "covergroup",
+            CheckerItemKind::Genvar(_) => "genvar",
+            CheckerItemKind::Clocking(_) => "clocking",
+            CheckerItemKind::DefaultDisable(_) => "default-disable",
+            CheckerItemKind::Assertion(_) => "assertion",
+            CheckerItemKind::Generate(_) => "generate",
+            CheckerItemKind::Task(_) => "task",
+            CheckerItemKind::Error(_) => "error",
+        })
+        .collect()
+}
+
+#[test]
+fn checker_items_are_read_by_their_kinds() {
+    // §A.1.5 `checker_item`: the declarations, the generate items and the
+    // assertions a checker admits, each in a `CHECKER_ITEM` of its own.
+    let parsed = ok(concat!(
+        "package p; typedef int word_t; endpackage\n",
+        "checker c (input logic clk, input logic [1:0] a, input logic rst);\n",
+        "  int x;\n",
+        "  rand int r;\n",
+        "  var logic v;\n",
+        "  const word_t k = 1;\n",
+        "  typedef logic [7:0] byte_t;\n",
+        "  import p::*;\n",
+        "  nettype logic nt;\n",
+        "  event e;\n",
+        "  function automatic int f(int y);\n",
+        "    return y + 1;\n",
+        "  endfunction : f\n",
+        "  checker inner(input logic b);\n",
+        "    int z;\n",
+        "  endchecker : inner\n",
+        "  sequence s1;\n",
+        "    a[0] ##1 !a[0];\n",
+        "  endsequence\n",
+        "  property p1;\n",
+        "    @(posedge clk) a[0] |=> a[1];\n",
+        "  endproperty\n",
+        "  let is_zero(w) = w == 0;\n",
+        "  covergroup cg @(posedge clk);\n",
+        "    cp: coverpoint a;\n",
+        "  endgroup\n",
+        "  genvar i;\n",
+        "  default clocking cb @(posedge clk);\n",
+        "    input a;\n",
+        "  endclocking\n",
+        "  default disable iff (rst);\n",
+        "  a1 : assert property (@(posedge clk) a[0]) else $error(\"no\");\n",
+        "  assert #0 (x == 0);\n",
+        "  c1 : cover final (a[1]);\n",
+        "  restrict property (@(posedge clk) a);\n",
+        "  for (i = 0; i < 2; i++) begin : g\n",
+        "    int t;\n",
+        "  end\n",
+        "  if (a[1]) begin : h\n",
+        "    bit u;\n",
+        "  end\n",
+        "  case (a) 2'b01: begin : k int w; end endcase\n",
+        "  generate\n",
+        "    int q;\n",
+        "  endgenerate\n",
+        "  $warning(\"in checker\");\n",
+        "endchecker : c\n",
+    ));
+    let checker = ast::CheckerDecl::cast(node(&parsed, CHECKER_DECL)).unwrap();
+    let items: Vec<ast::CheckerItem> = checker.items().collect();
+    assert_eq!(
+        checker_item_words(&items),
+        [
+            "data",
+            "data",
+            "data",
+            "data",
+            "typedef",
+            "import",
+            "nettype",
+            "data",
+            "function",
+            "checker",
+            "sequence",
+            "property",
+            "let",
+            "covergroup",
+            "genvar",
+            "clocking",
+            "default-disable",
+            "assertion",
+            "assertion",
+            "assertion",
+            "assertion",
+            "generate",
+            "generate",
+            "generate",
+            "generate",
+            "task",
+        ]
+    );
+    assert_eq!(items[0].text(), "int x;");
+    let CheckerItemKind::Data(random) = &items[1].kind() else {
+        panic!("`rand int r;` is not a data item");
+    };
+    assert!(random.is_rand());
+    assert_eq!(random.names()[0].name(), Some("r"));
+    let CheckerItemKind::Data(variable) = &items[2].kind() else {
+        panic!("`var logic v;` is not a data item");
+    };
+    assert!(variable.is_var());
+    assert!(!variable.is_rand());
+    let CheckerItemKind::Data(constant) = &items[3].kind() else {
+        panic!("`const word_t k = 1;` is not a data item");
+    };
+    assert!(constant.is_const());
+    assert_eq!(constant.data_type().unwrap().text(), "word_t");
+    assert!(matches!(&items[4].kind(), CheckerItemKind::Typedef(t) if t.name() == Some("byte_t")));
+    assert!(matches!(&items[5].kind(), CheckerItemKind::Import(i) if i.text() == "import p::*;"));
+    assert_eq!(items[6].text(), "nettype logic nt;");
+    let CheckerItemKind::Data(event) = &items[7].kind() else {
+        panic!("`event e;` is not a data item");
+    };
+    assert_eq!(event.type_keyword(), Some("event"));
+    let CheckerItemKind::Function(function) = &items[8].kind() else {
+        panic!("the function is not read");
+    };
+    assert_eq!(function.name(), Some("f"));
+    assert!(
+        matches!(&items[9].kind(), CheckerItemKind::Checker(c) if c.end_label() == Some("inner"))
+    );
+    assert!(matches!(&items[10].kind(), CheckerItemKind::Sequence(s) if s.spec().is_some()));
+    assert!(matches!(&items[11].kind(), CheckerItemKind::Property(p) if p.spec().is_some()));
+    assert_eq!(items[12].text(), "let is_zero(w) = w == 0;");
+    assert!(
+        matches!(&items[13].kind(), CheckerItemKind::Covergroup(g) if g.coverpoints().count() == 1)
+    );
+    assert_eq!(items[14].text(), "genvar i;");
+    let CheckerItemKind::Clocking(clocking) = &items[15].kind() else {
+        panic!("`default clocking` is not read");
+    };
+    assert!(clocking.is_default());
+    let CheckerItemKind::DefaultDisable(disable) = &items[16].kind() else {
+        panic!("`default disable iff` is not read");
+    };
+    assert_eq!(disable.condition().unwrap().text(), "rst");
+    for (index, kind) in [
+        (17, CONCURRENT_ASSERTION),
+        (18, IMMEDIATE_ASSERTION),
+        (19, IMMEDIATE_ASSERTION),
+        (20, CONCURRENT_ASSERTION),
+    ] {
+        assert!(
+            matches!(&items[index].kind(), CheckerItemKind::Assertion(node) if node.kind() == kind),
+            "item {index} is not a {kind:?}: {}",
+            items[index].text()
+        );
+    }
+    for (index, kind) in [
+        (21, GENERATE_FOR),
+        (22, GENERATE_IF),
+        (23, GENERATE_CASE),
+        (24, GENERATE_REGION),
+    ] {
+        assert!(
+            matches!(&items[index].kind(), CheckerItemKind::Generate(node) if node.kind() == kind),
+            "item {index} is not a {kind:?}: {}",
+            items[index].text()
+        );
+    }
+    let CheckerItemKind::Task(task) = &items[25].kind() else {
+        panic!("the elaboration system task is not read");
+    };
+    assert_eq!(task.name(), Some("$warning"));
+}
+
+/// A parse that round-trips, diagnostics or not.
+fn round_trip(source: &str) -> iapyx_syntax::Parse {
+    let parsed = parse_systemverilog(source);
+    assert_eq!(
+        parsed.syntax().text(),
+        source,
+        "the tree does not round-trip"
+    );
+    parsed
+}
+
+#[test]
+fn a_malformed_checker_is_reported_once_and_the_rest_is_parsed() {
+    // A missing `;` after the header: the items still parse, one diagnostic.
+    let parsed = round_trip(concat!(
+        "checker c (input logic a)\n",
+        "  int x;\n",
+        "endchecker\n",
+        "module top; int y; endmodule\n",
+    ));
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:2:3: error: expected `;`, found `int`\n"
+    );
+    let checker = ast::CheckerDecl::cast(node(&parsed, CHECKER_DECL)).unwrap();
+    assert_eq!(checker.items().count(), 1);
+    let module = ast::ModuleDecl::cast(node(&parsed, MODULE_DECL)).unwrap();
+    assert_eq!(module.items().count(), 1);
+
+    // A missing `endchecker` ends the checker at the next description.
+    let parsed = round_trip(concat!(
+        "checker c (input logic a);\n",
+        "  int x;\n",
+        "module top; int y; endmodule\n",
+    ));
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:3:1: error: expected `endchecker`, found `module`\n"
+    );
+    let checker = ast::CheckerDecl::cast(node(&parsed, CHECKER_DECL)).unwrap();
+    assert_eq!(checker.items().count(), 1);
+    let descriptions = ast::SourceFile::cast(parsed.syntax())
+        .unwrap()
+        .descriptions()
+        .count();
+    assert_eq!(descriptions, 2);
+
+    // In a module, the same at the module's own `endmodule`: one
+    // diagnostic, and the module still closes.
+    let parsed = round_trip(
+        "module m;\n  checker c (input logic a);\n    int x;\n  endmodule\nmodule top; int y; endmodule\n",
+    );
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:4:3: error: expected `endchecker`, found `endmodule`\n"
+    );
+    let checker = ast::CheckerDecl::cast(node(&parsed, CHECKER_DECL)).unwrap();
+    assert_eq!(checker.items().count(), 1);
+    let descriptions = ast::SourceFile::cast(parsed.syntax())
+        .unwrap()
+        .descriptions()
+        .count();
+    assert_eq!(descriptions, 2);
+
+    // A port without a name is reported once, and the list goes on.
+    let parsed = round_trip("checker c (input logic, output bit d = 1);\n  int x;\nendchecker\n");
+    let rendered = parsed.render("test.sv");
+    assert_eq!(
+        rendered, "test.sv:1:23: error: expected a name\n",
+        "{rendered}"
+    );
+    let checker = ast::CheckerDecl::cast(node(&parsed, CHECKER_DECL)).unwrap();
+    assert_eq!(checker.items().count(), 1);
+    assert_eq!(checker.ports().unwrap().ports().count(), 2);
+    assert_eq!(
+        checker
+            .ports()
+            .unwrap()
+            .ports()
+            .map(|port| port.name().map(str::to_owned))
+            .collect::<Vec<_>>(),
+        [None, Some("d".to_owned())]
+    );
+
+    // Two names in a port end the list at the second, as a module's port
+    // list does; the diagnostic names the token.
+    let parsed =
+        round_trip("checker c (input logic a b, input logic d = 1);\n  int x;\nendchecker\n");
+    let rendered = parsed.render("test.sv");
+    assert!(
+        rendered.starts_with("test.sv:1:26: error: expected `)`, found `b`\n"),
+        "{rendered}"
+    );
+
+    // What a module's body admits and a checker does not is reported once
+    // and skipped whole; the items after it are the checker's.
+    for (item, expected, skipped) in [
+        (
+            "task automatic t(); int l; endtask\n",
+            "found `task`",
+            TASK_DECL,
+        ),
+        ("initial x = 1;\n", "found `initial`", INITIAL),
+        ("always @(a) x <= a;\n", "found `always`", ALWAYS),
+        ("parameter int P = 1;\n", "found `parameter`", PARAM_DECL),
+        ("wire w;\n", "found `wire`", NET_DECL),
+        ("assign w = a;\n", "found `assign`", CONT_ASSIGN),
+        ("n u();\n", "found `n`", INSTANTIATION),
+        ("class k; endclass\n", "found `class`", CLASS_DECL),
+        ("modport m(input a);\n", "found `modport`", MODPORT_DECL),
+        ("$display(\"x\");\n", "found `$display`", TASK_ENABLE),
+        (
+            "extern function int f(int x);\n",
+            "found `extern`",
+            FUNCTION_DECL,
+        ),
+        (
+            "pure virtual function int g();\n",
+            "found `pure`",
+            FUNCTION_DECL,
+        ),
+        (
+            "assert (x) else $error(\"e\");\n",
+            "only a deferred immediate assertion",
+            IMMEDIATE_ASSERTION,
+        ),
+    ] {
+        let source = format!(
+            "checker c (input logic a);\n  int x;\n  {item}  rand int r;\nendchecker\nmodule top; int y; endmodule\n"
+        );
+        let parsed = round_trip(&source);
+        let rendered = parsed.render("test.sv");
+        assert_eq!(parsed.diagnostics().len(), 1, "{item}{rendered}");
+        assert!(rendered.contains(expected), "{item}{rendered}");
+        assert_eq!(parsed.syntax().text(), source, "{item}");
+        let checker = ast::CheckerDecl::cast(node(&parsed, CHECKER_DECL)).unwrap();
+        let items: Vec<ast::CheckerItem> = checker.items().collect();
+        assert_eq!(items.len(), 3, "{item}");
+        assert!(
+            items[1].syntax().descendant(skipped).is_some(),
+            "{item}: {}",
+            items[1].text()
+        );
+        assert!(
+            matches!(&items[2].kind(), CheckerItemKind::Data(d) if d.is_rand()),
+            "{item}"
+        );
+    }
+
+    // Truncated at the end of the file.
+    let parsed = parse_systemverilog("checker c (input logic a);\n  int x;\n");
+    assert_eq!(
+        parsed.render("test.sv"),
+        "test.sv:3:1: error: expected `endchecker`, found the end of the file\n"
+    );
+}
+
+#[test]
+fn deeply_nested_checkers_are_reported_not_a_crash() {
+    let source = format!(
+        "{}int x; {}",
+        "checker c(input logic a); ".repeat(600),
+        "endchecker ".repeat(600)
+    );
+    let parsed = parse_systemverilog(&source);
+    assert!(!parsed.is_ok());
+    assert_eq!(parsed.syntax().text(), source);
+}
+
+#[test]
+fn a_checker_keeps_its_attributes_and_reads_as_an_identifier_in_verilog_2005() {
+    let parsed = ok(concat!(
+        "(* kind = \"chk\" *)\n",
+        "checker c ((* keep *) input logic a);\n",
+        "  (* note *) int x;\n",
+        "  (* keep *) a1 : assert property (a);\n",
+        "endchecker : c\n",
+    ));
+    let checker = ast::CheckerDecl::cast(node(&parsed, CHECKER_DECL)).unwrap();
+    assert_eq!(
+        checker.child(ATTRIBUTE).unwrap().text(),
+        "(* kind = \"chk\" *)"
+    );
+    let port = checker.ports().unwrap().ports().next().unwrap();
+    assert_eq!(
+        port.syntax().child_node(ATTRIBUTE).unwrap().text(),
+        "(* keep *)"
+    );
+    let items: Vec<ast::CheckerItem> = checker.items().collect();
+    for item in &items {
+        assert_eq!(
+            item.syntax().child_node(ATTRIBUTE).unwrap().text(),
+            "(* note *)".replace(
+                "note",
+                if item.text().contains("assert") {
+                    "keep"
+                } else {
+                    "note"
+                }
+            ),
+            "{}",
+            item.text()
+        );
+    }
+    // Read as Verilog-2005, the words are identifiers.
+    assert_eq!(
+        kinds("checker c; endchecker", Language::Verilog2005),
+        [IDENT, IDENT, SEMI, IDENT]
+    );
 }
