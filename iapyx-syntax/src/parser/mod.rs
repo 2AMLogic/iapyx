@@ -141,6 +141,12 @@ enum AssertionContext {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum GenerateContext {
+    Module,
+    Checker,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ExprContext {
     Normal,
     /// The outermost expression of a SystemVerilog `if` may end in a predicate list.
@@ -435,7 +441,6 @@ impl<'s> Parser<'s> {
             | KW_default | KW_global => true,
             kind if kind.is_verification_item()
                 || kind.is_verification_end()
-                || kind.is_unsupported_item()
                 || kind.is_lifetime() =>
             {
                 true
@@ -1147,7 +1152,7 @@ impl<'s> Parser<'s> {
             KW_always | KW_initial => self.process(),
             KW_function => self.function_decl(),
             KW_task => self.task_decl(),
-            KW_generate => self.generate_region(),
+            KW_generate => self.generate_region(GenerateContext::Module),
             KW_specify => self.specify_block(),
             kind if kind.is_gate_type() => self.gate_instantiation(),
             IDENT | ESCAPED_IDENT if self.at_typed_declaration() => self.typed_decl(),
@@ -1553,6 +1558,14 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
+    /// `final statement` (IEEE 1800 §9.2.3).
+    fn final_process(&mut self) {
+        let mark = self.start(FINAL);
+        self.bump();
+        self.statement();
+        self.complete(mark);
+    }
+
     /// `#delay`, `@event` or `repeat (expr) @event` before a statement or
     /// after `=` (§9.2, §9.7).
     fn delay_or_event_control(&mut self) {
@@ -1603,16 +1616,18 @@ impl<'s> Parser<'s> {
             self.bump();
         } else if self.at_paren_expr() {
             self.bump();
-            self.event_expr();
+            self.event_expr(true, false);
             self.expect(RPAREN);
         } else {
-            self.event_expr();
+            self.event_expr(true, false);
         }
         self.complete(mark);
     }
 
     /// `a [or a ...]`, `posedge a`, `negedge a`, `a, b` (§9.7.3).
-    fn event_expr(&mut self) {
+    /// A checker argument reserves commas for the surrounding list,
+    /// except inside a parenthesized event group.
+    fn event_expr(&mut self, commas: bool, groups: bool) {
         let mark = self.start(EVENT_EXPR);
         loop {
             if self.at(KW_posedge) || self.at(KW_negedge) {
@@ -1630,11 +1645,27 @@ impl<'s> Parser<'s> {
                     self.complete(mark);
                 }
             }
-            self.expr();
+            if groups
+                && self.at_paren_expr()
+                && matches!(
+                    self.nth(self.after_balanced_parens(0)),
+                    KW_or | KW_iff | COMMA | RPAREN
+                )
+                && self.enter()
+            {
+                let group = self.start(PAREN_EXPR);
+                self.bump();
+                self.event_expr(true, true);
+                self.expect(RPAREN);
+                self.complete(group);
+                self.leave();
+            } else {
+                self.expr();
+            }
             if self.is_sv() {
                 self.opt_iff();
             }
-            if !self.eat(KW_or) && !self.eat(COMMA) {
+            if !(self.eat(KW_or) || commas && self.eat(COMMA)) {
                 break;
             }
         }
@@ -1696,6 +1727,17 @@ impl<'s> Parser<'s> {
     /// `name [#(params)] instance {, instance} ;` (§A.4.1.1... §12.1.2).
     fn instantiation(&mut self) {
         let mark = self.start(INSTANTIATION);
+        self.instantiated_name();
+        if self.at(HASH) {
+            self.param_value_assignment();
+        }
+        self.instances();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// The type name of an instance, with any scope qualifiers.
+    fn instantiated_name(&mut self) {
         let module = self.start(PATH_EXPR);
         let part = self.start(PATH_NAME);
         self.bump();
@@ -1706,12 +1748,6 @@ impl<'s> Parser<'s> {
             self.complete(part);
         }
         self.complete(module);
-        if self.at(HASH) {
-            self.param_value_assignment();
-        }
-        self.instances();
-        self.expect(SEMI);
-        self.complete(mark);
     }
 
     /// `#( ordered )` or `#( .name(value), ... )` (§12.2.1).
@@ -1779,7 +1815,7 @@ impl<'s> Parser<'s> {
     fn instances(&mut self) {
         loop {
             let before = self.raw();
-            self.instance();
+            self.instance(Self::expr);
             if !self.eat(COMMA) {
                 break;
             }
@@ -1789,17 +1825,19 @@ impl<'s> Parser<'s> {
         }
     }
 
-    fn instance(&mut self) {
+    fn instance(&mut self, actual: fn(&mut Self)) {
         let mark = self.start(INSTANCE);
         self.attributes();
         if self.at_any(&[IDENT, ESCAPED_IDENT]) {
             self.name();
-            if self.at(LBRACKET) {
+            if self.is_sv() {
+                self.packed_dimensions();
+            } else if self.at(LBRACKET) {
                 self.dimension();
             }
         }
         if self.at_paren_expr() {
-            self.port_connections(false);
+            self.port_connections(actual);
         } else {
             self.error("expected `(` after the instance name");
         }
@@ -1808,7 +1846,7 @@ impl<'s> Parser<'s> {
 
     /// `( [connections] )`: ordered expressions, which may be empty, or
     /// `.name(expr)` (§12.2.2). Gates take terminals only.
-    fn port_connections(&mut self, _named: bool) {
+    fn port_connections(&mut self, actual: fn(&mut Self)) {
         let mark = self.start(PORT_CONNECTIONS);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
@@ -1833,14 +1871,14 @@ impl<'s> Parser<'s> {
                         self.bump();
                         if !self.at(RPAREN) {
                             let arg = self.start(ARG);
-                            self.expr();
+                            actual(self);
                             self.complete(arg);
                         }
                         self.expect(RPAREN);
                         self.complete(args);
                     }
                 } else {
-                    self.expr();
+                    actual(self);
                 }
             }
             self.complete(connection);
@@ -2061,13 +2099,15 @@ impl<'s> Parser<'s> {
     // ---- generate ------------------------------------------------------------
 
     /// `generate { generate_item } endgenerate` (§12.4).
-    fn generate_region(&mut self) {
+    fn generate_region(&mut self, context: GenerateContext) {
         let mark = self.start(GENERATE_REGION);
         self.bump();
-        while !self.at_any(&[KW_endgenerate, EOF]) {
+        while !self.at_any(&[KW_endgenerate, EOF])
+            && !(context == GenerateContext::Checker && self.at_checker_end())
+        {
             let before = self.raw();
             self.begin_item();
-            self.generate_item();
+            self.generate_item(context);
             self.recover_stuck(before);
         }
         self.expect(KW_endgenerate);
@@ -2075,7 +2115,7 @@ impl<'s> Parser<'s> {
     }
 
     /// One item of a generate region (§A.4.2).
-    fn generate_item(&mut self) {
+    fn generate_item(&mut self, context: GenerateContext) {
         let mark = self.start(GENERATE_ITEM);
         self.attributes();
         if !self.enter_nest() {
@@ -2083,10 +2123,11 @@ impl<'s> Parser<'s> {
             return;
         }
         match self.kind() {
-            KW_if => self.generate_if(),
-            KW_case | KW_casez | KW_casex => self.generate_case(),
-            KW_for => self.generate_for(),
-            KW_begin => self.generate_block(),
+            KW_if => self.generate_if(context),
+            KW_case | KW_casez | KW_casex => self.generate_case(context),
+            KW_for => self.generate_for(context),
+            _ if self.at_generate_block() => self.generate_block(context),
+            _ if context == GenerateContext::Checker => self.checker_body_item(),
             _ => self.item_content(),
         }
         self.leave_nest();
@@ -2094,34 +2135,34 @@ impl<'s> Parser<'s> {
     }
 
     /// `if (expr) generate_item [else generate_item]` (§12.4.3).
-    fn generate_if(&mut self) {
+    fn generate_if(&mut self, context: GenerateContext) {
         let mark = self.start(GENERATE_IF);
         self.bump();
         self.expect(LPAREN);
         self.expr();
         self.expect(RPAREN);
-        self.generate_item();
+        self.generate_item(context);
         if self.eat(KW_else) {
-            self.generate_item();
+            self.generate_item(context);
         }
         self.complete(mark);
     }
 
     /// `case (expr) expr : generate_item ... endcase` (§12.4.4).
-    fn generate_case(&mut self) {
+    fn generate_case(&mut self, context: GenerateContext) {
         let mark = self.start(GENERATE_CASE);
         self.bump();
         self.expect(LPAREN);
         self.expr();
         self.expect(RPAREN);
-        self.case_items(true, false, false);
+        self.case_items(Some(context), false, false);
         self.expect(KW_endcase);
         self.complete(mark);
     }
 
     /// `for (genvar = expr; expr; genvar = expr) generate_block`
     /// (§12.4.2).
-    fn generate_for(&mut self) {
+    fn generate_for(&mut self, context: GenerateContext) {
         let mark = self.start(GENERATE_FOR);
         self.bump();
         self.expect(LPAREN);
@@ -2141,26 +2182,40 @@ impl<'s> Parser<'s> {
         }
         self.complete(spec);
         self.expect(RPAREN);
-        self.generate_block();
+        self.generate_block(context);
         self.complete(mark);
     }
 
-    /// `begin [: name] { generate_item } end`, or one generate item on
-    /// its own (§12.4.1).
-    fn generate_block(&mut self) {
-        if !self.at(KW_begin) {
-            self.generate_item();
+    fn at_generate_block(&self) -> bool {
+        self.at(KW_begin)
+            || (self.is_sv()
+                && self.at_any(&[IDENT, ESCAPED_IDENT])
+                && self.nth(1) == COLON
+                && self.nth(2) == KW_begin)
+    }
+
+    /// `[name :] begin [: name] { generate_item } end`, or one generate
+    /// item on its own (§A.4.2, §12.4.1).
+    fn generate_block(&mut self, context: GenerateContext) {
+        if !self.at_generate_block() {
+            self.generate_item(context);
             return;
         }
         let mark = self.start(GENERATE_BLOCK);
-        self.bump();
+        if !self.at(KW_begin) {
+            self.name();
+            self.expect(COLON);
+        }
+        self.expect(KW_begin);
         if self.eat(COLON) {
             self.name();
         }
-        while !self.at_any(&[KW_end, EOF]) {
+        while !self.at_any(&[KW_end, EOF])
+            && !(context == GenerateContext::Checker && self.at_checker_end())
+        {
             let before = self.raw();
             self.begin_item();
-            self.generate_item();
+            self.generate_item(context);
             self.recover_stuck(before);
         }
         self.expect(KW_end);
@@ -2892,7 +2947,7 @@ impl<'s> Parser<'s> {
         } else {
             (false, false)
         };
-        self.case_items(false, inside, matches);
+        self.case_items(None, inside, matches);
         self.expect(KW_endcase);
         self.complete(mark);
     }
@@ -2900,8 +2955,11 @@ impl<'s> Parser<'s> {
     /// The arms of a case statement or a generate case (§9.5, §12.4.4);
     /// `inside` lets a range `[low : high]` match, and `matches` makes
     /// each arm a pattern (§12.5.2, §12.6.1).
-    fn case_items(&mut self, generate: bool, inside: bool, matches: bool) {
-        while !self.at_any(&[KW_endcase, EOF]) && !self.at_end_of_description() {
+    fn case_items(&mut self, generate: Option<GenerateContext>, inside: bool, matches: bool) {
+        while !self.at_any(&[KW_endcase, EOF])
+            && !self.at_end_of_description()
+            && !(generate == Some(GenerateContext::Checker) && self.at_checker_end())
+        {
             let before = self.raw();
             self.begin_item();
             if self.at(KW_default) {
@@ -2949,9 +3007,9 @@ impl<'s> Parser<'s> {
     }
 
     /// What follows a case arm's colon: a statement, or a generate item.
-    fn case_body(&mut self, generate: bool) {
-        if generate {
-            self.generate_item();
+    fn case_body(&mut self, generate: Option<GenerateContext>) {
+        if let Some(context) = generate {
+            self.generate_item(context);
         } else {
             self.statement_or_null();
         }

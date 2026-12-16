@@ -8,8 +8,8 @@ as one job. Named for the brother of Icarus who kept flying.
 rules, the kernel's four-state value layer (`iapyx-value`), the preprocessor
 (`iapyx-preproc`) and the first parsing stage, `iapyx-syntax` (the
 Verilog-2005 lexer and parser with a lossless syntax tree, which also
-reads SystemVerilog, its synthesizable half and, except for checkers,
-its verification half). No performance claim is
+reads SystemVerilog, its synthesizable half and its verification
+half). No performance claim is
 made until one is measured and committed with its method.
 
 ## Why another simulator

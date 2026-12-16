@@ -69,12 +69,18 @@ pub fn check_pin(name: &str, program: &OsStr) {
     } else {
         "Verilator "
     };
-    let stdout = Command::new(program)
+    let shown = program.to_string_lossy();
+    let output = Command::new(program)
         .arg(flag)
         .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default();
-    let shown = program.to_string_lossy();
+        .unwrap_or_else(|error| panic!("run {shown} {flag}: {error}"));
+    assert!(
+        output.status.success(),
+        "{shown} {flag} failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let Some(reported) = stdout
         .find(label)
         .and_then(|at| stdout[at + label.len()..].split_whitespace().next())
