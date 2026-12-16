@@ -3243,14 +3243,15 @@ impl<'s> Parser<'s> {
 
     /// The expression of a left-hand side: a hierarchical identifier with
     /// selects, or a concatenation (§A.4.2). A `<=` after it is the
-    /// nonblocking assignment, never the operator.
+    /// nonblocking assignment, never the operator. A task called as a
+    /// statement takes no attribute instance before its arguments.
     fn lvalue_expr(&mut self) {
         if self.is_sv() && self.at_stream_concat() {
             self.stream_concat();
         } else if self.at(LBRACE) {
             self.concat();
         } else {
-            self.path_or_call();
+            self.path_from(false, false);
         }
     }
 
@@ -3294,6 +3295,7 @@ impl<'s> Parser<'s> {
         if self.is_sv() && self.at_any(&[ARROW, EQUIV]) {
             self.open_before(start, BINARY_EXPR);
             self.bump();
+            self.attributes();
             if context == ExprContext::PredicateTerm {
                 self.boolean_expr_in(context);
             } else {
@@ -3343,6 +3345,7 @@ impl<'s> Parser<'s> {
         if context != ExprContext::PredicateTerm && self.at(QUESTION) {
             self.retype(mark, CONDITIONAL_EXPR);
             self.bump();
+            self.attributes();
             self.expr();
             self.expect(COLON);
             // Right-associative (§5.1.13): the false branch is itself an
@@ -3388,6 +3391,7 @@ impl<'s> Parser<'s> {
             } else {
                 self.events.insert(lhs_start, Event::Start(BINARY_EXPR));
                 self.bump();
+                self.attributes();
                 self.expr_bp(bp + 1);
                 self.events.push(Event::Finish);
             }
@@ -3433,9 +3437,12 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// A unary operator with its operand, or a primary (§5.1.1).
+    /// A unary operator with its operand, or a primary (§5.1.1). An
+    /// attribute instance may stand between a unary operator and its
+    /// operand; the binary operator and the `?` of a conditional read
+    /// theirs where they stand. Before any other operand `primary` reports
+    /// one.
     fn operand(&mut self) {
-        self.attributes();
         if self.at_unary() {
             // A chain of unary operators recurses here without passing
             // through `expr()`, so it carries its own guard.
@@ -3445,6 +3452,7 @@ impl<'s> Parser<'s> {
             }
             let mark = self.start(UNARY_EXPR);
             self.bump();
+            self.attributes();
             self.operand();
             self.complete(mark);
             self.leave();
@@ -3484,6 +3492,16 @@ impl<'s> Parser<'s> {
                 self.complete(mark);
             }
             LBRACE => self.concat(),
+            // `expression` takes an attribute instance only after an
+            // operator (A.8.1).
+            LPAREN if self.at_attribute() => {
+                self.error(
+                    "an attribute instance may stand before an operand only after a unary \
+                     operator, a binary operator or the `?` of a conditional",
+                );
+                self.attributes();
+                self.primary();
+            }
             LPAREN if self.at_paren_expr() => {
                 let mark = self.start(PAREN_EXPR);
                 self.bump();
@@ -3567,23 +3585,32 @@ impl<'s> Parser<'s> {
 
     /// `$name(args)`: a system function call (§A.8.1).
     fn system_call(&mut self) {
-        self.path_from(true);
+        self.path_from(true, false);
     }
 
     /// A hierarchical identifier with selects, or a call of it (§4.3,
     /// §10.2); in IEEE 1800 with the scope operator `::` (§6.20.2) and the
-    /// `with` clause of a call (§7.12.2).
+    /// `with` clause of a call (§7.12.2). In an expression an attribute
+    /// instance may stand between the name and the argument list of a call,
+    /// `f (* k *) (b)` (IEEE 1800 §A.8.5).
     fn path_or_call(&mut self) {
-        self.path_from(false);
+        self.path_from(false, true);
     }
 
     /// A hierarchical identifier with selects, or a call of it, whose first
-    /// segment is a system identifier when `system` is set.
-    fn path_from(&mut self, system: bool) {
+    /// segment is a system identifier when `system` is set. An attribute
+    /// instance before the argument list is read when `attribute` is set.
+    fn path_from(&mut self, system: bool, attribute: bool) {
         let call = self.start(CALL);
         let mark = self.start(PATH_EXPR);
         self.path_segments(system);
         self.complete(mark);
+        if attribute
+            && self.at_attribute()
+            && self.tokens[self.index_after_attributes()].kind == LPAREN
+        {
+            self.attributes();
+        }
         let mut called = false;
         if self.at_paren_expr() {
             self.call_args(system);

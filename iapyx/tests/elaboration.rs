@@ -9,7 +9,7 @@ use std::sync::Arc;
 use iapyx::design::{
     BinaryOp, CaseKind, Code, Const, Construct, DefKind, Direction, Edge, Element, ExprId,
     ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, ProcessKind, Section, Select,
-    Severity, SourceUnit, StmtId, StmtKind, Strength, TimeUnit,
+    Severity, SourceUnit, StmtId, StmtKind, Strength, TimeUnit, UnaryOp,
 };
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
@@ -1945,6 +1945,203 @@ fn an_attribute_instance_does_not_rename_the_declaration_it_precedes() {
         assert!(found.diagnostics.is_empty(), "{}", found.render());
         assert!(found.design.is_complete());
         assert_eq!(names(&found, "top.u"), ["a", "y"]);
+    }
+}
+
+/// A reader of text, in either language.
+type Reader = fn(&str) -> Elaborated;
+
+/// The text of each statement of an instance's first process: those of its
+/// block, or the statement that is the process on its own.
+fn statements(found: &Elaborated, path: &str) -> Vec<String> {
+    let (_, body) = procedural(found, path, 0);
+    let stmts: Vec<StmtId> = match &stmt(found, body).kind {
+        StmtKind::Block { stmts, .. } => stmts.to_vec(),
+        _ => vec![body],
+    };
+    stmts.iter().map(|id| found.design.stmt_text(*id)).collect()
+}
+
+#[test]
+fn an_attribute_instance_after_an_operator_is_dropped_and_its_operand_kept() {
+    // `b + (* k *) c`, `! (* k *) b` and `b ? (* k *) c : d`: the three
+    // positions `expression` admits an attribute instance in. Both
+    // references read all three. The design is the one the same text
+    // without the instances elaborates to.
+    let attributed = concat!(
+        "module top;\n",
+        "  reg b, c, d;\n",
+        "  reg [3:0] r;\n",
+        "  initial begin\n",
+        "    r = b + (* k *) c;\n",
+        "    r = ! (* k *) b;\n",
+        "    r = b ? (* k *) c : d;\n",
+        "  end\n",
+        "endmodule\n",
+    );
+    let bare = attributed.replace("(* k *) ", "");
+    for read in [plain, systemverilog] {
+        let found = read(attributed);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let (_, body) = procedural(&found, "top", 0);
+        let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+            panic!("an initial block");
+        };
+        let sides: Vec<(ExprId, ExprId)> = stmts
+            .iter()
+            .filter_map(|id| match &stmt(&found, *id).kind {
+                StmtKind::Assign { lhs, rhs, .. } => Some((*lhs, *rhs)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sides.len(), 3);
+        let Binary { op, lhs, rhs } = &expr(&found, sides[0].1).kind else {
+            panic!("a sum");
+        };
+        assert_eq!(*op, BinaryOp::Add);
+        assert_eq!([refers(&found, *lhs), refers(&found, *rhs)], ["b", "c"]);
+        let Unary { op, operand } = &expr(&found, sides[1].1).kind else {
+            panic!("a negation");
+        };
+        assert_eq!(*op, UnaryOp::LogicalNot);
+        assert_eq!(refers(&found, *operand), "b");
+        let Conditional {
+            cond,
+            then,
+            otherwise,
+        } = &expr(&found, sides[2].1).kind
+        else {
+            panic!("a conditional");
+        };
+        assert_eq!(
+            [
+                refers(&found, *cond),
+                refers(&found, *then),
+                refers(&found, *otherwise)
+            ],
+            ["b", "c", "d"]
+        );
+        assert_eq!(
+            statements(&found, "top"),
+            ["r = b + c;", "r = !b;", "r = b ? c : d;"]
+        );
+        assert_eq!(statements(&found, "top"), statements(&read(&bare), "top"));
+    }
+}
+
+#[test]
+fn an_attribute_instance_after_an_operator_is_dropped_in_a_constant_expression() {
+    // The same three positions in a parameter's value: both references
+    // evaluate them to 3, 1 and 3.
+    let attributed = concat!(
+        "module top;\n",
+        "  localparam [3:0] A = 1 + (* k *) 2;\n",
+        "  localparam [3:0] B = !(* k *) 1'b0;\n",
+        "  localparam [3:0] C = 1'b1 ? (* k *) 4'd3 : 4'd5;\n",
+        "endmodule\n",
+    );
+    let bare = attributed.replace("(* k *) ", "");
+    let values = |found: &Elaborated| -> Vec<u128> {
+        ["A", "B", "C"]
+            .map(|name| {
+                match &found
+                    .design
+                    .object(object(found, &format!("top.{name}")))
+                    .kind
+                {
+                    ObjKind::Param {
+                        value: Some(Const::Int { value, .. }),
+                        ..
+                    } => value.to_u128().unwrap(),
+                    kind => panic!("{kind:?}"),
+                }
+            })
+            .into()
+    };
+    for read in [plain, systemverilog] {
+        let found = read(attributed);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        assert_eq!(values(&found), [3, 1, 3]);
+        assert_eq!(values(&found), values(&read(&bare)));
+    }
+}
+
+#[test]
+fn an_attribute_instance_before_the_arguments_of_a_call_is_dropped() {
+    // `f (* k *) (b)`: the instance stands between the name and the
+    // argument list. A function call is reported as not elaborated yet
+    // under its own section, and the instance adds nothing to that report.
+    let call = |attribute: &str| {
+        format!(
+            "module top;\n  reg b;\n  reg [3:0] r;\n  initial r = f {attribute}(b);\n  function [3:0] f(input a); f = a; endfunction\nendmodule\n"
+        )
+    };
+    let report = |found: &Elaborated| {
+        found
+            .diagnostics
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic.code,
+                    diagnostic.section,
+                    diagnostic.message.clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for read in [plain, systemverilog] {
+        let attributed = read(&call("(* k *) "));
+        let bare = read(&call(""));
+        assert_eq!(report(&attributed), report(&bare));
+        assert!(
+            attributed
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.section == Some(Section::TasksFunctions)),
+            "{}",
+            attributed.render()
+        );
+    }
+}
+
+#[test]
+fn an_attribute_instance_before_an_operand_is_a_syntax_error_that_keeps_the_operand() {
+    // `concatenation` takes an `expression`, which admits an attribute
+    // instance only after an operator. Icarus Verilog 13.0 rejects each
+    // form and Verilator 5.054 accepts them. The instance is reported once
+    // where it stands, and every operand survives it.
+    const MESSAGE: &str = "an attribute instance may stand before an operand only after a unary operator, a binary operator or the `?` of a conditional";
+    for (form, kept) in [
+        (
+            "module top;\n  reg b, c;\n  reg [3:0] r;\n  initial r = {(* k *) b, c};\nendmodule\n",
+            "r = {b, c};",
+        ),
+        (
+            "module top;\n  reg b;\n  reg [3:0] r;\n  initial r = {2{(* k *) b}};\nendmodule\n",
+            "r = {2{b}};",
+        ),
+        (
+            "module top;\n  reg b;\n  reg [3:0] r;\n  initial r = (* k *) b;\nendmodule\n",
+            "r = b;",
+        ),
+    ] {
+        let at = form.find("(* k *)").unwrap();
+        let line = form[..at].matches('\n').count() + 1;
+        let column = form[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+        let readers: [(Reader, &str); 2] = [(plain, "top.v"), (systemverilog, "top.sv")];
+        for (read, file) in readers {
+            let found = read(form);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!("{file}:{line}:{column}: {MESSAGE}")],
+                "{file}:\n{}",
+                found.render()
+            );
+            assert!(found.design.is_complete(), "{file}");
+            assert_eq!(statements(&found, "top"), [kept], "{file}");
+        }
     }
 }
 

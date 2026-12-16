@@ -11,7 +11,9 @@
 //! recorded in `DISAGREEMENTS`.
 //!
 //! A second set, programs both references refuse to elaborate, must each make
-//! this crate report an error.
+//! this crate report an error. A third, programs Icarus Verilog refuses for
+//! their syntax and Verilator accepts, must each be a syntax error here: the
+//! standard is with Icarus Verilog.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -248,6 +250,18 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
         Language::SystemVerilog,
     ),
     (
+        "attribute instances after operators",
+        concat!(
+            "module top;\n",
+            "  localparam [3:0] A = 1 + (* k *) 2;\n",
+            "  localparam [3:0] B = !(* k *) 1'b0;\n",
+            "  localparam [3:0] C = 1'b1 ? (* k *) 4'd3 : 4'd5;\n",
+            "  initial $display(\"%m %0d %0d %0d\", A, B, C);\n",
+            "endmodule\n",
+        ),
+        Language::Verilog2005,
+    ),
+    (
         "gates",
         concat!(
             "module leaf; initial $display(\"%m\"); endmodule\n",
@@ -450,6 +464,26 @@ const REJECTED: &[&str] = &[
     concat!(
         "module leaf #(parameter A = 0); parameter B = 2; endmodule\n",
         "module top; leaf v(); defparam v.B = 3; endmodule\n",
+    ),
+];
+
+/// Programs Icarus Verilog refuses for their syntax and Verilator accepts.
+/// The standard is with Icarus Verilog, so each is a syntax error here.
+const ICARUS_SYNTAX: &[(&str, &str, &str)] = &[
+    (
+        "an attribute instance before a concatenation operand",
+        "module top; reg b, c; reg [3:0] r; initial r = {(* k *) b, c}; endmodule\n",
+        "`expression` takes an `attribute_instance` after an operator only (IEEE 1364-2005 A.8.1); Icarus Verilog 13.0 reports a syntax error",
+    ),
+    (
+        "an attribute instance before a replication operand",
+        "module top; reg b; reg [3:0] r; initial r = {2{(* k *) b}}; endmodule\n",
+        "`expression` takes an `attribute_instance` after an operator only (IEEE 1364-2005 A.8.1); Icarus Verilog 13.0 reports a syntax error",
+    ),
+    (
+        "an attribute instance before a bare operand",
+        "module top; reg b; reg [3:0] r; initial r = (* k *) b; endmodule\n",
+        "`expression` takes an `attribute_instance` after an operator only (IEEE 1364-2005 A.8.1); Icarus Verilog 13.0 reports a syntax error",
     ),
 ];
 
@@ -710,6 +744,43 @@ fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
             if let Err(error) = rejected {
                 failures.push(format!(
                     "rejected case {index} against {simulator}: {error}"
+                ));
+            }
+        }
+    }
+    fs::remove_dir_all(&work).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn a_syntax_error_icarus_verilog_makes_and_verilator_does_not_is_made_here_too() {
+    let references = references();
+    let work = scratch_directory("syntax");
+    let mut failures = Vec::new();
+    for (index, (name, program, reason)) in ICARUS_SYNTAX.iter().enumerate() {
+        let source = work.join(format!("case{index}.v"));
+        fs::write(&source, program).expect("the source");
+        match ours(program, Language::Verilog2005, false) {
+            Err(error) if error.starts_with("the parser") => {}
+            Err(error) => failures.push(format!(
+                "syntax case {index} ({name}): iapyx reports an elaboration error: {error}"
+            )),
+            Ok(lines) => failures.push(format!(
+                "syntax case {index} ({name}): iapyx accepted the program: {lines:?}"
+            )),
+        }
+        for (simulator, _path, _) in &references {
+            let recorded: Result<(), String> = match *simulator {
+                "iverilog" => run_iverilog(&source, &work, index)
+                    .map_or(Ok(()), |_| Err("iverilog accepted the program".to_owned())),
+                _ => match lint("verilator", &source) {
+                    Err(_) => Ok(()),
+                    Ok(()) => Err("verilator rejected the program".to_owned()),
+                },
+            };
+            if let Err(error) = recorded {
+                failures.push(format!(
+                    "syntax case {index} ({name}) against {simulator}: {error}; recorded disagreement: {reason}"
                 ));
             }
         }

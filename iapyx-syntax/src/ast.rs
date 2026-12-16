@@ -497,12 +497,13 @@ impl ExprKind {
 }
 
 /// Casts an expression node by the kind of its node. A plain `EXPR` node
-/// stands for the expression it wraps.
+/// stands for the expression it wraps, past an attribute instance that
+/// precedes the expression inside it.
 pub fn expr_of(node: SyntaxNode) -> Option<Expr> {
     if node.kind() == EXPR {
         return match node
             .children_with_tokens()
-            .find(|element| !element.is_trivia())?
+            .find(|element| !element.is_trivia() && element.kind() != ATTRIBUTE)?
         {
             crate::syntax::SyntaxElement::Node(inner) => expr_of(inner),
             crate::syntax::SyntaxElement::Token(token) => Some(token_expr(token)),
@@ -566,6 +567,13 @@ pub fn first_expr(node: &SyntaxNode) -> Option<Expr> {
 /// included.
 pub fn all_exprs(node: SyntaxNode) -> impl Iterator<Item = Expr> + use<> {
     node.children_with_tokens().filter_map(expr_from_element)
+}
+
+/// The child nodes of a node other than its attribute instances: the
+/// operands of an operator node beside the attribute that follows its
+/// operator.
+fn unattributed(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + use<> {
+    node.children().filter(|child| child.kind() != ATTRIBUTE)
 }
 
 fn expr_from_element(element: SyntaxElement) -> Option<Expr> {
@@ -1966,7 +1974,7 @@ impl ConfigDecl {
 impl BinaryExpr {
     /// The left operand.
     pub fn lhs(&self) -> Option<SyntaxNode> {
-        self.0.children().next()
+        unattributed(&self.0).next()
     }
 
     /// The operator.
@@ -1985,7 +1993,7 @@ impl BinaryExpr {
 
     /// The right operand.
     pub fn rhs(&self) -> Option<SyntaxNode> {
-        self.0.children().nth(1)
+        unattributed(&self.0).nth(1)
     }
 }
 
@@ -1997,24 +2005,24 @@ impl UnaryExpr {
 
     /// The operand.
     pub fn operand(&self) -> Option<SyntaxNode> {
-        self.0.children().next()
+        unattributed(&self.0).next()
     }
 }
 
 impl ConditionalExpr {
     /// The condition.
     pub fn condition(&self) -> Option<SyntaxNode> {
-        self.0.children().next()
+        unattributed(&self.0).next()
     }
 
     /// The then value.
     pub fn then_expr(&self) -> Option<SyntaxNode> {
-        self.0.children().nth(1)
+        unattributed(&self.0).nth(1)
     }
 
     /// The else value.
     pub fn else_expr(&self) -> Option<SyntaxNode> {
-        self.0.children().nth(2)
+        unattributed(&self.0).nth(2)
     }
 }
 
