@@ -71,12 +71,13 @@ In the last four probes, package `p` declares parameter `V` and `top` reads
 
 ## Modport and aggregate probes
 
-These probes used Icarus 13.0 and Verilator 5.050. The repository pins
-Verilator 5.054. Each modport was declared in an interface instantiated by
+These probes used Icarus Verilog 13.0 and Verilator 5.054. The Verilator
+binary came from the PyPI wheel for release commit `bbb60a4`. Each
+modport was declared in an interface instantiated by
 `top`. Icarus ran with `-g2012 -tnull -s top` and Verilator with
 `--lint-only -Wno-fatal --top-module top`.
 
-| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.050 |
+| Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
 |---|---|---|---|
 | `modport m(input a, output a)` with a declared signal `a` | A port identifier appears once per modport (§25.5.4). | Reject | Reject |
 | `modport m(input missing)` | A simple port identifier refers to an item declared by the interface (§25.5). | Accept | Reject |
