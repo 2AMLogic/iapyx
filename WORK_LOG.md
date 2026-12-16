@@ -12,6 +12,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-16
 
+- **PR #222**: fix: give string literals their vector truth in elaboration constants
+- **PR #225**: feat: report a net or a variable used before its declaration
+- **PR #224**: refactor: share integer literal decoding between elaboration and typing
+- **PR #217**: fix(typing): keep a net's range, element type and signing in its type
+- **Issue #216** (closed): A string-literal generate condition is treated as unevaluable and reports a false error
+- **Issue #221** (closed): Simplify: integer literals are decoded twice, in elab and in typing
+- **Issue #214** (closed): typing: a net declaration's range and element type are dropped from its binding
 - **PR #220**: ci: install cargo-deny from its pinned release in the licence gate
 - **PR #211**: feat: resolve upward names through every instance of an element
 - **PR #213**: chore(loom): resync installed Loom to v0.20.144
