@@ -445,15 +445,16 @@ fn the_tokens_ieee_1800_adds() {
         vec![IDENT, PLUS2, PLUS, IDENT, IDENT, DASH2, DASH, IDENT]
     );
     assert_eq!(sv_kinds(":: : ::"), vec![COLON2, COLON, COLON2]);
-    // The pattern guard `&&&` is one token of IEEE 1800 (§12.6.1), as both
-    // references read it; Verilog-2005 has no such token.
+    // `&&&` is one token in both languages, as both references read it:
+    // the condition of a timing check event in IEEE 1364 (§A.7.5.2) and
+    // the guard of a pattern in IEEE 1800 (§12.6.1).
     assert_eq!(
         sv_kinds("a &&& b a && &b"),
         vec![IDENT, AND3, IDENT, IDENT, AND2, AMP, IDENT]
     );
     assert_eq!(
-        kinds("a &&& b", Language::Verilog2005),
-        vec![IDENT, AND2, AMP, IDENT]
+        kinds("a &&& b a && &b", Language::Verilog2005),
+        vec![IDENT, AND3, IDENT, IDENT, AND2, AMP, IDENT]
     );
 }
 
@@ -2208,20 +2209,25 @@ fn a_tagged_union_expression_takes_a_bare_payload() {
 #[test]
 fn a_pattern_guard_keeps_the_match_with_its_guard() {
     // `expression matches pattern &&& expression` (§12.6.3): the guard is
-    // part of the `matches` expression and binds like the right operand of
-    // `&&`. Both references read `&&&` as one token; Verilator 5.054 then
-    // reports the expression unsupported, and Icarus Verilog 13.0 reads
-    // neither `matches` nor tagged unions.
+    // part of the `matches` expression, and each term after `&&&` is a whole
+    // expression (§A.6.6): `v matches 1 &&& x > 0 || y` guards with
+    // `x > 0 || y`. Verilator 5.054 reports the expression unsupported,
+    // and Icarus Verilog 13.0 reads neither `matches` nor tagged unions.
     let parsed = ok(concat!(
-        "typedef union tagged { int Word; } u;\n",
+        "typedef union tagged { int Word; chandle Ref; } u;\n",
         "module m;\n",
         "  u v;\n",
         "  int x, y, r;\n",
         "  initial begin\n",
         "    if (v matches tagged Word .x &&& (x > 0)) ;\n",
-        "    if (v matches 1 &&& x > 0 && y) ;\n",
+        "    if (v matches 1 &&& x > 0 || y) ;\n",
+        "    if (v matches 1 &&& x > 0 &&& y) ;\n",
         "    if (v matches 1 &&& x > 0 ? x : y) ;\n",
         "    if (v matches 1 && &y) ;\n",
+        "    if (v matches 1 &&& \"x\") ;\n",
+        "    if (x &&& y) ;\n",
+        "    if (x &&& v matches 1 &&& y) ;\n",
+        "    r = x &&& y ? 1 : 2;\n",
         "    case (v) matches\n",
         "      tagged Word .x &&& (x > 0): r = 1;\n",
         "      default: ;\n",
@@ -2240,71 +2246,37 @@ fn a_pattern_guard_keeps_the_match_with_its_guard() {
         matches.iter().map(|m| m.text()).collect::<Vec<_>>(),
         [
             "v matches tagged Word .x &&& (x > 0)",
-            "v matches 1 &&& x > 0",
+            "v matches 1 &&& x > 0 || y",
+            "v matches 1 &&& x > 0 &&& y",
             "v matches 1 &&& x > 0",
             // `&& &y` is the operator `&&` with a reduction, outside the
             // `matches` expression.
+            "v matches 1",
+            "v matches 1 &&& \"x\"",
+            // In a term after `&&&` a `matches` leaves the next `&&&` to
+            // the predicate.
             "v matches 1",
         ]
     );
     assert_eq!(matches[0].operand().unwrap().text(), "v");
     assert_eq!(matches[0].pattern().unwrap().text(), "tagged Word .x");
-    // The guard is a node of its own, and `&& &y` with a space is still
-    // the operator `&&` with a reduction.
-    assert_eq!(
-        matches
-            .iter()
-            .map(|m| m.guard().as_ref().map(|guard| guard.text().to_owned()))
-            .collect::<Vec<_>>(),
-        [
-            Some("(x > 0)".to_owned()),
-            Some("x > 0".to_owned()),
-            Some("x > 0".to_owned()),
-            None,
-        ]
-    );
-    assert_eq!(
-        matches
-            .iter()
-            .map(|m| m.syntax().child_nodes(PATTERN_GUARD).count())
-            .collect::<Vec<_>>(),
-        [1, 1, 1, 0]
-    );
-    let unary: Vec<String> = ast::SourceFile::cast(parsed.syntax())
-        .unwrap()
-        .syntax()
-        .descendants()
-        .filter(|node| node.kind() == UNARY_EXPR)
-        .map(|node| node.text().to_owned())
-        .collect();
-    assert_eq!(unary, ["&y".to_owned()]);
-    assert_eq!(
-        parsed
-            .syntax()
-            .descendant_tokens()
-            .filter(|token| token.kind() == AND3)
-            .count(),
-        4
-    );
-    // The guard binds like the right operand of `&&`: what follows at that
-    // precedence or looser belongs to the enclosing expression.
-    let of_text = |kind: SyntaxKind, text: &str| -> SyntaxNode {
-        parsed
-            .syntax()
-            .descendants()
-            .find(|node| node.kind() == kind && node.text() == text)
-            .unwrap_or_else(|| panic!("no {kind:?} with the text {text:?}"))
+    let guards = |m: &ast::MatchesExpr| -> Vec<String> {
+        m.guards().map(|guard| guard.text().to_owned()).collect()
     };
-    let operands = |text: &str| -> Vec<String> {
-        ast::exprs(&of_text(BINARY_EXPR, text))
-            .map(|operand| operand.text().to_owned())
-            .collect()
-    };
+    assert_eq!(guards(&matches[0]), ["(x > 0)"]);
+    // The guard is the whole expression after `&&&`.
+    assert_eq!(guards(&matches[1]), ["x > 0 || y"]);
+    assert_eq!(matches[1].guard().unwrap().text(), "x > 0 || y");
+    assert_eq!(guards(&matches[2]), ["x > 0", "y"]);
+    assert_eq!(guards(&matches[3]), ["x > 0"]);
+    assert!(matches[4].guard().is_none());
+    // A string literal is a present guard.
     assert_eq!(
-        operands("v matches 1 &&& x > 0 && y"),
-        ["v matches 1 &&& x > 0", "y"]
+        matches[5].guard().unwrap().string().unwrap().text(),
+        "\"x\""
     );
-    assert_eq!(operands("v matches 1 && &y"), ["v matches 1", "&y"]);
+    assert!(matches[6].guard().is_none());
+    // The conditional operator takes the predicate as its condition.
     let conditional = node(&parsed, CONDITIONAL_EXPR);
     assert_eq!(conditional.text(), "v matches 1 &&& x > 0 ? x : y");
     assert_eq!(
@@ -2312,6 +2284,23 @@ fn a_pattern_guard_keeps_the_match_with_its_guard() {
             .map(|operand| operand.text().to_owned())
             .collect::<Vec<_>>(),
         ["v matches 1 &&& x > 0", "x", "y"]
+    );
+    // A predicate of plain terms is a node of its own, in an `if` and in
+    // front of `?`.
+    let predicates: Vec<Vec<String>> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == COND_PREDICATE)
+        .filter_map(ast::CondPredicate::cast)
+        .map(|predicate| predicate.terms().map(|t| t.text().to_owned()).collect())
+        .collect();
+    assert_eq!(
+        predicates,
+        [
+            vec!["x", "y"],
+            vec!["x", "v matches 1", "y"],
+            vec!["x", "y"],
+        ]
     );
     // A case arm's guard is the same node, apart from the arm's patterns.
     let arm = ast::CaseItem::cast(node(&parsed, CASE_ITEM)).unwrap();
@@ -2323,10 +2312,95 @@ fn a_pattern_guard_keeps_the_match_with_its_guard() {
     );
     assert_eq!(arm.guard().unwrap().text(), "(x > 0)");
     assert_eq!(arm.statement().unwrap().text(), "r = 1;");
-    // `&&&` follows a pattern only: `x &&& y` is not an expression, as
-    // both references refuse it.
+    // `&&&` joins the terms of a predicate only: `x &&& y` is no
+    // expression elsewhere, as both references refuse it.
     assert!(
         !parse_systemverilog("module m; int x, y, r; initial r = x &&& y; endmodule\n").is_ok()
+    );
+}
+
+#[test]
+fn a_keyword_literal_is_a_present_tagged_payload() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  typedef union tagged { void None; chandle Ref; } u_t;\n",
+        "  u_t a, b;\n",
+        "  initial begin\n",
+        "    a = tagged Ref null;\n",
+        "    b = tagged None;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let values: Vec<Option<String>> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == TAGGED_EXPR)
+        .filter_map(ast::TaggedExpr::cast)
+        .map(|tagged| tagged.value().map(|value| value.text().to_owned()))
+        .collect();
+    assert_eq!(values, [Some("null".to_owned()), None]);
+}
+
+#[test]
+fn a_timing_check_event_takes_a_condition_after_triple_ampersand() {
+    // `$setup(d, posedge clk &&& en, 1)` (IEEE 1364 §A.7.5.2) reads in both
+    // languages; Icarus Verilog 13.0 accepts it in `-g2005` and `-g2012`.
+    let source = concat!(
+        "module m(input d, clk, en);\n",
+        "  specify\n",
+        "    $setup(d, posedge clk &&& en, 1);\n",
+        "    $hold(posedge clk &&& ~en, d, 1);\n",
+        "  endspecify\n",
+        "endmodule\n",
+    );
+    for parsed in [ok(source), parse(source)] {
+        assert!(parsed.is_ok(), "{}", parsed.render("test.v"));
+        let conditions: Vec<String> = parsed
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == TIMING_CONDITION)
+            .map(|node| node.text().to_owned())
+            .collect();
+        assert_eq!(conditions, ["&&& en", "&&& ~en"]);
+    }
+}
+
+#[test]
+fn a_null_action_ends_wait_order_before_the_else_of_the_enclosing_if() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  event a, b;\n",
+        "  int x, en;\n",
+        "  initial if (en) wait_order(a, b); else x = 1;\n",
+        "endmodule\n",
+    ));
+    let wait = node(&parsed, WAIT_ORDER_STMT);
+    assert_eq!(wait.text(), "wait_order(a, b);");
+    let branch = node(&parsed, IF_STMT);
+    assert!(branch.text().ends_with("else x = 1;"));
+    let direct: Vec<SyntaxKind> = branch
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .map(|token| token.kind())
+        .collect();
+    assert!(direct.contains(&KW_else));
+}
+
+#[test]
+fn wait_order_events_may_select_instances() {
+    let parsed = ok(concat!(
+        "module child; event ready; endmodule\n",
+        "module m;\n",
+        "  child u[1:0]();\n",
+        "  initial wait_order(u[0].ready, u[1].ready);\n",
+        "endmodule\n",
+    ));
+    let wait = ast::WaitOrderStmt::cast(node(&parsed, WAIT_ORDER_STMT)).unwrap();
+    assert_eq!(
+        wait.events()
+            .map(|event| event.syntax().text().to_owned())
+            .collect::<Vec<_>>(),
+        ["u[0].ready", "u[1].ready"]
     );
 }
 

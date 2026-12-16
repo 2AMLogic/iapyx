@@ -110,8 +110,8 @@ pub enum SyntaxKind {
     /// The increment `++` and the decrement `--` of IEEE 1800 (§11.4.1).
     PLUS2,
     DASH2,
-    /// The pattern guard `&&&` of IEEE 1800 (§12.6.1), which Verilog-2005
-    /// reads as `&&` then `&`.
+    /// The token `&&&`, the condition of a timing check event (§A.7.5.2 of
+    /// IEEE 1364) and the guard of a pattern (§12.6.1 of IEEE 1800).
     AND3,
     /// The unit of a time literal, `ns` in `1ns` and `ms` in `2.1ms`
     /// (IEEE 1800 §5.8).
@@ -729,6 +729,13 @@ pub enum SyntaxKind {
     PATTERN,
     /// The `&&& expression` after a pattern, its guard (§A.6.7.1, §12.6.3).
     PATTERN_GUARD,
+    /// A conditional predicate of more than one term:
+    /// `expression &&& expression {&&& expression}` (§A.6.6, §12.4); each
+    /// term after the first is a `PATTERN_GUARD`.
+    COND_PREDICATE,
+    /// The `&&& expression` after the event of a timing check argument
+    /// (§A.7.5.2).
+    TIMING_CONDITION,
     /// `expression matches pattern [&&& expression]` (§A.8.1, §12.6).
     MATCHES_EXPR,
     /// `expression inside { ... }` (§A.8.1, §11.4.13).

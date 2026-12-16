@@ -73,6 +73,8 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
         suppress: false,
         depth: 0,
         nest: 0,
+        predicate_header: false,
+        guard_term: false,
     };
     parser.source_text();
     let mut builder = TreeBuilder::new();
@@ -109,6 +111,12 @@ struct Parser<'s> {
     depth: usize,
     /// Nesting depth of statements and generate items, bounded by `MAX_NEST`.
     nest: usize,
+    /// Set while the first expression of an `if` header is read: its
+    /// terms may be joined by `&&&` (§12.4).
+    predicate_header: bool,
+    /// Set while a term after `&&&` is read: a `matches` inside it leaves
+    /// the next `&&&` to the predicate.
+    guard_term: bool,
 }
 
 // ---- tokens and events ----------------------------------------------------
@@ -2115,6 +2123,13 @@ impl<'s> Parser<'s> {
                 self.bump();
             }
             self.expr();
+            // The condition of the event, `posedge clk &&& en` (§A.7.5.2).
+            if self.at(AND3) {
+                let condition = self.start(TIMING_CONDITION);
+                self.bump();
+                self.expr();
+                self.complete(condition);
+            }
             self.complete(arg);
             if !self.eat(COMMA) {
                 break;
@@ -2598,7 +2613,7 @@ impl<'s> Parser<'s> {
         let mark = self.start(IF_STMT);
         self.opt_uniqueness_qualifier();
         self.bump();
-        if self.paren_expr() {
+        if self.paren_predicate() {
             self.statement_or_null();
             if self.eat(KW_else) {
                 self.statement_or_null();
@@ -2762,6 +2777,16 @@ impl<'s> Parser<'s> {
         self.expect(RPAREN)
     }
 
+    /// `( predicate )` of an `if`: its terms may be joined by `&&&`
+    /// (§12.4).
+    fn paren_predicate(&mut self) -> bool {
+        self.expect(LPAREN);
+        self.predicate_header = self.is_sv();
+        self.expr();
+        self.predicate_header = false;
+        self.expect(RPAREN)
+    }
+
     /// A hierarchical identifier without selects: `top.u1.block`.
     fn hier_name(&mut self) {
         let mark = self.start(PATH_EXPR);
@@ -2871,6 +2896,8 @@ impl<'s> Parser<'s> {
             self.error("expression nested too deeply");
             return;
         }
+        // A nested expression is no term of the predicate being read.
+        let guard_term = core::mem::take(&mut self.guard_term);
         self.flush_trivia();
         let start = self.events.len();
         self.cond_expr();
@@ -2880,6 +2907,7 @@ impl<'s> Parser<'s> {
             self.expr();
             self.events.push(Event::Finish);
         }
+        self.guard_term = guard_term;
         self.leave();
     }
 
@@ -2891,8 +2919,18 @@ impl<'s> Parser<'s> {
             self.error("expression nested too deeply");
             return;
         }
+        let header = core::mem::take(&mut self.predicate_header);
         let mark = self.start(EXPR);
+        self.flush_trivia();
+        let first = self.events.len();
         self.expr_bp(0);
+        // The terms of a conditional predicate (§12.4): `a &&& b ? x : y`
+        // and the header of an `if`.
+        if self.is_sv() && self.at(AND3) && (header || self.predicate_before_question()) {
+            self.open_before(first, COND_PREDICATE);
+            self.guard_terms();
+            self.complete(first);
+        }
         if self.at(QUESTION) {
             self.retype(mark, CONDITIONAL_EXPR);
             self.bump();
@@ -2905,6 +2943,26 @@ impl<'s> Parser<'s> {
         }
         self.complete(mark);
         self.leave();
+    }
+
+    /// Whether a `?` follows at this nesting before the expression ends:
+    /// what `&&&` joins is then the predicate of a conditional operator.
+    fn predicate_before_question(&self) -> bool {
+        let mut depth = 0usize;
+        for i in 0..512 {
+            match self.nth(i) {
+                QUESTION if depth == 0 => return true,
+                LPAREN | LBRACKET | LBRACE => depth += 1,
+                RPAREN | RBRACKET | RBRACE => match depth.checked_sub(1) {
+                    Some(inner) => depth = inner,
+                    None => return false,
+                },
+                SEMI | EOF => return false,
+                COMMA | COLON if depth == 0 => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// The binary operators above `min_bp`, left-associative (§5.1).
@@ -2950,7 +3008,9 @@ impl<'s> Parser<'s> {
             self.expect(RBRACE);
         } else {
             self.pattern();
-            self.matches_guard();
+            if !self.guard_term {
+                self.guard_terms();
+            }
         }
         self.events.push(Event::Finish);
     }

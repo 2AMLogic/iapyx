@@ -1234,17 +1234,43 @@ impl<'s> Parser<'s> {
         let mark = self.start(WAIT_ORDER_STMT);
         self.bump();
         self.expect(LPAREN);
-        self.hier_name();
+        self.event_path();
         while self.eat(COMMA) {
-            self.hier_name();
+            self.event_path();
         }
         self.expect(RPAREN);
-        if self.eat(KW_else) {
+        if self.at(SEMI) {
+            // A null action is complete: an `else` after it belongs to the
+            // enclosing `if` (§A.6.9).
+            self.statement_or_null();
+        } else if self.eat(KW_else) {
             self.statement_or_null();
         } else {
             self.statement_or_null();
             if self.eat(KW_else) {
                 self.statement_or_null();
+            }
+        }
+        self.complete(mark);
+    }
+
+    /// A hierarchical event name whose components may be selected, as in
+    /// `u[0].ready` (§A.8.3).
+    fn event_path(&mut self) {
+        let mark = self.start(PATH_EXPR);
+        loop {
+            let part = self.start(PATH_NAME);
+            if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                self.bump();
+            } else {
+                self.error("expected a name");
+            }
+            self.complete(part);
+            while self.at(LBRACKET) {
+                self.select();
+            }
+            if !self.eat(DOT) {
+                break;
             }
         }
         self.complete(mark);
@@ -1410,15 +1436,17 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// The `&&& expression` after the pattern of `matches` (§12.6.3): the
-    /// same guard, binding like the right operand of `&&`, one precedence
-    /// above it (§11.3.2), so that `a matches p &&& b || c` is
-    /// `(a matches p &&& b) || c`.
-    pub(super) fn matches_guard(&mut self) {
-        if self.at(AND3) {
+    /// The `&&& expression` terms after the pattern of `matches`, or after
+    /// the first term of a predicate (§12.4, §12.6.3): each is a whole
+    /// expression, so `a matches p &&& b || c` has the guard `b || c`, and
+    /// the next `&&&` starts another term.
+    pub(super) fn guard_terms(&mut self) {
+        while self.at(AND3) {
             let guard = self.start(PATTERN_GUARD);
             self.bump();
-            self.expr_bp(4);
+            let outer = core::mem::replace(&mut self.guard_term, true);
+            self.expr_bp(0);
+            self.guard_term = outer;
             self.complete(guard);
         }
     }

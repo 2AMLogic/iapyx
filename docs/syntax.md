@@ -214,18 +214,23 @@ the file still parses.
   and what follows `matches` is a pattern, which binds as one operand:
   `a matches b ? x : y` is `(a matches b) ? x : y`. A pattern that is a
   constant expression ends at the `:` of its case arm.
-- `&&&` is one token of IEEE 1800, as both references read it;
-  Verilog-2005 reads `a &&& b` as `a && &b`. It follows a pattern, in a
-  `case ... matches` arm (§12.6.1) and after the `matches` operator
-  (§12.6.3), and is a `PATTERN_GUARD` node, the guard, which is evaluated
-  only when the pattern matched. Under `matches` the guard binds like the
-  right operand of `&&` (§11.3.2), so `a matches p &&& b || c` is
-  `(a matches p &&& b) || c`; `a matches p && &b`, with a space, is the
-  operator `&&` with a reduction. Elsewhere `&&&` is no expression: both
-  references refuse `x &&& y`. Verilator 5.054 reads the token and reports
-  the expression unsupported; in a case arm it refuses the guard
-  ("unexpected `&&&`"), which A.6.7.1 allows. Icarus Verilog 13.0 reads
-  neither `matches` nor tagged unions.
+- `&&&` is one token in both languages, as both references read it: the
+  condition of a timing check event in IEEE 1364 (§A.7.5.2), a
+  `TIMING_CONDITION` node in `$setup(d, posedge clk &&& en, 1)`, and the
+  guard of a pattern in IEEE 1800. In a conditional predicate (§12.4),
+  the header of an `if` and the condition of `?:`, each term after the
+  first is a `PATTERN_GUARD` and is a whole expression, so
+  `a matches p &&& b || c` guards with `b || c`, and `a &&& b &&& c`
+  is a `COND_PREDICATE` of three terms. The guard of a `matches` is read
+  to the next `&&&`, and `MatchesExpr::guards` gives them all; it is
+  evaluated only when the pattern matched. `a matches p && &b`, with a
+  space, is the operator `&&` with a reduction. In a `case ... matches`
+  arm (§12.6.1) the guard is read to the `:` of its arm. Elsewhere `&&&`
+  is no expression: both references refuse `x &&& y`. Verilator 5.054
+  reads the token and reports the expression unsupported; in a case arm
+  it refuses the guard ("unexpected `&&&`"), which A.6.7.1 allows.
+  Icarus Verilog 13.0 reads `&&&` in a timing check in `-g2005` and
+  `-g2012`, and neither `matches` nor tagged unions.
 - `const' ( expression )` is a cast whose type is `const` (§6.24): a
   `CAST_EXPR` whose type text is `const`. `const signed'(x)` is no cast
   of A.8.1. Verilator 5.054 accepts the constant cast; Icarus Verilog
@@ -240,7 +245,9 @@ the file still parses.
   is a `WAIT_ORDER_STMT` whose events are `PATH_EXPR` nodes; the
   statement before `else` and the one after it are the two statements
   the view gives. An empty action is the null statement, as an empty
-  branch of an `if` is. Verilator 5.054 parses the four forms and reports
+  branch of an `if` is, and it ends the statement: in
+  `if (en) wait_order(a, b); else x = 1;` the `else` is the `if`'s. An
+  event may select instances, `u[0].ready`. Verilator 5.054 parses the four forms and reports
   the statement unsupported; Icarus Verilog 13.0 reports a syntax error
   on each.
 - The key of an assignment pattern's element is found by a bounded look

@@ -589,7 +589,7 @@ impl<'a> Lexer<'a> {
             b'>' if self.starts_with(b">>") => (SHR, 2),
             b'>' if self.peek_at(1) == Some(b'=') => (GE, 2),
             b'>' => (GT, 1),
-            b'&' if self.language.is_systemverilog() && self.starts_with(b"&&&") => (AND3, 3),
+            b'&' if self.starts_with(b"&&&") => (AND3, 3),
             b'&' if self.peek_at(1) == Some(b'&') => (AND2, 2),
             b'&' if self.peek_at(1) == Some(b'=') => (AMP_EQ, 2),
             b'&' => (AMP, 1),
