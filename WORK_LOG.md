@@ -12,6 +12,17 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-16
 
+- **PR #194**: feat: add the type system, expression typing and constant evaluation
+- **PR #209**: fix(syntax): read a struct member's type past its attributes and rand
+- **PR #200**: test: check elaboration against the pinned suite and both references
+- **PR #207**: fix(syntax): read a module's keyword past its attribute instances
+- **PR #188**: feat(names): resolve scopes, packages, hierarchical names and interfaces
+- **PR #203**: feat(elab): bind reference ports to their actual variables
+- **PR #205**: fix(syntax): read a module's name from its header, not its attributes
+- **Issue #208** (closed): fix(syntax): an attribute instance or a rand qualifier hides a struct member's type
+- **Issue #204** (closed): An attribute instance before macromodule makes the declaration a plain module
+- **Issue #192** (closed): Bind SystemVerilog reference ports to their actual variables
+- **Issue #199** (closed): An attribute instance on a module declaration is read as the module's name
 - **PR #202**: fix(syntax): read the typed ports of a task or a function
 - **PR #191**: feat: add the elaborated design representation and its elaborator
 - **PR #197**: fix(preproc): report a file that cannot be read by name, not a panic
