@@ -374,18 +374,24 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// Whether a token may start a module item (§A.1.4), or an item of a
-    /// body IEEE 1800 defines, an interface or a package (§A.1.2, §A.1.4).
-    /// The keywords only IEEE 1800 reserves never occur in Verilog-2005.
+    /// Whether item recovery leaves the current token in place: it may
+    /// start a module item (§A.1.4), or an item of a body IEEE 1800
+    /// defines, an interface or a package (§A.1.2, §A.1.4); it is a `;`;
+    /// or it is the keyword that closes the construct being parsed, a
+    /// module, a package, an interface, a generate region or block, a
+    /// specify block, a primitive table or a configuration. Recovery never
+    /// takes that keyword: the loop that tests for it reads it, so every
+    /// keyword a loop of items tests for is listed here. The keywords only
+    /// IEEE 1800 reserves never occur in Verilog-2005.
     fn at_item_start(&self) -> bool {
         match self.kind() {
             SEMI | KW_endmodule | KW_endprimitive | KW_endgenerate | KW_endspecify | KW_end
-            | KW_module | KW_macromodule | KW_primitive | KW_config | KW_always | KW_initial
-            | KW_assign | KW_defparam | KW_parameter | KW_localparam | KW_specparam
-            | KW_specify | KW_generate | KW_if | KW_case | KW_casez | KW_casex | KW_for
-            | KW_input | KW_output | KW_inout | KW_reg | KW_integer | KW_real | KW_time
-            | KW_realtime | KW_event | KW_genvar | KW_function | KW_task | IDENT
-            | ESCAPED_IDENT | MACRO_CALL | LPAREN | EOF => true,
+            | KW_endtable | KW_endconfig | KW_module | KW_macromodule | KW_primitive
+            | KW_config | KW_always | KW_initial | KW_assign | KW_defparam | KW_parameter
+            | KW_localparam | KW_specparam | KW_specify | KW_generate | KW_if | KW_case
+            | KW_casez | KW_casex | KW_for | KW_input | KW_output | KW_inout | KW_reg
+            | KW_integer | KW_real | KW_time | KW_realtime | KW_event | KW_genvar | KW_function
+            | KW_task | IDENT | ESCAPED_IDENT | MACRO_CALL | LPAREN | EOF => true,
             KW_endinterface | KW_endpackage | KW_interface | KW_package | KW_always_comb
             | KW_always_ff | KW_always_latch | KW_final | KW_typedef | KW_import | KW_export
             | KW_timeunit | KW_timeprecision | KW_nettype | KW_bind | KW_let | KW_modport
