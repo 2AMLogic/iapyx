@@ -156,11 +156,10 @@ the tool; this crate's default is `1ns / 1ps`, as Verilator's here.
 
 ### An ambiguous condition with real branches
 
-With an unknown condition, both simulators return 1.5 for
-`1'bx ? 1.5 : 1.5`. For `1'bx ? 1.5 : 2.5`, Icarus Verilog 13.0 returns
-0.0 and Verilator 5.050 returns 2.5. The evaluator follows Icarus for this
-case. The regression also covers an unknown condition with one integral
-branch converted to real.
+With an unknown condition, the evaluator keeps equal real branch values
+and returns 0.0 when the values differ. Icarus Verilog 13.0 returns 1.5 for
+`1'bx ? 1.5 : 1.5` and 0.0 for `1'bx ? 1.5 : 2.5`. The regression also
+covers an unknown condition with one integral branch converted to real.
 
 ### What Icarus Verilog 13.0 does not read
 
