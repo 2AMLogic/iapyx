@@ -200,8 +200,9 @@ is made for it beyond these numbers.
 - `tests/conformance.rs`: the Verilog-2005 set of the conformance suite
   against Icarus Verilog, the SystemVerilog set of the covered directories
   against both references, and the round trip of every file of the suite
-  in each language. A simulator missing from `PATH`, or a suite not
-  fetched, is reported and skipped; `IAPYX_REQUIRE_ORACLES` makes either
-  fail instead, and the `pinned-oracles` CI job sets it.
+  in each language. The tests skip when a simulator is missing or the
+  suite has not been fetched. The `pinned-oracles` CI job sets
+  `IAPYX_REQUIRE_ORACLES` to fail in either case and to check the selected
+  Icarus Verilog binary against `tools/oracle/pins.toml`.
   `IAPYX_CONFORMANCE_IVERILOG` and `IAPYX_CONFORMANCE_VERILATOR` name the
   binaries.

@@ -13,7 +13,9 @@ categories = ["science", "simulation", "no-std", "parser-implementations"]
 
 [dependencies]
 
-[dev-dependencies]
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }
+tempfile = "3"
 
 [[bench]]
 name = "throughput"
