@@ -155,6 +155,8 @@ class RunTest(SuiteTestCase):
         self.assertEqual(
             (crash["phase"], crash["returncode"], crash["run"]), ("build", -11, None)
         )
+        hang = tests["chapter-9/9.2--hang.sv"]
+        self.assertEqual(hang["phase"], "run")
 
     def test_results_are_grouped_by_chapter_and_by_clause(self):
         doc = self.outcomes("--simulator", "iverilog")
@@ -326,6 +328,25 @@ class RunTest(SuiteTestCase):
         sorry = self.by_path(doc)["chapter-5/5.7.1--sorry.sv"]
         self.assertEqual(sorry["outcome"], "unsupported")
         self.assertIn(r"bad source", doc["options"]["unsupported"])
+
+    def test_build_timeout_ends_a_build_that_hangs(self):
+        suite = write_suite(
+            self.tmp / "suite",
+            {"chapter-9/9.2--hang-build.sv": sim("hang-build", "9.2", "hang-build")},
+        )
+        doc = self.outcomes(
+            "--simulator", "iverilog", "--suite", suite, "--build-timeout", "1"
+        )
+        (hang,) = doc["tests"]
+        self.assertEqual(hang["path"], "chapter-9/9.2--hang-build.sv")
+        self.assertEqual(
+            (hang["outcome"], hang["observed"], hang["phase"]),
+            ("timeout", "timeout", "build"),
+        )
+        self.assertTrue(hang["build"]["timed_out"])
+        self.assertLess(hang["build"]["seconds"], 4)
+        self.assertIsNone(hang["run"])
+        self.assertEqual(doc["options"]["build_timeout"], 1)
 
     def test_a_missing_library_is_reported_not_run(self):
         result = self.conformance("run", "--simulator", "iverilog", "--match", "uvm")
