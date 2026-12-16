@@ -444,11 +444,16 @@ impl<'s> Parser<'s> {
     }
 
     /// Skips to the next statement boundary inside an `ERROR` node, eating
-    /// a `;` that ends the bad statement.
+    /// a `;` that ends the bad statement. The first token skipped is
+    /// reported, unless the construct before it was reported already: a
+    /// statement that reads nothing of the token does not report it, so
+    /// after a good statement the token would otherwise be skipped in
+    /// silence.
     fn recover_stmts(&mut self) {
         if self.at_stmt_boundary() {
             return;
         }
+        self.error(format!("expected a statement, found {}", self.found()));
         let mark = self.start(ERROR);
         while !self.at_stmt_boundary() {
             self.bump();
