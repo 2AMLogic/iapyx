@@ -53,8 +53,9 @@ totals below disagree with the table.
 | A.2.2.1 | `class_type` with parameterized scopes and positional or named type arguments, including other specialized classes, a `virtual` class as a type, `virtual_interface` with parameter values and a modport (§8.25, §25.9) | done | | `named_type`, `virtual_type` | `tests/systemverilog.rs::classes_and_their_members`, `tests/systemverilog.rs::a_class_field_may_be_a_virtual_interface`, `tests/systemverilog.rs::type_arguments_and_parameterized_scopes`, `tests/systemverilog.rs::parameter_arguments_can_be_specialized_class_types` |
 | A.2 | `net_declaration` with a data type, `data_declaration` with `const`, `var`, `static` or `automatic`, a `var` with no data type (`var_data_type`), `nettype_declaration` | done | | `net_decl`, `var_decl`, `sv_data_declaration`, `nettype_decl` | `tests/systemverilog.rs::declarations_and_their_types`, `tests/systemverilog.rs::var_may_stand_without_a_data_type` |
 | A.2.2.3, A.2.2.4, A.2.2.5 | strengths, delays (`delay3`, `delay_control`) and ranges (`value_range`) | done | | `drive_strength`, `delay`, `mintypmax` | `tests/syntax.rs::items_of_a_module_body_and_their_parts` |
-| A.2.3 | `function_declaration`: its lifetime, `function_data_type_or_implicit`, `void`, `tf_port_item`, `tf_port_list` | done | | `function_decl`, `sv_tf_port` | `tests/systemverilog.rs::functions_and_tasks_with_the_new_port_forms`, `tests/systemverilog.rs::a_constructor_may_be_declared_outside_its_class` |
-| A.2.4 | `task_declaration`: its lifetime and its ports | done | | `task_decl`, `sv_tf_port` | `tests/systemverilog.rs::functions_and_tasks_with_the_new_port_forms` |
+| A.2.3 | `function_declaration`: its lifetime, `function_data_type_or_implicit`, `void`, `tf_port_item`, `tf_port_list` | done | | `function_decl`, `sv_tf_port`, `tf_port` | `tests/systemverilog.rs::functions_and_tasks_with_the_new_port_forms`, `tests/systemverilog.rs::a_constructor_may_be_declared_outside_its_class`, `tests/syntax.rs::task_and_function_ports_of_verilog_2005_take_a_type_keyword` |
+| A.2.4 | `task_declaration`: its lifetime and its ports | done | | `task_decl`, `sv_tf_port`, `tf_port` | `tests/systemverilog.rs::functions_and_tasks_with_the_new_port_forms`, `tests/syntax.rs::task_and_function_ports_of_verilog_2005_take_a_type_keyword` |
+| A.2.7 | `tf_input_declaration`, `tf_output_declaration`, `tf_inout_declaration` (IEEE 1364-2005, kept by IEEE 1800-2017): a direction, then `[ reg ] [ signed ] [ range ]` or a `task_port_type` (integer, real, realtime, time), then one name or several, each after the first continuing the direction and the type | done | | `tf_port`, `tf_items`, `sv_tf_port`, `sv_tf_items` | `tests/syntax.rs::task_and_function_ports_of_verilog_2005_take_a_type_keyword`, `tests/systemverilog.rs::task_and_function_ports_of_ieee_1800_keep_the_verilog_type_keywords` |
 | A.2 | `block_item_declaration`: parameters, data declarations, typedefs, imports | done | | `sv_block_items` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
 | A.2 | `parameter_value_assignment`: ordered and named overrides, including specialized class types | done | | `param_value_assignment` | `tests/syntax.rs::items_of_a_module_body_and_their_parts`, `tests/systemverilog.rs::parameter_arguments_can_be_specialized_class_types` |
 | A.2 | `let_declaration` (§11.12) and a use of what it declares | partial | A declaration parses, and a use parses as a call; nothing binds the two. The suite has one test. | `let_decl` | `tests/conformance.rs::every_systemverilog_test_of_the_covered_directories_parses` |
@@ -94,7 +95,7 @@ totals below disagree with the table.
 
 ## Totals
 
-61 rows: 59 done, 2 partial, 0 not started.
+62 rows: 60 done, 2 partial, 0 not started.
 
 No construct of the verification half is left unread. A covergroup, a
 checker and the direct programming interface are read without a test of the
