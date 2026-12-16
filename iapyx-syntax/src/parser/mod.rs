@@ -313,6 +313,12 @@ impl<'s> Parser<'s> {
         self.suppress = false;
     }
 
+    fn lexer_reported(&self, start: TextSize) -> bool {
+        self.diagnostics[..self.lexical_diagnostic_count]
+            .binary_search_by_key(&start, |diagnostic| diagnostic.range.start)
+            .is_ok()
+    }
+
     /// Starts an item of a loop that recovers with `recover_stuck`. The
     /// item before may have stopped at the token now offered after
     /// reporting it, having read symbols before it, as an entry that
@@ -490,10 +496,7 @@ impl<'s> Parser<'s> {
             return;
         }
         let range = self.range();
-        let covered = self.diagnostics.iter().any(|d| {
-            d.range.start == range.start || (d.range.start < range.end && range.start < d.range.end)
-        });
-        if !self.suppress && !covered {
+        if !self.suppress && !self.lexer_reported(range.start) {
             let message = format!("expected a statement, found {}", self.found());
             self.diagnostics.push(Diagnostic::error(range, message));
         }
@@ -1050,16 +1053,10 @@ impl<'s> Parser<'s> {
     /// Reports the first token recovery skips after a body item, unless the
     /// item reported an error or the lexer already diagnosed that token.
     fn report_unread_token(&mut self) {
-        if self.suppress || self.at_item_start() {
+        if self.suppress || self.at_item_start() || self.lexer_reported(self.range().start) {
             return;
         }
-        let start = self.range().start;
-        if self.diagnostics[..self.lexical_diagnostic_count]
-            .binary_search_by_key(&start, |diagnostic| diagnostic.range.start)
-            .is_err()
-        {
-            self.error(format!("expected a module item, found {}", self.found()));
-        }
+        self.error(format!("expected a module item, found {}", self.found()));
     }
 
     /// A `module_or_generate_item` (§A.4.1) after its attributes.
