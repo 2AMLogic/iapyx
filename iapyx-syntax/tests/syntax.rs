@@ -1024,7 +1024,15 @@ fn a_partly_read_item_is_reported_once_at_the_token_it_stopped_at() {
     // `recover_stuck`. Each pair differs only in the white space before
     // the offending token, which the next item's node emits before it
     // reads anything.
-    let cases: [(&str, &str, &str, &str, SyntaxKind, SyntaxKind); 5] = [
+    let cases: [(&str, &str, &str, &str, SyntaxKind, SyntaxKind); 6] = [
+        (
+            "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1 +\n  endtable\nendprimitive\n",
+            "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1+\n  endtable\nendprimitive\n",
+            "+",
+            "expected a table symbol, found `+`",
+            UDP_TABLE,
+            KW_endtable,
+        ),
         (
             "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1 wire\n  endtable\nendprimitive\n",
             "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1wire\n  endtable\nendprimitive\n",
@@ -1081,38 +1089,12 @@ fn a_partly_read_item_is_reported_once_at_the_token_it_stopped_at() {
             // The keyword that closes the construct still closes it.
             let node = parse.syntax().descendant(construct).unwrap();
             assert!(
-                node.children_with_tokens()
-                    .filter_map(|element| element.into_token())
-                    .any(|token| token.kind() == closer),
+                closes_with(&node, closer),
                 "{source}\n{}",
                 dump(&parse.syntax())
             );
             assert_eq!(parse.syntax().text(), source);
         }
-    }
-    // The case in the report: `+` ends an entry that no `;` ends. It is
-    // reported once, at `+`.
-    for source in [
-        "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1 +\n  endtable\nendprimitive\n",
-        "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1+\n  endtable\nendprimitive\n",
-    ] {
-        let parse = parse(source);
-        let rendered = parse.render("t.v");
-        let named: Vec<_> = parse
-            .diagnostics()
-            .iter()
-            .filter(|diagnostic| diagnostic.message == "expected a table symbol, found `+`")
-            .collect();
-        assert_eq!(named.len(), 1, "{source}\n{rendered}");
-        assert_eq!(
-            reported_positions(&parse, source)
-                .iter()
-                .filter(|reported| **reported == position(source, "+"))
-                .count(),
-            1,
-            "{source}\n{rendered}"
-        );
-        assert_eq!(parse.syntax().text(), source);
     }
 }
 
