@@ -63,8 +63,9 @@ project's working practice, not as legal advice.
 - Rust stable, pinned by `rust-toolchain.toml`; the CI commands below are
   green before you open a pull request.
 - A new dependency must be permissively licensed (MIT, Apache-2.0,
-  BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, Unlicense; the list
-  `deny.toml` enforces) and come from crates.io.
+  Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, ISC, Zlib,
+  Unicode-3.0, Unlicense; the list `deny.toml` enforces) and come from
+  crates.io.
 - A performance claim in the README or docs names the design, the
   hardware, the thread count, the reference version and the command that
   reproduces it. The protocol is in [`docs/benchmarks.md`](docs/benchmarks.md).
