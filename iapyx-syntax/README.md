@@ -196,8 +196,9 @@ is made for it beyond these numbers.
   tokens, the constructs it adds through the typed view, what is reported
   as not read yet, and the same text read as both languages.
 - `tests/grammar_coverage.rs`: `docs/grammar-coverage.md` names a reader
-  and a test for every row that reads something, and its totals agree
-  with its rows.
+  and a test for every row that reads something, its totals agree with
+  its rows, and every alternative a row with probes names agrees with
+  what the parser does to its probe.
 - `tests/conformance.rs`: the Verilog-2005 set of the conformance suite
   against Icarus Verilog, the SystemVerilog set of the covered directories
   against both references, and the round trip of every file of the suite

@@ -10,6 +10,19 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-16
+
+- **PR #148**: test: probe each alternative a grammar-coverage row claims
+- **PR #146**: refactor: share one by-path module loader across the tools' tests
+- **PR #126**: feat: parse the synthesizable half of IEEE 1800 SystemVerilog
+- **PR #138**: test: require the pinned iverilog in the syntax conformance test
+- **PR #143**: test: end a hanging conformance build with --build-timeout
+- **Issue #132** (closed): Nothing mechanically checks a grammar-coverage 'done' row against the standard
+- **Issue #145** (closed): Share one module-loading helper across the tools' Python tests
+- **Issue #15** (closed): [Epic #12] SystemVerilog grammar: declarations, types and the synthesizable constructs
+- **Issue #134** (closed): The syntax conformance test prints the iverilog banner without checking the pin
+- **Issue #142** (closed): test: cover the conformance runner's --build-timeout end to end
+
 ### 2026-12-15
 
 - **PR #141**: test: stop conformance runner stub tests flaking on loaded hosts

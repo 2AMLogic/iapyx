@@ -23,7 +23,8 @@ for the forms exercised in each implemented row. Other alternatives in
 the same production need their own evidence.
 [`tests/grammar_coverage.rs`](../iapyx-syntax/tests/grammar_coverage.rs)
 fails when a named test does not exist, a status is not one of the three,
-or the totals below disagree with the table.
+an alternative of a row with probes disagrees with its probe, or the
+totals below disagree with the table.
 
 ## The table
 
@@ -39,7 +40,7 @@ or the totals below disagree with the table.
 | A.1 | `config_declaration` and its clauses | done | | `config_decl` | `tests/syntax.rs::a_configuration_use_clause_takes_a_library_and_the_config_suffix` |
 | A.2 | `parameter_declaration`, `localparam_declaration`, `param_assignment`, and a `type` parameter | done | | `param_decl`, `sv_param_type_assign` | `tests/systemverilog.rs::a_module_header_in_systemverilog` |
 | A.2 | `port_declaration` in a body, `port_direction`, a port's net type, `var` or data type | done | | `sv_port_decl`, `port_data_type` | `tests/systemverilog.rs::a_module_header_in_systemverilog`, `tests/systemverilog.rs::ref_port_direction_in_module_headers_bodies_and_modports` |
-| A.2 | `typedef_declaration`, with a forward declaration by name or by keyword | done | | `typedef_decl` | `tests/systemverilog.rs::structs_unions_enums_and_typedefs` |
+| A.2 | `typedef_declaration`, and the forward declarations `typedef name ;`, `typedef enum name ;`, `typedef struct name ;`, `typedef union name ;` | partial | A forward declaration `typedef class name ;` or `typedef interface class name ;` (§6.18). | `typedef_decl` | `tests/systemverilog.rs::structs_unions_enums_and_typedefs`, `tests/systemverilog.rs::typedef_declarations_distinguish_forward_declarations_from_definitions` |
 | A.2 | `genvar_declaration` with an initial value, `event_declaration` | done | | `simple_decl` | `tests/systemverilog.rs::generate_constructs_need_no_generate_keyword` |
 | A.2.2.1 | `data_type`: the integer and real types, `string`, `chandle`, `signing`, `packed_dimension`, and a type named by an identifier with its `::` scope | done | | `sv_data_type`, `packed_dimensions` | `tests/systemverilog.rs::declarations_and_their_types` |
 | A.2.2.1 | `unpacked_dimension`, `variable_dimension`: fixed, dynamic (`[]`), queue (`[$]`, `[$:n]`) and associative (`[*]`, an index type in brackets); their methods are calls | done | | `unpacked_dimensions` | `tests/systemverilog.rs::declarations_and_their_types` |
@@ -83,7 +84,7 @@ or the totals below disagree with the table.
 
 ## Totals
 
-51 rows: 41 done, 4 partial, 6 not started.
+51 rows: 40 done, 5 partial, 6 not started.
 
 ## How the table is kept true
 
@@ -95,6 +96,32 @@ or the totals below disagree with the table.
 - A row that becomes done adds its test to the table in the same change;
   a row of the verification half that starts to be read moves out of the
   `not started` rows and gains a test.
+- A row with probes names each of its alternatives in backticks, read or
+  not, and the test parses a probe of every one
+  ([below](#alternatives-with-a-probe)).
+
+## Alternatives with a probe
+
+A production often has alternatives, and a row with probes names each
+one by its form, in backticks: those the row reads in its `Productions`
+cell after the production's name, and those it does not read in its
+`What is not read` cell. Nothing else in either cell takes backticks.
+For every such row, `tests/grammar_coverage.rs` holds one probe per
+alternative and parses it: the row may read an alternative only if its
+probe parses without a diagnostic into the node the row is about, and
+may list one as not read only if its probe does not. A form without a
+probe, an alternative in neither cell and a claim its probe contradicts
+each fail the test, whatever reader and test the row names.
+
+The pilot is the A.2 `typedef_declaration` row: the alternatives of a
+forward `typedef` (§6.18), by name or by a keyword before the name,
+written with `name` standing for the type's identifier. Each probe is
+the declaration in a module's body, and a read one must parse into a
+single `TYPEDEF_DECL` that is a forward declaration of `t` and covers
+the whole probe. A row gains probes with an entry in the test's
+`PROBED_ROWS`: the section and the production that find the row, what
+the probe of a read alternative must parse into, and each alternative as
+the table writes it and as the text of its probe.
 
 ## Out of the table
 
