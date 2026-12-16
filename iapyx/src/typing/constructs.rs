@@ -456,9 +456,11 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
-        // An aggregate takes an aggregate of the same type (IEEE 1800-2017
-        // §6.22.2), typed or evaluated.
-        if evaluated.incompatible_aggregate(ty) {
+        // Check the enum type before its representation is converted to
+        // the base type (IEEE 1800-2017 §6.19.3).
+        if (matches!(ty, DataType::Enum(_)) && evaluated.ty != *ty)
+            || evaluated.incompatible_aggregate(ty, want)
+        {
             return self.mismatch(node.text_range(), node.text(), &evaluated.ty, ty);
         }
         if !want {

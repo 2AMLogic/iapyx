@@ -335,6 +335,32 @@ pub enum ArrayDimension {
     Associative(Box<DataType>),
 }
 
+impl ArrayDimension {
+    fn equivalent(&self, from: &Self) -> bool {
+        match (self, from) {
+            (Self::Fixed(a), Self::Fixed(b)) => {
+                a.left.abs_diff(a.right) == b.left.abs_diff(b.right)
+            }
+            (Self::Associative(a), Self::Associative(b)) => a.equivalent_element(b),
+            _ => self == from,
+        }
+    }
+
+    /// The outer dimension may change between fixed, dynamic and queue
+    /// forms in an assignment (§7.6). A fixed target needs a matching
+    /// length, which can only be checked statically for a fixed source.
+    fn accepts_assignment(&self, from: &Self) -> bool {
+        match (self, from) {
+            (
+                Self::Dynamic | Self::Queue { .. },
+                Self::Fixed(_) | Self::Dynamic | Self::Queue { .. },
+            )
+            | (Self::Fixed(_), Self::Dynamic | Self::Queue { .. }) => true,
+            _ => self.equivalent(from),
+        }
+    }
+}
+
 impl fmt::Display for ArrayDimension {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -481,16 +507,15 @@ impl DataType {
         )
     }
 
-    /// Equivalent types for an unpacked aggregate assignment (§6.22.2, §7.6).
-    /// Fixed array dimensions correspond by length, regardless of their bounds.
+    /// Equivalent element types for an unpacked aggregate assignment
+    /// (§6.22.2). Fixed array dimensions correspond by length.
     pub(crate) fn equivalent_element(&self, from: &Self) -> bool {
         match (self, from) {
             (Self::Named(_) | Self::Error, _) | (_, Self::Named(_) | Self::Error) => true,
             (Self::Array(a), Self::Array(b)) => matches!(
                 (a.dims.first(), b.dims.first()),
-                (Some(ArrayDimension::Fixed(x)), Some(ArrayDimension::Fixed(y)))
-                    if x.left.abs_diff(x.right) == y.left.abs_diff(y.right)
-                        && a.element_type().equivalent_element(&b.element_type())
+                (Some(x), Some(y))
+                    if x.equivalent(y) && a.element_type().equivalent_element(&b.element_type())
             ),
             (Self::Enum(_), _) | (_, Self::Enum(_)) => self == from,
             (a, b) if a.is_integral() && b.is_integral() => {
@@ -504,6 +529,24 @@ impl DataType {
             ) => true,
             _ => self == from,
         }
+    }
+
+    /// Declared compatibility for an aggregate assignment (§6.22, §7.6).
+    /// Array element types must be equivalent, even when the outer
+    /// dimensions allow different array kinds.
+    pub(crate) fn accepts_aggregate_assignment(&self, from: &Self) -> bool {
+        if let (Self::Array(target), Self::Array(source)) = (self, from) {
+            return match (target.dims.first(), source.dims.first()) {
+                (Some(a), Some(b)) => {
+                    a.accepts_assignment(b)
+                        && target
+                            .element_type()
+                            .equivalent_element(&source.element_type())
+                }
+                _ => false,
+            };
+        }
+        self.equivalent_element(from)
     }
 
     /// The bits a value of the type holds: the width of an integral type,

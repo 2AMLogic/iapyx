@@ -249,7 +249,13 @@ impl Value {
                 }
                 let (width, sign) = (record.width(), record.sign);
                 match self {
-                    Value::Int(bits, own) => Value::Int(bits.resized(width, *own), sign),
+                    Value::Int(bits, own) => {
+                        let mut converted = bits.resized(width, *own);
+                        if target.is_two_state() && !converted.is_two_state() {
+                            converted = collapse_unknown(&converted);
+                        }
+                        Value::Int(converted, sign)
+                    }
                     Value::Real(real) => {
                         Value::Int(round_to_bits(*real, width, target.is_two_state()), sign)
                     }

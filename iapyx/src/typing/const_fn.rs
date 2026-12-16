@@ -245,7 +245,7 @@ impl Evaluator<'_> {
                 );
                 return None;
             }
-            if evaluated.incompatible_aggregate(&port_type) {
+            if evaluated.incompatible_aggregate(&port_type, want) {
                 self.diags.error(
                     supplied_range,
                     format!(

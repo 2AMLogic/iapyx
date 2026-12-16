@@ -698,6 +698,41 @@ fn aggregate_copies_check_declared_types_and_keep_element_order() {
 }
 
 #[test]
+fn array_initializers_check_types_without_storing_runtime_arrays() {
+    let scope = scope_of_sv(
+        "int dynamic_source[]; int dynamic_copy[] = dynamic_source; \
+         localparam int fixed_source[2] = '{3, 4}; \
+         int from_fixed[] = fixed_source; int queue_copy[$:3] = fixed_source; \
+         int from_queue[] = queue_copy; \
+         int map_source[string]; int map_copy[string] = map_source; \
+         int matrix[2][3][4]; typedef int row_t[3][4]; row_t dynamic_rows[] = matrix;",
+    );
+    for name in ["dynamic_copy", "from_fixed", "queue_copy", "from_queue"] {
+        assert_eq!(typed_sv(&scope, &format!("{name}[0]")), DataType::int());
+    }
+    assert_eq!(typed_sv(&scope, "map_copy"), typed_sv(&scope, "map_source"));
+    assert_eq!(typed_sv(&scope, "dynamic_rows[0][0][0]"), DataType::int());
+
+    for declarations in [
+        "int source[2]; byte target[] = source;",
+        "int source[2]; int target[string] = source;",
+        "int source[2][3]; int target[][2] = source;",
+    ] {
+        let parse = Language::SystemVerilog.parse(&format!("module m; {declarations} endmodule"));
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert_eq!(diagnostics.errors().len(), 1, "{declarations}");
+        assert!(diagnostics.errors()[0]
+            .message
+            .contains("the target has type"));
+    }
+}
+
+#[test]
 fn packed_expressions_in_patterns_and_selections_of_their_elements() {
     let scope = scope_of_sv(
         "typedef struct packed { logic [3:0] hi, lo; } pair_t; \
@@ -773,6 +808,80 @@ fn assignment_pattern_elements_convert_to_their_declared_types() {
     assert_eq!(eval_sv(&scope, "LG[1]").to_i128(), Some(-1));
     assert_eq!(eval_sv(&scope, "S").to_string(), "'{\"ab\", \"A\"}");
     assert_eq!(eval_sv(&scope, "R").to_string(), "'{1, 2.5}");
+}
+
+#[test]
+fn assignment_pattern_elements_keep_the_declared_enum_type() {
+    let enumeration = "typedef enum logic [1:0] { RED, BLUE } color_t;";
+    let scope = scope_of_sv(&format!(
+        "{enumeration} localparam color_t A[2] = '{{BLUE, color_t'(2'd3)}}; \
+         color_t color; color_t colors[1] = '{{color}};",
+    ));
+    assert_eq!(typed_sv(&scope, "A[0]"), typed_sv(&scope, "BLUE"));
+    assert_eq!(typed_sv(&scope, "colors[0]"), typed_sv(&scope, "BLUE"));
+    assert_eq!(eval_sv(&scope, "A[0]").to_u128(), Some(1));
+    assert_eq!(eval_sv(&scope, "A[1]").to_u128(), Some(3));
+
+    for (declaration, item) in [
+        ("localparam color_t A[1] = '{2'd3};", "2'd3"),
+        ("logic [1:0] raw; color_t colors[1] = '{raw};", "raw"),
+        (
+            "typedef enum logic [1:0] { YELLOW, GREEN } other_t; \
+             color_t colors[1] = '{GREEN};",
+            "GREEN",
+        ),
+    ] {
+        let source = format!("module m; {enumeration} {declaration} endmodule");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declaration}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for node in common::module_items(&parse) {
+            scope.add_item(&node, &mut diagnostics);
+        }
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{declaration}: {:?}",
+            diagnostics.messages()
+        );
+        let error = &errors[0];
+        assert!(error
+            .message
+            .contains("this element of the assignment pattern has type"));
+        assert_eq!(
+            &source[error.range.start.as_usize()..error.range.end.as_usize()],
+            item
+        );
+    }
+}
+
+#[test]
+fn assignment_pattern_converts_two_state_packed_struct_elements() {
+    let scope = scope_of_sv(
+        "typedef struct packed { bit [2:0] a; bit b; } pair_t; \
+         typedef struct packed { logic [2:0] a; logic b; } four_state_t; \
+         localparam pair_t A[1] = '{4'b1x1z}; \
+         localparam four_state_t B[1] = '{4'b1x1z};",
+    );
+    assert_eq!(eval_sv(&scope, "A[0]").to_string(), "4'b1010");
+    assert_eq!(eval_sv(&scope, "$isunknown(A[0])"), Value::bit(false));
+    assert_eq!(eval_sv(&scope, "A[0] === 4'b1010"), Value::bit(true));
+    assert_eq!(eval_sv(&scope, "B[0]").to_string(), "4'b1x1z");
+}
+
+#[test]
+fn parenthesized_assignment_patterns_keep_the_initializer_type() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } pair_t; \
+         localparam int A[2] = (('{5, 7})); localparam pair_t P = ('{3, 4}); \
+         int runtime; int V[2] = (('{runtime, 8})); pair_t S = ('{runtime, 6});",
+    );
+    assert_eq!(eval_sv(&scope, "A[1]").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "P.b").to_i128(), Some(4));
+    assert_eq!(typed_sv(&scope, "V[0]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "S.a"), DataType::int());
 }
 
 /// A positional assignment pattern gives a constant of an unpacked struct
@@ -1310,7 +1419,7 @@ fn assignment_patterns_type_the_initializers_of_variables() {
     );
     for (declaration, message) in [
         (
-            "int W[2] = '{1, 2, 3};",
+            "int W[2] = (('{1, 2, 3}));",
             "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
         ),
         (

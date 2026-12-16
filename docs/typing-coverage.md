@@ -213,6 +213,18 @@ bound, whichever bounds it declares, as a matching type takes an assignment
 That copy is not in the differential test, which passes an array to a port
 of its own bounds and compares the element read alone.
 
+### Unknown bits assigned to an array of two-state packed structs
+
+For `typedef struct packed { bit [2:0] a; bit b; } pair_t;`, a positional
+pattern assigning `4'b1x1z` to a `pair_t` element stores `4'b1010` under the
+four-state to two-state conversion (IEEE 1800-2017 §6.3.2, §7.2.1, §10.9).
+Icarus Verilog 13.0 reports those bits and a false `$isunknown` for the
+element of an unpacked array variable. This crate gives the same result for
+an unpacked array parameter
+(`tests/typing_sv.rs::assignment_pattern_converts_two_state_packed_struct_elements`).
+Verilator 5.054 reports a true `$isunknown` and a false case comparison
+against `4'b1010` for the parameter.
+
 ### What Icarus Verilog 13.0 does not read
 
 Checked against Verilator alone, because Icarus Verilog refuses them or

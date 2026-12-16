@@ -136,12 +136,13 @@ impl Evaluated {
 
     /// Check the declared types even when only typing. When evaluating,
     /// also check the aggregate shape supplied by the resolver before conversion.
-    pub(crate) fn incompatible_aggregate(&self, target: &DataType) -> bool {
-        if (target.is_aggregate() || self.ty.is_aggregate()) && !target.equivalent_element(&self.ty)
+    pub(crate) fn incompatible_aggregate(&self, target: &DataType, want: bool) -> bool {
+        if (target.is_aggregate() || self.ty.is_aggregate())
+            && !target.accepts_aggregate_assignment(&self.ty)
         {
             return true;
         }
-        self.value.as_ref().is_some_and(|value| {
+        want && self.value.as_ref().is_some_and(|value| {
             (target.is_aggregate() || value.is_aggregate()) && !value.fits(target)
         })
     }
@@ -203,7 +204,7 @@ impl<'a> Evaluator<'a> {
         let Some(target) = target else {
             return result.value;
         };
-        if result.incompatible_aggregate(target) {
+        if result.incompatible_aggregate(target, true) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
             return None;
         }
@@ -220,7 +221,7 @@ impl<'a> Evaluator<'a> {
             return;
         }
         let result = self.eval(expr, Context::of_target(target), false);
-        if result.incompatible_aggregate(target) {
+        if result.incompatible_aggregate(target, false) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
         }
     }
@@ -234,22 +235,32 @@ impl<'a> Evaluator<'a> {
         );
     }
 
-    /// An assignment pattern at the top of `expr`, typed by `target` as an
-    /// assignment-like context types one (IEEE 1800-2017 §10.9); `None`
-    /// when `expr` is anything else.
+    /// An assignment pattern at the top of `expr`, through any grouping
+    /// parentheses, typed by `target` (IEEE 1800-2017 §10.9).
     fn assignment_pattern(
         &mut self,
         expr: &SyntaxNode,
         target: Option<&DataType>,
         want: bool,
     ) -> Option<Evaluated> {
-        let Unwrapped::Node(node) = Self::unwrap(expr) else {
-            return None;
-        };
-        (node.kind() == SyntaxKind::ASSIGN_PATTERN).then(|| {
-            let pattern = ast::AssignPattern::from_syntax(node);
-            self.assign_pattern(&pattern, target, want)
-        })
+        let mut expr = expr.clone();
+        let start_depth = self.spendings.depth.get();
+        for depth in start_depth..self.options.max_depth {
+            let Unwrapped::Node(node) = Self::unwrap(&expr) else {
+                return None;
+            };
+            if node.kind() == SyntaxKind::PAREN_EXPR {
+                expr = ast::ParenExpr::from_syntax(node).inner()?;
+                continue;
+            }
+            let pattern = ast::AssignPattern::cast(node)?;
+            self.spendings.depth.set(depth + 1);
+            let evaluated = self.assign_pattern(&pattern, target, want);
+            self.spendings.depth.set(start_depth);
+            return Some(evaluated);
+        }
+        // Let ordinary evaluation report the depth limit.
+        None
     }
 
     /// The scale of time of the scope.
