@@ -2142,6 +2142,10 @@ fn an_attribute_instance_before_an_operand_is_a_syntax_error_that_keeps_the_oper
             "r = {b, c};",
         ),
         (
+            "module top;\n  reg b, c;\n  reg [3:0] r;\n  initial r = {(* k *) -b, c};\nendmodule\n",
+            "r = {-b, c};",
+        ),
+        (
             "module top;\n  reg b;\n  reg [3:0] r;\n  initial r = {2{(* k *) b}};\nendmodule\n",
             "r = {2{b}};",
         ),
