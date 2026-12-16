@@ -367,6 +367,7 @@ pub enum SyntaxKind {
     KW_solve,
     KW_static,
     KW_string,
+    KW_strong,
     KW_struct,
     KW_super,
     KW_sync_accept_on,
@@ -388,6 +389,7 @@ pub enum SyntaxKind {
     KW_virtual,
     KW_void,
     KW_wait_order,
+    KW_weak,
     KW_wildcard,
     KW_with,
     KW_within,
@@ -755,13 +757,123 @@ pub enum SyntaxKind {
     NEW_EXPR,
     /// `tagged member [expression]` (§A.8.1, §11.9).
     TAGGED_EXPR,
-    /// `with ( expression )` after a call or `with [ range ]` after an
-    /// expression of a streaming concatenation (§A.8.1, §7.12.2).
+    /// `with ( expression )` after an array method, `with [ range ]` in a
+    /// streaming concatenation, or an inline constraint (§18.7).
     WITH_CLAUSE,
     /// `let name ( ports ) = expression ;` (§11.12).
     LET_DECL,
     /// `bind scope [ : instance [range] ] target [ ( connections ) ] ;` (§23.11).
     BIND_DECL,
+
+    // ---- nodes of the verification half of IEEE 1800, a production of
+    // Annex A each
+    /// `program name [ ( ports ) ] ; { item } endprogram [: name]` (§A.1.4,
+    /// §24.3).
+    PROGRAM_DECL,
+    /// `[virtual] [class | interface] name [#( values )]` as a type: in a
+    /// declaration, an `extends` or an `implements` clause (§A.2.2.1
+    /// `class_type`, `virtual_interface`, §8.3, §8.25).
+    CLASS_TYPE,
+    /// `[virtual] class name ... endclass [: name]` and `interface class`
+    /// (§A.1.2, §8.1, §8.26).
+    CLASS_DECL,
+    /// One item of a class body (§A.1.2 `class_item`).
+    CLASS_ITEM,
+    /// A method of a class with its qualifiers: a declaration or a
+    /// prototype (§A.1.2 `class_method`, §8.24).
+    CLASS_METHOD,
+    /// `[static] constraint name { ... }`, the prototype `constraint name ;`
+    /// and the out-of-block `constraint class :: name { ... }` (§A.1.2,
+    /// §18.5.1, §18.5.11).
+    CONSTRAINT_DECL,
+    /// The `{ ... }` of a constraint declaration or of a `with` clause
+    /// (§A.2.4 `constraint_block`).
+    CONSTRAINT_BLOCK,
+    /// One constraint of a constraint block (§A.2.4 `constraint_expression`).
+    CONSTRAINT_ITEM,
+    /// `solve names before names ;` (§A.2.4, §18.5.10).
+    SOLVE_BEFORE,
+    /// `expression dist { dist_item }` (§A.2.5, §18.5.4).
+    DIST_EXPR,
+    /// One `value [:= | :/ weight]` of a `dist` list (§A.2.5 `dist_item`).
+    DIST_ITEM,
+    /// `randcase expression : statement ... endcase` (§A.6.15, §18.16).
+    RANDCASE_STMT,
+    /// `randsequence [ ( name ) ] production ... endsequence` (§18.17).
+    RANDSEQUENCE_STMT,
+    /// One `[ type ] name : item ;` of a `randsequence` (§18.17 `production`).
+    PRODUCTION,
+    /// One item of a production, or one alternative of it (§18.17).
+    PRODUCTION_ITEM,
+    /// `sequence name [ ( ports ) ] ; ... sequence_expr ; endsequence`
+    /// (§A.1.5, §16.7).
+    SEQUENCE_DECL,
+    /// `property name [ ( ports ) ] ; ... property_spec ; endproperty`
+    /// (§A.1.5, §16.15).
+    PROPERTY_DECL,
+    /// `[clocking_event] [disable iff ( expression )] property_expr`
+    /// (§A.2.10 `property_spec`).
+    PROPERTY_SPEC,
+    /// `assert property ( property_spec ) action_block`, and the `assume`,
+    /// `cover` and `restrict` forms (§A.6.15, §16.12).
+    CONCURRENT_ASSERTION,
+    /// `assert ( expression ) action_block`, deferred with `#0` or `final`
+    /// (§A.6.15 `immediate_assertion`, §16.2), and `expect`.
+    IMMEDIATE_ASSERTION,
+    /// `[pass statement] [else fail statement]` of an assertion (§A.6.15).
+    ACTION_BLOCK,
+    /// `## n`, `## [a:b]`, `## [a:$]`, `## [*]` (§A.2.10 `cycle_delay_range`).
+    CYCLE_DELAY,
+    /// The `[* n]`, `[-> n]` or `[= n]` after a sequence (§A.2.10, §16.9).
+    SEQUENCE_REPEAT,
+    /// `first_match ( sequence_expr [ ( match items ) ] )` (§A.2.10, §16.9).
+    FIRST_MATCH_EXPR,
+    /// A property operator over a sequence or a property: the implications
+    /// `|->`, `|=>`, `#-#`, `#=#`, the `until` family, `implies`, `iff`,
+    /// and the prefix `not`, `always`, `s_always`, `eventually`,
+    /// `s_eventually`, `nexttime`, `s_nexttime` and the four abort forms
+    /// (§A.2.10 `property_expr`).
+    PROPERTY_EXPR,
+    /// A sequence operator over expressions: `##`, `and`, `or`,
+    /// `throughout`, `within`, `intersect`, and a clocking event before a
+    /// sequence (§A.2.10 `sequence_expr`).
+    SEQUENCE_EXPR,
+    /// `if ( expression ) expr [else expr]` in a property, a constraint or
+    /// a production (§A.2.10, §18.17).
+    PROPERTY_IF,
+    /// `case ( expression ) expr : expr ; ... endcase` in a property or a
+    /// production (§A.2.10, §18.17).
+    PROPERTY_CASE,
+    /// `[default | global] clocking name event ;` or `... { item }
+    /// endclocking [: name]` (§A.1.4, §14).
+    CLOCKING_DECL,
+    /// `default disable iff ( expression ) ;` (§16.15).
+    DEFAULT_DISABLE_DECL,
+    /// One item of a clocking block (§A.1.4 `clocking_item`).
+    CLOCKING_ITEM,
+    /// The `#10ns` or `posedge #1step` skew of a clocking direction
+    /// (§A.1.4 `clocking_skew`).
+    CLOCKING_SKEW,
+    /// The statement `clocking cb ; { statement } endclocking` (§A.6.1,
+    /// §14.13).
+    CLOCKING_BLOCK,
+    /// `covergroup name [( args )] [coverage_event] { item } endgroup`
+    /// (§A.1.5, §19).
+    COVERGROUP_DECL,
+    /// `coverpoint expression [iff ( expression )] { bins } ;` (§A.1.5, §19.5).
+    COVERPOINT_DECL,
+    /// `cross identifier , identifier { bins } ;` (§A.1.5, §19.6).
+    CROSS_DECL,
+    /// `bins name = selection ;`, `ignore_bins` and `illegal_bins` (§A.1.5,
+    /// §19.5.1).
+    BINS_DECL,
+    /// `option.name = expression ;` or `type_option.name = expression ;`
+    /// (§A.1.5 `coverage_option`, §19.7).
+    COVERAGE_OPTION,
+    /// `import "DPI-C" [context|pure] function ... ;` (§A.2.3, §35.5).
+    DPI_IMPORT_DECL,
+    /// `export "DPI-C" [context] function|task name ;` (§A.2.3, §35.5).
+    DPI_EXPORT_DECL,
 }
 
 use crate::Language;
@@ -1032,6 +1144,7 @@ impl SyntaxKind {
             "solve" => KW_solve,
             "static" => KW_static,
             "string" => KW_string,
+            "strong" => KW_strong,
             "struct" => KW_struct,
             "super" => KW_super,
             "sync_accept_on" => KW_sync_accept_on,
@@ -1053,6 +1166,7 @@ impl SyntaxKind {
             "virtual" => KW_virtual,
             "void" => KW_void,
             "wait_order" => KW_wait_order,
+            "weak" => KW_weak,
             "wildcard" => KW_wildcard,
             "with" => KW_with,
             "within" => KW_within,
@@ -1177,17 +1291,51 @@ impl SyntaxKind {
     }
 
     /// Whether a keyword opens a description of IEEE 1800 that the parser
-    /// does not read yet: the verification half of the language.
+    /// does not read yet: a checker (§17).
     pub fn is_unsupported_description(self) -> bool {
+        self == Self::KW_checker
+    }
+
+    /// Whether a keyword opens an item of the verification half of IEEE
+    /// 1800, in a body or in a class: a class, a program, a clocking
+    /// block, a property, a sequence, a covergroup, a constraint, or a method or a
+    /// property of a class with its qualifiers.
+    pub fn is_verification_item(self) -> bool {
         matches!(
             self,
-            Self::KW_program
-                | Self::KW_class
-                | Self::KW_checker
+            Self::KW_class
+                | Self::KW_program
                 | Self::KW_clocking
                 | Self::KW_property
                 | Self::KW_sequence
                 | Self::KW_covergroup
+                | Self::KW_constraint
+                | Self::KW_extern
+                | Self::KW_pure
+                | Self::KW_virtual
+                | Self::KW_rand
+                | Self::KW_randc
+                | Self::KW_local
+                | Self::KW_protected
+                | Self::KW_assert
+                | Self::KW_assume
+                | Self::KW_cover
+                | Self::KW_restrict
+        )
+    }
+
+    /// Whether a keyword closes a construct of the verification half of
+    /// IEEE 1800, and so ends the item or the statement before it.
+    pub fn is_verification_end(self) -> bool {
+        matches!(
+            self,
+            Self::KW_endclass
+                | Self::KW_endprogram
+                | Self::KW_endclocking
+                | Self::KW_endproperty
+                | Self::KW_endsequence
+                | Self::KW_endgroup
+                | Self::KW_endchecker
         )
     }
 
@@ -1196,16 +1344,6 @@ impl SyntaxKind {
     /// yet.
     pub fn is_unsupported_item(self) -> bool {
         self.is_unsupported_description()
-            || matches!(
-                self,
-                Self::KW_extern
-                    | Self::KW_pure
-                    | Self::KW_virtual
-                    | Self::KW_constraint
-                    | Self::KW_coverpoint
-                    | Self::KW_cover
-                    | Self::KW_bins
-            )
     }
 
     /// Whether a keyword names a gate type (§7.1) or a switch type (§7.1.5).
@@ -1581,6 +1719,7 @@ const KEYWORD_TEXTS: &[(&str, SyntaxKind)] = &[
     ("solve", SyntaxKind::KW_solve),
     ("static", SyntaxKind::KW_static),
     ("string", SyntaxKind::KW_string),
+    ("strong", SyntaxKind::KW_strong),
     ("struct", SyntaxKind::KW_struct),
     ("super", SyntaxKind::KW_super),
     ("sync_accept_on", SyntaxKind::KW_sync_accept_on),
@@ -1602,6 +1741,7 @@ const KEYWORD_TEXTS: &[(&str, SyntaxKind)] = &[
     ("virtual", SyntaxKind::KW_virtual),
     ("void", SyntaxKind::KW_void),
     ("wait_order", SyntaxKind::KW_wait_order),
+    ("weak", SyntaxKind::KW_weak),
     ("wildcard", SyntaxKind::KW_wildcard),
     ("with", SyntaxKind::KW_with),
     ("within", SyntaxKind::KW_within),

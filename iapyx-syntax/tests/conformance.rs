@@ -32,8 +32,9 @@
 //! suite whose subject `parse_systemverilog` reads, every test that a
 //! reference parses it must parse, against Icarus Verilog in its
 //! `-g2012` mode and Verilator's lint. `IAPYX_CONFORMANCE_VERILATOR` names
-//! that binary, and the files of [`SV_DEFERRED`] are the exception: the
-//! verification half of the language, which is not read yet.
+//! that binary, and the files of [`SV_DEFERRED`] are the exception: a
+//! construct of the verification half of the language that is not read
+//! yet, of which the suite holds none at the pinned revision.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -435,21 +436,29 @@ fn every_verilog_2005_test_of_the_suite_parses() {
 // set is the union over the two: a file either reference parses is one the
 // standard's grammar covers as far as the references can tell.
 
-/// The directories of the suite whose subject is the synthesizable half of
-/// IEEE 1800 that `parse_systemverilog` reads, each with what it covers.
-/// The suite numbers its chapters by the clauses its tests cite.
-const SV_SCOPE: [(&str, &str); 20] = [
+/// The directories of the suite whose subject `parse_systemverilog` reads,
+/// the synthesizable half of IEEE 1800 and its verification half, each
+/// with what it covers. The suite numbers its chapters by the clauses its
+/// tests cite; it holds no chapter for checkers (§17), functional coverage
+/// (§19) or the direct programming interface (§35).
+const SV_SCOPE: [(&str, &str); 29] = [
     ("chapter-5", "lexical conventions: time literals, structure and array literals, attributes"),
     ("chapter-6", "data types"),
     ("chapter-7", "aggregate data types: structures, unions, packed, unpacked, dynamic, associative and queue arrays"),
+    ("chapter-8", "classes: properties, methods, constructors, inheritance, interface classes and parameterized classes"),
     ("chapter-9", "processes"),
     ("chapter-10", "assignment statements"),
     ("chapter-11", "operators and expressions"),
     ("chapter-12", "procedural programming statements"),
     ("chapter-13", "tasks and functions"),
+    ("chapter-14", "clocking blocks"),
+    ("chapter-15", "mailboxes, semaphores and named events"),
+    ("chapter-16", "assertions: immediate and concurrent, properties and sequences"),
+    ("chapter-18", "constraints and randomization: constraint blocks, dist, solve before, randcase and randsequence"),
     ("chapter-20", "utility system tasks and functions"),
     ("chapter-21", "input and output system tasks and functions"),
     ("chapter-23", "module definitions"),
+    ("chapter-24", "program blocks"),
     ("chapter-25", "interfaces"),
     ("chapter-26", "packages"),
     ("generic/desc", "descriptions under compiler directives"),
@@ -459,19 +468,17 @@ const SV_SCOPE: [(&str, &str); 20] = [
     ("generic/struct", "structures"),
     ("generic/typedef", "type definitions"),
     ("generic/union", "unions"),
+    ("generic/class", "classes and parameterized classes"),
+    ("generic/iface", "interface classes"),
+    ("generic/member", "the members of a class: properties, methods and constructors"),
 ];
 
 /// Files of those directories that a reference parses and this parser
-/// rejects as written, because they use a construct of the verification
-/// half of IEEE 1800, which is not read yet. Each entry is a file of the
-/// suite and the keyword the file uses; an entry whose file no longer
-/// needs it is reported, so the list only shrinks.
-const SV_DEFERRED: [(&str, &str); 4] = [
-    ("chapter-6/6.20.6--const.sv", "class"),
-    ("chapter-7/arrays/associative/class.sv", "class"),
-    ("chapter-9/9.4.2.4--event_sequence.sv", "sequence"),
-    ("chapter-11/11.10.3--empty_string.sv", "assert"),
-];
+/// rejects as written, because they use a construct this parser does not
+/// read yet. Each entry is a file of the suite and the keyword the file
+/// uses; an entry whose file no longer needs it is reported, so the list
+/// only shrinks. Empty at the pinned revision.
+const SV_DEFERRED: [(&str, &str); 0] = [];
 
 fn verilator() -> Option<PathBuf> {
     let named = env::var_os("IAPYX_CONFORMANCE_VERILATOR").map(PathBuf::from);

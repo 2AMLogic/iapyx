@@ -753,6 +753,12 @@ endmodule";
             StmtKind::Return(_) => "return",
             StmtKind::Expr(_) => "expression",
             StmtKind::IncDec(_) => "increment",
+            StmtKind::Assertion(_) => "assertion",
+            StmtKind::Immediate(_) => "immediate",
+            StmtKind::Randcase(_) => "randcase",
+            StmtKind::Randsequence(_) => "randsequence",
+            StmtKind::ClockingBlock(_) => "clocking",
+            StmtKind::Cycle(..) => "cycle",
         })
         .collect();
     assert_eq!(
@@ -1221,9 +1227,8 @@ fn a_stuck_item_does_not_recover_past_the_keyword_that_closes_its_construct() {
 
 #[test]
 fn the_item_before_a_closer_is_reported_once_and_the_closer_closes_its_construct() {
-    // An item that lacks its `;` is reported at the keyword that follows
-    // it, once, in every construct whose items recover to an item
-    // boundary, and that keyword still closes the construct.
+    // Each malformed item produces one diagnostic and leaves the
+    // closing token for the enclosing construct to read.
     let cases: [(&str, SyntaxKind, SyntaxKind); 6] = [
         (
             "module m;\n  wire w\nendmodule\n",
@@ -1256,7 +1261,7 @@ fn the_item_before_a_closer_is_reported_once_and_the_closer_closes_its_construct
             KW_endconfig,
         ),
     ];
-    let systemverilog: [(&str, SyntaxKind, SyntaxKind); 2] = [
+    let systemverilog = [
         (
             "interface i;\n  logic a\nendinterface\n",
             INTERFACE_DECL,
@@ -1266,6 +1271,72 @@ fn the_item_before_a_closer_is_reported_once_and_the_closer_closes_its_construct
             "package p;\n  logic a\nendpackage\n",
             PACKAGE_DECL,
             KW_endpackage,
+        ),
+        (
+            "class C; constraint c { x > 0 } endclass",
+            CONSTRAINT_BLOCK,
+            RBRACE,
+        ),
+        (
+            "class C; constraint c { if (x) { y > 0 } } endclass",
+            CONSTRAINT_BLOCK,
+            RBRACE,
+        ),
+        (
+            "module m; initial randcase   end endcase endmodule",
+            RANDCASE_STMT,
+            KW_endcase,
+        ),
+        (
+            "module m; initial randsequence   end endsequence endmodule",
+            RANDSEQUENCE_STMT,
+            KW_endsequence,
+        ),
+        (
+            "module m; initial randsequence p: { x = 1 }; endsequence endmodule",
+            PRODUCTION_ITEM,
+            RBRACE,
+        ),
+        (
+            "module m; initial randsequence p: { } b endsequence endmodule",
+            RANDSEQUENCE_STMT,
+            KW_endsequence,
+        ),
+        (
+            "module m; initial randsequence p: case (x) 0: b + endcase; endsequence endmodule",
+            PROPERTY_CASE,
+            KW_endcase,
+        ),
+        ("property p(a,   , b); a; endproperty", ARG_LIST, RPAREN),
+        (
+            "property p; case (x) 0:   endcase endproperty",
+            PROPERTY_CASE,
+            KW_endcase,
+        ),
+        (
+            "module m; clocking cb @(clk); input a endclocking endmodule",
+            CLOCKING_DECL,
+            KW_endclocking,
+        ),
+        (
+            "module m; initial clocking cb;   end endclocking endmodule",
+            CLOCKING_BLOCK,
+            KW_endclocking,
+        ),
+        (
+            "module m; covergroup cg(int a,   , int b); endgroup endmodule",
+            ARG_LIST,
+            RPAREN,
+        ),
+        (
+            "module m; covergroup cg; a: coverpoint x endgroup endmodule",
+            COVERGROUP_DECL,
+            KW_endgroup,
+        ),
+        (
+            "module m; covergroup cg; a: coverpoint x { bins b = {1} } endgroup endmodule",
+            COVERPOINT_DECL,
+            RBRACE,
         ),
     ];
     for (source, construct, closer) in cases {
@@ -1292,9 +1363,13 @@ fn the_item_before_a_closer_is_reported_once_and_the_closer_closes_its_construct
             "{source}\n{}",
             parse.render("t.sv")
         );
-        let node = parse.syntax().descendant(construct).unwrap();
+        let nodes: Vec<_> = parse
+            .syntax()
+            .descendants()
+            .filter(|node| node.kind() == construct)
+            .collect();
         assert!(
-            closes_with(&node, closer),
+            !nodes.is_empty() && nodes.iter().all(|node| closes_with(node, closer)),
             "{source}\n{}",
             dump(&parse.syntax())
         );
@@ -1462,6 +1537,27 @@ fn a_stray_token_the_lexer_reported_is_reported_once() {
             "{rendered}"
         );
         assert_eq!(parse.syntax().text(), source);
+    }
+}
+
+#[test]
+fn trivia_does_not_repeat_a_stuck_constraint_diagnostic() {
+    for gap in ["", "   ", " /* gap */ "] {
+        let source = format!("class C; rand int x; constraint c {{{gap}endmodule}} endclass");
+        let parse = iapyx_syntax::parse_systemverilog(&source);
+        assert_eq!(parse.syntax().text(), source);
+        assert_eq!(
+            parse
+                .diagnostics()
+                .iter()
+                .filter(
+                    |diagnostic| diagnostic.message == "expected an expression, found `endmodule`"
+                )
+                .count(),
+            1,
+            "{}",
+            parse.render("t.sv")
+        );
     }
 }
 

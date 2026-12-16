@@ -3,7 +3,7 @@
 //! Verilog-2005 through the typed view, what is reported as not read yet,
 //! and what stays Verilog-2005 when the same text is read as that.
 
-use iapyx_syntax::ast::{self, AstNode, Expr, ExprKind, Item, Stmt, StmtKind};
+use iapyx_syntax::ast::{self, AstNode, Description, Expr, ExprKind, Item, Stmt, StmtKind};
 use iapyx_syntax::{
     dump, lex, lex_in, parse, parse_systemverilog, Language,
     SyntaxKind::{self, *},
@@ -86,6 +86,12 @@ impl Named for StmtKind {
             StmtKind::Return(_) => "return",
             StmtKind::Expr(_) => "expression",
             StmtKind::IncDec(_) => "increment",
+            StmtKind::Assertion(_) => "assertion",
+            StmtKind::Immediate(_) => "immediate",
+            StmtKind::Randcase(_) => "randcase",
+            StmtKind::Randsequence(_) => "randsequence",
+            StmtKind::ClockingBlock(_) => "clocking",
+            StmtKind::Cycle(..) => "cycle",
         }
     }
 }
@@ -320,6 +326,7 @@ fn every_keyword_of_ieee_1800_is_one_only_when_the_text_is_read_as_ieee_1800() {
         "solve",
         "static",
         "string",
+        "strong",
         "struct",
         "super",
         "sync_accept_on",
@@ -341,6 +348,7 @@ fn every_keyword_of_ieee_1800_is_one_only_when_the_text_is_read_as_ieee_1800() {
         "virtual",
         "void",
         "wait_order",
+        "weak",
         "wildcard",
         "with",
         "within",
@@ -1695,6 +1703,45 @@ fn generate_constructs_need_no_generate_keyword() {
 fn what_is_not_read_yet_is_reported_by_name_and_the_rest_is_parsed() {
     let parsed = parse_systemverilog(concat!(
         "module m;\n",
+        "  checker c;\n",
+        "    int x;\n",
+        "  endchecker\n",
+        "  int y;\n",
+        "endmodule\n",
+        "module n; int z; endmodule\n",
+    ));
+    let rendered = parsed.render("test.sv");
+    assert_eq!(parsed.diagnostics().len(), 1, "{rendered}");
+    assert!(
+        rendered.contains("`checker` is a SystemVerilog declaration this parser does not read yet"),
+        "{rendered}"
+    );
+    let module = ast::ModuleDecl::cast(node(&parsed, MODULE_DECL)).unwrap();
+    let items: Vec<Item> = module.items().collect();
+    assert_eq!(
+        items.iter().map(Item::kind).collect::<Vec<_>>(),
+        [ERROR, VAR_DECL]
+    );
+    let descriptions = ast::SourceFile::cast(parsed.syntax())
+        .unwrap()
+        .descriptions()
+        .count();
+    assert_eq!(descriptions, 2);
+    assert_eq!(parsed.syntax().text(), parsed.source());
+    // The unsupported construct is skipped whole, to its end keyword.
+    assert!(node(&parsed, ERROR).text().starts_with("checker c;"));
+    assert!(node(&parsed, ERROR).text().ends_with("endchecker"));
+    // A keyword that opens a statement of the verification half in an
+    // expression is reported the same way.
+    let expression = parse_systemverilog("module m; initial x = cover; endmodule");
+    assert!(expression.render("test.sv").contains(
+        "`cover` is a SystemVerilog construct this parser does not read in an expression"
+    ));
+    ok("module m; initial r = y.randomize() with { x > 0; }; endmodule");
+    // What the verification half adds to a body is read, each construct
+    // into a node of its own kind.
+    let read = ok(concat!(
+        "module m;\n",
         "  class c;\n",
         "    int x;\n",
         "  endclass\n",
@@ -1711,44 +1758,22 @@ fn what_is_not_read_yet_is_reported_by_name_and_the_rest_is_parsed() {
         "endprogram\n",
         "module n; int z; endmodule\n",
     ));
-    let rendered = parsed.render("test.sv");
-    assert_eq!(parsed.diagnostics().len(), 4, "{rendered}");
-    assert!(
-        rendered.contains("`class` is a SystemVerilog declaration this parser does not read yet"),
-        "{rendered}"
-    );
-    assert!(
-        rendered
-            .contains("`sequence` is a SystemVerilog declaration this parser does not read yet"),
-        "{rendered}"
-    );
-    assert!(
-        rendered.contains("`assert` is a SystemVerilog statement this parser does not read yet"),
-        "{rendered}"
-    );
-    assert!(
-        rendered.contains("`program` is a SystemVerilog declaration this parser does not read yet"),
-        "{rendered}"
-    );
-    let module = ast::ModuleDecl::cast(node(&parsed, MODULE_DECL)).unwrap();
-    let items: Vec<Item> = module.items().collect();
+    let of_kind = |kind: SyntaxKind| -> Vec<SyntaxNode> {
+        read.syntax()
+            .descendants()
+            .filter(|node| node.kind() == kind)
+            .collect()
+    };
     assert_eq!(
-        items.iter().map(Item::kind).collect::<Vec<_>>(),
-        [ERROR, VAR_DECL, ERROR, INITIAL]
+        of_kind(CLASS_DECL)
+            .iter()
+            .map(|node| node.text())
+            .collect::<Vec<_>>(),
+        ["class c;\n    int x;\n  endclass"]
     );
-    let descriptions = ast::SourceFile::cast(parsed.syntax())
-        .unwrap()
-        .descriptions()
-        .count();
-    assert_eq!(descriptions, 2);
-    assert_eq!(parsed.syntax().text(), parsed.source());
-    // The unsupported construct is skipped whole, to its end keyword.
-    assert!(node(&parsed, ERROR).text().starts_with("class c;"));
-    assert!(node(&parsed, ERROR).text().ends_with("endclass"));
-    // A construct of the verification half in an expression is reported
-    // the same way.
-    let expression = parse_systemverilog("module m; initial x = y.rand() with { }; endmodule");
-    assert_eq!(expression.diagnostics().len(), 1);
+    assert_eq!(of_kind(SEQUENCE_DECL).len(), 1);
+    assert_eq!(of_kind(IMMEDIATE_ASSERTION).len(), 1);
+    assert_eq!(of_kind(PROGRAM_DECL).len(), 1);
 }
 
 #[test]
@@ -1820,24 +1845,16 @@ fn recovery_in_systemverilog_reports_once_with_line_and_column() {
 
 #[test]
 fn an_unread_item_is_reported_once() {
-    // The type of a forward typedef of a class is not read (§6.18), which
-    // leaves `interface` at the start of the next item: no item reads it
-    // there, so it is reported once and skipped, in a module and in a
-    // package alike.
+    // A forward typedef of an interface class is read (§6.18, §8.27), in
+    // a module and in a package alike, as one forward declaration.
     for source in [
         "module m;\n  typedef interface class ic;\nendmodule\n",
         "package p;\n  typedef interface class ic;\nendpackage\n",
     ] {
-        let parsed = parse_systemverilog(source);
-        let rendered = parsed.render("test.sv");
-        assert_eq!(
-            rendered
-                .matches("expected a module item, found `interface`")
-                .count(),
-            1,
-            "{rendered}"
-        );
-        assert_eq!(parsed.syntax().text(), source);
+        let parsed = ok(source);
+        let typedef = ast::TypedefDecl::cast(node(&parsed, TYPEDEF_DECL)).unwrap();
+        assert!(typedef.is_forward());
+        assert_eq!(typedef.name(), Some("ic"));
     }
 }
 
@@ -2320,9 +2337,9 @@ fn a_modport_port_names_a_clocking_block() {
     assert!(!ports[2].is_clocking());
     assert!(ports[3].is_clocking());
     assert_eq!(ports[3].name(), Some("other_cb"));
-    // The block itself is not read: it is reported once by name, and the
-    // modport that uses it is read.
-    let parsed = parse_systemverilog(concat!(
+    // The block itself is read as well, as a clocking declaration the
+    // modport names.
+    let parsed = ok(concat!(
         "interface bus;\n",
         "  logic c;\n",
         "  clocking cb @(posedge c);\n",
@@ -2330,17 +2347,11 @@ fn a_modport_port_names_a_clocking_block() {
         "  modport m (clocking cb);\n",
         "endinterface\n",
     ));
-    let rendered = parsed.render("test.sv");
-    assert_eq!(parsed.diagnostics().len(), 1, "{rendered}");
-    assert!(
-        rendered
-            .contains("`clocking` is a SystemVerilog declaration this parser does not read yet"),
-        "{rendered}"
-    );
+    let clocking = ast::ClockingDecl::from_syntax(node(&parsed, CLOCKING_DECL));
+    assert_eq!(clocking.name(), Some("cb"));
     let port = ast::ModportPort::cast(node(&parsed, MODPORT_PORT)).unwrap();
     assert!(port.is_clocking());
     assert_eq!(port.name(), Some("cb"));
-    assert_eq!(parsed.syntax().text(), parsed.source());
 }
 
 #[test]
@@ -2568,6 +2579,802 @@ fn a_pattern_binds_a_name_or_a_wildcard_under_tagged_and_in_a_case_arm() {
         "    if (tu matches tagged Invalid) i = 0;\n",
         "  end\n",
         "endmodule\n",
+    ));
+}
+
+// ---- the verification half of IEEE 1800 --------------------------------------
+
+/// The statements of the `initial` block of a module, in order.
+fn initial_statements(parsed: &iapyx_syntax::Parse) -> Vec<Stmt> {
+    ast::Initial::cast(node(parsed, INITIAL))
+        .unwrap()
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == SEQ_BLOCK)
+        .find_map(ast::SeqBlock::cast)
+        .expect("a block in the initial")
+        .statements()
+        .collect()
+}
+
+#[test]
+fn program_blocks_are_read_like_modules() {
+    // §A.1.4 `program_declaration`: the shape of a module, `endprogram`
+    // closing it.
+    let parsed = ok(concat!(
+        "program automatic prog(input wire a, output int b);\n",
+        "  int c;\n",
+        "  initial b = a + c;\n",
+        "endprogram : prog\n",
+        "module top();\n",
+        "  wire a;\n",
+        "  int b;\n",
+        "  prog p(.a(a), .b(b));\n",
+        "endmodule\n",
+    ));
+    let descriptions: Vec<Description> = ast::SourceFile::cast(parsed.syntax())
+        .unwrap()
+        .descriptions()
+        .collect();
+    assert_eq!(descriptions.len(), 2);
+    let Description::Program(program) = &descriptions[0] else {
+        panic!("the first description is not a program: {descriptions:?}");
+    };
+    assert_eq!(program.name(), Some("prog"));
+    assert_eq!(program.header().unwrap().lifetime(), Some("automatic"));
+    assert_eq!(program.end_label(), Some("prog"));
+    let kinds: Vec<SyntaxKind> = program.items().map(|item| item.kind()).collect();
+    assert_eq!(kinds, [VAR_DECL, INITIAL]);
+    assert_eq!(descriptions[1].name(), Some("top"));
+}
+
+#[test]
+fn classes_and_their_members() {
+    // §A.1.2 `class_declaration` and `class_item`, §8.
+    let parsed = ok(concat!(
+        "typedef class C2;\n",
+        "typedef interface class C3;\n",
+        "virtual class Base #(int W = 8, type T = logic);\n",
+        "  static int id;\n",
+        "  protected rand int value;\n",
+        "  local const bit [W-1:0] mask = '0;\n",
+        "  C2 next;\n",
+        "  pure virtual function void print();\n",
+        "  virtual task run(int n = 1);\n",
+        "    id++;\n",
+        "  endtask\n",
+        "  extern function new(int v);\n",
+        "  static constraint limits { value dist { [0:W] :/ 9, W+1 := 1 }; }\n",
+        "endclass : Base\n",
+        "interface class Sink #(type D = int);\n",
+        "  pure virtual function void put(D d);\n",
+        "endclass\n",
+        "class Derived extends Base #(4) implements Sink #(int), pkg::Other;\n",
+        "  function void print();\n",
+        "    $display(\"%d\", value);\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module m;\n",
+        "  Derived#(9) d;\n",
+        "  virtual interface bus v;\n",
+        "  virtual Base v;\n",
+        "  virtual bus.slave b;\n",
+        "  initial begin\n",
+        "    d = new(3);\n",
+        "    d = new d;\n",
+        "    d.value = this.x;\n",
+        "    v = d;\n",
+        "    if (v == null) $error(\"none\");\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let classes: Vec<ast::ClassDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == CLASS_DECL)
+        .map(ast::ClassDecl::from_syntax)
+        .collect();
+    assert_eq!(
+        classes.iter().map(|class| class.name()).collect::<Vec<_>>(),
+        [Some("Base"), Some("Sink"), Some("Derived")]
+    );
+    let [base, sink, derived] = classes.as_slice() else {
+        unreachable!()
+    };
+    assert!(base.is_virtual() && !base.is_interface());
+    assert_eq!(base.end_label(), Some("Base"));
+    assert_eq!(base.parameters().unwrap().assignments().count(), 2);
+    assert!(base.extends().next().is_none());
+    let members: Vec<ast::ClassItemKind> = base.items().map(|item| item.kind()).collect();
+    assert_eq!(members.len(), 8);
+    let ast::ClassItemKind::Property(id) = &members[0] else {
+        panic!("the first item is not a property: {members:?}");
+    };
+    assert_eq!(id.names()[0].name(), Some("id"));
+    let ast::ClassItemKind::Method(print) = &members[4] else {
+        panic!("the fifth item is not a method: {members:?}");
+    };
+    assert!(print.is_pure() && print.is_virtual() && print.is_prototype());
+    let ast::ClassItemKind::Method(run) = &members[5] else {
+        panic!("the sixth item is not a method: {members:?}");
+    };
+    assert!(run.is_virtual() && !run.is_prototype());
+    assert!(matches!(run.body(), Some(ast::MethodBody::Task(_))));
+    let ast::ClassItemKind::Method(new) = &members[6] else {
+        panic!("the seventh item is not a method: {members:?}");
+    };
+    assert!(new.is_extern() && new.is_prototype());
+    assert_eq!(new.body().unwrap().name(), Some("new"));
+    let ast::ClassItemKind::Constraint(limits) = &members[7] else {
+        panic!("the eighth item is not a constraint: {members:?}");
+    };
+    assert!(limits.is_static());
+    assert!(sink.is_interface());
+    assert_eq!(
+        derived
+            .extends()
+            .map(|class| class.name().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        ["Base"]
+    );
+    assert_eq!(
+        derived
+            .extends()
+            .flat_map(|class| class.parameters())
+            .map(|values| values.text().to_string())
+            .collect::<Vec<_>>(),
+        ["#(4)"]
+    );
+    assert_eq!(
+        derived
+            .implements()
+            .map(|class| class.path().unwrap().text().to_string())
+            .collect::<Vec<_>>(),
+        ["Sink", "pkg::Other"]
+    );
+    let derived_items: Vec<ast::ClassItem> = derived.items().collect();
+    assert!(matches!(
+        derived_items[0].kind(),
+        ast::ClassItemKind::Method(_)
+    ));
+    // A forward declaration of a class is a forward `typedef` (§8.27).
+    let forwards: Vec<ast::TypedefDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == TYPEDEF_DECL)
+        .map(ast::TypedefDecl::from_syntax)
+        .collect();
+    assert_eq!(forwards.len(), 2);
+    assert!(forwards.iter().all(|typedef| typedef.is_forward()));
+    assert_eq!(
+        forwards
+            .iter()
+            .map(|typedef| typedef.name())
+            .collect::<Vec<_>>(),
+        [Some("C2"), Some("C3")]
+    );
+    // Class types in declarations, and the handles used in statements.
+    let items: Vec<Item> = items(&parsed);
+    let [derived_var, _, base_var, bus_var, _] = items.as_slice() else {
+        panic!("the module's items: {items:?}");
+    };
+    let Item::Var(derived_var) = derived_var else {
+        panic!("not a variable: {items:?}");
+    };
+    let class_type = derived_var.data_type().unwrap().class_type().unwrap();
+    assert!(!class_type.is_virtual());
+    assert_eq!(class_type.name(), Some("Derived"));
+    assert_eq!(class_type.parameters().unwrap().text(), "#(9)");
+    assert_eq!(
+        derived_var.data_type().unwrap().type_name().unwrap().text(),
+        "Derived"
+    );
+    let Item::Var(base_var) = base_var else {
+        panic!("not a variable: {items:?}");
+    };
+    let virtual_class = base_var.data_type().unwrap().class_type().unwrap();
+    assert!(virtual_class.is_virtual() && !virtual_class.is_interface());
+    let Item::Var(bus_var) = bus_var else {
+        panic!("not a variable: {items:?}");
+    };
+    let virtual_bus = bus_var.data_type().unwrap().class_type().unwrap();
+    assert!(virtual_bus.is_virtual() && !virtual_bus.is_interface());
+    assert_eq!(virtual_bus.path().unwrap().text(), "bus");
+    assert_eq!(virtual_bus.modport(), Some("slave"));
+    let Item::Var(virtual_if) = &items[1] else {
+        panic!("not a variable: {items:?}");
+    };
+    let interface_type = virtual_if.data_type().unwrap().class_type().unwrap();
+    assert!(interface_type.is_interface());
+    assert_eq!(interface_type.path().unwrap().text(), "bus");
+    let statements = initial_statements(&parsed);
+    assert_eq!(statements.len(), 5);
+    let StmtKind::Blocking(assign) = statements[0].kind() else {
+        panic!("{:?}", statements[0].kind());
+    };
+    let new = match expr_of_kind(assign.syntax()) {
+        Some(ExprKind::New(new)) => new,
+        _ => panic!("no `new` in {}", assign.syntax().text()),
+    };
+    assert_eq!(new.args().unwrap().exprs().count(), 1);
+    assert!(new.copied().is_none());
+    let StmtKind::Blocking(copy) = statements[1].kind() else {
+        panic!("{:?}", statements[1].kind());
+    };
+    let copy = match expr_of_kind(copy.syntax()) {
+        Some(ExprKind::New(new)) => new,
+        _ => panic!("no `new` in {}", copy.syntax().text()),
+    };
+    assert_eq!(copy.copied().unwrap().text(), "d");
+    let StmtKind::Blocking(this) = statements[2].kind() else {
+        panic!("{:?}", statements[2].kind());
+    };
+    assert!(this.syntax().text().contains("this.x"));
+    let StmtKind::If(condition) = statements[4].kind() else {
+        panic!("{:?}", statements[4].kind());
+    };
+    assert!(condition.syntax().text().contains("v == null"));
+}
+
+/// The first expression of a kind among a node's descendants.
+fn expr_of_kind(node: &SyntaxNode) -> Option<ExprKind> {
+    node.clone()
+        .descendants()
+        .filter_map(ast::expr_kind)
+        .find(|kind| matches!(kind, ExprKind::New(_)))
+}
+
+#[test]
+fn methods_are_declared_outside_their_class_and_prototyped_inside_it() {
+    // §8.24 and §A.2.3 `function_prototype`: the name is scoped, and a
+    // prototype ends at its header.
+    let parsed = ok(concat!(
+        "class C;\n",
+        "  extern function void f(int a, output int b);\n",
+        "  extern local static task t();\n",
+        "  function new;\n",
+        "  endfunction : new\n",
+        "endclass\n",
+        "function void C::f(int a, output int b);\n",
+        "  b = a;\n",
+        "endfunction\n",
+        "task C::t();\n",
+        "  $display(\"t\");\n",
+        "endtask\n",
+    ));
+    let methods: Vec<ast::ClassMethod> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == CLASS_METHOD)
+        .map(ast::ClassMethod::from_syntax)
+        .collect();
+    assert_eq!(methods.len(), 3);
+    assert_eq!(methods[0].body().unwrap().name(), Some("f"));
+    assert!(methods[0].is_prototype());
+    assert_eq!(methods[1].visibility(), Some("local"));
+    assert!(methods[1].is_static());
+    assert!(!methods[2].is_prototype());
+    assert_eq!(methods[2].body().unwrap().name(), Some("new"));
+    let outside: Vec<ast::FunctionDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == FUNCTION_DECL)
+        .map(ast::FunctionDecl::from_syntax)
+        .filter(|function| function.syntax().text().contains("::"))
+        .collect();
+    assert_eq!(outside.len(), 1);
+    assert_eq!(
+        outside[0].syntax().text(),
+        "function void C::f(int a, output int b);\n  b = a;\nendfunction"
+    );
+}
+
+#[test]
+fn assertions_properties_and_sequences() {
+    // §A.6.15, §16.
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  logic clk, a, b, c, d;\n",
+        "  assert #0 (a != 0) else $error(\"deferred\");\n",
+        "  assert final (b != 0);\n",
+        "  cover property (@(posedge clk) a ##1 b);\n",
+        "  restrict property (@(posedge clk) a |-> b);\n",
+        "  property p(x, untyped y);\n",
+        "    int v;\n",
+        "    @(posedge clk) disable iff (c) (a, v = d) |-> ##[1:3] b until_with y;\n",
+        "  endproperty : p\n",
+        "  sequence s;\n",
+        "    @(posedge clk) a [*2:10] ##1 b[->2] ##1 c[=3] throughout d;\n",
+        "  endsequence\n",
+        "  initial begin : checks\n",
+        "    assert (a) $display(\"ok\");\n",
+        "    assume (b) else $error(\"bad\");\n",
+        "    cover (c);\n",
+        "    assert property (p(a, b)) else $error(\"p failed\");\n",
+        "    expect (@(posedge clk) a ##1 b);\n",
+        "    assert property (@(posedge clk) not ((a and b) or c intersect d within a\n",
+        "                       |=> always s_eventually d ##[*] a));\n",
+        "    assert property (@(posedge clk) if (a) b |-> c else d |=> a);\n",
+        "    assert property (@(posedge clk) first_match(b ##1 c, v = d) |-> a);\n",
+        "    assert property (@(posedge clk) a implies b iff c);\n",
+        "  end : checks\n",
+        "endmodule\n",
+    ));
+    let items: Vec<Item> = items(&parsed);
+    // Two deferred immediate assertions, a cover, a restrict, a property
+    // and a sequence.
+    assert_eq!(items[1].kind(), IMMEDIATE_ASSERTION);
+    let deferred = ast::ImmediateAssertion::from_syntax(items[1].syntax().clone());
+    assert!(deferred.is_deferred() && !deferred.is_final());
+    assert_eq!(deferred.kind(), ast::AssertionKind::Assert);
+    assert_eq!(
+        deferred.action().unwrap().fail().unwrap().syntax().text(),
+        "$error(\"deferred\");"
+    );
+    assert!(deferred.action().unwrap().pass().is_none());
+    let final_assertion = ast::ImmediateAssertion::from_syntax(items[2].syntax().clone());
+    assert!(final_assertion.is_final());
+    let cover = ast::ConcurrentAssertion::from_syntax(items[3].syntax().clone());
+    assert!(!cover.is_sequence());
+    assert_eq!(cover.kind(), ast::AssertionKind::Cover);
+    assert!(
+        cover.action().is_none(),
+        "a `cover property` has no action block"
+    );
+    assert!(cover.body().is_some());
+    assert_eq!(
+        cover.spec().unwrap().expression().unwrap().text(),
+        "a ##1 b"
+    );
+    let restrict = ast::ConcurrentAssertion::from_syntax(items[4].syntax().clone());
+    assert_eq!(restrict.kind(), ast::AssertionKind::Restrict);
+    assert_eq!(
+        restrict.spec().unwrap().expression().unwrap().text(),
+        "a |-> b"
+    );
+    let Item::Property(property) = &items[5] else {
+        panic!("{:?}", items[5].kind());
+    };
+    assert_eq!(property.name(), Some("p"));
+    assert_eq!(property.ports().unwrap().exprs().count(), 0);
+    assert_eq!(property.variables().count(), 1);
+    assert_eq!(property.end_label(), Some("p"));
+    let spec = property.spec().unwrap();
+    assert!(spec.has_disable());
+    assert_eq!(spec.disable_condition().unwrap().text(), "c");
+    let implication = match ast::expr_kind(spec.expression().unwrap().node().unwrap().clone()) {
+        Some(ExprKind::Property(property_expr)) => property_expr,
+        _ => panic!("not a property expression"),
+    };
+    assert_eq!(implication.operator(), Some("|->"));
+    assert_eq!(implication.operands().len(), 2);
+    let Item::Sequence(sequence) = &items[6] else {
+        panic!("{:?}", items[6].kind());
+    };
+    assert_eq!(sequence.name(), Some("s"));
+    assert_eq!(
+        sequence.spec().unwrap().clock().unwrap().syntax().text(),
+        "@(posedge clk)"
+    );
+    // The repetition of a sequence and the cycle delay.
+    let repeats: Vec<ast::SequenceRepeat> = sequence
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == SEQUENCE_REPEAT)
+        .map(ast::SequenceRepeat::from_syntax)
+        .collect();
+    assert_eq!(
+        repeats
+            .iter()
+            .map(|repeat| repeat.kind())
+            .collect::<Vec<_>>(),
+        [Some("*"), Some("->"), Some("=")]
+    );
+    assert_eq!(repeats[0].range().count(), 2);
+    assert!(!repeats[0].is_open());
+    assert_eq!(repeats[1].count().unwrap().text(), "2");
+    let statements = initial_statements(&parsed);
+    assert_eq!(statements.len(), 9);
+    assert!(matches!(statements[0].kind(), StmtKind::Immediate(_)));
+    let StmtKind::Immediate(expect) = statements[4].kind() else {
+        panic!("{:?}", statements[4].kind());
+    };
+    assert!(expect.syntax().text().starts_with("expect"));
+    assert!(expect.action().unwrap().pass().unwrap().kind() == &StmtKind::Null);
+    let StmtKind::Assertion(matched) = statements[7].kind() else {
+        panic!("{:?}", statements[7].kind());
+    };
+    let first = match ast::expr_kind(
+        matched
+            .spec()
+            .unwrap()
+            .expression()
+            .unwrap()
+            .node()
+            .unwrap()
+            .descendants()
+            .find(|inner| inner.kind() == FIRST_MATCH_EXPR)
+            .unwrap(),
+    ) {
+        Some(ExprKind::FirstMatch(first)) => first,
+        _ => panic!("no first_match"),
+    };
+    assert_eq!(first.sequence().unwrap().text(), "b ##1 c");
+    assert_eq!(first.match_items().count(), 1);
+    let StmtKind::Assertion(alternate) = statements[6].kind() else {
+        panic!("{:?}", statements[6].kind());
+    };
+    // `iff` binds loosest and groups to the right, so its right operand is
+    // `q implies p(a, b)`.
+    // `iff` binds loosest: `a implies b iff c` is `(a implies b) iff c`.
+    let StmtKind::Assertion(qualified) = statements[8].kind() else {
+        panic!("{:?}", statements[8].kind());
+    };
+    let iff = ast::PropertyExpr::from_syntax(
+        qualified
+            .spec()
+            .unwrap()
+            .syntax()
+            .children()
+            .find(|node| node.kind() == PROPERTY_EXPR)
+            .unwrap(),
+    );
+    assert_eq!(iff.operator(), Some("iff"));
+    assert_eq!(iff.operands()[0].text(), "a implies b");
+    assert_eq!(iff.operands()[1].text(), "c");
+    // A prefix operator over an implication, and an `if` in a property.
+    let conditional = alternate
+        .spec()
+        .unwrap()
+        .syntax()
+        .descendant(PROPERTY_IF)
+        .unwrap();
+    let conditional = ast::PropertyIf::from_syntax(conditional);
+    assert_eq!(conditional.condition().unwrap().text(), "a");
+    assert_eq!(conditional.branches().count(), 2);
+    assert!(parsed.syntax().text() == parsed.source());
+}
+
+#[test]
+fn clocking_blocks_and_their_statements() {
+    // §A.1.4 `clocking_declaration`, §14.
+    let parsed = ok(concat!(
+        "module top(input clk, input a, output logic b);\n",
+        "  global clocking gck @(posedge clk); endclocking\n",
+        "  clocking ck @(posedge clk);\n",
+        "    default input #10ns output #5ns;\n",
+        "    input a;\n",
+        "    output #3ns b;\n",
+        "    input posedge #1step output negedge #0 c;\n",
+        "  endclocking : ck\n",
+        "  default clocking ck;\n",
+        "  initial begin\n",
+        "    ck.b <= a;\n",
+        "    ##5 b = 1;\n",
+        "    @cb;\n",
+        "    @cb b = 0;\n",
+        "    ->> ev;\n",
+        "    -> ev;\n",
+        "    clocking ck;\n",
+        "      ##2 b = 1;\n",
+        "    endclocking\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let items: Vec<Item> = items(&parsed);
+    let Item::Clocking(global) = &items[0] else {
+        panic!("{:?}", items[0].kind());
+    };
+    assert!(global.is_global());
+    assert_eq!(global.name(), Some("gck"));
+    let Item::Clocking(ck) = &items[1] else {
+        panic!("{:?}", items[1].kind());
+    };
+    assert!(!ck.is_default() && !ck.is_global());
+    assert_eq!(ck.name(), Some("ck"));
+    assert_eq!(ck.event().unwrap().syntax().text(), "@(posedge clk)");
+    assert_eq!(ck.end_label(), Some("ck"));
+    let clocking_items: Vec<ast::ClockingItem> = ck.items().collect();
+    assert_eq!(clocking_items.len(), 4);
+    assert!(clocking_items[0].is_default());
+    assert_eq!(clocking_items[0].skews().count(), 2);
+    assert_eq!(clocking_items[1].direction(), Some("input"));
+    assert_eq!(clocking_items[1].skews().count(), 0);
+    assert_eq!(
+        clocking_items[1].signals().next().unwrap().name(),
+        Some("a")
+    );
+    assert_eq!(clocking_items[2].direction(), Some("output"));
+    assert_eq!(
+        clocking_items[2]
+            .skews()
+            .next()
+            .unwrap()
+            .delay()
+            .unwrap()
+            .syntax()
+            .text(),
+        "#3ns"
+    );
+    assert!(clocking_items[3].is_input_output());
+    assert_eq!(clocking_items[3].skews().count(), 2);
+    assert_eq!(
+        clocking_items[3]
+            .skews()
+            .map(|skew| skew.edge().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        ["posedge", "negedge"]
+    );
+    let Item::Clocking(default) = &items[2] else {
+        panic!("{:?}", items[2].kind());
+    };
+    assert!(default.is_default());
+    assert!(default.event().is_none());
+    let statements = initial_statements(&parsed);
+    assert_eq!(statements.len(), 7);
+    assert!(matches!(statements[0].kind(), StmtKind::Nonblocking(_)));
+    let StmtKind::Cycle(delay, body) = statements[1].kind() else {
+        panic!("{:?}", statements[1].kind());
+    };
+    assert_eq!(delay.count().unwrap().text(), "5");
+    assert!(body.is_some());
+    assert!(matches!(statements[2].kind(), StmtKind::Event(..)));
+    let StmtKind::Trigger(trigger) = statements[4].kind() else {
+        panic!("{:?}", statements[4].kind());
+    };
+    assert!(trigger.is_nonblocking());
+    let StmtKind::Trigger(trigger) = statements[5].kind() else {
+        panic!("{:?}", statements[5].kind());
+    };
+    assert!(!trigger.is_nonblocking());
+    let StmtKind::ClockingBlock(block) = statements[6].kind() else {
+        panic!("{:?}", statements[6].kind());
+    };
+    assert_eq!(block.name(), Some("ck"));
+    assert_eq!(block.statements().count(), 1);
+}
+
+#[test]
+fn randomization_and_constraints() {
+    // §18.5, §18.7, §18.16 and §18.17.
+    let parsed = ok(concat!(
+        "class C #(int W = 4);\n",
+        "  rand int x, y;\n",
+        "  randc bit [3:0] z[4];\n",
+        "  constraint c {\n",
+        "    soft x inside {[0:W], 9};\n",
+        "    x dist { [1:2] := 5, 3 :/ 1 };\n",
+        "    x > 0 -> { y < x; }\n",
+        "    if (x == 1) y == 2; else if (x == 2) y == 3; else y == 4;\n",
+        "    foreach (z[i]) z[i] != 0;\n",
+        "    unique {x, y};\n",
+        "    disable soft x;\n",
+        "    solve x before y;\n",
+        "  }\n",
+        "  pure constraint pure_c;\n",
+        "  extern constraint ext_c;\n",
+        "  function void go();\n",
+        "    int r;\n",
+        "    r = std::randomize(x) with (x) { x < local::x; };\n",
+        "    r = this.randomize() with { x > 0; };\n",
+        "  endfunction\n",
+        "endclass\n",
+        "constraint C::ext_c { x >= 0; }\n",
+        "module m;\n",
+        "  int v;\n",
+        "  function int F();\n",
+        "    randcase\n",
+        "      0: v = 5;\n",
+        "      1: v = 10;\n",
+        "      default: v = 0;\n",
+        "    endcase\n",
+        "    randsequence(main)\n",
+        "      int pick : first := 1 | second := 0;\n",
+        "      first : { v = 1; };\n",
+        "      second : repeat (2) first;\n",
+        "      void set(int n) : { if (n) v = n; else return; };\n",
+        "    endsequence\n",
+        "    return v;\n",
+        "  endfunction\n",
+        "endmodule\n",
+    ));
+    let constraints: Vec<ast::ConstraintDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == CONSTRAINT_DECL)
+        .map(ast::ConstraintDecl::from_syntax)
+        .collect();
+    assert_eq!(
+        constraints
+            .iter()
+            .map(|constraint| constraint.name())
+            .collect::<Vec<_>>(),
+        [Some("c"), Some("pure_c"), Some("ext_c"), Some("ext_c")]
+    );
+    let [c, pure, external, outside] = constraints.as_slice() else {
+        unreachable!()
+    };
+    assert!(pure.is_pure() && pure.block().is_none());
+    assert!(external.is_extern() && external.block().is_none());
+    assert_eq!(outside.qualified_name().unwrap().text(), "C::ext_c");
+    assert_eq!(outside.name(), Some("ext_c"));
+    assert!(outside.block().is_some());
+    let items: Vec<ast::ConstraintItem> = c.block().unwrap().items().collect();
+    assert_eq!(items.len(), 8);
+    assert!(items[0].is_soft());
+    assert!(items[1].expression().is_some());
+    assert!(items[2].set().is_some());
+    assert!(items[3].conditional().is_some());
+    assert!(items[4].conditional().is_some());
+    assert!(items[6].is_disable_soft());
+    assert_eq!(items[6].variables().next().unwrap().syntax().text(), "x");
+    let solve = items[7].solve_before().unwrap();
+    assert_eq!(solve.solved().len(), 1);
+    assert_eq!(solve.before().len(), 1);
+    let dist: Vec<ast::DistExpr> = items[1]
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == DIST_EXPR)
+        .map(ast::DistExpr::from_syntax)
+        .collect();
+    assert_eq!(dist.len(), 1);
+    let dist_items: Vec<ast::DistItem> = dist[0].items().collect();
+    assert_eq!(dist_items.len(), 2);
+    assert!(dist_items[0].range().is_some());
+    assert_eq!(dist_items[0].weight().unwrap().text(), "5");
+    assert!(!dist_items[0].is_proportional());
+    assert_eq!(dist_items[1].value().unwrap().text(), "3");
+    assert!(dist_items[1].is_proportional());
+    let randcase =
+        ast::RandcaseStmt::from_syntax(parsed.syntax().descendant(RANDCASE_STMT).unwrap());
+    assert_eq!(randcase.items().count(), 2);
+    let sequence =
+        ast::RandsequenceStmt::from_syntax(parsed.syntax().descendant(RANDSEQUENCE_STMT).unwrap());
+    assert_eq!(sequence.root(), Some("main"));
+    let productions: Vec<ast::Production> = sequence.productions().collect();
+    assert_eq!(productions.len(), 4);
+    assert_eq!(
+        productions[0]
+            .data_type()
+            .map(|data_type| data_type.text().to_string()),
+        Some("int".to_string())
+    );
+    // The two alternatives, `first := 1 | second := 0`, and their weights.
+    assert_eq!(
+        productions[0]
+            .item()
+            .unwrap()
+            .expressions()
+            .map(|expression| expression.text().to_string())
+            .collect::<Vec<_>>(),
+        ["first", "1", "second", "0"]
+    );
+    assert_eq!(productions[1].item().unwrap().statements().count(), 1);
+    assert_eq!(productions[3].name(), Some("set"));
+    assert_eq!(productions[3].ports().unwrap().exprs().count(), 0);
+    assert_eq!(productions[3].item().unwrap().statements().count(), 1);
+}
+
+#[test]
+fn covergroups_and_the_direct_programming_interface() {
+    // §19 and §35.
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  logic [7:0] addr;\n",
+        "  logic wr, rd;\n",
+        "  covergroup cg @(posedge clk);\n",
+        "    option.per_instance = 1;\n",
+        "    type_option.comment = \"a\";\n",
+        "    low: coverpoint addr iff (wr) {\n",
+        "      bins low[] = {[0:63]};\n",
+        "      bins one = 64;\n",
+        "      wildcard bins wc = {?1?};\n",
+        "      ignore_bins ig = {200, [201:255]};\n",
+        "      illegal_bins bad = (0 => 255);\n",
+        "      bins others = default;\n",
+        "    }\n",
+        "    cp_rd: coverpoint rd;\n",
+        "    cross low, cp_rd {\n",
+        "      bins hit = binsof(low) intersect {[0:63]} && binsof(cp_rd);\n",
+        "    }\n",
+        "  endgroup : cg\n",
+        "  covergroup sampled with function sample(int x);\n",
+        "    option.auto_bin_max = 4;\n",
+        "  endgroup\n",
+        "  covergroup with_args(int n) @(n);\n",
+        "    x: coverpoint n;\n",
+        "  endgroup\n",
+        "  import \"DPI-C\" function void c_add(input int a, output int b);\n",
+        "  import \"DPI-C\" context function int c_get();\n",
+        "  import \"DPI-C\" pure function void c_pure();\n",
+        "  import \"DPI-C\" c_name = function void c_named();\n",
+        "  export \"DPI-C\" function sv_f;\n",
+        "  export \"DPI-C\" task sv_t;\n",
+        "  function void sv_f();\n",
+        "  endfunction\n",
+        "  task sv_t();\n",
+        "  endtask\n",
+        "endmodule\n",
+    ));
+    let covergroups: Vec<ast::CovergroupDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == COVERGROUP_DECL)
+        .map(ast::CovergroupDecl::from_syntax)
+        .collect();
+    assert_eq!(
+        covergroups
+            .iter()
+            .map(|group| group.name())
+            .collect::<Vec<_>>(),
+        [Some("cg"), Some("sampled"), Some("with_args")]
+    );
+    let [cg, sampled, with_args] = covergroups.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(cg.end_label(), Some("cg"));
+    assert!(cg.event().is_some());
+    assert!(!cg.samples_with_function());
+    assert_eq!(cg.options().count(), 2);
+    let options: Vec<ast::CoverageOption> = cg.options().collect();
+    assert!(!options[0].is_type_option());
+    assert_eq!(options[0].name(), Some("per_instance"));
+    assert!(options[1].is_type_option());
+    let points: Vec<ast::CoverpointDecl> = cg.coverpoints().collect();
+    assert_eq!(
+        points.iter().map(|point| point.label()).collect::<Vec<_>>(),
+        [Some("low"), Some("cp_rd")]
+    );
+    assert!(points[0].condition().is_some());
+    let bins: Vec<ast::BinsDecl> = points[0].bins().collect();
+    assert_eq!(bins.len(), 6);
+    assert_eq!(
+        bins.iter().map(|bins| bins.keyword()).collect::<Vec<_>>(),
+        [
+            Some("bins"),
+            Some("bins"),
+            Some("bins"),
+            Some("ignore_bins"),
+            Some("illegal_bins"),
+            Some("bins")
+        ]
+    );
+    assert!(bins[0].is_array());
+    assert!(bins[2].is_wildcard());
+    assert!(bins[5].is_default());
+    assert_eq!(bins[1].values().next().unwrap().text(), "64");
+    let crosses: Vec<ast::CrossDecl> = cg.crosses().collect();
+    assert_eq!(crosses[0].identifiers(), ["low", "cp_rd"]);
+    assert_eq!(crosses[0].bins().count(), 1);
+    assert!(sampled.samples_with_function());
+    assert!(sampled.event().is_none());
+    assert_eq!(with_args.ports().unwrap().exprs().count(), 0);
+    let imports: Vec<ast::DpiImportDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == DPI_IMPORT_DECL)
+        .map(ast::DpiImportDecl::from_syntax)
+        .collect();
+    assert_eq!(imports.len(), 4);
+    assert_eq!(imports[0].method().unwrap().name(), Some("c_add"));
+    assert!(!imports[0].is_context() && !imports[0].is_pure());
+    assert!(imports[1].is_context());
+    assert!(imports[2].is_pure());
+    assert_eq!(imports[3].c_name(), Some("c_name"));
+    let exports: Vec<ast::DpiExportDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == DPI_EXPORT_DECL)
+        .map(ast::DpiExportDecl::from_syntax)
+        .collect();
+    assert_eq!(exports.len(), 2);
+    assert!(matches!(
+        exports[0].method(),
+        Some(ast::MethodBody::Function(_))
+    ));
+    assert!(matches!(
+        exports[1].method(),
+        Some(ast::MethodBody::Task(_))
     ));
 }
 
@@ -3138,5 +3945,1536 @@ fn a_stray_token_the_lexer_reported_is_reported_once() {
             "{rendered}"
         );
         assert_eq!(parse.syntax().text(), source);
+    }
+}
+
+// ---- review of #155: regressions through the public parser and view ------
+
+/// The expression of the first `sequence`/`property` declaration of `body`
+/// in a module, as the typed view gives it.
+fn assertion_expr(body: &str, kind: SyntaxKind) -> Expr {
+    let parsed = ok(&format!(
+        "module m(input clk, a, b, c);\n{body}\nendmodule\n"
+    ));
+    let spec = node(&parsed, kind);
+    let spec = ast::PropertySpec::cast(spec.descendant(PROPERTY_SPEC).unwrap()).unwrap();
+    spec.expression().expect("an expression")
+}
+
+fn sequence_view(expr: &Expr) -> ast::SequenceExpr {
+    match expr {
+        Expr::Node(ExprKind::Sequence(sequence)) => sequence.clone(),
+        other => panic!("not a sequence expression: {}", other.text()),
+    }
+}
+
+#[test]
+fn a_scoped_constant_is_a_value_in_a_parameter_default() {
+    let parsed = ok("package p; parameter int N = 2; endpackage\n\
+         module m; localparam int X = p::N + 1; parameter int Y = p::N; endmodule\n");
+    let text = dump(&parsed.syntax());
+    assert!(text.contains("BINARY_EXPR"), "p::N + 1 is a sum:\n{text}");
+    // A type parameter still takes a scoped type.
+    ok("package p; typedef int t; endpackage\nmodule m; parameter type T = p::t; endmodule\n");
+    // A list that continues a `type` parameter keeps reading types, and the
+    // next declaration reads values again.
+    ok(
+        "package p; parameter int N = 2; typedef int t; endpackage\n\
+        module m #(parameter type A = int, B = p::t, parameter C = p::N + 1, D = p::N + 2)();\n\
+        localparam type X = int, Y = p::t; parameter M = p::N + 1; endmodule\n",
+    );
+}
+
+#[test]
+fn and_binds_tighter_than_or_in_a_sequence() {
+    let top = assertion_expr("sequence s; a or b and c; endsequence", SEQUENCE_DECL);
+    let top = sequence_view(&top);
+    assert_eq!(top.operator(), Some("or"));
+    let operands = top.operands();
+    assert_eq!(operands.len(), 2);
+    assert_eq!(operands[0].text(), "a");
+    assert_eq!(sequence_view(&operands[1]).operator(), Some("and"));
+    // `a and b or c` groups the other way.
+    let top = assertion_expr("sequence s; a and b or c; endsequence", SEQUENCE_DECL);
+    let top = sequence_view(&top);
+    assert_eq!(top.operator(), Some("or"));
+    assert_eq!(sequence_view(&top.operands()[0]).operator(), Some("and"));
+}
+
+#[test]
+fn not_is_an_operand_of_the_binary_property_operators() {
+    for operator in ["and", "or", "implies", "until"] {
+        let source = format!("property p; a {operator} not b; endproperty");
+        let expr = assertion_expr(&source, PROPERTY_DECL);
+        let nodes = expr.node().unwrap().descendants().collect::<Vec<_>>();
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.kind() == PROPERTY_EXPR && n.text().starts_with("not")),
+            "`a {operator} not b` has a `not b` operand"
+        );
+    }
+}
+
+#[test]
+fn an_assertion_item_may_carry_a_label() {
+    let parsed = ok("module m(input clk, a, b);\n\
+         must_follow: assert property (@(posedge clk) a |=> b);\n\
+         c1: cover property (@(posedge clk) a);\n\
+         i1: assert (a);\n\
+         endmodule\n");
+    let assertion = node(&parsed, CONCURRENT_ASSERTION);
+    assert!(assertion.text().starts_with("must_follow: assert"));
+    assert!(parsed.syntax().descendant(IMMEDIATE_ASSERTION).is_some());
+}
+
+#[test]
+fn a_constructor_may_be_declared_outside_its_class() {
+    let parsed = ok("class C; extern function new(); endclass\nfunction C::new(); endfunction\n");
+    assert!(dump(&parsed.syntax()).contains("FUNCTION_DECL"));
+}
+
+#[test]
+fn a_class_field_may_be_a_virtual_interface() {
+    ok(
+        "interface bus; modport rd(input a); logic a; endinterface\n\
+        class C;\n  virtual interface bus vif;\n  virtual bus.rd vif2;\n\
+        virtual bus vif3;\n  virtual function void f(); endfunction\nendclass\n",
+    );
+}
+
+#[test]
+fn a_sequence_repetition_and_a_cycle_delay_are_read_by_the_view() {
+    // `[+]` and `##[+]` are one or more.
+    ok(
+        "module m(input clk, a, b); property p; a[+] |=> b; endproperty\n\
+        sequence s; a ##[+] b; endsequence endmodule\n",
+    );
+    // The repetition is part of its operand.
+    let repeated = sequence_view(&assertion_expr(
+        "sequence s; a[*2]; endsequence",
+        SEQUENCE_DECL,
+    ));
+    assert_eq!(repeated.operands()[0].text(), "a");
+    let repetition = repeated.repetition().expect("a repetition");
+    assert_eq!(repetition.kind(), Some("*"));
+    assert_eq!(repetition.count().unwrap().text(), "2");
+    let plus = sequence_view(&assertion_expr(
+        "sequence s; a[+]; endsequence",
+        SEQUENCE_DECL,
+    ));
+    let plus = plus.repetition().unwrap();
+    assert_eq!(plus.kind(), Some("+"));
+    assert!(plus.is_one_or_more());
+    // A delay joining two operands is the `##` operator.
+    let delayed = sequence_view(&assertion_expr(
+        "sequence s; a ##1 a; endsequence",
+        SEQUENCE_DECL,
+    ));
+    assert_eq!(delayed.operator(), Some("##"));
+    assert_eq!(delayed.cycle_delay().unwrap().count().unwrap().text(), "1");
+    let open = sequence_view(&assertion_expr(
+        "sequence s; a ##[+] b; endsequence",
+        SEQUENCE_DECL,
+    ));
+    assert!(open.cycle_delay().unwrap().is_unbounded());
+}
+
+#[test]
+fn an_omitted_end_label_is_not_the_declared_name() {
+    let parsed = ok("class C; endclass\nclass D; endclass : D\n");
+    let labels: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::ClassDecl::cast)
+        .map(|class| class.end_label().map(str::to_owned))
+        .collect();
+    assert_eq!(labels, [None, Some("D".to_owned())]);
+
+    let parsed = ok("module m(input clk, a, b);\n\
+         sequence s; a; endsequence\n sequence s2; a; endsequence : s2\n\
+         property p; a; endproperty\n property p2; a; endproperty : p2\n\
+         clocking cb @(posedge clk); endclocking\n\
+         clocking cb2 @(posedge clk); endclocking : cb2\n\
+         covergroup g @(posedge clk); endgroup\n\
+         covergroup g2 @(posedge clk); endgroup : g2\n\
+         endmodule\n");
+    let sequences: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::SequenceDecl::cast)
+        .map(|d| d.end_label().map(str::to_owned))
+        .collect();
+    assert_eq!(sequences, [None, Some("s2".to_owned())]);
+    let properties: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::PropertyDecl::cast)
+        .map(|d| d.end_label().map(str::to_owned))
+        .collect();
+    assert_eq!(properties, [None, Some("p2".to_owned())]);
+    let clocking: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::ClockingDecl::cast)
+        .map(|d| d.end_label().map(str::to_owned))
+        .collect();
+    assert_eq!(clocking, [None, Some("cb2".to_owned())]);
+    let groups: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::CovergroupDecl::cast)
+        .map(|d| d.end_label().map(str::to_owned))
+        .collect();
+    assert_eq!(groups, [None, Some("g2".to_owned())]);
+}
+
+#[test]
+fn deeply_nested_sequence_prefixes_are_reported_not_a_crash() {
+    let delays = "##1 ".repeat(5000);
+    let clocks = "@(posedge clk) ".repeat(5000);
+    for prefix in [delays, clocks, "first_match(".repeat(5000)] {
+        let source =
+            format!("module m(input clk, a); sequence s; {prefix}a; endsequence endmodule\n");
+        let parsed = parse_systemverilog(&source);
+        assert!(!parsed.is_ok());
+    }
+}
+
+#[test]
+fn a_clocking_block_holds_assertion_item_declarations() {
+    let parsed = ok("module m(input clk, a, b);\n\
+         clocking cb @(posedge clk);\n  property p; a |=> b; endproperty\n\
+         sequence s; a ##1 b; endsequence\n  assert property (p);\nendclocking\n\
+         endmodule\n");
+    let clocking = node(&parsed, CLOCKING_DECL);
+    for kind in [PROPERTY_DECL, SEQUENCE_DECL, CONCURRENT_ASSERTION] {
+        assert!(
+            clocking
+                .children()
+                .filter(|item| item.kind() == CLOCKING_ITEM)
+                .any(|item| item.children().any(|child| child.kind() == kind)),
+            "{kind:?} is a clocking item"
+        );
+    }
+}
+
+#[test]
+fn parameter_kind_is_local_to_each_header_list() {
+    let parsed = ok(concat!(
+        "typedef int t;\n",
+        "module first #(parameter type T = int)(); endmodule\n",
+        "module second #(N = 4)(); endmodule\n",
+        "module mixed #(type T = int, U = t, t N = 4)(); endmodule\n",
+        "module generic #(type T, U)(); T a; U b; endmodule\n",
+        "class C #(type T); T item; endclass\n",
+    ));
+    let headers: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::ModuleDecl::cast)
+        .map(|module| module.header().unwrap().params().unwrap())
+        .collect();
+    let second = headers[1].assignments().next().unwrap();
+    assert_eq!(second.name(), Some("N"));
+    assert_eq!(second.value().unwrap().text(), "4");
+    let mixed: Vec<_> = headers[2].assignments().collect();
+    assert_eq!(mixed.len(), 3);
+    assert_eq!(mixed[1].name(), Some("U"));
+    assert_eq!(mixed[1].value().unwrap().text(), "t");
+    assert_eq!(mixed[2].name(), Some("N"));
+    assert_eq!(mixed[2].value().unwrap().text(), "4");
+
+    assert!(headers[3].is_type());
+    let class = ast::ClassDecl::cast(node(&parsed, CLASS_DECL)).unwrap();
+    let class_params = class.parameters().unwrap();
+    assert!(class_params.is_type());
+    for (parameters, names) in [(&headers[3], &["T", "U"][..]), (&class_params, &["T"][..])] {
+        let assignments: Vec<_> = parameters.assignments().collect();
+        assert_eq!(assignments.len(), names.len());
+        for (assignment, name) in assignments.iter().zip(names) {
+            assert_eq!(assignment.name(), Some(*name));
+            assert!(assignment.value().is_none());
+        }
+    }
+
+    let body = parse_systemverilog("module m; parameter type T; endmodule");
+    assert!(body.render("test.sv").contains("expected `=`"));
+}
+
+#[test]
+fn property_prefixes_bind_as_operands_on_either_side() {
+    let expr = assertion_expr("property p; not (a and b); endproperty", PROPERTY_DECL);
+    let Expr::Node(ExprKind::Property(property)) = expr else {
+        panic!("expected the enclosing not");
+    };
+    assert_eq!(property.operator(), Some("not"));
+    assert_eq!(property.operands()[0].text(), "(a and b)");
+
+    for operator in [
+        "and",
+        "or",
+        "implies",
+        "iff",
+        "until",
+        "s_until",
+        "until_with",
+        "s_until_with",
+    ] {
+        for (body, expected) in [
+            (format!("not a {operator} b"), ["not a", "b"]),
+            (format!("a {operator} not b"), ["a", "not b"]),
+            (format!("a {operator} always b"), ["a", "always b"]),
+        ] {
+            let source = format!("property p; {body}; endproperty");
+            let expression = assertion_expr(&source, PROPERTY_DECL);
+            let (actual_operator, operands) = match expression {
+                Expr::Node(ExprKind::Property(node)) => {
+                    (node.operator().map(str::to_owned), node.operands())
+                }
+                Expr::Node(ExprKind::Sequence(node)) => {
+                    (node.operator().map(str::to_owned), node.operands())
+                }
+                other => panic!("expected a binary operator in {}", other.text()),
+            };
+            assert_eq!(actual_operator.as_deref(), Some(operator), "{body}");
+            assert_eq!(
+                operands.iter().map(Expr::text).collect::<Vec<_>>(),
+                expected,
+                "{body}"
+            );
+            for operand in operands {
+                let Some((prefix, value)) = operand.text().split_once(' ') else {
+                    continue;
+                };
+                let Expr::Node(ExprKind::Property(node)) = &operand else {
+                    panic!("expected a prefix property in {body}");
+                };
+                assert_eq!(node.operator(), Some(prefix));
+                assert!(node.is_prefix());
+                assert_eq!(
+                    node.operands().iter().map(Expr::text).collect::<Vec<_>>(),
+                    [value]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_default_clocking_reference_ends_at_its_semicolon() {
+    let parsed = ok(concat!(
+        "module m(input clk, a);\n",
+        "  clocking cb @(posedge clk); input a; endclocking\n",
+        "  default clocking cb;\n",
+        "  property p; a; endproperty\n",
+        "  assert property (a);\n",
+        "endmodule\n",
+    ));
+    let items = items(&parsed);
+    let [Item::Clocking(block), Item::Clocking(reference), Item::Property(_), Item::Assertion(_)] =
+        items.as_slice()
+    else {
+        panic!("expected a clocking block, reference, property and assertion as siblings");
+    };
+    assert!(block.event().is_some());
+    assert_eq!(block.items().count(), 1);
+    assert!(reference.is_default());
+    assert_eq!(reference.name(), Some("cb"));
+    assert_eq!(reference.text(), "default clocking cb;");
+    assert!(reference.event().is_none());
+    assert_eq!(reference.items().count(), 0);
+
+    let unclosed = parse_systemverilog(
+        "module m(input clk, a); clocking cb @(posedge clk); input a; endmodule",
+    );
+    assert!(unclosed
+        .render("test.sv")
+        .contains("expected `endclocking`"));
+    let module = ast::ModuleDecl::cast(node(&unclosed, MODULE_DECL)).unwrap();
+    assert!(module.syntax().text().ends_with("endmodule"));
+}
+
+#[test]
+fn assertion_ports_keep_local_directions_and_declaration_boundaries() {
+    let parsed = ok(concat!(
+        "module m(input logic a, b);\n",
+        "  typedef int word_t;\n",
+        "  sequence s((* keep *) local word_t z[2], local input int i = 1,\n",
+        "             local output int o, local inout int io, untyped extra);\n",
+        "    (a, o = i) ##1 b;\n",
+        "  endsequence : s\n",
+        "  property p(local int z, local input int i);\n",
+        "    a |-> b;\n",
+        "  endproperty : p\n",
+        "  int after;\n",
+        "endmodule\n",
+    ));
+    let items = items(&parsed);
+    let [_, Item::Sequence(sequence), Item::Property(property), after] = items.as_slice() else {
+        panic!("expected the typedef, sequence, property and following declaration");
+    };
+    assert_eq!(sequence.end_label(), Some("s"));
+    assert_eq!(
+        sequence.spec().unwrap().expression().unwrap().text(),
+        "(a, o = i) ##1 b"
+    );
+    assert_eq!(property.end_label(), Some("p"));
+    assert_eq!(
+        property.spec().unwrap().expression().unwrap().text(),
+        "a |-> b"
+    );
+    assert_eq!(after.syntax().text(), "int after;");
+
+    for (list, expected) in [
+        (
+            sequence.ports().unwrap(),
+            &[
+                ("z", None, true, "(* keep *) local word_t z[2]"),
+                ("i", Some("input"), true, "local input int i = 1"),
+                ("o", Some("output"), true, "local output int o"),
+                ("io", Some("inout"), true, "local inout int io"),
+                ("extra", None, false, "untyped extra"),
+            ][..],
+        ),
+        (
+            property.ports().unwrap(),
+            &[
+                ("z", None, true, "local int z"),
+                ("i", Some("input"), true, "local input int i"),
+            ][..],
+        ),
+    ] {
+        let ports: Vec<_> = list.ports().collect();
+        assert_eq!(ports.len(), expected.len());
+        for (port, (name, direction, local, text)) in ports.iter().zip(expected) {
+            assert_eq!(port.name(), Some(*name));
+            assert_eq!(port.direction(), *direction);
+            assert_eq!(port.is_local(), *local);
+            assert_eq!(port.text(), *text);
+        }
+    }
+}
+
+#[test]
+fn clocking_drives_keep_the_cycle_delay_and_right_hand_side() {
+    let parsed = ok(concat!(
+        "`define CYCLES 1\n",
+        "module m(input logic clk, a);\n",
+        "  parameter int n = 2;\n",
+        "  logic b;\n",
+        "  default clocking cb @(posedge clk); output b; endclocking\n",
+        "  initial begin\n",
+        "    cb.b <= ##2 1'b1;\n",
+        "    cb.b <= ##n (a ^ b);\n",
+        "    cb.b <= ##(n + 1) a;\n",
+        "    ##1 cb.b <= 1'b0;\n",
+        "    ##`CYCLES cb.b <= a;\n",
+        "    b <= #1 a;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let statements = initial_statements(&parsed);
+    assert_eq!(statements.len(), 6);
+
+    for (stmt, (count, value)) in
+        statements
+            .iter()
+            .zip([("2", "1'b1"), ("n", "(a ^ b)"), ("(n + 1)", "a")])
+    {
+        let StmtKind::Nonblocking(drive) = stmt.kind() else {
+            panic!("expected a clocking drive in {}", stmt.text());
+        };
+        assert_eq!(drive.lvalue().unwrap().text(), "cb.b");
+        let delay = ast::CycleDelay::cast(drive.control().unwrap()).unwrap();
+        assert_eq!(delay.count().unwrap().text(), count);
+        assert_eq!(drive.value().unwrap().text(), value);
+    }
+
+    let StmtKind::Cycle(delay, Some(body)) = statements[3].kind() else {
+        panic!("expected a cycle delay before the drive");
+    };
+    assert_eq!(delay.count().unwrap().text(), "1");
+    let StmtKind::Nonblocking(drive) = body.kind() else {
+        panic!("expected the delayed statement to drive cb.b");
+    };
+    assert_eq!(drive.lvalue().unwrap().text(), "cb.b");
+    assert!(drive.control().is_none());
+    assert_eq!(drive.value().unwrap().text(), "1'b0");
+
+    let StmtKind::Cycle(delay, Some(_)) = statements[4].kind() else {
+        panic!("expected a macro as the delay count");
+    };
+    assert_eq!(delay.count().unwrap().text(), "`CYCLES");
+
+    let StmtKind::Nonblocking(assign) = statements[5].kind() else {
+        panic!("expected a nonblocking assignment");
+    };
+    assert_eq!(assign.control().unwrap().kind(), DELAY_CONTROL);
+    assert_eq!(assign.value().unwrap().text(), "a");
+}
+
+#[test]
+fn delayed_assertions_expose_the_operator_and_its_operands() {
+    for operator in ["|->", "|=>", "#-#", "#=#"] {
+        let source = format!("property p; a {operator} b; endproperty");
+        let Expr::Node(ExprKind::Property(property)) = assertion_expr(&source, PROPERTY_DECL)
+        else {
+            panic!("expected a property operator in {source}");
+        };
+        assert_eq!(property.operator(), Some(operator));
+        assert!(!property.is_prefix());
+        assert_eq!(
+            property
+                .operands()
+                .iter()
+                .map(Expr::text)
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+    }
+
+    for (body, expected) in [("a ##1 b", &["a", "b"][..]), ("##1 b", &["b"][..])] {
+        let source = format!("sequence s; {body}; endsequence");
+        let sequence = sequence_view(&assertion_expr(&source, SEQUENCE_DECL));
+        assert_eq!(sequence.operator(), Some("##"));
+        assert_eq!(sequence.cycle_delay().unwrap().text(), "##1");
+        assert_eq!(
+            sequence
+                .operands()
+                .iter()
+                .map(Expr::text)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn sequence_match_items_include_calls_assignments_and_increments() {
+    for form in ["", "first_match"] {
+        let parsed = ok(&format!(
+            concat!(
+                "module m(input clk, a);\n",
+                "  function void f(); endfunction\n",
+                "  sequence s; {form}(a, f(), x = 1, x += 2, ++x, y--, f); endsequence\n",
+                "  assert property (@(posedge clk) s);\n",
+                "endmodule\n",
+            ),
+            form = form
+        ));
+        let sequence = ast::SequenceDecl::cast(node(&parsed, SEQUENCE_DECL)).unwrap();
+        let expression = sequence.spec().unwrap().expression().unwrap();
+        let match_items: Vec<_> = match expression {
+            Expr::Node(ExprKind::Paren(paren)) => {
+                assert_eq!(paren.inner().unwrap().text(), "a");
+                paren.sequence_match_items().collect()
+            }
+            Expr::Node(ExprKind::FirstMatch(first)) => {
+                assert_eq!(first.sequence().unwrap().text(), "a");
+                assert_eq!(first.match_items().count(), 2);
+                first.sequence_match_items().collect()
+            }
+            other => panic!("expected a sequence with match items in {}", other.text()),
+        };
+        let [ast::SequenceMatchItem::Call(call), ast::SequenceMatchItem::Assignment(assignment), ast::SequenceMatchItem::Assignment(compound), ast::SequenceMatchItem::Prefix(prefix), ast::SequenceMatchItem::Postfix(postfix), ast::SequenceMatchItem::Call(bare_call)] =
+            match_items.as_slice()
+        else {
+            panic!("unexpected match items: {match_items:?}");
+        };
+        assert_eq!(call.text(), "f()");
+        assert_eq!(assignment.lvalue().unwrap().text(), "x");
+        assert_eq!(assignment.value().unwrap().text(), "1");
+        assert_eq!(compound.text(), "x += 2");
+        assert_eq!(prefix.text(), "++x");
+        assert_eq!(postfix.text(), "y--");
+        assert_eq!(bare_call.text(), "f");
+    }
+}
+
+#[test]
+fn class_members_keep_visibility_after_other_members() {
+    let parsed =
+        ok("class C; int x; local int hidden; protected function void f(); endfunction endclass");
+    assert!(parsed.syntax().descendant(ERROR).is_none());
+    let class = ast::ClassDecl::cast(node(&parsed, CLASS_DECL)).unwrap();
+    let members: Vec<_> = class.items().map(|item| item.kind()).collect();
+    let [ast::ClassItemKind::Property(public), ast::ClassItemKind::Property(hidden), ast::ClassItemKind::Method(method)] =
+        members.as_slice()
+    else {
+        panic!("unexpected class members: {members:?}");
+    };
+    assert_eq!(public.names()[0].name(), Some("x"));
+    assert_eq!(hidden.names()[0].name(), Some("hidden"));
+    assert!(hidden
+        .syntax()
+        .descendant_tokens()
+        .any(|token| token.kind() == KW_local));
+    assert_eq!(method.visibility(), Some("protected"));
+}
+
+#[test]
+fn class_recovery_counts_significant_tokens() {
+    let source = "class C;   endmodule endclass module next; endmodule";
+    let parsed = parse_systemverilog(source);
+    assert_eq!(parsed.syntax().text(), source);
+    assert_eq!(
+        parsed.diagnostics().len(),
+        1,
+        "{}",
+        parsed.render("test.sv")
+    );
+    assert_eq!(
+        ast::ModuleDecl::cast(node(&parsed, MODULE_DECL))
+            .unwrap()
+            .name(),
+        Some("next")
+    );
+}
+
+#[test]
+fn property_cases_keep_property_operands() {
+    let source = "property p; case (c) 1: a |=> b; default: b; endcase endproperty";
+    let Expr::Node(ExprKind::PropertyConditional(case)) = assertion_expr(source, PROPERTY_DECL)
+    else {
+        panic!("expected a property case");
+    };
+    let case = ast::PropertyCase::cast(case).unwrap();
+    let arms: Vec<_> = case.items().collect();
+    assert_eq!(arms.len(), 2);
+    let implication = ast::PropertyExpr::cast(arms[0].child_node(PROPERTY_EXPR).unwrap()).unwrap();
+    assert_eq!(implication.operator(), Some("|=>"));
+    assert_eq!(
+        implication
+            .operands()
+            .iter()
+            .map(Expr::text)
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert_eq!(arms[1].kind(), CASE_DEFAULT);
+}
+
+#[test]
+fn sequence_operands_exclude_property_operators() {
+    for body in ["not a", "a and always b", "(a |=> b)", "(a ##1 (not b))"] {
+        let source = format!("sequence s; {body}; endsequence");
+        let parsed = parse_systemverilog(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        assert!(!parsed.is_ok(), "accepted a property operator in {source}");
+    }
+    let expr = assertion_expr("sequence s; (a ##1 b) and c; endsequence", SEQUENCE_DECL);
+    assert_eq!(sequence_view(&expr).operator(), Some("and"));
+    let expr = assertion_expr("property p; (a |=> b); endproperty", PROPERTY_DECL);
+    let Expr::Node(ExprKind::Paren(paren)) = expr else {
+        panic!("expected a parenthesized property");
+    };
+    assert_eq!(paren.inner().unwrap().kind(), PROPERTY_EXPR);
+}
+
+#[test]
+fn type_arguments_and_parameterized_scopes() {
+    let parsed = ok(concat!(
+        "package p; class Base; endclass endpackage\n",
+        "class Box #(type T = int); typedef T value_t; endclass\n",
+        "class Child extends p::Base; endclass\n",
+        "interface bus #(parameter int W = 1); logic [W-1:0] data; modport rd(input data); endinterface\n",
+        "module m;\n",
+        "  Box#(.T(int)) named_arg;\n",
+        "  Box#(logic [7:0]) packed_arg;\n",
+        "  Box#(int)::value_t scoped;\n",
+        "  virtual bus#(4).rd vif;\n",
+        "endmodule\n",
+    ));
+    let items = items(&parsed);
+    let [Item::Var(named), Item::Var(packed), Item::Var(scoped), Item::Var(vif)] = items.as_slice()
+    else {
+        panic!("unexpected items: {items:?}");
+    };
+    for (decl, argument) in [(named, "int"), (packed, "logic [7:0]"), (scoped, "int")] {
+        let ty = decl.data_type().unwrap().class_type().unwrap();
+        let argument_node = ty.syntax().descendant(DATA_TYPE).unwrap();
+        assert_eq!(argument_node.text(), argument);
+    }
+    let scoped = scoped.data_type().unwrap().class_type().unwrap();
+    assert_eq!(scoped.name(), Some("value_t"));
+    assert_eq!(
+        scoped.path().unwrap().segments().collect::<Vec<_>>(),
+        ["Box", "value_t"]
+    );
+    let vif = vif.data_type().unwrap().class_type().unwrap();
+    assert_eq!(vif.name(), Some("bus"));
+    assert_eq!(vif.parameters().unwrap().text(), "#(4)");
+    assert_eq!(vif.modport(), Some("rd"));
+
+    let child = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::ClassDecl::cast)
+        .find(|class| class.name() == Some("Child"))
+        .unwrap();
+    let base = child.extends().next().unwrap();
+    assert_eq!(base.name(), Some("Base"));
+    assert_eq!(base.path().unwrap().text(), "p::Base");
+}
+
+#[test]
+fn parameter_arguments_can_be_specialized_class_types() {
+    let parsed = ok(concat!(
+        "class C #(type T = int); endclass\n",
+        "class D #(type T = int); localparam int N = 2; endclass\n",
+        "package pk; class E #(type T = int); endclass endpackage\n",
+        "module m;\n",
+        "  C #(D#(int)) a;\n",
+        "  C #(pk::E#(bit)) b;\n",
+        "  C #(.T(pk::E#(bit))) c;\n",
+        "  C #(pk::E) d;\n",
+        "  other #(D#(int)::N + 1) u();\n",
+        "endmodule\n",
+    ));
+    let items = items(&parsed);
+    for (item, path, parameters) in [
+        (&items[0], "D", "#(int)"),
+        (&items[1], "pk::E", "#(bit)"),
+        (&items[2], "pk::E", "#(bit)"),
+    ] {
+        let Item::Var(decl) = item else {
+            panic!("expected a variable declaration");
+        };
+        let outer = decl.data_type().unwrap().class_type().unwrap();
+        let argument = outer.parameters().unwrap().descendant(DATA_TYPE).unwrap();
+        let inner = ast::DataType::cast(argument).unwrap().class_type().unwrap();
+        assert_eq!(inner.path().unwrap().text(), path);
+        assert_eq!(inner.parameters().unwrap().text(), parameters);
+    }
+    let Item::Var(plain) = &items[3] else {
+        panic!("expected a variable declaration");
+    };
+    let plain = plain.data_type().unwrap().class_type().unwrap();
+    let params = plain.parameters().unwrap();
+    assert_eq!(params.descendant(PATH_EXPR).unwrap().text(), "pk::E");
+    let expression = node(&parsed, BINARY_EXPR);
+    assert_eq!(expression.text(), "D#(int)::N + 1");
+}
+
+#[test]
+fn coverpoints_keep_the_type_separate_from_the_label() {
+    let parsed = ok(concat!(
+        "package pk; typedef logic [7:0] sample_t; endpackage\n",
+        "module m(input int a);\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a;\n",
+        "    int pb: coverpoint a;\n",
+        "    pk::sample_t pc: coverpoint a;\n",
+        "    signed [7:0] pd: coverpoint a;\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    let group = ast::CovergroupDecl::cast(node(&parsed, COVERGROUP_DECL)).unwrap();
+    let points: Vec<_> = group.coverpoints().collect();
+    assert_eq!(points.len(), 4);
+    for (point, (label, ty)) in points.iter().zip([
+        ("pa", None),
+        ("pb", Some("int")),
+        ("pc", Some("pk::sample_t")),
+        ("pd", Some("signed [7:0]")),
+    ]) {
+        assert_eq!(point.label(), Some(label));
+        let data_type = point.data_type();
+        assert_eq!(data_type.as_ref().map(AstNode::text), ty);
+        assert_eq!(point.expression().unwrap().text(), "a");
+    }
+}
+
+#[test]
+fn a_cross_bin_filter_follows_the_intersect_range_list() {
+    let source = |selection: &str| {
+        format!(
+            "module m(input int a, b); covergroup cg; ca: coverpoint a; cb: coverpoint b; \
+             cross ca, cb {{ bins sel = {selection}; }} endgroup endmodule"
+        )
+    };
+    for selection in [
+        "binsof(ca) with (ca < 2)",
+        "binsof(ca) intersect {1} with (ca < 2)",
+        "binsof(ca) intersect {1} with (ca < 2) matches 1",
+        "binsof(ca) intersect {1} && binsof(cb) with (ca < 2)",
+    ] {
+        let parsed = ok(&source(selection));
+        let group = ast::CovergroupDecl::cast(node(&parsed, COVERGROUP_DECL)).unwrap();
+        let cross = group.crosses().next().unwrap();
+        let bin = cross.bins().next().unwrap();
+        assert_eq!(bin.name(), Some("sel"));
+        let expression = bin.syntax().child_node(EXPR).unwrap();
+        assert_eq!(expression.text(), selection);
+        assert_eq!(expression.descendant(BINARY_EXPR).unwrap().text(), "ca < 2");
+    }
+    let inverted = source("binsof(ca) with (ca < 2) intersect {1}");
+    let parsed = parse_systemverilog(&inverted);
+    assert_eq!(parsed.syntax().text(), inverted);
+    assert_eq!(
+        parsed.diagnostics()[0].message,
+        "expected `;`, found `intersect`"
+    );
+}
+
+#[test]
+fn a_coverpoint_bin_reads_its_size_filter_guard_and_transition_list() {
+    for bin in [
+        "bins mid[4] = {[4:7]};",
+        "bins mid[n + 1] = {[4:7]};",
+        "bins all[] = {[0:7]};",
+        "bins filt[] = {[0:9]} with (item % 3 == 0);",
+        "bins iffd = {11} iff (a);",
+        "bins filt = {[0:9]} with (item % 3 == 0) iff (a);",
+        "bins tl[] = (1 => 2), (3 => 4);",
+        "bins tl = (1 => 2), (3 => 4 [*2]) iff (a);",
+        "bins trr = (1 => 2 [*3] => 4);",
+        "bins hi = cp with (item > 3) iff (a);",
+        "bins other = default iff (a);",
+        "ignore_bins ig[2] = {1, 2};",
+    ] {
+        let source = format!(
+            "module m(input int a, n); covergroup cg; cp: coverpoint a {{ {bin} }} endgroup \
+             int after; endmodule"
+        );
+        let parsed = ok(&source);
+        assert_eq!(node(&parsed, BINS_DECL).text(), bin, "{bin}");
+    }
+    // The old reading, a second bracket group after `[]`, is not a bin.
+    let source = "module m(input int a); covergroup cg; cp: coverpoint a { bins b[] [4] = {1}; } \
+                  endgroup endmodule";
+    let parsed = parse_systemverilog(source);
+    assert_eq!(parsed.syntax().text(), source);
+    assert!(!parsed.diagnostics().is_empty());
+}
+
+#[test]
+fn a_labeled_coverage_cross_keeps_its_coverpoints() {
+    let parsed = ok(concat!(
+        "module m(input bit a, b);\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a;\n",
+        "    pb: coverpoint b;\n",
+        "    ab: cross pa, pb;\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    let group = ast::CovergroupDecl::cast(node(&parsed, COVERGROUP_DECL)).unwrap();
+    assert_eq!(
+        group
+            .coverpoints()
+            .map(|point| point.label().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        ["pa", "pb"]
+    );
+    let crosses: Vec<_> = group.crosses().collect();
+    assert_eq!(crosses.len(), 1);
+    assert_eq!(crosses[0].label(), Some("ab"));
+    assert_eq!(crosses[0].identifiers(), ["pa", "pb"]);
+}
+
+#[test]
+fn inline_randomization_constraints_accept_multiple_identifiers() {
+    let parsed = ok(concat!(
+        "class C;\n",
+        "  rand int x, y;\n",
+        "  function bit f(); return this.randomize() with (x, y) { x < y; }; endfunction\n",
+        "endclass\n",
+        "module m;\n",
+        "  int values[], result[$];\n",
+        "  initial result = values.find() with (item > 0);\n",
+        "endmodule\n",
+    ));
+    let clauses: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == WITH_CLAUSE)
+        .collect();
+    assert_eq!(clauses.len(), 2);
+    assert_eq!(
+        clauses[0]
+            .child_nodes(NAME)
+            .map(|name| name.text().to_owned())
+            .collect::<Vec<_>>(),
+        ["x", "y"]
+    );
+    assert_eq!(
+        clauses[0].child_node(CONSTRAINT_BLOCK).unwrap().text(),
+        "{ x < y; }"
+    );
+    assert_eq!(clauses[1].text(), "with (item > 0)");
+    assert_eq!(
+        clauses[1].descendant(BINARY_EXPR).unwrap().text(),
+        "item > 0"
+    );
+}
+
+#[test]
+fn default_disable_and_assertion_are_sibling_module_items() {
+    let parsed = ok(concat!(
+        "module m(input clk, rst, a, b);\n",
+        "  default clocking cb @(posedge clk); endclocking\n",
+        "  default disable iff (rst);\n",
+        "  assert property (a |=> b);\n",
+        "endmodule\n",
+    ));
+    let items = items(&parsed);
+    let [Item::Clocking(clocking), Item::DefaultDisable(disable), Item::Assertion(assertion)] =
+        items.as_slice()
+    else {
+        panic!("unexpected items: {items:?}");
+    };
+    assert!(clocking.is_default());
+    assert_eq!(disable.syntax().text(), "default disable iff (rst);");
+    assert_eq!(disable.condition().unwrap().text(), "rst");
+    assert_eq!(assertion.text(), "assert property (a |=> b);");
+}
+
+#[test]
+fn assertion_locals_read_the_whole_type() {
+    for ty in [
+        "logic [3:0]",
+        "int unsigned",
+        "pkg::word_t",
+        "var logic [3:0]",
+    ] {
+        for (keyword, end, body) in [
+            (
+                "property",
+                "endproperty",
+                "(a, saved = data) |=> (data == saved)",
+            ),
+            (
+                "sequence",
+                "endsequence",
+                "(a, saved = data) ##1 (data == saved)",
+            ),
+        ] {
+            let source = format!(
+                "module m(input clk, a, input [3:0] data);\n  {keyword} p; {ty} saved; {body}; {end}\n  wire after;\nendmodule\n"
+            );
+            let parsed = ok(&source);
+            let items = items(&parsed);
+            let [first, Item::Net(_)] = items.as_slice() else {
+                panic!("the next item is not a sibling in {source}: {items:?}");
+            };
+            match first {
+                Item::Property(p) => {
+                    assert_eq!(p.variables().count(), 1, "{source}");
+                    assert_eq!(p.variables().next().unwrap().text(), format!("{ty} saved;"));
+                    assert_eq!(p.spec().unwrap().expression().unwrap().text(), body);
+                }
+                Item::Sequence(s) => {
+                    assert_eq!(s.variables().count(), 1, "{source}");
+                    assert_eq!(s.variables().next().unwrap().text(), format!("{ty} saved;"));
+                    assert_eq!(s.spec().unwrap().expression().unwrap().text(), body);
+                }
+                other => panic!("unexpected item {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn assertion_port_defaults_use_the_assertion_grammar() {
+    for (source, default) in [
+        ("property chk(v = a |-> b); v; endproperty", "v = a |-> b"),
+        ("sequence chk(v = a ##1 b); v; endsequence", "v = a ##1 b"),
+        (
+            "property chk(x, v = a |=> b, y); v; endproperty",
+            "v = a |=> b",
+        ),
+    ] {
+        let source = format!("module m(input a, b);\n  {source}\n  wire after;\nendmodule\n");
+        let parsed = ok(&source);
+        let items = items(&parsed);
+        let [first, Item::Net(_)] = items.as_slice() else {
+            panic!("the next item is not a sibling in {source}: {items:?}");
+        };
+        let ports = match first {
+            Item::Property(p) => p.ports(),
+            Item::Sequence(s) => s.ports(),
+            other => panic!("unexpected item {other:?}"),
+        }
+        .unwrap();
+        let texts: Vec<String> = ports
+            .syntax()
+            .children()
+            .map(|port| port.text().to_string())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == default),
+            "{texts:?} lacks {default}"
+        );
+    }
+}
+
+#[test]
+fn strength_operators_take_a_sequence_operand() {
+    for operator in ["strong", "weak"] {
+        for operand in ["a ##1 b", "a", "a [*2]"] {
+            let source = format!("property p; {operator}({operand}); endproperty");
+            let expr = assertion_expr(&source, PROPERTY_DECL);
+            let Expr::Node(ExprKind::Property(property)) = expr else {
+                panic!("not a property operator in {source}");
+            };
+            assert_eq!(property.operator(), Some(operator), "{source}");
+            assert!(property.is_prefix());
+            let operands = property.operands();
+            assert_eq!(operands.len(), 1, "{source}");
+            assert_eq!(operands[0].text(), operand);
+        }
+        for operand in ["a |-> b", "a |=> b", "not a"] {
+            let source = format!("property p; {operator}({operand}); endproperty");
+            let parsed = parse_systemverilog(&source);
+            assert_eq!(parsed.syntax().text(), source);
+            assert!(!parsed.is_ok(), "accepted a property operand in {source}");
+        }
+    }
+}
+
+#[test]
+fn scoped_values_start_assertion_bodies() {
+    for local in ["", "cfg::word_t saved;"] {
+        let parsed = ok(&format!(
+            "package cfg; typedef bit word_t; localparam bit ON = 1; endpackage
+             module m(input a);
+               property p; {local} cfg::ON |-> a; endproperty
+               sequence s; {local} cfg::ON ##1 a; endsequence
+               wire after;
+             endmodule"
+        ));
+        let items = items(&parsed);
+        let [Item::Property(p), Item::Sequence(s), Item::Net(_)] = items.as_slice() else {
+            panic!("unexpected module items: {items:?}");
+        };
+        for (variables, spec, body) in [
+            (p.variables().collect::<Vec<_>>(), p.spec(), "cfg::ON |-> a"),
+            (s.variables().collect(), s.spec(), "cfg::ON ##1 a"),
+        ] {
+            assert_eq!(variables.len(), usize::from(!local.is_empty()));
+            if let Some(variable) = variables.first() {
+                assert_eq!(variable.text(), local);
+            }
+            assert_eq!(spec.unwrap().expression().unwrap().text(), body);
+        }
+    }
+}
+
+#[test]
+fn strength_keywords_are_reserved_in_sequences() {
+    for op in ["strong", "weak"] {
+        for decl in [
+            format!("sequence s; {op}(a ##1 b); endsequence"),
+            format!("property p; {op}({op}(a)); endproperty"),
+            format!("property p; {op}(a ##1 ({op}(b))); endproperty"),
+            format!("property p; a ##1 ({op}(b)); endproperty"),
+            format!("property p; ({op}(a)) ##1 b; endproperty"),
+            format!("property p; {op}(a) |-> b; endproperty"),
+            format!("property p; a throughout ({op}(b)); endproperty"),
+            format!("property p; ({op}(a))[*2]; endproperty"),
+        ] {
+            let source = format!("module m(input a, b); {decl} endmodule");
+            let parsed = parse_systemverilog(&source);
+            assert_eq!(parsed.syntax().text(), source);
+            assert!(!parsed.is_ok(), "accepted {decl}");
+        }
+        let source = format!(r"sequence s; \{op} (a); endsequence");
+        assert!(matches!(
+            assertion_expr(&source, SEQUENCE_DECL),
+            Expr::Node(ExprKind::Call(_))
+        ));
+    }
+}
+
+#[test]
+fn assertions_keep_their_distributions() {
+    let dist = "a -> b dist {0 := 1, [1:2] :/ 3}";
+    for (declaration, parent) in [
+        (format!("property p; {dist}; endproperty"), PROPERTY_SPEC),
+        (
+            format!("sequence s; {dist} ##1 b; endsequence"),
+            SEQUENCE_EXPR,
+        ),
+        (
+            format!("property p; {dist} throughout b; endproperty"),
+            SEQUENCE_EXPR,
+        ),
+        (
+            format!("property p; disable iff ({dist}) b; endproperty"),
+            PROPERTY_SPEC,
+        ),
+        (
+            format!("sequence s; disable iff ({dist}) b; endsequence"),
+            PROPERTY_SPEC,
+        ),
+        (
+            format!("cover sequence (disable iff ({dist}) b);"),
+            PROPERTY_SPEC,
+        ),
+        (
+            format!("default disable iff ({dist});"),
+            DEFAULT_DISABLE_DECL,
+        ),
+        (
+            format!("property p; if ({dist}) b; endproperty"),
+            PROPERTY_IF,
+        ),
+        (
+            format!("property p; case ({dist}) 0: b; endcase endproperty"),
+            PROPERTY_CASE,
+        ),
+        (
+            format!("property p; case (b) 0, {dist}: b; endcase endproperty"),
+            CASE_ITEM,
+        ),
+        (
+            format!("property p; accept_on ({dist}) b; endproperty"),
+            PAREN_EXPR,
+        ),
+    ] {
+        let parsed = ok(&format!(
+            "module m(input a, b); {declaration} wire after; endmodule"
+        ));
+        let items = items(&parsed);
+        assert!(
+            matches!(items.as_slice(), [_, Item::Net(_)]),
+            "{declaration}"
+        );
+        let distribution =
+            ast::DistExpr::cast(node(&parsed, parent).child_node(DIST_EXPR).unwrap()).unwrap();
+        assert_eq!(distribution.text(), dist);
+        assert_eq!(distribution.expression().unwrap().text(), "a -> b");
+        assert_eq!(distribution.items().count(), 2);
+    }
+    for invalid in [
+        "disable iff ((a ##1 b)) b",
+        "if (a |-> b) b",
+        "a dist {0 := (a ##1 b)}",
+    ] {
+        let source = format!("module m(input a, b); property p; {invalid}; endproperty endmodule");
+        assert!(!parse_systemverilog(&source).is_ok(), "{invalid}");
+    }
+}
+
+#[test]
+fn nonblocking_event_triggers_include_their_optional_timing_control() {
+    for (control, kind) in [
+        ("#2", DELAY_CONTROL),
+        ("@(posedge clk)", EVENT_CONTROL),
+        ("repeat (2) @(posedge clk)", EVENT_CONTROL),
+    ] {
+        let statement = format!("->> {control} ready;");
+        let parsed = ok(&format!(
+            "module m(input clk); event ready; initial {statement} endmodule"
+        ));
+        let trigger = ast::EventTrigger::cast(node(&parsed, EVENT_TRIGGER)).unwrap();
+        assert_eq!(trigger.text(), statement);
+        assert!(trigger.is_nonblocking());
+        assert_eq!(trigger.syntax().child_node(kind).unwrap().text(), control);
+        assert_eq!(trigger.event().unwrap().text(), "ready");
+
+        let blocking =
+            format!("module m(input clk); event ready; initial -> {control} ready; endmodule");
+        assert!(!parse_systemverilog(&blocking).is_ok(), "{blocking}");
+    }
+}
+
+#[test]
+fn classes_accept_explicit_lifetimes() {
+    for lifetime in ["automatic", "static"] {
+        let parsed = ok(&format!(
+            "module m; class {lifetime} C; int n; endclass C c; endmodule"
+        ));
+        let items = items(&parsed);
+        let [Item::Class(class), Item::Var(handle)] = items.as_slice() else {
+            panic!("unexpected module items: {items:?}");
+        };
+        assert_eq!(class.name(), Some("C"));
+        let members: Vec<_> = class.items().map(|item| item.kind()).collect();
+        let [ast::ClassItemKind::Property(n)] = members.as_slice() else {
+            panic!("unexpected class members: {members:?}");
+        };
+        assert_eq!(n.names()[0].name(), Some("n"));
+        assert_eq!(handle.names()[0].name(), Some("c"));
+    }
+}
+
+#[test]
+fn an_immediate_cover_leaves_the_else_to_the_enclosing_if() {
+    // §16.3: `cover` takes a statement and no `else`, so the `else` is the
+    // `if`'s own.
+    for cover in ["cover (x)", "cover #0 (x)", "cover final (x)"] {
+        let parsed = ok(&format!(
+            "module m; logic x, en; int y;\n\
+             always_comb if (en) {cover} y = 2; else y = 1;\n\
+             endmodule"
+        ));
+        let assertion = node(&parsed, IMMEDIATE_ASSERTION);
+        let immediate = ast::ImmediateAssertion::from_syntax(assertion.clone());
+        assert_eq!(immediate.body().unwrap().text(), "y = 2;");
+        assert!(immediate.action().is_none());
+        assert!(
+            !assertion.descendant_tokens().any(|t| t.kind() == KW_else),
+            "{cover}: the else is inside the cover"
+        );
+        let conditional = node(&parsed, IF_STMT);
+        assert!(
+            conditional
+                .children_with_tokens()
+                .any(|child| child.kind() == KW_else),
+            "{cover}: the if has no else"
+        );
+        let parsed = ok(&format!("module m; logic x; initial {cover}; endmodule"));
+        let immediate = ast::ImmediateAssertion::from_syntax(node(&parsed, IMMEDIATE_ASSERTION));
+        assert!(matches!(immediate.body().unwrap().kind(), StmtKind::Null));
+    }
+    // The assert and assume forms keep their action block's `else`.
+    let parsed = ok("module m; logic x; initial assert (x) $display(); else $error(); endmodule");
+    assert!(node(&parsed, IMMEDIATE_ASSERTION)
+        .descendant_tokens()
+        .any(|t| t.kind() == KW_else));
+}
+
+#[test]
+fn attributes_lead_any_compilation_unit_declaration() {
+    for declaration in [
+        "class C; endclass",
+        "virtual class C; endclass",
+        "interface class C; endclass",
+        "program p; endprogram",
+        "property p; 1; endproperty",
+        "sequence s; 1; endsequence",
+        "covergroup g; endgroup",
+        "import \"DPI-C\" function void f();",
+        "package p; endpackage",
+        "interface i; endinterface",
+    ] {
+        let parsed = ok(&format!("(* flag *) {declaration}\nmodule m; endmodule\n"));
+        let first = parsed.syntax().children().next().unwrap();
+        assert!(
+            first.child_node(ATTRIBUTE).is_some() || first.descendant(ATTRIBUTE).is_some(),
+            "{declaration}: the attribute is not kept with the declaration:\n{}",
+            dump(&parsed.syntax())
+        );
+    }
+}
+
+#[test]
+fn qualified_constraints_keep_their_qualifiers() {
+    let parsed = ok(concat!(
+        "class C;\n",
+        "  rand int a;\n",
+        "  extern static constraint c;\n",
+        "  static constraint d { a < 3; }\n",
+        "endclass\n",
+        "static constraint C::c { a < 2; }\n",
+        "virtual class V;\n",
+        "  rand int a;\n",
+        "  pure static constraint p;\n",
+        "endclass\n",
+    ));
+    let constraints: Vec<ast::ConstraintDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == CONSTRAINT_DECL)
+        .map(ast::ConstraintDecl::from_syntax)
+        .collect();
+    let [prototype, defined, outside, pure] = constraints.as_slice() else {
+        panic!("unexpected constraints: {}", constraints.len());
+    };
+    assert!(prototype.is_extern() && prototype.is_static());
+    assert!(defined.is_static() && defined.block().is_some());
+    assert!(outside.is_static() && outside.block().is_some());
+    assert_eq!(outside.qualified_name().unwrap().text(), "C::c");
+    assert!(pure.is_pure() && pure.is_static());
+}
+
+#[test]
+fn constraints_read_unique_values_and_the_implication_operators() {
+    ok(concat!(
+        "class C;\n",
+        "  rand int a, b;\n",
+        "  constraint c {\n",
+        "    unique {a, 0};\n",
+        "    unique {a, [0:3]};\n",
+        "    unique {a+1, b};\n",
+        "    if (a -> b) a;\n",
+        "    if (a <-> b) a;\n",
+        "    a <-> b;\n",
+        "    a -> { b; }\n",
+        "    a -> b;\n",
+        "  }\n",
+        "endclass\n",
+    ));
+    // `a -> { b; }` stays the implication into a constraint set.
+    let parsed = ok("class C; rand int a, b; constraint c { a -> { b; } } endclass");
+    let item = node(&parsed, CONSTRAINT_ITEM);
+    assert!(ast::ConstraintItem::from_syntax(item).set().is_some());
+}
+
+#[test]
+fn malformed_dpi_declarations_are_rejected() {
+    for source in [
+        "import \"DPI-C\" xyz foo();",
+        "import \"DPI-C\" pure context function int f();",
+        "import \"DPI-C\" pure task t();",
+        "export \"DPI-C\" context task t;",
+        "export \"DPI-C\" function int f(input int a);",
+        "export \"DPI-C\" function C::f;",
+        "export \"DPI-C\" task C::t;",
+        "export \"DPI-C\" c_name = function new;",
+        "export \"DPI-C\" task new;",
+        "import \"DPI-C\" function new();",
+        "import \"DPI-C\" task new();",
+        "import \"DPI-C\" function int C::f();",
+        "import \"DPI-C\" task C::t();",
+    ] {
+        let wrapped = format!("module m; {source} endmodule");
+        assert!(!parse_systemverilog(&wrapped).is_ok(), "{source}");
+    }
+    for source in [
+        "import \"DPI-C\" context task t();",
+        "import \"DPI-C\" pure function int f(int a);",
+        "import \"DPI-C\" c_name = function pkg::word_t sv_f();",
+        "import \"DPI-C\" task \\new ();",
+        "export \"DPI-C\" c_name = function sv_f;",
+        "export \"DPI-C\" task sv_t;",
+    ] {
+        ok(&format!("module m; {source} endmodule"));
+    }
+}
+
+#[test]
+fn packed_implicit_types_in_assertion_ports() {
+    for decl in ["property", "sequence"] {
+        for signing in ["", "signed ", "unsigned "] {
+            let parsed = ok(&format!(
+                "module m(input logic clk, input logic [3:0] a);
+                 {decl} p({signing}[3:0] v); v == 2; end{decl}
+                 assert property (@(posedge clk) p(a)); endmodule"
+            ));
+            let port = ast::TfPort::from_syntax(node(&parsed, TF_PORT));
+            assert_eq!(port.name(), Some("v"));
+            assert_eq!(port.syntax().child_node(DIMENSION).unwrap().text(), "[3:0]");
+        }
+    }
+}
+
+#[test]
+fn class_handles_in_solve_and_foreach_paths() {
+    for handle in ["this", "super", "this.super"] {
+        let parsed = ok(&format!(
+            "class Base; rand int a, b, arr[2][3]; endclass
+             class C extends Base;
+               constraint c {{
+                 solve {handle}.a before {handle}.b;
+                 foreach ({handle}.arr[i,j]) arr[i][j] > 0;
+               }}
+               function void f(); foreach ({handle}.arr[i,j]) arr[i][j]++; endfunction
+             endclass"
+        ));
+        let solve = ast::SolveBefore::from_syntax(node(&parsed, SOLVE_BEFORE));
+        assert_eq!(solve.solved()[0].text(), format!("{handle}.a"));
+        assert_eq!(solve.before()[0].text(), format!("{handle}.b"));
+        let constraint = node(&parsed, PROPERTY_IF);
+        assert_eq!(
+            constraint.child_node(PATH_EXPR).unwrap().text(),
+            format!("{handle}.arr")
+        );
+        let stmt = ast::ForeachStmt::from_syntax(node(&parsed, FOREACH_STMT));
+        assert_eq!(
+            stmt.array().unwrap().segments().collect::<Vec<_>>(),
+            handle.split('.').chain(["arr"]).collect::<Vec<_>>()
+        );
+        assert_eq!(stmt.loop_variables(), ["i", "j"]);
+    }
+    for invalid in [
+        "solve this before b;",
+        "solve a before super;",
+        "solve this.super before b;",
+    ] {
+        let source = format!("class C; rand int a, b; constraint c {{ {invalid} }} endclass");
+        assert!(!parse_systemverilog(&source).is_ok(), "{invalid}");
+    }
+}
+
+#[test]
+fn class_recovery_reports_a_stray_token_and_keeps_the_next_member() {
+    let source = "class C; int a; + int b; endclass";
+    let parsed = parse_systemverilog(source);
+    assert_eq!(parsed.syntax().text(), source);
+    let [diagnostic] = parsed.diagnostics() else {
+        panic!("expected one diagnostic: {}", parsed.render("test.sv"));
+    };
+    let (start, end) = diagnostic.range.as_usize();
+    assert_eq!(&source[start..end], "+");
+    let class = ast::ClassDecl::from_syntax(node(&parsed, CLASS_DECL));
+    assert_eq!(
+        class
+            .items()
+            .map(|member| member.text().to_owned())
+            .collect::<Vec<_>>(),
+        ["int a;", "int b;"]
+    );
+}
+
+#[test]
+fn assertion_keywords_select_the_permitted_forms() {
+    for keyword in ["assert", "assume", "restrict", "cover"] {
+        let item = format!("{keyword} sequence (@(posedge clk) a);");
+        for prefix in ["", "initial "] {
+            let source = format!("module m(input clk, a); {prefix}{item} endmodule");
+            assert_eq!(
+                parse_systemverilog(&source).is_ok(),
+                keyword == "cover",
+                "{source}"
+            );
+        }
+    }
+    for keyword in ["assert", "assume", "cover"] {
+        for delay in ["#2", "#0 + 1", "#(0)", "#0ns", "#1'd0"] {
+            let source = format!("module m(input a); initial {keyword} {delay} (a); endmodule");
+            assert!(!parse_systemverilog(&source).is_ok(), "{source}");
+        }
+        for zero in ["#0", "# 00", "#0_0"] {
+            ok(&format!(
+                "module m(input a); initial {keyword} {zero} (a); endmodule"
+            ));
+        }
+    }
+    assert!(!parse_systemverilog("module m; initial restrict (1); endmodule").is_ok());
+    ok("module m(input clk, a); initial restrict property (@(posedge clk) a); endmodule");
+}
+
+#[test]
+fn constraint_qualifiers_and_unique_lists_follow_their_productions() {
+    for declaration in [
+        "pure extern constraint c;",
+        "static static constraint c { 1; }",
+        "static extern constraint c;",
+        "extern constraint c { 1; }",
+        "pure constraint c { 1; }",
+        "constraint c { unique a; }",
+        "constraint c { unique {}; }",
+    ] {
+        let source = format!("virtual class C; rand int a; {declaration} endclass");
+        assert!(!parse_systemverilog(&source).is_ok(), "{declaration}");
+    }
+    ok("class C; constraint c; static constraint d; endclass");
+}
+
+#[test]
+fn a_named_cycle_delay_leaves_the_next_operand_in_the_sequence() {
+    let parsed = ok("module m(input clk, a, b); parameter N = 2;
+         assert property (@(posedge clk) a ##N (b)); endmodule");
+    let delay = ast::CycleDelay::from_syntax(node(&parsed, CYCLE_DELAY));
+    assert_eq!(delay.count().unwrap().text(), "N");
+    assert_eq!(delay.syntax().text(), "##N");
+    let sequence = node(&parsed, SEQUENCE_EXPR);
+    assert!(sequence.text().ends_with("(b)"), "{}", sequence.text());
+    ok("package p; parameter N = 1; endpackage
+        module m(input clk, a, b);
+         assert property (@(posedge clk) a ##p::N (b)); endmodule");
+}
+
+#[test]
+fn foreach_arrays_keep_package_scopes_and_instance_selects() {
+    let parsed = ok("package p; int values[2]; endpackage
+        module m; initial foreach (p::values[i]) p::values[i] = i; endmodule");
+    let stmt = ast::ForeachStmt::from_syntax(node(&parsed, FOREACH_STMT));
+    assert_eq!(stmt.array().unwrap().syntax().text(), "p::values");
+    assert_eq!(stmt.loop_variables(), ["i"]);
+
+    let parsed = ok("package p; int values[2]; endpackage
+        class C; rand int r; constraint c { foreach (p::values[i]) r > p::values[i]; } endclass");
+    let item = node(&parsed, PROPERTY_IF);
+    assert_eq!(item.child_node(PATH_EXPR).unwrap().text(), "p::values");
+
+    let parsed = ok("module m; initial foreach (inst[0].a[i]) inst[0].a[i] = i; endmodule");
+    let stmt = ast::ForeachStmt::from_syntax(node(&parsed, FOREACH_STMT));
+    assert_eq!(stmt.array().unwrap().syntax().text(), "inst[0].a");
+    assert_eq!(stmt.loop_variables(), ["i"]);
+
+    let parsed = ok("module m; int a[2][3]; initial foreach (a[i, j]) a[i][j] = 0; endmodule");
+    let stmt = ast::ForeachStmt::from_syntax(node(&parsed, FOREACH_STMT));
+    assert_eq!(stmt.array().unwrap().syntax().text(), "a");
+    assert_eq!(stmt.loop_variables(), ["i", "j"]);
+}
+
+#[test]
+fn a_program_nests_in_a_module_and_has_an_external_header() {
+    let parsed =
+        ok("module top; program p; initial $display(\"nested program ran\"); endprogram endmodule");
+    let program = ast::ProgramDecl::from_syntax(node(&parsed, PROGRAM_DECL));
+    assert_eq!(program.name(), Some("p"));
+
+    let source = "extern program P(input bit x); program P(input bit x); endprogram";
+    let parsed = ok(source);
+    let programs: Vec<_> = parsed
+        .syntax()
+        .children()
+        .filter(|child| child.kind() == PROGRAM_DECL)
+        .collect();
+    assert_eq!(programs.len(), 2);
+    assert_eq!(programs[0].text(), "extern program P(input bit x);");
+    assert_eq!(programs[1].text(), "program P(input bit x); endprogram");
+    assert!(!parse_systemverilog("extern program P(input bit x)").is_ok());
+}
+
+#[test]
+fn open_ended_ranges_have_no_exact_count() {
+    let parsed = ok("module m(input clk, a, b);
+         assert property (@(posedge clk) a ##2 b ##[2:3] a ##[2:$] b);
+         assert property (@(posedge clk) a [*3] ##1 b [*3:4] ##1 a [*3:$] ##1 b [*]); endmodule");
+    let counts: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == CYCLE_DELAY)
+        .map(|node| {
+            ast::CycleDelay::from_syntax(node)
+                .count()
+                .map(|c| c.text().to_string())
+        })
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            Some("2".into()),
+            None,
+            None,
+            Some("1".into()),
+            Some("1".into()),
+            Some("1".into())
+        ]
+    );
+    let counts: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter(|n| n.kind() == SEQUENCE_REPEAT)
+        .map(|node| {
+            ast::SequenceRepeat::from_syntax(node)
+                .count()
+                .map(|c| c.text().to_string())
+        })
+        .collect();
+    assert_eq!(counts, [Some("3".into()), None, None, None]);
+}
+
+#[test]
+fn a_nested_program_parses_after_other_items_and_after_another_program() {
+    for source in [
+        "module top; wire w; program p1; initial $display(\"1\"); endprogram assign w = 1'b0; endmodule",
+        "module top; program p1; initial $display(\"1\"); endprogram program p3; initial $display(\"3\"); endprogram endmodule",
+        "interface ifc; logic x; program p; initial $display(\"i\"); endprogram endinterface",
+    ] {
+        let parsed = ok(source);
+        let programs = parsed
+            .syntax()
+            .descendants()
+            .filter(|n| n.kind() == PROGRAM_DECL)
+            .count();
+        assert_eq!(programs, source.matches("endprogram").count(), "{source}");
     }
 }

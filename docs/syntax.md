@@ -55,13 +55,46 @@ guard of IEEE 1800 (§12.6.1) and the condition of a timing-check event in
 IEEE 1364 (§A.7.5.2). Verilog-2005 therefore refuses `y = a &&& b;` rather
 than reading `a && &b`, as the pinned Icarus Verilog does.
 
-A production of the verification half of IEEE 1800, a class, a program
-block, a sequence, an assertion, a clocking block or a covergroup, is
-not read yet ([grammar-coverage.md](grammar-coverage.md)). It is not
-skipped silently either: the parser reports it by name, `class` is a
-SystemVerilog declaration this parser does not read yet, and skips it
-whole, to the keyword that closes it, so the rest of the file is parsed
-and one file reports one such diagnostic per construct.
+The verification half of IEEE 1800, the classes, the assertions, the
+constraints, the coverage, the clocking blocks and the program blocks,
+is read by the productions in `parser/verification.rs`, each into a node
+of its own kind ([grammar-coverage.md](grammar-coverage.md)). What is
+left, the checker of §17, is not skipped silently either: the parser
+reports it by name, `checker` is a SystemVerilog declaration this parser
+does not read yet, and skips it whole, to the keyword that closes it, so
+the rest of the file is parsed and one file reports one such diagnostic
+per construct.
+
+A property or a sequence expression is read in layers over the boolean
+expression. Sequence delays and the `throughout`, `within` and
+`intersect` operators bind inside `not`. The `not` operator binds tighter
+than `and`, which binds tighter than `or`. For example, `not a and b`
+groups as `(not a) and b`, and `a or b and c` groups as `a or (b and c)`.
+Implications such as `|->` and `|=>` take a property as their consequent.
+The parser also accepts property prefixes in binary operands, including
+`a and always b` and `a until not b` (§16.12).
+
+`PropertyExpr::operator` gives the complete operator spelling. A repetition
+such as `a[*2]` or `a[+]` forms a `SEQUENCE_EXPR` with its operand, with the
+repetition available through `SequenceExpr::repetition`. For `a ##1 b`,
+`SequenceExpr::operator` gives `##`, `operands` gives `a` and `b`, and
+`cycle_delay` gives `##1`. Both a parenthesized sequence and `first_match` can
+have assignments, increments or decrements, and subroutine calls as match
+items. Their typed views expose these through `sequence_match_items`.
+
+Parentheses preserve the enclosing assertion grammar. Inside a sequence,
+they can group a sequence such as `(a ##1 b)`. Inside a property, they can
+also group a property such as `(a |=> b)`. The branches of a property's
+`if` and `case` are properties. In either grammar a `[` after an operand
+may open a repetition such as `[*3]`. The property operators `strong` and
+`weak` each take a sequence as their operand. Assertion operands and
+conditions can carry a distribution. For example, in
+`a dist {0 := 1, 1 := 3} ##1 b`, the first operand is a `DistExpr` that
+contains both weights.
+
+For `cover (ready) count++;`, `ImmediateAssertion::body()` returns the
+increment statement. It also returns the null statement for `cover (ready);`.
+The same accessor works for the deferred forms `cover #0` and `cover final`.
 
 ## Lossless by construction
 
@@ -228,7 +261,7 @@ the file still parses.
   (§A.2.9 `modport_clocking_declaration ::= clocking clocking_identifier`).
   The `MODPORT_PORT` keeps the keyword and the name of the block, and
   `ModportPort::is_clocking` tells it from the other ports; the block
-  itself is not read yet (§14). Verilator 5.054 accepts the modport
+  itself is read as a clocking declaration (§14). Verilator 5.054 accepts the modport
   (`--lint-only --timing -Wno-fatal`) and Icarus Verilog 13.0 does not
   support it (`-g2012`: "modport clocking declaration is not yet
   supported"), so Verilator is the oracle for this form. A port that is a
@@ -293,10 +326,60 @@ the file still parses.
   an empty concatenation `{}` is the empty queue or string (§5.11).
 - `(lvalue = expression)` and `(lvalue += expression)` are assignments
   within an expression, in parentheses (§11.3.6).
-- A construct the verification half defines in the middle of a file is
-  skipped to its end keyword, `class` to `endclass`, counting the nested
-  ones; a statement of that half is skipped to its `;`, or to the end of
-  a block it opened.
+- A `checker` in the middle of a file is skipped to its `endchecker`,
+  counting the nested ones; a statement of the checker half is skipped to
+  its `;`, or to the end of a block it opened.
+- A class declaration can specify its lifetime before the name, as in
+  `class automatic C` or `class static C`.
+- A method may be declared outside its class, `function void C::m()`, and
+  the name keeps its scope in one `NAME` node; a constructor is `function
+  new`, and its label after `endfunction` may be `new` (§8.7, §8.24). A
+  method qualified with `extern` or `pure` is a prototype that ends at
+  the `;` of its header; any other method has a body, which `endfunction`
+  or `endtask` closes, even when it is empty.
+- Parameterized class types and virtual interface types have a
+  `CLASS_TYPE` node inside the declaration's `DATA_TYPE`. A type argument
+  can be named, as in `Box#(.T(int))`, or include packed dimensions, as
+  in `Box#(logic [7:0])`. A specialized class can itself be a type
+  argument, as in `Box#(pkg::Inner#(bit))`. A specialization can qualify
+  another name, as in `Box#(int)::value_t`. `ClassType::name` returns the last segment,
+  and `ClassType::modport` returns `rd` for `virtual bus#(4).rd`.
+- The lexer reads `|=>` as `|` then `=>`, `|->` as `|` then `->`, and
+  `##`, `#-#` and `#=#` as the tokens they are made of; the parser reads
+  each as one property operator. The nonblocking event trigger `->>` is
+  likewise `->` then `>` (§15.5.1). Its `EVENT_TRIGGER` node includes
+  any delay or event control before the target, as in `->> #2 ready;`.
+  For the `#1step` input skew of a
+  clocking block, `CLOCKING_SKEW` holds `DELAY_CONTROL` for `#1` and
+  the identifier token `step` (§14.4).
+- Value and type parameters in module and class headers may omit their
+  defaults, as in `#(int N, type T)`. Body declarations require defaults.
+  A comma can continue a list of type parameters, as in `#(type T = int,
+  U = T)`, or introduce a value parameter with its own data type, as in
+  `#(type T = int, T N = 4)`.
+- `default clocking cb;` is a reference to a clocking block and ends at
+  the semicolon. A clocking block ends at `endclocking` (§14).
+- A clocking drive can place a cycle delay before the statement or after
+  `<=` (§A.6.2, §14.13). In `cb.b <= ##n (a ^ b);`,
+  `NonblockingAssign::control` contains the `CYCLE_DELAY` for `##n` and
+  `NonblockingAssign::value` gives `(a ^ b)`.
+- Property and sequence ports can carry attributes and `local`.
+  IEEE 1800 §A.2.10 allows `input` after `local` on a property port and
+  `input`, `inout` or `output` on a sequence port. `ArgList::ports` gives
+  these declarations as `TfPort` nodes with `is_local` and `direction`
+  accessors.
+- A module's `default disable iff (rst);` is an `Item::DefaultDisable`.
+  `DefaultDisableDecl::condition` returns its condition (§16.15).
+- The header of a `for` may declare several variables, each with its own
+  type: `for (int i = 0, bit c = 1; ...)` (§A.6.8).
+- A covergroup's items stand between its header's `;` and `endgroup`.
+  For `int pa: coverpoint a;`, `CoverpointDecl::data_type` gives `int`
+  and `CoverpointDecl::label` gives `pa`. A cross bin's `with` filter
+  follows the `intersect` range list (§19).
+  For `ab: cross pa, pb;`, `CrossDecl::label` gives `ab` and
+  `CrossDecl::identifiers` gives `pa` and `pb` (§19).
+- In `randomize() with (x, y) { x < y; }`, the `WITH_CLAUSE` holds the
+  names `x` and `y` and the `CONSTRAINT_BLOCK` (§18.7).
 
 ## Evidence from the suite
 
@@ -326,11 +409,11 @@ reports no syntax error in it; an elaboration error, an unsupported
 construct or a type error comes after a parse that succeeded. Icarus
 Verilog refuses many legal constructs of IEEE 1800 for their syntax, so
 a file either reference parses is required, and a test that declares
-itself illegal (`:should_fail_because:`) is not. The four files that a
-reference parses and this parser rejects are the test's `SV_DEFERRED`,
-each with the keyword of the verification half it uses, and the test
-reports an entry whose file no longer needs it. The numbers are in the
-crate's README.
+itself illegal (`:should_fail_because:`) is not. A file that a reference
+parses and this parser rejects goes into the test's `SV_DEFERRED` with
+the construct it uses, and the test reports an entry whose file no
+longer needs it; at the pinned revision the list is empty. The numbers
+are in the crate's README.
 
 ## Growing into SystemVerilog
 
@@ -352,9 +435,8 @@ crate's README.
   `.*` port connection, and a `parameter` inside a block.
 - What is read of IEEE 1800 and what is not is tracked by grammar
   section in [grammar-coverage.md](grammar-coverage.md), with a test
-  that keeps the table true. The verification half of the language, the
-  classes, the assertions, the constraints, the coverage and the
-  testbench constructs, is the part not read yet.
+  that keeps the table true. Of the verification half of the language only
+  the checker is not read yet.
 
 ## Measuring
 

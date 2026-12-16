@@ -27,10 +27,15 @@ which productions are read is in
   assignment patterns, `++` and `--`, the compound assignments), the new
   statements (`do`, `foreach`, `return`, `break`, `continue`,
   `wait_order`), tasks and functions with their new argument forms, and
-  generate constructs in a body or a region. The verification half,
-  classes, assertions, constraints and coverage, is not read yet: each
-  construct is reported by name and skipped whole, and the rest of the
-  file is parsed.
+  generate constructs in a body or a region. The verification half is
+  read too, into nodes of its own kind: program blocks, classes with
+  their methods, constructors, inheritance and parameter values,
+  constraints and randomization (`randcase`, `randsequence`, `randomize
+  ... with`), immediate and concurrent assertions with properties and
+  sequences, clocking blocks and their statements, covergroups, and
+  `import`/`export "DPI-C"`. Only the checker (§17) is not read yet: it
+  is reported by name and skipped whole, and the rest of the file is
+  parsed.
   [`docs/grammar-coverage.md`](../docs/grammar-coverage.md) lists every
   section as done, partial or not started.
 - **A lossless tree.** Every byte of the source is in exactly one token,
@@ -127,33 +132,34 @@ shrinking the set required to parse.
 
 ### IEEE 1800
 
-Run on 2026-12-15 by
-`cargo test -p iapyx-syntax --test conformance systemverilog -- --nocapture`,
-with the suite fetched and both pinned references on `PATH`
-(`tools/oracle`):
+On 2026-12-16, CI ran
+`cargo test -p iapyx-syntax --test conformance -- --nocapture --test-threads=1`
+with the suite fetched and both references pinned by `tools/oracle/pins.toml`.
+[Conformance run](https://github.com/2AMLogic/iapyx/actions/runs/49746149991/job/153246157397)
 
-- Icarus Verilog 13.0 (stable) (v13_0) with `-g2012`, and Verilator
-  5.054 with `--lint-only --timing -Wno-fatal`, the versions
-  `tools/oracle/pins.toml` pins.
-- 620 tests in the covered directories (the thirteen `chapter`
-  directories whose subject the parser reads and seven `generic`
-  directories): 536 parsed by both references, 77 by Verilator alone, 0
-  by Icarus Verilog alone, 7 by neither. The 7 are five tests that
-  declare themselves illegal and two whose text uses macros the file
-  does not define.
-- 584 are required to parse, every test a reference parses that does not
-  declare itself illegal; 584 parsed, 0 failures. Two parse only after
-  the oracle's preprocessor: one opens a text macro in an `ifdef`, one
-  includes a file. Every directory parsed whole: chapter-5 43, chapter-6
-  70, chapter-7 101, chapter-9 44, chapter-10 9, chapter-11 84,
-  chapter-12 27, chapter-13 13, chapter-20 47, chapter-21 29, chapter-23
-  3, chapter-25 1, chapter-26 2, `generic` 111.
-- 4 files that a reference parses are rejected, the test's `SV_DEFERRED`:
-  two declare a `class`, one a `sequence`, one an `assert` statement,
-  all of the verification half of the language. The test reports an
-  entry whose file no longer needs it.
+- Icarus Verilog 13.0 (stable) (v13_0) ran with `-g2012` and
+  Verilator 5.054 with `--lint-only --timing -Wno-fatal`.
+- 940 tests in the covered directories (the nineteen `chapter` directories
+  whose subject the parser reads and ten `generic` directories): 629
+  parsed by both references, 210 by Verilator alone, 0 by Icarus Verilog
+  alone, 101 by neither. Among those 101 are the tests that declare
+  themselves illegal and constructs neither reference parses, among the
+  chapters of the verification half.
+- 789 are required to parse, every test a reference parses that does not
+  declare itself illegal; 789 parsed, 0 failures. Two parse only after
+  the oracle's preprocessor: one uses a text macro the file does not
+  define, one includes a file. Every directory parsed whole: chapter-5
+  43, chapter-6 71, chapter-7 102, chapter-8 44, chapter-9 45, chapter-10
+  9, chapter-11 85, chapter-12 27, chapter-13 13, chapter-14 4, chapter-15
+  5, chapter-16 22, chapter-18 56, chapter-20 47, chapter-21 29,
+  chapter-23 3, chapter-24 1, chapter-25 1, chapter-26 2, and `generic`
+  180 over its ten directories.
+- No file that a reference parses is rejected: the test's `SV_DEFERRED`
+  is empty at the pinned revision. The four files it held before the
+  verification half was read, two declaring a `class`, one a `sequence`
+  and one an `assert` statement, now parse.
 - Every one of the 1016 files of the suite round-trips through the tree
-  read as IEEE 1800, the directories not read yet included.
+  read as IEEE 1800, the directories the parser does not read included.
 
 ## Measured throughput
 
@@ -193,8 +199,10 @@ is made for it beyond these numbers.
   of every construct of Verilog-2005 through the typed view, and the
   recovery, with the line and column of each diagnostic.
 - `tests/systemverilog.rs`: the same for IEEE 1800: its keywords and
-  tokens, the constructs it adds through the typed view, what is reported
-  as not read yet, and the same text read as both languages.
+  tokens, the constructs it adds through the typed view, those of its
+  verification half (classes, constraints, assertions, clocking blocks,
+  covergroups, the DPI declarations), what is reported as not read yet,
+  and the same text read as both languages.
 - `tests/grammar_coverage.rs`: `docs/grammar-coverage.md` names a reader
   and a test for every row that reads something, its totals agree with
   its rows, and every alternative a row with probes names agrees with

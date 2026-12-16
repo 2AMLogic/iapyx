@@ -1,7 +1,7 @@
 //! A hand-written lexer and recursive-descent parser for IEEE 1364-2005
-//! Verilog and for the synthesizable half of IEEE 1800 SystemVerilog,
-//! producing a lossless syntax tree (every token and trivia kept) and a
-//! typed view over it.
+//! Verilog and for IEEE 1800 SystemVerilog, its synthesizable half and
+//! all of its verification half but the checker, producing a lossless
+//! syntax tree (every token and trivia kept) and a typed view over it.
 //!
 //! [`parse`] takes the text of one file and returns a [`Parse`]: the tree,
 //! every diagnostic, and the line index that gives an offset its line and
