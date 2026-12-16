@@ -7,8 +7,9 @@ as one job. Named for the brother of Icarus who kept flying.
 **Status: nothing simulates yet.** This repository holds the plan, the
 rules, the kernel's four-state value layer (`iapyx-value`), the preprocessor
 (`iapyx-preproc`) and the first parsing stage, `iapyx-syntax` (the
-Verilog-2005 lexer and parser with a lossless syntax tree). No performance
-claim is made until one is measured and committed with its method.
+Verilog-2005 lexer and parser with a lossless syntax tree, which also
+reads the synthesizable half of SystemVerilog). No performance claim is
+made until one is measured and committed with its method.
 
 ## Why another simulator
 
@@ -86,6 +87,9 @@ keeps both references' baselines.
   path from source text to results.
 - [`docs/syntax.md`](docs/syntax.md): the syntax tree, how it is built,
   read and extended to SystemVerilog.
+- [`docs/grammar-coverage.md`](docs/grammar-coverage.md): which sections
+  of the grammar of IEEE 1800 the parser reads, as done, partial or not
+  started.
 - [`docs/benchmarks.md`](docs/benchmarks.md): the rules every published
   performance number follows, the three benchmarks and the reference
   baselines, run by [`tools/bench`](tools/bench/README.md).

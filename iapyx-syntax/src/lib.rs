@@ -1,6 +1,7 @@
 //! A hand-written lexer and recursive-descent parser for IEEE 1364-2005
-//! Verilog, producing a lossless syntax tree (every token and trivia kept)
-//! and a typed view over it.
+//! Verilog and for the synthesizable half of IEEE 1800 SystemVerilog,
+//! producing a lossless syntax tree (every token and trivia kept) and a
+//! typed view over it.
 //!
 //! [`parse`] takes the text of one file and returns a [`Parse`]: the tree,
 //! every diagnostic, and the line index that gives an offset its line and
@@ -14,6 +15,16 @@
 //! assert!(parse.diagnostics().is_empty());
 //! assert_eq!(parse.syntax().text(), "module m; wire w; endmodule\n");
 //! assert_eq!(parse.syntax().child_node(iapyx_syntax::SyntaxKind::MODULE_DECL).unwrap().text(), "module m; wire w; endmodule");
+//! ```
+//!
+//! The language is chosen per call. [`parse`] and [`lex`] read Verilog-2005,
+//! where the words IEEE 1800 reserves are identifiers; [`parse_systemverilog`]
+//! reads IEEE 1800, and [`parse_in`] and [`lex_in`] name either:
+//!
+//! ```
+//! let source = "module m; always_comb begin a = ~b; end endmodule";
+//! assert!(!iapyx_syntax::parse(source).is_ok());
+//! assert!(iapyx_syntax::parse_systemverilog(source).is_ok());
 //! ```
 
 #![no_std]
@@ -37,10 +48,37 @@ use alloc::vec::Vec;
 
 pub use diagnostics::{Diagnostic, Severity};
 pub use green::{Event, GreenElement, GreenNode, GreenToken};
-pub use lexer::{lex, LexError, Lexed, RawToken};
+pub use lexer::{lex, lex_in, LexError, Lexed, RawToken};
 pub use syntax::{dump, SyntaxElement, SyntaxNode, SyntaxToken};
 pub use syntax_kind::SyntaxKind;
 pub use text::{LineIndex, Span, TextRange, TextSize};
+
+/// The language a text is read as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Language {
+    /// IEEE 1364-2005 Verilog. The words IEEE 1800 reserves are
+    /// identifiers here, as IEEE 1364-2005 requires.
+    Verilog2005,
+    /// IEEE 1800 SystemVerilog.
+    SystemVerilog,
+}
+
+impl Language {
+    /// Whether the language is IEEE 1800.
+    pub fn is_systemverilog(self) -> bool {
+        self == Self::SystemVerilog
+    }
+
+    /// Splits `source` into tokens, trivia included.
+    pub fn lex(self, source: &str) -> Lexed {
+        lex_in(source, self)
+    }
+
+    /// Lexes and parses the text of one file read in this language.
+    pub fn parse(self, source: &str) -> Parse {
+        parse_in(source, self)
+    }
+}
 
 /// The result of parsing one file.
 #[derive(Clone)]
@@ -96,9 +134,19 @@ impl core::fmt::Debug for Parse {
     }
 }
 
-/// Lexes and parses the text of one file, which need not be preprocessed:
-/// a compiler directive is kept as trivia and a text macro substitution
-/// as an opaque item.
+/// Lexes and parses the text of one file as Verilog-2005, which need not
+/// be preprocessed: a compiler directive is kept as trivia and a text macro
+/// substitution as an opaque item.
 pub fn parse(source: &str) -> Parse {
-    parser::parse(source)
+    parse_in(source, Language::Verilog2005)
+}
+
+/// Lexes and parses the text of one file in `language`.
+pub fn parse_in(source: &str, language: Language) -> Parse {
+    parser::parse_in(source, language)
+}
+
+/// Lexes and parses the text of one file as IEEE 1800 SystemVerilog.
+pub fn parse_systemverilog(source: &str) -> Parse {
+    parse_in(source, Language::SystemVerilog)
 }

@@ -39,6 +39,17 @@ fn ok(source: &str) -> iapyx_syntax::Parse {
 }
 
 #[test]
+fn the_public_parser_entry_point_reads_verilog_2005() {
+    use iapyx_syntax::parser::parse;
+
+    let source = "module m; wire logic; endmodule";
+    let parsed = parse(source);
+    assert!(parsed.is_ok());
+    assert_eq!(parsed.syntax().text(), source);
+    assert!(!iapyx_syntax::parse_systemverilog(source).is_ok());
+}
+
+#[test]
 fn every_operator_of_the_standard_is_one_token() {
     let source = "+ - * / % ** << >> <<< >>> < <= > >= == != === !== ==? !=? \
                   && || ! ~ & | ^ ~& ~| ~^ ^~ = ? : +: -: -> => *>";
@@ -732,6 +743,15 @@ endmodule";
             StmtKind::Nonblocking(_) => "nonblocking",
             StmtKind::Task(_) => "task",
             StmtKind::Macro(_) => "macro",
+            // The statements of IEEE 1800, which tests/systemverilog.rs
+            // reads through this view; none is in this block.
+            StmtKind::DoWhile(_) => "do-while",
+            StmtKind::Foreach(_) => "foreach",
+            StmtKind::Break => "break",
+            StmtKind::Continue => "continue",
+            StmtKind::Return(_) => "return",
+            StmtKind::Expr(_) => "expression",
+            StmtKind::IncDec(_) => "increment",
         })
         .collect();
     assert_eq!(

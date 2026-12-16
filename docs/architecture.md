@@ -1,8 +1,9 @@
 # Architecture
 
 **Status: nothing simulates yet.** The workspace holds the kernel's value
-layer, the preprocessor and the Verilog-2005 lexer and parser, and the
-`iapyx` crate holds a placeholder. This document is the map the engine is
+layer, the preprocessor and the lexer and parser for Verilog-2005 and
+the synthesizable half of SystemVerilog, and the `iapyx` crate holds a
+placeholder. This document is the map the engine is
 built into: the crates, the path data takes from source text to results, and
 the rules that keep the map true to the repository as code lands.
 
@@ -24,7 +25,7 @@ workspace member as `Cargo.toml` names it.
 | `tools/result-compare` | tool | built | Compares two simulation runs: value change dumps signal by signal at each time with four-state values, `$display` output as text under a normalisation list, and exit status and `$finish` time ([README](../tools/result-compare/README.md), [rules](comparison.md)). It takes no part in a run. |
 | `tools/timing-census` | tool | built | Counts the gate-level timing and SDF constructs in pinned cell libraries; the census behind [`gate-level.md`](gate-level.md). It takes no part in a run. |
 | `iapyx-preproc` | preprocessing | built | Compiler directives resolved: macros, includes, conditionals and `line`, with a source map back to the original text ([README](../iapyx-preproc/README.md)). |
-| `iapyx-syntax` | parsing | built | A hand-written lexer and parser for IEEE 1364-2005 producing a lossless syntax tree, a typed view over it, and one diagnostic per bad construct with its line and column. See [syntax.md](syntax.md). |
+| `iapyx-syntax` | parsing | built | A hand-written lexer and parser for IEEE 1364-2005 and the synthesizable half of IEEE 1800 producing a lossless syntax tree, a typed view over it, and one diagnostic per bad construct with its line and column. See [syntax.md](syntax.md) and [grammar-coverage.md](grammar-coverage.md). |
 | `iapyx-value` | kernel values | built | Four-state vectors as two bit-planes, the operators of the standard, and net strengths. |
 
 *Built* means the crate is a workspace member today. *Planned* means a
@@ -78,7 +79,10 @@ piece of behaviour implements is cited where it is implemented. By stage:
 
 - Preprocessing and parsing: the lexical conventions and the compiler
   directives of IEEE 1364 and IEEE 1800. `iapyx-syntax` implements IEEE
-  1364-2005 clause 2 and Annex A and cites both in the code.
+  1364-2005 clause 2 and Annex A, and the lexical conventions of IEEE
+  1800 clause 5 with the productions of its Annex A that
+  [grammar-coverage.md](grammar-coverage.md) lists as read, and cites
+  them in the code.
 - Elaboration and compilation: hierarchy, parameters and generate
   constructs, assignments, gate and switch types, specify blocks.
 - Annotation: IEEE 1497, Standard Delay Format.

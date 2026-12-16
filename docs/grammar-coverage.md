@@ -1,0 +1,109 @@
+# Grammar coverage
+
+Which productions of Annex A the parser reads, section by section, and
+how each status is known. The grammar is the one of IEEE 1800-2017, whose
+Annex A extends the Annex A of IEEE 1364-2005: a row that Verilog-2005
+already had is read for both languages, a row of IEEE 1800 only when the
+text is read as SystemVerilog ([`syntax.md`](syntax.md)). The rows follow
+the sections of Annex A and name their productions by the grammar's rule
+names, which the standard's index lists.
+
+## What a status means
+
+| Status | Meaning |
+|---|---|
+| done | Every production of the row parses into a node of its own kind, and every test of the conformance suite that covers the row and that a reference parses is required to pass. |
+| partial | The common forms of the row parse; the row names what does not. |
+| not started | The construct is reported by name as not read yet, and the rest of the file is parsed around it. |
+
+A status is a claim about parsing only. What a construct means, its type
+and its value, is the work of elaboration and later stages, and a row
+that is done here says nothing about them. The `Tests` column names tests
+for the forms exercised in each implemented row. Other alternatives in
+the same production need their own evidence.
+[`tests/grammar_coverage.rs`](../iapyx-syntax/tests/grammar_coverage.rs)
+fails when a named test does not exist, a status is not one of the three,
+or the totals below disagree with the table.
+
+## The table
+
+| Section | Productions | Status | What is not read | Read by | Tests |
+|---|---|---|---|---|---|
+| A.1 | `compilation_unit`, `description`, `timeunits_declaration`, and the items of the compilation-unit scope (`package_item` outside any description) | done | | `description`, `sv_description` | `tests/systemverilog.rs::nettype_bind_let_and_the_compilation_unit`, `tests/systemverilog.rs::a_nettype_declaration_at_the_compilation_unit` |
+| A.1.1 | `package_declaration`, `package_item`, `package_import_declaration`, `package_export_declaration` | done | | `package_decl`, `import_decl`, `export_decl` | `tests/systemverilog.rs::packages_interfaces_and_modports`, `tests/systemverilog.rs::a_package_export_names_a_wildcard_or_items` |
+| A.1.2 | `interface_declaration`, `interface_item`, `modport_declaration` with its simple and task ports | partial | A `modport_clocking_declaration` keeps the name of the clocking block and nothing of the block; an `interface class` is not read. | `description`, `modport_decl` | `tests/systemverilog.rs::packages_interfaces_and_modports`, `tests/systemverilog.rs::ref_port_direction_in_module_headers_bodies_and_modports` |
+| A.1.3 | `module_declaration` with its lifetime, `package_import_declaration`, `module_parameter_port_list`, `list_of_port_declarations`, `ansi_port_declaration`, `interface_port_header` | done | | `description`, `sv_port_or_decl` | `tests/systemverilog.rs::a_module_header_in_systemverilog`, `tests/systemverilog.rs::inherited_ansi_ports_keep_their_declarators` |
+| A.1.3 | `module_declaration` without the forms IEEE 1800 adds | done | | `description`, `port_or_decl` | `tests/syntax.rs::a_module_header_its_ports_and_parameters_read_through_the_typed_view` |
+| A.1.4 | `program_declaration` | not started | The whole program block. | | |
+| A.1.5 | `attribute_instance` in every position a description, an item, a statement or an operand takes one | done | | `attributes` | `tests/syntax.rs::items_of_a_module_body_and_their_parts` |
+| A.1 | `config_declaration` and its clauses | done | | `config_decl` | `tests/syntax.rs::a_configuration_use_clause_takes_a_library_and_the_config_suffix` |
+| A.2 | `parameter_declaration`, `localparam_declaration`, `param_assignment`, and a `type` parameter | done | | `param_decl`, `sv_param_type_assign` | `tests/systemverilog.rs::a_module_header_in_systemverilog` |
+| A.2 | `port_declaration` in a body, `port_direction`, a port's net type, `var` or data type | done | | `sv_port_decl`, `port_data_type` | `tests/systemverilog.rs::a_module_header_in_systemverilog`, `tests/systemverilog.rs::ref_port_direction_in_module_headers_bodies_and_modports` |
+| A.2 | `typedef_declaration`, with a forward declaration by name or by keyword | done | | `typedef_decl` | `tests/systemverilog.rs::structs_unions_enums_and_typedefs` |
+| A.2 | `genvar_declaration` with an initial value, `event_declaration` | done | | `simple_decl` | `tests/systemverilog.rs::generate_constructs_need_no_generate_keyword` |
+| A.2.2.1 | `data_type`: the integer and real types, `string`, `chandle`, `signing`, `packed_dimension`, and a type named by an identifier with its `::` scope | done | | `sv_data_type`, `packed_dimensions` | `tests/systemverilog.rs::declarations_and_their_types` |
+| A.2.2.1 | `unpacked_dimension`, `variable_dimension`: fixed, dynamic (`[]`), queue (`[$]`, `[$:n]`) and associative (`[*]`, an index type in brackets); their methods are calls | done | | `unpacked_dimensions` | `tests/systemverilog.rs::declarations_and_their_types` |
+| A.2.2.1 | `enum` with its base type, its names, their values and ranges | done | | `enum_decl` | `tests/systemverilog.rs::structs_unions_enums_and_typedefs` |
+| A.2.2.1 | `struct` and `union`, packed, signed and tagged, their members | done | | `struct_union`, `struct_member` | `tests/systemverilog.rs::structs_unions_enums_and_typedefs` |
+| A.2.2.1 | `type ( expression )` as a data type and as a primary | done | | `type_expr` | `tests/systemverilog.rs::expressions_of_ieee_1800`, `tests/systemverilog.rs::an_empty_named_argument_and_type_expr_as_an_item_type` |
+| A.2.2.1 | `class_type`, a `virtual` interface as a type | not started | The class type and the virtual interface. | | |
+| A.2 | `net_declaration` with a data type, `data_declaration` with `const`, `var`, `static` or `automatic`, `nettype_declaration` | done | | `net_decl`, `var_decl`, `sv_data_declaration`, `nettype_decl` | `tests/systemverilog.rs::declarations_and_their_types` |
+| A.2.2.3, A.2.2.4, A.2.2.5 | strengths, delays (`delay3`, `delay_control`) and ranges (`value_range`) | done | | `drive_strength`, `delay`, `mintypmax` | `tests/syntax.rs::items_of_a_module_body_and_their_parts` |
+| A.2.3 | `function_declaration`: its lifetime, `function_data_type_or_implicit`, `void`, `tf_port_item`, `tf_port_list` | done | | `function_decl`, `sv_tf_port` | `tests/systemverilog.rs::functions_and_tasks_with_the_new_port_forms` |
+| A.2.4 | `task_declaration`: its lifetime and its ports | done | | `task_decl`, `sv_tf_port` | `tests/systemverilog.rs::functions_and_tasks_with_the_new_port_forms` |
+| A.2 | `block_item_declaration`: parameters, data declarations, typedefs, imports | done | | `sv_block_items` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
+| A.2 | `parameter_value_assignment`: ordered and named overrides | done | | `param_value_assignment` | `tests/syntax.rs::items_of_a_module_body_and_their_parts` |
+| A.2 | `let_declaration` (§11.12) and a use of what it declares | partial | A declaration parses, and a use parses as a call; nothing binds the two. The suite has one test. | `let_decl` | `tests/conformance.rs::every_systemverilog_test_of_the_covered_directories_parses` |
+| A.2 | `import "DPI-C"` and the extern declarations of the direct programming interface (§35) | not started | The whole interface. | | |
+| A.2 | The declarations of classes (§8), constraints (§18), covergroups (§19), properties and sequences (§16), clocking blocks (§14) and checkers (§17) | not started | The whole declaration. | | |
+| A.3 | `gate_instantiation`, `udp_instantiation`, with strengths and delays | done | | `gate_instantiation` | `tests/syntax.rs::primitives_configurations_and_delays` |
+| A.4.1 | `module_instantiation`, `hierarchical_instance`, `list_of_port_connections` with `.*`, `.name` and `.name(expr)` | done | | `instantiation`, `port_connections` | `tests/syntax.rs::items_of_a_module_body_and_their_parts` |
+| A.4.2 | `generate_region`, `conditional_generate_construct`, `case_generate_construct`, `loop_generate_construct`, `generate_block`, `genvar_initialization`, in a region or directly in a body | done | | `generate_region`, `generate_if`, `generate_case`, `generate_for` | `tests/systemverilog.rs::generate_constructs_need_no_generate_keyword` |
+| A.5 | `udp_declaration`, its `combinational_body` or `sequential_body`, its table and its entries | done | | `udp_decl`, `udp_table` | `tests/syntax.rs::a_primitive_with_a_list_of_port_names_and_separate_declarations_parses` |
+| A.6 | `statement` with its label, `seq_block`, `par_block` closing with `join`, `join_any` or `join_none` | done | | `statement`, `seq_block`, `par_block` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
+| A.6 | `blocking_assignment`, `nonblocking_assign`, `operator_assignment`, `inc_or_dec_assignment`, the procedural continuous assignments, `continuous_assign` | done | | `assignment_or_enable`, `inc_dec_stmt`, `cont_assign` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
+| A.6 | `if_statement` with `unique`, `unique0` or `priority`, `case_statement` with `inside`, `case ... matches` | partial | In an `if` predicate, the parser reads the pattern conjunction `&&&` as binary `&&` followed by unary `&`. | `if_stmt`, `case_stmt` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
+| A.8.4 | `pattern`: `tagged member [pattern]`, `.name`, `'{ ... }`, `*`, a constant expression, and `matches` | done | | `pattern`, `assign_pattern`, `tagged_pattern`, `opt_pattern_guard` | `tests/conformance.rs::every_systemverilog_test_of_the_covered_directories_parses`, `tests/systemverilog.rs::a_pattern_binds_a_name_or_a_wildcard_under_tagged_and_in_a_case_arm` |
+| A.6 | `loop_statement`: `for` with a declaration in its header, `foreach`, `while`, `do ... while`, `repeat`, `forever` | done | | `for_stmt`, `foreach_stmt`, `do_while_stmt` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
+| A.6 | `jump_statement`: `return`, `break`, `continue` | done | | `return_stmt`, `keyword_statement` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
+| A.6 | `procedural_timing_control`: a delay or a time literal, `event_control` with `posedge`, `negedge`, `edge [01xz]` and `iff`, `wait`, `wait fork`, `disable`, `disable fork`, `event_trigger` with `->` | partial | The parser does not read the nonblocking event trigger `->>` (§15.5.1), the ordered event wait `wait_order`, or the clock cycle delay `##`. | `delay_control`, `event_control`, `event_expr` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
+| A.6 | A `void` cast as a statement, a system task or function call as a statement | done | | `sv_statement`, `system_task_enable` | `tests/systemverilog.rs::processes_and_statements_of_ieee_1800` |
+| A.6 | `randcase`, `randsequence`, `rand` and `randomize`, the immediate and concurrent assertions (§16) | not started | The whole statement. | | |
+| A.7 | `specify_block`, `path_declaration`, the pulse-style declarations, `system_timing_check`, `specparam_declaration` | done | | `specify_block`, `path_decl`, `timing_check` | `tests/syntax.rs::primitives_configurations_and_delays` |
+| A.8.1 | `expression`: every unary, binary and conditional operator of the standard, including the logical implication `->` and equivalence `<->` of §11.4.7, `inside`, `matches`, `min:typ:max` | done | | `expr`, `cond_expr`, `expr_bp`, `keyword_binary` | `tests/systemverilog.rs::expressions_of_ieee_1800`, `tests/systemverilog.rs::the_logical_implication_and_equivalence_operators` |
+| A.8.1 | `primary`: literals, time literals, unbased literals, hierarchical names with selects, `pkg::name`, `$root`, calls with named and empty arguments, a `with` clause after a call | done | | `primary`, `path_from`, `call_args` | `tests/systemverilog.rs::expressions_of_ieee_1800`, `tests/systemverilog.rs::an_empty_named_argument_and_type_expr_as_an_item_type` |
+| A.8.1 | `inc_or_dec_expression`, prefix and postfix | done | | `operand` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
+| A.8.1 | `assignment_pattern_expression` with its keys: `default`, a type, a member's name, an index, a replication | done | | `assign_pattern` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
+| A.8.1 | `streaming_concatenation` with its slice size and its `with [ range ]` | done | | `stream_concat` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
+| A.8.1 | A cast, `casting_type '( expression )` | partial | The parser rejects `const'(expr)` (§6.24). | `cast_from` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
+| A.8.1 | `new` for a dynamic array and for a class, `tagged` union expressions, an assignment within parentheses | partial | The parser accepts a parenthesized value or an assignment pattern after the member name. It rejects a bare value such as the `5` in `tagged Valid 5` (§11.9). | `new_expr`, `tagged_expr` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
+| A.8.1 | `this` and `super` as the start of a name | partial | The class member access they exist for is not read; the name parses. | `path_from` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
+| A.8 | `randomize ... with { }`, `dist`, and the operators of properties and sequences: `iff`, `implies`, the two implications, `##`, `throughout`, `within`, `intersect` | not started | The whole expression. | | |
+| A.9 | Identifiers, escaped identifiers, system identifiers, comments, string literals, `time_literal`, `` `begin_keywords `` | done | | `lexer` | `tests/systemverilog.rs::the_tokens_ieee_1800_adds` |
+
+## Totals
+
+51 rows: 38 done, 7 partial, 6 not started.
+
+The remaining work on `const` casts, tagged expression payloads, `&&&`
+in predicates and `wait_order` is tracked in [issue #140](https://github.com/2AMLogic/iapyx/issues/140).
+
+## How the table is kept true
+
+- The conformance test (`tests/conformance.rs`) requires every test of the
+  suite's directories for the rows above to parse when a reference parses
+  it; the directories are its `SV_SCOPE`, and the files it leaves to the
+  verification half of the language are its `SV_DEFERRED`, each checked to
+  still need it. The record of a run is in the crate's README.
+- A row that becomes done adds its test to the table in the same change;
+  a row of the verification half that starts to be read moves out of the
+  `not started` rows and gains a test.
+
+## Out of the table
+
+The lexical conventions of clause 5 are the lexer's and are not rows of
+Annex A; they are covered by the tokens of `SyntaxKind` and by
+`tests/systemverilog.rs`. The compiler directives of clause 22 are the
+preprocessor's (`iapyx-preproc`); the parser keeps them as trivia, except
+`` `begin_keywords ``, which changes the keywords and so belongs to the
+lexer.

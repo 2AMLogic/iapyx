@@ -93,6 +93,8 @@ pub enum SyntaxKind {
     PLUS_COLON,
     DASH_COLON,
     ARROW,
+    /// The logical equivalence operator `<->` of IEEE 1800 (§11.4.7).
+    EQUIV,
     TILDE_AMP,
     TILDE_PIPE,
     TILDE_CARET,
@@ -100,6 +102,17 @@ pub enum SyntaxKind {
     /// The unbased literals `'0`, `'1`, `'x` and `'z` of IEEE 1800, which
     /// Icarus Verilog also reads in its Verilog-2005 mode.
     UNBASED,
+    /// An apostrophe that opens no based or unbased number (IEEE 1800):
+    /// the `'` of an assignment pattern `'{ ... }` or of a cast `int'(x)`.
+    APOSTROPHE,
+    /// The scope operator `::` of IEEE 1800 (§6.20.2, §25.8).
+    COLON2,
+    /// The increment `++` and the decrement `--` of IEEE 1800 (§11.4.1).
+    PLUS2,
+    DASH2,
+    /// The unit of a time literal, `ns` in `1ns` and `ms` in `2.1ms`
+    /// (IEEE 1800 §5.8).
+    TIME_UNIT,
     /// The compound assignments `+=`, `-=`, `*=`, `/=`, `%=` of IEEE 1800.
     PLUS_EQ,
     DASH_EQ,
@@ -249,6 +262,132 @@ pub enum SyntaxKind {
     KW_wor,
     KW_xnor,
     KW_xor,
+    // The keywords IEEE 1800 adds in Annex B. They are reserved words only
+    // when the text is read as SystemVerilog; in Verilog-2005 they spell
+    // identifiers.
+    KW_accept_on,
+    KW_alias,
+    KW_always_comb,
+    KW_always_ff,
+    KW_always_latch,
+    KW_assert,
+    KW_assume,
+    KW_before,
+    KW_bind,
+    KW_bin,
+    KW_bins,
+    KW_binsof,
+    KW_bit,
+    KW_break,
+    KW_byte,
+    KW_chandle,
+    KW_checker,
+    KW_class,
+    KW_clocking,
+    KW_const,
+    KW_constraint,
+    KW_context,
+    KW_continue,
+    KW_cover,
+    KW_covergroup,
+    KW_coverpoint,
+    KW_cross,
+    KW_dist,
+    KW_do,
+    KW_endchecker,
+    KW_endclass,
+    KW_endclocking,
+    KW_endgroup,
+    KW_endinterface,
+    KW_endpackage,
+    KW_endprogram,
+    KW_endproperty,
+    KW_endsequence,
+    KW_enum,
+    KW_eventually,
+    KW_expect,
+    KW_export,
+    KW_extends,
+    KW_extern,
+    KW_final,
+    KW_first_match,
+    KW_foreach,
+    KW_forkjoin,
+    KW_global,
+    KW_iff,
+    KW_ignore_bins,
+    KW_illegal_bins,
+    KW_implements,
+    KW_implies,
+    KW_import,
+    KW_inside,
+    KW_int,
+    KW_interconnect,
+    KW_interface,
+    KW_intersect,
+    KW_join_any,
+    KW_join_none,
+    KW_let,
+    KW_local,
+    KW_logic,
+    KW_longint,
+    KW_matches,
+    KW_modport,
+    KW_nettype,
+    KW_new,
+    KW_nexttime,
+    KW_null,
+    KW_package,
+    KW_packed,
+    KW_priority,
+    KW_program,
+    KW_property,
+    KW_protected,
+    KW_pure,
+    KW_rand,
+    KW_randc,
+    KW_randcase,
+    KW_randsequence,
+    KW_ref,
+    KW_reject_on,
+    KW_restrict,
+    KW_return,
+    KW_s_always,
+    KW_s_eventually,
+    KW_s_nexttime,
+    KW_s_until,
+    KW_s_until_with,
+    KW_sequence,
+    KW_shortint,
+    KW_shortreal,
+    KW_soft,
+    KW_solve,
+    KW_static,
+    KW_string,
+    KW_struct,
+    KW_super,
+    KW_sync_accept_on,
+    KW_sync_reject_on,
+    KW_tagged,
+    KW_this,
+    KW_throughout,
+    KW_timeprecision,
+    KW_timeunit,
+    KW_type,
+    KW_typedef,
+    KW_union,
+    KW_unique,
+    KW_unique0,
+    KW_until,
+    KW_until_with,
+    KW_untyped,
+    KW_var,
+    KW_virtual,
+    KW_void,
+    KW_wait_order,
+    KW_wildcard,
+    KW_with,
+    KW_within,
 
     // ---- nodes: a production of Annex A each
     /// The whole file (§A.1.3 `source_text`).
@@ -514,7 +653,103 @@ pub enum SyntaxKind {
     LIST,
     /// A parenthesised list `( ... )` not covered by a more specific kind.
     PAREN_LIST,
+
+    // ---- nodes of IEEE 1800, a production of Annex A each
+    /// A data type that is not one keyword: a struct, a union, an enum, a
+    /// type named by an identifier or `type ( expression )`, with its packed
+    /// dimensions (§A.2.2.1).
+    DATA_TYPE,
+    /// The `[a:b]`, `[n]`, `[]`, `[$]`, `[$:n]`, `[*]` or `[type]` after a
+    /// declared name (§A.2.2.1 `variable_dimension`).
+    UNPACKED_DIMENSION,
+    /// `typedef data_type name {dimension} ;` (§A.2.1.3, §6.18).
+    TYPEDEF_DECL,
+    /// `struct [packed [signing]] { member }` (§A.2.2.1, §7.2).
+    STRUCT_DECL,
+    /// `union [packed [signing]] { member }` (§A.2.2.1, §7.3).
+    UNION_DECL,
+    /// One `data_type name {, name} ;` of a struct or a union.
+    STRUCT_MEMBER,
+    /// `enum [base_type] { name, name = value, ... }` (§A.2.2.1, §6.19).
+    ENUM_DECL,
+    /// One `name [range] [= value]` of an enum.
+    ENUM_NAME,
+    /// `import pkg::* , pkg::item ;` (§A.1.1, §26.3).
+    IMPORT_DECL,
+    /// One `pkg::*` or `pkg::item` of an import.
+    IMPORT_ITEM,
+    /// `export *::export ;` or `export pkg::* ;` of a package (§26.3).
+    EXPORT_DECL,
+    /// `package name ; { item } endpackage [: name]` (§A.1.1, §26.1).
+    PACKAGE_DECL,
+    /// `interface name ... endinterface` (§A.1.2, §25).
+    INTERFACE_DECL,
+    /// `modport name ( ports ) {, name ( ports )}` (§A.1.2, §25.7).
+    MODPORT_DECL,
+    /// One `name ( ... )` of a modport declaration.
+    MODPORT_ITEM,
+    /// One `input logic [7:0] data`, `.name([expr])`, `import task` or
+    /// `export function` of a modport.
+    MODPORT_PORT,
+    /// `timeunit 1ns ;`, `timeunit 1ns / 1ps ;`, `timeprecision 1ps ;`
+    /// (§A.1.1, §3.14.2).
+    TIMEUNIT_DECL,
+    /// `nettype data_type name [with task] ;` (§A.2.1.1, §6.6.7).
+    NETTYPE_DECL,
+    /// `final statement` (§A.6.1, §9.2.3).
+    FINAL,
+    /// `do statement while ( expr ) ;` (§A.6.1, §12.7.5).
+    DO_WHILE_STMT,
+    /// `foreach ( array [ loop variables ] ) statement` (§A.6.1, §12.7.3).
+    FOREACH_STMT,
+    /// `break ;` (§A.6.1, §12.8).
+    BREAK_STMT,
+    /// `continue ;` (§A.6.1, §12.8).
+    CONTINUE_STMT,
+    /// `return [expression] ;` (§A.6.1, §12.8).
+    RETURN_STMT,
+    /// An expression followed by `;`, as a statement: `void'(f());` (§A.6.1).
+    EXPR_STMT,
+    /// `lvalue ++ ;`, `++ lvalue ;` and the like (§A.6.1, §10.5.1).
+    INC_DEC_STMT,
+    /// A postfix `++` or `--` of an expression (§A.8.1, §11.4.1).
+    POSTFIX_EXPR,
+    /// `'{ element, key: element, ... }` (§A.8.1, §5.10, §10.9).
+    ASSIGN_PATTERN,
+    /// One element of an assignment pattern, with its optional key.
+    PATTERN_ITEM,
+    /// A pattern of `matches` or a case pattern: `tagged name [pattern]`,
+    /// `.name`, `*` (§A.6.5, §A.8.4, §12.6).
+    PATTERN,
+    /// `expression matches pattern` (§A.8.1, §12.6).
+    MATCHES_EXPR,
+    /// `expression inside { ... }` (§A.8.1, §11.4.13).
+    INSIDE_EXPR,
+    /// The `[low : high]` of an `inside` list (§11.4.13).
+    VALUE_RANGE,
+    /// `{<< [size] { ... }}` and `{>> [size] { ... }}` (§A.8.1, §11.4.14).
+    STREAM_CONCAT,
+    /// The slice size of a streaming concatenation, an expression or a
+    /// simple type (§A.8.1, §11.4.14).
+    SLICE_SIZE,
+    /// `type'(expression)` (§A.8.1, §6.24).
+    CAST_EXPR,
+    /// `type ( expression )` as a type or a primary (§A.2.2.1, §6.23).
+    TYPE_EXPR,
+    /// `new [size] [(value)]` and `new [(arguments)]` (§A.8.1, §7.7.1, §8.7).
+    NEW_EXPR,
+    /// `tagged member [( expression )]` (§A.8.1, §7.3.3).
+    TAGGED_EXPR,
+    /// `with ( expression )` after a call or `with [ range ]` after an
+    /// expression of a streaming concatenation (§A.8.1, §7.12.2).
+    WITH_CLAUSE,
+    /// `let name ( ports ) = expression ;` (§11.12).
+    LET_DECL,
+    /// `bind scope [ : instance [range] ] target [ ( connections ) ] ;` (§23.11).
+    BIND_DECL,
 }
+
+use crate::Language;
 
 impl SyntaxKind {
     /// Whether a token kind is trivia: kept in the tree and skipped by the
@@ -526,9 +761,16 @@ impl SyntaxKind {
         )
     }
 
-    /// Whether a kind is a keyword of Annex B.
+    /// Whether a kind is a keyword of Annex B: of IEEE 1364-2005 or of
+    /// IEEE 1800.
     pub fn is_keyword(self) -> bool {
-        self >= Self::KW_always && self <= Self::KW_xor
+        self >= Self::KW_always && self <= Self::KW_within
+    }
+
+    /// Whether a kind is a keyword IEEE 1800 reserves (its Annex B) and
+    /// Verilog-2005 does not: an identifier, read as Verilog-2005.
+    pub fn is_systemverilog_keyword(self) -> bool {
+        self >= Self::KW_accept_on && self <= Self::KW_within
     }
 
     /// Whether a kind is a token rather than a node or trivia.
@@ -541,7 +783,7 @@ impl SyntaxKind {
         self >= Self::SOURCE_FILE
     }
 
-    /// The keyword of Annex B an identifier spells, if any.
+    /// The keyword of Annex B of IEEE 1364-2005 an identifier spells, if any.
     pub fn from_keyword(text: &str) -> Option<SyntaxKind> {
         Some(match text {
             "always" => KW_always,
@@ -672,7 +914,151 @@ impl SyntaxKind {
         })
     }
 
-    /// Whether a keyword names a net type (§A.1.4, §7).
+    /// The keyword IEEE 1800 reserves and IEEE 1364-2005 does not, which an
+    /// identifier spells, if any (Annex B of each).
+    pub fn systemverilog_keyword(text: &str) -> Option<SyntaxKind> {
+        Some(match text {
+            "accept_on" => KW_accept_on,
+            "alias" => KW_alias,
+            "always_comb" => KW_always_comb,
+            "always_ff" => KW_always_ff,
+            "always_latch" => KW_always_latch,
+            "assert" => KW_assert,
+            "assume" => KW_assume,
+            "before" => KW_before,
+            "bind" => KW_bind,
+            "bin" => KW_bin,
+            "bins" => KW_bins,
+            "binsof" => KW_binsof,
+            "bit" => KW_bit,
+            "break" => KW_break,
+            "byte" => KW_byte,
+            "chandle" => KW_chandle,
+            "checker" => KW_checker,
+            "class" => KW_class,
+            "clocking" => KW_clocking,
+            "const" => KW_const,
+            "constraint" => KW_constraint,
+            "context" => KW_context,
+            "continue" => KW_continue,
+            "cover" => KW_cover,
+            "covergroup" => KW_covergroup,
+            "coverpoint" => KW_coverpoint,
+            "cross" => KW_cross,
+            "dist" => KW_dist,
+            "do" => KW_do,
+            "endchecker" => KW_endchecker,
+            "endclass" => KW_endclass,
+            "endclocking" => KW_endclocking,
+            "endgroup" => KW_endgroup,
+            "endinterface" => KW_endinterface,
+            "endpackage" => KW_endpackage,
+            "endprogram" => KW_endprogram,
+            "endproperty" => KW_endproperty,
+            "endsequence" => KW_endsequence,
+            "enum" => KW_enum,
+            "eventually" => KW_eventually,
+            "expect" => KW_expect,
+            "export" => KW_export,
+            "extends" => KW_extends,
+            "extern" => KW_extern,
+            "final" => KW_final,
+            "first_match" => KW_first_match,
+            "foreach" => KW_foreach,
+            "forkjoin" => KW_forkjoin,
+            "global" => KW_global,
+            "iff" => KW_iff,
+            "ignore_bins" => KW_ignore_bins,
+            "illegal_bins" => KW_illegal_bins,
+            "implements" => KW_implements,
+            "implies" => KW_implies,
+            "import" => KW_import,
+            "inside" => KW_inside,
+            "int" => KW_int,
+            "interconnect" => KW_interconnect,
+            "interface" => KW_interface,
+            "intersect" => KW_intersect,
+            "join_any" => KW_join_any,
+            "join_none" => KW_join_none,
+            "let" => KW_let,
+            "local" => KW_local,
+            "logic" => KW_logic,
+            "longint" => KW_longint,
+            "matches" => KW_matches,
+            "modport" => KW_modport,
+            "nettype" => KW_nettype,
+            "new" => KW_new,
+            "nexttime" => KW_nexttime,
+            "null" => KW_null,
+            "package" => KW_package,
+            "packed" => KW_packed,
+            "priority" => KW_priority,
+            "program" => KW_program,
+            "property" => KW_property,
+            "protected" => KW_protected,
+            "pure" => KW_pure,
+            "rand" => KW_rand,
+            "randc" => KW_randc,
+            "randcase" => KW_randcase,
+            "randsequence" => KW_randsequence,
+            "ref" => KW_ref,
+            "reject_on" => KW_reject_on,
+            "restrict" => KW_restrict,
+            "return" => KW_return,
+            "s_always" => KW_s_always,
+            "s_eventually" => KW_s_eventually,
+            "s_nexttime" => KW_s_nexttime,
+            "s_until" => KW_s_until,
+            "s_until_with" => KW_s_until_with,
+            "sequence" => KW_sequence,
+            "shortint" => KW_shortint,
+            "shortreal" => KW_shortreal,
+            "soft" => KW_soft,
+            "solve" => KW_solve,
+            "static" => KW_static,
+            "string" => KW_string,
+            "struct" => KW_struct,
+            "super" => KW_super,
+            "sync_accept_on" => KW_sync_accept_on,
+            "sync_reject_on" => KW_sync_reject_on,
+            "tagged" => KW_tagged,
+            "this" => KW_this,
+            "throughout" => KW_throughout,
+            "timeprecision" => KW_timeprecision,
+            "timeunit" => KW_timeunit,
+            "type" => KW_type,
+            "typedef" => KW_typedef,
+            "union" => KW_union,
+            "unique" => KW_unique,
+            "unique0" => KW_unique0,
+            "until" => KW_until,
+            "until_with" => KW_until_with,
+            "untyped" => KW_untyped,
+            "var" => KW_var,
+            "virtual" => KW_virtual,
+            "void" => KW_void,
+            "wait_order" => KW_wait_order,
+            "wildcard" => KW_wildcard,
+            "with" => KW_with,
+            "within" => KW_within,
+            _ => return None,
+        })
+    }
+
+    /// The keyword an identifier spells when the text is read in `language`:
+    /// the keywords of IEEE 1364-2005, and for IEEE 1800 the keywords it
+    /// reserves as well.
+    pub fn from_keyword_in(text: &str, language: Language) -> Option<SyntaxKind> {
+        Self::from_keyword(text).or_else(|| {
+            language
+                .is_systemverilog()
+                .then(|| Self::systemverilog_keyword(text))
+                .flatten()
+        })
+    }
+
+    /// Whether a keyword names a net type (§A.1.4, §7), the `interconnect`
+    /// of IEEE 1800 included.
     pub fn is_net_type(self) -> bool {
         matches!(
             self,
@@ -688,7 +1074,123 @@ impl SyntaxKind {
                 | Self::KW_supply1
                 | Self::KW_trireg
                 | Self::KW_uwire
+                | Self::KW_interconnect
         )
+    }
+
+    /// Whether a keyword names a 2-state or 4-state integer vector type:
+    /// `bit`, `logic` or `reg` (IEEE 1800 §6.3).
+    pub fn is_integer_vector_type(self) -> bool {
+        matches!(self, Self::KW_bit | Self::KW_logic | Self::KW_reg)
+    }
+
+    /// Whether a keyword names an integer atom type: `byte`, `shortint`,
+    /// `int`, `longint`, `integer` or `time` (IEEE 1800 §6.3).
+    pub fn is_integer_atom_type(self) -> bool {
+        matches!(
+            self,
+            Self::KW_byte
+                | Self::KW_shortint
+                | Self::KW_int
+                | Self::KW_longint
+                | Self::KW_integer
+                | Self::KW_time
+        )
+    }
+
+    /// Whether a keyword names a real type: `real`, `shortreal` or
+    /// `realtime` (IEEE 1800 §6.3.2).
+    pub fn is_non_integer_type(self) -> bool {
+        matches!(self, Self::KW_real | Self::KW_shortreal | Self::KW_realtime)
+    }
+
+    /// Whether a keyword is a data type that is one word: an integer or a
+    /// real type, `string` or `chandle` (IEEE 1800 §6.3, §6.16).
+    pub fn is_data_type_keyword(self) -> bool {
+        self.is_integer_vector_type()
+            || self.is_integer_atom_type()
+            || self.is_non_integer_type()
+            || matches!(self, Self::KW_string | Self::KW_chandle)
+    }
+
+    /// Whether a keyword names a lifetime: `automatic` or `static`
+    /// (IEEE 1800 §6.21, §13.4.1).
+    pub fn is_lifetime(self) -> bool {
+        matches!(self, Self::KW_automatic | Self::KW_static)
+    }
+
+    /// Whether a keyword names a port direction, including SystemVerilog's `ref`.
+    pub fn is_port_direction(self) -> bool {
+        matches!(
+            self,
+            Self::KW_input | Self::KW_output | Self::KW_inout | Self::KW_ref
+        )
+    }
+
+    /// Whether a keyword opens a process: `always`, `always_comb`,
+    /// `always_ff` or `always_latch` (IEEE 1800 §9.2.2).
+    pub fn is_always_keyword(self) -> bool {
+        matches!(
+            self,
+            Self::KW_always | Self::KW_always_comb | Self::KW_always_ff | Self::KW_always_latch
+        )
+    }
+
+    /// Whether a keyword opens a case statement: `case`, `casez` or `casex`.
+    pub fn is_case_keyword(self) -> bool {
+        matches!(self, Self::KW_case | Self::KW_casez | Self::KW_casex)
+    }
+
+    /// Whether a keyword opens a block: `begin` or `fork`.
+    pub fn is_block_start(self) -> bool {
+        matches!(self, Self::KW_begin | Self::KW_fork)
+    }
+
+    /// Whether a keyword closes a block: `end`, `join`, `join_any` or
+    /// `join_none` (IEEE 1800 §9.3.2).
+    pub fn is_block_end(self) -> bool {
+        matches!(
+            self,
+            Self::KW_end | Self::KW_join | Self::KW_join_any | Self::KW_join_none
+        )
+    }
+
+    /// Whether a keyword qualifies an `if` or a `case` statement: `unique`,
+    /// `unique0` or `priority` (IEEE 1800 §12.4.2).
+    pub fn is_uniqueness_qualifier(self) -> bool {
+        matches!(self, Self::KW_unique | Self::KW_unique0 | Self::KW_priority)
+    }
+
+    /// Whether a keyword opens a description of IEEE 1800 that the parser
+    /// does not read yet: the verification half of the language.
+    pub fn is_unsupported_description(self) -> bool {
+        matches!(
+            self,
+            Self::KW_program
+                | Self::KW_class
+                | Self::KW_checker
+                | Self::KW_clocking
+                | Self::KW_property
+                | Self::KW_sequence
+                | Self::KW_covergroup
+        )
+    }
+
+    /// Whether a keyword opens a construct of the verification half of IEEE
+    /// 1800, in a body or in an expression, that the parser does not read
+    /// yet.
+    pub fn is_unsupported_item(self) -> bool {
+        self.is_unsupported_description()
+            || matches!(
+                self,
+                Self::KW_extern
+                    | Self::KW_pure
+                    | Self::KW_virtual
+                    | Self::KW_constraint
+                    | Self::KW_coverpoint
+                    | Self::KW_cover
+                    | Self::KW_bins
+            )
     }
 
     /// Whether a keyword names a gate type (§7.1) or a switch type (§7.1.5).
@@ -744,6 +1246,11 @@ impl SyntaxKind {
             Self::REAL_NUMBER => "a real number",
             Self::BASE => "a number base",
             Self::UNBASED => "an unbased literal",
+            Self::APOSTROPHE => "`'`",
+            Self::COLON2 => "`::`",
+            Self::PLUS2 => "`++`",
+            Self::DASH2 => "`--`",
+            Self::TIME_UNIT => "a time unit",
             Self::PLUS_EQ => "`+=`",
             Self::DASH_EQ => "`-=`",
             Self::STAR_EQ => "`*=`",
@@ -806,6 +1313,7 @@ impl SyntaxKind {
             Self::PLUS_COLON => "`+:`",
             Self::DASH_COLON => "`-:`",
             Self::ARROW => "`->`",
+            Self::EQUIV => "`<->`",
             Self::TILDE_AMP => "`~&`",
             Self::TILDE_PIPE => "`~|`",
             Self::TILDE_CARET | Self::CARET_TILDE => "`~^`",
@@ -881,6 +1389,8 @@ const KEYWORD_TEXTS: &[(&str, SyntaxKind)] = &[
     ("include", SyntaxKind::KW_include),
     ("initial", SyntaxKind::KW_initial),
     ("inout", SyntaxKind::KW_inout),
+    ("input", SyntaxKind::KW_input),
+    ("instance", SyntaxKind::KW_instance),
     ("integer", SyntaxKind::KW_integer),
     ("join", SyntaxKind::KW_join),
     ("large", SyntaxKind::KW_large),
@@ -956,4 +1466,127 @@ const KEYWORD_TEXTS: &[(&str, SyntaxKind)] = &[
     ("wor", SyntaxKind::KW_wor),
     ("xnor", SyntaxKind::KW_xnor),
     ("xor", SyntaxKind::KW_xor),
+    ("accept_on", SyntaxKind::KW_accept_on),
+    ("alias", SyntaxKind::KW_alias),
+    ("always_comb", SyntaxKind::KW_always_comb),
+    ("always_ff", SyntaxKind::KW_always_ff),
+    ("always_latch", SyntaxKind::KW_always_latch),
+    ("assert", SyntaxKind::KW_assert),
+    ("assume", SyntaxKind::KW_assume),
+    ("before", SyntaxKind::KW_before),
+    ("bind", SyntaxKind::KW_bind),
+    ("bin", SyntaxKind::KW_bin),
+    ("bins", SyntaxKind::KW_bins),
+    ("binsof", SyntaxKind::KW_binsof),
+    ("bit", SyntaxKind::KW_bit),
+    ("break", SyntaxKind::KW_break),
+    ("byte", SyntaxKind::KW_byte),
+    ("chandle", SyntaxKind::KW_chandle),
+    ("checker", SyntaxKind::KW_checker),
+    ("class", SyntaxKind::KW_class),
+    ("clocking", SyntaxKind::KW_clocking),
+    ("const", SyntaxKind::KW_const),
+    ("constraint", SyntaxKind::KW_constraint),
+    ("context", SyntaxKind::KW_context),
+    ("continue", SyntaxKind::KW_continue),
+    ("cover", SyntaxKind::KW_cover),
+    ("covergroup", SyntaxKind::KW_covergroup),
+    ("coverpoint", SyntaxKind::KW_coverpoint),
+    ("cross", SyntaxKind::KW_cross),
+    ("dist", SyntaxKind::KW_dist),
+    ("do", SyntaxKind::KW_do),
+    ("endchecker", SyntaxKind::KW_endchecker),
+    ("endclass", SyntaxKind::KW_endclass),
+    ("endclocking", SyntaxKind::KW_endclocking),
+    ("endgroup", SyntaxKind::KW_endgroup),
+    ("endinterface", SyntaxKind::KW_endinterface),
+    ("endpackage", SyntaxKind::KW_endpackage),
+    ("endprogram", SyntaxKind::KW_endprogram),
+    ("endproperty", SyntaxKind::KW_endproperty),
+    ("endsequence", SyntaxKind::KW_endsequence),
+    ("enum", SyntaxKind::KW_enum),
+    ("eventually", SyntaxKind::KW_eventually),
+    ("expect", SyntaxKind::KW_expect),
+    ("export", SyntaxKind::KW_export),
+    ("extends", SyntaxKind::KW_extends),
+    ("extern", SyntaxKind::KW_extern),
+    ("final", SyntaxKind::KW_final),
+    ("first_match", SyntaxKind::KW_first_match),
+    ("foreach", SyntaxKind::KW_foreach),
+    ("forkjoin", SyntaxKind::KW_forkjoin),
+    ("global", SyntaxKind::KW_global),
+    ("iff", SyntaxKind::KW_iff),
+    ("ignore_bins", SyntaxKind::KW_ignore_bins),
+    ("illegal_bins", SyntaxKind::KW_illegal_bins),
+    ("implements", SyntaxKind::KW_implements),
+    ("implies", SyntaxKind::KW_implies),
+    ("import", SyntaxKind::KW_import),
+    ("inside", SyntaxKind::KW_inside),
+    ("int", SyntaxKind::KW_int),
+    ("interconnect", SyntaxKind::KW_interconnect),
+    ("interface", SyntaxKind::KW_interface),
+    ("intersect", SyntaxKind::KW_intersect),
+    ("join_any", SyntaxKind::KW_join_any),
+    ("join_none", SyntaxKind::KW_join_none),
+    ("let", SyntaxKind::KW_let),
+    ("local", SyntaxKind::KW_local),
+    ("logic", SyntaxKind::KW_logic),
+    ("longint", SyntaxKind::KW_longint),
+    ("matches", SyntaxKind::KW_matches),
+    ("modport", SyntaxKind::KW_modport),
+    ("nettype", SyntaxKind::KW_nettype),
+    ("new", SyntaxKind::KW_new),
+    ("nexttime", SyntaxKind::KW_nexttime),
+    ("null", SyntaxKind::KW_null),
+    ("package", SyntaxKind::KW_package),
+    ("packed", SyntaxKind::KW_packed),
+    ("priority", SyntaxKind::KW_priority),
+    ("program", SyntaxKind::KW_program),
+    ("property", SyntaxKind::KW_property),
+    ("protected", SyntaxKind::KW_protected),
+    ("pure", SyntaxKind::KW_pure),
+    ("rand", SyntaxKind::KW_rand),
+    ("randc", SyntaxKind::KW_randc),
+    ("randcase", SyntaxKind::KW_randcase),
+    ("randsequence", SyntaxKind::KW_randsequence),
+    ("ref", SyntaxKind::KW_ref),
+    ("reject_on", SyntaxKind::KW_reject_on),
+    ("restrict", SyntaxKind::KW_restrict),
+    ("return", SyntaxKind::KW_return),
+    ("s_always", SyntaxKind::KW_s_always),
+    ("s_eventually", SyntaxKind::KW_s_eventually),
+    ("s_nexttime", SyntaxKind::KW_s_nexttime),
+    ("s_until", SyntaxKind::KW_s_until),
+    ("s_until_with", SyntaxKind::KW_s_until_with),
+    ("sequence", SyntaxKind::KW_sequence),
+    ("shortint", SyntaxKind::KW_shortint),
+    ("shortreal", SyntaxKind::KW_shortreal),
+    ("soft", SyntaxKind::KW_soft),
+    ("solve", SyntaxKind::KW_solve),
+    ("static", SyntaxKind::KW_static),
+    ("string", SyntaxKind::KW_string),
+    ("struct", SyntaxKind::KW_struct),
+    ("super", SyntaxKind::KW_super),
+    ("sync_accept_on", SyntaxKind::KW_sync_accept_on),
+    ("sync_reject_on", SyntaxKind::KW_sync_reject_on),
+    ("tagged", SyntaxKind::KW_tagged),
+    ("this", SyntaxKind::KW_this),
+    ("throughout", SyntaxKind::KW_throughout),
+    ("timeprecision", SyntaxKind::KW_timeprecision),
+    ("timeunit", SyntaxKind::KW_timeunit),
+    ("type", SyntaxKind::KW_type),
+    ("typedef", SyntaxKind::KW_typedef),
+    ("union", SyntaxKind::KW_union),
+    ("unique", SyntaxKind::KW_unique),
+    ("unique0", SyntaxKind::KW_unique0),
+    ("until", SyntaxKind::KW_until),
+    ("until_with", SyntaxKind::KW_until_with),
+    ("untyped", SyntaxKind::KW_untyped),
+    ("var", SyntaxKind::KW_var),
+    ("virtual", SyntaxKind::KW_virtual),
+    ("void", SyntaxKind::KW_void),
+    ("wait_order", SyntaxKind::KW_wait_order),
+    ("wildcard", SyntaxKind::KW_wildcard),
+    ("with", SyntaxKind::KW_with),
+    ("within", SyntaxKind::KW_within),
 ];

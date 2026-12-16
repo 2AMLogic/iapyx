@@ -82,7 +82,7 @@ jobs:
           tools/conformance/conformance fetch
 
       - name: Run the syntax parser's conformance test against the pinned suite
-        run: cargo test -p iapyx-syntax --test conformance -- --nocapture
+        run: cargo test -p iapyx-syntax --test conformance -- --nocapture --test-threads=1
         env:
           IAPYX_REQUIRE_ORACLES: "1"
 
