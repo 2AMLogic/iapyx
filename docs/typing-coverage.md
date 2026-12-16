@@ -210,8 +210,8 @@ called with `D` the same: an array takes the values in order from the left
 bound, whichever bounds it declares, as a matching type takes an assignment
 (IEEE 1800-2017 §6.22.1, §11.8.2). This crate reads it the same way
 (`tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`).
-Verilator 5.050 instead gave `a[0]` the value of `D[0]`, so the differential
-test passes an array to a port of its own bounds.
+That copy is not in the differential test, which passes an array to a port
+of its own bounds and compares the element read alone.
 
 ### What Icarus Verilog 13.0 does not read
 
