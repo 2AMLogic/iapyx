@@ -1230,9 +1230,11 @@ impl ParamAssign {
         name_of(&self.0)
     }
 
-    /// The value assigned.
+    /// The default expression or data type, when supplied.
     pub fn value(&self) -> Option<SyntaxNode> {
-        exprs(&self.0).next()
+        exprs(&self.0)
+            .next()
+            .or_else(|| self.0.child_node(DATA_TYPE))
     }
 }
 
@@ -2114,6 +2116,11 @@ impl ParenExpr {
     /// The expression inside the parentheses.
     pub fn inner(&self) -> Option<SyntaxNode> {
         self.0.children().next()
+    }
+
+    /// The match items following a parenthesized sequence.
+    pub fn sequence_match_items(&self) -> impl Iterator<Item = SequenceMatchItem> + use<> {
+        sequence_match_items(&self.0)
     }
 }
 
@@ -4329,15 +4336,56 @@ impl SequenceRepeat {
     }
 }
 
+/// An action taken when a sequence matches (§16.9).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum SequenceMatchItem {
+    Assignment(BlockingAssign),
+    Call(Call),
+    Prefix(UnaryExpr),
+    Postfix(PostfixExpr),
+}
+
+impl SequenceMatchItem {
+    /// The syntax of the assignment, call or increment/decrement.
+    pub fn syntax(&self) -> &SyntaxNode {
+        match self {
+            Self::Assignment(node) => node.syntax(),
+            Self::Call(node) => node.syntax(),
+            Self::Prefix(node) => node.syntax(),
+            Self::Postfix(node) => node.syntax(),
+        }
+    }
+}
+
+fn sequence_match_items(node: &SyntaxNode) -> impl Iterator<Item = SequenceMatchItem> + use<> {
+    node.children().skip(1).filter_map(|child| {
+        Some(match child.kind() {
+            BLOCKING_ASSIGN => SequenceMatchItem::Assignment(BlockingAssign::from_syntax(child)),
+            CALL => SequenceMatchItem::Call(Call::from_syntax(child)),
+            UNARY_EXPR => SequenceMatchItem::Prefix(UnaryExpr::from_syntax(child)),
+            POSTFIX_EXPR => SequenceMatchItem::Postfix(PostfixExpr::from_syntax(child)),
+            _ => return None,
+        })
+    })
+}
+
 impl FirstMatchExpr {
     /// The sequence whose first match is taken.
     pub fn sequence(&self) -> Option<Expr> {
         first_expr(&self.0)
     }
 
-    /// The `name = expression` match items of the `first_match`.
+    /// The targets of assignments in the match items.
     pub fn match_items(&self) -> impl Iterator<Item = Lvalue> + use<> {
-        self.0.child_nodes(LVALUE).map(Lvalue::from_syntax)
+        self.sequence_match_items().filter_map(|item| match item {
+            SequenceMatchItem::Assignment(assignment) => assignment.lvalue(),
+            _ => None,
+        })
+    }
+
+    /// All match items following the sequence.
+    pub fn sequence_match_items(&self) -> impl Iterator<Item = SequenceMatchItem> + use<> {
+        sequence_match_items(&self.0)
     }
 }
 
@@ -4348,20 +4396,29 @@ fn operands(node: &SyntaxNode) -> Vec<Expr> {
 }
 
 impl PropertyExpr {
-    /// The operator: the keyword or the first token of it, `|`, `#` or
-    /// `iff`.
+    /// The operator's spelling, including compound implications such as `|=>`.
     pub fn operator(&self) -> Option<&str> {
-        self.0
+        let mut tokens = self
+            .0
             .children_with_tokens()
-            .filter(|element| !element.is_trivia())
-            .find_map(|element| match element {
-                SyntaxElement::Token(token)
-                    if token.kind().is_keyword() || matches!(token.kind(), PIPE | HASH) =>
-                {
-                    Some(self.0.text_at(token.text_range()))
-                }
+            .filter_map(SyntaxElement::into_token)
+            .filter(|token| !token.is_trivia());
+        let first = tokens.next()?;
+        match first.kind() {
+            PIPE => match tokens.next()?.kind() {
+                ARROW => Some("|->"),
+                EQ_GT => Some("|=>"),
                 _ => None,
-            })
+            },
+            PIPE_EQ if tokens.next()?.kind() == GT => Some("|=>"),
+            HASH => match tokens.next()?.kind() {
+                DASH => Some("#-#"),
+                EQ => Some("#=#"),
+                _ => None,
+            },
+            kind if kind.is_keyword() => Some(self.0.text_at(first.text_range())),
+            _ => None,
+        }
     }
 
     /// Whether the operator is a prefix one, `not`, `always` or an abort.
@@ -4369,7 +4426,16 @@ impl PropertyExpr {
         self.operator().is_some_and(|operator| {
             !matches!(
                 operator,
-                "|" | "#" | "iff" | "implies" | "until" | "s_until" | "until_with" | "s_until_with"
+                "|->"
+                    | "|=>"
+                    | "#-#"
+                    | "#=#"
+                    | "iff"
+                    | "implies"
+                    | "until"
+                    | "s_until"
+                    | "until_with"
+                    | "s_until_with"
             )
         })
     }
@@ -4416,9 +4482,14 @@ impl SequenceExpr {
         CycleDelay::cast(self.0.child_node(CYCLE_DELAY)?)
     }
 
-    /// The operand or the operands of the operator.
+    /// The operands of the sequence operator. Use [`Self::cycle_delay`]
+    /// to read its delay.
     pub fn operands(&self) -> Vec<Expr> {
-        operands(&self.0)
+        self.0
+            .children()
+            .filter(|node| node.kind() != CYCLE_DELAY)
+            .filter_map(expr_of)
+            .collect()
     }
 }
 

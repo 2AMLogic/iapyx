@@ -77,7 +77,6 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
         depth: 0,
         nest: 0,
         prop: false,
-        type_param: false,
         production: 0,
     };
     parser.source_text();
@@ -119,9 +118,6 @@ struct Parser<'s> {
     /// the operators of IEEE 1800 §16 apply and a `[` after an operand may
     /// open a repetition.
     prop: bool,
-    /// Whether the last parameter assignment read was a `type` parameter's,
-    /// so the one that follows after a comma takes a data type as well.
-    type_param: bool,
     /// How many `randsequence` bodies are being read, where a statement
     /// may be a production of IEEE 1800 §18.17.
     production: usize,
@@ -736,9 +732,10 @@ impl<'s> Parser<'s> {
         let mark = self.start(PARAM_DECL);
         self.expect(HASH);
         self.expect(LPAREN);
+        let mut type_param = false;
         while !self.at_any(&[RPAREN, EOF]) {
             let before = self.raw();
-            self.param_decl_or_assign();
+            self.param_decl_or_assign(&mut type_param);
             if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
@@ -749,25 +746,35 @@ impl<'s> Parser<'s> {
 
     /// One element of a module header's parameter list: `parameter A = 1`,
     /// or `B = 2` continuing the previous keyword.
-    fn param_decl_or_assign(&mut self) {
+    fn param_decl_or_assign(&mut self, type_param: &mut bool) {
         let mark = self.start(PARAM_DECL);
         self.attributes();
-        if !self.at_any(&[IDENT, ESCAPED_IDENT]) {
-            // A name alone continues the list before it; anything else
-            // opens a declaration of its own.
-            self.type_param = false;
-        }
-        if self.eat(KW_parameter) || self.is_sv() && (self.eat(KW_localparam) || self.at(KW_type)) {
-            self.param_type_and_assigns();
-        } else if self.is_sv() && self.sv_at_data_type() {
-            // `#(int N = 4)`: a parameter port led by its data type, with
-            // or without a `parameter` before an earlier element (§A.1.3).
-            self.sv_param_type_and_assigns();
-        } else if self.is_sv() && self.type_param && self.at_any(&[IDENT, ESCAPED_IDENT]) {
-            // `#(type A = int, B = p::t)`: B continues the type list.
-            self.type_assign();
+        if self.is_sv() {
+            let new_declaration = self.eat(KW_parameter) || self.eat(KW_localparam);
+            if new_declaration
+                || self.at_any(&[
+                    KW_type,
+                    KW_signed,
+                    KW_unsigned,
+                    LBRACKET,
+                    IDENT,
+                    ESCAPED_IDENT,
+                ])
+                || self.sv_at_data_type()
+            {
+                *type_param = self.sv_param_type_assign(*type_param && !new_declaration, true);
+            } else {
+                self.error("expected a parameter name or `parameter`");
+                self.recover_until_comma_or_close();
+            }
+        } else if self.eat(KW_parameter) {
+            self.opt_type();
+            self.opt_type_name();
+            self.opt_signing();
+            self.opt_dimension();
+            self.param_assign(true);
         } else if self.at_any(&[IDENT, ESCAPED_IDENT]) {
-            self.param_assign();
+            self.param_assign(true);
         } else {
             self.error("expected a parameter name or `parameter`");
             self.recover_until_comma_or_close();
@@ -775,23 +782,9 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `parameter [signed] [range] | parameter_type`, then the assignment
-    /// (§12.2.1); in IEEE 1800 a data type or `type` (§A.2.1.2, §6.20).
-    fn param_type_and_assigns(&mut self) {
-        if self.is_sv() {
-            self.sv_param_type_and_assigns();
-            return;
-        }
-        self.opt_type();
-        self.opt_type_name();
-        self.opt_signing();
-        self.opt_dimension();
-        self.param_assign();
-    }
-
     /// `name = expression`, with the `{ unpacked_dimension }` IEEE 1800
     /// allows after the name.
-    fn param_assign(&mut self) {
+    fn param_assign(&mut self, in_header: bool) {
         let mark = self.start(PARAM_ASSIGN);
         self.name();
         if self.is_sv() {
@@ -801,13 +794,12 @@ impl<'s> Parser<'s> {
             // A parameter of a header's list may have no default value,
             // `#(int N, int P)` of a class (§A.1.2); elsewhere the value is
             // required.
-            if !self.is_sv() || !self.at_any(&[COMMA, RPAREN]) {
+            if !self.is_sv() || !in_header || !self.at_any(&[COMMA, RPAREN]) {
                 self.expect(EQ);
                 self.expr();
             }
         } else if self.is_sv() && self.at_type_value() {
-            // The value of a type parameter may be a data type that is one
-            // keyword, `localparam type T2 = int` (§A.2.1.2, §6.20).
+            // The suite also uses a standalone built-in type as a value.
             let data_type = self.start(DATA_TYPE);
             self.sv_data_type();
             self.complete(data_type);
@@ -1253,10 +1245,8 @@ impl<'s> Parser<'s> {
     fn param_decl(&mut self) {
         let mark = self.start(PARAM_DECL);
         self.bump();
-        self.type_param = false;
         if self.is_sv() {
-            self.sv_param_type_and_assigns();
-            self.sv_param_assigns_rest();
+            self.sv_param_assigns();
         } else {
             self.opt_type();
             self.opt_type_name();
@@ -1272,7 +1262,7 @@ impl<'s> Parser<'s> {
     fn param_assigns(&mut self) {
         loop {
             let before = self.raw();
-            self.param_assign();
+            self.param_assign(false);
             if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
@@ -3288,13 +3278,7 @@ impl<'s> Parser<'s> {
                 let inner = self.events.len();
                 self.expr();
                 if self.prop && self.at(COMMA) {
-                    // `( sequence, name = expression )`: a sequence with
-                    // its match items (§A.2.10 `sequence_match_item`).
-                    while self.eat(COMMA) {
-                        self.lvalue();
-                        self.expect(EQ);
-                        self.expr();
-                    }
+                    self.sequence_match_items();
                 } else if self.at(COLON) {
                     self.open_before(inner, MIN_TYP_MAX);
                     self.bump();

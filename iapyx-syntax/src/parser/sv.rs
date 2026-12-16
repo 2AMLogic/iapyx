@@ -775,49 +775,41 @@ impl<'s> Parser<'s> {
         self.sv_data_type_or_implicit();
     }
 
-    /// The type after `parameter` or `localparam`, then one assignment
-    /// (§A.2.1.1, §6.20): a `type` parameter's value is a data type.
-    pub(super) fn sv_param_type_and_assigns(&mut self) {
-        self.sv_param_type_assign();
-    }
-
-    /// The assignments after the first of a parameter declaration, each
-    /// opening its own `type` or data type, as IEEE 1800 allows (§A.2.1.1).
-    pub(super) fn sv_param_assigns_rest(&mut self) {
+    /// The assignments of a body parameter declaration (§A.2.1.1).
+    pub(super) fn sv_param_assigns(&mut self) {
+        let mut type_param = self.sv_param_type_assign(false, false);
         while self.eat(COMMA) && !self.at_any(&[SEMI, EOF, RPAREN]) {
-            self.sv_param_type_assign();
+            type_param = self.sv_param_type_assign(type_param, false);
         }
     }
 
-    fn sv_param_type_assign(&mut self) {
-        if self.at(KW_type) && !matches!(self.nth(1), APOSTROPHE | COLON2) {
-            self.bump();
-            self.type_assign();
-            return;
+    /// A parameter assignment with its optional type. The result tells the
+    /// list whether a bare name after the comma continues a type declaration.
+    pub(super) fn sv_param_type_assign(&mut self, type_param: bool, in_header: bool) -> bool {
+        let explicit_type =
+            self.at(KW_type) && !matches!(self.nth(1), LPAREN | APOSTROPHE | COLON2);
+        let continued_type =
+            type_param && self.at_any(&[IDENT, ESCAPED_IDENT]) && !self.sv_at_type_name();
+        if explicit_type || continued_type {
+            if explicit_type {
+                self.bump();
+            }
+            let mark = self.start(PARAM_ASSIGN);
+            self.name();
+            self.unpacked_dimensions();
+            if !in_header || !self.at_any(&[COMMA, RPAREN]) {
+                self.expect(EQ);
+                let data_type = self.start(DATA_TYPE);
+                self.sv_data_type();
+                self.complete(data_type);
+            }
+            self.complete(mark);
+            true
+        } else {
+            self.sv_data_type_or_implicit();
+            self.param_assign(in_header);
+            false
         }
-        if self.type_param && self.at_any(&[IDENT, ESCAPED_IDENT]) {
-            // The next assignment of a `type` parameter's list is a type
-            // assignment too (§A.2.1.1 `list_of_type_assignments`).
-            self.type_assign();
-            return;
-        }
-        self.type_param = false;
-        self.sv_data_type_or_implicit();
-        self.param_assign();
-    }
-
-    /// `name { dimension } = data_type`: one assignment of a `type`
-    /// parameter, whose value is a data type (§6.20).
-    pub(super) fn type_assign(&mut self) {
-        self.type_param = true;
-        let mark = self.start(PARAM_ASSIGN);
-        self.name();
-        self.unpacked_dimensions();
-        self.expect(EQ);
-        let data_type = self.start(DATA_TYPE);
-        self.sv_data_type();
-        self.complete(data_type);
-        self.complete(mark);
     }
 
     /// `nettype data_type name [dimension] [with [function|task] [data_type]

@@ -11,9 +11,9 @@
 //! A property or sequence expression is read by layers over the boolean
 //! expression: the sequence operators (`##`, `throughout`, `within`,
 //! `intersect`, `and`, `or`) bind tighter than the property operators
-//! (`|->`, `|=>`, the `until` family, `implies`, `iff`), and the prefix
-//! operators (`not`, `always`, `nexttime` and the rest) apply to the
-//! property that follows them (§16.12). While one is being read the parser
+//! (`|->`, `|=>`, the `until` family, `implies`, `iff`). Prefix operators
+//! may open a property operand. In particular, `not` binds tighter than
+//! `and` and `or` (§16.12). While one is being read the parser
 //! is in its *property context*: a parenthesised expression inside it is
 //! read as a property expression again, and a `[` after an operand may open
 //! a repetition rather than a select.
@@ -23,7 +23,7 @@ use alloc::format;
 use crate::green::Event;
 use crate::syntax_kind::SyntaxKind::{self, *};
 
-use super::{ExprContext, Parser};
+use super::{is_compound_assignment, ExprContext, Parser};
 
 impl<'s> Parser<'s> {
     // ---- program blocks ------------------------------------------------------
@@ -913,16 +913,10 @@ impl<'s> Parser<'s> {
         self.property_iff();
     }
 
-    /// `property_expr iff property_expr`, to the right, and the prefix
-    /// operators over it.
+    /// `property_expr iff property_expr`, to the right.
     fn property_iff(&mut self) {
         if !self.enter() {
             self.error("expression nested too deeply");
-            return;
-        }
-        if self.at_property_prefix() {
-            self.property_prefix();
-            self.leave();
             return;
         }
         self.flush_trivia();
@@ -1035,13 +1029,18 @@ impl<'s> Parser<'s> {
             KW_sync_accept_on,
             KW_sync_reject_on,
         ]);
+        let not = self.at(KW_not);
         self.bump();
         if abort && self.at_paren_expr() {
             self.paren_expr_node();
         } else if self.at(LBRACKET) {
             self.select();
         }
-        self.property_iff();
+        if not {
+            self.and_or_operand();
+        } else {
+            self.property_iff();
+        }
         self.events.push(Event::Finish);
     }
 
@@ -1072,20 +1071,14 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// An operand of `and`/`or`: `not` binds tighter than both (§16.12), so
-    /// `a and not b` reads `not b` as the right operand.
+    /// An operand of `and` or `or`, including a property prefix.
     fn and_or_operand(&mut self) {
         if !self.enter() {
             self.error("expression nested too deeply");
             return;
         }
-        if self.at(KW_not) {
-            self.flush_trivia();
-            let start = self.events.len();
-            self.open_before(start, PROPERTY_EXPR);
-            self.bump();
-            self.and_or_operand();
-            self.events.push(Event::Finish);
+        if self.at_property_prefix() {
+            self.property_prefix();
         } else {
             self.sequence_within();
         }
@@ -1235,20 +1228,46 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `first_match ( sequence_expr [ ( name = expression ) ] )` (§16.9).
+    /// `first_match ( sequence_expr { , sequence_match_item } )` (§16.9).
     fn first_match_expr(&mut self) {
         let mark = self.start(FIRST_MATCH_EXPR);
         self.bump();
         self.expect(LPAREN);
         self.sequence_expr();
-        // The match items follow a comma: `first_match (a ##1 b, x = y)`.
-        while self.eat(COMMA) {
-            self.lvalue();
-            self.expect(EQ);
-            self.expr();
-        }
+        self.sequence_match_items();
         self.expect(RPAREN);
         self.complete(mark);
+    }
+
+    /// The assignments, increments and subroutine calls that follow a
+    /// sequence in parentheses (§A.2.10).
+    pub(super) fn sequence_match_items(&mut self) {
+        let saved = self.prop;
+        self.prop = false;
+        while self.eat(COMMA) {
+            self.flush_trivia();
+            let start = self.events.len();
+            let increment = self.at_any(&[PLUS2, DASH2]);
+            self.operand();
+            if self.at(EQ) || is_compound_assignment(self.kind()) {
+                self.wrap_range(start, self.events.len(), LVALUE);
+                self.open_before(start, BLOCKING_ASSIGN);
+                self.bump();
+                self.expr();
+                self.complete(start);
+            } else {
+                match self.events.get(start) {
+                    Some(Event::Start(PATH_EXPR)) => {
+                        // A task or function call can omit its argument list.
+                        self.wrap_range(start, self.events.len(), CALL);
+                    }
+                    Some(Event::Start(CALL | POSTFIX_EXPR)) => {}
+                    Some(Event::Start(UNARY_EXPR)) if increment => {}
+                    _ => self.error("expected a sequence match item"),
+                }
+            }
+        }
+        self.prop = saved;
     }
 
     /// `if ( expression ) expr [else expr]` in a property or a sequence
@@ -1411,7 +1430,8 @@ impl<'s> Parser<'s> {
     pub(super) fn clocking_decl(&mut self) {
         let mark = self.start(CLOCKING_DECL);
         self.attributes();
-        if !self.eat(KW_default) {
+        let default = self.eat(KW_default);
+        if !default {
             self.eat(KW_global);
         }
         self.expect(KW_clocking);
@@ -1419,14 +1439,14 @@ impl<'s> Parser<'s> {
         if named {
             self.name();
         }
-        if !self.at(AT) && !self.at(LBRACE) && !self.at(SEMI) {
-            // `default clocking cb ;` names the block that is the default.
-            self.expect(SEMI);
+        if default && named && self.eat(SEMI) {
             self.complete(mark);
             return;
         }
         if self.at(AT) {
             self.event_control();
+        } else if !self.at(LBRACE) {
+            self.error("expected a clocking event");
         }
         let braced = self.at(LBRACE);
         if braced {
@@ -1434,9 +1454,6 @@ impl<'s> Parser<'s> {
         } else {
             self.expect(SEMI);
         }
-        // The items of a block without braces end at its `endclocking`,
-        // which follows the `;` of the last one; a declaration that has
-        // none is closed by that `;` alone.
         while !self.at_any(&[RBRACE, KW_endclocking, EOF]) && self.at_clocking_item() {
             let before = self.pos;
             self.reset_suppress();
@@ -1450,8 +1467,7 @@ impl<'s> Parser<'s> {
         if braced {
             self.expect(RBRACE);
         }
-        if self.at(KW_endclocking) || braced {
-            self.expect(KW_endclocking);
+        if self.expect(KW_endclocking) {
             self.end_label();
         }
         self.complete(mark);

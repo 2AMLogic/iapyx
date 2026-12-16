@@ -66,17 +66,22 @@ the rest of the file is parsed and one file reports one such diagnostic
 per construct.
 
 A property or a sequence expression is read in layers over the boolean
-expression. From the tightest: `not` as an operand, then the sequence
-operators `##`, `throughout`, `within` and `intersect`, then `and`, then
-`or` (`a or b and c` is `a or (b and c)`), and all of them bind tighter
-than the property operators: the implications `|->` and `|=>` group to
-the right over the `until` family, and `implies` and `iff` bind loosest of
-all (§16.12). A prefix operator, `not`, `always`, `nexttime` or an abort
-form, applies to the whole property that follows it when it opens an
-expression, and to the one operand after it when it follows `and`, `or`,
-`implies` or `until`. A repetition, `a[*2]` or `a[+]`, is one
-`SEQUENCE_EXPR` with its operand, and `SequenceExpr::repetition` reads it;
-a delay between two operands makes `SequenceExpr::operator` answer `##`.
+expression. Sequence delays and the `throughout`, `within` and
+`intersect` operators bind inside `not`. The `not` operator binds tighter
+than `and`, which binds tighter than `or`. For example, `not a and b`
+groups as `(not a) and b`, and `a or b and c` groups as `a or (b and c)`.
+Implications such as `|->` and `|=>` take a property as their consequent.
+The parser also accepts property prefixes in binary operands, including
+`a and always b` and `a until not b` (§16.12).
+
+`PropertyExpr::operator` gives the complete operator spelling. A repetition
+such as `a[*2]` or `a[+]` forms a `SEQUENCE_EXPR` with its operand, with the
+repetition available through `SequenceExpr::repetition`. For `a ##1 b`,
+`SequenceExpr::operator` gives `##`, `operands` gives `a` and `b`, and
+`cycle_delay` gives `##1`. Both a parenthesized sequence and `first_match` can
+have assignments, increments or decrements, and subroutine calls as match
+items. Their typed views expose these through `sequence_match_items`.
+
 While one is being read the parser is in its property context: a
 parenthesised expression inside it is read as a property again, and a `[`
 after an operand may open a repetition, `[*3]`, rather than a select.
@@ -329,10 +334,13 @@ the file still parses.
   each as one property operator. The nonblocking event trigger `->>` is
   likewise `->` then `>` (§15.5.1), and `#1step`, the input skew of a
   clocking block, is the number `1` and an identifier (§14.4).
-- A parameter of a header's list may have no default value, `#(int N,
-  int P)` of a class, where a `parameter` in a body may not. The value of
-  a type parameter may be a data type that is one keyword,
-  `localparam type T2 = int`, or a class type with its values.
+- Value and type parameters in module and class headers may omit their
+  defaults, as in `#(int N, type T)`. Body declarations require defaults.
+  A comma can continue a list of type parameters, as in `#(type T = int,
+  U = T)`, or introduce a value parameter with its own data type, as in
+  `#(type T = int, T N = 4)`.
+- `default clocking cb;` is a reference to a clocking block and ends at
+  the semicolon. A clocking block ends at `endclocking` (§14).
 - The header of a `for` may declare several variables, each with its own
   type: `for (int i = 0, bit c = 1; ...)` (§A.6.8).
 - A covergroup is closed by `endgroup` with no block: its items stand

@@ -2735,7 +2735,7 @@ fn assertions_properties_and_sequences() {
         Some(ExprKind::Property(property_expr)) => property_expr,
         _ => panic!("not a property expression"),
     };
-    assert_eq!(implication.operator(), Some("|"));
+    assert_eq!(implication.operator(), Some("|->"));
     assert_eq!(implication.operands().len(), 2);
     let Item::Sequence(sequence) = &items[6] else {
         panic!("{:?}", items[6].kind());
@@ -3897,5 +3897,219 @@ fn a_clocking_block_holds_assertion_item_declarations() {
                 .any(|item| item.children().any(|child| child.kind() == kind)),
             "{kind:?} is a clocking item"
         );
+    }
+}
+
+#[test]
+fn parameter_kind_is_local_to_each_header_list() {
+    let parsed = ok(concat!(
+        "typedef int t;\n",
+        "module first #(parameter type T = int)(); endmodule\n",
+        "module second #(N = 4)(); endmodule\n",
+        "module mixed #(type T = int, U = t, t N = 4)(); endmodule\n",
+        "module generic #(type T, U)(); T a; U b; endmodule\n",
+        "class C #(type T); T item; endclass\n",
+    ));
+    let headers: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::ModuleDecl::cast)
+        .map(|module| module.header().unwrap().params().unwrap())
+        .collect();
+    let second = headers[1].assignments().next().unwrap();
+    assert_eq!(second.name(), Some("N"));
+    assert_eq!(second.value().unwrap().text(), "4");
+    let mixed: Vec<_> = headers[2].assignments().collect();
+    assert_eq!(mixed.len(), 3);
+    assert_eq!(mixed[1].name(), Some("U"));
+    assert_eq!(mixed[1].value().unwrap().text(), "t");
+    assert_eq!(mixed[2].name(), Some("N"));
+    assert_eq!(mixed[2].value().unwrap().text(), "4");
+
+    assert!(headers[3].is_type());
+    let class = ast::ClassDecl::cast(node(&parsed, CLASS_DECL)).unwrap();
+    let class_params = class.parameters().unwrap();
+    assert!(class_params.is_type());
+    for (parameters, names) in [(&headers[3], &["T", "U"][..]), (&class_params, &["T"][..])] {
+        let assignments: Vec<_> = parameters.assignments().collect();
+        assert_eq!(assignments.len(), names.len());
+        for (assignment, name) in assignments.iter().zip(names) {
+            assert_eq!(assignment.name(), Some(*name));
+            assert!(assignment.value().is_none());
+        }
+    }
+
+    let body = parse_systemverilog("module m; parameter type T; endmodule");
+    assert!(body.render("test.sv").contains("expected `=`"));
+}
+
+#[test]
+fn property_prefixes_bind_as_operands_on_either_side() {
+    let expr = assertion_expr("property p; not (a and b); endproperty", PROPERTY_DECL);
+    let Expr::Node(ExprKind::Property(property)) = expr else {
+        panic!("expected the enclosing not");
+    };
+    assert_eq!(property.operator(), Some("not"));
+    assert_eq!(property.operands()[0].text(), "(a and b)");
+
+    for operator in [
+        "and",
+        "or",
+        "implies",
+        "iff",
+        "until",
+        "s_until",
+        "until_with",
+        "s_until_with",
+    ] {
+        for (body, expected) in [
+            (format!("not a {operator} b"), ["not a", "b"]),
+            (format!("a {operator} not b"), ["a", "not b"]),
+            (format!("a {operator} always b"), ["a", "always b"]),
+        ] {
+            let source = format!("property p; {body}; endproperty");
+            let expression = assertion_expr(&source, PROPERTY_DECL);
+            let (actual_operator, operands) = match expression {
+                Expr::Node(ExprKind::Property(node)) => {
+                    (node.operator().map(str::to_owned), node.operands())
+                }
+                Expr::Node(ExprKind::Sequence(node)) => {
+                    (node.operator().map(str::to_owned), node.operands())
+                }
+                other => panic!("expected a binary operator in {}", other.text()),
+            };
+            assert_eq!(actual_operator.as_deref(), Some(operator), "{body}");
+            assert_eq!(
+                operands.iter().map(Expr::text).collect::<Vec<_>>(),
+                expected,
+                "{body}"
+            );
+            for operand in operands {
+                let Some((prefix, value)) = operand.text().split_once(' ') else {
+                    continue;
+                };
+                let Expr::Node(ExprKind::Property(node)) = &operand else {
+                    panic!("expected a prefix property in {body}");
+                };
+                assert_eq!(node.operator(), Some(prefix));
+                assert!(node.is_prefix());
+                assert_eq!(
+                    node.operands().iter().map(Expr::text).collect::<Vec<_>>(),
+                    [value]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_default_clocking_reference_ends_at_its_semicolon() {
+    let parsed = ok(concat!(
+        "module m(input clk, a);\n",
+        "  clocking cb @(posedge clk); input a; endclocking\n",
+        "  default clocking cb;\n",
+        "  property p; a; endproperty\n",
+        "  assert property (a);\n",
+        "endmodule\n",
+    ));
+    let items = items(&parsed);
+    let [Item::Clocking(block), Item::Clocking(reference), Item::Property(_), Item::Assertion(_)] =
+        items.as_slice()
+    else {
+        panic!("expected a clocking block, reference, property and assertion as siblings");
+    };
+    assert!(block.event().is_some());
+    assert_eq!(block.items().count(), 1);
+    assert!(reference.is_default());
+    assert_eq!(reference.name(), Some("cb"));
+    assert_eq!(reference.text(), "default clocking cb;");
+    assert!(reference.event().is_none());
+    assert_eq!(reference.items().count(), 0);
+
+    let unclosed = parse_systemverilog(
+        "module m(input clk, a); clocking cb @(posedge clk); input a; endmodule",
+    );
+    assert!(unclosed
+        .render("test.sv")
+        .contains("expected `endclocking`"));
+    let module = ast::ModuleDecl::cast(node(&unclosed, MODULE_DECL)).unwrap();
+    assert!(module.syntax().text().ends_with("endmodule"));
+}
+
+#[test]
+fn delayed_assertions_expose_the_operator_and_its_operands() {
+    for operator in ["|->", "|=>", "#-#", "#=#"] {
+        let source = format!("property p; a {operator} b; endproperty");
+        let Expr::Node(ExprKind::Property(property)) = assertion_expr(&source, PROPERTY_DECL)
+        else {
+            panic!("expected a property operator in {source}");
+        };
+        assert_eq!(property.operator(), Some(operator));
+        assert!(!property.is_prefix());
+        assert_eq!(
+            property
+                .operands()
+                .iter()
+                .map(Expr::text)
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+    }
+
+    for (body, expected) in [("a ##1 b", &["a", "b"][..]), ("##1 b", &["b"][..])] {
+        let source = format!("sequence s; {body}; endsequence");
+        let sequence = sequence_view(&assertion_expr(&source, SEQUENCE_DECL));
+        assert_eq!(sequence.operator(), Some("##"));
+        assert_eq!(sequence.cycle_delay().unwrap().text(), "##1");
+        assert_eq!(
+            sequence
+                .operands()
+                .iter()
+                .map(Expr::text)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn sequence_match_items_include_calls_assignments_and_increments() {
+    for form in ["", "first_match"] {
+        let parsed = ok(&format!(
+            concat!(
+                "module m(input clk, a);\n",
+                "  function void f(); endfunction\n",
+                "  sequence s; {form}(a, f(), x = 1, x += 2, ++x, y--, f); endsequence\n",
+                "  assert property (@(posedge clk) s);\n",
+                "endmodule\n",
+            ),
+            form = form
+        ));
+        let sequence = ast::SequenceDecl::cast(node(&parsed, SEQUENCE_DECL)).unwrap();
+        let expression = sequence.spec().unwrap().expression().unwrap();
+        let match_items: Vec<_> = match expression {
+            Expr::Node(ExprKind::Paren(paren)) => {
+                assert_eq!(paren.inner().unwrap().text(), "a");
+                paren.sequence_match_items().collect()
+            }
+            Expr::Node(ExprKind::FirstMatch(first)) => {
+                assert_eq!(first.sequence().unwrap().text(), "a");
+                assert_eq!(first.match_items().count(), 2);
+                first.sequence_match_items().collect()
+            }
+            other => panic!("expected a sequence with match items in {}", other.text()),
+        };
+        let [ast::SequenceMatchItem::Call(call), ast::SequenceMatchItem::Assignment(assignment), ast::SequenceMatchItem::Assignment(compound), ast::SequenceMatchItem::Prefix(prefix), ast::SequenceMatchItem::Postfix(postfix), ast::SequenceMatchItem::Call(bare_call)] =
+            match_items.as_slice()
+        else {
+            panic!("unexpected match items: {match_items:?}");
+        };
+        assert_eq!(call.text(), "f()");
+        assert_eq!(assignment.lvalue().unwrap().text(), "x");
+        assert_eq!(assignment.value().unwrap().text(), "1");
+        assert_eq!(compound.text(), "x += 2");
+        assert_eq!(prefix.text(), "++x");
+        assert_eq!(postfix.text(), "y--");
+        assert_eq!(bare_call.text(), "f");
     }
 }
