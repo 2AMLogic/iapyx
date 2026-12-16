@@ -8,15 +8,13 @@ use iapyx_syntax::ast::{self, AstNode, Expr as Written};
 use iapyx_syntax::SyntaxElement::{Node, Token};
 use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::{SyntaxNode, SyntaxToken};
-use iapyx_value::{Bit, Vec4};
+use iapyx_value::Bit;
 
 use super::{Ctx, Elaborator};
 use crate::design::{
     BinaryOp, Callee, Code, Const, Expr, ExprId, ExprKind, Loc, Section, Select, TimeUnit, UnaryOp,
 };
-
-/// The most bits an integer literal may have.
-const MAX_LITERAL_BITS: u32 = 1 << 20;
+use crate::typing::literal::{digits, MAX_WIDTH};
 
 impl Elaborator {
     /// Lowers an expression node to an expression of the design.
@@ -488,24 +486,33 @@ impl Elaborator {
             return Const::Fill(bit);
         }
         let Some(base) = base else {
-            return self.decimal(&tokens, loc);
+            let text = tokens
+                .iter()
+                .find(|token| token.kind() == INT_NUMBER)
+                .map_or("0", |token| token.text());
+            let bits = digits::decimal(text, MAX_WIDTH).unwrap_or_else(|ch| {
+                self.error(Code::Literal, loc, format!("`{ch}` is not a decimal digit"));
+                vec![Bit::Zero]
+            });
+            // Keep a clear sign bit on an unsized decimal's magnitude.
+            let width = (bits.len() as u32 + 1).max(32);
+            return Const::Int {
+                value: digits::fit(&bits, width),
+                signed: true,
+            };
         };
         let text = base.text();
         let signed = text.contains(['s', 'S']);
-        let radix = text
-            .chars()
-            .rev()
-            .find(char::is_ascii_alphabetic)
-            .unwrap_or('d')
-            .to_ascii_lowercase();
-        let size = node.child_node(NUMBER_SIZE).and_then(|size| {
-            size.first_token_text()
-                .map(|size| size.replace('_', "").parse::<u32>().unwrap_or(u32::MAX))
-        });
-        let digits = node
-            .child_node(NUMBER_VALUE)
-            .and_then(|value| value.first_token_text().map(str::to_owned))
-            .unwrap_or_default();
+        let radix = match text.as_bytes().last() {
+            Some(b'b' | b'B') => 2,
+            Some(b'o' | b'O') => 8,
+            Some(b'd' | b'D') => 10,
+            _ => 16,
+        };
+        let size = node
+            .child_text(NUMBER_SIZE)
+            .map(|size| size.replace('_', "").parse::<u32>().unwrap_or(u32::MAX));
+        let text = node.child_text(NUMBER_VALUE).unwrap_or_default();
         if matches!(size, Some(0)) {
             self.error(
                 Code::Literal,
@@ -513,58 +520,26 @@ impl Elaborator {
                 "an integer literal has size zero".to_owned(),
             );
         }
-        if matches!(size, Some(size) if size > MAX_LITERAL_BITS) {
+        if matches!(size, Some(size) if size > MAX_WIDTH) {
             self.error(
                 Code::Literal,
                 loc,
-                format!("an integer literal of more than {MAX_LITERAL_BITS} bits"),
+                format!("an integer literal of more than {MAX_WIDTH} bits"),
             );
         }
-        self.based(&digits, radix, size, signed, loc)
-    }
-
-    /// A simple decimal number: 32 bits, signed, truncated to them.
-    fn decimal(&mut self, tokens: &[SyntaxToken], loc: Loc) -> Const {
-        let digits = tokens
-            .iter()
-            .find(|token| token.kind() == INT_NUMBER)
-            .map_or("0", |token| token.text());
-        // An unsized decimal is at least 32 bits and keeps its magnitude;
-        // one of 32 bits or more gains a sign bit so it stays positive (IEEE
-        // 1364-2005 §2.5.1; the reference's default expression width).
-        let bits = self.decimal_bits(digits, MAX_LITERAL_BITS, loc);
+        let limit = size.unwrap_or(MAX_WIDTH).min(MAX_WIDTH);
+        let bits = digits::based(text, radix, limit, |ch| {
+            let message = if radix == 10 {
+                format!("`{ch}` is not a decimal digit")
+            } else if ch.is_ascii_hexdigit() {
+                format!("`{ch}` is not a digit of the literal's base")
+            } else {
+                format!("`{ch}` is not a digit of the literal")
+            };
+            self.error(Code::Literal, loc, message);
+        });
         let needed = bits.len() as u32;
-        // The sign bit stays clear: 2^31 and up need a 33rd bit.
-        let width = if needed < 32 { 32 } else { needed + 1 };
-        Const::Int {
-            value: Vec4::from_bits(&bits).resized(width, iapyx_value::Sign::Unsigned),
-            signed: true,
-        }
-    }
-
-    /// A based number: its digits, extended or truncated to its size; an
-    /// unsized one is at least 32 bits (IEEE 1364-2005 §2.5.1). An
-    /// unsized or sized literal whose leftmost digit is `x` or `z` is
-    /// extended with that value.
-    fn based(
-        &mut self,
-        digits: &str,
-        radix: char,
-        size: Option<u32>,
-        signed: bool,
-        loc: Loc,
-    ) -> Const {
-        let bits = if radix == 'd' {
-            self.decimal_bits(
-                digits,
-                size.unwrap_or(MAX_LITERAL_BITS).min(MAX_LITERAL_BITS),
-                loc,
-            )
-        } else {
-            self.digit_bits(digits, radix, loc)
-        };
-        let needed = bits.len() as u32;
-        let width = size.unwrap_or(needed.max(32)).min(MAX_LITERAL_BITS);
+        let width = size.unwrap_or(needed.max(32)).min(MAX_WIDTH);
         if size.is_some_and(|size| size < needed) {
             let mut warning = crate::design::Diagnostic::error(
                 Code::Literal,
@@ -574,79 +549,10 @@ impl Elaborator {
             warning.severity = crate::design::Severity::Warning;
             self.report(warning);
         }
-        let pad = match bits.first() {
-            Some(Bit::X) => Bit::X,
-            Some(Bit::Z) => Bit::Z,
-            _ => Bit::Zero,
-        };
-        let mut all = vec![pad; width.saturating_sub(needed) as usize];
-        all.extend(bits);
-        if all.len() > width as usize {
-            all = all[all.len() - width as usize..].to_vec();
-        }
         Const::Int {
-            value: Vec4::from_bits(&all),
+            value: digits::fit(&bits, width),
             signed,
         }
-    }
-
-    /// Multiply the accumulated magnitude by ten and add each digit, carrying
-    /// in base 2^32. Keep the low words and one overflow bit for the size warning.
-    fn decimal_bits(&mut self, digits: &str, width: u32, loc: Loc) -> Vec<Bit> {
-        decimal_magnitude(digits, width).unwrap_or_else(|ch| {
-            self.error(Code::Literal, loc, format!("`{ch}` is not a decimal digit"));
-            vec![Bit::Zero]
-        })
-    }
-
-    /// The bits a based number's digits give, most significant first.
-    fn digit_bits(&mut self, digits: &str, radix: char, loc: Loc) -> Vec<Bit> {
-        let mut bits = Vec::new();
-        for character in digits.chars().filter(|character| *character != '_') {
-            let unknown_digit = match character {
-                'x' | 'X' => Some(Bit::X),
-                'z' | 'Z' | '?' => Some(Bit::Z),
-                _ => None,
-            };
-            let Some(digit) = character.to_digit(16) else {
-                if unknown_digit.is_some() {
-                    let width = match radix {
-                        'b' => 1,
-                        'o' => 3,
-                        _ => 4,
-                    };
-                    bits.extend(std::iter::repeat_n(unknown_digit.unwrap_or(Bit::X), width));
-                    continue;
-                }
-                self.error(
-                    Code::Literal,
-                    loc,
-                    format!("`{character}` is not a digit of the literal"),
-                );
-                continue;
-            };
-            let (per_digit, limit) = match radix {
-                'b' => (1, 2u32),
-                'o' => (3, 8),
-                _ => (4, 16),
-            };
-            if digit >= limit {
-                self.error(
-                    Code::Literal,
-                    loc,
-                    format!("`{character}` is not a digit of the literal's base"),
-                );
-                continue;
-            }
-            for shift in (0..per_digit).rev() {
-                bits.push(if digit >> shift & 1 == 1 {
-                    Bit::One
-                } else {
-                    Bit::Zero
-                });
-            }
-        }
-        bits
     }
 }
 
@@ -753,49 +659,4 @@ fn unread_expression(kind: SyntaxKind) -> (Section, &'static str) {
         | PROPERTY_CASE | COND_PREDICATE => (Section::Assertions, "a property or a sequence"),
         _ => (Section::SvExpressions, "an expression of IEEE 1800"),
     }
-}
-
-/// Accumulates decimal digits with a bounded number of words. Keeps an overflow
-/// marker ahead of the low words so callers can diagnose discarded digits.
-pub(super) fn decimal_magnitude(digits: &str, width: u32) -> Result<Vec<Bit>, char> {
-    let max_words = width.div_ceil(32) as usize;
-    let mut words: Vec<u32> = Vec::new();
-    let mut overflow = false;
-    for ch in digits.chars().filter(|&ch| ch != '_') {
-        if let Some(bit @ (Bit::X | Bit::Z)) = Bit::from_char(ch) {
-            return Ok(vec![bit]);
-        }
-        let Some(digit) = ch.to_digit(10) else {
-            return Err(ch);
-        };
-        let mut carry = u64::from(digit);
-        for word in &mut words {
-            let product = 10 * u64::from(*word) + carry;
-            *word = product as u32;
-            carry = product >> 32;
-        }
-        if carry != 0 {
-            if words.len() < max_words {
-                words.push(carry as u32);
-            } else {
-                overflow = true;
-            }
-        }
-    }
-    let mut bits = Vec::new();
-    if overflow {
-        bits.push(Bit::One);
-    }
-    for word in words.into_iter().rev() {
-        for shift in (0..32).rev() {
-            let set = word >> shift & 1 != 0;
-            if set || !bits.is_empty() {
-                bits.push(if set { Bit::One } else { Bit::Zero });
-            }
-        }
-    }
-    if bits.is_empty() {
-        bits.push(Bit::Zero);
-    }
-    Ok(bits)
 }

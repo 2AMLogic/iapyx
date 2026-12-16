@@ -55,7 +55,7 @@ mod declaration;
 pub mod diagnostics;
 mod evaluator;
 mod expr;
-mod literal;
+pub(crate) mod literal;
 mod operators;
 pub mod scope;
 mod system;

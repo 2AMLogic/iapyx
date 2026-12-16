@@ -8,9 +8,11 @@
 mod common;
 
 use common::{
-    bin, dec, eval, eval_in, eval_sv_diags, expr, hex, scope_of, typed, typed_diags, with_scope,
+    bin, dec, declared_in, eval, eval_in, eval_sv_diags, expr, hex, scope_of, typed, typed_diags,
+    with_scope,
 };
 use iapyx::typing::{DataType, Diagnostics, Evaluator, Options, Sign, Value};
+use iapyx_syntax::Language;
 use iapyx_value::Vec4;
 
 /// `a + b` is evaluated at the width of its widest operand and then
@@ -276,6 +278,59 @@ fn string_literals_are_eight_bits_a_character() {
         eval(&scope, "\"\\101\\x42\"").to_string(),
         "16'b0100000101000010"
     );
+}
+
+// ---- declarations (IEEE 1364-2005 §3.2, §3.3) --------------------------------
+
+/// A net keeps the range and the signing its declaration writes, as a
+/// register does, through `type_of_declaration` and in its binding. The
+/// net type, a strength and `vectored` are no part of the type; the `reg`
+/// of a port, which the parser wraps in the same node, keeps its range.
+#[test]
+fn a_net_keeps_its_range_and_signing() {
+    let scope = scope_of(
+        "wire signed [3:0] w; wire [7:0] u; wire vectored [3:0] v; \
+         wire (strong0, weak1) [3:0] s; wire plain; reg [3:0] r;",
+    );
+    let bound = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    for (text, name, expected) in [
+        (
+            "wire signed [3:0] w",
+            "w",
+            DataType::vector(4, Sign::Signed),
+        ),
+        ("wire [7:0] u", "u", DataType::vector(8, Sign::Unsigned)),
+        (
+            "wire vectored [3:0] v",
+            "v",
+            DataType::vector(4, Sign::Unsigned),
+        ),
+        (
+            "wire (strong0, weak1) [3:0] s",
+            "s",
+            DataType::vector(4, Sign::Unsigned),
+        ),
+        ("wire plain", "plain", DataType::logic()),
+        ("reg [3:0] r", "r", DataType::vector(4, Sign::Unsigned)),
+    ] {
+        assert_eq!(
+            declared_in(&scope, Language::Verilog2005, text),
+            expected,
+            "the type of `{text}`"
+        );
+        assert_eq!(bound(name), expected, "the binding of `{name}`");
+    }
+    assert_eq!(typed(&scope, "w + 1"), DataType::vector(32, Sign::Signed));
+    assert_eq!(typed(&scope, "u + 1"), DataType::vector(32, Sign::Unsigned));
+    assert_eq!(
+        declared_in(&scope, Language::Verilog2005, "output reg signed [3:0] po"),
+        DataType::vector(4, Sign::Signed)
+    );
+    let scope = scope_of(
+        "function [3:0] f; input reg signed [3:0] a; f = a >>> 1; endfunction \
+         localparam [3:0] R = f(4'b1000);",
+    );
+    assert_eq!(eval(&scope, "R").to_string(), "4'b1100");
 }
 
 // ---- the width rules (IEEE 1364-2005 §5.4.1, Table 5-22) --------------------

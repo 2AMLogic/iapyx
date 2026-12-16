@@ -237,6 +237,240 @@ fn a_label_of_a_statement_is_a_name_a_disable_uses() {
     assert!(matches!(target(&design, "step"), Target::Symbol(_)));
 }
 
+// ---- declaration order (§6.5, §3.12.1, §13.7, §23.8.1)
+
+#[test]
+fn a_net_used_before_its_declaration_is_reported_at_the_use() {
+    let design = resolve("module top;\n  assign z = 1;\n  wire z;\nendmodule");
+    one_error(
+        &design,
+        &["t.sv:2:10: error: `z` is used before its declaration: the net is declared at 3:8"],
+    );
+    assert_eq!(reference(&design, "z").target, None);
+}
+
+#[test]
+fn a_variable_used_before_its_declaration_is_reported_at_the_use() {
+    let design = resolve("module top;\n  initial v = 1;\n  int v;\nendmodule");
+    one_error(
+        &design,
+        &["t.sv:2:11: error: `v` is used before its declaration: the variable is declared at 3:7"],
+    );
+    assert_eq!(reference(&design, "v").target, None);
+}
+
+#[test]
+fn a_port_used_before_its_declaration_is_reported_at_the_use() {
+    let design = resolve("module top(a);\n  wire w = a;\n  input a;\nendmodule");
+    one_error(
+        &design,
+        &["t.sv:2:12: error: `a` is used before its declaration: the input port is declared at 3:9"],
+    );
+}
+
+#[test]
+fn a_name_is_used_after_its_declaration_only_from_a_nested_scope() {
+    let design = resolve("module top;\n  initial begin\n    x = 1;\n  end\n  int x;\nendmodule");
+    one_error(
+        &design,
+        &["t.sv:3:5: error: `x` is used before its declaration: the variable is declared at 5:7"],
+    );
+    assert_eq!(reference(&design, "x").target, None);
+}
+
+#[test]
+fn a_use_after_the_declaration_resolves() {
+    let design =
+        resolve("module top;\n  wire a = 1;\n  wire y = a;\n  initial begin y = a; end\nendmodule");
+    clean(&design);
+    assert!(matches!(target(&design, "a"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_declaration_after_the_use_does_not_hide_one_an_enclosing_scope_declares() {
+    let design =
+        resolve("int x = 1;\nmodule top;\n  initial $display(x);\n  int x = 2;\nendmodule");
+    clean(&design);
+    assert_eq!(
+        target(&design, "x"),
+        Target::Symbol(design.symbols_of(design.unit())["x"])
+    );
+}
+
+#[test]
+fn a_first_name_declared_later_is_searched_in_the_enclosing_instances() {
+    let design = resolve(concat!(
+        "module leaf; wire q = 1; endmodule ",
+        "module top; leaf l(); child c(); endmodule ",
+        "module child; wire z; assign z = l.q; wire l; endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "l.q"),
+        Target::Symbol(design.symbols_of(body(&design, "leaf"))["q"])
+    );
+}
+
+#[test]
+fn a_task_or_a_function_may_be_referenced_before_its_declaration() {
+    let design = resolve(
+        "module top; int r; initial r = f(1); function int f(int y); return y + 1; endfunction endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "f"), Target::Symbol(_)));
+
+    let design = resolve("module top; initial t; task t; $display(\"t\"); endtask endmodule");
+    clean(&design);
+    assert!(matches!(target(&design, "t"), Target::Symbol(_)));
+
+    let design = resolve(
+        "module top; int r; initial begin r = f(1); end function int f(int y); return y + 1; endfunction endmodule",
+    );
+    clean(&design);
+}
+
+#[test]
+fn a_function_of_the_compilation_unit_may_be_declared_after_its_call() {
+    let design = resolve(concat!(
+        "task t;\n  int x;\n  x = f(1);\nendtask\n",
+        "function int f(int y); return y + 1; endfunction\n",
+        "module top; initial t; endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_name_of_the_compilation_unit_is_used_only_after_its_definition() {
+    let design = resolve(concat!(
+        "task t;\n  int x;\n  x = 5 + b;\nendtask\n",
+        "bit b;\n",
+        "module top; initial t; endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:3:11: error: `b` is used before its declaration: the variable is declared at 5:5"],
+    );
+}
+
+#[test]
+fn unit_qualification_does_not_reach_a_name_defined_later() {
+    let design = resolve(concat!(
+        "task t;\n  int x;\n  x = 5 + $unit::b;\nendtask\n",
+        "bit b;\n",
+        "module top; initial t; endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:3:18: error: `b` is used before its declaration: the variable is declared at 5:5"],
+    );
+}
+
+#[test]
+fn a_parameter_and_a_type_of_the_compilation_unit_are_used_only_after_their_definition() {
+    let design = resolve("module top;\n  wire [W-1:0] w;\nendmodule\nparameter W = 8;\n");
+    one_error(
+        &design,
+        &["t.sv:2:9: error: `W` is used before its declaration: the parameter is declared at 4:11"],
+    );
+    let design = resolve("module top;\n  t v;\nendmodule\ntypedef int t;\n");
+    one_error(
+        &design,
+        &["t.sv:2:3: error: `t` is used before its declaration: the type is declared at 4:1"],
+    );
+}
+
+#[test]
+fn a_name_of_the_compilation_unit_is_used_only_after_the_file_that_defines_it() {
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "module top; initial $display(b); endmodule"),
+        SourceFile::systemverilog("b.sv", "bit b;\n"),
+    ]);
+    one_error(
+        &design,
+        &["a.sv:1:30: error: `b` is used before its declaration: the variable is declared at b.sv:1:5"],
+    );
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("b.sv", "bit b;\n"),
+        SourceFile::systemverilog("a.sv", "module top; initial $display(b); endmodule"),
+    ]);
+    clean(&design);
+}
+
+#[test]
+fn an_instantiated_element_may_be_declared_after_the_instantiation() {
+    let design = resolve("module top; child u(); endmodule module child; wire q = 1; endmodule");
+    clean(&design);
+    assert!(matches!(target(&design, "child"), Target::Symbol(_)));
+}
+
+#[test]
+fn an_instance_declared_after_a_hierarchical_name_is_reached() {
+    let design = resolve(concat!(
+        "module leaf; wire q = 1; endmodule ",
+        "module top; wire z; assign z = u.q; leaf u(); endmodule",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "u.q"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_hierarchical_name_whose_first_name_is_declared_later_is_reported() {
+    let design = resolve(concat!(
+        "module top;\n",
+        "  typedef struct { bit a, b; } s_t;\n",
+        "  wire y;\n",
+        "  assign y = s.a;\n",
+        "  s_t s;\n",
+        "endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:4:14: error: `s` is used before its declaration: the variable is declared at 5:7 (s.a)"],
+    );
+    assert_eq!(reference(&design, "s.a").target, None);
+}
+
+#[test]
+fn the_names_of_a_module_header_bind_to_the_declarations_of_its_body() {
+    let design = resolve(
+        "module top(a, .b(inner), input .c(again));\n  input a, inner, again;\n  wire w = a & inner & again;\nendmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "a"), Target::Symbol(_)));
+}
+
+#[test]
+fn the_default_value_of_a_port_declaration_is_read_as_written() {
+    let design = resolve("module top(input int x = v);\n  int v = 1;\nendmodule");
+    one_error(
+        &design,
+        &["t.sv:1:26: error: `v` is used before its declaration: the variable is declared at 2:7"],
+    );
+}
+
+#[test]
+fn an_implicit_port_connection_reads_its_signal_after_its_declaration_only() {
+    let child = "module child(input x); endmodule ";
+    let design = resolve(&format!(
+        "{child}module top;\n  child c(.x);\n  wire x;\nendmodule"
+    ));
+    one_error(
+        &design,
+        &["t.sv:2:12: error: `x` is used before its declaration: the net is declared at 3:8"],
+    );
+    let design = resolve(&format!(
+        "{child}module top;\n  child c(.*);\n  wire x;\nendmodule"
+    ));
+    one_error(
+        &design,
+        &["t.sv:2:11: error: `x` is used before its declaration: the net is declared at 3:8"],
+    );
+    let design = resolve(&format!(
+        "{child}module top; wire x; child c(.x, .*); endmodule"
+    ));
+    clean(&design);
+}
+
 // ---- packages (clause 26)
 
 #[test]
