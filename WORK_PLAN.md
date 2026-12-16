@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-15T23:51:07Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T02:05:53Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -44,18 +44,16 @@ _None._
 Issues currently being built (`loom:building`).
 
 - **#11**: [Epic #7] Pass-rate report published on every merge
-- **#15**: [Epic #12] SystemVerilog grammar: declarations, types and the synthesizable constructs
 - **#18**: [Epic #17] Architecture note: the kernel
 - **#71**: [Epic #2] Release workflow and changelog for the first functional crate version
-- **#134**: The syntax conformance test prints the iverilog banner without checking the pin
-- **#142**: test: cover the conformance runner's --build-timeout end to end
+- **#140**: Read const casts, tagged payloads, predicate conjunctions and ordered event waits
+- **#147**: Three IEEE 1800 forms are rejected while their coverage rows read as covered
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#138**: test: require the pinned iverilog in the syntax conformance test
-- **#143**: test: end a hanging conformance build with --build-timeout
+_None._
 
 ## Approved (Awaiting Merge)
 
@@ -68,13 +66,12 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 Issues carrying `loom:curated`.
 
-- **#134**: The syntax conformance test prints the iverilog banner without checking the pin *(curated)*
-- **#142**: test: cover the conformance runner's --build-timeout end to end *(curated)*
+- **#140**: Read const casts, tagged payloads, predicate conjunctions and ordered event waits *(curated)*
+- **#147**: Three IEEE 1800 forms are rejected while their coverage rows read as covered *(curated)*
 
 ## Proposed (Architect / Hermit)
 
-- **#15**: [Epic #12] SystemVerilog grammar: declarations, types and the synthesizable constructs *(architect)*
-- **#16**: [Epic #12] SystemVerilog grammar: classes, assertions, constraints, coverage and the testbench constructs *(architect)* *(held)*
+- **#16**: [Epic #12] SystemVerilog grammar: classes, assertions, constraints, coverage and the testbench constructs *(architect)*
 - **#71**: [Epic #2] Release workflow and changelog for the first functional crate version *(architect)*
 
 ## Epics
@@ -94,11 +91,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 6 |
-| Held, no other bucket | 3 |
-| PRs awaiting review | 2 |
+| In Progress (`loom:building`) | 5 |
+| Held, no other bucket | 1 |
+| PRs awaiting review | 0 |
 | Approved PRs awaiting merge | 2 |
 | Curated | 2 |
-| Architect / Hermit proposals | 3 |
+| Architect / Hermit proposals | 2 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
