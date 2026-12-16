@@ -5,6 +5,10 @@ of IEEE 1364-2005 and IEEE 1800, and how each status is known. Elaboration
 turns the syntax tree into the instance tree: one scope per module instance,
 per element of an instance array, per gate and per generate block, with every
 parameter and localparam evaluated in its scope ([`architecture.md`](architecture.md)).
+The conformance suite's elaboration tests, run through iapyx and both pinned
+references, are recorded per test and per tool in
+[`elaboration-conformance.md`](elaboration-conformance.md); a test iapyx does
+not elaborate names there the row of the table that says why.
 
 ## What a status means
 
