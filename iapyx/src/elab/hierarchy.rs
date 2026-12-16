@@ -217,31 +217,6 @@ fn lvalue_name(node: &SyntaxNode) -> Option<String> {
     names[0].first_token_text().map(str::to_owned)
 }
 
-/// The segments of a hierarchical name, each with the selects written after
-/// it: `blk[1]`, `u`.
-fn path_segments(path: &SyntaxNode) -> Vec<String> {
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    for child in path.children() {
-        match child.kind() {
-            PATH_NAME => {
-                if !current.is_empty() {
-                    segments.push(std::mem::take(&mut current));
-                }
-                if let Some(name) = child.first_token_text() {
-                    current.push_str(name);
-                }
-            }
-            SELECT => current.extend(child.text().chars().filter(|c| !c.is_whitespace())),
-            _ => {}
-        }
-    }
-    if !current.is_empty() {
-        segments.push(current);
-    }
-    segments
-}
-
 struct Context<'a> {
     builder: &'a mut Builder,
     design: &'a super::Design,
@@ -796,8 +771,16 @@ impl Builder {
                     self.instantiation(design, scope, inst)
                 }
                 GenerateKind::Item(Item::Defparam(dp)) if !self.applying => {
-                    self.defparam(scope, dp)
+                    self.defparam(design, scope, dp)
                 }
+                GenerateKind::Item(Item::Bind(node)) => {
+                    self.report(node, file, "not supported yet: a bind directive".to_owned())
+                }
+                GenerateKind::Item(Item::Clocking(block)) => self.report(
+                    block.syntax(),
+                    file,
+                    "not supported yet: a clocking block".to_owned(),
+                ),
                 GenerateKind::Item(Item::Specify(block)) => self.report(
                     block.syntax(),
                     file,
@@ -1072,50 +1055,81 @@ impl Builder {
                 break;
             }
             self.elab_items(design, id, &items);
-            let mut cx = Context {
-                builder: self,
+            // The step reads the enclosing declarations and the genvar, not the
+            // body's own (IEEE 1800 §27.4): set the body's parameters aside.
+            let body_params = std::mem::take(&mut self.scopes[id].params);
+            let next = self.loop_step(
                 design,
-                scope: id,
-            };
-            let next = match operator {
-                PLUS2 => current.checked_add(1),
-                DASH2 => current.checked_sub(1),
-                _ => {
-                    let value = step_value.as_ref().map(|value| eval::eval(&mut cx, value));
-                    let value = match value {
-                        Some(value) if operator != EQ => eval::compound_assignment(
-                            &mut cx,
-                            step.syntax(),
-                            operator,
-                            Value::integer(current),
-                            value,
-                        ),
-                        Some(value) => value,
-                        None => {
-                            self.report(
-                                step.syntax(),
-                                file,
-                                "a loop generate step without a value".to_owned(),
-                            );
-                            break;
-                        }
-                    };
-                    if matches!(value, Value::Error) {
-                        break;
-                    }
-                    value.to_i128()
-                }
-            };
+                id,
+                &step,
+                operator,
+                step_value.as_ref(),
+                current,
+                file,
+            );
+            self.scopes[id].params = body_params;
             let Some(next) = next else {
-                self.report(
-                    step.syntax(),
-                    file,
-                    "the step of the loop generate construct is not a constant integer".to_owned(),
-                );
                 break;
             };
             current = next;
         }
+    }
+
+    /// The value the loop index takes after one iteration; `None` after a
+    /// report, or for a value that is already reported.
+    #[allow(clippy::too_many_arguments)]
+    fn loop_step(
+        &mut self,
+        design: &super::Design,
+        scope: ScopeId,
+        step: &ast::BlockingAssign,
+        operator: iapyx_syntax::SyntaxKind,
+        step_value: Option<&SyntaxNode>,
+        current: i128,
+        file: usize,
+    ) -> Option<i128> {
+        let next = match operator {
+            PLUS2 => current.checked_add(1),
+            DASH2 => current.checked_sub(1),
+            _ => {
+                let mut cx = Context {
+                    builder: self,
+                    design,
+                    scope,
+                };
+                let value = step_value.map(|value| eval::eval(&mut cx, value));
+                let value = match value {
+                    Some(value) if operator != EQ => eval::compound_assignment(
+                        &mut cx,
+                        step.syntax(),
+                        operator,
+                        Value::integer(current),
+                        value,
+                    ),
+                    Some(value) => value,
+                    None => {
+                        self.report(
+                            step.syntax(),
+                            file,
+                            "a loop generate step without a value".to_owned(),
+                        );
+                        return None;
+                    }
+                };
+                if matches!(value, Value::Error) {
+                    return None;
+                }
+                value.to_i128()
+            }
+        };
+        if next.is_none() {
+            self.report(
+                step.syntax(),
+                file,
+                "the step of the loop generate construct is not a constant integer".to_owned(),
+            );
+        }
+        next
     }
 
     /// Whether a genvar of this name is declared in `scope` or in the generate
@@ -1301,6 +1315,8 @@ impl Builder {
                     expr,
                     node: value.clone(),
                 }),
+                // `.N()` leaves the parameter at its default (IEEE 1800 §23.10.2).
+                None if named => {}
                 None => self.report(
                     &value,
                     file,
@@ -1407,6 +1423,18 @@ impl Builder {
         overrides: &[Override],
         node: SyntaxNode,
     ) {
+        if self.children_named(scope, name).is_some() {
+            let file = self.file(scope);
+            self.report(
+                &node,
+                file,
+                format!(
+                    "`{name}` is declared twice in the scope `{}`",
+                    self.path(scope)
+                ),
+            );
+            return;
+        }
         match target.definition {
             Some(definition) => self.instantiate(
                 design,
@@ -1437,7 +1465,70 @@ impl Builder {
         }
     }
 
-    fn defparam(&mut self, scope: ScopeId, dp: &ast::Defparam) {
+    /// The segments of a hierarchical name, each with the selects written
+    /// after it. A constant index is evaluated where the name is written
+    /// (IEEE 1364-2005 §12.2.1), so `u[N]` names the element `u[1]`.
+    fn defparam_segments(
+        &mut self,
+        design: &super::Design,
+        scope: ScopeId,
+        path: &SyntaxNode,
+    ) -> Option<Vec<String>> {
+        let file = self.file(scope);
+        let mut segments = Vec::new();
+        let mut current = String::new();
+        for child in path.children() {
+            match child.kind() {
+                PATH_NAME => {
+                    if !current.is_empty() {
+                        segments.push(std::mem::take(&mut current));
+                    }
+                    if let Some(name) = child.first_token_text() {
+                        current.push_str(name);
+                    }
+                }
+                SELECT => {
+                    let indexes: Vec<SyntaxNode> = child.children().filter(is_expression).collect();
+                    let [index] = indexes.as_slice() else {
+                        current.extend(child.text().chars().filter(|c| !c.is_whitespace()));
+                        continue;
+                    };
+                    let before = self.diagnostics.len();
+                    let value = {
+                        let mut cx = Context {
+                            builder: self,
+                            design,
+                            scope,
+                        };
+                        eval::eval(&mut cx, index)
+                    };
+                    let mut reported: Vec<Diagnostic> = self.diagnostics.drain(before..).collect();
+                    self.defparam_diagnostics.append(&mut reported);
+                    match value.to_i128() {
+                        Some(value) => current.push_str(&format!("[{value}]")),
+                        None => {
+                            if !matches!(value, Value::Error) {
+                                self.defparam_diagnostics.push(Diagnostic {
+                                    file,
+                                    range: index.text_range(),
+                                    message: "an index of a defparam target that is not a constant integer"
+                                        .to_owned(),
+                                });
+                            }
+                            return None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !current.is_empty() {
+            segments.push(current);
+        }
+        Some(segments)
+    }
+
+    fn defparam(&mut self, design: &super::Design, scope: ScopeId, dp: &ast::Defparam) {
         let file = self.file(scope);
         for item in dp.items() {
             let Some(path) = item
@@ -1454,9 +1545,12 @@ impl Builder {
             let Some(value_node) = item.children().find(is_expression) else {
                 continue;
             };
+            let Some(segments) = self.defparam_segments(design, scope, &path) else {
+                continue;
+            };
             self.defparams.push(Defparam {
                 scope,
-                segments: path_segments(&path),
+                segments,
                 expr: value_node,
                 node: item.clone(),
                 file,

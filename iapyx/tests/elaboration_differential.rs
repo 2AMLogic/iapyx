@@ -175,6 +175,32 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
         Language::SystemVerilog,
     ),
     (
+        "declared signing, two-state types, casts and unknown digits",
+        concat!(
+            "module top;\n",
+            "  localparam int unsigned A = -1;\n",
+            "  localparam byte unsigned B = -1;\n",
+            "  localparam signed C = 4'hF;\n",
+            "  localparam F = int'(8'hFF);\n",
+            "  localparam G = $clog2(-1);\n",
+            "  localparam H = (4'b000? === 4'b000z);\n",
+            "  initial $display(\"%m A=%0d B=%0d C=%0d F=%0d G=%0d H=%0d\",\n",
+            "                   A, B, C, F, G, H);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "empty named overrides",
+        concat!(
+            "module leaf #(parameter N = 3); initial $display(\"%m N=%0d\", N); endmodule\n",
+            "module top;\n",
+            "  leaf #(.N()) e();\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
         "gates",
         concat!(
             "module leaf; initial $display(\"%m\"); endmodule\n",
@@ -271,6 +297,41 @@ const ICARUS_ONLY: &[(&str, &str, &str)] = &[
         ),
         "A defparam names an instance inside a loop generate block: Icarus Verilog 13.0 applies it and Verilator reports `Unsupported: defparam with arrayed instance`",
     ),
+    (
+        "a two-state packed parameter drops unknown bits",
+        concat!(
+            "module top;\n",
+            "  localparam bit [3:0] D = 4'bz1x1;\n",
+            "  initial $display(\"%m D=%0d\", D);\n",
+            "endmodule\n",
+        ),
+        "A parameter declared `bit [3:0]` takes `4'bz1x1` as 5 in Icarus Verilog 13.0 (IEEE 1800 §6.11.2: a two-state type has no x or z); Verilator keeps the unknown bits and prints `X`",
+    ),
+    (
+        "a loop header does not see the body's declarations",
+        concat!(
+            "module top;\n",
+            "  localparam STEP = 1;\n",
+            "  for (genvar i = 0; i < 3; i += STEP) begin : g\n",
+            "    localparam STEP = 3;\n",
+            "    initial $display(\"%m STEP=%0d\", STEP);\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        "The step `i += STEP` names the enclosing `STEP` in Icarus Verilog 13.0, so three blocks are built (IEEE 1800 §27.4); Verilator reads the block's own `STEP` and builds one",
+    ),
+    (
+        "a constant index in a defparam target",
+        concat!(
+            "module leaf #(parameter V = 0); initial $display(\"%m V=%0d\", V); endmodule\n",
+            "module top;\n",
+            "  localparam N = 1;\n",
+            "  leaf u[1:0]();\n",
+            "  defparam u[N].V = 7;\n",
+            "endmodule\n",
+        ),
+        "A defparam names an element of an instance array by a constant index: Icarus Verilog 13.0 sets only that element (IEEE 1364-2005 §12.2.1), and Verilator reports `Unsupported: defparam with arrayed instance`",
+    ),
 ];
 
 const REJECTED: &[&str] = &[
@@ -303,6 +364,20 @@ const REJECTED: &[&str] = &[
         "  defparam u.A = 3;\n",
         "  defparam u.B = MISSING;\n",
         "endmodule\n",
+    ),
+    concat!(
+        "module leaf; endmodule\n",
+        "module top; leaf u(); leaf u(); endmodule\n",
+    ),
+    "module top; parameter P = 1; parameter P = 2; endmodule\n",
+    "module top #(parameter P = 1, parameter P = 2); endmodule\n",
+    concat!(
+        "module leaf #(parameter A = 0); parameter B = 2; endmodule\n",
+        "module top; leaf #(.B(9)) u(); endmodule\n",
+    ),
+    concat!(
+        "module leaf #(parameter A = 0); parameter B = 2; endmodule\n",
+        "module top; leaf v(); defparam v.B = 3; endmodule\n",
     ),
 ];
 

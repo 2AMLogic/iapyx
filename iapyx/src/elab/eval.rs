@@ -371,8 +371,8 @@ fn based(
     if radix == 10 {
         // A decimal number has no x or z digits; an unknown digit makes the whole value unknown.
         let fill = digits.chars().find_map(|character| match character {
-            'x' | 'X' | '?' => Some(Bit::X),
-            'z' | 'Z' => Some(Bit::Z),
+            'x' | 'X' => Some(Bit::X),
+            'z' | 'Z' | '?' => Some(Bit::Z),
             _ => None,
         });
         if let Some(fill) = fill {
@@ -397,8 +397,8 @@ fn based(
     let mut bits: Vec<Bit> = Vec::new();
     for character in digits.chars() {
         let fill = match character {
-            'x' | 'X' | '?' => Some(Bit::X),
-            'z' | 'Z' => Some(Bit::Z),
+            'x' | 'X' => Some(Bit::X),
+            'z' | 'Z' | '?' => Some(Bit::Z),
             _ => None,
         };
         if let Some(fill) = fill {
@@ -1013,7 +1013,8 @@ pub fn convert_int(
         return unsupported(cx, node, "a cast to a type that is not an integer type");
     };
     match value {
-        Value::Int(bits, _) => Value::Int(bits.resized(width, sign), sign),
+        // An operand is extended by its own signing, not the type's.
+        Value::Int(bits, value_sign) => Value::Int(bits.resized(width, value_sign), sign),
         Value::Real(real) => Value::Int(Vec4::from_u128(width, round_real(real) as u128), sign),
         other => other,
     }
@@ -1067,6 +1068,10 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
                     return Value::Int(Vec4::unknown(32), Sign::Signed)
                 }
                 Value::Real(real) => round_real(*real),
+                // The argument is read as unsigned (IEEE 1800 §20.8.1).
+                Value::Int(bits, _) => Value::Int(bits.clone(), Sign::Unsigned)
+                    .to_i128()
+                    .unwrap_or(i128::MAX),
                 _ => value.to_i128().unwrap_or(i128::MAX),
             };
             Value::integer(match magnitude.saturating_sub(1).checked_ilog2() {

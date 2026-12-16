@@ -676,3 +676,189 @@ fn defparam_rhs_errors_survive_the_second_pass() {
     );
     assert_eq!(rendered.lines().count(), 2, "{rendered}");
 }
+
+#[test]
+fn a_loop_header_reads_the_enclosing_declarations_not_the_body_s() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam STEP = 1;\n",
+        "  for (genvar i = 0; i < 3; i += STEP) begin : g localparam STEP = 3; end\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(paths(&design), ["top", "top.g[0]", "top.g[1]", "top.g[2]"]);
+}
+
+#[test]
+fn a_constant_index_in_a_defparam_target_is_evaluated_where_it_is_written() {
+    let design = design(concat!(
+        "module leaf; parameter V = 0; endmodule\n",
+        "module top;\n",
+        "  localparam N = 1;\n",
+        "  leaf u[1:0]();\n",
+        "  defparam u[N].V = 7;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(decimal(&design, "top.u[1]", "V"), "7");
+    assert_eq!(decimal(&design, "top.u[0]", "V"), "0");
+    let design = self::design(concat!(
+        "module leaf; parameter V = 0; endmodule\n",
+        "module top; leaf u[1:0](); defparam u[MISSING].V = 7; endmodule\n",
+    ));
+    let rendered = design.render_diagnostics();
+    assert!(
+        rendered.contains("`MISSING` does not name a parameter"),
+        "{rendered}"
+    );
+    assert_eq!(rendered.lines().count(), 1, "{rendered}");
+}
+
+#[test]
+fn a_parameter_of_a_body_is_a_localparam_when_the_header_lists_parameters() {
+    let design = design(concat!(
+        "module leaf #(parameter A = 0); parameter B = 2; endmodule\n",
+        "module top;\n",
+        "  leaf #(.B(9)) u();\n",
+        "  leaf v();\n",
+        "  defparam v.B = 3;\n",
+        "  leaf #(5) w();\n",
+        "endmodule\n",
+    ));
+    let rendered = design.render_diagnostics();
+    assert!(
+        rendered.contains("`B` is a localparam of `leaf` and cannot be overridden"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("`B` is a localparam of `leaf` and cannot be overridden by a defparam"),
+        "{rendered}"
+    );
+    assert_eq!(rendered.lines().count(), 2, "{rendered}");
+    assert_eq!(decimal(&design, "top.w", "A"), "5");
+}
+
+#[test]
+fn an_empty_named_override_keeps_the_default() {
+    let design = design(concat!(
+        "module leaf #(parameter N = 3); endmodule\n",
+        "module top; leaf #(.N()) u(); endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(decimal(&design, "top.u", "N"), "3");
+}
+
+#[test]
+fn an_escaped_instance_name_is_found_by_its_path() {
+    let design = design(concat!(
+        "module leaf; parameter V = 0; endmodule\n",
+        "module top; leaf \\a.b (); leaf plain(); defparam \\a.b .V = 4; endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for scope in design.scopes() {
+        assert_eq!(
+            design.find(&design.path(scope)),
+            Some(scope),
+            "{}",
+            design.path(scope)
+        );
+    }
+    assert_eq!(design.scopes().count(), 3);
+    assert_eq!(decimal(&design, "top.\\a.b ", "V"), "4");
+    assert_eq!(decimal(&design, "top.plain", "V"), "0");
+}
+
+#[test]
+fn a_name_declared_twice_is_reported_and_not_elaborated_twice() {
+    let design = design(concat!(
+        "module leaf; endmodule\n",
+        "module twice; parameter P = 1; parameter P = 2; endmodule\n",
+        "module ported #(parameter Q = 1, parameter Q = 2); endmodule\n",
+        "module mixed #(parameter R = 1); parameter R = 2; endmodule\n",
+        "module top; leaf u(); leaf u(); endmodule\n",
+    ));
+    let rendered = design.render_diagnostics();
+    for expected in [
+        "top.sv:2:42: error: the parameter `P` is declared twice in `twice`",
+        "top.sv:3:44: error: the parameter `Q` is declared twice in `ported`",
+        "top.sv:4:44: error: the parameter `R` is declared twice in `mixed`",
+        "top.sv:5:28: error: `u` is declared twice in the scope `top`",
+    ] {
+        assert!(rendered.contains(expected), "{expected}\n{rendered}");
+    }
+    assert_eq!(rendered.lines().count(), 4, "{rendered}");
+    let top = design.find("top").unwrap();
+    assert_eq!(design.scopes[top].children.len(), 1);
+}
+
+#[test]
+fn bind_clocking_and_config_report_where_they_stand() {
+    let design = design(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  bind top leaf bound();\n",
+        "  clocking cb @(posedge clk); endclocking\n",
+        "endmodule\n",
+        "config cfg; design work.top; endconfig\n",
+    ));
+    let rendered = design.render_diagnostics();
+    for expected in [
+        "top.sv:3:3: error: not supported yet: a bind directive",
+        "top.sv:4:3: error: not supported yet: a clocking block",
+        "top.sv:6:1: error: not supported yet: a configuration",
+    ] {
+        assert!(rendered.contains(expected), "{expected}\n{rendered}");
+    }
+    assert_eq!(rendered.lines().count(), 3, "{rendered}");
+}
+
+#[test]
+fn declared_signing_two_state_types_and_unsized_literals_set_parameter_values() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam int unsigned A = -1;\n",
+        "  localparam byte unsigned B = -1;\n",
+        "  localparam signed C = 4'hF;\n",
+        "  localparam bit [3:0] D = 4'bz1x1;\n",
+        "  localparam logic [3:0] E = 4'bz1x1;\n",
+        "  localparam F = int'(8'hFF);\n",
+        "  localparam G = $clog2(-1);\n",
+        "  localparam H = (4'b000? === 4'b000z);\n",
+        "  localparam unsigned I = -1;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, expected) in [
+        ("A", "4294967295"),
+        ("B", "255"),
+        ("C", "-1"),
+        ("D", "5"),
+        ("E", "x"),
+        ("F", "255"),
+        ("G", "32"),
+        ("H", "1"),
+        ("I", "4294967295"),
+    ] {
+        assert_eq!(decimal(&design, "top", name), expected, "{name}");
+    }
+}

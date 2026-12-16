@@ -200,6 +200,7 @@ impl Design {
             diagnostics: Vec::new(),
         };
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        let mut unsupported: Vec<(usize, TextRange, String)> = Vec::new();
         let entries: Vec<(usize, String, DefinitionKind, iapyx_syntax::SyntaxNode)> = design
             .files
             .iter()
@@ -220,8 +221,16 @@ impl Design {
                                 (DefinitionKind::Program, program.syntax())
                             }
                             ast::Description::Udp(udp) => (DefinitionKind::Primitive, udp.syntax()),
-                            ast::Description::Config(_)
-                            | ast::Description::Package(_)
+                            ast::Description::Config(config) => {
+                                unsupported.push((
+                                    file,
+                                    config.syntax().text_range(),
+                                    "not supported yet: a configuration and its library mapping"
+                                        .to_owned(),
+                                ));
+                                return None;
+                            }
+                            ast::Description::Package(_)
                             | ast::Description::Class(_)
                             | ast::Description::Checker(_) => return None,
                         };
@@ -230,6 +239,13 @@ impl Design {
                     .collect::<Vec<_>>()
             })
             .collect();
+        for (file, range, message) in unsupported {
+            design.diagnostics.push(Diagnostic {
+                file,
+                range,
+                message,
+            });
+        }
         for (file, name, kind, node) in entries {
             if let Some(&first) = seen.get(name.as_str()) {
                 design.diagnostics.push(Diagnostic {
@@ -267,7 +283,9 @@ impl Design {
                 if let Some(header) = header {
                     if let Some(params) = header.params() {
                         definition.has_parameter_ports = true;
-                        definition.params.extend(param::collect(&params, true));
+                        for declared in param::collect(&params, true) {
+                            push_param(&mut design.diagnostics, &mut definition, declared, file);
+                        }
                     }
                     if let Some(ports) = header.ports() {
                         for port in ports.ports() {
@@ -286,7 +304,12 @@ impl Design {
                 }
                 for item in body_items(&items) {
                     if let ast::GenerateKind::Item(Item::Param(decl)) = item {
-                        definition.params.extend(param::collect(&decl, false));
+                        for mut declared in param::collect(&decl, false) {
+                            // With a parameter port list, a parameter of the body is a
+                            // localparam (IEEE 1800 §6.20.4).
+                            declared.local |= definition.has_parameter_ports;
+                            push_param(&mut design.diagnostics, &mut definition, declared, file);
+                        }
                     }
                 }
                 definition.items = items;
@@ -311,12 +334,19 @@ impl Design {
     }
 
     /// The hierarchical name of a scope, `top.u0.blk[2].x`, as the references
-    /// print it for `%m` (IEEE 1364-2005 §17.1.1.2).
+    /// print it for `%m` (IEEE 1364-2005 §17.1.1.2). An escaped identifier
+    /// keeps its backslash and ends at the space that terminates it (IEEE
+    /// 1364-2005 §2.7.1), so a dot inside it is not a separator.
     pub fn path(&self, scope: ScopeId) -> String {
         let mut names = Vec::new();
         let mut current = Some(scope);
         while let Some(id) = current {
-            names.push(self.scopes[id].name.as_str());
+            let name = self.scopes[id].name.as_str();
+            names.push(if name.starts_with('\\') {
+                format!("{name} ")
+            } else {
+                name.to_owned()
+            });
             current = self.scopes[id].parent;
         }
         names.reverse();
@@ -326,7 +356,7 @@ impl Design {
     /// The scope a hierarchical name names, when the design has one.
     pub fn find(&self, path: &str) -> Option<ScopeId> {
         let mut at: Option<ScopeId> = None;
-        for segment in path.split('.') {
+        for segment in path_segments(path) {
             let candidates: Vec<ScopeId> = match at {
                 Some(parent) => self.scopes[parent].children.clone(),
                 None => self.roots.clone(),
@@ -402,6 +432,65 @@ impl fmt::Debug for Design {
             )
             .field("diagnostics", &self.diagnostics)
             .finish()
+    }
+}
+
+/// The names of a hierarchical path, split at the dots that are not inside an
+/// escaped identifier. An escaped identifier starts with a backslash and ends
+/// at white space, which is not part of its name.
+fn path_segments(path: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut chars = path.chars().peekable();
+    while chars.peek().is_some() {
+        let mut segment = String::new();
+        if chars.peek() == Some(&'\\') {
+            while let Some(&next) = chars.peek() {
+                if next.is_whitespace() {
+                    chars.next();
+                    break;
+                }
+                segment.push(next);
+                chars.next();
+            }
+            if chars.peek() == Some(&'.') {
+                chars.next();
+            }
+        } else {
+            for next in chars.by_ref() {
+                if next == '.' {
+                    break;
+                }
+                segment.push(next);
+            }
+        }
+        segments.push(segment);
+    }
+    segments
+}
+
+/// Adds a declared parameter to a definition, reporting a name that the
+/// definition's header or body already declares.
+fn push_param(
+    diagnostics: &mut Vec<Diagnostic>,
+    definition: &mut Definition,
+    declared: Declared,
+    file: usize,
+) {
+    if definition
+        .params
+        .iter()
+        .any(|existing| existing.name == declared.name)
+    {
+        diagnostics.push(Diagnostic {
+            file,
+            range: declared.decl.text_range(),
+            message: format!(
+                "the parameter `{}` is declared twice in `{}`",
+                declared.name, definition.name
+            ),
+        });
+    } else {
+        definition.params.push(declared);
     }
 }
 

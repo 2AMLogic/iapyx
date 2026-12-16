@@ -5,7 +5,7 @@
 use iapyx_syntax::ast::AstNode;
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
-use iapyx_value::{Sign, Vec4};
+use iapyx_value::{Bit, Sign, Vec4};
 
 use super::eval::{self, Constants};
 use super::hierarchy::is_expression;
@@ -22,12 +22,20 @@ pub enum ParamType {
         msb: SyntaxNode,
         lsb: SyntaxNode,
         signed: bool,
+        /// The range follows a two-state keyword, `bit [3:0]`: an `x` or `z`
+        /// bit of the value becomes 0 (IEEE 1800 §6.11.2).
+        two_state: bool,
     },
     /// An integer type keyword: `integer`, `time`, `int`, `logic` and the
-    /// rest of IEEE 1800 §6.3.
+    /// rest of IEEE 1800 §6.3, with the `signed` or `unsigned` that follows
+    /// it, which overrides the keyword's own signing.
     Integer {
         keyword: &'static str,
+        sign: Option<Sign>,
     },
+    /// Only `signed` or `unsigned`: the value keeps its width and takes this
+    /// signing (IEEE 1364-2005 §12.2.2).
+    Signing(Sign),
     Real,
     /// A type this stage does not elaborate yet; the text names it.
     Unsupported(&'static str),
@@ -96,21 +104,30 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
     if decl.is_type() {
         return ParamType::Unsupported("a type parameter");
     }
+    // A `signed` or `unsigned` written in the declaration, before the names.
+    let explicit = list
+        .descendant_tokens()
+        .take_while(|token| token.kind() != EQ)
+        .find_map(|token| match token.kind() {
+            KW_signed => Some(Sign::Signed),
+            KW_unsigned => Some(Sign::Unsigned),
+            _ => None,
+        });
     match decl.param_type() {
-        Some("integer") => return ParamType::Integer { keyword: "integer" },
-        Some("time") => return ParamType::Integer { keyword: "time" },
+        Some("integer") => {
+            return ParamType::Integer {
+                keyword: "integer",
+                sign: explicit,
+            }
+        }
+        Some("time") => {
+            return ParamType::Integer {
+                keyword: "time",
+                sign: explicit,
+            }
+        }
         Some("real") | Some("realtime") => return ParamType::Real,
         _ => {}
-    }
-    if let Some(range) = decl.range() {
-        let mut bounds = range.children().filter(is_expression);
-        if let (Some(msb), Some(lsb)) = (bounds.next(), bounds.next()) {
-            return ParamType::Range {
-                msb,
-                lsb,
-                signed: decl.is_signed(),
-            };
-        }
     }
     let keyword = list
         .children_with_tokens()
@@ -122,6 +139,19 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
                 || token.kind().is_non_integer_type()
                 || token.kind() == KW_string
         });
+    if let Some(range) = decl.range() {
+        let mut bounds = range.children().filter(is_expression);
+        if let (Some(msb), Some(lsb)) = (bounds.next(), bounds.next()) {
+            return ParamType::Range {
+                msb,
+                lsb,
+                signed: explicit == Some(Sign::Signed) || decl.is_signed(),
+                two_state: keyword
+                    .as_ref()
+                    .is_some_and(|token| is_two_state(token.kind().name())),
+            };
+        }
+    }
     match keyword {
         Some(token) if token.kind().is_non_integer_type() => ParamType::Real,
         Some(token)
@@ -129,21 +159,32 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
         {
             ParamType::Integer {
                 keyword: token.kind().name(),
+                sign: explicit,
             }
         }
         Some(token) if token.kind() == KW_string => ParamType::Unsupported("a string parameter"),
-        _ => ParamType::Inferred,
+        _ => match explicit {
+            Some(sign) => ParamType::Signing(sign),
+            None => ParamType::Inferred,
+        },
     }
+}
+
+/// An integer type whose bits are 0 or 1 only (IEEE 1800 §6.11.2).
+fn is_two_state(keyword: &str) -> bool {
+    matches!(keyword, "bit" | "byte" | "shortint" | "int" | "longint")
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum ResolvedType {
     Inferred,
+    Signing(Sign),
     Real,
     Integral {
         width: u32,
         sign: Sign,
         range: Option<(i128, i128)>,
+        two_state: bool,
     },
     Error,
 }
@@ -177,15 +218,22 @@ pub(super) fn resolve_type(
             ResolvedType::Error
         }
         ParamType::Real => ResolvedType::Real,
-        ParamType::Integer { keyword } => {
-            let (width, sign) = eval::integer_type(keyword).unwrap_or((32, Sign::Signed));
+        ParamType::Signing(sign) => ResolvedType::Signing(*sign),
+        ParamType::Integer { keyword, sign } => {
+            let (width, default) = eval::integer_type(keyword).unwrap_or((32, Sign::Signed));
             ResolvedType::Integral {
                 width,
-                sign,
+                sign: sign.unwrap_or(default),
                 range: None,
+                two_state: is_two_state(keyword),
             }
         }
-        ParamType::Range { msb, lsb, signed } => {
+        ParamType::Range {
+            msb,
+            lsb,
+            signed,
+            two_state,
+        } => {
             let msb = eval::eval(cx, msb);
             let lsb = eval::eval(cx, lsb);
             let (Some(left), Some(right)) = (msb.to_i128(), lsb.to_i128()) else {
@@ -210,6 +258,7 @@ pub(super) fn resolve_type(
                     Sign::Unsigned
                 },
                 range: Some((left, right)),
+                two_state: *two_state,
             }
         }
     }
@@ -225,7 +274,16 @@ pub(super) fn convert(
     match ty {
         ResolvedType::Inferred => value,
         ResolvedType::Error => Value::Error,
-        ResolvedType::Integral { width, sign, .. } => to_integer(cx, value, width, sign, node),
+        ResolvedType::Signing(sign) => match value {
+            Value::Int(bits, _) => Value::Int(bits, sign),
+            other => other,
+        },
+        ResolvedType::Integral {
+            width,
+            sign,
+            two_state,
+            ..
+        } => to_integer(cx, value, width, sign, two_state, node),
         ResolvedType::Real => match value {
             Value::Real(_) => value,
             Value::Int(_, _) => match value.to_f64() {
@@ -252,12 +310,29 @@ fn to_integer(
     value: Value,
     width: u32,
     sign: Sign,
+    two_state: bool,
     node: &SyntaxNode,
 ) -> Value {
     match value {
         // The value is extended as its own signedness says, then read with
-        // the type's (IEEE 1364-2005 §5.4, §5.5.1).
-        Value::Int(bits, value_sign) => Value::Int(bits.resized(width, value_sign), sign),
+        // the type's (IEEE 1364-2005 §5.4, §5.5.1). A two-state type has no x
+        // or z: they become 0.
+        Value::Int(bits, value_sign) => {
+            let mut bits = bits.resized(width, value_sign);
+            if two_state && !bits.is_two_state() {
+                bits = Vec4::from_bits(
+                    &bits
+                        .to_bits()
+                        .into_iter()
+                        .map(|bit| match bit {
+                            Bit::One => Bit::One,
+                            _ => Bit::Zero,
+                        })
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Value::Int(bits, sign)
+        }
         Value::Real(real) => {
             Value::Int(Vec4::from_u128(width, eval::round_real(real) as u128), sign)
         }
