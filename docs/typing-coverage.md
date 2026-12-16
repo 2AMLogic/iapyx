@@ -142,8 +142,8 @@ reference printed and fails when a pin moves and the answer moves with it.
 
 ### The size of a real variable
 
-For `real r;`, Icarus Verilog 13.0 reports 1 for `$bits(r)` and Verilator
-5.050 reports 64. IEEE 1800-2017 §20.6.2 restricts the argument to the
+For `real r;`, Icarus Verilog 13.0 reports 1 for `$bits(r)` and
+Verilator 5.054 reports 64. IEEE 1800-2017 §20.6.2 restricts the argument to the
 bit-stream types defined in §6.24.3. That list excludes real types, so
 iapyx diagnoses the call. `$realtobits(r)` gives its 64-bit encoding.
 
@@ -172,7 +172,7 @@ is zero-sized, signed or a compound expression (it aborts).
   it as unsupported, at the construct.
 - On 2026-12-16, Icarus Verilog 13.0 matched all 556 four-state expressions.
   Across 655 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.050 made 1,268 comparisons with zero mismatches. The command is in
+  Verilator 5.054 made 1,268 comparisons with zero mismatches. The command is in
   [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table

@@ -577,6 +577,12 @@ impl Frame {
         self.step(evaluator, range)?;
         match statement.kind() {
             ast::StmtKind::Null => Ok(Flow::Next),
+            ast::StmtKind::Unclassified => {
+                evaluator
+                    .diags
+                    .unsupported(range, "an unrecognized statement in a constant function");
+                Err(())
+            }
             ast::StmtKind::Seq(block) => self.scoped(|frame| {
                 for item in block.items() {
                     frame.declare(evaluator, &item)?;

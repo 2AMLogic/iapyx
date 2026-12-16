@@ -45,7 +45,7 @@ fn fixture(decls: &str, language: Language) -> Fixture {
     Fixture { scope, language }
 }
 
-fn module_items(parse: &iapyx_syntax::Parse) -> Vec<ast::Item> {
+pub(super) fn module_items(parse: &iapyx_syntax::Parse) -> Vec<ast::Item> {
     let module = ast::ModuleDecl::cast(
         parse
             .syntax()

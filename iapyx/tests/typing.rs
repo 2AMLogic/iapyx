@@ -1076,6 +1076,29 @@ fn a_constant_function_reports_what_it_may_not_contain() {
     }
 }
 
+#[test]
+fn an_unclassified_statement_stops_constant_function_evaluation() {
+    let source = "module m; function f; input a; begin f = a; (* k *) +; end endfunction endmodule";
+    let parse = iapyx_syntax::parse(source);
+    assert!(!parse.is_ok());
+    let mut scope = iapyx::typing::MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    let call = expr(&scope, "f(1)");
+    let result = with_scope(&scope, &mut diagnostics, |evaluator| {
+        evaluator.evaluate(&call, None)
+    });
+    assert_eq!(result, None);
+    let [diagnostic] = diagnostics.unsupported_constructs() else {
+        panic!("unexpected diagnostics: {:?}", diagnostics.messages());
+    };
+    assert!(diagnostic.message.contains("unrecognized statement"));
+    let (start, end) = diagnostic.range.as_usize();
+    assert_eq!(source[start..end].trim(), "(* k *) +;");
+}
+
 /// Every statement a constant function runs, and every pass of a loop,
 /// costs a step of a budget; past it the call is reported, not waited for.
 #[test]
