@@ -2725,8 +2725,8 @@ impl<'s> Parser<'s> {
                 self.bump();
                 // `->> event`: the nonblocking event trigger of IEEE 1800
                 // (§15.5.1), whose `>` the lexer reads on its own.
-                if self.is_sv() {
-                    self.eat(GT);
+                if self.is_sv() && self.eat(GT) {
+                    self.delay_or_event_control();
                 }
                 self.hier_name();
                 self.expect(SEMI);
@@ -3174,9 +3174,9 @@ impl<'s> Parser<'s> {
             self.open_before(start, BINARY_EXPR);
             self.bump();
             if context == ExprContext::PredicateTerm {
-                self.expr_in(context);
+                self.boolean_expr_in(context);
             } else {
-                self.expr();
+                self.boolean_expr();
             }
             self.complete(start);
         }

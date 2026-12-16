@@ -86,7 +86,11 @@ Parentheses preserve the enclosing assertion grammar. Inside a sequence,
 they can group a sequence such as `(a ##1 b)`. Inside a property, they can
 also group a property such as `(a |=> b)`. The branches of a property's
 `if` and `case` are properties. In either grammar a `[` after an operand
-may open a repetition such as `[*3]`.
+may open a repetition such as `[*3]`. The property operators `strong` and
+`weak` each take a sequence as their operand. Assertion operands and
+conditions can carry a distribution. For example, in
+`a dist {0 := 1, 1 := 3} ##1 b`, the first operand is a `DistExpr` that
+contains both weights.
 
 ## Lossless by construction
 
@@ -321,6 +325,8 @@ the file still parses.
 - A `checker` in the middle of a file is skipped to its `endchecker`,
   counting the nested ones; a statement of the checker half is skipped to
   its `;`, or to the end of a block it opened.
+- A class declaration can specify its lifetime before the name, as in
+  `class automatic C` or `class static C`.
 - A method may be declared outside its class, `function void C::m()`, and
   the name keeps its scope in one `NAME` node; a constructor is `function
   new`, and its label after `endfunction` may be `new` (§8.7, §8.24). A
@@ -337,7 +343,9 @@ the file still parses.
 - The lexer reads `|=>` as `|` then `=>`, `|->` as `|` then `->`, and
   `##`, `#-#` and `#=#` as the tokens they are made of; the parser reads
   each as one property operator. The nonblocking event trigger `->>` is
-  likewise `->` then `>` (§15.5.1). For the `#1step` input skew of a
+  likewise `->` then `>` (§15.5.1). Its `EVENT_TRIGGER` node includes
+  any delay or event control before the target, as in `->> #2 ready;`.
+  For the `#1step` input skew of a
   clocking block, `CLOCKING_SKEW` holds `DELAY_CONTROL` for `#1` and
   the identifier token `step` (§14.4).
 - Value and type parameters in module and class headers may omit their

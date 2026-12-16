@@ -326,6 +326,7 @@ fn every_keyword_of_ieee_1800_is_one_only_when_the_text_is_read_as_ieee_1800() {
         "solve",
         "static",
         "string",
+        "strong",
         "struct",
         "super",
         "sync_accept_on",
@@ -347,6 +348,7 @@ fn every_keyword_of_ieee_1800_is_one_only_when_the_text_is_read_as_ieee_1800() {
         "virtual",
         "void",
         "wait_order",
+        "weak",
         "wildcard",
         "with",
         "within",
@@ -4929,5 +4931,172 @@ fn strength_operators_take_a_sequence_operand() {
             assert_eq!(parsed.syntax().text(), source);
             assert!(!parsed.is_ok(), "accepted a property operand in {source}");
         }
+    }
+}
+
+#[test]
+fn scoped_values_start_assertion_bodies() {
+    for local in ["", "cfg::word_t saved;"] {
+        let parsed = ok(&format!(
+            "package cfg; typedef bit word_t; localparam bit ON = 1; endpackage
+             module m(input a);
+               property p; {local} cfg::ON |-> a; endproperty
+               sequence s; {local} cfg::ON ##1 a; endsequence
+               wire after;
+             endmodule"
+        ));
+        let items = items(&parsed);
+        let [Item::Property(p), Item::Sequence(s), Item::Net(_)] = items.as_slice() else {
+            panic!("unexpected module items: {items:?}");
+        };
+        for (variables, spec, body) in [
+            (p.variables().collect::<Vec<_>>(), p.spec(), "cfg::ON |-> a"),
+            (s.variables().collect(), s.spec(), "cfg::ON ##1 a"),
+        ] {
+            assert_eq!(variables.len(), usize::from(!local.is_empty()));
+            if let Some(variable) = variables.first() {
+                assert_eq!(variable.text(), local);
+            }
+            assert_eq!(spec.unwrap().expression().unwrap().text(), body);
+        }
+    }
+}
+
+#[test]
+fn strength_keywords_are_reserved_in_sequences() {
+    for op in ["strong", "weak"] {
+        for decl in [
+            format!("sequence s; {op}(a ##1 b); endsequence"),
+            format!("property p; {op}({op}(a)); endproperty"),
+            format!("property p; {op}(a ##1 ({op}(b))); endproperty"),
+            format!("property p; a ##1 ({op}(b)); endproperty"),
+            format!("property p; ({op}(a)) ##1 b; endproperty"),
+            format!("property p; {op}(a) |-> b; endproperty"),
+            format!("property p; a throughout ({op}(b)); endproperty"),
+            format!("property p; ({op}(a))[*2]; endproperty"),
+        ] {
+            let source = format!("module m(input a, b); {decl} endmodule");
+            let parsed = parse_systemverilog(&source);
+            assert_eq!(parsed.syntax().text(), source);
+            assert!(!parsed.is_ok(), "accepted {decl}");
+        }
+        let source = format!(r"sequence s; \{op} (a); endsequence");
+        assert!(matches!(
+            assertion_expr(&source, SEQUENCE_DECL),
+            Expr::Node(ExprKind::Call(_))
+        ));
+    }
+}
+
+#[test]
+fn assertions_keep_their_distributions() {
+    let dist = "a -> b dist {0 := 1, [1:2] :/ 3}";
+    for (declaration, parent) in [
+        (format!("property p; {dist}; endproperty"), PROPERTY_SPEC),
+        (
+            format!("sequence s; {dist} ##1 b; endsequence"),
+            SEQUENCE_EXPR,
+        ),
+        (
+            format!("property p; {dist} throughout b; endproperty"),
+            SEQUENCE_EXPR,
+        ),
+        (
+            format!("property p; disable iff ({dist}) b; endproperty"),
+            PROPERTY_SPEC,
+        ),
+        (
+            format!("sequence s; disable iff ({dist}) b; endsequence"),
+            PROPERTY_SPEC,
+        ),
+        (
+            format!("cover sequence (disable iff ({dist}) b);"),
+            PROPERTY_SPEC,
+        ),
+        (
+            format!("default disable iff ({dist});"),
+            DEFAULT_DISABLE_DECL,
+        ),
+        (
+            format!("property p; if ({dist}) b; endproperty"),
+            PROPERTY_IF,
+        ),
+        (
+            format!("property p; case ({dist}) 0: b; endcase endproperty"),
+            PROPERTY_CASE,
+        ),
+        (
+            format!("property p; case (b) 0, {dist}: b; endcase endproperty"),
+            CASE_ITEM,
+        ),
+        (
+            format!("property p; accept_on ({dist}) b; endproperty"),
+            PAREN_EXPR,
+        ),
+    ] {
+        let parsed = ok(&format!(
+            "module m(input a, b); {declaration} wire after; endmodule"
+        ));
+        let items = items(&parsed);
+        assert!(
+            matches!(items.as_slice(), [_, Item::Net(_)]),
+            "{declaration}"
+        );
+        let distribution =
+            ast::DistExpr::cast(node(&parsed, parent).child_node(DIST_EXPR).unwrap()).unwrap();
+        assert_eq!(distribution.text(), dist);
+        assert_eq!(distribution.expression().unwrap().text(), "a -> b");
+        assert_eq!(distribution.items().count(), 2);
+    }
+    for invalid in [
+        "disable iff ((a ##1 b)) b",
+        "if (a |-> b) b",
+        "a dist {0 := (a ##1 b)}",
+    ] {
+        let source = format!("module m(input a, b); property p; {invalid}; endproperty endmodule");
+        assert!(!parse_systemverilog(&source).is_ok(), "{invalid}");
+    }
+}
+
+#[test]
+fn nonblocking_event_triggers_include_their_optional_timing_control() {
+    for (control, kind) in [
+        ("#2", DELAY_CONTROL),
+        ("@(posedge clk)", EVENT_CONTROL),
+        ("repeat (2) @(posedge clk)", EVENT_CONTROL),
+    ] {
+        let statement = format!("->> {control} ready;");
+        let parsed = ok(&format!(
+            "module m(input clk); event ready; initial {statement} endmodule"
+        ));
+        let trigger = ast::EventTrigger::cast(node(&parsed, EVENT_TRIGGER)).unwrap();
+        assert_eq!(trigger.text(), statement);
+        assert!(trigger.is_nonblocking());
+        assert_eq!(trigger.syntax().child_node(kind).unwrap().text(), control);
+        assert_eq!(trigger.event().unwrap().text(), "ready");
+
+        let blocking =
+            format!("module m(input clk); event ready; initial -> {control} ready; endmodule");
+        assert!(!parse_systemverilog(&blocking).is_ok(), "{blocking}");
+    }
+}
+
+#[test]
+fn classes_accept_explicit_lifetimes() {
+    for lifetime in ["automatic", "static"] {
+        let parsed = ok(&format!(
+            "module m; class {lifetime} C; int n; endclass C c; endmodule"
+        ));
+        let items = items(&parsed);
+        let [Item::Class(class), Item::Var(handle)] = items.as_slice() else {
+            panic!("unexpected module items: {items:?}");
+        };
+        assert_eq!(class.name(), Some("C"));
+        let members: Vec<_> = class.items().map(|item| item.kind()).collect();
+        let [ast::ClassItemKind::Property(n)] = members.as_slice() else {
+            panic!("unexpected class members: {members:?}");
+        };
+        assert_eq!(n.names()[0].name(), Some("n"));
+        assert_eq!(handle.names()[0].name(), Some("c"));
     }
 }

@@ -36,7 +36,7 @@ impl<'s> Parser<'s> {
 
     // ---- classes -------------------------------------------------------------
 
-    /// `class_declaration` (§A.1.2, §8.1): `[virtual] class name
+    /// `class_declaration` (§A.1.2, §8.1): `[virtual] class [lifetime] name
     /// [#( parameters )] [extends class_type [ ( arguments )]]
     /// [implements class_type {, class_type}] ; { class_item } endclass
     /// [: name]`, and an `interface class` (§8.26), whose `extends` clause
@@ -48,10 +48,13 @@ impl<'s> Parser<'s> {
             self.complete(mark);
             return;
         }
-        if !self.eat(KW_interface) {
+        if self.eat(KW_interface) {
+            self.expect(KW_class);
+        } else {
             self.eat(KW_virtual);
+            self.expect(KW_class);
+            self.opt_lifetime();
         }
-        self.expect(KW_class);
         self.name();
         if self.at(HASH) {
             self.param_list_paren();
@@ -786,13 +789,7 @@ impl<'s> Parser<'s> {
         // iff`, is read like a property's specification.
         let spec = self.start(PROPERTY_SPEC);
         self.assertion_clock();
-        if self.at(KW_disable) && self.nth(1) == KW_iff {
-            self.bump();
-            self.bump();
-            self.expect(LPAREN);
-            self.expr();
-            self.expect(RPAREN);
-        }
+        self.opt_disable_iff();
         self.sequence_expr();
         self.complete(spec);
         self.eat(SEMI);
@@ -872,8 +869,12 @@ impl<'s> Parser<'s> {
     fn assertion_variables(&mut self) {
         // A data type opens a local variable declaration; the type may span
         // several tokens (`logic [3:0]`, `int unsigned`, `pkg::t`). A cast
-        // `int'(x)` opens an expression instead.
-        while self.at(KW_var) || (self.sv_at_data_type() && self.nth(1) != APOSTROPHE) {
+        // `int'(x)` or a scoped value without a declarator opens the body.
+        while match self.kind() {
+            KW_var => true,
+            IDENT | ESCAPED_IDENT => self.sv_at_declaration(),
+            _ => self.sv_at_data_type() && self.nth(1) != APOSTROPHE,
+        } {
             let item = self.start(BLOCK_ITEM);
             if self.at(KW_var) {
                 self.sv_data_declaration(VAR_DECL);
@@ -885,7 +886,7 @@ impl<'s> Parser<'s> {
     }
 
     /// `property_spec` (§A.2.10): `[clocking_event] [disable iff (
-    /// expression )] property_expr`.
+    /// expression_or_dist )] property_expr`.
     pub(super) fn property_spec(&mut self) {
         let mark = self.start(PROPERTY_SPEC);
         self.assertion_clock();
@@ -913,7 +914,26 @@ impl<'s> Parser<'s> {
 
     fn disable_iff_condition(&mut self) {
         self.expect(KW_iff);
-        self.paren_expr();
+        self.paren_expression_or_dist();
+    }
+
+    /// An assertion test is an `expression_or_dist` (§A.2.10). Only a
+    /// sequence operand inherits the assertion grammar inside parentheses.
+    /// The list values and weights are ordinary expressions in either case.
+    fn expression_or_dist(&mut self, context: Option<AssertionContext>) {
+        let saved = core::mem::replace(&mut self.assertion_context, context);
+        self.flush_trivia();
+        let start = self.events.len();
+        self.boolean_expr();
+        self.assertion_context = None;
+        self.dist_from(start);
+        self.assertion_context = saved;
+    }
+
+    fn paren_expression_or_dist(&mut self) -> bool {
+        self.expect(LPAREN);
+        self.expression_or_dist(None);
+        self.expect(RPAREN)
     }
 
     /// The clocking event a property, a sequence or a `cover sequence` may
@@ -1002,6 +1022,7 @@ impl<'s> Parser<'s> {
         let start = self.events.len();
         self.sequence_and_or();
         if self.at_property_implication() {
+            self.require_sequence(start);
             self.open_before(start, PROPERTY_EXPR);
             self.bump();
             if matches!(self.kind(), ARROW | EQ_GT | GT) {
@@ -1046,7 +1067,7 @@ impl<'s> Parser<'s> {
     }
 
     /// `not property_expr`, `always property_expr`, `nexttime [n]
-    /// property_expr` and the `accept_on ( expression ) property_expr`
+    /// property_expr` and the `accept_on ( expression_or_dist ) property_expr`
     /// forms (§16.12).
     fn property_prefix(&mut self) {
         self.flush_trivia();
@@ -1062,8 +1083,10 @@ impl<'s> Parser<'s> {
         ]);
         let not = self.at(KW_not);
         self.bump();
-        if abort && self.at_paren_expr() {
-            self.paren_expr_node();
+        if abort {
+            let condition = self.start(PAREN_EXPR);
+            self.paren_expression_or_dist();
+            self.complete(condition);
         } else if self.at(LBRACKET) {
             self.select();
         }
@@ -1073,13 +1096,6 @@ impl<'s> Parser<'s> {
             self.property_iff();
         }
         self.events.push(Event::Finish);
-    }
-
-    /// Whether `strong (` or `weak (` stands here: the strength operators
-    /// of a property (§16.12.2). They are spelled as identifiers by the
-    /// lexer.
-    fn at_property_strength(&self) -> bool {
-        self.at(IDENT) && matches!(self.text(), "strong" | "weak") && self.nth(1) == LPAREN
     }
 
     /// `strong ( sequence_expr )` and `weak ( sequence_expr )` (§16.12.2).
@@ -1130,52 +1146,66 @@ impl<'s> Parser<'s> {
         if self.assertion_context == Some(AssertionContext::Property) && self.at_property_prefix() {
             self.property_prefix();
         } else if self.assertion_context == Some(AssertionContext::Property)
-            && self.at_property_strength()
+            && self.at_any(&[KW_strong, KW_weak])
         {
             self.property_strength();
         } else {
-            self.sequence_within();
+            self.sequence_binary(0);
         }
         self.leave();
     }
 
-    /// `sequence_expr within sequence_expr` and `... intersect ...`.
-    fn sequence_within(&mut self) {
-        self.flush_trivia();
-        let start = self.events.len();
-        self.sequence_throughout();
-        while self.at(KW_within) || self.at(KW_intersect) {
-            self.open_before(start, SEQUENCE_EXPR);
-            self.bump();
-            self.sequence_throughout();
-            self.events.push(Event::Finish);
+    /// A parenthesized operand or an `and`/`or` can be a sequence or a
+    /// property. Once the following operator requires a sequence, check the
+    /// operand already read. A call's arguments have their own grammar.
+    fn require_sequence(&mut self, start: usize) {
+        if self.assertion_context != Some(AssertionContext::Property) {
+            return;
+        }
+        let mut skipped = 0usize;
+        for event in &self.events[start..] {
+            match event {
+                Event::Start(PROPERTY_EXPR | PROPERTY_IF | PROPERTY_CASE) if skipped == 0 => {
+                    self.error("expected a sequence operand, found a property");
+                    return;
+                }
+                Event::Start(EXPR | PAREN_EXPR | SEQUENCE_EXPR) if skipped == 0 => {}
+                Event::Start(_) => skipped += 1,
+                Event::Finish => skipped = skipped.saturating_sub(1),
+                Event::Token(..) => {}
+            }
         }
     }
 
-    /// `expression throughout sequence_expr` (§16.9).
-    fn sequence_throughout(&mut self) {
+    /// Sequence-only binary operators (§16.9), left-associative within
+    /// each precedence level. The right operand is always a sequence.
+    fn sequence_binary(&mut self, min_precedence: u8) {
         self.flush_trivia();
         let start = self.events.len();
-        self.sequence_delay();
-        while self.at(KW_throughout) {
-            self.open_before(start, SEQUENCE_EXPR);
-            self.bump();
-            self.sequence_delay();
-            self.events.push(Event::Finish);
-        }
-    }
-
-    /// `sequence_expr cycle_delay_range sequence_expr`, to the left.
-    fn sequence_delay(&mut self) {
-        self.flush_trivia();
-        let start = self.events.len();
+        let saved = self.assertion_context;
         self.sequence_operand();
-        while self.at(HASH) && self.nth(1) == HASH {
+        loop {
+            let precedence = match self.kind() {
+                KW_within | KW_intersect => 1,
+                KW_throughout => 2,
+                HASH if self.nth(1) == HASH => 3,
+                _ => break,
+            };
+            if precedence < min_precedence {
+                break;
+            }
+            self.require_sequence(start);
+            self.assertion_context = Some(AssertionContext::Sequence);
             self.open_before(start, SEQUENCE_EXPR);
-            self.cycle_delay_range();
-            self.sequence_operand();
+            if self.at(HASH) {
+                self.cycle_delay_range();
+            } else {
+                self.bump();
+            }
+            self.sequence_binary(precedence + 1);
             self.events.push(Event::Finish);
         }
+        self.assertion_context = saved;
     }
 
     /// One operand of a sequence (§A.2.10 `sequence_expr`): a boolean
@@ -1198,8 +1228,10 @@ impl<'s> Parser<'s> {
             self.flush_trivia();
             let start = self.events.len();
             self.open_before(start, SEQUENCE_EXPR);
+            let saved = self.assertion_context.replace(AssertionContext::Sequence);
             self.cycle_delay_range();
             self.sequence_operand();
+            self.assertion_context = saved;
             self.events.push(Event::Finish);
             return;
         }
@@ -1228,10 +1260,11 @@ impl<'s> Parser<'s> {
         }
         self.flush_trivia();
         let start = self.events.len();
-        self.boolean_expr();
+        self.expression_or_dist(self.assertion_context);
         // The repetition and its operand are one sequence expression, so
         // the operand's text and the repetition are read together.
         if self.at_sequence_repeat() {
+            self.require_sequence(start);
             self.open_before(start, SEQUENCE_EXPR);
             let mark = self.start(SEQUENCE_REPEAT);
             self.sequence_repeat();
@@ -1352,11 +1385,11 @@ impl<'s> Parser<'s> {
         self.assertion_context = saved;
     }
 
-    /// `if ( expression ) property_expr [else property_expr]` (§A.2.10).
+    /// `if ( expression_or_dist ) property_expr [else property_expr]` (§A.2.10).
     fn property_conditional(&mut self) {
         let mark = self.start(PROPERTY_IF);
         self.bump();
-        if self.paren_expr() {
+        if self.paren_expression_or_dist() {
             self.property_iff();
             if self.eat(KW_else) {
                 self.property_iff();
@@ -1365,12 +1398,12 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `case ( expression ) expression : property_expr ; ... endcase`
+    /// `case ( expression_or_dist ) expression_or_dist : property_expr ; ... endcase`
     /// (§A.2.10).
     fn property_case(&mut self) {
         let mark = self.start(PROPERTY_CASE);
         self.bump();
-        self.paren_expr();
+        self.paren_expression_or_dist();
         while !self.at_any(&[KW_endcase, EOF]) && !self.at_end_of_description() {
             let before = self.raw();
             self.reset_suppress();
@@ -1384,7 +1417,7 @@ impl<'s> Parser<'s> {
             } else if self.at_expr_start() {
                 let item = self.start(CASE_ITEM);
                 loop {
-                    self.expr();
+                    self.expression_or_dist(None);
                     if !self.eat(COMMA) {
                         break;
                     }
