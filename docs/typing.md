@@ -115,9 +115,6 @@ type in another scope.
   generated constant expressions, each written three times into a module
   (as an untyped parameter, in a 12-bit unsigned and in a 20-bit signed
   assignment context), run through the pinned Icarus Verilog and Verilator
-  and compared with this crate: 562 expressions with `x` and `z` against
-  Icarus Verilog alone, and 1244 known ones against both, with the IEEE
-  1800 constructs Icarus Verilog 13.0 does not read checked against
-  Verilator alone. The references are compared with each other too; where
-  they disagree, the standard decides and the disagreement is recorded in
-  [the coverage table](typing-coverage.md#reference-disagreements).
+  and compared with this crate. The coverage report gives the
+  [case and comparison counts](typing-coverage.md#how-the-table-is-kept-true)
+  and records [reference disagreements](typing-coverage.md#reference-disagreements).

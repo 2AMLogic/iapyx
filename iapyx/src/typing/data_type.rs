@@ -10,7 +10,7 @@
 
 use std::fmt;
 
-use iapyx_value::Sign;
+use iapyx_value::{Sign, Vec4};
 
 /// A declared range `[left:right]` of a dimension, as written: descending
 /// as `[7:0]` usually, or ascending (IEEE 1364-2005 §3.4, §3.10).
@@ -275,11 +275,11 @@ impl StructType {
     }
 }
 
-/// One name of an enum, with its value when the value is known.
+/// One name of an enum and its encoding in the base type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnumName {
     pub name: String,
-    pub value: Option<i128>,
+    pub value: Vec4,
 }
 
 /// An enum: its base type and its names in order (IEEE 1800-2017 §6.19).
@@ -578,7 +578,7 @@ impl fmt::Display for DataType {
 mod tests {
     use super::{
         ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, Range,
-        RealType, Sign, StructType, VectorType,
+        RealType, Sign, StructType, Vec4, VectorType,
     };
 
     fn record(union: bool, packed: bool, members: Vec<(&str, DataType)>) -> DataType {
@@ -642,7 +642,7 @@ mod tests {
             base: Box::new(DataType::vector(3, Sign::Unsigned)),
             names: vec![EnumName {
                 name: "A".into(),
-                value: Some(0),
+                value: Vec4::zero(3),
             }],
         });
         assert_eq!(enumeration.bit_width(), Some(3));

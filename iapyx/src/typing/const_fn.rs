@@ -12,12 +12,13 @@ use std::collections::BTreeMap;
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
-use iapyx_syntax::{SyntaxKind, SyntaxNode};
+use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::DataType;
 use crate::typing::evaluator::{Context, Evaluated, Evaluator};
 use crate::typing::expr::{integral_bits, signs_together, Selection};
+use crate::typing::operators::Operand;
 use crate::typing::scope::{Binding, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
@@ -96,7 +97,7 @@ fn initial(ty: &DataType) -> Option<Value> {
     }
     match ty {
         DataType::Real(_) => Some(Value::Real(0.0)),
-        DataType::String => Some(Value::Str(String::new())),
+        DataType::String => Some(Value::Str(Vec::new())),
         _ => None,
     }
 }
@@ -1007,15 +1008,22 @@ impl Frame {
             .syntax()
             .children_with_tokens()
             .filter_map(|element| element.into_token())
-            .map(|token| token.kind())
-            .find(|kind| is_compound_assignment(*kind));
+            .find_map(|token| compound_operator(token.kind()));
         let (ty, path) = self.selection_path(evaluator, &name, &selects)?;
-        let right = self.value_of(evaluator, &value, Some(&ty))?;
         let new = if let Some(operator) = operator {
             let current = self.selected_value(evaluator, &name, &path, range)?;
-            apply(operator, &current, &right, &ty, evaluator, range)?
+            let rhs = SyntaxElement::Node(value);
+            self.read(evaluator, |inner| {
+                inner.assignment_operator(
+                    operator,
+                    Operand::Value(&ty, &current, lvalue.syntax().text_range()),
+                    Operand::Expression(&rhs),
+                    &ty,
+                )
+            })
+            .ok_or(())?
         } else {
-            right
+            self.value_of(evaluator, &value, Some(&ty))?
         };
         self.store(&name, &path, new)
     }
@@ -1094,17 +1102,24 @@ impl Frame {
         let (ty, path) = self.selection_path(evaluator, &name, &selects)?;
         let selected = self.selected_value(evaluator, &name, &path, range)?;
         let one = Value::int(1, ty.bit_width().unwrap_or(32), Sign::Unsigned);
-        let new = apply(kind, &selected, &one, &ty, evaluator, range)?;
+        let new = evaluator
+            .assignment_operator(
+                kind,
+                Operand::Value(&ty, &selected, range),
+                Operand::Value(&ty, &one, range),
+                &ty,
+            )
+            .ok_or(())?;
         self.store(&name, &path, new)
     }
 
-    /// Stores a whole variable or only the destination bits of a packed select.
+    /// Stores the converted value in a whole variable or a packed select.
     fn store(&mut self, name: &str, path: &[Selection], value: Value) -> Ran {
         let Some(Binding::Value { ty, value: slot }) = self.variables.get_mut(name) else {
             return Err(());
         };
         if path.is_empty() {
-            *slot = Some(value.convert_to(ty));
+            *slot = Some(value);
         } else {
             let Some(Value::Int(base, _)) = slot else {
                 return Err(());
@@ -1125,75 +1140,21 @@ fn report<T>(
     Err(())
 }
 
-/// Whether a token is a compound assignment operator.
-fn is_compound_assignment(kind: SyntaxKind) -> bool {
-    matches!(
-        kind,
-        SyntaxKind::PLUS_EQ
-            | SyntaxKind::DASH_EQ
-            | SyntaxKind::STAR_EQ
-            | SyntaxKind::SLASH_EQ
-            | SyntaxKind::PERCENT_EQ
-            | SyntaxKind::AMP_EQ
-            | SyntaxKind::PIPE_EQ
-            | SyntaxKind::CARET_EQ
-            | SyntaxKind::SHL_EQ
-            | SyntaxKind::SHR_EQ
-            | SyntaxKind::ASHL_EQ
-            | SyntaxKind::ASHR_EQ
-    )
-}
-
-/// A binary operator applied to two values at the width of their type.
-fn apply(
-    operator: SyntaxKind,
-    left: &Value,
-    right: &Value,
-    ty: &DataType,
-    evaluator: &mut Evaluator<'_>,
-    range: TextRange,
-) -> Result<Value, ()> {
-    if ty.is_real() {
-        let (Some(left), Some(right)) = (left.as_real(), right.as_real()) else {
-            return Ok(Value::Real(f64::NAN));
-        };
-        return Ok(Value::Real(match operator {
-            SyntaxKind::PLUS | SyntaxKind::PLUS_EQ => left + right,
-            SyntaxKind::DASH | SyntaxKind::DASH_EQ => left - right,
-            SyntaxKind::STAR | SyntaxKind::STAR_EQ => left * right,
-            SyntaxKind::SLASH | SyntaxKind::SLASH_EQ => left / right,
-            SyntaxKind::PERCENT | SyntaxKind::PERCENT_EQ => left % right,
-            _ => return report(evaluator, range, "this operator needs integral operands"),
-        }));
-    }
-    let Some(width) = ty.bit_width() else {
-        return report(
-            evaluator,
-            range,
-            "this operator needs integral or real operands",
-        );
-    };
-    let sign = ty.sign().unwrap_or_default();
-    let (Some(left), Some(right)) = (integral_bits(left), integral_bits(right)) else {
-        return Err(());
-    };
-    let left = left.resized(width, sign);
-    let right = right.resized(width, sign);
-    Ok(Value::Int(
-        match operator {
-            SyntaxKind::PLUS | SyntaxKind::PLUS_EQ => left.add(&right, width, sign),
-            SyntaxKind::DASH | SyntaxKind::DASH_EQ => left.sub(&right, width, sign),
-            SyntaxKind::STAR | SyntaxKind::STAR_EQ => left.mul(&right, width, sign),
-            SyntaxKind::SLASH | SyntaxKind::SLASH_EQ => left.div(&right, width, sign),
-            SyntaxKind::PERCENT | SyntaxKind::PERCENT_EQ => left.rem(&right, width, sign),
-            SyntaxKind::AMP | SyntaxKind::AMP_EQ => left.and(&right, width, sign),
-            SyntaxKind::PIPE | SyntaxKind::PIPE_EQ => left.or(&right, width, sign),
-            SyntaxKind::CARET | SyntaxKind::CARET_EQ => left.xor(&right, width, sign),
-            SyntaxKind::SHL | SyntaxKind::SHL_EQ => left.shl(&right, width, sign),
-            SyntaxKind::SHR | SyntaxKind::SHR_EQ => left.shr(&right, width, sign),
-            SyntaxKind::ASHL | SyntaxKind::ASHL_EQ => left.shl(&right, width, sign),
-            _ => left.shr_arithmetic(&right, width, sign),
-        },
-        sign,
-    ))
+/// The binary operator named by a compound assignment token.
+fn compound_operator(kind: SyntaxKind) -> Option<SyntaxKind> {
+    Some(match kind {
+        SyntaxKind::PLUS_EQ => SyntaxKind::PLUS,
+        SyntaxKind::DASH_EQ => SyntaxKind::DASH,
+        SyntaxKind::STAR_EQ => SyntaxKind::STAR,
+        SyntaxKind::SLASH_EQ => SyntaxKind::SLASH,
+        SyntaxKind::PERCENT_EQ => SyntaxKind::PERCENT,
+        SyntaxKind::AMP_EQ => SyntaxKind::AMP,
+        SyntaxKind::PIPE_EQ => SyntaxKind::PIPE,
+        SyntaxKind::CARET_EQ => SyntaxKind::CARET,
+        SyntaxKind::SHL_EQ => SyntaxKind::SHL,
+        SyntaxKind::SHR_EQ => SyntaxKind::SHR,
+        SyntaxKind::ASHL_EQ => SyntaxKind::ASHL,
+        SyntaxKind::ASHR_EQ => SyntaxKind::ASHR,
+        _ => return None,
+    })
 }

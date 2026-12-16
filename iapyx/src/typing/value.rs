@@ -17,7 +17,8 @@ pub enum Value {
     Int(Vec4, Sign),
     /// A real; NaN when the value is unknown.
     Real(f64),
-    Str(String),
+    /// A SystemVerilog string stores bytes.
+    Str(Vec<u8>),
 }
 
 impl Value {
@@ -65,20 +66,24 @@ impl Value {
     /// most significant, unsigned (IEEE 1364-2005 §2.6.1; IEEE 1800-2017
     /// §5.9).
     pub fn string_bits(text: &str) -> Vec4 {
-        let bytes: Vec<Bit> = text
-            .bytes()
+        Self::byte_string_bits(text.as_bytes())
+    }
+
+    pub(crate) fn byte_string_bits(bytes: &[u8]) -> Vec4 {
+        let bits: Vec<Bit> = bytes
+            .iter()
             .flat_map(|byte| {
                 (0..8)
                     .rev()
                     .map(move |bit| Bit::from_bool(byte >> bit & 1 == 1))
             })
             .collect();
-        Vec4::from_bits(&bytes)
+        Vec4::from_bits(&bits)
     }
 
-    /// A string, as an integral constant.
+    /// A string constant from UTF-8 text.
     pub fn string(text: &str) -> Value {
-        Value::Str(text.to_owned())
+        Value::Str(text.as_bytes().to_vec())
     }
 
     /// The bits of an integral value.
@@ -99,11 +104,17 @@ impl Value {
         }
     }
 
-    pub fn as_str(&self) -> Option<&str> {
+    /// The string's bytes.
+    pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
-            Value::Str(text) => Some(text),
+            Value::Str(bytes) => Some(bytes),
             Value::Int(_, _) | Value::Real(_) => None,
         }
+    }
+
+    /// The string as text when its bytes are valid UTF-8.
+    pub fn as_str(&self) -> Option<&str> {
+        std::str::from_utf8(self.as_bytes()?).ok()
     }
 
     /// Whether the value is not known: an integral value with an `x` or a
@@ -156,7 +167,7 @@ impl Value {
         match self {
             Value::Int(bits, _) => bits.truth(),
             Value::Real(real) => (!real.is_nan()).then_some(*real != 0.0),
-            Value::Str(text) => Some(text.bytes().any(|byte| byte != 0)),
+            Value::Str(bytes) => Some(bytes.iter().any(|&byte| byte != 0)),
         }
     }
 
@@ -202,8 +213,8 @@ impl Value {
                     Value::Real(real) => {
                         Value::Int(round_to_bits(*real, width, target.is_two_state()), sign)
                     }
-                    Value::Str(text) => Value::Int(
-                        Value::string_bits(text).resized(width, Sign::Unsigned),
+                    Value::Str(bytes) => Value::Int(
+                        Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
                         sign,
                     ),
                 }
@@ -216,8 +227,8 @@ impl Value {
                     Value::Real(real) => {
                         Value::Int(round_to_bits(*real, width, target.is_two_state()), sign)
                     }
-                    Value::Str(text) => Value::Int(
-                        Value::string_bits(text).resized(width, Sign::Unsigned),
+                    Value::Str(bytes) => Value::Int(
+                        Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
                         sign,
                     ),
                 }
@@ -234,11 +245,8 @@ impl Value {
             DataType::Real(_) => Value::Real(self.as_real().unwrap_or(f64::NAN)),
             DataType::String => match self {
                 Value::Str(_) => self.clone(),
-                Value::Real(real) => Value::Str(real.to_string()),
-                Value::Int(bits, _) => {
-                    let bytes: Vec<u8> = bytes_of(bits);
-                    Value::Str(String::from_utf8_lossy(&bytes).into_owned())
-                }
+                Value::Real(real) => Value::Str(real.to_string().into_bytes()),
+                Value::Int(bits, _) => Value::Str(bytes_of(bits)),
             },
             DataType::Array(_)
             | DataType::Struct(_)
@@ -289,21 +297,40 @@ fn shortreal_of_bits(bits: &Vec4, sign: Sign) -> f32 {
     }
 }
 
-/// The bits of a known integral value read as a real, two's complement
-/// when the sign is signed. Any width converts, a bit at a time.
+/// Convert a known integer's magnitude to binary64 after taking its sign
+/// in two's complement.
 fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
-    let mut magnitude = 0f64;
-    for i in (0..bits.width()).rev() {
-        magnitude *= 2.0;
-        if bits.bit(i) == Bit::One {
-            magnitude += 1.0;
-        }
+    if sign.is_signed() && bits.width() > 0 && bits.bit(bits.width() - 1) == Bit::One {
+        return -unsigned_real(&bits.neg(bits.width(), sign));
     }
-    if sign == Sign::Signed && bits.width() > 0 && bits.bit(bits.width() - 1) == Bit::One {
-        magnitude - 2f64.powi(bits.width() as i32)
-    } else {
-        magnitude
+    unsigned_real(bits)
+}
+
+fn unsigned_real(bits: &Vec4) -> f64 {
+    if let Some(value) = bits.to_u128() {
+        return value as f64;
     }
+    let words = bits.one_plane();
+    let Some(last) = words.iter().rposition(|&word| word != 0) else {
+        return 0.0;
+    };
+    let width = last as u32 * 64 + (64 - words[last].leading_zeros());
+    if width > 1024 {
+        return f64::INFINITY;
+    }
+    // Retain the leading 53 bits and round once, using the next bit and
+    // every bit below it to distinguish a tie from a value above halfway.
+    let discarded = width.saturating_sub(f64::MANTISSA_DIGITS);
+    let mut significand = (discarded..width).rev().fold(0u64, |value, i| {
+        (value << 1) | u64::from(bits.bit(i) == Bit::One)
+    });
+    if discarded > 0
+        && bits.bit(discarded - 1) == Bit::One
+        && (significand & 1 == 1 || (0..discarded - 1).any(|i| bits.bit(i) == Bit::One))
+    {
+        significand += 1;
+    }
+    significand as f64 * 2f64.powi(discarded as i32)
 }
 
 /// Every `x` and `z` of a two-state conversion becomes `0` (IEEE 1800-2017
@@ -369,7 +396,16 @@ impl core::fmt::Display for Value {
         match self {
             Value::Int(bits, _) => write!(f, "{}'b{}", bits.width(), bits),
             Value::Real(real) => write!(f, "{real}"),
-            Value::Str(text) => write!(f, "{text:?}"),
+            Value::Str(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) => write!(f, "{text:?}"),
+                Err(_) => {
+                    let escaped: String = bytes
+                        .iter()
+                        .flat_map(|&byte| std::ascii::escape_default(byte).map(char::from))
+                        .collect();
+                    write!(f, "\"{escaped}\"")
+                }
+            },
         }
     }
 }

@@ -245,7 +245,7 @@ pub fn dec(value: &Value) -> String {
             None => "x".to_string(),
         },
         Value::Real(number) => format!("{number}"),
-        Value::Str(text) => text.clone(),
+        Value::Str(bytes) => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
 

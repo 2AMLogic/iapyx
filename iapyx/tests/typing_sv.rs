@@ -16,6 +16,7 @@ use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
     MapScope, Member, Range, Sign, StructType, Value, VectorType,
 };
+use iapyx_value::Vec4;
 
 fn vector(element: ElementType, sign: Sign, dims: &[Range]) -> DataType {
     DataType::Vector(VectorType {
@@ -360,19 +361,19 @@ fn enums_take_their_base_type_and_number_their_names() {
         names: vec![
             EnumName {
                 name: "A".to_owned(),
-                value: Some(0),
+                value: Vec4::zero(3),
             },
             EnumName {
                 name: "B".to_owned(),
-                value: Some(1),
+                value: Vec4::from_u128(3, 1),
             },
             EnumName {
                 name: "C".to_owned(),
-                value: Some(5),
+                value: Vec4::from_u128(3, 5),
             },
             EnumName {
                 name: "D".to_owned(),
-                value: Some(6),
+                value: Vec4::from_u128(3, 6),
             },
         ],
     });
@@ -395,15 +396,15 @@ fn enums_take_their_base_type_and_number_their_names() {
             names: vec![
                 EnumName {
                     name: "X".to_owned(),
-                    value: Some(0)
+                    value: Vec4::zero(32),
                 },
                 EnumName {
                     name: "Y".to_owned(),
-                    value: Some(1)
+                    value: Vec4::from_u128(32, 1),
                 },
                 EnumName {
                     name: "Z".to_owned(),
-                    value: Some(2)
+                    value: Vec4::from_u128(32, 2),
                 },
             ],
         })))
@@ -1289,6 +1290,183 @@ fn nested_packed_assignments_update_only_the_selected_bits() {
         ("add()", 0x3d),
     ] {
         assert_eq!(eval_sv(&scope, call).to_u128(), Some(value), "{call}");
+    }
+}
+
+#[test]
+fn compound_assignments_match_their_expanded_binary_operators() {
+    for (operator, initial, operand, expected) in [
+        ("+", "3", 19, 6),
+        ("-", "3", 19, 0),
+        ("*", "3", 19, 9),
+        ("/", "12", 16, 0),
+        ("%", "12", 19, 12),
+        ("&", "13", 19, 1),
+        ("|", "13", 19, 15),
+        ("^", "13", 19, 14),
+        ("<<", "3", 16, 0),
+        (">>", "3", 16, 0),
+        ("<<<", "3", 16, 0),
+        (">>>", "3", 16, 0),
+        ("+", "3", -16, 3),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "function automatic logic [3:0] compound(input int k); logic [3:0] v; \
+             v = {initial}; v {operator}= k; return v; endfunction \
+             function automatic logic [3:0] expanded(input int k); logic [3:0] v; \
+             v = {initial}; v = v {operator} k; return v; endfunction"
+        ));
+        let actual = eval_sv(&scope, &format!("compound({operand})"));
+        assert_eq!(
+            actual,
+            eval_sv(&scope, &format!("expanded({operand})")),
+            "{operator}="
+        );
+        assert_eq!(actual.to_u128(), Some(expected), "{operator}=");
+    }
+
+    let scope = scope_of_sv(
+        "function automatic logic signed [3:0] shift(input int k); logic signed [3:0] v; \
+         v = -7; v >>>= k; return v; endfunction \
+         function automatic int mixed(); int v; v = 3; v *= 1.5; return v; endfunction \
+         function automatic logic [3:0] unsigned_divisor(input int unsigned k); \
+         logic signed [3:0] v; v = -4; v /= k; return v; endfunction \
+         function automatic logic [3:0] contextual(input logic [3:0] k); \
+         logic [3:0] v; v = 12; v /= k + 8'd16; return v; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "shift(16)").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "mixed()").to_i128(), Some(5));
+    assert_eq!(eval_sv(&scope, "unsigned_divisor(3)").to_u128(), Some(4));
+    assert_eq!(eval_sv(&scope, "contextual(0)").to_u128(), Some(0));
+}
+
+#[test]
+fn signed_wide_values_convert_to_real_before_mixed_arithmetic() {
+    let scope = scope_of_sv(
+        "localparam logic signed [63:0] N = -1; \
+         localparam logic signed [255:0] W = -1; \
+         localparam logic signed [63:0] MIN = 64'sh8000000000000000;",
+    );
+    for (expression, expected) in [
+        ("real'(N)", -1.0),
+        ("N + 1.0", 0.0),
+        ("real'(W)", -1.0),
+        ("real'(MIN)", -2f64.powi(63)),
+        ("real'(128'd9007199254740993)", 2f64.powi(53)),
+        ("real'(128'd18014398509481987)", 2f64.powi(54) + 4.0),
+        ("real'((256'd1 << 200) + (256'd1 << 147))", 2f64.powi(200)),
+        (
+            "real'((256'd1 << 200) + (256'd1 << 147) + 1)",
+            2f64.powi(200) + 2f64.powi(148),
+        ),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression),
+            Value::Real(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn string_escapes_contribute_one_byte_each() {
+    let scope = MapScope::new();
+    for (expression, width, bytes) in [
+        (r#""\x41Z""#, 16, 0x415a),
+        (r#""\377""#, 8, 0xff),
+        (r#""\x4142""#, 24, 0x413432),
+        (r#""\xF?""#, 16, 0x0f3f),
+        (r#""\x80""#, 8, 0x80),
+        (r#""a\000b""#, 24, 0x610062),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression).bit_width(),
+            Some(width),
+            "{expression}"
+        );
+        assert_eq!(
+            eval_sv(&scope, expression).to_u128(),
+            Some(bytes),
+            "{expression}"
+        );
+    }
+    let scope = scope_of_sv(r#"localparam string S = "\377Z"; localparam logic [15:0] P = S;"#);
+    assert_eq!(eval_sv(&scope, "S").as_bytes(), Some(&b"\xffZ"[..]));
+    assert_eq!(eval_sv(&scope, "P").to_u128(), Some(0xff5a));
+}
+
+#[test]
+fn enums_preserve_explicit_four_state_and_wide_encodings() {
+    let scope = scope_of_sv(
+        "typedef enum logic [1:0] { A = 2'bxx, B = 2'd2, C = 2'bz0 } state_t; \
+         typedef enum logic signed [1:0] { NEG = -1, ZERO } signed_t; \
+         typedef enum logic [255:0] { WIDE = 256'd1 << 200, NEXT } wide_t;",
+    );
+    for (expression, expected) in [
+        ("A", "2'bxx"),
+        ("state_t::A", "2'bxx"),
+        ("B", "2'b10"),
+        ("C", "2'bz0"),
+        ("NEG", "2'b11"),
+        ("ZERO", "2'b00"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "wide_t::WIDE[200]"), Value::bit(true));
+    assert_eq!(eval_sv(&scope, "NEXT[200] & NEXT[0]"), Value::bit(true));
+}
+
+#[test]
+fn enums_diagnose_invalid_encodings() {
+    for (declaration, message) in [
+        ("logic [1:0] { A=1, B=1 }", "duplicate value"),
+        ("logic [1:0] { A=2'bx0, B=2'bx0 }", "duplicate value"),
+        ("logic [1:0] { A=3, B }", "overflows"),
+        ("logic signed [1:0] { A=1, B }", "overflows"),
+        ("logic [1:0] { A=2'bxx, B }", "unknown bits"),
+        ("bit [1:0] { A=2'bxx }", "two-state"),
+        ("logic [1:0] { A=4 }", "outside the range"),
+        ("logic [1:0] { A=-1 }", "outside the range"),
+        ("logic signed [1:0] { A=2 }", "outside the range"),
+        ("logic [1:0] { A=1.0 }", "integral constant"),
+    ] {
+        let source = format!("module m; typedef enum {declaration} e; endmodule");
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("enum.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|text| text.contains(message)),
+            "{declaration}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+#[test]
+fn ambiguous_real_conditionals_keep_equal_values_and_zero_unequal_values() {
+    let scope = MapScope::new();
+    for (expression, expected) in [
+        ("1'bx ? 1.5 : 1.5", 1.5),
+        ("1'bx ? 1.5 : 2.5", 0.0),
+        ("1'bz ? 1.5 : 2.5", 0.0),
+        ("1'bx ? 1.0 : 1", 1.0),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression),
+            Value::Real(expected),
+            "{expression}"
+        );
     }
 }
 

@@ -2,10 +2,12 @@
 //! parameter, a variable, a port, a typedef or a cast writes (IEEE 1364-2005
 //! §3.11, §3.12; IEEE 1800-2017 §6.18, §6.24, §7.2, §7.3, §6.19, §A.2.2.1).
 
+use std::collections::HashSet;
+
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
-use iapyx_value::Sign;
+use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, Range, RealType,
@@ -17,7 +19,6 @@ use crate::typing::expr::Index;
 use crate::typing::scope::{Binding, MapScope, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
-use iapyx_value::Vec4;
 
 /// The parts of a type as a declaration writes them, before the names.
 #[derive(Default)]
@@ -601,53 +602,104 @@ impl Evaluator<'_> {
             },
             None => DataType::int(),
         };
-        let mut names = Vec::new();
+        let Some(width) = base.bit_width().filter(|&width| width > 0) else {
+            return self
+                .error(
+                    node.text_range(),
+                    "an enum base type shall have a bit width",
+                )
+                .ty;
+        };
+        let sign = base.sign().unwrap_or_default();
+        let mut names: Vec<EnumName> = Vec::new();
+        let mut encodings = HashSet::new();
         let mut scope = EnumScope {
             outer: self.scope,
             members: MapScope::new(),
         };
-        let mut next = 0i128;
         for name in enumeration.names() {
             let Some(text) = name.name() else { continue };
+            let range = name.syntax().text_range();
             if name.range().is_some() {
-                return self
-                    .unsupported(name.syntax().text_range(), "a range of an enum name")
-                    .ty;
+                return self.unsupported(range, "a range of an enum name").ty;
             }
-            let value = match name.value() {
-                Some(value) => {
-                    let evaluated =
-                        self.in_scope(&scope)
-                            .eval(&value, Context::of_target(&base), true);
-                    match evaluated
-                        .value
-                        .filter(|value| !value.is_unknown())
-                        .and_then(|value| value.to_i128())
+            let bits = if let Some(value) = name.value() {
+                let evaluated =
+                    self.in_scope(&scope)
+                        .value_of_node(&value, Context::of_target(&base), true);
+                if evaluated.ty == DataType::Error {
+                    return DataType::Error;
+                }
+                let Some(Value::Int(bits, value_sign)) = evaluated.value else {
+                    return self
+                        .error(
+                            value.text_range(),
+                            "the value of an enum name shall be an integral constant",
+                        )
+                        .ty;
+                };
+                if base.is_two_state() && !bits.is_two_state() {
+                    return self
+                        .error(
+                            value.text_range(),
+                            "an enum with a two-state base cannot contain x or z",
+                        )
+                        .ty;
+                }
+                let encoding = bits.resized(width, value_sign);
+                if bits.width() > width {
+                    let source_negative =
+                        value_sign.is_signed() && bits.bit(bits.width() - 1) == Bit::One;
+                    let encoding_negative = sign.is_signed() && encoding.bit(width - 1) == Bit::One;
+                    if source_negative != encoding_negative
+                        || encoding.resized(bits.width(), sign) != bits
                     {
-                        Some(number) => number,
-                        None if evaluated.ty == DataType::Error => return DataType::Error,
-                        None => {
-                            return self
-                                .error(
-                                    value.text_range(),
-                                    "the value of an enum name shall be a known constant",
-                                )
-                                .ty;
-                        }
+                        return self
+                            .error(
+                                value.text_range(),
+                                "the enum value is outside the range of its base type",
+                            )
+                            .ty;
                     }
                 }
-                None => next,
+                encoding
+            } else if let Some(previous) = names.last() {
+                if !previous.value.is_two_state() {
+                    return self
+                        .error(
+                            range,
+                            "cannot infer an enum value after a value with unknown bits",
+                        )
+                        .ty;
+                }
+                let high = if sign.is_signed() {
+                    Bit::Zero
+                } else {
+                    Bit::One
+                };
+                if previous.value.bit(width - 1) == high
+                    && (0..width - 1).all(|i| previous.value.bit(i) == Bit::One)
+                {
+                    return self
+                        .error(range, "the inferred enum value overflows its base type")
+                        .ty;
+                }
+                previous.value.add(&Vec4::from_u128(width, 1), width, sign)
+            } else {
+                Vec4::zero(width)
             };
-            next = value.wrapping_add(1);
-            let sign = base.sign().unwrap_or_default();
-            let bits = Vec4::from_u128(base.bit_width().unwrap_or(0), value as u128);
+            if !encodings.insert(bits.clone()) {
+                return self
+                    .error(range, format!("enum name `{text}` has a duplicate value"))
+                    .ty;
+            }
             scope.members.insert(
                 text,
-                Binding::constant(base.clone(), Value::Int(bits, sign)),
+                Binding::constant(base.clone(), Value::Int(bits.clone(), sign)),
             );
             names.push(EnumName {
                 name: text.to_owned(),
-                value: Some(value),
+                value: bits,
             });
         }
         DataType::Enum(EnumType {
@@ -844,13 +896,8 @@ impl MapScope {
                 if let Some((name, ty)) = Evaluator::new(self, diags).typedef(decl) {
                     if let DataType::Enum(enumeration) = &ty {
                         for member in &enumeration.names {
-                            if let Some(number) = member.value {
-                                let value = Value::Int(
-                                    Vec4::from_u128(enumeration.width(), number as u128),
-                                    enumeration.sign(),
-                                );
-                                self.insert(&member.name, Binding::constant(ty.clone(), value));
-                            }
+                            let value = Value::Int(member.value.clone(), enumeration.sign());
+                            self.insert(&member.name, Binding::constant(ty.clone(), value));
                         }
                     }
                     self.insert(&name, Binding::Type(ty));

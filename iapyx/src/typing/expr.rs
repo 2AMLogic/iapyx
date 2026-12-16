@@ -74,7 +74,7 @@ pub(crate) fn signs_together(first: Sign, second: Sign) -> Sign {
 pub(crate) fn integral_bits(value: &Value) -> Option<Vec4> {
     match value {
         Value::Int(bits, _) => Some(bits.clone()),
-        Value::Str(text) => Some(Value::string_bits(text)),
+        Value::Str(bytes) => Some(Value::byte_string_bits(bytes)),
         Value::Real(_) => None,
     }
 }
@@ -504,11 +504,13 @@ impl Evaluator<'_> {
     }
 
     pub(crate) fn string_literal(&mut self, token: &SyntaxToken, ctx: Context) -> Evaluated {
-        let text = literal::string(token.text());
-        let Ok(width) = checked_width(8 * text.len() as u32, "a string literal") else {
+        let bytes = literal::string(token.text());
+        let max_bytes = (literal::MAX_WIDTH / 8) as usize;
+        if bytes.len() > max_bytes {
             return self.error(token.text_range(), "a string literal is too long");
-        };
-        let value = integral_leaf(Value::string_bits(&text), width, Sign::Unsigned, ctx);
+        }
+        let width = 8 * bytes.len() as u32;
+        let value = integral_leaf(Value::byte_string_bits(&bytes), width, Sign::Unsigned, ctx);
         Evaluated::new(
             DataType::Vector(VectorType::of_width(width, Sign::Unsigned)),
             Some(value),
@@ -573,16 +575,7 @@ impl Evaluator<'_> {
                         format!("`{member}` is not a name of the enum `{ty}`"),
                     );
                 };
-                let Some(number) = name.value else {
-                    return self.error(
-                        node.text_range(),
-                        format!("the value of `{member}` is not known"),
-                    );
-                };
-                let value = Value::Int(
-                    Vec4::from_u128(enumeration.width(), number as u128),
-                    enumeration.sign(),
-                );
+                let value = Value::Int(name.value.clone(), enumeration.sign());
                 (ty, Some(value))
             }
             Binding::Value { ty, value } => {
@@ -667,9 +660,9 @@ impl Evaluator<'_> {
                     sign,
                 )
             }
-            Value::Str(text) if ctx.width.is_some() => integral_leaf(
-                Value::string_bits(text),
-                text.len() as u32 * 8,
+            Value::Str(bytes) if ctx.width.is_some() => integral_leaf(
+                Value::byte_string_bits(bytes),
+                bytes.len() as u32 * 8,
                 Sign::Unsigned,
                 ctx,
             ),

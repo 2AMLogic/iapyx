@@ -152,53 +152,51 @@ pub fn real(text: &str) -> Option<f64> {
     digits.parse().ok()
 }
 
-/// The characters of a string literal, its escapes read (IEEE 1364-2005
+/// The bytes of a string literal, its escapes read (IEEE 1364-2005
 /// §2.6.1; IEEE 1800-2017 §5.9.2 adds `\v`, `\f`, `\a` and `\x`).
-pub fn string(token: &str) -> String {
+pub fn string(token: &str) -> Vec<u8> {
     let inner = token
         .strip_prefix('"')
         .and_then(|text| text.strip_suffix('"'))
         .unwrap_or(token);
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
+    let mut out = Vec::with_capacity(inner.len());
+    let mut bytes = inner.bytes().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            out.push(byte);
             continue;
         }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('v') => out.push('\u{0b}'),
-            Some('f') => out.push('\u{0c}'),
-            Some('a') => out.push('\u{07}'),
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some('\n') => {}
-            Some('x') => {
-                let hex: String = chars
-                    .by_ref()
-                    .take_while(|c| c.is_ascii_hexdigit())
-                    .collect();
-                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                    out.push(char::from_u32(u32::from(byte)).unwrap_or('\u{fffd}'));
-                }
-            }
-            Some(digit) if digit.is_digit(8) => {
-                let mut value = digit.to_digit(8).unwrap_or(0);
+        match bytes.next() {
+            Some(b'n') => out.push(b'\n'),
+            Some(b't') => out.push(b'\t'),
+            Some(b'v') => out.push(0x0b),
+            Some(b'f') => out.push(0x0c),
+            Some(b'a') => out.push(0x07),
+            Some(b'\n') => {}
+            Some(b'x') => {
+                let mut value = 0;
+                let mut found = false;
                 for _ in 0..2 {
-                    match chars.clone().next().filter(|c| c.is_digit(8)) {
-                        Some(_) => {
-                            value =
-                                value * 8 + chars.next().and_then(|c| c.to_digit(8)).unwrap_or(0)
-                        }
-                        None => break,
-                    }
+                    let Some(digit) = bytes.next_if(u8::is_ascii_hexdigit) else {
+                        break;
+                    };
+                    found = true;
+                    value = value * 16 + char::from(digit).to_digit(16).unwrap_or(0) as u8;
                 }
-                out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
+                out.push(if found { value } else { b'x' });
+            }
+            Some(digit @ b'0'..=b'7') => {
+                let mut value = digit - b'0';
+                for _ in 0..2 {
+                    let Some(digit) = bytes.next_if(|digit| (b'0'..=b'7').contains(digit)) else {
+                        break;
+                    };
+                    value = (value << 3) | (digit - b'0');
+                }
+                out.push(value);
             }
             Some(other) => out.push(other),
-            None => out.push('\\'),
+            None => out.push(b'\\'),
         }
     }
     out
@@ -323,16 +321,16 @@ mod tests {
         assert_eq!(real("3.5E-3"), Some(0.0035));
         assert_eq!(real("1_0.5"), Some(10.5));
         assert_eq!(real("abc"), None);
-        assert_eq!(string("\"ab\""), "ab");
-        assert_eq!(string("\"a\\\"b\""), "a\"b");
-        assert_eq!(string("\"a\\nb\\tc\\\\d\""), "a\nb\tc\\d");
-        assert_eq!(string("\"\\101\\x42\""), "AB");
-        assert_eq!(string("\"\\7\""), "\u{7}");
-        assert_eq!(string("\"\\v\\f\\a\""), "\u{0b}\u{0c}\u{7}");
-        assert_eq!(string("\"\\\nab\""), "ab");
-        assert_eq!(string("\"\\q\""), "q");
-        assert_eq!(string("\"a\\\\\""), "a\\");
-        assert_eq!(string("bare"), "bare");
+        assert_eq!(string("\"ab\""), b"ab");
+        assert_eq!(string("\"a\\\"b\""), b"a\"b");
+        assert_eq!(string("\"a\\nb\\tc\\\\d\""), b"a\nb\tc\\d");
+        assert_eq!(string("\"\\101\\x42\""), b"AB");
+        assert_eq!(string("\"\\7\""), b"\x07");
+        assert_eq!(string("\"\\v\\f\\a\""), b"\x0b\x0c\x07");
+        assert_eq!(string("\"\\\nab\""), b"ab");
+        assert_eq!(string("\"\\q\""), b"q");
+        assert_eq!(string("\"a\\\\\""), b"a\\");
+        assert_eq!(string("bare"), b"bare");
         assert_eq!(
             LiteralError::ZeroSize.message(),
             "a number may not be zero bits wide"

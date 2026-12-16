@@ -3,6 +3,7 @@
 
 use crate::typing::expr::operands;
 use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
@@ -65,6 +66,36 @@ fn real_number(value: &Option<Value>) -> Option<f64> {
     value
         .as_ref()
         .map(|value| real_of(value).unwrap_or(f64::NAN))
+}
+
+/// A binary operand, including a value read through an already resolved lvalue.
+#[derive(Clone, Copy)]
+pub(super) enum Operand<'a> {
+    Expression(&'a SyntaxElement),
+    Value(&'a DataType, &'a Value, TextRange),
+}
+
+impl Operand<'_> {
+    fn ty(self, evaluator: &mut Evaluator<'_>) -> DataType {
+        match self {
+            Self::Expression(expression) => evaluator.element_type(expression),
+            Self::Value(ty, _, _) => ty.clone(),
+        }
+    }
+
+    fn eval(self, evaluator: &mut Evaluator<'_>, ctx: Context) -> Evaluated {
+        match self {
+            Self::Expression(expression) => evaluator.eval_element(expression, ctx, true),
+            Self::Value(ty, value, _) => Evaluated::new(ty.clone(), Some(value.clone())),
+        }
+    }
+
+    fn range(self) -> TextRange {
+        match self {
+            Self::Expression(expression) => expression.text_range(),
+            Self::Value(_, _, range) => range,
+        }
+    }
 }
 
 impl Evaluator<'_> {
@@ -226,13 +257,43 @@ impl Evaluator<'_> {
             );
         };
         match class_of(kind) {
-            Some(Class::Arithmetic | Class::Bitwise) => self.arithmetic(kind, lhs, rhs, ctx, want),
+            Some(Class::Arithmetic | Class::Bitwise) => self.arithmetic(
+                kind,
+                Operand::Expression(lhs),
+                Operand::Expression(rhs),
+                ctx,
+                want,
+            ),
             Some(Class::Power) => self.power(lhs, rhs, ctx, want),
-            Some(Class::Shift) => self.shift(kind, lhs, rhs, ctx, want),
+            Some(Class::Shift) => self.shift(
+                kind,
+                Operand::Expression(lhs),
+                Operand::Expression(rhs),
+                ctx,
+                want,
+            ),
             Some(Class::Comparison | Class::Equality) => self.comparison(kind, lhs, rhs, want),
             Some(Class::Logical) => self.logical(kind, lhs, rhs, want),
             _ => unreachable!("a binary operator is of one class"),
         }
+    }
+
+    /// Evaluate the binary operation of a compound assignment or increment,
+    /// then convert its result for storage.
+    pub(super) fn assignment_operator(
+        &mut self,
+        kind: SyntaxKind,
+        lhs: Operand<'_>,
+        rhs: Operand<'_>,
+        target: &DataType,
+    ) -> Option<Value> {
+        let ctx = Context::of_target(target);
+        let result = match class_of(kind) {
+            Some(Class::Arithmetic | Class::Bitwise) => self.arithmetic(kind, lhs, rhs, ctx, true),
+            Some(Class::Shift) => self.shift(kind, lhs, rhs, ctx, true),
+            _ => unreachable!("assignment operators use arithmetic, bitwise or shift operators"),
+        };
+        result.value.map(|value| value.convert_to(target))
     }
 
     /// `+ - * / % & | ^ ~^ ^~`: the operands are evaluated at the width of
@@ -241,19 +302,19 @@ impl Evaluator<'_> {
     fn arithmetic(
         &mut self,
         kind: SyntaxKind,
-        lhs: &SyntaxElement,
-        rhs: &SyntaxElement,
+        lhs: Operand<'_>,
+        rhs: Operand<'_>,
         ctx: Context,
         want: bool,
     ) -> Evaluated {
-        let first = self.element_type(lhs);
-        let second = self.element_type(rhs);
+        let first = lhs.ty(self);
+        let second = rhs.ty(self);
         if first == DataType::Error || second == DataType::Error {
             return Self::poison();
         }
         if !numeric(&first) || !numeric(&second) {
             return self.error(
-                lhs.text_range().cover(rhs.text_range()),
+                lhs.range().cover(rhs.range()),
                 format!(
                     "`{}` needs integral or real operands, not `{first}` and `{second}`",
                     operator_name(kind)
@@ -263,7 +324,7 @@ impl Evaluator<'_> {
         if first.is_real() || second.is_real() {
             if matches!(class_of(kind), Some(Class::Bitwise)) {
                 return self.error(
-                    lhs.text_range().cover(rhs.text_range()),
+                    lhs.range().cover(rhs.range()),
                     format!(
                         "`{}` needs integral operands, and one is real",
                         operator_name(kind)
@@ -273,8 +334,8 @@ impl Evaluator<'_> {
             if !want {
                 return Evaluated::new(real_result(&first, &second), None);
             }
-            let left = self.eval_element(lhs, SELF, want);
-            let right = self.eval_element(rhs, SELF, want);
+            let left = lhs.eval(self, SELF);
+            let right = rhs.eval(self, SELF);
             if left.ty == DataType::Error || right.ty == DataType::Error {
                 return Self::poison();
             }
@@ -292,13 +353,10 @@ impl Evaluator<'_> {
         }
         let (Some(first_width), Some(second_width)) = (first.bit_width(), second.bit_width())
         else {
-            return self.error(lhs.text_range(), format!("`{first}` has no bits"));
+            return self.error(lhs.range(), format!("`{first}` has no bits"));
         };
         let Ok(width) = checked_width(first_width.max(second_width), "the expression") else {
-            return self.error(
-                lhs.text_range().cover(rhs.text_range()),
-                "the expression is too wide",
-            );
+            return self.error(lhs.range().cover(rhs.range()), "the expression is too wide");
         };
         let own_sign = signs_together(
             first.sign().unwrap_or_default(),
@@ -318,8 +376,8 @@ impl Evaluator<'_> {
             sign: Some(sign),
             zero_replication: false,
         };
-        let left = self.eval_element(lhs, at, want);
-        let right = self.eval_element(rhs, at, want);
+        let left = lhs.eval(self, at);
+        let right = rhs.eval(self, at);
         if left.ty == DataType::Error || right.ty == DataType::Error {
             return Self::poison();
         }
@@ -430,19 +488,19 @@ impl Evaluator<'_> {
     fn shift(
         &mut self,
         kind: SyntaxKind,
-        lhs: &SyntaxElement,
-        rhs: &SyntaxElement,
+        lhs: Operand<'_>,
+        rhs: Operand<'_>,
         ctx: Context,
         want: bool,
     ) -> Evaluated {
-        let first = self.element_type(lhs);
-        let second = self.element_type(rhs);
+        let first = lhs.ty(self);
+        let second = rhs.ty(self);
         if first == DataType::Error || second == DataType::Error {
             return Self::poison();
         }
         if !first.is_integral() || !second.is_integral() {
             return self.error(
-                lhs.text_range().cover(rhs.text_range()),
+                lhs.range().cover(rhs.range()),
                 format!(
                     "`{}` needs integral operands, not `{first}` and `{second}`",
                     operator_name(kind)
@@ -450,7 +508,7 @@ impl Evaluator<'_> {
             );
         }
         let Some(width) = first.bit_width() else {
-            return self.error(lhs.text_range(), format!("`{first}` has no bits"));
+            return self.error(lhs.range(), format!("`{first}` has no bits"));
         };
         let own_sign = first.sign().unwrap_or_default();
         if !want {
@@ -467,8 +525,8 @@ impl Evaluator<'_> {
             sign: Some(sign),
             zero_replication: false,
         };
-        let left = self.eval_element(lhs, at, want);
-        let right = self.eval_element(rhs, SELF, want);
+        let left = lhs.eval(self, at);
+        let right = rhs.eval(self, SELF);
         if left.ty == DataType::Error || right.ty == DataType::Error {
             return Self::poison();
         }
@@ -735,6 +793,9 @@ impl Evaluator<'_> {
             return Evaluated::new(type_of_branches(&true_type, &false_type), None);
         }
         let condition = self.eval_element(condition, SELF, want);
+        if condition.ty == DataType::Error {
+            return Self::poison();
+        }
         let truth = condition.value.as_ref().and_then(truth_of);
         if true_type.is_real() || false_type.is_real() {
             if !numeric(&true_type) || !numeric(&false_type) {
@@ -750,7 +811,11 @@ impl Evaluator<'_> {
             let value = match truth {
                 Some(true) => real_number(&left.value),
                 Some(false) => real_number(&right.value),
-                None => Some(f64::NAN),
+                // With an ambiguous condition the real result is the common
+                // value when the branches agree, and zero otherwise.
+                None => real_number(&left.value)
+                    .zip(real_number(&right.value))
+                    .map(|(left, right)| if left == right { left } else { 0.0 }),
             }
             .map(Value::Real);
             return Evaluated::new(real_result(&true_type, &false_type), value);
@@ -761,7 +826,7 @@ impl Evaluator<'_> {
             let value = match truth {
                 Some(true) => left.value,
                 Some(false) => right.value,
-                None => Some(Value::Str(String::new())),
+                None => Some(Value::Str(Vec::new())),
             };
             return Evaluated::new(DataType::String, value);
         }
