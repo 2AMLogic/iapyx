@@ -40,10 +40,10 @@ module that the runner's presets give it:
 | State | Meaning |
 |---|---|
 | `elaborated` | A reference's command ended with status 0, or iapyx elaborated the test without an error. |
-| `rejected` | The tool refused the test at elaboration with an error about the design's meaning. For the references, this requires a source-located error. |
+| `rejected` | The tool refused the test at elaboration with an error about the design's meaning. For the references, this requires a source-located diagnostic specific to elaboration, such as the constant-expression error in `specparam_inv.sv`. |
 | `unsupported` | Icarus Verilog reported `sorry:`, Verilator reported `%Error-UNSUPPORTED`, or iapyx reported a diagnostic with code `Unsupported`. |
-| `not parsed` | The tool refused the text of the test with a syntax error. |
-| `timeout`, `crashed` | The tool exceeded its time limit, was killed by a signal, reported an internal error or exited unsuccessfully without a recognized design diagnostic. |
+| `not parsed` | The tool reported a preprocessing or syntax error. |
+| `timeout`, `crashed` | The tool exceeded its time limit, was killed by a signal, reported an internal error or exited unsuccessfully without a diagnostic the harness can classify. |
 
 An expectation is met by one state only: a test to accept by `elaborated`, a
 test to reject by `rejected`. A test that should be rejected is not met by
@@ -138,6 +138,7 @@ PATH="$PWD/tools/oracle:$PATH" IAPYX_REQUIRE_ORACLES=1 \
 ```
 
 The `pinned-oracles` job of `.github/workflows/oracles.yml` runs the last
-command. Without `IAPYX_REQUIRE_ORACLES`, the test is skipped when the suite
-is not fetched, or when a reference is not on `PATH` or reports another
-version than the pinned one.
+command. The test asks the runner for the suite's path, which fetches the
+pinned suite if the cache is empty. Without `IAPYX_REQUIRE_ORACLES`, the test
+skips if the suite cannot be located or fetched, or if a pinned reference is
+unavailable. With `IAPYX_REQUIRE_ORACLES`, those conditions fail the test.

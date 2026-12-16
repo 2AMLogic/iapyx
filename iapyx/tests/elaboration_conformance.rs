@@ -21,9 +21,9 @@
 //! location, and the words the coverage table (`docs/elaboration-coverage.md`)
 //! uses for the construct that is not elaborated.
 //!
-//! The suite that is not fetched and a reference that is missing or reports
-//! another version skip the test; the `pinned-oracles` CI job sets
-//! `IAPYX_REQUIRE_ORACLES`, which makes each a failure.
+//! The runner fetches the pinned suite on a cold cache. An unavailable suite
+//! or a missing or mismatched reference skips the test. The `pinned-oracles`
+//! CI job sets `IAPYX_REQUIRE_ORACLES` to make these conditions failures.
 
 mod common;
 
@@ -71,7 +71,7 @@ enum State {
     Rejected,
     /// Named a construct it does not support.
     Unsupported,
-    /// Refused the text of the test: a syntax error.
+    /// Failed while preprocessing or parsing the test.
     NotParsed,
     /// Exceeded the time limit.
     TimedOut,
@@ -386,7 +386,7 @@ fn runner() -> PathBuf {
     crate_dir().join("../tools/conformance/conformance")
 }
 
-/// Where the pinned suite was unpacked, or `None` when it was not fetched.
+/// Find the pinned suite, fetching it through the runner when uncached.
 fn suite_dir() -> Option<PathBuf> {
     let output = Command::new("python3")
         .arg(runner())
@@ -520,8 +520,8 @@ fn run_bounded(command: &mut Command, limit: Duration, output_path: &Path) -> Ra
     }
 }
 
-/// Use the strongest evidence of failure first. A nonzero exit without a
-/// recognized design diagnostic is a tool failure.
+/// Use the strongest evidence of failure first. Rejection requires a
+/// diagnostic specific to elaboration. An unclassified failure earns no credit.
 fn reference_state(ran: &Ran, names: [&dyn Fn(&str) -> bool; 4]) -> State {
     if ran.timed_out {
         return State::TimedOut;
@@ -557,6 +557,12 @@ fn before_source_number(text: &str) -> Option<&str> {
         .then_some(before)
 }
 
+fn icarus_error(line: &str) -> Option<&str> {
+    let (location, message) = line.split_once(": error: ")?;
+    before_source_number(location)?;
+    Some(message)
+}
+
 fn icarus_state(ran: &Ran) -> State {
     reference_state(
         ran,
@@ -569,15 +575,31 @@ fn icarus_state(ran: &Ran) -> State {
                     || (line.starts_with("sh: ")
                         && (line.ends_with(": not found") || line.ends_with(": Permission denied")))
             },
-            &|line| line.ends_with("syntax error"),
+            &|line| {
+                line.ends_with("syntax error")
+                    || line.starts_with("Preprocessor failed with ")
+                    || icarus_error(line)
+                        .is_some_and(|message| message.starts_with("Invalid `timescale directive"))
+            },
             &|line| line.contains("sorry:"),
             &|line| {
-                line.split_once(": error: ")
-                    .and_then(|(location, _)| before_source_number(location))
-                    .is_some()
+                icarus_error(line).is_some_and(|message| {
+                    message.starts_with("Unknown module type: ")
+                        || message.starts_with("Unable to bind parameter ")
+                })
             },
         ],
     )
+}
+
+fn verilator_error(line: &str) -> Option<&str> {
+    let (kind, diagnostic) = line.split_once(": ")?;
+    if kind != "%Error" && !kind.starts_with("%Error-") {
+        return None;
+    }
+    let (location, message) = diagnostic.split_once(": ")?;
+    before_source_number(before_source_number(location)?)?;
+    Some(message)
 }
 
 fn verilator_state(ran: &Ran) -> State {
@@ -589,21 +611,22 @@ fn verilator_state(ran: &Ran) -> State {
                     .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("%Error-Internal"))
                     || line.starts_with("%Error: Verilator threw signal ")
             },
-            &|line| line.starts_with("%Error") && line.contains("syntax error"),
+            &|line| {
+                (line.starts_with("%Error") && line.contains("syntax error"))
+                    || verilator_error(line).is_some_and(|message| {
+                        message.starts_with("Cannot find include file:")
+                            || message.starts_with("Define or directive not defined:")
+                            || message.starts_with("Expecting define name.")
+                    })
+            },
             &|line| {
                 line.split_once(':')
                     .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("%Error-UNSUPPORTED"))
             },
             &|line| {
-                let Some((kind, diagnostic)) = line.split_once(": ") else {
-                    return false;
-                };
-                (kind == "%Error" || kind.starts_with("%Error-"))
-                    && diagnostic
-                        .split_once(": ")
-                        .and_then(|(location, _)| before_source_number(location))
-                        .and_then(before_source_number)
-                        .is_some()
+                verilator_error(line).is_some_and(|message| {
+                    message.starts_with("Expecting expression to be constant")
+                })
             },
         ],
     )
@@ -847,10 +870,10 @@ fn coverage_reference_error(row: &Row, not_elaborated: &[String]) -> Option<Stri
 #[test]
 fn every_selected_test_has_its_recorded_outcome_in_iapyx_and_both_references() {
     let Some(suite) = suite_dir() else {
-        eprintln!("skipped: the conformance suite is not fetched");
+        eprintln!("skipped: could not locate or fetch the pinned conformance suite");
         assert!(
             env::var_os("IAPYX_REQUIRE_ORACLES").is_none(),
-            "the conformance suite is not fetched: tools/conformance/conformance fetch"
+            "could not locate or fetch the pinned conformance suite; run tools/conformance/conformance fetch for details"
         );
         return;
     };
@@ -1087,6 +1110,58 @@ fn a_refusal_is_read_from_the_stage_the_tool_names() {
         }),
     ] {
         assert_eq!(state, State::TimedOut);
+    }
+}
+
+#[test]
+fn only_elaboration_diagnostics_earn_reference_rejection_credit() {
+    let timescale = "top.sv:23: error: Invalid `timescale directive.";
+    let binding = "top.sv:19: error: Unable to bind parameter `delay' in `top'";
+    let include = "%Error: top.sv:23:10: Cannot find include file: 'missing.svh'";
+    let constant = "%Error: top.sv:19:16: Expecting expression to be constant, but variable isn't const: 'delay'";
+    let mixed_icarus = format!("{binding}\n{timescale}");
+    let mixed_verilator = format!("{constant}\n{include}");
+    for (classify, output, expected) in [
+        (
+            icarus_state as fn(&Ran) -> State,
+            timescale,
+            State::NotParsed,
+        ),
+        (icarus_state, binding, State::Rejected),
+        (icarus_state, mixed_icarus.as_str(), State::NotParsed),
+        (
+            icarus_state,
+            "top.sv:24: Include file missing.svh not found\nPreprocessor failed with 1 errors.",
+            State::NotParsed,
+        ),
+        (
+            icarus_state,
+            "top.sv:23: error: Unrecognized diagnostic",
+            State::Crashed,
+        ),
+        (verilator_state, include, State::NotParsed),
+        (verilator_state, constant, State::Rejected),
+        (verilator_state, mixed_verilator.as_str(), State::NotParsed),
+        (
+            verilator_state,
+            "%Error: top.sv:23:10: Define or directive not defined: '`MISSING'",
+            State::NotParsed,
+        ),
+        (
+            verilator_state,
+            "%Error: top.sv:23:10: Unrecognized diagnostic",
+            State::Crashed,
+        ),
+    ] {
+        let ran = Ran {
+            status: Some(1),
+            output: output.to_owned(),
+            timed_out: false,
+            output_truncated: false,
+        };
+        let state = classify(&ran);
+        assert_eq!(state, expected, "{output}");
+        assert_eq!(Expect::Reject.met_by(state), expected == State::Rejected);
     }
 }
 

@@ -215,8 +215,10 @@ tools/conformance/conformance list --type elaboration \
 cargo test -p iapyx --test elaboration_conformance -- --nocapture
 ```
 
-The `pinned-oracles` CI job runs the second command with
-`IAPYX_REQUIRE_ORACLES`, after the suite is fetched.
+The elaboration test fetches the pinned suite on a cold cache. The
+`pinned-oracles` CI job fetches the suite first and runs the second command
+with `IAPYX_REQUIRE_ORACLES`, which makes an unavailable suite or reference
+a test failure.
 
 ## Moving the pin
 
