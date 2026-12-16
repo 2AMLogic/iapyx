@@ -8,8 +8,9 @@ as one job. Named for the brother of Icarus who kept flying.
 rules, the kernel's four-state value layer (`iapyx-value`), the preprocessor
 (`iapyx-preproc`) and the first parsing stage, `iapyx-syntax` (the
 Verilog-2005 lexer and parser with a lossless syntax tree, which also
-reads SystemVerilog, its synthesizable half and its verification
-half). No performance claim is
+reads SystemVerilog, its synthesizable half and its verification half),
+and, in `iapyx`, the typing of expressions and the evaluation of constant
+expressions, the first part of elaboration. No performance claim is
 made until one is measured and committed with its method.
 
 ## Why another simulator
@@ -91,6 +92,10 @@ keeps both references' baselines.
 - [`docs/grammar-coverage.md`](docs/grammar-coverage.md): which sections
   of the grammar of IEEE 1800 the parser reads, as done, partial or not
   started.
+- [`docs/typing.md`](docs/typing.md): the type system, the typing of an
+  expression and the evaluation of a constant one, the first part of
+  elaboration; [`docs/typing-coverage.md`](docs/typing-coverage.md) lists
+  which rules are read and where the reference simulators disagree.
 - [`docs/benchmarks.md`](docs/benchmarks.md): the rules every published
   performance number follows, the three benchmarks and the reference
   baselines, run by [`tools/bench`](tools/bench/README.md).

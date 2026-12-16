@@ -538,10 +538,21 @@ impl Evaluator<'_> {
             }
         }
         let Some((len, binding)) = found else {
-            return self.error(
-                node.text_range(),
-                format!("`{}` is not a name this scope knows", segments.join(".")),
-            );
+            // A name in another scope, `top.u1.p` or `pkg::T`, is for name
+            // resolution to find; the flat scopes here do not read it.
+            return if self.scope.is_constant_function() {
+                self.error(
+                    node.text_range(),
+                    "a constant function shall not read a hierarchical name",
+                )
+            } else if segments.len() > 1 {
+                self.unsupported(node.text_range(), "a name in another scope")
+            } else {
+                self.error(
+                    node.text_range(),
+                    format!("`{}` is not a name this scope knows", segments[0]),
+                )
+            };
         };
         let is_type_binding = matches!(binding, Binding::Type(_));
         let (mut ty, mut value) = match binding {
@@ -609,10 +620,23 @@ impl Evaluator<'_> {
         let rest = if is_type_binding { len + 1 } else { len };
         for segment in &names[rest.min(names.len())..] {
             let Some(member) = ty.member(segment) else {
-                return self.error(
-                    node.text_range(),
-                    format!("`{ty}` has no member `{segment}`"),
-                );
+                // The methods of a string, an enum, a real or an array are
+                // not read yet; a name after a value of such a type is one.
+                return match ty {
+                    DataType::String
+                    | DataType::Enum(_)
+                    | DataType::Real(_)
+                    | DataType::Array(_)
+                    | DataType::Chandle
+                    | DataType::Event => self.unsupported(
+                        member_range(node, segment),
+                        format!("a method of a value of type `{ty}`"),
+                    ),
+                    _ => self.error(
+                        node.text_range(),
+                        format!("`{ty}` has no member `{segment}`"),
+                    ),
+                };
             };
             let member_type = member.ty.clone();
             let (offset, width) = (member.offset, member.ty.bit_width().unwrap_or(0));
@@ -886,4 +910,12 @@ pub(crate) fn operands(node: &SyntaxNode) -> Vec<SyntaxElement> {
             SyntaxElement::Token(token) => token.kind() == SyntaxKind::STRING,
         })
         .collect()
+}
+
+/// The range of the segment `segment` of a path, for a diagnostic about it:
+/// the whole path when the segment is not found in it.
+fn member_range(node: &SyntaxNode, segment: &str) -> TextRange {
+    node.descendants()
+        .find(|inner| inner.kind() == SyntaxKind::PATH_NAME && inner.text() == segment)
+        .map_or_else(|| node.text_range(), |inner| inner.text_range())
 }

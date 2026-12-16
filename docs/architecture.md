@@ -1,9 +1,10 @@
 # Architecture
 
 **Status: nothing simulates yet.** The workspace holds the kernel's value
-layer, the preprocessor and the lexer and parser for Verilog-2005 and
-SystemVerilog, and the `iapyx` crate holds a
-placeholder. This document is the map the engine is
+layer, the preprocessor, the lexer and parser for Verilog-2005 and
+SystemVerilog, and the first part of elaboration in the `iapyx` crate: the
+type system, the typing of expressions and the evaluation of constant
+expressions. This document is the map the engine is
 built into: the crates, the path data takes from source text to results, and
 the rules that keep the map true to the repository as code lands.
 
@@ -20,7 +21,7 @@ workspace member as `Cargo.toml` names it.
 
 | Crate | Stage | Status | What it does |
 |---|---|---|---|
-| `iapyx` | driver | built | The published crate. Today it holds a placeholder and no functionality. A stage that has no crate of its own yet starts here. |
+| `iapyx` | driver | built | The published crate, and where a stage that has no crate of its own starts. Today it holds the first part of elaboration, the module `typing`: the data types, the typing of an expression and the evaluation of a constant one, checked against the references ([typing.md](typing.md), [typing-coverage.md](typing-coverage.md)). |
 | `tools/preproc-fuzz` | tool | built | The fuzz target of `iapyx-preproc`: random directive soup preprocessed for a bounded time in CI, with the source map checked on every input. It takes no part in a run. |
 | `tools/result-compare` | tool | built | Compares two simulation runs: value change dumps signal by signal at each time with four-state values, `$display` output as text under a normalisation list, and exit status and `$finish` time ([README](../tools/result-compare/README.md), [rules](comparison.md)). It takes no part in a run. |
 | `tools/timing-census` | tool | built | Counts the gate-level timing and SDF constructs in pinned cell libraries; the census behind [`gate-level.md`](gate-level.md). It takes no part in a run. |
@@ -83,8 +84,11 @@ piece of behaviour implements is cited where it is implemented. By stage:
   1800 clause 5 with the productions of its Annex A that
   [grammar-coverage.md](grammar-coverage.md) lists as read, and cites
   them in the code.
-- Elaboration and compilation: hierarchy, parameters and generate
-  constructs, assignments, gate and switch types, specify blocks.
+- Elaboration and compilation: the data types and the bit lengths and
+  signedness of expressions (IEEE 1364-2005 clause 3, §5.4 and §5.5; IEEE
+  1800 clauses 6 and 7, §11.6), in [typing.md](typing.md); then hierarchy,
+  parameters and generate constructs, assignments, gate and switch types,
+  specify blocks.
 - Annotation: IEEE 1497, Standard Delay Format.
 - Simulation: the scheduling semantics (IEEE 1800, clause 4), four-state
   logic and strengths.

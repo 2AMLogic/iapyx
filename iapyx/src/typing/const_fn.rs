@@ -61,6 +61,10 @@ impl Resolver for Locals<'_> {
         self.parent.time_scale()
     }
 
+    fn is_constant_function(&self) -> bool {
+        true
+    }
+
     /// The function's own name is a variable of the frame; a call of it is
     /// still a call of the function.
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {

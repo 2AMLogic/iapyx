@@ -9,7 +9,7 @@ build and run the same pair.
 | [`pins.toml`](pins.toml) | The one file the versions live in: `version`, `url` and `sha256` per tool |
 | [`oracle`](oracle) | The one script that builds, caches and verifies them |
 | [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
-| [`pin.rs`](pin.rs) | The check that a simulator on `PATH` reports its pinned version, which the value library's and the preprocessor's differential tests and the syntax parser's conformance test each include with `#[path]` |
+| [`pin.rs`](pin.rs) | The check that a simulator on `PATH` reports its pinned version, which the value library's, the preprocessor's and the typing's differential tests and the syntax parser's conformance test each include with `#[path]` |
 | `iverilog`, `vvp`, `verilator` | Symlinks that run the pinned binaries through the script |
 | [`smoke/`](smoke) | A counter design both references run in CI, checked against `expected.txt` |
 | [`tests/`](tests) | Unit and end-to-end tests for the script; they need no network and no real simulator |
@@ -107,14 +107,16 @@ commands and `smoke`.
 
 The `pinned-oracles` job then puts this directory on `PATH`, so `iverilog`,
 `vvp` and `verilator` resolve to the wrappers, sets `IAPYX_REQUIRE_ORACLES=1`
-and runs `cargo test -p iapyx-value --test differential -- --nocapture` and
-`cargo test -p iapyx-preproc --test differential -- --nocapture`: the value
-library's and the preprocessor's differential tests against the pinned pair.
-With that variable set, a simulator missing from `PATH` fails these two
-tests, because in that job a missing wrapper is a defect and not a machine
-without the simulator, and a simulator that reports another version than the
-pinned one fails them too, so a required run never measures another build.
-Locally, without the variable, the same two tests print `SKIP` for each
+and runs `cargo test -p iapyx-value --test differential -- --nocapture`,
+`cargo test -p iapyx-preproc --test differential -- --nocapture` and
+`cargo test -p iapyx --test typing_differential -- --nocapture`: the value
+library's, the preprocessor's and the typing's differential tests against
+the pinned pair. With that variable set, a simulator missing from `PATH`
+fails these three tests, because in that job a missing wrapper is a defect
+and not a machine without the simulator, and a simulator that reports
+another version than the pinned one fails them too, so a required run never
+measures another build.
+Locally, without the variable, the same three tests print `SKIP` for each
 simulator that is not installed and pass, whatever version they find.
 
 A third step runs under the same variable: once the pinned conformance suite
@@ -128,12 +130,13 @@ a recorded run names it. `IAPYX_CONFORMANCE_IVERILOG` overrides the lookup
 of the binary that is measured, and the version check reads that same
 binary. Without
 the variable a missing `iverilog` or suite prints `skipped: ...` and the
-test passes. To run the value and preprocessor tests against the pinned
-builds:
+test passes. To run the value, preprocessor and typing tests against the
+pinned builds:
 
 ```sh
 PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx-value --test differential -- --nocapture
 PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx-preproc --test differential -- --nocapture
+PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx --test typing_differential -- --nocapture
 ```
 
 ## Bumping a pin

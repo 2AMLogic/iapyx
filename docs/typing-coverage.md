@@ -1,0 +1,176 @@
+# Typing and constant evaluation coverage
+
+Which rules of expression typing and constant evaluation the elaboration
+stage reads, section by section of IEEE 1364-2005 and of IEEE 1800-2017,
+and how each status is known. This is the first part of elaboration
+([`architecture.md`](architecture.md)); what it means for a design, its
+hierarchy, its parameters under override and its names across scopes is
+the work that follows. Clause numbers follow the two standards as the
+repository's code cites them.
+
+## What a status means
+
+| Status | Meaning |
+|---|---|
+| done | Every rule of the row is followed, with a test per rule and, where a reference reads the construct, a differential check against the pinned pair. |
+| partial | The rules the row names are followed; the `What is not done` cell names the constructs of the same section that are not read yet. |
+| not started | Nothing of the row is read; each construct it names is reported as unsupported, where the construct is written. |
+
+A status is a claim about typing an expression and evaluating a constant
+one. It says nothing about a name the scope tree has to find: names come
+to this crate through a [`Resolver`](../iapyx/src/typing/scope.rs), which a
+flat table answers today and the scope tree of a design will answer when
+name resolution is built. A row that names another scope says so.
+
+[`tests/typing_coverage.rs`](../iapyx/tests/typing_coverage.rs) fails when
+a status is not one of the three, a row that is done names something not
+done or any other status an empty cell, a row that reads something names
+no function of the crate and no test that shows it, the totals below
+disagree with the table, or a construct a row lists as not read is not
+reported as unsupported where it is written.
+
+## The table
+
+| Standard | Section | Rules | Status | What is not done | Implemented by | Tests |
+|---|---|---|---|---|---|---|
+| 1364-2005 | §2.5 | Sized and unsized literals: decimal, the four bases, `x` and `z` digits, padding and truncation | done | | `based`, `decimal` | `tests/typing.rs::decimal_literals_are_32_bits_and_signed`, `tests/typing.rs::unsized_based_literals_are_unsigned_and_at_least_32_bits`, `tests/typing.rs::sized_based_literals_pad_and_truncate`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1364-2005 | §2.5.3 | Real literals | done | | `real` | `tests/typing.rs::real_literals` |
+| 1364-2005 | §2.6 | A string literal is an unsigned constant of eight bits a character | done | | `string`, `string_literal` | `tests/typing.rs::string_literals_are_eight_bits_a_character` |
+| 1364-2005 | §3.2 to §3.10 | Nets, registers, `integer`, `time`, `real` and `realtime` read from their declarations, with a range and a signing | done | | `type_in`, `bit_width` | `tests/typing.rs::the_helpers_report_what_an_expression_is`, `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs` |
+| 1364-2005 | §3.10 | Arrays: the element type and the dimensions of a declared array | partial | an array constant, an `assignment pattern` as its value | `element_count`, `with_dimensions` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions` |
+| 1364-2005 | §3.11 | Parameters: typed, untyped, with a range, `signed` with no type; the type is the value's | done | | `parameter`, `signing_only`, `with_sign` | `tests/typing.rs::signed_parameters_and_specparams`, `tests/typing.rs::the_helpers_report_what_an_expression_is` |
+| 1364-2005 | §3.12 | Specparams: a constant of the type of its value | partial | `PATHPULSE$` | `specparam` | `tests/typing.rs::signed_parameters_and_specparams` |
+| 1364-2005 | §5.1.1 | `+ - * / %`, unary `-`, the power `**`, division by zero and the sign of the remainder | done | | `arithmetic`, `power` | `tests/typing.rs::arithmetic_and_bitwise_operators_are_as_wide_as_their_widest_operand`, `tests/typing.rs::division_by_zero_is_x_and_signed_division_rounds_toward_zero`, `tests/typing.rs::a_power_is_as_wide_as_its_base`, `tests/typing_differential.rs::constant_expressions_match_icarus_verilog` |
+| 1364-2005 | §5.1.3, §5.1.4 | Relational and equality operators, `===` and `!==`, with unknown bits | done | | `comparison` | `tests/typing.rs::comparisons_are_one_bit_outside_the_context` |
+| 1364-2005 | §5.1.5 | Logical operators over the truth of their operands | done | | `logical`, `logical_not` | `tests/typing.rs::logical_operators_are_one_bit` |
+| 1364-2005 | §5.1.6, §5.1.7 | Bitwise and reduction operators | done | | `arithmetic`, `reduction` | `tests/typing.rs::arithmetic_and_bitwise_operators_are_as_wide_as_their_widest_operand`, `tests/typing.rs::reductions_are_one_bit`, `tests/typing.rs::unknown_bits_propagate` |
+| 1364-2005 | §5.1.8 | Shift operators, `>>>` by the signedness of the whole expression | done | | `shift` | `tests/typing.rs::a_shift_is_as_wide_as_its_left_operand`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression` |
+| 1364-2005 | §5.1.9 | The conditional operator: the wider branch, an unknown condition | done | | `conditional` | `tests/typing.rs::a_conditional_is_as_wide_as_its_wider_branch`, `tests/typing.rs::an_unknown_condition_merges_the_branches` |
+| 1364-2005 | §5.1.10, §5.1.11 | Concatenation and replication | done | | `concat`, `replication` | `tests/typing.rs::a_concatenation_sums_its_operands`, `tests/typing.rs::a_replication_multiplies_its_concatenation` |
+| 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant` |
+| 1364-2005 | §5.4.1 | Expression bit lengths (Table 5-22): the context-determined and self-determined operands, the width of each operator | done | | `type_of`, `eval` | `tests/typing.rs::arithmetic_takes_the_widest_operand_and_the_assignment_truncates`, `tests/typing.rs::a_wider_target_widens_the_expression_before_it_is_evaluated`, `tests/typing.rs::a_shift_amount_is_self_determined_and_its_left_operand_takes_the_context`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended` |
+| 1364-2005 | §5.5.2 | `$signed` and `$unsigned` | done | | `sign_function` | `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign` |
+| 1364-2005 | §7.12 | `min:typ:max`, the typical value | done | | `min_typ_max` | `tests/typing.rs::min_typ_max_gives_the_typical_value` |
+| 1364-2005 | §10.3.5 | Constant functions: arguments, local variables, assignments, `if`, `case`, the loops, the function's name, calls of other constant functions, and what such a function may not contain | done | | `call_function` | `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`, `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`, `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`, `tests/typing.rs::a_constant_function_that_does_not_end_is_reported` |
+| 1364-2005 | §17.11 | The mathematical functions and `$clog2` | done | | `math_function`, `clog2` | `tests/typing.rs::mathematical_functions`, `tests/typing.rs::clog2` |
+| 1364-2005 | §17.4 | `$itor`, `$rtoi`, `$bitstoreal`, `$realtobits` | done | | `conversion_function` | `tests/typing.rs::conversion_functions` |
+| 1364-2005 | §4 | What a constant expression may hold; a variable is not a constant | done | | `path` | `tests/typing.rs::a_variable_is_not_a_constant`, `tests/typing.rs::a_non_constant_system_function_is_an_error` |
+| 1800-2017 | §5.7.1 | The unbased unsized literals `'0`, `'1`, `'x`, `'z` | done | | `unbased` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context` |
+| 1800-2017 | §5.8 | Time literals, in the precision of the scope's scale of time | done | | `time_literal`, `in_precision` | `tests/typing_sv.rs::time_literals_are_64_bits_in_the_precision_of_the_scope` |
+| 1800-2017 | §6.3 | The integer atom types `byte`, `shortint`, `int`, `longint`, with their widths and signedness; a two-state type turns `x` and `z` into `0` | done | | `type_in`, `convert_to` | `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::two_state_types_turn_x_and_z_into_zero` |
+| 1800-2017 | §6.3.3 | `shortreal`, and the type of an operation over reals | done | | `real_result` | `tests/typing_sv.rs::shortreals`, `tests/typing.rs::real_operands_make_a_real_result` |
+| 1800-2017 | §6.16 | A string parameter keeps its string; two strings compare with `==` and `!=` | partial | the methods of a string, as `len` | `comparison` | `tests/typing_sv.rs::string_parameters` |
+| 1800-2017 | §6.18 | Typedefs, with the dimensions after the name | done | | `typedef` | `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
+| 1800-2017 | §6.19 | Enums: the base type, the names and their values, a name as a constant | partial | the methods of an enum value, as `next`; a `range` on an enum name | `enumeration` | `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet` |
+| 1800-2017 | §6.24 | Casts: a size, a signing, a named type, `const'` | done | | `cast`, `cast_type` | `tests/typing_sv.rs::casts_convert_to_the_cast_type` |
+| 1800-2017 | §7.2 | Packed structs: the width, the members and their offsets, `packed signed` | done | | `record` | `tests/typing_sv.rs::packed_structs_sum_their_members` |
+| 1800-2017 | §7.3 | Packed unions: the widest member, every member at bit 0 | partial | `tagged` unions | `record` | `tests/typing_sv.rs::packed_unions_take_their_widest_member`, `tests/typing_sv.rs::unsupported_types_report_a_diagnostic_with_their_location` |
+| 1800-2017 | §7.4 | Packed arrays of several dimensions | done | | `packed_dims` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions` |
+| 1800-2017 | §6.7 | An unpacked struct is an aggregate: its type and its members' types | partial | a constant of an unpacked struct type, an `assignment pattern` as its value | `record`, `member` | `tests/typing_sv.rs::unpacked_structs_are_aggregates` |
+| 1800-2017 | §7.5, §7.8, §7.10 | Dynamic arrays, associative arrays and queues as declared types | done | | `array_dimension` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions` |
+| 1800-2017 | §7.5, §7.8, §7.10 | Values of dynamic arrays, associative arrays and queues | not started | `new` with a size, and a constant of such a type | | |
+| 1800-2017 | §7.6 | `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` | done | | `array_query` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions` |
+| 1800-2017 | §11.5.1 | Selects of a packed array and of a packed struct's members | done | | `selection`, `path` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
+| 1800-2017 | §11.6.1 | Expression bit lengths (Table 11-21), including `'1`, a time literal and a cast | done | | `type_of` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`, `tests/typing_sv.rs::time_literals_are_64_bits_in_the_precision_of_the_scope`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | §11.4.4 | The wildcard equality `==?` and `!=?` | done | | `wildcard_eq` | `tests/typing_sv.rs::wildcard_equality` |
+| 1800-2017 | §11.4.7 | The logical implication `->` and the equivalence `<->` | done | | `logical` | `tests/typing_sv.rs::implication_and_equivalence` |
+| 1800-2017 | §11.4.13 | `inside`, with ranges | done | | `inside` | `tests/typing_sv.rs::inside`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | Clause 20 | `$bits` of an expression or of a type; `$countones`, `$onehot`, `$onehot0`, `$isunknown` | done | | `bits_function`, `bit_query` | `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions` |
+| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return` | partial | `foreach` | `call_function`, `frame` | `tests/typing_sv.rs::constant_functions_of_ieee_1800` |
+| 1800-2017 | §6.23 | `type ( expression )` as a data type | not started | `type ( expression )` | | |
+| 1800-2017 | §8, §25 | Classes, virtual classes and interfaces as types | not started | `class`, `virtual` interface | | |
+| 1800-2017 | §18 | Randomize and its constraints | not started | `randomize` | | |
+| 1364-2005, 1800-2017 | §4.3, §26 | A name or a type in another scope: a hierarchical name, a name qualified by a package | not started | a `hierarchical name`, a `type in another scope` | | |
+
+## Totals
+
+50 rows: 38 done, 7 partial, 5 not started.
+
+## Reference disagreements
+
+The references are Icarus Verilog 13.0 and Verilator 5.054, the versions
+[`tools/oracle/pins.toml`](../tools/oracle/pins.toml) pins. Where they
+disagree, the standard decides and the disagreement is recorded here.
+`tests/typing_differential.rs` compares the crate with each reference, and
+the two references with each other, on 562 expressions with `x` and `z`
+and 1244 known ones; what follows is what that run and the probes beside
+it found, on 2026-12-16.
+
+### The width of an untyped parameter
+
+A parameter with no written type has the type of its expression. Icarus
+Verilog keeps what `+`, `-`, `*`, `**` and a shift carry past the width
+Table 5-22 gives the expression; Verilator and this crate truncate. In an
+assignment context the two agree, since the operands are extended to the
+target's width before the operator runs.
+
+| Expression, untyped | Icarus Verilog 13.0 | Verilator 5.054 and this crate |
+|---|---|---|
+| `8'hFF + 8'h01` | 9 bits, `0x100` | 8 bits, `0x00` |
+| `8'd200 * 8'd100` | 16 bits, `20000` | 8 bits, `32` |
+| `8'hFF + 8'shFF` | 9 bits | 8 bits |
+
+The standard: IEEE 1364-2005 §5.4.1, Table 5-22, gives `max(L(i), L(j))`
+for `+ - * / %` and the shift's `L(i)`, and §5.1.1 the power's `L(i)`. The
+differential test compares those expressions with Icarus Verilog in the
+two assignment contexts alone.
+
+### `$clog2` of a negative value
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 and this crate |
+|---|---|---|
+| `$clog2(-4'sd3)` | 32 | 4, the bits its unsigned reading needs |
+
+IEEE 1364-2005 §17.11 defines `$clog2` for a nonnegative argument. This
+crate reads the argument's bits as Verilog reads an unsigned value; such
+an expression is not compared with Icarus Verilog.
+
+### A literal wider than 32 bits
+
+| Literal, untyped | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `5000000000` | 34 bits, `5000000000` | 33 bits, `-3589934592` | 32 bits, `705032704` |
+| `'h1_0000_0000` | 34 bits, `4294967296` | 32 bits, `0` | 36 bits, `4294967296` |
+
+Table 5-22 gives an unsized constant number the width of an integer, 32
+bits, and this crate truncates the decimal literal to it. An unsized based
+number is at least 32 bits and as wide as its digits: here the crate and
+Icarus Verilog agree on the value, and Verilator truncates. Neither is in
+the differential test; `tests/typing_differential.rs` records what each
+reference printed and fails when a pin moves and the answer moves with it.
+
+### The scale of time a scope declares
+
+`localparam time T = 10ns` in a module with no `timescale` and no
+`timeunit`: Icarus Verilog 13.0 keeps `0` (its default precision is one
+second), Verilator 5.054 keeps `10000`. The standards leave the default to
+the tool; this crate's default is `1ns / 1ps`, as Verilator's here.
+
+### What Icarus Verilog 13.0 does not read
+
+Checked against Verilator alone, because Icarus Verilog refuses them or
+stops on them: `inside`, the streaming concatenation, `<->`, `const'`, a
+member of a struct parameter in a constant expression, the dimension
+argument of an array query on a variable, a cast to an enum type (it
+aborts), and a power whose two operands are one bit wide or whose exponent
+is zero-sized, signed or a compound expression (it aborts).
+
+## How the table is kept true
+
+- A row that becomes done adds its test to the table in the same change
+  and empties its `What is not done` cell.
+- A construct a row lists as not done is written in backticks and has a
+  probe in the test: a module text where it is written, which must report
+  it as unsupported, at the construct.
+- The differential record: Icarus Verilog 13.0 (stable) and Verilator
+  5.054, on 2026-12-16, 562 expressions with `x` and `z` and 1244 known
+  ones, no mismatch outside the disagreements above. The command is in
+  [`tools/oracle/README.md`](../tools/oracle/README.md).
+
+## Out of the table
+
+Name resolution (scope tree, packages, hierarchical names), parameters
+under override and `defparam`, generate constructs, and the elaborated
+design are later parts of elaboration and have no rows here.

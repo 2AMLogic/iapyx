@@ -1046,7 +1046,7 @@ fn a_constant_function_reports_what_it_may_not_contain() {
         ),
         (
             "function [7:0] f; input [7:0] a; reg r; begin r = top.r; f = a; end endfunction",
-            "not a name this scope knows",
+            "shall not read a hierarchical name",
         ),
         (
             "function [7:0] f; input [7:0] a; reg r; begin top.r = a; f = a; end endfunction",
@@ -1220,4 +1220,45 @@ fn the_helpers_report_what_an_expression_is() {
     assert_eq!(value, Some(Value::int(6, 32, Sign::Signed)));
     assert_eq!(dec(&eval(&scope, "P")), "255");
     assert_eq!(dec(&eval(&scope, "1.5 + 1")), "2.5");
+}
+
+/// A parameter declared `signed` with no type has the type of its value,
+/// signed (§3.11); a `specparam` is a constant of the type of its value
+/// (§3.12).
+#[test]
+fn signed_parameters_and_specparams() {
+    let scope = scope_of(
+        "localparam signed s4 = -4'sd3, s8 = -8'sd100; parameter U = 8'd7; \
+         specparam t_rise = 1.5, t_fall = 3;",
+    );
+    assert_eq!(typed(&scope, "s4"), DataType::vector(4, Sign::Signed));
+    assert_eq!(typed(&scope, "s8"), DataType::vector(8, Sign::Signed));
+    assert_eq!(typed(&scope, "U"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(eval(&scope, "s4").to_i128(), Some(-3));
+    assert_eq!(eval(&scope, "{1{s4}}").to_string(), "4'b1101");
+    assert_eq!(eval(&scope, "s8[5:1]").to_string(), "5'b01110");
+    assert_eq!(eval(&scope, "s8 < 0"), Value::bit(true));
+    assert_eq!(typed(&scope, "t_rise"), DataType::real());
+    assert_eq!(eval(&scope, "t_rise"), Value::Real(1.5));
+    assert_eq!(typed(&scope, "t_fall"), DataType::vector(32, Sign::Signed));
+    assert_eq!(eval(&scope, "t_rise * 2"), Value::Real(3.0));
+    // A `PATHPULSE$` specparam is not read yet, and says so where it is.
+    use iapyx_syntax::ast::AstNode;
+    let tree = iapyx_syntax::parse("module m; specparam PATHPULSE$ = (1, 2); endmodule");
+    let mut scope = iapyx::typing::MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in iapyx_syntax::ast::ModuleDecl::cast(
+        tree.syntax()
+            .child_node(iapyx_syntax::SyntaxKind::MODULE_DECL)
+            .unwrap(),
+    )
+    .unwrap()
+    .items()
+    {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert_eq!(
+        diagnostics.unsupported_constructs()[0].message,
+        "a `PATHPULSE$` specparam is not supported yet"
+    );
 }

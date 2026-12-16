@@ -82,6 +82,12 @@ pub trait Resolver {
             .and_then(|binding| binding.function().cloned())
     }
 
+    /// Whether this is the scope of a constant function's body, where a
+    /// name in another scope is not allowed (IEEE 1364-2005 §10.3.5).
+    fn is_constant_function(&self) -> bool {
+        false
+    }
+
     /// The scale of time of the scope: what a time literal is measured in.
     fn time_scale(&self) -> TimeScale {
         TimeScale::DEFAULT
@@ -89,6 +95,10 @@ pub trait Resolver {
 }
 
 impl Resolver for &dyn Resolver {
+    fn is_constant_function(&self) -> bool {
+        (**self).is_constant_function()
+    }
+
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         (**self).lookup(path)
     }

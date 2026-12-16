@@ -57,13 +57,28 @@ impl Evaluator<'_> {
                 format!("`{ty}` is a type: a cast is written `{ty}'(expression)`"),
             ),
             Some(Binding::Function(_)) => unreachable!("a function is called above"),
-            None => self.error(
-                node.text_range(),
-                format!(
-                    "`{}` is not a function this scope knows",
-                    segments.join(".")
-                ),
-            ),
+            None => {
+                // A method call on a value, `s.len()`: the start of the
+                // callee names a value, not a function.
+                let prefix = (1..names.len()).rev().find_map(|len| {
+                    self.scope
+                        .lookup(&names[..len])
+                        .filter(|binding| binding.ty().is_some())
+                        .map(|_| names[..len].join("."))
+                });
+                match prefix {
+                    Some(prefix) => {
+                        self.unsupported(node.text_range(), format!("a method call on `{prefix}`"))
+                    }
+                    None => self.error(
+                        node.text_range(),
+                        format!(
+                            "`{}` is not a function this scope knows",
+                            segments.join(".")
+                        ),
+                    ),
+                }
+            }
         }
     }
 

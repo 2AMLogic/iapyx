@@ -373,10 +373,14 @@ impl Evaluator<'_> {
                 self.error(range, format!("`{}` is not a type", path.join("::")))
                     .ty
             }
+            None if path.len() > 1 => {
+                // A type in another scope, `pkg::T`: name resolution's.
+                self.unsupported(range, "a type in another scope").ty
+            }
             None => {
                 self.error(
                     range,
-                    format!("`{}` is not a type this scope knows", path.join("::")),
+                    format!("`{}` is not a type this scope knows", path[0]),
                 )
                 .ty
             }
@@ -705,6 +709,23 @@ impl Evaluator<'_> {
         Some((name, Binding::constant(ty, value?)))
     }
 
+    /// What one assignment of a `specparam` declaration declares: the name,
+    /// and the type and value of its constant expression (IEEE 1364-2005
+    /// §3.12). A `PATHPULSE$` specparam is not read yet. `None` when the
+    /// value is not a constant.
+    pub fn specparam(&mut self, assign: &ast::SpecparamAssign) -> Option<(String, Binding)> {
+        let node = assign.syntax();
+        let name = name_of(node)?;
+        if assign.pulse_control().is_some() {
+            self.unsupported(node.text_range(), "a `PATHPULSE$` specparam");
+            return Some((name, Binding::variable(DataType::Error)));
+        }
+        let value = assign.value()?;
+        let ty = self.type_of(&value);
+        let value = self.evaluate(&value, Some(&ty));
+        Some((name, Binding::constant(ty, value?)))
+    }
+
     /// Whether a declaration writes a signing and nothing else of a type, as
     /// `parameter signed P = 1` does: the parameter then has the type of its
     /// value, signed.
@@ -800,6 +821,13 @@ fn bindings_of(
             };
             for assign in decl.assignments() {
                 if let Some(binding) = evaluator.parameter(&assign, written.as_ref(), signing) {
+                    bindings.push(binding);
+                }
+            }
+        }
+        ast::Item::Specparam(decl) => {
+            for assign in decl.assignments() {
+                if let Some(binding) = evaluator.specparam(&assign) {
                     bindings.push(binding);
                 }
             }

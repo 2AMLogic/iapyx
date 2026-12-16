@@ -1,6 +1,6 @@
 [package]
 name = "iapyx"
-description = "A from-scratch Verilog and SystemVerilog simulator. Placeholder release: no functionality yet."
+description = "A from-scratch Verilog and SystemVerilog simulator. This release holds the type system, the typing of expressions and the evaluation of constant expressions, the first part of elaboration; nothing simulates yet."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

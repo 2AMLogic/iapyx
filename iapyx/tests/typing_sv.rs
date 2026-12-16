@@ -956,3 +956,43 @@ fn unsupported_types_report_a_diagnostic_with_their_location() {
         "{rendered}"
     );
 }
+
+/// The methods of a string or an enum value are not read yet, and are
+/// reported as unsupported where the method is named.
+#[test]
+fn methods_of_values_are_not_read_yet() {
+    let scope = scope_of_sv(
+        "typedef enum { e0, e1 } state_t; localparam string S = \"hi\"; localparam state_t E = e1; localparam real R = 1.5;",
+    );
+    for text in ["S.len()", "E.next", "R.num"] {
+        let node = expr_sv(&scope, text);
+        let mut diagnostics = Diagnostics::new();
+        let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.type_of(&node)
+        });
+        let unsupported = diagnostics.unsupported_constructs();
+        assert_eq!(unsupported.len(), 1, "{text}: {:?}", diagnostics.messages());
+        assert!(
+            unsupported[0]
+                .message
+                .starts_with("a method of a value of type")
+                || unsupported[0].message.starts_with("a method call on"),
+            "{text}: {}",
+            unsupported[0].message
+        );
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{text}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    // The diagnostic names the method, not the whole expression.
+    let node = expr_sv(&scope, "E.next");
+    let mut diagnostics = Diagnostics::new();
+    let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+        evaluator.type_of(&node)
+    });
+    let range = diagnostics.unsupported_constructs()[0].range;
+    let offset = range.start.as_usize() - node.text_range().start.as_usize();
+    assert_eq!(&node.text()[offset..offset + range.len()], "next");
+}
