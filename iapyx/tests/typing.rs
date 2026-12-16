@@ -1044,7 +1044,7 @@ fn a_variable_is_not_a_constant() {
     );
     assert_eq!(typed(&scope, "count"), DataType::integer());
     let mut diagnostics = Diagnostics::new();
-    let node = expr(&scope, "v + P");
+    let node = expr("v + P");
     let value = with_scope(&scope, &mut diagnostics, |evaluator| {
         evaluator.evaluate(&node, None)
     });
@@ -1119,7 +1119,7 @@ fn a_constant_function_reports_what_it_may_not_contain() {
     ];
     for (function, expected) in cases {
         let scope = scope_of(&format!("parameter P = 1; {function}"));
-        let node = expr(&scope, "f(1)");
+        let node = expr("f(1)");
         let mut diagnostics = Diagnostics::new();
         let value = with_scope(&scope, &mut diagnostics, |evaluator| {
             evaluator.evaluate(&node, None)
@@ -1146,7 +1146,7 @@ fn an_unclassified_statement_stops_constant_function_evaluation() {
     for item in common::module_items(&parse) {
         scope.add_item(&item, &mut diagnostics);
     }
-    let call = expr(&scope, "f(1)");
+    let call = expr("f(1)");
     let result = with_scope(&scope, &mut diagnostics, |evaluator| {
         evaluator.evaluate(&call, None)
     });
@@ -1164,7 +1164,7 @@ fn an_unclassified_statement_stops_constant_function_evaluation() {
 #[test]
 fn a_constant_function_that_does_not_end_is_reported() {
     let scope = scope_of("function [7:0] f; input [7:0] a; integer i; begin i = 0; while (1) i = i + 1; f = a; end endfunction");
-    let node = expr(&scope, "f(8'd1)");
+    let node = expr("f(8'd1)");
     let mut diagnostics = Diagnostics::new();
     let options = Options {
         max_steps: 50,
@@ -1194,7 +1194,7 @@ fn constant_functions_call_one_another_to_a_bounded_depth() {
     );
     assert_eq!(eval(&scope, "fact(5)").to_i128(), Some(120));
     assert_eq!(typed(&scope, "fact(5)"), DataType::integer());
-    let node = expr(&scope, "endless(0)");
+    let node = expr("endless(0)");
     let mut diagnostics = Diagnostics::new();
     let value = {
         let mut evaluator = Evaluator::with_options(
@@ -1228,7 +1228,7 @@ fn a_deep_expression_is_reported() {
         .map(|_| "1 + ")
         .chain(std::iter::once("1"))
         .collect::<String>();
-    let node = expr(&scope, &chain);
+    let node = expr(&chain);
     let mut diagnostics = Diagnostics::new();
     let ty = with_scope(&scope, &mut diagnostics, |evaluator| {
         evaluator.type_of(&node)
@@ -1249,7 +1249,7 @@ fn a_deep_expression_is_reported() {
         .map(|_| "1 + ")
         .chain(std::iter::once("1"))
         .collect::<String>();
-    let node = expr(&scope, &chain);
+    let node = expr(&chain);
     let value = with_scope(&scope, &mut Diagnostics::new(), |evaluator| {
         evaluator.evaluate(&node, None)
     });
@@ -1261,7 +1261,7 @@ fn a_deep_expression_is_reported() {
             ..Options::default()
         };
         let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
-        evaluator.evaluate(&expr(&scope, "1 + (2 + (3 + (4 + (5 + 6))))"), None)
+        evaluator.evaluate(&expr("1 + (2 + (3 + (4 + (5 + 6))))"), None)
     };
     assert_eq!(value, Some(Value::int(21, 32, Sign::Signed)));
     let value = {
@@ -1270,7 +1270,7 @@ fn a_deep_expression_is_reported() {
             ..Options::default()
         };
         let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
-        evaluator.evaluate(&expr(&scope, "1 + (2 + (3 + (4 + (5 + 6))))"), None)
+        evaluator.evaluate(&expr("1 + (2 + (3 + (4 + (5 + 6))))"), None)
     };
     assert_eq!(value, None);
     assert!(
@@ -1295,7 +1295,7 @@ fn the_helpers_report_what_an_expression_is() {
     let unknown = typed_diags(&scope, "Q", &mut diagnostics);
     assert_eq!(unknown, DataType::Error);
     assert!(diagnostics.has_errors());
-    let node = expr(&scope, "N + 1");
+    let node = expr("N + 1");
     let mut diagnostics = Diagnostics::new();
     let value = with_scope(&scope, &mut diagnostics, |evaluator| {
         evaluator.evaluate(&node, Some(&DataType::integer()))

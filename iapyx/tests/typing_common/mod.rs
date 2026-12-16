@@ -99,12 +99,12 @@ pub fn expr_in(language: Language, text: &str) -> SyntaxNode {
 }
 
 /// The `EXPR` node of `text`, read as Verilog-2005.
-pub fn expr(_scope: &MapScope, text: &str) -> SyntaxNode {
+pub fn expr(text: &str) -> SyntaxNode {
     expr_in(Language::Verilog2005, text)
 }
 
 /// The `EXPR` node of `text`, read as IEEE 1800.
-pub fn expr_sv(_scope: &MapScope, text: &str) -> SyntaxNode {
+pub fn expr_sv(text: &str) -> SyntaxNode {
     expr_in(Language::SystemVerilog, text)
 }
 
@@ -130,7 +130,7 @@ pub fn with_scope<T>(
 
 /// The self-determined type of `text`: its bit length and signedness.
 pub fn typed(scope: &MapScope, text: &str) -> DataType {
-    let node = expr(scope, text);
+    let node = expr(text);
     with_scope(scope, &mut Diagnostics::new(), |evaluator| {
         evaluator.type_of(&node)
     })
@@ -138,7 +138,7 @@ pub fn typed(scope: &MapScope, text: &str) -> DataType {
 
 /// The self-determined type of `text` read as IEEE 1800.
 pub fn typed_sv(scope: &MapScope, text: &str) -> DataType {
-    let node = expr_sv(scope, text);
+    let node = expr_sv(text);
     with_scope(scope, &mut Diagnostics::new(), |evaluator| {
         evaluator.type_of(&node)
     })
@@ -146,7 +146,7 @@ pub fn typed_sv(scope: &MapScope, text: &str) -> DataType {
 
 /// The self-determined type of `text`, with the diagnostics it reports.
 pub fn typed_diags(scope: &MapScope, text: &str, diagnostics: &mut Diagnostics) -> DataType {
-    let node = expr(scope, text);
+    let node = expr(text);
     with_scope(scope, diagnostics, |evaluator| evaluator.type_of(&node))
 }
 
@@ -159,18 +159,18 @@ fn evaluate(scope: &MapScope, node: &SyntaxNode, target: Option<&DataType>, what
 
 /// The value of the constant expression `text`, evaluated on its own.
 pub fn eval(scope: &MapScope, text: &str) -> Value {
-    evaluate(scope, &expr(scope, text), None, text)
+    evaluate(scope, &expr(text), None, text)
 }
 
 /// The value of the constant expression `text` read as IEEE 1800.
 pub fn eval_sv(scope: &MapScope, text: &str) -> Value {
-    evaluate(scope, &expr_sv(scope, text), None, text)
+    evaluate(scope, &expr_sv(text), None, text)
 }
 
 /// The value of `text` read as IEEE 1800, if it has one, with the
 /// diagnostics the evaluation reports.
 pub fn eval_sv_diags(scope: &MapScope, text: &str, diagnostics: &mut Diagnostics) -> Option<Value> {
-    let node = expr_sv(scope, text);
+    let node = expr_sv(text);
     with_scope(scope, diagnostics, |evaluator| {
         evaluator.evaluate(&node, None)
     })
@@ -202,7 +202,7 @@ pub fn eval_in(scope: &MapScope, text: &str, target: &str) -> Value {
 pub fn value_of(scope: &MapScope, text: &str, width: u32, sign: Sign) -> String {
     evaluate(
         scope,
-        &expr(scope, text),
+        &expr(text),
         Some(&DataType::vector(width, sign)),
         text,
     )
@@ -283,7 +283,7 @@ pub fn eval_in_sv(scope: &MapScope, text: &str, target: &str) -> Value {
 /// The `EXPR` node of `text` read as IEEE 1800, with every diagnostic it
 /// reports: the type it has when it is not an error, and the messages.
 pub fn typed_sv_diags(scope: &MapScope, text: &str, diagnostics: &mut Diagnostics) -> DataType {
-    let node = expr_sv(scope, text);
+    let node = expr_sv(text);
     with_scope(scope, diagnostics, |evaluator| evaluator.type_of(&node))
 }
 
