@@ -63,6 +63,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §6.16 | A string parameter keeps its string; two strings compare with `==` and `!=` | partial | the methods of a string, as `len` | `comparison` | `tests/typing_sv.rs::string_parameters` |
 | 1800-2017 | §6.18 | Typedefs, with the dimensions after the name | done | | `typedef` | `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
 | 1800-2017 | §6.19 | Enums: the base type, the names and their values, a name as a constant | partial | the methods of an enum value, as `next`; a `range` on an enum name | `enumeration` | `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet` |
+| 1800-2017 | §6.20.2 | Unpacked dimensions give an implicitly typed array parameter its target type for a positional pattern | done | | `parameter` | `tests/typing_sv.rs::implicit_array_parameters_give_positional_patterns_a_type` |
 | 1800-2017 | §6.24 | Casts: a size, a signing, a named type, `const'` | done | | `cast`, `cast_type` | `tests/typing_sv.rs::casts_convert_to_the_cast_type` |
 | 1800-2017 | §7.2 | Packed structs: the width, the members and their offsets, `packed signed` | done | | `record` | `tests/typing_sv.rs::packed_structs_sum_their_members` |
 | 1800-2017 | §7.3 | Packed unions: members of equal width, all at bit 0 | partial | `tagged` unions | `record` | `tests/typing_sv.rs::packed_unions_require_equal_member_widths`, `tests/typing_sv.rs::unsupported_types_report_a_diagnostic_with_their_location` |
@@ -76,6 +77,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §11.6.1 | Expression bit lengths (Table 11-21), including `'1`, a cast and a time literal (a realtime) | done | | `type_of` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`, `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.6 | The wildcard equality `==?` and `!=?` | done | | `wildcard_eq` | `tests/typing_sv.rs::wildcard_equality` |
 | 1800-2017 | §11.4.7 | The logical implication `->` and the equivalence `<->` | done | | `logical` | `tests/typing_sv.rs::implication_and_equivalence` |
+| 1800-2017 | §11.4.11 | A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition | partial | `an ambiguous condition with unpacked branches` in constant evaluation | `conditional` | `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns` |
 | 1800-2017 | §11.4.13 | `inside`, with ranges | done | | `inside` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type; `$countones`, `$onehot`, `$onehot0`, `$isunknown` | done | | `bits_function`, `bit_query` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword` |
@@ -88,7 +90,7 @@ reported as unsupported where it is written.
 
 ## Totals
 
-52 rows: 39 done, 7 partial, 6 not started.
+54 rows: 40 done, 8 partial, 6 not started.
 
 ## Reference disagreements
 
@@ -224,6 +226,16 @@ an unpacked array parameter
 (`tests/typing_sv.rs::assignment_pattern_converts_two_state_packed_struct_elements`).
 Verilator 5.054 reports a true `$isunknown` and a false case comparison
 against `4'b1010` for the parameter.
+
+### A real assigned to a string in a positional pattern
+
+For `localparam string A[1] = '{2.5};`, iapyx diagnoses `2.5` at the
+pattern element. The implicit conversion to string takes an integral
+expression (§6.16), and each positional item follows assignment conversion
+(§10.8, §10.9). Verilator 5.054 warns with `REALCVT` and stores a single
+byte `03` after converting the real to an integer. Icarus Verilog 13.0
+declines unpacked array parameters and fails to compile the corresponding
+array variable initialized with the pattern.
 
 ### What Icarus Verilog 13.0 does not read
 

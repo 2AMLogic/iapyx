@@ -461,10 +461,11 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
-        // Check the enum type before its representation is converted to
-        // the base type (IEEE 1800-2017 §6.19.3).
+        // Check enum identity and real-to-string compatibility before
+        // conversion erases the source type (§6.19.3, §6.16, §10.8).
         if (matches!(ty, DataType::Enum(_)) && evaluated.ty != *ty)
             || evaluated.incompatible_aggregate(ty, want)
+            || (*ty == DataType::String && evaluated.ty.is_real())
         {
             return self.mismatch(node.text_range(), node.text(), &evaluated.ty, ty);
         }

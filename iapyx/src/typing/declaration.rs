@@ -768,8 +768,8 @@ impl Evaluator<'_> {
 
     /// What one assignment of a parameter declaration declares: the name,
     /// and the parameter's type and value (IEEE 1364-2005 §3.11). A parameter
-    /// with no written type has the type of its value; a type parameter
-    /// binds a type. `None` when the value is not a constant.
+    /// with neither a written type nor dimensions has the type of its value;
+    /// a type parameter binds a type. `None` when the value is not a constant.
     pub fn parameter(
         &mut self,
         assign: &ast::ParamAssign,
@@ -787,27 +787,37 @@ impl Evaluator<'_> {
         }
         // The unpacked dimensions after the name make the parameter an
         // array (IEEE 1800-2017 §A.2.1.1, §7.4.2).
-        let dimensions = || {
-            node.child_nodes(SyntaxKind::UNPACKED_DIMENSION)
-                .filter_map(ast::UnpackedDimension::cast)
-        };
-        let (ty, value) = match written {
-            Some(ty) => {
-                let ty = self.with_unpackaged(ty, dimensions());
-                let value = self.evaluate(&value, Some(&ty));
-                (ty, value)
+        let mut dimensions = node
+            .child_nodes(SyntaxKind::UNPACKED_DIMENSION)
+            .filter_map(ast::UnpackedDimension::cast)
+            .peekable();
+        let element = match written {
+            Some(ty) => ty.clone(),
+            // The dimensions make an implicit array type with logic
+            // elements, so the pattern can use it as its target (§6.20.2,
+            // §10.9).
+            None if dimensions.peek().is_some() => {
+                DataType::logic().with_sign(signing.unwrap_or_default())
             }
             None => {
                 // The type of the value, with the signedness the declaration
                 // writes when it writes one (§3.11: `parameter signed P`).
                 let ty = self.type_of(&value);
-                let ty = signing.map_or(ty.clone(), |sign| ty.with_sign(sign));
-                let ty = self.with_unpackaged(&ty, dimensions());
-                let value = self.evaluate(&value, Some(&ty));
-                (ty, value)
+                match signing {
+                    Some(sign) => ty.with_sign(sign),
+                    None => ty,
+                }
             }
         };
-        Some((name, Binding::constant(ty, value?)))
+        if element == DataType::Error {
+            return None;
+        }
+        let ty = self.with_unpackaged(&element, dimensions);
+        if ty == DataType::Error {
+            return None;
+        }
+        let value = self.evaluate(&value, Some(&ty))?;
+        Some((name, Binding::constant(ty, value)))
     }
 
     /// What one assignment of a `specparam` declaration declares: the name,

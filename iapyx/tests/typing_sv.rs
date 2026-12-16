@@ -698,6 +698,66 @@ fn aggregate_copies_check_declared_types_and_keep_element_order() {
 }
 
 #[test]
+fn implicit_array_parameters_give_positional_patterns_a_type() {
+    let scope = scope_of_sv(
+        "localparam A[2] = '{1'b0, 1'b1}; \
+         localparam signed B[3:2] = ('{1'b1, 1'b0}); \
+         localparam P = A[0], Q = A[1];",
+    );
+    let binding = scope.get("A").unwrap();
+    assert_eq!(
+        binding.ty(),
+        Some(&DataType::Array(ArrayType {
+            element: Box::new(DataType::logic()),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+        }))
+    );
+    assert_eq!(
+        eval_sv(&scope, "A"),
+        Value::Array(vec![
+            Value::int(0, 1, Sign::Unsigned),
+            Value::int(1, 1, Sign::Unsigned),
+        ])
+    );
+    assert_eq!(eval_sv(&scope, "P").to_u128(), Some(0));
+    assert_eq!(eval_sv(&scope, "Q").to_u128(), Some(1));
+    assert_eq!(eval_sv(&scope, "B[3]").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "B[2]").to_i128(), Some(0));
+
+    let parse =
+        Language::SystemVerilog.parse("module m; localparam A[2] = '{1'b0, missing}; endmodule");
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert_eq!(diagnostics.errors().len(), 1, "{:?}", diagnostics.all());
+    assert!(scope.get("A").is_none());
+}
+
+#[test]
+fn conditional_of_array_values_keeps_the_array_type_in_patterns() {
+    let scope = scope_of_sv(
+        "localparam int A[2] = '{3, 9}; localparam int B[2] = '{5, 7}; \
+         localparam int S[1][2] = '{1'b1 ? A : B}; \
+         localparam int T[1][2] = '{1'b0 ? A : B}; \
+         logic pick; int V[1][2] = '{pick ? A : B};",
+    );
+    let array = scope.get("A").unwrap().ty().unwrap();
+    assert_eq!(&typed_sv(&scope, "pick ? A : B"), array);
+    assert_eq!(eval_sv(&scope, "S[0][1]").to_i128(), Some(9));
+    assert_eq!(eval_sv(&scope, "T[0][1]").to_i128(), Some(7));
+
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "pick ? A : S", &mut diagnostics),
+        DataType::Error
+    );
+    assert_eq!(diagnostics.errors().len(), 1);
+}
+
+#[test]
 fn array_initializers_check_types_without_storing_runtime_arrays() {
     let scope = scope_of_sv(
         "int dynamic_source[]; int dynamic_copy[] = dynamic_source; \
@@ -2611,6 +2671,41 @@ fn chandle_elements_are_checked_in_variable_initializers() {
         1
     );
     assert!(declaration_errors("chandle h; chandle A[1] = '{h};").is_empty());
+}
+
+#[test]
+fn positional_patterns_diagnose_implicit_real_to_string_conversion() {
+    for (declarations, name, offending) in [
+        ("localparam string A[1] = '{2.5};", "A", "2.5"),
+        ("real r; string A[1] = '{r};", "A", "r"),
+        (
+            "typedef struct { string s; } text_t; localparam text_t S = '{2.5};",
+            "S",
+            "2.5",
+        ),
+    ] {
+        let parse = Language::SystemVerilog.parse(&format!("module m; {declarations} endmodule"));
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let [error] = diagnostics.errors() else {
+            panic!("{declarations}: {:?}", diagnostics.all());
+        };
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&parse.source()[start..end], offending);
+        assert!(error
+            .message
+            .contains("assignment pattern has type `string`"));
+        if declarations.contains("localparam") {
+            assert!(scope.get(name).is_none());
+        }
+    }
+    let scope = scope_of_sv("localparam string A[2] = '{\"text\", 8'h41};");
+    assert_eq!(eval_sv(&scope, "A[0]"), Value::Str(b"text".to_vec()));
+    assert_eq!(eval_sv(&scope, "A[1]"), Value::Str(b"A".to_vec()));
 }
 
 #[test]
