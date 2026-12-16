@@ -28,8 +28,10 @@
 mod common;
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -39,6 +41,8 @@ use common::{code_tables, Table};
 use iapyx::design::{Code, Diagnostic, Severity};
 use iapyx::elab::{elaborate, SourceFile};
 use iapyx_syntax::Language;
+#[cfg(unix)]
+use rustix::process::{kill_process_group, Pid, Signal};
 
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
@@ -55,6 +59,8 @@ const TOOLS: [&str; 3] = ["iapyx", "Icarus Verilog", "Verilator"];
 const NONE: &str = "—";
 /// The time limit of one run of a reference.
 const LIMIT: Duration = Duration::from_secs(120);
+/// The most output to read from a single reference run.
+const OUTPUT_LIMIT: u64 = 1024 * 1024;
 
 /// What a tool did with a test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +75,7 @@ enum State {
     NotParsed,
     /// Exceeded the time limit.
     TimedOut,
-    /// Was killed by a signal, or reported an internal error.
+    /// A signal, internal error or another failure of the tool itself.
     Crashed,
 }
 
@@ -201,11 +207,12 @@ struct Test {
 }
 
 /// How a run of a reference ended: its exit status, `None` when a signal
-/// ended it, with everything it printed.
+/// ended it, with up to `OUTPUT_LIMIT` bytes of output.
 struct Ran {
     status: Option<i32>,
     output: String,
     timed_out: bool,
+    output_truncated: bool,
 }
 
 /// A row of the record.
@@ -451,55 +458,71 @@ fn oracle(name: &str, version_flag: &str, variable: &str) -> Option<PathBuf> {
     Some(program)
 }
 
-fn read_all(mut pipe: impl Read) -> String {
-    let mut text = String::new();
-    pipe.read_to_string(&mut text).ok();
-    text
-}
-
-/// Run a command and wait for it no longer than `limit`: one still running
-/// then is killed and its run marked as timed out.
-fn run_bounded(command: &mut Command, limit: Duration) -> Ran {
+/// Run a reference for at most `limit` and kill its process group on timeout
+/// where supported. A file captures both streams so output collection never
+/// has to wait for a descendant to close an inherited descriptor.
+fn run_bounded(command: &mut Command, limit: Duration, output_path: &Path) -> Ran {
+    let output = File::create(output_path).expect("create the tool's output file");
+    let stderr = output
+        .try_clone()
+        .expect("duplicate the tool's output file");
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(output)
+        .stderr(stderr)
         .spawn()
         .unwrap_or_else(|error| panic!("run {command:?}: {error}"));
-    let stdout = child.stdout.take().expect("the tool's stdout");
-    let stderr = child.stderr.take().expect("the tool's stderr");
-    let stdout = thread::spawn(move || read_all(stdout));
-    let stderr = thread::spawn(move || read_all(stderr));
+
     let deadline = Instant::now() + limit;
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline && !timed_out {
-                    child.kill().expect("kill the tool");
-                    timed_out = true;
-                }
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(error) => panic!("wait for {command:?}: {error}"),
+    let (status, timed_out) = loop {
+        if let Some(status) = child
+            .try_wait()
+            .unwrap_or_else(|error| panic!("wait for {command:?}: {error}"))
+        {
+            break (status, false);
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            #[cfg(unix)]
+            let group_killed = kill_process_group(Pid::from_child(&child), Signal::KILL).is_ok();
+            #[cfg(not(unix))]
+            let group_killed = false;
+            if !group_killed {
+                child.kill().expect("kill the tool");
+            }
+            break (child.wait().expect("reap the tool"), true);
+        }
+        thread::sleep(remaining.min(Duration::from_millis(20)));
     };
+
+    let output = File::open(output_path).expect("open the tool's output file");
+    let size = output
+        .metadata()
+        .expect("stat the tool's output file")
+        .len();
+    let mut captured = Vec::new();
+    output
+        .take(size.min(OUTPUT_LIMIT))
+        .read_to_end(&mut captured)
+        .expect("read the tool's output file");
+    let output_truncated = size > OUTPUT_LIMIT;
+    let mut output = String::from_utf8_lossy(&captured).into_owned();
+    if output_truncated {
+        output.push_str("\n[oracle output truncated]");
+    }
     Ran {
         status: status.code(),
-        output: format!(
-            "{}{}",
-            stdout.join().unwrap_or_default(),
-            stderr.join().unwrap_or_default()
-        ),
+        output,
         timed_out,
+        output_truncated,
     }
 }
 
-/// The state of a run a reference made, read from how it ended and from the
-/// lines that name the stage that refused: its own failure, its parser's or a
-/// construct it does not support. Any other refusal comes from elaboration.
-fn reference_state(ran: &Ran, names: [&dyn Fn(&str) -> bool; 3]) -> State {
+/// Use the strongest evidence of failure first. A nonzero exit without a
+/// recognized design diagnostic is a tool failure.
+fn reference_state(ran: &Ran, names: [&dyn Fn(&str) -> bool; 4]) -> State {
     if ran.timed_out {
         return State::TimedOut;
     }
@@ -509,43 +532,79 @@ fn reference_state(ran: &Ran, names: [&dyn Fn(&str) -> bool; 3]) -> State {
     if code == 0 {
         return State::Elaborated;
     }
-    let lines: Vec<&str> = ran.output.lines().collect();
-    for (state, names) in [
+    // Shells and drivers report failed execs as 126/127 and signals as
+    // 128 + signal. Incomplete logs cannot establish the cause of failure.
+    if !(1..126).contains(&code) || ran.output_truncated {
+        return State::Crashed;
+    }
+    for (state, matches) in [
         (State::Crashed, names[0]),
         (State::NotParsed, names[1]),
         (State::Unsupported, names[2]),
+        (State::Rejected, names[3]),
     ] {
-        if lines.iter().any(|line| names(line)) {
+        if ran.output.lines().any(matches) {
             return state;
         }
     }
-    State::Rejected
+    State::Crashed
 }
 
-/// Icarus Verilog's state: `internal error` is its own failure, a line ending
-/// in `syntax error` is its parser's and `sorry:` names a construct it does
-/// not support.
+/// Remove a trailing source line or column number.
+fn before_source_number(text: &str) -> Option<&str> {
+    let (before, number) = text.rsplit_once(':')?;
+    (!before.is_empty() && !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(before)
+}
+
 fn icarus_state(ran: &Ran) -> State {
     reference_state(
         ran,
         [
-            &|line: &str| line.contains("internal error"),
-            &|line: &str| line.ends_with("syntax error"),
-            &|line: &str| line.contains("sorry:"),
+            &|line| {
+                line.contains("internal error")
+                    || line.starts_with("Segmentation fault")
+                    || line.starts_with("Aborted")
+                    || line.starts_with("Killed")
+                    || (line.starts_with("sh: ")
+                        && (line.ends_with(": not found") || line.ends_with(": Permission denied")))
+            },
+            &|line| line.ends_with("syntax error"),
+            &|line| line.contains("sorry:"),
+            &|line| {
+                line.split_once(": error: ")
+                    .and_then(|(location, _)| before_source_number(location))
+                    .is_some()
+            },
         ],
     )
 }
 
-/// Verilator's state: `%Error-Internal` is its own failure, a `%Error` that
-/// is a syntax error is its parser's and `%Error-UNSUPPORTED` names a
-/// construct it does not support.
 fn verilator_state(ran: &Ran) -> State {
     reference_state(
         ran,
         [
-            &|line: &str| line.to_ascii_lowercase().contains("%error-internal"),
-            &|line: &str| line.contains("%Error") && line.contains("syntax error"),
-            &|line: &str| line.to_ascii_lowercase().contains("%error-unsupported"),
+            &|line| {
+                line.split_once(':')
+                    .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("%Error-Internal"))
+                    || line.starts_with("%Error: Verilator threw signal ")
+            },
+            &|line| line.starts_with("%Error") && line.contains("syntax error"),
+            &|line| {
+                line.split_once(':')
+                    .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("%Error-UNSUPPORTED"))
+            },
+            &|line| {
+                let Some((kind, diagnostic)) = line.split_once(": ") else {
+                    return false;
+                };
+                (kind == "%Error" || kind.starts_with("%Error-"))
+                    && diagnostic
+                        .split_once(": ")
+                        .and_then(|(location, _)| before_source_number(location))
+                        .and_then(before_source_number)
+                        .is_some()
+            },
         ],
     )
 }
@@ -615,7 +674,7 @@ fn icarus(binary: &Path, test: &Test, work: &Path) -> Observation {
     for (file, _) in &test.files {
         command.arg(file);
     }
-    let ran = run_bounded(&mut command, LIMIT);
+    let ran = run_bounded(&mut command, LIMIT, &work.join("icarus.log"));
     Observation {
         state: icarus_state(&ran),
         evidence: evidence(&ran.output),
@@ -639,7 +698,7 @@ fn verilator(binary: &Path, test: &Test, work: &Path) -> Observation {
     for (file, _) in &test.files {
         command.arg(file);
     }
-    let ran = run_bounded(&mut command, LIMIT);
+    let ran = run_bounded(&mut command, LIMIT, &work.join("verilator.log"));
     Observation {
         state: verilator_state(&ran),
         evidence: evidence(&ran.output),
@@ -752,17 +811,37 @@ fn not_elaborated(doc: &str) -> Vec<String> {
 /// `file:line:column: error: message`.
 fn located(line: &str) -> Option<(&str, &str)> {
     let (location, message) = line.split_once(": error: ")?;
-    let (before_column, column) = location.rsplit_once(':')?;
-    let (file, line) = before_column.rsplit_once(':')?;
-    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
-    (digits(line) && digits(column)).then_some((file, message))
+    let file = before_source_number(before_source_number(location)?)?;
+    Some((file, message))
 }
 
-fn scratch_directory() -> PathBuf {
-    let work = env::temp_dir().join(format!("iapyx-elab-conformance-{}", std::process::id()));
+fn scratch_directory(test: &str) -> PathBuf {
+    let work = env::temp_dir().join(format!("iapyx-elab-{test}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work).expect("a scratch directory");
     work
+}
+
+/// Every unsupported iapyx case must identify its gap in the coverage table.
+/// A rejected case may also identify a corresponding gap.
+fn coverage_reference_error(row: &Row, not_elaborated: &[String]) -> Option<String> {
+    if row.coverage.is_empty() {
+        return (row.states[0] == State::Unsupported).then(|| {
+            format!(
+                "{}: an unsupported iapyx case must name a gap in {COVERAGE}",
+                row.path
+            )
+        });
+    }
+    (!not_elaborated
+        .iter()
+        .any(|cell| cell.contains(&row.coverage)))
+    .then(|| {
+        format!(
+            "{}: `{}` is not among what the coverage table leaves unelaborated",
+            row.path, row.coverage
+        )
+    })
 }
 
 #[test]
@@ -804,7 +883,7 @@ fn every_selected_test_has_its_recorded_outcome_in_iapyx_and_both_references() {
         ));
     }
 
-    let work = scratch_directory();
+    let work = scratch_directory("conformance");
     let mut counts = [[0; 6]; 3];
     let mut met = [0; 3];
     for (index, (test, row)) in tests.iter().zip(&rows).enumerate() {
@@ -885,16 +964,7 @@ fn every_selected_test_has_its_recorded_outcome_in_iapyx_and_both_references() {
                         test.path
                     )),
                 }
-                if !row.coverage.is_empty()
-                    && !not_elaborated
-                        .iter()
-                        .any(|cell| cell.contains(&row.coverage))
-                {
-                    failures.push(format!(
-                        "{}: `{}` is not among what the coverage table leaves unelaborated",
-                        test.path, row.coverage
-                    ));
-                }
+                failures.extend(coverage_reference_error(row, &not_elaborated));
             }
             _ => {}
         }
@@ -936,6 +1006,7 @@ fn a_refusal_is_read_from_the_stage_the_tool_names() {
         status,
         output: output.to_owned(),
         timed_out: false,
+        output_truncated: false,
     };
     assert_eq!(
         icarus_state(&ran(Some(0), "warning: something\n")),
@@ -1006,14 +1077,94 @@ fn a_refusal_is_read_from_the_stage_the_tool_names() {
             status: None,
             output: "top.sv:3: syntax error\n".to_owned(),
             timed_out: true,
+            output_truncated: false,
         }),
         verilator_state(&Ran {
             status: None,
             output: "%Error-Internal: x\n".to_owned(),
             timed_out: true,
+            output_truncated: false,
         }),
     ] {
         assert_eq!(state, State::TimedOut);
+    }
+}
+
+#[test]
+fn backend_failures_do_not_meet_an_expected_rejection() {
+    let design_error = "%Error: top.sv:19:16: Expecting expression to be constant";
+    let cases = [
+        (
+            verilator_state as fn(&Ran) -> State,
+            143,
+            format!("{design_error}\n%Error: Verilator threw signal 15"),
+        ),
+        (
+            verilator_state,
+            1,
+            "%Error: Verilator threw signal 15".into(),
+        ),
+        (verilator_state, 1, "%Error: Invalid option: --bad".into()),
+        (
+            verilator_state,
+            1,
+            format!("{design_error}\n%Error: Verilator threw signal 15"),
+        ),
+        (
+            icarus_state,
+            1,
+            "top.sv:4: error: Unknown module type: leaf\nSegmentation fault (core dumped)".into(),
+        ),
+        (icarus_state, 127, "sh: 1: /tools/ivl: not found".into()),
+        (icarus_state, 1, "iverilog: cannot open command file".into()),
+        (icarus_state, 1, String::new()),
+    ];
+    for (classify, code, output) in cases {
+        let ran = Ran {
+            status: Some(code),
+            output,
+            timed_out: false,
+            output_truncated: false,
+        };
+        let state = classify(&ran);
+        assert!(!Expect::Reject.met_by(state), "exit {code}: {}", ran.output);
+        assert_eq!(state, State::Crashed);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_inheriting_output_cannot_extend_the_timeout() {
+    let work = scratch_directory("timeout");
+    let started = Instant::now();
+    let ran = run_bounded(
+        Command::new("sh").args(["-c", "sleep 4 & printf '%s\n' \"$!\"; wait"]),
+        Duration::from_millis(200),
+        &work.join("output.log"),
+    );
+    let elapsed = started.elapsed();
+    fs::remove_dir_all(work).expect("remove the test's scratch directory");
+    assert!(ran.timed_out);
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+
+    let pid = ran
+        .output
+        .trim()
+        .parse::<u32>()
+        .expect("the descendant's PID");
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let status = Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("inspect the descendant");
+        let state = String::from_utf8_lossy(&status.stdout);
+        // A slain orphan may still be listed as a zombie until it is reaped.
+        if state.trim().is_empty() || state.trim_start().starts_with('Z') {
+            break;
+        }
+        assert!(Instant::now() < deadline, "descendant {pid} still running");
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -1091,6 +1242,22 @@ fn the_record_is_read_from_its_table() {
         std::panic::catch_unwind(|| record(&other)).is_err(),
         "a header that names another version is refused"
     );
+}
+
+#[test]
+fn an_unsupported_record_row_requires_a_coverage_reference() {
+    let mut rows = rows(&record(&read(DOC)));
+    let coverage = not_elaborated(&read(COVERAGE));
+    for row in rows
+        .iter_mut()
+        .filter(|row| row.states[0] == State::Unsupported)
+    {
+        assert_eq!(coverage_reference_error(row, &coverage), None);
+        row.coverage.clear();
+        assert!(coverage_reference_error(row, &coverage).is_some());
+        row.coverage = "a missing coverage entry".into();
+        assert!(coverage_reference_error(row, &coverage).is_some());
+    }
 }
 
 #[test]

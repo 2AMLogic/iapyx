@@ -40,10 +40,10 @@ module that the runner's presets give it:
 | State | Meaning |
 |---|---|
 | `elaborated` | A reference's command ended with status 0, or iapyx elaborated the test without an error. |
-| `rejected` | The tool refused the test at elaboration with an error about the design's meaning, after reading its text. |
+| `rejected` | The tool refused the test at elaboration with an error about the design's meaning. For the references, this requires a source-located error. |
 | `unsupported` | Icarus Verilog reported `sorry:`, Verilator reported `%Error-UNSUPPORTED`, or iapyx reported a diagnostic with code `Unsupported`. |
 | `not parsed` | The tool refused the text of the test with a syntax error. |
-| `timeout`, `crashed` | The tool exceeded its time limit, was killed by a signal or reported an internal error. |
+| `timeout`, `crashed` | The tool exceeded its time limit, was killed by a signal, reported an internal error or exited unsuccessfully without a recognized design diagnostic. |
 
 An expectation is met by one state only: a test to accept by `elaborated`, a
 test to reject by `rejected`. A test that should be rejected is not met by
@@ -122,10 +122,9 @@ that is not elaborated.
 - A row that records `unsupported` or `rejected` for iapyx names the first
   diagnostic iapyx prints, and the test fails when the message changes or when
   the diagnostic does not stand at a line and a column of the test.
-- The seventh column is read against the coverage table of
-  `elaboration-coverage.md`. When a construct is elaborated and its row there
-  stops listing it, the test fails until the record is changed in the same
-  change.
+- Each `unsupported` iapyx row must name a gap from
+  `elaboration-coverage.md` in the seventh column. The test fails if the cell
+  is empty or the coverage table no longer lists the gap.
 - The two sentences under the record, the counts of each state and the
   expectations met, are checked against what the tools did.
 
