@@ -319,6 +319,17 @@ impl Constants for Context<'_> {
         self.builder.report(node, file, message);
     }
 
+    fn undefined_escape(&mut self, _literal: &SyntaxNode, backslash: TextRange, message: String) {
+        // What expression elaboration reports for the same literal, so a
+        // literal both read is reported once.
+        let file = self.builder.scopes[self.scope].scope.file;
+        self.builder.diagnostics.push(Diagnostic::error(
+            Code::Literal,
+            loc(file, backslash),
+            message,
+        ));
+    }
+
     fn unsupported(&mut self, node: &SyntaxNode, what: &str) {
         let file = self.builder.scopes[self.scope].scope.file;
         self.builder.unsupported(

@@ -13,7 +13,7 @@
 
 use iapyx_syntax::ast::{AstNode, BinaryExpr, ConditionalExpr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
+use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, TextRange, TextSize};
 use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
@@ -28,6 +28,14 @@ pub trait Constants {
 
     /// Reports an error at `node`.
     fn report(&mut self, node: &SyntaxNode, message: String);
+
+    /// Reports an escape sequence a string literal writes that neither
+    /// standard defines (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9.2):
+    /// `literal` is the expression that holds it and `backslash` the range
+    /// of its `\`.
+    fn undefined_escape(&mut self, literal: &SyntaxNode, _backslash: TextRange, message: String) {
+        self.report(literal, message);
+    }
 
     fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
         self.unsupported(node, what);
@@ -168,7 +176,22 @@ fn prepare(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
         {
             Some(SyntaxElement::Node(inner)) => return prepare(cx, &inner),
             Some(SyntaxElement::Token(token)) if token.kind() == STRING => {
-                Value::Str(unescape(token.text()))
+                // The one reader of a string literal (IEEE 1364-2005 §2.6;
+                // IEEE 1800-2017 §5.9.2); what it does not define is the
+                // scope's to report, once an occurrence.
+                let range = token.text_range();
+                let read = iapyx_syntax::string::unescape(token.text());
+                for undefined in &read.undefined {
+                    cx.undefined_escape(
+                        node,
+                        TextRange {
+                            start: range.start + TextSize::from(undefined.offset),
+                            end: range.end,
+                        },
+                        undefined.message(),
+                    );
+                }
+                Value::Str(read.bytes)
             }
             Some(_) => unsupported(cx, node, "a lone token in a constant expression"),
             None => Value::Error,
@@ -258,67 +281,6 @@ fn sign_of(signed: bool) -> Sign {
     } else {
         Sign::Unsigned
     }
-}
-
-/// The text of a string literal without its quotes, its escapes read
-/// (IEEE 1364-2005 §2.6; IEEE 1800-2017 §5.9.2).
-pub(super) fn unescape(literal: &str) -> String {
-    let body = literal
-        .strip_prefix('"')
-        .and_then(|body| body.strip_suffix('"'))
-        .unwrap_or(literal);
-    let mut out = String::new();
-    let mut characters = body.chars().peekable();
-    while let Some(character) = characters.next() {
-        if character != '\\' {
-            if character != '\n' && character != '\r' {
-                out.push(character);
-            }
-            continue;
-        }
-        match characters.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some('v') => out.push('\u{0b}'),
-            Some('f') => out.push('\u{0c}'),
-            Some('a') => out.push('\u{07}'),
-            Some('d') => out.push('$'),
-            Some('x') => {
-                if let Some(first) = characters.peek().and_then(|digit| digit.to_digit(16)) {
-                    characters.next();
-                    let mut value = first as u8;
-                    if let Some(second) = characters.peek().and_then(|digit| digit.to_digit(16)) {
-                        characters.next();
-                        value = value * 16 + second as u8;
-                    }
-                    out.push(char::from(value));
-                } else {
-                    out.push_str("\\x");
-                }
-            }
-            Some(digit @ '0'..='7') => {
-                let mut value = digit.to_digit(8).unwrap_or(0);
-                for _ in 0..2 {
-                    match characters.peek() {
-                        Some(next @ '0'..='7') => {
-                            value = value * 8 + next.to_digit(8).unwrap_or(0);
-                            characters.next();
-                        }
-                        _ => break,
-                    }
-                }
-                out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
-            }
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
-        }
-    }
-    out
 }
 
 /// A number literal (IEEE 1364-2005 §2.5, §4.8; IEEE 1800 §5.7).

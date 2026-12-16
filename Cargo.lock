@@ -161,6 +161,9 @@ dependencies = [
 [[package]]
 name = "iapyx-preproc"
 version = "0.0.0"
+dependencies = [
+ "iapyx-syntax",
+]
 
 [[package]]
 name = "iapyx-syntax"

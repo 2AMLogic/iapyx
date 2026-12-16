@@ -1,6 +1,6 @@
-//! Number and string literals: the lexical conventions of IEEE 1364-2005
-//! §2.5 and §2.6, and the unbased literals and escapes of IEEE 1800-2017
-//! §5.7 and §5.9.
+//! Number literals: the lexical conventions of IEEE 1364-2005 §2.5, and
+//! the unbased literals of IEEE 1800-2017 §5.7. A string literal is read by
+//! [`iapyx_syntax::string`], the one reader of its escapes.
 
 pub(crate) mod digits;
 
@@ -120,61 +120,11 @@ pub fn real(text: &str) -> Option<f64> {
     digits.parse().ok()
 }
 
-/// The bytes of a string literal, its escapes read (IEEE 1364-2005
-/// §2.6.1; IEEE 1800-2017 §5.9.2 adds `\v`, `\f`, `\a` and `\x`).
-pub fn string(token: &str) -> Vec<u8> {
-    let inner = token
-        .strip_prefix('"')
-        .and_then(|text| text.strip_suffix('"'))
-        .unwrap_or(token);
-    let mut out = Vec::with_capacity(inner.len());
-    let mut bytes = inner.bytes().peekable();
-    while let Some(byte) = bytes.next() {
-        if byte != b'\\' {
-            out.push(byte);
-            continue;
-        }
-        match bytes.next() {
-            Some(b'n') => out.push(b'\n'),
-            Some(b't') => out.push(b'\t'),
-            Some(b'v') => out.push(0x0b),
-            Some(b'f') => out.push(0x0c),
-            Some(b'a') => out.push(0x07),
-            Some(b'\n') => {}
-            Some(b'x') => {
-                let mut value = 0;
-                let mut found = false;
-                for _ in 0..2 {
-                    let Some(digit) = bytes.next_if(u8::is_ascii_hexdigit) else {
-                        break;
-                    };
-                    found = true;
-                    value = value * 16 + char::from(digit).to_digit(16).unwrap_or(0) as u8;
-                }
-                out.push(if found { value } else { b'x' });
-            }
-            Some(digit @ b'0'..=b'7') => {
-                let mut value = digit - b'0';
-                for _ in 0..2 {
-                    let Some(digit) = bytes.next_if(|digit| (b'0'..=b'7').contains(digit)) else {
-                        break;
-                    };
-                    value = (value << 3) | (digit - b'0');
-                }
-                out.push(value);
-            }
-            Some(other) => out.push(other),
-            None => out.push(b'\\'),
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use iapyx_value::Sign;
 
-    use super::{based, decimal, real, string, LiteralError, MAX_WIDTH};
+    use super::{based, decimal, real, LiteralError, MAX_WIDTH};
 
     #[test]
     fn based_numbers_take_their_size_and_pad_or_truncate() {
@@ -283,22 +233,12 @@ mod tests {
     }
 
     #[test]
-    fn reals_and_strings() {
+    fn reals() {
         assert_eq!(real("1.5"), Some(1.5));
         assert_eq!(real("2e10"), Some(2e10));
         assert_eq!(real("3.5E-3"), Some(0.0035));
         assert_eq!(real("1_0.5"), Some(10.5));
         assert_eq!(real("abc"), None);
-        assert_eq!(string("\"ab\""), b"ab");
-        assert_eq!(string("\"a\\\"b\""), b"a\"b");
-        assert_eq!(string("\"a\\nb\\tc\\\\d\""), b"a\nb\tc\\d");
-        assert_eq!(string("\"\\101\\x42\""), b"AB");
-        assert_eq!(string("\"\\7\""), b"\x07");
-        assert_eq!(string("\"\\v\\f\\a\""), b"\x0b\x0c\x07");
-        assert_eq!(string("\"\\\nab\""), b"ab");
-        assert_eq!(string("\"\\q\""), b"q");
-        assert_eq!(string("\"a\\\\\""), b"a\\");
-        assert_eq!(string("bare"), b"bare");
         assert_eq!(
             LiteralError::ZeroSize.message(),
             "a number may not be zero bits wide"

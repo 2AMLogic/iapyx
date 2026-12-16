@@ -332,98 +332,35 @@ impl Elaborator {
 
     // ---- literals -------------------------------------------------------
 
-    /// A string literal, with its escape sequences decoded (IEEE 1364-2005
-    /// §2.6.1; IEEE 1800 clause 5).
+    /// A string literal, read by the one reader of its escape sequences
+    /// (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9.2). An escape the standard
+    /// does not define is reported at its backslash and holds the character
+    /// after it.
     fn string_const(&mut self, token: &SyntaxToken) -> ExprId {
         let loc = self.token_loc(token);
-        let bytes = self.string(token);
+        let read = iapyx_syntax::string::unescape(token.text());
+        for undefined in &read.undefined {
+            self.error(
+                Code::Literal,
+                // The backslash.
+                Loc {
+                    start: loc.start + undefined.offset,
+                    ..loc
+                },
+                undefined.message(),
+            );
+        }
+        if read.null {
+            self.error(
+                Code::Literal,
+                loc,
+                "a string holds a null character".to_owned(),
+            );
+        }
         self.builder.add_expr(Expr {
-            kind: ExprKind::Const(Const::Str(bytes)),
+            kind: ExprKind::Const(Const::Str(read.bytes)),
             loc,
         })
-    }
-
-    /// The characters of a string literal.
-    fn string(&mut self, token: &SyntaxToken) -> Vec<u8> {
-        let text = token.text();
-        let loc = self.token_loc(token);
-        let inner = text
-            .strip_prefix('"')
-            .and_then(|text| text.strip_suffix('"'))
-            .unwrap_or(text);
-        let bytes = inner.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut index = 0;
-        while index < bytes.len() {
-            let byte = bytes[index];
-            index += 1;
-            if byte != b'\\' {
-                out.push(byte);
-                continue;
-            }
-            let Some(&next) = bytes.get(index) else {
-                break;
-            };
-            index += 1;
-            match next {
-                b'n' => out.push(b'\n'),
-                b't' => out.push(b'\t'),
-                b'\\' => out.push(b'\\'),
-                b'"' => out.push(b'"'),
-                b'v' => out.push(0x0b),
-                b'f' => out.push(0x0c),
-                b'a' => out.push(0x07),
-                b'0'..=b'7' => {
-                    let mut value = u16::from(next - b'0');
-                    let mut digits = 1;
-                    while digits < 3 {
-                        let Some(digit @ b'0'..=b'7') = bytes.get(index).copied() else {
-                            break;
-                        };
-                        value = value * 8 + u16::from(digit - b'0');
-                        index += 1;
-                        digits += 1;
-                    }
-                    if value == 0 {
-                        self.error(
-                            Code::Literal,
-                            loc,
-                            "a string holds a null character".to_owned(),
-                        );
-                    }
-                    out.push(value as u8);
-                }
-                b'x' => {
-                    let mut value = 0u8;
-                    let mut digits = 0;
-                    while digits < 2 {
-                        let Some(digit) = bytes
-                            .get(index)
-                            .and_then(|byte| (*byte as char).to_digit(16))
-                        else {
-                            break;
-                        };
-                        value = value * 16 + digit as u8;
-                        index += 1;
-                        digits += 1;
-                    }
-                    out.push(value);
-                }
-                other => {
-                    self.error(
-                        Code::Literal,
-                        // The backslash: one past the opening quote.
-                        Loc {
-                            start: loc.start + (index - 1) as u32,
-                            ..loc
-                        },
-                        format!("unknown escape sequence `\\{}`", other as char),
-                    );
-                    out.push(other);
-                }
-            }
-        }
-        out
     }
 
     /// The value of a number literal (IEEE 1364-2005 §2.5). A literal

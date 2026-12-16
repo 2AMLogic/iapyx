@@ -504,7 +504,7 @@ impl Evaluator<'_> {
     }
 
     pub(crate) fn string_literal(&mut self, token: &SyntaxToken, ctx: Context) -> Evaluated {
-        let bytes = literal::string(token.text());
+        let bytes = iapyx_syntax::string::unescape(token.text()).bytes;
         let max_bytes = (literal::MAX_WIDTH / 8) as usize;
         if bytes.len() > max_bytes {
             return self.error(token.text_range(), "a string literal is too long");

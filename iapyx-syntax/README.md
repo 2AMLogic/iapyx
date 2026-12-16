@@ -43,6 +43,12 @@ which productions are read is in
   type and gives its parts by role: a module's header, ports and items, a
   declaration's names, an instantiation's connections, a statement's
   branches, a number's size, base and digits.
+- **One reader of string escapes.** [`string`](module@string) reads a
+  string literal's escape sequences into bytes (IEEE 1364-2005 §2.6.1;
+  IEEE 1800-2017 §5.9), once for every stage that reads a literal: the
+  typing layer, expression elaboration, the plan's constant evaluation and
+  the preprocessor's `` `elsif `` expression. An escape neither standard
+  defines is handed back, at its backslash, for the stage to report.
 - **Recovery.** A bad construct is reported once, with its file, line and
   column, skipped to the next item or statement boundary, and the rest of
   the file is parsed: ten mistakes give ten diagnostics, and the good items
@@ -196,6 +202,9 @@ is made for it beyond these numbers.
 - `tests/syntax.rs`: the tokens, the keywords, the round trip, the shape
   of every construct of Verilog-2005 through the typed view, and the
   recovery, with the line and column of each diagnostic.
+- `tests/string.rs`: the escape sequences of a string literal, each with
+  its clause: what each reads, the one byte an escape keeps, a line
+  continuation, and what is handed back for a stage to report.
 - `tests/systemverilog.rs`: the same for IEEE 1800: its keywords and
   tokens, the constructs it adds through the typed view, those of its
   verification half (classes, constraints, assertions, clocking blocks,

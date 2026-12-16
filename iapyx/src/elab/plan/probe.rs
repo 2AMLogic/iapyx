@@ -10,7 +10,7 @@ use iapyx_syntax::ast::AstNode;
 use iapyx_syntax::SyntaxKind::CALL;
 use iapyx_syntax::SyntaxNode;
 
-use super::eval::{self, unescape, Constants};
+use super::eval::{self, Constants};
 use super::value::Value;
 use super::{render_path, Plan, ScopeId, ScopeKind};
 
@@ -33,12 +33,16 @@ impl Plan {
                         continue;
                     };
                     let mut arguments = args.exprs();
-                    let Some(format) = arguments
-                        .next()
-                        .and_then(|argument| argument.string().map(|token| unescape(token.text())))
-                    else {
+                    let Some(format) = arguments.next().and_then(|argument| {
+                        argument
+                            .string()
+                            .map(|token| iapyx_syntax::string::unescape(token.text()).bytes)
+                    }) else {
                         continue;
                     };
+                    // A probe line is text, so a byte that is not UTF-8 is
+                    // written as the replacement character.
+                    let format = String::from_utf8_lossy(&format);
                     if !format.contains("%m") {
                         continue;
                     }
@@ -129,7 +133,9 @@ impl Probe<'_> {
 
     fn value(&mut self, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
         if let Some(token) = argument.string() {
-            return Some(Value::Str(unescape(token.text())));
+            return Some(Value::Str(
+                iapyx_syntax::string::unescape(token.text()).bytes,
+            ));
         }
         let node = argument.node()?;
         let value = eval::eval(self, node);

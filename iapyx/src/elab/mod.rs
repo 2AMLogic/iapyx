@@ -984,10 +984,7 @@ impl Elaborator {
                 )
             }
             plan::Value::Real(real) => (Some(Const::Real(*real)), Type::of(Element::Real)),
-            plan::Value::Str(text) => (
-                Some(Const::Str(text.as_bytes().to_vec())),
-                Type::of(Element::String),
-            ),
+            plan::Value::Str(bytes) => (Some(Const::Str(bytes.clone())), Type::of(Element::String)),
             plan::Value::Error => (None, Type::ERROR),
         };
         object.ty = self.builder.add_type(ty);

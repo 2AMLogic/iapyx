@@ -903,7 +903,7 @@ impl eval::Constants for RangeConstants<'_> {
                     },
                 ),
                 Some(Const::Real(value)) => Value::Real(*value),
-                Some(Const::Str(value)) => Value::Str(String::from_utf8_lossy(value).into_owned()),
+                Some(Const::Str(value)) => Value::Str(value.clone()),
                 _ => Value::Error,
             };
             Some((value, range))

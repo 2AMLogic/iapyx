@@ -38,6 +38,7 @@ pub mod diagnostics;
 pub mod green;
 pub mod lexer;
 pub mod parser;
+pub mod string;
 pub mod syntax;
 pub mod syntax_kind;
 pub mod text;

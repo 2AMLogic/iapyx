@@ -722,6 +722,125 @@ fn an_escape_sequence_the_standard_does_not_define_is_reported() {
     assert_eq!(lines(&found).len(), 1);
 }
 
+#[test]
+fn an_undefined_escape_is_reported_once_per_occurrence_in_an_expression() {
+    // `\d` and `\x` with no digit are in neither table (IEEE 1364-2005
+    // §2.6.1; IEEE 1800-2017 §5.9.2): one report per occurrence, at its
+    // backslash, and the character after the backslash is what is held.
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [63:0] r;\n",
+        "  reg [7:0] s;\n",
+        "  initial begin r = \"a\\d\\db\"; s = \"\\x\"; end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:4:23: unknown escape sequence `\\d`".to_owned(),
+            "top.v:4:25: unknown escape sequence `\\d`".to_owned(),
+            "top.v:4:36: unknown escape sequence `\\x`".to_owned(),
+        ]
+    );
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a block");
+    };
+    for (id, held) in [stmts[0], stmts[1]]
+        .into_iter()
+        .zip([b"addb".to_vec(), b"x".to_vec()])
+    {
+        assert!(matches!(
+            &expr(&found, rhs_of(&found, id)).kind,
+            Const(Const::Str(bytes)) if *bytes == held
+        ));
+    }
+}
+
+#[test]
+fn a_string_parameter_keeps_each_byte_of_its_literal() {
+    // `\377` and `\xff` are each the one byte 0xFF (IEEE 1364-2005 §2.6.1;
+    // IEEE 1800-2017 §5.9.2), in a parameter's value as in a literal: the
+    // plan's bytes reach the design's constant whole.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam S = \"\\xff\";\n",
+        "  localparam T = \"\\377\";\n",
+        "  localparam U = \"\\400\";\n",
+        "  localparam V = \"\\xff\\377\";\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    for (name, held) in [
+        ("S", &[0xff][..]),
+        ("T", &[0xff][..]),
+        ("U", &[0x00][..]),
+        ("V", &[0xff, 0xff][..]),
+    ] {
+        let parameter = found.design.object(object(&found, &format!("top.{name}")));
+        let ObjKind::Param {
+            value: Some(Const::Str(bytes)),
+            ..
+        } = &parameter.kind
+        else {
+            panic!("`{name}` is not a string parameter: {:?}", parameter.kind);
+        };
+        assert_eq!(bytes, &held, "{name}");
+    }
+}
+
+#[test]
+fn elaboration_and_typing_agree_on_the_bytes_of_a_string_literal() {
+    use iapyx::typing::{Diagnostics, Evaluator, MapScope, Value};
+    use iapyx_syntax::ast::AstNode;
+    use iapyx_syntax::SyntaxKind;
+
+    let scope = MapScope::new();
+    for (literal, held) in [
+        (r#""\x""#, &b"x"[..]),
+        (r#""\400""#, &b"\x00"[..]),
+        (r#""\d""#, &b"d"[..]),
+        (r#""\377""#, &b"\xff"[..]),
+        (r#""\xff""#, &b"\xff"[..]),
+        (r#""\101\x41""#, &b"AA"[..]),
+        ("\"a\\\nb\"", &b"ab"[..]),
+    ] {
+        let source = format!("module m; wire y = {literal}; endmodule");
+        let found = plain(&source);
+        let (_, rhs) = assigns(&found, "m")[0];
+        let Const(Const::Str(bytes)) = &expr(&found, rhs).kind else {
+            panic!("{literal:?} is not a string literal");
+        };
+        assert_eq!(bytes, held, "elaboration reads {literal:?}");
+
+        let item = parse(&source)
+            .syntax()
+            .descendant(SyntaxKind::DECL_ITEM)
+            .unwrap();
+        let node = iapyx_syntax::ast::DeclItem::cast(item)
+            .unwrap()
+            .value()
+            .unwrap();
+        let mut diagnostics = Diagnostics::new();
+        let typed = Evaluator::new(&scope, &mut diagnostics)
+            .evaluate(&node, None)
+            .unwrap_or_else(|| panic!("{literal:?} does not evaluate"));
+        let Value::Int(bits, _) = typed else {
+            panic!("{literal:?} is not an integral value in typing");
+        };
+        let number = held
+            .iter()
+            .fold(0u128, |number, &byte| number << 8 | u128::from(byte));
+        assert_eq!(
+            bits.width(),
+            8 * held.len() as u32,
+            "typing reads {literal:?}"
+        );
+        assert_eq!(bits.to_u128(), Some(number), "typing reads {literal:?}");
+        assert!(!diagnostics.has_errors(), "{literal:?}");
+    }
+}
+
 // ---- where a design came from -----------------------------------------------
 
 #[test]

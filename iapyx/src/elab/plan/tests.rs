@@ -303,6 +303,86 @@ endmodule"#,
     assert_eq!(design.probe_lines().unwrap(), ["top.zero", "top.mixed"]);
 }
 
+/// The bytes of the string parameter `name` in the scope at `path`.
+fn string(design: &Plan, path: &str, name: &str) -> Vec<u8> {
+    let scope = design
+        .find(path)
+        .unwrap_or_else(|| panic!("no scope `{path}` in {:?}", paths(design)));
+    match &design
+        .parameter(scope, name)
+        .unwrap_or_else(|| panic!("no parameter `{name}` in `{path}`"))
+        .value
+    {
+        Value::Str(bytes) => bytes.clone(),
+        value => panic!("`{name}` is {value:?}, not a string"),
+    }
+}
+
+#[test]
+fn an_octal_escape_over_255_and_a_high_byte_are_each_one_byte() {
+    // A string literal is a vector of eight bits a character (IEEE 1364-2005
+    // §2.6.1; IEEE 1800-2017 §5.9), so an octal escape keeps its low eight
+    // bits and `\xff` is the byte 0xFF. Icarus Verilog 13.0 and Verilator
+    // 5.054 both read `"\400"` as 0 and take the false arm of `if ("\400")`.
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam OCTAL = \"\\400\";\n",
+        "  localparam WIDE = \"\\777\";\n",
+        "  localparam HIGH = \"\\377\";\n",
+        "  localparam HEX = \"\\xff\";\n",
+        "  localparam PAIR = \"\\xff\\377\";\n",
+        "  localparam LETTER = \"\\x41\";\n",
+        "  if (\"\\400\") begin : wrong initial $display(\"%m\"); end\n",
+        "  else begin : zero initial $display(\"%m\"); end\n",
+        "  if (\"\\xff\") begin : high initial $display(\"%m\"); end\n",
+        "  else begin : low initial $display(\"%m\"); end\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(string(&design, "top", "OCTAL"), [0x00]);
+    assert_eq!(string(&design, "top", "WIDE"), [0xff]);
+    assert_eq!(string(&design, "top", "HIGH"), [0xff]);
+    assert_eq!(string(&design, "top", "HEX"), [0xff]);
+    assert_eq!(string(&design, "top", "PAIR"), [0xff, 0xff]);
+    assert_eq!(string(&design, "top", "LETTER"), [0x41]);
+    assert_eq!(design.probe_lines().unwrap(), ["top.zero", "top.high"]);
+}
+
+#[test]
+fn an_escape_the_standard_does_not_define_is_reported_once_in_a_constant_expression() {
+    // `\d`, `\x` with no digit and `\q` are in neither table (IEEE 1364-2005
+    // §2.6.1; IEEE 1800-2017 §5.9.2). Verilator 5.054 rejects the program;
+    // Icarus Verilog 13.0 holds the character after the backslash, which is
+    // what the plan holds after one report per occurrence, at its backslash.
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam D = \"\\d\";\n",
+        "  localparam X = \"\\x\";\n",
+        "  localparam Q = \"a\\q\\qb\";\n",
+        "  localparam OK = \"\\n\\x41\\101\";\n",
+        "endmodule\n",
+    ));
+    let rendered = design.render_diagnostics();
+    let reported: Vec<&str> = rendered.lines().collect();
+    assert_eq!(
+        reported,
+        [
+            "top.sv:2:19: error: unknown escape sequence `\\d`",
+            "top.sv:3:19: error: unknown escape sequence `\\x`",
+            "top.sv:4:20: error: unknown escape sequence `\\q`",
+            "top.sv:4:22: error: unknown escape sequence `\\q`",
+        ]
+    );
+    assert_eq!(string(&design, "top", "D"), b"d");
+    assert_eq!(string(&design, "top", "X"), b"x");
+    assert_eq!(string(&design, "top", "Q"), b"aqqb");
+    assert_eq!(string(&design, "top", "OK"), b"\nAA");
+}
+
 #[test]
 fn instance_arrays_and_loop_iterations_are_scopes_named_with_their_index() {
     let design = design(concat!(

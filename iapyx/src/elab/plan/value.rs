@@ -13,7 +13,10 @@ pub enum Value {
     /// complement (IEEE 1364-2005 §5.5.1).
     Int(Vec4, Sign),
     Real(f64),
-    Str(String),
+    /// A string's bytes, one a character of its literal and one an escape
+    /// sequence (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9), read by
+    /// [`iapyx_syntax::string::unescape`].
+    Str(Vec<u8>),
     /// An expression elaboration could not evaluate. The diagnostic was
     /// reported where the expression is, and the error travels silently to
     /// whoever consumes the value.
@@ -100,7 +103,7 @@ impl Value {
         match self {
             Value::Int(bits, _) => bits.truth(),
             Value::Real(real) => Some(*real != 0.0),
-            Value::Str(text) => Some(text.bytes().any(|byte| byte != 0)),
+            Value::Str(bytes) => Some(bytes.iter().any(|&byte| byte != 0)),
             Value::Error => None,
         }
     }
@@ -154,7 +157,7 @@ impl Value {
                 }
             }
             Value::Real(real) => format!("{}", real.round()),
-            Value::Str(text) => text.clone(),
+            Value::Str(bytes) => String::from_utf8_lossy(bytes).into_owned(),
             Value::Error => "<error>".to_owned(),
         }
     }

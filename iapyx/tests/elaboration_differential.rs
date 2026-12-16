@@ -13,7 +13,11 @@
 //! A second set, programs both references refuse to elaborate, must each make
 //! this crate report an error. A third, programs Icarus Verilog refuses for
 //! their syntax and Verilator accepts, must each be a syntax error here: the
-//! standard is with Icarus Verilog.
+//! standard is with Icarus Verilog. A fourth, programs that write an escape
+//! sequence neither standard defines, must each be reported here once an
+//! occurrence; what each reference then does is pinned beside it, Verilator
+//! refusing the program or Icarus Verilog accepting it and printing what it
+//! holds for the literal.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -25,7 +29,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use iapyx::design::{Code, Found, Section};
+use iapyx::design::{Code, Found, Section, Severity};
 use iapyx::elab::{elaborate, probe, SourceFile};
 use iapyx_syntax::Language;
 
@@ -260,6 +264,30 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
   else begin : wrong_mixed initial $display("%m"); end
   initial $display("%m %0d %0d", ZERO, MIXED);
 endmodule"#,
+        Language::SystemVerilog,
+    ),
+    (
+        "octal string escapes over 255 and high bytes",
+        concat!(
+            "module top;\n",
+            "  localparam OCTAL = \"\\400\";\n",
+            "  localparam WIDE = \"\\777\";\n",
+            "  localparam HIGH = \"\\377\";\n",
+            "  localparam HEX = \"\\xff\";\n",
+            "  localparam LETTER = \"\\x41\";\n",
+            "  if (\"\\400\") begin : wrong_octal initial $display(\"%m\"); end\n",
+            "  else begin : octal_over_255 initial $display(\"%m\"); end\n",
+            "  if (\"\\777\") begin : wide initial $display(\"%m\"); end\n",
+            "  else begin : wrong_wide initial $display(\"%m\"); end\n",
+            "  if (\"\\377\") begin : high_octal initial $display(\"%m\"); end\n",
+            "  else begin : wrong_high initial $display(\"%m\"); end\n",
+            "  if (\"\\xff\") begin : high_hex initial $display(\"%m\"); end\n",
+            "  else begin : wrong_hex initial $display(\"%m\"); end\n",
+            "  if (\"\\x41\") begin : letter initial $display(\"%m\"); end\n",
+            "  else begin : wrong_letter initial $display(\"%m\"); end\n",
+            "  initial $display(\"top %m\");\n",
+            "endmodule\n",
+        ),
         Language::SystemVerilog,
     ),
     (
@@ -498,6 +526,81 @@ const ICARUS_SYNTAX: &[(&str, &str, &str)] = &[
         "module top; reg b; reg [3:0] r; initial r = (* k *) b; endmodule\n",
         "`expression` takes an `attribute_instance` after an operator only (IEEE 1364-2005 A.8.3; the operands of a concatenation, A.8.1, are expressions); Icarus Verilog 13.0 reports a syntax error",
     ),
+];
+
+/// What Verilator does with a program that writes an undefined escape.
+#[derive(Clone, Copy)]
+enum Verilator {
+    /// Refuses it, naming the escape: `Unknown escape sequence: \d`.
+    Refuses(&'static str),
+    /// Accepts it and prints these lines.
+    Prints(&'static str),
+}
+
+/// A program that writes an escape sequence neither standard defines (IEEE
+/// 1364-2005 §2.6.1; IEEE 1800-2017 §5.9.2).
+struct Undefined {
+    name: &'static str,
+    program: &'static str,
+    /// How many times the program writes the escape.
+    occurrences: usize,
+    /// What Icarus Verilog 13.0 prints: it accepts the program and holds
+    /// the character after the backslash, except that `\x` with no digit
+    /// is `0`.
+    icarus: &'static str,
+    verilator: Verilator,
+}
+
+const UNDEFINED: &[Undefined] = &[
+    Undefined {
+        name: "`\\d` in a parameter and in an assignment",
+        program: concat!(
+            "module top;\n",
+            "  localparam D = \"\\d\";\n",
+            "  reg [15:0] r;\n",
+            "  initial begin r = \"a\\db\"; $display(\"D %0d R %0d\", D, r); end\n",
+            "endmodule\n",
+        ),
+        occurrences: 2,
+        icarus: "D 100 R 25698\n",
+        verilator: Verilator::Refuses("\\d"),
+    },
+    Undefined {
+        name: "`\\x` with no hexadecimal digit",
+        program: concat!(
+            "module top;\n",
+            "  localparam X = \"\\x\";\n",
+            "  initial $display(\"X %0d\", X);\n",
+            "endmodule\n",
+        ),
+        occurrences: 1,
+        icarus: "X 0\n",
+        verilator: Verilator::Refuses("\\x"),
+    },
+    Undefined {
+        name: "`\\q` in a parameter and twice in a statement",
+        program: concat!(
+            "module top;\n",
+            "  localparam Q = \"\\q\";\n",
+            "  initial $display(\"Q %0d S %0d\", Q, \"\\q\\q\");\n",
+            "endmodule\n",
+        ),
+        occurrences: 3,
+        icarus: "Q 113 S 29041\n",
+        verilator: Verilator::Refuses("\\q"),
+    },
+    Undefined {
+        name: "`\\r`, which Verilator reads as a carriage return",
+        program: concat!(
+            "module top;\n",
+            "  localparam R = \"\\r\";\n",
+            "  initial $display(\"R %0d\", R);\n",
+            "endmodule\n",
+        ),
+        occurrences: 1,
+        icarus: "R 114\n",
+        verilator: Verilator::Prints("R 13\n"),
+    },
 ];
 
 fn simulator(name: &str, flag: &str) -> Option<(PathBuf, String)> {
@@ -757,6 +860,99 @@ fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
             if let Err(error) = rejected {
                 failures.push(format!(
                     "rejected case {index} against {simulator}: {error}"
+                ));
+            }
+        }
+    }
+    fs::remove_dir_all(&work).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Elaborates `program` read as IEEE 1800 and fails unless its only errors
+/// are `occurrences` reports of `Code::Literal` whose message starts with
+/// `prefix`.
+fn reports(program: &str, prefix: &str, occurrences: usize) -> Result<(), String> {
+    let parsed = Language::SystemVerilog.parse(program);
+    if !parsed.is_ok() {
+        return Err(format!("the parser reports: {}", parsed.render("top.sv")));
+    }
+    let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    let errors: Vec<_> = elaborated
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        .collect();
+    if errors.len() != occurrences
+        || errors.iter().any(|diagnostic| {
+            diagnostic.code != Code::Literal || !diagnostic.message.starts_with(prefix)
+        })
+    {
+        return Err(format!(
+            "{occurrences} reports of `{prefix}` expected; elaboration reports: {}",
+            elaborated.render()
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_undefined_escape_is_reported_once_and_what_each_reference_holds_is_pinned() {
+    let references = references();
+    let work = scratch_directory("undefined");
+    let mut failures = Vec::new();
+    for (
+        index,
+        Undefined {
+            name,
+            program,
+            occurrences,
+            icarus,
+            verilator,
+        },
+    ) in UNDEFINED.iter().enumerate()
+    {
+        let source = work.join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        if let Err(problem) = reports(program, "unknown escape sequence", *occurrences) {
+            failures.push(format!("undefined case {index} ({name}): iapyx: {problem}"));
+        }
+        for (simulator, _path, version) in &references {
+            let reference = match *simulator {
+                "iverilog" => run_iverilog(&source, &work, index),
+                _ => run_verilator(&source, &work, index),
+            };
+            let problem = match reference {
+                Ok(output) if *simulator == "iverilog" && lines(&output) == lines(icarus) => None,
+                Ok(output) if *simulator == "iverilog" => Some(format!(
+                    "recorded {icarus:?}, printed {:?}",
+                    lines(&output)
+                )),
+                Ok(output) => match verilator {
+                    Verilator::Prints(expected) if lines(&output) == lines(expected) => None,
+                    Verilator::Prints(expected) => Some(format!(
+                        "recorded {expected:?}, printed {:?}",
+                        lines(&output)
+                    )),
+                    Verilator::Refuses(escape) => Some(format!(
+                        "accepted the program; `Unknown escape sequence: {escape}` recorded: {output:?}"
+                    )),
+                },
+                // Verilator stops at the program's first undefined escape.
+                Err(error) => match verilator {
+                    Verilator::Refuses(escape)
+                        if error.contains(&format!("Unknown escape sequence: {escape}")) =>
+                    {
+                        None
+                    }
+                    Verilator::Prints(expected) => {
+                        Some(format!("recorded {expected:?}; {error}"))
+                    }
+                    Verilator::Refuses(_) => Some(error),
+                },
+            };
+            if let Some(problem) = problem {
+                failures.push(format!(
+                    "undefined case {index} ({name}) against {simulator} {version}: {problem}"
                 ));
             }
         }

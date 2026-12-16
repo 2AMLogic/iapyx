@@ -378,6 +378,26 @@ fn elsif_takes_a_constant_expression_with_macros_expanded() {
 }
 
 #[test]
+fn a_string_in_an_elsif_condition_reads_the_escape_sequences_of_the_language() {
+    // The same reader as every other stage (IEEE 1364-2005 §2.6.1; IEEE
+    // 1800-2017 §5.9.2): `"\101"` and `"\x41"` are `A`, and `"\377"` and
+    // `"\xff"` are the same byte.
+    let text = concat!(
+        "`ifdef MISSING\n",
+        "`elsif \"\\101\" == \"A\" && \"\\x41\" == \"A\" && \"\\377\" == \"\\xff\"\n",
+        "wire taken;\n",
+        "`endif\n",
+        "`ifdef MISSING\n",
+        "`elsif \"\\101\" != \"A\" || \"\\x41\" != \"A\" || \"\\377\" != \"\\xff\"\n",
+        "wire dropped;\n",
+        "`endif\n",
+    );
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(squeezed(&out.text), "wire taken;");
+}
+
+#[test]
 fn includes_are_inlined_and_found_by_the_search_order() {
     let text = concat!(
         "`include \"sub/a.vh\"\n",
