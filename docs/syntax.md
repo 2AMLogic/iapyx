@@ -43,13 +43,17 @@ standard allows (§22.14); the keywords of 1364-2005 stand for every
 generation of 1364 the directive may name. Read as Verilog-2005, the
 directive has no effect.
 
-IEEE 1800 adds six tokens besides its keywords: the apostrophe that
+IEEE 1800 adds five tokens besides its keywords: the apostrophe that
 opens an assignment pattern `'{ ... }` or a cast `int'(x)`, which
 Verilog-2005 reports as a stray `'`; the scope operator `::`; `++` and
 `--`, which Verilog-2005 reads as two signs; the time literal, a number
 and its unit standing directly after it, `1ns`, `2.1ms` (§5.8); the
-equivalence operator `<->` (§11.4.7); and the pattern guard `&&&`
-(§12.6.1), which Verilog-2005 reads as `&&` then `&`.
+equivalence operator `<->` (§11.4.7).
+
+`&&&` is not among them: both languages read it as one token, the pattern
+guard of IEEE 1800 (§12.6.1) and the condition of a timing-check event in
+IEEE 1364 (§A.7.5.2). Verilog-2005 therefore refuses `y = a &&& b;` rather
+than reading `a && &b`, as the pinned Icarus Verilog does.
 
 A production of the verification half of IEEE 1800, a class, a program
 block, a sequence, an assertion, a clocking block or a covergroup, is
