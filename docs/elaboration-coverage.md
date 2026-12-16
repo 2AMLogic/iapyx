@@ -1,0 +1,93 @@
+# Elaboration coverage
+
+Which sections of the language elaboration reads, section by section, and
+how each status is known. The sections follow the clauses of IEEE
+1364-2005 and IEEE 1800 that define them; a section Verilog-2005 already
+had is read for both languages, and one of IEEE 1800 only when the text is
+read as SystemVerilog. The representation the constructs elaborate into
+is in [elaborated-design.md](elaborated-design.md).
+
+## What a status means
+
+| Status | Meaning |
+|---|---|
+| done | Every construct of the section elaborates into the design, and a probe of the section elaborates without a diagnostic. |
+| partial | The common forms of the section elaborate; the row names what does not, and a probe of it is reported. |
+| not started | The section's constructs are reported where they stand, under the section, and the rest of the design is elaborated around them. |
+
+A status is a claim about elaboration only: what a construct is once it is
+in the design. Parsing is [grammar-coverage.md](grammar-coverage.md),
+and what the kernel does with a design is not graded here. A design with
+an unread construct is not complete (`Design::is_complete`) and is not
+run.
+
+## The table
+
+| Section | Clauses | Status | What is not elaborated | Tests |
+|---|---|---|---|---|
+| Integer, real, string and time literals | IEEE 1364-2005 §2.5, §2.6; IEEE 1800 §5.7, §5.8, §5.9 | done | | `tests/elaboration_coverage.rs::literals`, `tests/elaboration.rs::integer_literals_take_the_size_the_base_and_the_digits_give`, `tests/elaboration.rs::real_string_and_time_literals_take_their_values` |
+| Operators, concatenation, replication, and bit- and part-selects | IEEE 1364-2005 §5.1, §5.2; IEEE 1800 clause 11 | done | | `tests/elaboration_coverage.rs::expressions`, `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree` |
+| Expression width, signedness and constant evaluation | IEEE 1364-2005 §5.4; IEEE 1800 clause 11 | not started | An expression records no width and no signedness; a constant expression is not evaluated, so a range bound has to be an integer literal. | `tests/elaboration_coverage.rs::typing` |
+| System tasks and functions | IEEE 1364-2005 clause 17; IEEE 1800 clause 20, clause 21 | done | | `tests/elaboration_coverage.rs::system_calls` |
+| Net types, strengths and delays | IEEE 1364-2005 clause 3, §7.10; IEEE 1800 clause 6 | done | | `tests/elaboration_coverage.rs::nets`, `tests/elaboration.rs::the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported` |
+| Variable declarations and initialization | IEEE 1364-2005 clause 3; IEEE 1800 §6.3 | done | | `tests/elaboration_coverage.rs::variables`, `tests/elaboration.rs::the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported` |
+| Packed and unpacked array dimensions | IEEE 1364-2005 clause 3; IEEE 1800 §6.7 | done | | `tests/elaboration_coverage.rs::arrays`, `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree` |
+| Dynamic arrays, queues and associative arrays | IEEE 1800 §6.7 | not started | `[]`, `[$]` and `[*]`. | `tests/elaboration_coverage.rs::dynamic_arrays` |
+| Structures, unions, enumerations, typedefs, and the `const`, `rand` and lifetime qualifiers | IEEE 1800 clause 6 | not started | `struct`, `union`, `enum`, `typedef`, a type named by an identifier, `const`, `rand`, `randc`, `static`, `automatic`, `chandle`. | `tests/elaboration_coverage.rs::aggregate_types`, `tests/elaboration.rs::the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported` |
+| Implicit nets and `default_nettype` | IEEE 1364-2005 clause 3; IEEE 1800 §6.10 | done | | `tests/elaboration_coverage.rs::implicit_nets`, `tests/elaboration.rs::implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one`, `tests/elaboration.rs::timescale_and_default_nettype_apply_from_where_they_stand` |
+| Modules, instances and the top-level modules | IEEE 1364-2005 §12.1; IEEE 1800 clause 23 | done | | `tests/elaboration_coverage.rs::hierarchy`, `tests/elaboration.rs::the_top_modules_are_the_modules_nothing_instantiates`, `tests/elaboration.rs::an_instance_tree_that_loops_a_module_that_is_missing_or_a_design_without_modules_is_reported` |
+| Instance arrays of modules and gates | IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28 | not started | `u[3:0] (...)`. | `tests/elaboration_coverage.rs::instance_arrays`, `tests/elaboration.rs::gates_check_their_terminals_and_keep_their_delay_and_strength` |
+| Port declarations and connections | IEEE 1364-2005 §12.3; IEEE 1800 clause 23 | partial | A concatenated port expression `{a, b}` in a header. | `tests/elaboration_coverage.rs::ports`, `tests/elaboration.rs::ports_of_a_header_of_names_agree_with_their_declarations`, `tests/elaboration.rs::connections_bind_by_order_by_name_and_implicitly`, `tests/elaboration.rs::a_connection_the_definition_cannot_take_is_reported` |
+| Parameters, localparams, overrides and defparam | IEEE 1364-2005 §12.2; IEEE 1800 §23.10 | not started | A parameter's value, a parameter override and `defparam`; the declaration and the default are in the design. | `tests/elaboration_coverage.rs::parameters`, `tests/elaboration.rs::parameters_are_declared_with_their_defaults_but_not_evaluated` |
+| Generate constructs and genvars | IEEE 1364-2005 §12.4; IEEE 1800 clause 27 | not started | `generate`, `if`, `case` and `for` generate constructs, and `genvar`. | `tests/elaboration_coverage.rs::generate` |
+| Hierarchical names and references | IEEE 1364-2005 §12.5; IEEE 1800 clause 23 | partial | A hierarchical reference in an expression or a `disable`; the path of an instance and of an object is built. | `tests/elaboration_coverage.rs::names`, `tests/elaboration.rs::a_design_holds_its_instances_their_objects_and_their_processes` |
+| Continuous assignments and net declaration assignments | IEEE 1364-2005 §6.1; IEEE 1800 clause 10 | done | | `tests/elaboration_coverage.rs::continuous_assign`, `tests/elaboration.rs::a_design_holds_its_instances_their_objects_and_their_processes` |
+| Blocking and nonblocking assignments, procedural continuous assignments | IEEE 1364-2005 §6.2, §6.3; IEEE 1800 clause 10 | done | | `tests/elaboration_coverage.rs::procedural_assign`, `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree` |
+| Operator assignment and increment and decrement | IEEE 1800 clause 10, §11.4.1 | not started | `+=` and the other compound assignments, `++` and `--`. | `tests/elaboration_coverage.rs::sv_assignments`, `tests/elaboration.rs::every_construct_elaboration_does_not_read_is_reported_under_its_section` |
+| `initial`, `always`, `always_comb`, `always_ff`, `always_latch` and `final` | IEEE 1364-2005 clause 9; IEEE 1800 §9.2 | done | | `tests/elaboration_coverage.rs::processes`, `tests/elaboration.rs::a_consumer_reads_every_process_through_the_design_alone` |
+| The statements of Verilog-2005: `if`, `case`, loops, timing controls, `wait`, `disable`, event triggers, blocks | IEEE 1364-2005 clause 9, clause 11; IEEE 1800 clause 12, clause 15 | done | | `tests/elaboration_coverage.rs::statements`, `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree` |
+| Declarations in named blocks and loop headers | IEEE 1364-2005 §9.8.1; IEEE 1800 §9.8.1 | not started | A block item declaration; a declaration in a `for` header. | `tests/elaboration_coverage.rs::local_declarations` |
+| `do`, `foreach`, `break`, `continue`, `return`, `wait_order`, cycle delays, immediate assertions, `randcase`, `randsequence`, clocking block statements | IEEE 1800 clause 12, clause 14, clause 15, clause 16, clause 18 | not started | Every statement of IEEE 1800, with `unique`, `unique0`, `priority`, `iff`, `edge`, `->>` and `disable fork`. | `tests/elaboration_coverage.rs::sv_statements`, `tests/elaboration.rs::every_construct_elaboration_does_not_read_is_reported_under_its_section` |
+| Tasks and functions | IEEE 1364-2005 clause 10; IEEE 1800 clause 13 | not started | A task, a function, and a call of either. | `tests/elaboration_coverage.rs::tasks_functions` |
+| Gate and switch instantiation | IEEE 1364-2005 clause 7; IEEE 1800 clause 28 | done | | `tests/elaboration_coverage.rs::gates`, `tests/elaboration.rs::gates_check_their_terminals_and_keep_their_delay_and_strength` |
+| User-defined primitives | IEEE 1364-2005 clause 8; IEEE 1800 clause 29 | not started | `primitive` with its table, and an instance of one. | `tests/elaboration_coverage.rs::udps` |
+| Specify blocks, specparams, paths and timing checks | IEEE 1800 clause 30, clause 31 | not started | `specify`, `specparam`, a path and a system timing check. | `tests/elaboration_coverage.rs::specify` |
+| `timescale`, `timeunit` and `timeprecision` | IEEE 1364-2005 clause 19; IEEE 1800 §3.14.2 | done | | `tests/elaboration_coverage.rs::time_scales`, `tests/elaboration.rs::timescale_and_default_nettype_apply_from_where_they_stand`, `tests/elaboration.rs::timeunit_and_timeprecision_override_the_directive` |
+| Packages and imports | IEEE 1800 clause 26 | not started | `package`, `import` and `export`. | `tests/elaboration_coverage.rs::packages` |
+| Interfaces and modports | IEEE 1800 clause 25 | not started | `interface`, `modport` and an interface port. | `tests/elaboration_coverage.rs::interfaces` |
+| Program blocks | IEEE 1800 clause 24 | not started | `program`. | `tests/elaboration_coverage.rs::programs` |
+| Classes | IEEE 1800 clause 8 | not started | `class` and an interface class. | `tests/elaboration_coverage.rs::classes` |
+| Checkers | IEEE 1800 clause 17 | not started | `checker`. | `tests/elaboration_coverage.rs::checkers` |
+| Assertions, properties and sequences | IEEE 1800 clause 16 | not started | An immediate or a concurrent assertion, `property`, `sequence` and `default disable iff`. | `tests/elaboration_coverage.rs::assertions` |
+| Clocking blocks | IEEE 1800 clause 14 | not started | `clocking`, `default clocking` and `global clocking`. | `tests/elaboration_coverage.rs::clocking` |
+| Covergroups | IEEE 1800 clause 19 | not started | `covergroup`. | `tests/elaboration_coverage.rs::coverage` |
+| Constraint blocks and randomization | IEEE 1800 clause 18 | not started | A constraint block and `dist`. | `tests/elaboration_coverage.rs::constraints` |
+| Configurations | IEEE 1364-2005 Annex A.1.5; IEEE 1800 Annex A.1.5 | not started | `config`. | `tests/elaboration_coverage.rs::config` |
+| Bind directives | IEEE 1800 clause 23 | not started | `bind`. | `tests/elaboration_coverage.rs::bind` |
+| Direct programming interface declarations | IEEE 1800 clause 35 | not started | `import "DPI-C"` and `export "DPI-C"`. | `tests/elaboration_coverage.rs::dpi` |
+| Casts, `inside`, `matches`, patterns, streaming concatenation, `new`, tagged unions, postfix and `dist` | IEEE 1800 clause 11, clause 16 | not started | Every expression of IEEE 1800, and `let`. | `tests/elaboration_coverage.rs::sv_expressions`, `tests/elaboration.rs::every_construct_elaboration_does_not_read_is_reported_under_its_section` |
+| Text macros left unexpanded | IEEE 1364-2005 §19.3.1 | not started | A text macro in text that was not preprocessed; a macro left unexpanded is an error, not a gap of the elaborator. | `tests/elaboration_coverage.rs::macros`, `tests/elaboration.rs::a_text_macro_left_unexpanded_and_an_attribute_are_read` |
+| Attribute instances | IEEE 1364-2005 §5.1; IEEE 1800 §5.12 | partial | An attribute is read and none is honoured or kept; none has a simulation semantic in the standard. | `tests/elaboration_coverage.rs::attributes`, `tests/elaboration.rs::a_text_macro_left_unexpanded_and_an_attribute_are_read` |
+
+## Totals
+
+43 rows: 14 done, 3 partial, 26 not started.
+
+## How the table is kept true
+
+- [`tests/elaboration_coverage.rs`](../iapyx/tests/elaboration_coverage.rs)
+  reads this table next to the sections the code reports: every row is a
+  section with the label and the clauses the code gives it, a status is
+  one of the three, the cell of what is not elaborated is empty for a
+  done row and no other, every row names a test that exists, and the
+  totals agree with the rows.
+- A test named for a section elaborates a probe of it: a done row's probe
+  elaborates without a diagnostic into a complete design; a partial or a
+  not started row's probe is reported under the section and under no
+  other, besides a name the unread construct leaves undeclared.
+- A row that becomes done adds its probe to the test and empties its cell
+  in the same change; a row that starts to be read moves out of the not
+  started rows with what is still left in its cell.
+- The rules the rows stand on, with what the references do where they
+  disagree, are in
+  [elaborated-design.md](elaborated-design.md#the-rules-elaboration-follows).

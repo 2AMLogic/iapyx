@@ -1,0 +1,240 @@
+# The elaborated design
+
+The design note for the elaborated design representation, `iapyx::design`,
+and for the elaborator that builds it, `iapyx::elab`. The elaborator reads
+the typed view of the syntax tree ([syntax.md](syntax.md)) and produces the
+design the kernel runs. Which constructs it reads is tracked by language
+section in [elaboration-coverage.md](elaboration-coverage.md); this note
+holds the shape of the representation, the rules elaboration follows
+where it reads a construct, and what it shares with
+[capsaicin](https://github.com/2AMLogic/capsaicin).
+
+## What the kernel reads
+
+A [`Design`](../iapyx/src/design/mod.rs) owns everything it holds, in
+tables an index points into. The indices are plain `u32` newtypes
+(`InstanceId`, `ObjectId`, `ExprId`, `StmtId`, `ProcessId`), cheap to copy
+and free of lifetimes, and every part of the design says where it was
+written. The kernel reads the tables and nothing else: a design holds no
+syntax, so running one never looks at the text it came from.
+
+| Table | What it holds | Key fields |
+|---|---|---|
+| definitions | A module, a `macromodule`, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order; where it was written |
+| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent, its children, its scope, its processes, its port connections, its parameter overrides, its time scale, where it was written |
+| scopes | An instance's own scope, and one per named block | name; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
+| objects | A net, a variable, a parameter, a localparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge and delay; where the name was written |
+| types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
+| processes | What the kernel schedules | the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance it runs in |
+| expressions and statements | Trees of indices | see below |
+
+The names in a scope resolve to an object of the instance whatever the
+order of declaration, because a body is read in two passes: the first
+declares, the second lowers. A hierarchical path names an instance or an
+object (`Design::find`), and every instance and object has one
+(`instance_path`, `object_path`): `top`, `top.u1`, `top.u1.q`. A gate
+instantiated without a name, as `buf (y, a);`, has none and no path.
+
+An expression is one of these: a constant, with its value (an integer as
+a four-state vector of the literal's width, a real, a string's bytes with
+its escape sequences decoded, or a time literal); a reference to an
+object; a unary, binary or conditional operator over its operands; a
+concatenation or a replication; a select of a name (a bit, a part, or the
+indexed `+:` and `-:` forms); a call, of a system task or function by the
+name after the `$`, or of a function by name; a `min:typ:max` triple; or
+an unread expression, which elaboration reports where it stands. A
+statement is one of the statements of Verilog-2005 (IEEE 1364-2005
+clause 9): assignments with their intra-assignment timing control,
+`if`, the three `case` kinds, the four loops, delay and event controls,
+`wait`, `disable`, event triggers, the procedural continuous assignments,
+the sequential and parallel blocks, and a call; or an unread statement.
+
+A continuous assignment is one process per statement, holding each of its
+`lvalue = expression` pairs with the drive strength and the delay; a
+declaration assignment (`wire w = a;`, `reg r = 0;`) is a continuous
+assignment for a net and an `initial` for a variable (IEEE 1364-2005
+§6.1). A gate instantiation is one instance of the gate's built-in
+definition and one process per instance, with the gate's drive strength
+and delay on the process and its terminals, in order, on the instance.
+
+What the representation leaves to compilation, the stage after it:
+
+- **The type of every expression.** Objects have types; an expression
+  does not yet record the width and signedness its operands give it.
+- **Parameter values.** A parameter object holds its default as an
+  expression and a slot for its value; the value is not evaluated yet.
+- **State numbering.** Objects are not numbered into the state vector;
+  the kernel numbers them once per run, in the layout it chooses.
+- **The sensitivity of a process.** `@*` is recorded as implicit; which
+  objects a process reads follows from its tree, and the kernel lists
+  them when it lowers the process.
+
+## Where a design came from
+
+Every object, instance, process, expression and statement carries a
+[`Loc`](../iapyx/src/design/source.rs): a unit and a half-open byte range
+in the text that was parsed. The units are the design's `Sources`: a file
+parsed as it is, or the preprocessed text of a compilation unit with the
+preprocessor's map ([`iapyx-preproc`](../iapyx-preproc/README.md)). The
+locations round-trip both ways:
+
+- from the source to the design: elaboration records where each part was
+  written;
+- from the design back to the source: `Design::place` resolves a location
+  to the file, the one-based line and column, the text of that line, and
+  every macro expansion around it, innermost first, with the use site and
+  the definition of each.
+
+A location therefore points at the original file through an `` `include ``
+and through a macro expansion, which is what a diagnostic needs
+([What is reported](#what-is-reported)). The text a location covers is
+`Sources::text`, sliced from the parsed text, and the expression or the
+statement it names prints as Verilog again (`Design::expr_text`,
+`Design::stmt_text`) for a message.
+
+## The rules elaboration follows
+
+Each is cited where it is implemented, and each was checked against what
+the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
+2026-12-16. Where the two disagree, the table says so.
+
+- **Top-level modules.** Without a named top, every module that no
+  module instantiates is a top-level module (IEEE 1364-2005 §12.1); a
+  module that instantiates itself, directly or through others, is
+  reported. Icarus Verilog compiles a design whose modules instantiate
+  one another and reports no top; Verilator rejects the recursion;
+  iapyx reports that the design has no top-level module.
+- **Ports.** A header of port declarations declares its ports with their
+  direction and type; a port that inherits the direction of the
+  declaration before it, the `b` of `input a, b`, inherits its whole
+  declaration (IEEE 1364-2005 §12.3.3). A header of names takes the
+  direction from the
+  `input`, `output` or `inout` declaration of the body, and the net or
+  variable declaration of the body has to agree with it: one range in
+  both or in neither, the same net type, the same signing (IEEE 1364-2005
+  §12.3.3). An `output` port declared without a net type may be a
+  variable; an `input` or `inout` port is a net, not a `reg`.
+  Verilator accepts the last for a non-ANSI header and Icarus Verilog
+  rejects it; the standard forbids it, and so does iapyx. A port of the
+  header that nothing declares is reported. A concatenated port
+  expression is reported as unread.
+- **Connections.** Connections bind by order or by name; `.name` stands
+  for `.name(name)` and `.name()` connects nothing; `.*` connects every
+  port left to the object of its name (IEEE 1800 clause 23). More
+  connections than ports, a port the module does not have, a port
+  connected twice, and something that cannot take a value connected to an
+  `output` or `inout` port are reported, as both references report them.
+- **Implicit nets.** A name nothing declares in a port expression or on
+  the left of a continuous assignment is declared a scalar net of the
+  `` `default_nettype `` in force there (IEEE 1364-2005 clause 3; IEEE
+  1800 §6.10); after `` `default_nettype none `` it is an error.
+- **Literals.** An integer literal's bits, width and signedness are read
+  from its size, base and digits (IEEE 1364-2005 §2.5): a sized literal is
+  extended with zeros, or with `x` or `z` when its leftmost digit is one
+  of them, and truncated to its size; an unsized one is at least 32 bits;
+  `?` is `z`. A string's escape sequences are decoded (§2.6.1; IEEE 1800
+  adds `\v`, `\f`, `\a` and `\xhh`). An escape sequence the standard does
+  not define is reported: Verilator rejects it, and Icarus Verilog drops
+  the backslash and prints the character, which is what the design holds
+  after the report.
+- **Gates.** A gate takes the terminals its type takes (IEEE 1364-2005
+  clause 7): `buf` and `not` two or more, `bufif`, `notif`, `nmos`,
+  `pmos` and their resistive forms exactly three, `cmos` four, `tran`
+  two and `tranif` three, `pullup` and `pulldown` one or more. Icarus
+  Verilog gives these verdicts; Verilator stops at the syntax, and does
+  not read `cmos` or the `tran` switches at all.
+- **Time scale.** A module's delays are read in the scale of the
+  `` `timescale `` in force where it starts, of the compilation unit's
+  `timeunit`, with the module's own `timeunit` and `timeprecision` over
+  them (IEEE 1364-2005 clause 19; IEEE 1800 §3.14.2). A precision
+  coarser than the unit reads as the unit.
+
+## What is reported
+
+One elaboration reports in one list: the parser's diagnostics, passed on
+with their positions, and its own. Each diagnostic has a severity, a code
+(`Syntax`, `Unsupported`, `Undeclared`, `Duplicate`, `Port`, `Connection`,
+`Definition`, `Recursion`, `Literal`, `Range`, `Parameter`, `Gate`,
+`TimeScale`), a message, a position, and for an unsupported construct the
+section of the language it belongs to. It renders as a compiler prints
+it, with a note per macro expansion:
+
+```
+defs.vh:1:26: error: the value of localparam `L` (IEEE 1364-2005 §12.2; IEEE 1800 §23.10) is not elaborated yet
+top.v:3:3: note: in this expansion of macro `LIMIT`
+defs.vh:1:9: note: macro `LIMIT` defined here
+```
+
+A construct elaboration does not read is reported once, under its
+section, where it stands: a module instantiated many times reports its
+unsupported statement once, not once per instance. The design keeps the
+positions of everything it could not read (`Design::unread`), and
+`Design::is_complete` says whether there are none. A design with an error
+is not run.
+
+## What capsaicin's netlist layer holds, and what is shared
+
+Capsaicin's netlist layer was read at commit `dc8a5c3` on 2026-12-16: the
+crate `capsaicin-netlist` (lexer, parser, parameter expressions, the
+expander, the source map, the error type and the printer, with no
+dependencies) and the flattened circuit it produces, which lives in the
+`capsaicin` crate. It is MIT and open to all
+([sources.md](sources.md)). The two layers were compared concern by
+concern:
+
+| Concern | capsaicin | iapyx | Decision |
+|---|---|---|---|
+| A source range | `source::Span { file, start, end }`, a byte range in one file | `design::Loc { unit, start, end }`, a byte range in one parsed text | The same shape. iapyx's carries a macro-expansion chain, which capsaicin's text never has. |
+| A resolved position | `source::Location { path, line, column }` | `design::Position { file, line, column }` and `Place`, with the line's text and the expansions | The same shape; iapyx's resolves through `` `include `` and macros. |
+| Files of one parse | `source::SourceMap` over the files a deck `` `include `` d | `design::Sources` over the parsed texts | The same role. |
+| A diagnostic | `error::Error { kind, span, location, message }`, rendered `path:line:column: error[kind]: message` | `Diagnostic { severity, code, loc, message, notes }`, rendered `file:line:column: error: message`, with notes | The same shape and nearly the same rendering; iapyx's three stages print no `[kind]`. |
+| Hierarchy | `.subckt` definitions, `X` instances, bodies inlined with names prefixed `x1.x2.` | module definitions, an instance tree that is kept, names `top.u1.q` | The same convention, a path-qualified name per instance; the languages fix their own separators. |
+| Parameters | `.param` and subcircuit parameters evaluated to `f64` before the solver runs | parameters declared with a default and a slot for a value | The same contract, values before the kernel; not evaluated on iapyx's side yet. |
+| What the engine consumes | `Circuit`: a flat list of elements with nodes by name and values as numbers | the `Design` tables above | capsaicin flattens; iapyx keeps the hierarchy the kernel and the VPI need. |
+| Elements | `R L C V I K E F G H X` and four source waveforms | nets, variables, gates, processes and statements | Nothing in common: different languages. |
+| Reading the text back | `printer.rs`, with `parse(print(parse(d))) == parse(d)` | locations and `expr_text`, `stmt_text` for diagnostics | iapyx prints parts for messages, not the design as source. |
+
+The overlap is in shape, not in code either project could take today.
+**Nothing is shared by pinned reference in this change**, for two reasons
+that were checked, not assumed:
+
+- `capsaicin-netlist` is not published. On 2026-12-16 the crates.io
+  registry held no crate of that name and one `0.0.0` placeholder release
+  of `capsaicin`.
+- Both repositories admit crates.io as the only source of a dependency
+  (`deny.toml` in each denies every git source, and `CONTRIBUTING.md` in
+  each says so), so a dependency pinned to a commit is not admissible
+  in either.
+
+What to take once it can be taken, and when:
+
+1. When `capsaicin-netlist` is published at a version, iapyx can pin it
+   and take its `source` module in place of the first half of
+   `design::source` (the span and the resolved position), keeping the
+   expansion chain, which only iapyx's preprocessor produces. That is a
+   change to `design::source` and to nothing else, and the tests of
+   [elaboration-coverage.md](elaboration-coverage.md) and of the locations
+   (`iapyx/tests/elaboration.rs`) hold it to the same behaviour.
+2. The reverse order works as well: if iapyx publishes first, capsaicin
+   can pin `iapyx` for the same two types. Which comes first is a
+   maintainer's decision; until one is published the two are kept alike
+   by this table.
+3. The diagnostic shape is the second candidate, after its rendering is
+   agreed: whether a diagnostic prints its code, as capsaicin does, or
+   not, as iapyx's three stages do.
+
+Until then the record of what was compared is the register row for
+capsaicin in [sources.md](sources.md), which names the commit read.
+
+## Keeping this note true
+
+- `iapyx/tests/elaboration.rs` holds the design to what this note says
+  it holds: the tables and their fields, the two passes, the rules above,
+  the round trip through an include and a macro, and what is reported.
+- `iapyx/tests/elaboration_coverage.rs` reads
+  [elaboration-coverage.md](elaboration-coverage.md) with the code and
+  fails when the two disagree.
+- `iapyx/tests/design_boundary.rs` fails if the `design` module imports
+  the syntax tree, which is what keeps the kernel from re-parsing.
+- `cargo run -p iapyx --example elaborate -- --tree FILE...` prints a
+  design from files, for reading one by hand.

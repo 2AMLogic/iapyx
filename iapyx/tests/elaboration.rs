@@ -1,0 +1,1635 @@
+//! The elaborator: what a design holds after elaboration, where every
+//! part of it came from, and what is reported.
+
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use iapyx::design::{
+    BinaryOp, CaseKind, Code, Const, Construct, Direction, Edge, Element, ExprId, ExprKind,
+    ExprKind::*, Found, GateKind, NetType, ObjKind, ProcessKind, Section, Select, Severity,
+    SourceUnit, StmtId, StmtKind, Strength, TimeUnit,
+};
+use iapyx::elab::{elaborate, Elaborated, Options};
+use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
+use iapyx_syntax::{parse, Language};
+
+/// Elaborates text read as Verilog-2005 from one file.
+fn plain(text: &str) -> Elaborated {
+    let unit = SourceUnit::file("top.v", Arc::from(text));
+    elaborate(&parse(text), unit, &Options::default())
+}
+
+/// Elaborates text read as IEEE 1800 from one file.
+fn systemverilog(text: &str) -> Elaborated {
+    let unit = SourceUnit::file("top.sv", Arc::from(text));
+    elaborate(
+        &Language::SystemVerilog.parse(text),
+        unit,
+        &Options::default(),
+    )
+}
+
+/// Sources held in memory, so a test needs no files on disk.
+#[derive(Default)]
+struct Memory(BTreeMap<String, String>);
+
+impl Memory {
+    fn new(sources: &[(&str, &str)]) -> Self {
+        Memory(
+            sources
+                .iter()
+                .map(|(path, text)| ((*path).to_owned(), (*text).to_owned()))
+                .collect(),
+        )
+    }
+
+    fn run(&self, files: &[&str]) -> Preprocessed {
+        let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+        preprocess_with(self, &files, &Preprocess::default())
+    }
+}
+
+impl Loader for Memory {
+    fn load(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.0
+            .get(path.to_string_lossy().as_ref())
+            .map(|text| text.as_bytes().to_vec())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, path.display().to_string()))
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.0.contains_key(path.to_string_lossy().as_ref())
+    }
+}
+
+/// Preprocesses sources read as Verilog-2005 and elaborates the result.
+fn preprocessed(sources: &[(&str, &str)], files: &[&str]) -> Elaborated {
+    let out = Memory::new(sources).run(files);
+    assert!(
+        !out.has_errors(),
+        "the preprocessor reported: {:?}",
+        out.diagnostics
+    );
+    let unit = SourceUnit::preprocessed(Arc::from(out.text.as_str()), Arc::new(out.map));
+    elaborate(&parse(&out.text), unit, &Options::default())
+}
+
+/// Every diagnostic rendered, one per line.
+fn lines(found: &Elaborated) -> Vec<String> {
+    found.render().lines().map(str::to_owned).collect()
+}
+
+/// The diagnostics of a severity, as `position: message`.
+fn problems(found: &Elaborated, severity: Severity) -> Vec<String> {
+    found
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == severity)
+        .map(|diagnostic| {
+            let position = diagnostic.loc.and_then(|loc| found.design.position(loc));
+            format!(
+                "{}: {}",
+                position.map_or_else(|| "<design>".to_owned(), |position| position.to_string()),
+                diagnostic.message
+            )
+        })
+        .collect()
+}
+
+fn instance(found: &Elaborated, path: &str) -> iapyx::design::InstanceId {
+    match found.design.find(path) {
+        Some(Found::Instance(instance)) => instance,
+        other => panic!("`{path}` is {other:?}, not an instance"),
+    }
+}
+
+fn object(found: &Elaborated, path: &str) -> iapyx::design::ObjectId {
+    match found.design.find(path) {
+        Some(Found::Object(object)) => object,
+        other => panic!("`{path}` is {other:?}, not an object"),
+    }
+}
+
+fn names(found: &Elaborated, path: &str) -> Vec<String> {
+    found
+        .design
+        .objects_of(instance(found, path))
+        .iter()
+        .map(|object| found.design.object(*object).name.clone())
+        .collect()
+}
+
+/// The assignments of every continuous assignment of an instance.
+fn assigns(found: &Elaborated, path: &str) -> Vec<(ExprId, ExprId)> {
+    let mut all = Vec::new();
+    for process in found.design.processes_of(instance(found, path)) {
+        if let ProcessKind::Continuous { assigns, .. } = &found.design.process(process).kind {
+            all.extend(assigns.iter().map(|a| (a.lhs, a.rhs)));
+        }
+    }
+    assert!(!all.is_empty(), "`{path}` has no continuous assignment");
+    all
+}
+
+/// The construct and the statement of the `index`th procedural process of
+/// an instance.
+fn procedural(found: &Elaborated, path: &str, index: usize) -> (Construct, StmtId) {
+    found
+        .design
+        .processes_of(instance(found, path))
+        .filter_map(|process| match &found.design.process(process).kind {
+            ProcessKind::Procedural { construct, body } => Some((*construct, *body)),
+            _ => None,
+        })
+        .nth(index)
+        .unwrap_or_else(|| panic!("`{path}` has no procedural process {index}"))
+}
+
+fn expr(found: &Elaborated, id: ExprId) -> &iapyx::design::Expr {
+    found.design.expr(id)
+}
+
+fn stmt(found: &Elaborated, id: StmtId) -> &iapyx::design::Stmt {
+    found.design.stmt(id)
+}
+
+/// The object an expression names.
+fn refers(found: &Elaborated, id: ExprId) -> String {
+    match &expr(found, id).kind {
+        Ref(object) => found.design.object(*object).name.clone(),
+        kind => panic!("`{kind:?}` names no object"),
+    }
+}
+
+/// The width, the bits and the signedness of an integer constant.
+fn integer(found: &Elaborated, id: ExprId) -> (u32, String, bool) {
+    match &expr(found, id).kind {
+        Const(Const::Int { value, signed }) => (value.width(), value.to_string(), *signed),
+        kind => panic!("`{kind:?}` is not an integer"),
+    }
+}
+
+/// Every object a statement tree reads or writes, in source order.
+fn references(found: &Elaborated, id: StmtId, out: &mut Vec<iapyx::design::ObjectId>) {
+    for expr in stmt(found, id).exprs() {
+        expression(found, expr, out);
+    }
+    for child in stmt(found, id).children() {
+        references(found, child, out);
+    }
+}
+
+fn expression(found: &Elaborated, id: ExprId, out: &mut Vec<iapyx::design::ObjectId>) {
+    if let Ref(object) = &expr(found, id).kind {
+        out.push(*object);
+    }
+    for operand in expr(found, id).operands() {
+        expression(found, operand, out);
+    }
+}
+
+// ---- what a design holds --------------------------------------------------
+
+#[test]
+fn a_design_holds_its_instances_their_objects_and_their_processes() {
+    let found = plain(concat!(
+        "module top(input wire clk, input wire [3:0] d, output reg [3:0] q, output wire y);\n",
+        "  wire n;\n",
+        "  reg [7:0] count;\n",
+        "  sub u1 (.a(clk), .y(n));\n",
+        "  always @(posedge clk) begin q <= d; count <= count + 8'd1; end\n",
+        "  assign y = ^q & n;\n",
+        "endmodule\n",
+        "module sub(input a, output y); assign y = ~a; endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let [top] = design.roots()[..] else {
+        panic!("one top-level instance, found {:?}", design.roots());
+    };
+    assert_eq!(design.instance_path(top), "top");
+    assert_eq!(design.def(design.instance(top).def).name, "top");
+    assert_eq!(names(&found, "top"), ["clk", "d", "q", "y", "n", "count"]);
+    assert_eq!(names(&found, "top.u1"), ["a", "y"]);
+    assert_eq!(design.instance_path(instance(&found, "top.u1")), "top.u1");
+
+    let d = object(&found, "top.d");
+    let d = design.object(d);
+    assert_eq!(d.port, Some(Direction::Input));
+    assert_eq!(design.r#type(d.ty).width(), Some(4));
+    assert_eq!(design.r#type(d.ty).to_string(), "logic [3:0]");
+    assert!(!d.implicit);
+    let q = design.object(object(&found, "top.q"));
+    assert_eq!((q.port, &q.kind), (Some(Direction::Output), &ObjKind::Var));
+    let count = design.object(object(&found, "top.count"));
+    assert_eq!(design.r#type(count.ty).width(), Some(8));
+    assert_eq!(count.port, None);
+    assert_eq!(design.object_path(object(&found, "top.count")), "top.count");
+    assert_eq!(design.object_path(object(&found, "top.u1.y")), "top.u1.y");
+    assert_eq!(
+        design.find("top.u1"),
+        Some(Found::Instance(instance(&found, "top.u1")))
+    );
+    assert!(design.find("top.u1.q").is_none());
+    assert!(design.find("bot").is_none());
+
+    let processes: Vec<&iapyx::design::Process> = design
+        .processes_of(top)
+        .map(|id| design.process(id))
+        .collect();
+    assert_eq!(processes.len(), 2);
+    assert!(matches!(processes[1].kind, ProcessKind::Continuous { .. }));
+
+    let (construct, body) = procedural(&found, "top", 0);
+    assert_eq!(construct, Construct::Always);
+    let StmtKind::Event { control, body } = &stmt(&found, body).kind else {
+        panic!("the always opens with an event control");
+    };
+    assert!(!control.implicit);
+    assert_eq!(control.items.len(), 1);
+    assert_eq!(control.items[0].edge, Some(Edge::Posedge));
+    assert_eq!(refers(&found, control.items[0].expr), "clk");
+    let StmtKind::Block { name: None, stmts } = &stmt(&found, body.unwrap()).kind else {
+        panic!("a sequential block");
+    };
+    assert_eq!(stmts.len(), 2);
+    let StmtKind::Assign {
+        blocking,
+        lhs,
+        rhs,
+        control,
+    } = &stmt(&found, stmts[1]).kind
+    else {
+        panic!("an assignment");
+    };
+    assert!(!blocking && control.is_none());
+    assert_eq!(refers(&found, *lhs), "count");
+    let Binary { op, lhs, rhs } = &expr(&found, *rhs).kind else {
+        panic!("a sum");
+    };
+    assert_eq!(*op, BinaryOp::Add);
+    assert_eq!(refers(&found, *lhs), "count");
+    assert_eq!(integer(&found, *rhs), (8, "00000001".to_owned(), false));
+    assert_eq!(design.stmt_text(stmts[1]), "count <= count + 8'd1;");
+
+    let [(lhs, rhs)] = assigns(&found, "top")[..] else {
+        panic!("one continuous assignment");
+    };
+    assert_eq!(refers(&found, lhs), "y");
+    assert_eq!(design.expr_text(rhs), "^q & n");
+    let Binary { op, .. } = &expr(&found, rhs).kind else {
+        panic!("an `and`");
+    };
+    assert_eq!(*op, BinaryOp::BitAnd);
+
+    let [(lhs, rhs)] = assigns(&found, "top.u1")[..] else {
+        panic!("one continuous assignment");
+    };
+    assert_eq!(refers(&found, lhs), "y");
+    assert_eq!(design.expr_text(rhs), "~a");
+    assert_eq!(problems(&found, Severity::Warning), Vec::<String>::new());
+}
+
+#[test]
+fn every_statement_of_verilog_2005_lowers_to_a_tree() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [3:0] r;\n",
+        "  reg mem [0:7];\n",
+        "  integer i;\n",
+        "  event ev;\n",
+        "  wire w;\n",
+        "  initial begin : outer\n",
+        "    r = 4'd3;\n",
+        "    r <= r;\n",
+        "    r = #2 r;\n",
+        "    r <= @(negedge w) r;\n",
+        "    if (r) r = 1; else r = 2;\n",
+        "    case (r) 1, 2: r = 3; default: r = 4; endcase\n",
+        "    casez (r) 2'b1?: r = 3; endcase\n",
+        "    casex (r) 1'bx: r = 3; endcase\n",
+        "    for (i = 0; i < 4; i = i + 1) r = r + 1;\n",
+        "    while (i) i = i - 1;\n",
+        "    repeat (3) #1 r = 1;\n",
+        "    forever @w r = ~r;\n",
+        "    wait (w) -> ev;\n",
+        "    begin : inner r = 0; disable inner; end\n",
+        "    fork r = 1; r = 2; join\n",
+        "    assign r = 1;\n",
+        "    deassign r;\n",
+        "    force r = 0;\n",
+        "    release r;\n",
+        "    $display(\"v=%0d\", r);\n",
+        "    $finish;\n",
+        "    mem[i] = r[i +: 2];\n",
+        "    r[2] = mem[3];\n",
+        "    ;\n",
+        "    r = {r[1:0], {2{w, r[0]}}};\n",
+        "    r = (r) ? r[1] : mem[0][1];\n",
+        "    disable outer;\n",
+        "  end\n",
+        "  initial #1;\n",
+        "  initial @(w or posedge r[0]);\n",
+        "  always @* r = w;\n",
+        "  always @(*) r = w;\n",
+        "  always #5 r = 1;\n",
+        "  assign #(1, 2:3:4) w = r[0], w = r[1];\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { name, stmts } = &stmt(&found, body).kind else {
+        panic!("the block `outer`");
+    };
+    assert_eq!(name.as_deref(), Some("outer"));
+    assert_eq!(stmts.len(), 27);
+    let text: Vec<String> = stmts.iter().map(|id| found.design.stmt_text(*id)).collect();
+    for (found, wanted) in text.iter().zip(EXPECTED) {
+        assert_eq!(found, wanted, "{found:?} is not {wanted:?}");
+    }
+    assert_eq!(text.len(), EXPECTED.len());
+    const EXPECTED: [&str; 27] = [
+        "r = 4'd3;",
+        "r <= r;",
+        "r = #2 r;",
+        "r <= @(negedge w) r;",
+        "if (r) r = 1; else r = 2;",
+        "case (r) 1, 2: r = 3; default: r = 4; endcase",
+        "casez (r) 2'b1z: r = 3; endcase",
+        "casex (r) 1'bx: r = 3; endcase",
+        "for (i = 0; i < 4; i = i + 1) r = r + 1;",
+        "while (i) i = i - 1;",
+        "repeat (3) #1 r = 1;",
+        "forever @(w) r = ~r;",
+        "wait (w) -> ev;",
+        "begin : inner r = 0; disable inner; end",
+        "fork r = 1; r = 2; join",
+        "assign r = 1;",
+        "deassign r;",
+        "force r = 0;",
+        "release r;",
+        "$display(\"v=%0d\", r);",
+        "$finish();",
+        "mem[i] = r[i +: 2];",
+        "r[2] = mem[3];",
+        ";",
+        "r = {r[1:0], {2{w, r[0]}}};",
+        "r = r ? r[1] : mem[0][1];",
+        "disable outer;",
+    ];
+    let StmtKind::Case {
+        kind,
+        arms,
+        default,
+        ..
+    } = &stmt(&found, stmts[5]).kind
+    else {
+        panic!("a case");
+    };
+    assert_eq!(*kind, CaseKind::Case);
+    assert_eq!(arms.len(), 1);
+    assert_eq!(arms[0].patterns.len(), 2);
+    assert!(default.is_some());
+    let StmtKind::Block { name, stmts: inner } = &stmt(&found, stmts[13]).kind else {
+        panic!("the block `inner`");
+    };
+    assert_eq!(name.as_deref(), Some("inner"));
+    let StmtKind::Disable { name, target } = &stmt(&found, inner[1]).kind else {
+        panic!("a disable");
+    };
+    assert_eq!((name.as_str(), *target), ("inner", Some(stmts[13])));
+    let StmtKind::Assign { lhs, rhs, .. } = &stmt(&found, stmts[21]).kind else {
+        panic!("an assignment");
+    };
+    let ExprKind::Select { base, select } = &expr(&found, *rhs).kind else {
+        panic!("a select");
+    };
+    assert!(matches!(select, Select::Up { .. }));
+    assert_eq!(refers(&found, *base), "r");
+    let ExprKind::Select { base, select } = &expr(&found, *lhs).kind else {
+        panic!("a select");
+    };
+    assert!(matches!(select, Select::Bit(_)));
+    assert_eq!(refers(&found, *base), "mem");
+    let StmtKind::Disable { target, .. } = &stmt(&found, stmts[26]).kind else {
+        panic!("a disable");
+    };
+    assert_eq!(*target, Some(body));
+    assert_eq!(
+        found.design.object_path(object(&found, "top.mem")),
+        "top.mem"
+    );
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.mem")).ty)
+            .to_string(),
+        "logic [0:7]"
+    );
+}
+
+// ---- literals ---------------------------------------------------------------
+
+/// The bits of `value` in `width` bits, most significant first.
+fn bits(width: u32, value: u128) -> String {
+    format!("{value:0width$b}", width = width as usize)
+}
+
+#[test]
+fn integer_literals_take_the_size_the_base_and_the_digits_give() {
+    // The values are the ones Icarus Verilog 13.0 prints for the same
+    // literals on 2026-12-16, and the ones Verilator 5.054 prints for
+    // those whose bits are all known.
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [63:0] r;\n",
+        "  initial begin\n",
+        "    r = 12'h0Fx1; r = 'hFF; r = 9'sd3; r = 4'shf; r = 2147483648;\n",
+        "    r = 8589934592; r = 3'd9; r = 4'bx; r = 'b1; r = 4'bx1;\n",
+        "    r = 4'bz1; r = 1_000; r = 64'hFFFFFFFFFFFFFFFF; r = 12'o7777;\n",
+        "    r = 4'b?01?;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a block");
+    };
+    let values: Vec<(u32, String, bool)> = stmts
+        .iter()
+        .map(|id| match &stmt(&found, *id).kind {
+            StmtKind::Assign { rhs, .. } => integer(&found, *rhs),
+            kind => panic!("{kind:?}"),
+        })
+        .collect();
+    let all = |width: u32| "1".repeat(width as usize);
+    assert_eq!(
+        values,
+        [
+            (12, "1111xxxx0001".to_owned(), false),
+            (32, bits(32, 255), false),
+            (9, bits(9, 3), true),
+            (4, bits(4, 15), true),
+            (32, bits(32, 1 << 31), true),
+            (32, bits(32, 0), true),
+            (3, bits(3, 1), false),
+            (4, "xxxx".to_owned(), false),
+            (32, bits(32, 1), false),
+            (4, "xxx1".to_owned(), false),
+            (4, "zzz1".to_owned(), false),
+            (32, bits(32, 1000), true),
+            (64, all(64), false),
+            (12, all(12), false),
+            (4, "z01z".to_owned(), false),
+        ]
+    );
+    let warnings = problems(&found, Severity::Warning);
+    assert_eq!(warnings.len(), 2, "{warnings:#?}");
+    assert!(warnings[0].starts_with("top.v:4:9: the literal"));
+    assert!(
+        warnings[1].starts_with("top.v:5:25: the literal"),
+        "{warnings:#?}"
+    );
+    assert!(problems(&found, Severity::Error).is_empty());
+}
+
+#[test]
+fn real_string_and_time_literals_take_their_values() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  real x;\n",
+        "  string s;\n",
+        "  initial begin\n",
+        "    x = 2.5e-2; x = 1e3; x = 1.5;\n",
+        "    s = \"a\\nb\\101\\x41\";\n",
+        "    #1ns; x = 2.1ms;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a block");
+    };
+    let reals: Vec<f64> = stmts[..3]
+        .iter()
+        .map(|id| match &stmt(&found, *id).kind {
+            StmtKind::Assign { rhs, .. } => match &expr(&found, *rhs).kind {
+                Const(Const::Real(value)) => *value,
+                kind => panic!("{kind:?}"),
+            },
+            kind => panic!("{kind:?}"),
+        })
+        .collect();
+    assert_eq!(reals, [0.025, 1000.0, 1.5]);
+    assert_eq!(
+        match &expr(&found, rhs_of(&found, stmts[3])).kind {
+            Const(Const::Str(bytes)) => bytes.clone(),
+            kind => panic!("{kind:?}"),
+        },
+        b"a\nbAA".to_vec()
+    );
+    let StmtKind::Delay { delay, .. } = &stmt(&found, stmts[4]).kind else {
+        panic!("a delay");
+    };
+    assert!(matches!(
+        &expr(&found, delay.values[0]).kind,
+        Const(Const::Time {
+            value: 1.0,
+            unit: TimeUnit::Ns
+        })
+    ));
+    assert!(matches!(
+        &expr(&found, rhs_of(&found, stmts[5])).kind,
+        Const(Const::Time {
+            value: 2.1,
+            unit: TimeUnit::Ms
+        })
+    ));
+}
+
+fn rhs_of(found: &Elaborated, id: StmtId) -> ExprId {
+    match &stmt(found, id).kind {
+        StmtKind::Assign { rhs, .. } => *rhs,
+        kind => panic!("{kind:?}"),
+    }
+}
+
+#[test]
+fn an_escape_sequence_the_standard_does_not_define_is_reported() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [63:0] r;\n",
+        "  initial r = \"a\\qb\";\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert_eq!(
+        errors,
+        ["top.v:3:17: unknown escape sequence `\\q`".to_owned()]
+    );
+    // The backslash is dropped, as Icarus Verilog 13.0 drops it.
+    let (_, body) = procedural(&found, "top", 0);
+    assert!(matches!(
+        &expr(&found, rhs_of(&found, body)).kind,
+        Const(Const::Str(bytes)) if *bytes == b"aqb".to_vec()
+    ));
+    assert_eq!(lines(&found).len(), 1);
+}
+
+// ---- where a design came from -----------------------------------------------
+
+#[test]
+fn a_location_resolves_through_an_include_and_a_macro_expansion() {
+    let found = preprocessed(
+        &[
+            (
+                "defs.vh",
+                "`define COUNTER reg [7:0] count; assign tick = count[0];\n",
+            ),
+            (
+                "top.v",
+                concat!(
+                    "`include \"defs.vh\"\n",
+                    "`timescale 1ns / 10ps\n",
+                    "module top;\n",
+                    "  `COUNTER\n",
+                    "  wire w;\n",
+                    "  assign w = count;\n",
+                    "endmodule\n",
+                ),
+            ),
+        ],
+        &["top.v"],
+    );
+    assert!(!found.has_errors(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    assert_eq!(design.sources().len(), 1);
+    assert_eq!(
+        design.sources().unit(0).map(SourceUnit::name),
+        Some("top.v")
+    );
+
+    let count = design.object(object(&found, "top.count"));
+    let place = design.place(count.loc).expect("count has a place");
+    assert_eq!(place.position.to_string(), "defs.vh:1:27");
+    assert_eq!(
+        place.line,
+        "`define COUNTER reg [7:0] count; assign tick = count[0];"
+    );
+    assert_eq!(place.expansions.len(), 1);
+    assert_eq!(place.expansions[0].name, "COUNTER");
+    assert_eq!(place.expansions[0].use_site.to_string(), "top.v:4:3");
+    assert_eq!(place.expansions[0].definition.to_string(), "defs.vh:1:9");
+
+    let w = design.object(object(&found, "top.w"));
+    let place = design.place(w.loc).expect("w has a place");
+    assert_eq!(place.position.to_string(), "top.v:5:8");
+    assert!(place.expansions.is_empty());
+    assert_eq!(place.line, "  wire w;");
+    assert_eq!(design.sources().text(w.loc), Some("w"));
+    assert_eq!(
+        design
+            .place(design.instance(design.roots()[0]).loc)
+            .map(|place| place.position.to_string()),
+        Some("top.v:3:8".to_owned())
+    );
+
+    // The assignment the macro expansion wrote: its text sits in the
+    // macro's definition, inside the expansion of its use.
+    let assignments = assigns(&found, "top");
+    assert_eq!(assignments.len(), 2);
+    let (tick, rhs) = assignments[0];
+    assert_eq!(refers(&found, tick), "tick");
+    assert!(design.object(object(&found, "top.tick")).implicit);
+    assert_eq!(
+        design.sources().text(expr(&found, rhs).loc),
+        Some("count[0]")
+    );
+    let place = design
+        .place(expr(&found, rhs).loc)
+        .expect("the assignment has a place");
+    assert_eq!(place.position.to_string(), "defs.vh:1:48");
+    assert_eq!(place.expansions[0].use_site.to_string(), "top.v:4:3");
+    // The assignment written in the file itself.
+    let (w, rhs) = assignments[1];
+    assert_eq!(refers(&found, w), "w");
+    let place = design
+        .place(expr(&found, rhs).loc)
+        .expect("the assignment has a place");
+    assert_eq!(place.position.to_string(), "top.v:6:14");
+    assert!(place.expansions.is_empty());
+    let [top] = design.roots()[..] else {
+        panic!("one top");
+    };
+    assert_eq!(
+        design
+            .instance(top)
+            .time_scale
+            .map(|scale| scale.to_string()),
+        Some("1ns/10ps".to_owned())
+    );
+}
+
+#[test]
+fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
+    let found = preprocessed(
+        &[
+            ("defs.vh", "`define LIMIT localparam L = 2;\n"),
+            (
+                "top.v",
+                "`include \"defs.vh\"\nmodule top;\n  `LIMIT\nendmodule\n",
+            ),
+        ],
+        &["top.v"],
+    );
+    assert_eq!(
+        lines(&found),
+        [
+            "defs.vh:1:26: error: the value of localparam `L` (IEEE 1364-2005 §12.2; IEEE 1800 §23.10) is not elaborated yet".to_owned(),
+            "top.v:3:3: note: in this expansion of macro `LIMIT`".to_owned(),
+            "defs.vh:1:9: note: macro `LIMIT` defined here".to_owned(),
+        ]
+    );
+    assert_eq!(
+        found.unsupported().collect::<Vec<_>>(),
+        [Section::Parameters]
+    );
+}
+
+#[test]
+fn timescale_and_default_nettype_apply_from_where_they_stand() {
+    let found = plain(concat!(
+        "`default_nettype wire\n",
+        "module a; assign x = 1; endmodule\n",
+        "`default_nettype none\n",
+        "module b; assign y = 1; endmodule\n",
+        "`default_nettype tri\n",
+        "module c; assign z = 1; endmodule\n",
+        "`timescale 1us / 1ns\n",
+        "module d; wire w; endmodule\n",
+        "`timescale 100ns\n",
+        "module e; wire w; endmodule\n",
+    ));
+    let design = &found.design;
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:4:18: `y` is not declared, and `default_nettype none` forbids an implicit net"
+                .to_owned()
+        ]
+    );
+    for (path, net) in [("a.x", NetType::Wire), ("c.z", NetType::Tri)] {
+        let x = design.object(object(&found, path));
+        assert_eq!((&x.kind, x.implicit), (&ObjKind::Net(net), true), "{path}");
+    }
+    let scale = |path: &str| design.instance(instance(&found, path)).time_scale;
+    for path in ["a", "b", "c"] {
+        assert_eq!(scale(path), None, "{path}");
+    }
+    assert_eq!(
+        scale("d").map(|scale| scale.to_string()),
+        Some("1us/1ns".to_owned())
+    );
+    assert_eq!(
+        scale("e").map(|scale| scale.to_string()),
+        Some("100ns/100ns".to_owned())
+    );
+}
+
+#[test]
+fn timeunit_and_timeprecision_override_the_directive() {
+    let found = systemverilog(concat!(
+        "timeunit 1ns;\n",
+        "timeprecision 1ps;\n",
+        "module p; wire w; endmodule\n",
+        "`timescale 10ns / 10ns\n",
+        "module q; timeunit 1ps; wire w; endmodule\n",
+        "module r; timeprecision 1fs; wire w; endmodule\n",
+        "module s; wire w; endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    let design = &found.design;
+    let scale = |path: &str| {
+        design
+            .instance(instance(&found, path))
+            .time_scale
+            .map(|scale| scale.to_string())
+    };
+    assert_eq!(scale("p"), Some("1ns/1ps".to_owned()));
+    // The precision cannot be finer than... coarser than the unit: a
+    // precision coarser than the unit reads as the unit.
+    assert_eq!(scale("q"), Some("1ps/1ps".to_owned()));
+    assert_eq!(scale("r"), Some("10ns/1fs".to_owned()));
+    assert_eq!(scale("s"), Some("10ns/10ns".to_owned()));
+}
+
+// ---- what the kernel reads --------------------------------------------------
+
+#[test]
+fn a_consumer_reads_every_process_through_the_design_alone() {
+    let found = plain(concat!(
+        "module top(input clk, input [3:0] d, output reg [3:0] q, output wire y);\n",
+        "  always @(posedge clk) q <= d;\n",
+        "  assign y = &q;\n",
+        "  and g(y, q[0], clk);\n",
+        "  initial begin : init q = 4'd0; y = 1'b0; end\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    let design = &found.design;
+    let top = design.roots()[0];
+    // The objects each process touches, as a kernel lists them to build
+    // its sensitivity: no syntax is read, only the design.
+    let mut touched: Vec<Vec<iapyx::design::ObjectId>> = Vec::new();
+    for process in design.processes_of(top) {
+        let mut objects = Vec::new();
+        match &design.process(process).kind {
+            ProcessKind::Procedural { body, .. } => references(&found, *body, &mut objects),
+            ProcessKind::Continuous { assigns, .. } => {
+                for assign in assigns.iter() {
+                    expression(&found, assign.lhs, &mut objects);
+                    expression(&found, assign.rhs, &mut objects);
+                }
+            }
+            ProcessKind::Gate { instance, .. } => {
+                for connection in design.instance(*instance).connections.iter() {
+                    if let Some(expr) = connection.expr {
+                        expression(&found, expr, &mut objects);
+                    }
+                }
+            }
+        }
+        touched.push(objects);
+    }
+    let names: Vec<Vec<String>> = touched
+        .iter()
+        .map(|objects| {
+            objects
+                .iter()
+                .map(|object| design.object(*object).name.clone())
+                .collect()
+        })
+        .collect();
+    let list = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names,
+        [
+            list(&["clk", "q", "d"]),
+            list(&["y", "q"]),
+            list(&["y", "q", "clk"]),
+            list(&["q", "y"])
+        ]
+    );
+    let gate = design.children(top)[0];
+    assert_eq!(
+        design.def(design.instance(gate).def).kind,
+        iapyx::design::DefKind::Gate(GateKind::And)
+    );
+    assert_eq!(design.instance(gate).name, "g");
+    assert_eq!(design.instance(gate).connections.len(), 3);
+    assert_eq!(design.instance(gate).connections[0].port, Some(0));
+}
+
+// ---- what is reported -------------------------------------------------------
+
+fn has(errors: &[String], needle: &str) -> bool {
+    errors.iter().any(|error| error.contains(needle))
+}
+
+#[test]
+fn ports_of_a_header_of_names_agree_with_their_declarations() {
+    // The verdicts are Icarus Verilog 13.0's on 2026-12-16. Verilator 5.054
+    // accepts the two an input port declares as a variable as well.
+    let agreed = [
+        (
+            "module m(a); wire [3:0] a; input [3:0] a; endmodule",
+            "wire logic [3:0] input",
+        ),
+        (
+            "module m(a); input a; wire a; endmodule",
+            "wire logic input",
+        ),
+        (
+            "module m(a); output a; reg a; endmodule",
+            "var logic output",
+        ),
+        ("module m(a); input a; tri a; endmodule", "tri logic input"),
+        ("module m(a, b); input a, b; endmodule", "wire logic input"),
+    ];
+    for (text, wanted) in agreed {
+        let found = plain(text);
+        assert!(!found.has_errors(), "{text}: {}", found.render());
+        let a = found.design.object(object(&found, "m.a"));
+        assert_eq!(
+            format!(
+                "{} {} {}",
+                match &a.kind {
+                    ObjKind::Net(net) => net.to_string(),
+                    ObjKind::Var => "var".to_owned(),
+                    kind => panic!("{kind:?}"),
+                },
+                found.design.r#type(a.ty),
+                a.port.map_or_else(String::new, |port| port.to_string())
+            ),
+            wanted,
+            "{text}"
+        );
+    }
+    let disagreed = [
+        ("module m(a); input a; reg a; endmodule", "top.v:1:27: the input port `a` is also declared as a variable"),
+        ("module m(a); input a; integer a; endmodule", "top.v:1:31: the input port `a` is also declared as a variable"),
+        ("module m(a); input a; wire [3:0] a; endmodule", "top.v:1:34: the port `a` has a range in its net or variable declaration and none in its input declaration"),
+        ("module m(a); input [3:0] a; wire a; endmodule", "top.v:1:34: the port `a` has a range in its input declaration and none in its net or variable declaration"),
+        ("module m(a); input a; output a; endmodule", "top.v:1:30: `a` is declared twice as a port"),
+        ("module m(a); input a, a; endmodule", "top.v:1:23: `a` is declared twice as a port"),
+        ("module m(a); input [3:0] a; wire [7:0] a; endmodule", "top.v:1:40: the port `a` is declared as `logic [3:0]` and as `logic [7:0]`"),
+        ("module m(a); reg a; endmodule", "top.v:1:18: the port `a` has no input, output or inout declaration"),
+        ("module m(a); endmodule", "top.v:1:10: the port `a` has no input, output or inout declaration"),
+        ("module m(input [3:0] a); wire [3:0] a; endmodule", "top.v:1:37: `a` is declared twice in one scope"),
+        ("module m(a); input c; endmodule", "top.v:1:20: `c` is not in the port list of the module"),
+        ("module m(a); output [3:0] q; endmodule", "top.v:1:27: `q` is not in the port list of the module"),
+        ("module m(a); output reg a; wire a; endmodule", "top.v:1:33: the output port `a` is also declared as a net"),
+        ("module m(a); input wire a; tri a; endmodule", "top.v:1:32: the port `a` is declared as a `wire` net and as a `tri` net"),
+    ];
+    for (text, wanted) in disagreed {
+        let found = plain(text);
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            errors.iter().any(|error| error == wanted),
+            "{text}: wanted {wanted:?} in {errors:#?}"
+        );
+    }
+    let twice = plain("module m(a); input a; output a; endmodule");
+    assert_eq!(lines(&twice)[1], "top.v:1:20: note: it was declared here");
+}
+
+#[test]
+fn a_port_declaration_of_the_body_is_reported_once_per_module() {
+    let found = plain(concat!(
+        "module top; m a(); m b(); m c(); endmodule\n",
+        "module m(x); wire x; endmodule\n",
+    ));
+    assert_eq!(problems(&found, Severity::Error).len(), 1);
+}
+
+#[test]
+fn connections_bind_by_order_by_name_and_implicitly() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  wire a, b, x, y;\n",
+        "  s u1 (x, y);\n",
+        "  s u2 (.a(x), .b(y));\n",
+        "  s u3 (.a(x), .b());\n",
+        "  s u4 (.a, .b);\n",
+        "  s u5 (.b(y), .*);\n",
+        "  s u6 (x);\n",
+        "endmodule\n",
+        "module s(input a, output b); endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    let design = &found.design;
+    let ports = |path: &str| -> Vec<Option<String>> {
+        design
+            .instance(instance(&found, path))
+            .connections
+            .iter()
+            .map(|connection| connection.expr.map(|expr| design.expr_text(expr)))
+            .collect()
+    };
+    for path in ["top.u1", "top.u2"] {
+        assert_eq!(
+            ports(path),
+            [Some("x".to_owned()), Some("y".to_owned())],
+            "{path}"
+        );
+    }
+    assert_eq!(ports("top.u3"), [Some("x".to_owned()), None]);
+    assert_eq!(
+        ports("top.u4"),
+        [Some("a".to_owned()), Some("b".to_owned())]
+    );
+    assert_eq!(
+        ports("top.u5"),
+        [Some("a".to_owned()), Some("y".to_owned())]
+    );
+    assert_eq!(ports("top.u6"), [Some("x".to_owned()), None]);
+    assert_eq!(
+        design
+            .instance(instance(&found, "top.u1"))
+            .connections
+            .iter()
+            .map(|connection| connection.port)
+            .collect::<Vec<_>>(),
+        [Some(0), Some(1)]
+    );
+}
+
+#[test]
+fn a_connection_the_definition_cannot_take_is_reported() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  wire x, y;\n",
+        "  s u6 (x, y, x);\n",
+        "  s u7 (.c(x), .b(y));\n",
+        "  s u8 (.a(x), .a(y), .b(y));\n",
+        "  s u9 (.b(1'b0), .a(x));\n",
+        "  bad u10 (x);\n",
+        "  s ();\n",
+        "endmodule\n",
+        "module s(input a, output b); endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    for wanted in [
+        "top.v:3:15: the instance has more connections than the module `s` has ports",
+        "top.v:4:9: the module `s` has no port `c`",
+        "top.v:5:16: the port `a` is connected twice",
+        "top.v:6:12: `1'd0` cannot take the value of the port `b`",
+        "top.v:7:3: the design defines no module `bad`",
+        "top.v:8:5: an instance of `s` without a name",
+    ] {
+        assert!(has(&errors, wanted), "wanted {wanted:?} in {errors:#?}");
+    }
+    assert_eq!(errors.len(), 6, "{errors:#?}");
+    assert!(found.design.is_complete());
+}
+
+#[test]
+fn implicit_nets_are_declared_where_a_connection_or_an_assignment_needs_one() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  assign x = 1;\n",
+        "  sub u (o, x);\n",
+        "  assign q[3] = x;\n",
+        "  initial r = x;\n",
+        "endmodule\n",
+        "module sub(input a, output b); endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    for wanted in [
+        "top.v:4:10: nothing declares `q`",
+        "top.v:5:11: nothing declares `r`",
+    ] {
+        assert!(has(&errors, wanted), "wanted {wanted:?} in {errors:#?}");
+    }
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    let design = &found.design;
+    assert_eq!(names(&found, "top"), ["x", "o"]);
+    for path in ["top.x", "top.o"] {
+        let implicit = design.object(object(&found, path));
+        assert!(implicit.implicit, "{path}");
+        assert_eq!(implicit.kind, ObjKind::Net(NetType::Wire));
+        assert_eq!(design.r#type(implicit.ty).width(), Some(1));
+        assert_eq!(implicit.port, None);
+    }
+}
+
+#[test]
+fn an_implicit_net_connects_to_the_port_it_was_declared_for() {
+    let found = plain(concat!(
+        "module top; wire i; sub u (o, i); assign i = 1; endmodule\n",
+        "module sub(input a, output b); assign b = a; endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    let design = &found.design;
+    let [a, b] = &design.instance(instance(&found, "top.u")).connections[..] else {
+        panic!("two connections");
+    };
+    let (Some(a), Some(b)) = (a.expr, b.expr) else {
+        panic!("both ports are connected");
+    };
+    assert_eq!(refers(&found, a), "o");
+    assert_eq!(refers(&found, b), "i");
+    assert!(design.object(object(&found, "top.o")).implicit);
+    assert!(!design.object(object(&found, "top.i")).implicit);
+}
+
+// ---- gates, parameters and the instance tree -------------------------------
+
+#[test]
+fn gates_check_their_terminals_and_keep_their_delay_and_strength() {
+    // What a gate with too few terminals does is Icarus Verilog 13.0's
+    // verdict on 2026-12-16; Verilator 5.054 stops at the syntax.
+    let found = plain(concat!(
+        "module top;\n",
+        "  wire y, a, b;\n",
+        "  and g1 (y, a);\n",
+        "  buf b2 (y, y, a);\n",
+        "  not (strong0, weak1) #5 n1 (y, a, a);\n",
+        "  pullup (y);\n",
+        "  buf b1 (y);\n",
+        "  bufif0 bf (y, a);\n",
+        "  and g2 (1'b0, y);\n",
+        "  buf b3[3:0] (y, a);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:7:7: the gate `buf` takes at least 2 terminals, and has 1".to_owned(),
+            "top.v:8:10: the gate `bufif0` takes 3 terminals, and has 2".to_owned(),
+            "top.v:9:11: `1'd0` cannot take the output of the gate".to_owned(),
+            "top.v:10:9: an instance array (IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28) is not elaborated yet".to_owned(),
+        ]
+    );
+    let design = &found.design;
+    let top = design.roots()[0];
+    let gates: Vec<(String, iapyx::design::GateKind, String)> = design
+        .children(top)
+        .iter()
+        .map(|child| {
+            let instance = design.instance(*child);
+            (
+                design.instance_path(*child),
+                match design.def(instance.def).kind {
+                    iapyx::design::DefKind::Gate(kind) => kind,
+                    kind => panic!("{kind:?}"),
+                },
+                instance.name.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        gates,
+        [
+            ("top.g1".to_owned(), GateKind::And, "g1".to_owned()),
+            ("top.b2".to_owned(), GateKind::Buf, "b2".to_owned()),
+            ("top.n1".to_owned(), GateKind::Not, "n1".to_owned()),
+            ("top.".to_owned(), GateKind::Pullup, String::new()),
+            ("top.b1".to_owned(), GateKind::Buf, "b1".to_owned()),
+            ("top.bf".to_owned(), GateKind::Bufif0, "bf".to_owned()),
+            ("top.g2".to_owned(), GateKind::And, "g2".to_owned()),
+        ]
+    );
+    let mut delays = Vec::new();
+    for process in design.processes_of(top) {
+        if let ProcessKind::Gate {
+            instance,
+            drive,
+            delay,
+        } = &design.process(process).kind
+        {
+            let delay = delay.as_ref().map(|delay| {
+                delay
+                    .values
+                    .iter()
+                    .map(|value| design.expr_text(*value))
+                    .collect::<Vec<_>>()
+            });
+            delays.push((
+                design.instance(*instance).name.clone(),
+                drive.map(|drive| (drive.strength0, drive.strength1)),
+                delay,
+            ));
+        }
+    }
+    let nothing = (String::new(), None, None);
+    assert_eq!(
+        delays,
+        [
+            ("g1".to_owned(), None, None),
+            ("b2".to_owned(), None, None),
+            (
+                "n1".to_owned(),
+                Some((Strength::Strong, Strength::Weak)),
+                Some(vec!["5".to_owned()])
+            ),
+            nothing.clone(),
+            ("b1".to_owned(), None, None),
+            ("bf".to_owned(), None, None),
+            ("g2".to_owned(), None, None),
+        ]
+    );
+    assert_eq!(
+        design
+            .instance(design.children(top)[0])
+            .connections
+            .iter()
+            .map(|connection| connection.expr.map(|expr| design.expr_text(expr)))
+            .collect::<Vec<_>>(),
+        [Some("y".to_owned()), Some("a".to_owned())]
+    );
+    assert!(design.find("top.n1").is_some());
+    assert_eq!(design.instance_path(design.children(top)[3]), "top.");
+}
+
+#[test]
+fn parameters_are_declared_with_their_defaults_but_not_evaluated() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  parameter W = 8, X = W + 1;\n",
+        "  localparam N = 3;\n",
+        "  defparam u.W = 4;\n",
+        "  m #(.P(2), 3) u ();\n",
+        "endmodule\n",
+        "module m #(parameter integer P = 1, parameter real R = 0.5); endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    for wanted in [
+        "top.v:2:13: the value of parameter `W`",
+        "top.v:2:20: the value of parameter `X`",
+        "top.v:3:14: the value of localparam `N`",
+        "top.v:4:3: a defparam",
+        "top.v:5:7: a parameter override",
+        "top.v:5:14: a parameter override",
+        "top.v:7:30: the value of parameter `P`",
+        "top.v:7:52: the value of parameter `R`",
+    ] {
+        assert!(has(&errors, wanted), "wanted {wanted:?} in {errors:#?}");
+    }
+    assert_eq!(errors.len(), 8, "{errors:#?}");
+    let design = &found.design;
+    let w = design.object(object(&found, "top.W"));
+    let ObjKind::Param {
+        local,
+        default,
+        value,
+    } = &w.kind
+    else {
+        panic!("a parameter");
+    };
+    assert!(!local && value.is_none());
+    assert_eq!(design.expr_text(default.unwrap()), "8");
+    assert_eq!(design.r#type(w.ty).to_string(), "<unread type>");
+    let x = design.object(object(&found, "top.X"));
+    let ObjKind::Param {
+        default: Some(default),
+        ..
+    } = &x.kind
+    else {
+        panic!("a parameter with a default");
+    };
+    assert_eq!(design.expr_text(*default), "W + 1");
+    let Binary { lhs, .. } = &expr(&found, *default).kind else {
+        panic!("a sum");
+    };
+    assert_eq!(refers(&found, *lhs), "W");
+    let n = design.object(object(&found, "top.N"));
+    assert!(matches!(&n.kind, ObjKind::Param { local: true, .. }));
+    assert_eq!(names(&found, "top.u"), ["P", "R"]);
+    let p = design.object(object(&found, "top.u.P"));
+    assert_eq!(design.r#type(p.ty).to_string(), "integer");
+    let r = design.object(object(&found, "top.u.R"));
+    assert_eq!(design.r#type(r.ty).element, Element::Real);
+    let overrides = &design.instance(instance(&found, "top.u")).params;
+    assert_eq!(overrides.len(), 2);
+    assert_eq!(
+        (
+            overrides[0].name.as_deref(),
+            overrides[1].name.as_deref(),
+            overrides[0].value.map(|value| design.expr_text(value)),
+            overrides[1].value.map(|value| design.expr_text(value))
+        ),
+        (Some("P"), None, Some("2".to_owned()), Some("3".to_owned()))
+    );
+    assert_eq!(
+        found
+            .design
+            .def(
+                found
+                    .design
+                    .defs()
+                    .iter()
+                    .position(|def| def.name == "m")
+                    .map(|index| iapyx::design::DefId::from(index as u32))
+                    .unwrap()
+            )
+            .params
+            .iter()
+            .map(|param| param.name.clone())
+            .collect::<Vec<_>>(),
+        ["P", "R"]
+    );
+    assert!(found.has_errors());
+}
+
+#[test]
+fn the_top_modules_are_the_modules_nothing_instantiates() {
+    let text = concat!(
+        "module top; leaf u1(); mid u2(); endmodule\n",
+        "module mid; leaf u3(); endmodule\n",
+        "module leaf; wire w; endmodule\n",
+    );
+    let unit = SourceUnit::file("top.v", Arc::from(text));
+    let found = elaborate(&parse(text), unit, &Options::default());
+    assert!(!found.has_errors(), "{}", found.render());
+    let design = &found.design;
+    fn paths(design: &iapyx::design::Design, top: iapyx::design::InstanceId) -> Vec<String> {
+        let mut found = vec![design.instance_path(top)];
+        for child in design.children(top).iter().copied() {
+            found.extend(paths(design, child));
+        }
+        found
+    }
+    assert_eq!(design.roots(), [instance(&found, "top")]);
+    assert_eq!(
+        paths(design, design.roots()[0]),
+        ["top", "top.u1", "top.u2", "top.u2.u3"]
+    );
+
+    let unit = SourceUnit::file("top.v", Arc::from(text));
+    let named = elaborate(
+        &parse(text),
+        unit,
+        &Options {
+            top: Some("mid".to_owned()),
+        },
+    );
+    assert!(!named.has_errors(), "{}", named.render());
+    assert_eq!(named.design.roots(), [instance(&named, "mid")]);
+    assert_eq!(names(&named, "mid"), Vec::<String>::new());
+    assert_eq!(names(&named, "mid.u3"), ["w"]);
+
+    let unit = SourceUnit::file("top.v", Arc::from(text));
+    let missing = elaborate(
+        &parse(text),
+        unit,
+        &Options {
+            top: Some("none".to_owned()),
+        },
+    );
+    assert!(missing.design.roots().is_empty());
+    assert!(missing.design.instances().is_empty());
+    assert_eq!(
+        problems(&missing, Severity::Error),
+        ["<design>: the design declares no module `none`".to_owned()]
+    );
+    assert_eq!(
+        lines(&missing),
+        ["<design>: error: the design declares no module `none`".to_owned()]
+    );
+}
+
+#[test]
+fn an_instance_tree_that_loops_a_module_that_is_missing_or_a_design_without_modules_is_reported() {
+    let looping = plain(concat!(
+        "module a; wire w; top u(w); endmodule\n",
+        "module top; wire w; a u(w); endmodule\n",
+    ));
+    assert_eq!(
+        problems(&looping, Severity::Error),
+        [
+            "<design>: every module is instantiated, so the design has no top-level module"
+                .to_owned()
+        ]
+    );
+    let unit = SourceUnit::file("top.v", Arc::from("module a; wire w; a u(); endmodule\n"));
+    let self_reference = elaborate(
+        &parse("module a; wire w; a u(); endmodule\n"),
+        unit,
+        &Options {
+            top: Some("a".to_owned()),
+        },
+    );
+    assert_eq!(
+        problems(&self_reference, Severity::Error),
+        ["top.v:1:21: the module `a` instantiates itself".to_owned()]
+    );
+    assert_eq!(self_reference.design.roots().len(), 1);
+    assert!(self_reference
+        .design
+        .children(self_reference.design.roots()[0])
+        .is_empty());
+
+    let found = plain(concat!(
+        "module top; x u(); endmodule\n",
+        "module m; wire w; endmodule\n",
+        "module m; wire w; endmodule\n",
+        "module top; endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert!(has(&errors, "top.v:1:13: the design defines no module `x`"));
+    assert!(has(&errors, "top.v:3:1: the module `m` is defined twice"));
+    assert!(has(&errors, "top.v:4:1: the module `top` is defined twice"));
+    assert_eq!(
+        lines(&found)
+            .iter()
+            .filter(|line| line.contains("note: it was defined here"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        found
+            .design
+            .defs()
+            .iter()
+            .filter(|def| def.name == "m")
+            .count(),
+        1
+    );
+
+    let empty = plain("");
+    assert_eq!(
+        problems(&empty, Severity::Error),
+        ["<design>: the design declares no module".to_owned()]
+    );
+}
+
+#[test]
+fn a_parse_error_is_passed_on_with_its_position() {
+    let found = plain("module top(wire endmodule\n");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:1:12: expected a port, found `wire`".to_owned()]
+    );
+    assert!(found
+        .diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.code == Code::Syntax));
+    assert_eq!(found.design.roots().len(), 1);
+}
+
+// ---- what elaboration does not read yet ------------------------------------
+
+#[test]
+fn the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  logic [3:0] a; bit [7:0] b; byte c; shortint d; int e; longint f;\n",
+        "  integer g; time t; real r; shortreal s; realtime rt; string str;\n",
+        "  int unsigned ui; logic signed [7:0] sx;\n",
+        "  logic [3:0][7:0] pk [0:3][2:0];\n",
+        "  wire w; trireg (small) tr; wire #(1) late; supply0 gnd; wand wd;\n",
+        "  uwire uw;\n",
+        "  const int ci = 0; int q[$]; int da[]; int aa[int];\n",
+        "  struct packed {logic x;} st; enum {A, B} en; typedef int t;\n",
+        "endmodule\n",
+    ));
+    let design = &found.design;
+    let ty = |path: &str| {
+        design
+            .r#type(design.object(object(&found, path)).ty)
+            .clone()
+    };
+    assert_eq!(ty("top.a").to_string(), "logic [3:0]");
+    assert_eq!(
+        (ty("top.b").element, ty("top.b").width()),
+        (Element::Bit, Some(8))
+    );
+    for (path, element) in [
+        ("top.c", Element::Byte),
+        ("top.d", Element::ShortInt),
+        ("top.e", Element::Int),
+        ("top.f", Element::LongInt),
+        ("top.g", Element::Integer),
+        ("top.t", Element::Time),
+        ("top.r", Element::Real),
+        ("top.s", Element::ShortReal),
+        ("top.rt", Element::RealTime),
+        ("top.str", Element::String),
+    ] {
+        assert_eq!(ty(path).element, element, "{path}");
+        assert_eq!(ty(path).signed, element.is_signed_by_default(), "{path}");
+    }
+    assert!(!ty("top.ui").signed);
+    assert!(ty("top.sx").signed);
+    assert_eq!(ty("top.pk").width(), Some(32));
+    assert_eq!(ty("top.pk").elements(), Some(12));
+    let tr = design.object(object(&found, "top.tr"));
+    assert_eq!(tr.kind, ObjKind::Net(NetType::Trireg));
+    let props = tr.net.as_ref().expect("trireg has charge");
+    assert_eq!(props.charge, Some(iapyx::design::Charge::Small));
+    let late = design.object(object(&found, "top.late"));
+    let props = late.net.as_ref().expect("a net delay");
+    assert_eq!(
+        props.delay.as_ref().map(|delay| delay.values.len()),
+        Some(1)
+    );
+    assert_eq!(
+        design.object(object(&found, "top.gnd")).kind,
+        ObjKind::Net(NetType::Supply0)
+    );
+    assert_eq!(
+        design.object(object(&found, "top.wd")).kind,
+        ObjKind::Net(NetType::Wand)
+    );
+    assert_eq!(
+        design.object(object(&found, "top.uw")).kind,
+        ObjKind::Net(NetType::Uwire)
+    );
+    assert_eq!(design.object(object(&found, "top.w")).port, None);
+
+    let errors = problems(&found, Severity::Error);
+    for wanted in [
+        "top.sv:8:3: a const variable",
+        "top.sv:8:26: a queue",
+        "top.sv:8:37: a dynamic array",
+        "top.sv:8:47: an associative array",
+        "top.sv:9:3: a struct, an enum",
+        "top.sv:9:32: a struct, an enum",
+        "top.sv:9:48: a typedef",
+    ] {
+        assert!(has(&errors, wanted), "wanted {wanted:?} in {errors:#?}");
+    }
+    let mut sections: Vec<&str> = found.unsupported().map(Section::id).collect();
+    sections.sort();
+    sections.dedup();
+    assert_eq!(sections, ["aggregate_types", "dynamic_arrays"]);
+    assert_eq!(found.design.unread().len(), 7);
+    assert!(!found.design.is_complete());
+}
+
+#[test]
+fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
+    let found = systemverilog(concat!(
+        "package pk; endpackage\n",
+        "program pg; endprogram\n",
+        "interface itf; endinterface\n",
+        "class c; endclass\n",
+        "checker chk; endchecker\n",
+        "primitive udp1(out, a); output out; input a; table 0 : 0; endtable endprimitive\n",
+        "config cfg; design top; endconfig\n",
+        "module top;\n",
+        "  wire x, y;\n",
+        "  genvar gi;\n",
+        "  generate if (1) begin : g wire w; end endgenerate\n",
+        "  import pk::*;\n",
+        "  bind top other u();\n",
+        "  always_ff @(posedge x iff y) ;\n",
+        "  initial assert (x) else $error(\"e\");\n",
+        "  property pr; x |-> y; endproperty\n",
+        "  clocking cb @(posedge x); endclocking\n",
+        "  covergroup cg; endgroup\n",
+        "  import \"DPI-C\" function void f();\n",
+        "  constraint other::c { x > 0; }\n",
+        "  wire [3:0] r [0:gi];\n",
+        "  specify specparam t = 1; endspecify\n",
+        "  defparam u1.p = 2;\n",
+        "  function fnc; input a; fnc = a; endfunction\n",
+        "  task tsk; input a; $display(a); endtask\n",
+        "  initial begin\n",
+        "    x = int'(y); x = x inside {1}; if (x matches 1) ; x = {>>{y}}; x = new [4];\n",
+        "    case (x) inside 1: ; endcase\n",
+        "    do x++; while (x); foreach (r[i]) ; break; continue; return;\n",
+        "    x++; x += 1; wait_order(x, y); randcase 1: ; endcase\n",
+        "    x = u1.x; fnc(x); tsk(x);\n",
+        "    begin : blk integer i; end\n",
+        "  end\n",
+        "  initial unique if (x) ;\n",
+        "  initial #1ns x = 1;\n",
+        "endmodule\n",
+        "module other; parameter p = 1; endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.contains("is not elaborated yet")
+                || error.contains("nothing declares")),
+        "{errors:#?}"
+    );
+    let mut sections: Vec<&str> = found.unsupported().map(Section::id).collect();
+    sections.sort();
+    sections.dedup();
+    assert_eq!(
+        sections,
+        [
+            "assertions",
+            "bind",
+            "checkers",
+            "classes",
+            "clocking",
+            "config",
+            "constraints",
+            "coverage",
+            "dpi",
+            "generate",
+            "interfaces",
+            "local_declarations",
+            "names",
+            "packages",
+            "parameters",
+            "programs",
+            "specify",
+            "sv_assignments",
+            "sv_expressions",
+            "sv_statements",
+            "tasks_functions",
+            "typing",
+            "udps",
+        ]
+    );
+    assert!(!found.design.is_complete());
+    assert!(found.has_errors());
+    // Every diagnostic names a place in the file.
+    assert!(found.diagnostics.iter().all(|diagnostic| diagnostic
+        .loc
+        .and_then(|loc| found.design.position(loc))
+        .is_some_and(|position| position.file == "top.sv")));
+}
+
+#[test]
+fn a_text_macro_left_unexpanded_and_an_attribute_are_read() {
+    let found = plain(concat!(
+        "`define WIRE wire w;\n",
+        "module top;\n",
+        "  (* keep *) `WIRE\n",
+        "  (* full_case *) assign w = 1;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:3:14: a text macro left unexpanded (IEEE 1364-2005 §19.3.1) is not elaborated yet".to_owned()]
+    );
+    let preprocessed = preprocessed(
+        &[(
+            "top.v",
+            "`define WIRE wire w;\nmodule top;\n  (* keep *) `WIRE\n  assign w = 1;\nendmodule\n",
+        )],
+        &["top.v"],
+    );
+    assert!(!preprocessed.has_errors(), "{}", preprocessed.render());
+    assert!(preprocessed.design.is_complete());
+    assert_eq!(names(&preprocessed, "top"), ["w"]);
+}
+
+// ---- a declaration that lists several ports ---------------------------------
+
+#[test]
+fn a_port_that_inherits_a_direction_inherits_the_whole_declaration() {
+    // The two languages give the second name of `input a, b` a different
+    // node; both read as ports of the same declaration.
+    let verilog = plain("module m(input a, b, output reg [3:0] c, d, output e);\nendmodule\n");
+    let sv = systemverilog(
+        "module m(input a, b, output logic [3:0] c, d, output var e);
+endmodule
+",
+    );
+    for (found, last) in [(&verilog, false), (&sv, true)] {
+        assert!(!found.has_errors(), "{}", found.render());
+        let design = &found.design;
+        let shape = |path: &str| {
+            let port = design.object(object(found, path));
+            (
+                matches!(port.kind, ObjKind::Var),
+                design.r#type(port.ty).width(),
+                port.port,
+            )
+        };
+        for path in ["m.a", "m.b"] {
+            assert_eq!(
+                shape(path),
+                (false, Some(1), Some(Direction::Input)),
+                "{path}"
+            );
+        }
+        for path in ["m.c", "m.d"] {
+            assert_eq!(
+                shape(path),
+                (true, Some(4), Some(Direction::Output)),
+                "{path}"
+            );
+        }
+        assert_eq!(shape("m.e"), (last, Some(1), Some(Direction::Output)));
+    }
+}

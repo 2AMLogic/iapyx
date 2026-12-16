@@ -1,0 +1,277 @@
+//! The statements of an elaborated design: trees of controls and
+//! assignments over expressions, by index into the design.
+
+use super::source::Loc;
+use crate::design::{ExprId, StmtId};
+
+/// How a parallel block waits for its statements (IEEE 1364-2005 §9.8.2;
+/// IEEE 1800 §9.3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Join {
+    All,
+    Any,
+    None,
+}
+
+/// How a case statement compares (IEEE 1364-2005 §9.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseKind {
+    Case,
+    CaseZ,
+    CaseX,
+}
+
+/// The `unique`, `unique0` or `priority` before an `if` or a `case`
+/// (IEEE 1800 §12.4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qualifier {
+    Unique,
+    Unique0,
+    Priority,
+}
+
+/// The edge an event control waits for; `None` is any change (IEEE
+/// 1364-2005 §9.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    Posedge,
+    Negedge,
+}
+
+/// One expression an event control is sensitive to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sensitivity {
+    pub edge: Option<Edge>,
+    pub expr: ExprId,
+}
+
+/// An event control, `@(...)`: the expressions it waits on, or, for `@*`
+/// and `@(*)`, every expression the statement it controls reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventControl {
+    pub items: Box<[Sensitivity]>,
+    pub implicit: bool,
+}
+
+/// A delay: one value, or the rise, fall and turn-off values (Annex A
+/// A.2.2.4 `delay3`). Each value may be a `min:typ:max`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delay {
+    pub values: Box<[ExprId]>,
+}
+
+/// The timing control of an assignment or of a statement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TimingControl {
+    Delay(Delay),
+    Event(EventControl),
+}
+
+/// One arm of a case statement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaseArm {
+    pub patterns: Box<[ExprId]>,
+    pub body: Option<StmtId>,
+}
+
+/// Which procedural continuous assignment a statement is (IEEE 1364-2005
+/// §6.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcdAssignKind {
+    Assign,
+    Deassign,
+    Force,
+    Release,
+}
+
+/// What a statement does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StmtKind {
+    /// A lone `;`.
+    Null,
+    /// `begin ... end`, named or not.
+    Block {
+        name: Option<String>,
+        stmts: Box<[StmtId]>,
+    },
+    /// `fork ... join`.
+    Parallel {
+        name: Option<String>,
+        join: Join,
+        stmts: Box<[StmtId]>,
+    },
+    If {
+        qualifier: Option<Qualifier>,
+        cond: ExprId,
+        then: StmtId,
+        otherwise: Option<StmtId>,
+    },
+    Case {
+        kind: CaseKind,
+        qualifier: Option<Qualifier>,
+        selector: ExprId,
+        arms: Box<[CaseArm]>,
+        default: Option<StmtId>,
+    },
+    For {
+        init: Option<StmtId>,
+        cond: Option<ExprId>,
+        step: Option<StmtId>,
+        body: StmtId,
+    },
+    While {
+        cond: ExprId,
+        body: StmtId,
+    },
+    Repeat {
+        count: ExprId,
+        body: StmtId,
+    },
+    Forever {
+        body: StmtId,
+    },
+    /// `#delay statement`.
+    Delay {
+        delay: Delay,
+        body: Option<StmtId>,
+    },
+    /// `@(events) statement`.
+    Event {
+        control: EventControl,
+        body: Option<StmtId>,
+    },
+    Wait {
+        cond: ExprId,
+        body: Option<StmtId>,
+    },
+    /// `disable name;`: the named block, when it is in the same process.
+    Disable {
+        name: String,
+        target: Option<StmtId>,
+    },
+    /// `-> event;`
+    Trigger {
+        event: ExprId,
+    },
+    /// `assign`, `deassign`, `force` or `release` in a process.
+    ProceduralAssign {
+        kind: ProcdAssignKind,
+        lhs: ExprId,
+        rhs: Option<ExprId>,
+    },
+    /// A blocking or a nonblocking assignment, with the intra-assignment
+    /// timing control after its operator when it has one.
+    Assign {
+        blocking: bool,
+        lhs: ExprId,
+        rhs: ExprId,
+        control: Option<TimingControl>,
+    },
+    /// A system task called as a statement.
+    Call {
+        call: ExprId,
+    },
+    /// A statement elaboration could not read. It is reported where it
+    /// stands, and a design that holds one is not run.
+    Unsupported,
+}
+
+/// One statement: what it does and where it was written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub loc: Loc,
+}
+
+impl Stmt {
+    /// The statements this one holds directly, in order.
+    pub fn children(&self) -> Vec<StmtId> {
+        match &self.kind {
+            StmtKind::Null
+            | StmtKind::Trigger { .. }
+            | StmtKind::ProceduralAssign { .. }
+            | StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::Unsupported => Vec::new(),
+            StmtKind::Block { stmts, .. } | StmtKind::Parallel { stmts, .. } => stmts.to_vec(),
+            StmtKind::If {
+                then, otherwise, ..
+            } => {
+                let mut children = vec![*then];
+                children.extend(*otherwise);
+                children
+            }
+            StmtKind::Case { arms, default, .. } => arms
+                .iter()
+                .filter_map(|arm| arm.body)
+                .chain(*default)
+                .collect(),
+            StmtKind::For {
+                init, step, body, ..
+            } => {
+                let mut children = Vec::new();
+                children.extend(*init);
+                children.push(*body);
+                children.extend(*step);
+                children
+            }
+            StmtKind::While { body, .. }
+            | StmtKind::Repeat { body, .. }
+            | StmtKind::Forever { body } => vec![*body],
+            StmtKind::Delay { body, .. } | StmtKind::Event { body, .. } => {
+                body.iter().copied().collect()
+            }
+            StmtKind::Wait { body, .. } => body.iter().copied().collect(),
+            StmtKind::Disable { .. } => Vec::new(),
+        }
+    }
+
+    /// The expressions this statement uses directly, other than those of
+    /// the statements it holds (the `init` and `step` of a `for`), in
+    /// source order.
+    pub fn exprs(&self) -> Vec<ExprId> {
+        match &self.kind {
+            StmtKind::Null
+            | StmtKind::Block { .. }
+            | StmtKind::Parallel { .. }
+            | StmtKind::Forever { .. }
+            | StmtKind::Disable { .. }
+            | StmtKind::Unsupported => Vec::new(),
+            StmtKind::If { cond, .. } => vec![*cond],
+            StmtKind::Case { selector, arms, .. } => {
+                let mut exprs = vec![*selector];
+                for arm in arms.iter() {
+                    exprs.extend_from_slice(&arm.patterns);
+                }
+                exprs
+            }
+            StmtKind::For { cond, .. } => cond.iter().copied().collect(),
+            StmtKind::While { cond, .. } => vec![*cond],
+            StmtKind::Repeat { count, .. } => vec![*count],
+            StmtKind::Delay { delay, .. } => delay.values.to_vec(),
+            StmtKind::Event { control, .. } => control.items.iter().map(|item| item.expr).collect(),
+            StmtKind::Wait { cond, .. } => vec![*cond],
+            StmtKind::Trigger { event } => vec![*event],
+            StmtKind::ProceduralAssign { lhs, rhs, .. } => {
+                let mut exprs = vec![*lhs];
+                exprs.extend(*rhs);
+                exprs
+            }
+            StmtKind::Assign {
+                lhs, rhs, control, ..
+            } => {
+                let mut exprs = vec![*lhs, *rhs];
+                if let Some(control) = control {
+                    match control {
+                        TimingControl::Delay(delay) => exprs.extend_from_slice(&delay.values),
+                        TimingControl::Event(event) => {
+                            exprs.extend(event.items.iter().map(|item| item.expr))
+                        }
+                    }
+                }
+                exprs
+            }
+            StmtKind::Call { call } => vec![*call],
+        }
+    }
+}

@@ -1,0 +1,622 @@
+//! Statements: from the syntax tree to the design's trees.
+//!
+//! A statement becomes a node over its expressions and the statements it
+//! holds. A named block opens a scope (IEEE 1364-2005 §9.8.1), so a
+//! `disable` finds it by name among the blocks that enclose it.
+
+use iapyx_syntax::ast::{self, AstNode, Stmt as Written, StmtKind as WrittenKind};
+use iapyx_syntax::SyntaxKind::*;
+use iapyx_syntax::{SyntaxElement, SyntaxNode};
+
+use super::{Ctx, Elaborator};
+use crate::design::{
+    Callee, CaseArm, CaseKind, Delay, Edge, EventControl, Expr, ExprId, ExprKind, Join, Loc,
+    ProcdAssignKind, Scope, Section, Sensitivity, Stmt, StmtId, StmtKind, TimingControl,
+};
+
+impl Elaborator<'_> {
+    /// Lowers a statement node to a statement of the design.
+    pub(crate) fn lower_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
+        let loc = self.loc(node);
+        // A null statement is a node of its own where a construct holds
+        // it directly: `if (c) ;`.
+        if node.kind() == NULL_STMT {
+            return self.builder.add_stmt(Stmt {
+                kind: StmtKind::Null,
+                loc,
+            });
+        }
+        if node.kind() != STMT {
+            self.unsupported(Section::Statements, loc, "a statement");
+            return self.unread_stmt(loc);
+        }
+        let written = ast::Stmt::from_syntax(node.clone());
+        let kind = match written.kind() {
+            WrittenKind::Seq(block) => return self.block(ctx, block.syntax(), Join::All),
+            WrittenKind::Par(block) => {
+                let join = match block.join_kind() {
+                    Some("join_any") => Join::Any,
+                    Some("join_none") => Join::None,
+                    _ => Join::All,
+                };
+                return self.block(ctx, block.syntax(), join);
+            }
+            WrittenKind::If(statement) => self.if_stmt(ctx, statement.syntax()),
+            WrittenKind::Case(statement) => self.case_stmt(ctx, statement.syntax()),
+            WrittenKind::For(statement) => self.for_stmt(ctx, statement.syntax()),
+            WrittenKind::While(statement) => StmtKind::While {
+                cond: self.condition(ctx, statement.syntax()),
+                body: self.body(ctx, statement.syntax()),
+            },
+            WrittenKind::Repeat(statement) => StmtKind::Repeat {
+                count: self.condition(ctx, statement.syntax()),
+                body: self.body(ctx, statement.syntax()),
+            },
+            WrittenKind::Forever(statement) => StmtKind::Forever {
+                body: self.body(ctx, statement.syntax()),
+            },
+            WrittenKind::Delay(control, body) => StmtKind::Delay {
+                delay: self.delay(ctx, control.syntax()),
+                body: self.optional(ctx, body.as_deref()),
+            },
+            WrittenKind::Event(control, body) => StmtKind::Event {
+                control: self.event_control(ctx, control.syntax()),
+                body: self.optional(ctx, body.as_deref()),
+            },
+            WrittenKind::Wait(statement) => StmtKind::Wait {
+                cond: self.condition(ctx, statement.syntax()),
+                body: Some(self.body(ctx, statement.syntax())),
+            },
+            WrittenKind::Disable(statement) => self.disable(statement.syntax()),
+            WrittenKind::Trigger(statement) => StmtKind::Trigger {
+                event: self.trigger(ctx, statement.syntax()),
+            },
+            WrittenKind::ProcdAssign(statement) => self.procedural_assign(ctx, statement.syntax()),
+            WrittenKind::Blocking(statement) => {
+                return self.assignment(ctx, statement.syntax(), true);
+            }
+            WrittenKind::Nonblocking(statement) => {
+                return self.assignment(ctx, statement.syntax(), false);
+            }
+            WrittenKind::Task(statement) => self.task(ctx, statement.syntax()),
+            WrittenKind::Null => StmtKind::Null,
+            WrittenKind::Macro(_) => {
+                self.unsupported(Section::Macros, loc, "a text macro left unexpanded");
+                return self.unread_stmt(loc);
+            }
+            other => {
+                let (section, what) = unread_statement(other);
+                self.unsupported(section, loc, what);
+                return self.unread_stmt(loc);
+            }
+        };
+        self.builder.add_stmt(Stmt { kind, loc })
+    }
+
+    /// A statement elaboration could not read; the caller reports it.
+    pub(crate) fn unread_stmt(&mut self, loc: Loc) -> StmtId {
+        self.builder.add_stmt(Stmt {
+            kind: StmtKind::Unsupported,
+            loc,
+        })
+    }
+
+    /// A `begin ... end` or a `fork ... join` block. A named block opens a
+    /// scope; a block that declares something is reported (IEEE 1364-2005
+    /// §9.8.1, §9.8.2).
+    fn block(&mut self, ctx: Ctx, node: &SyntaxNode, join: Join) -> StmtId {
+        let loc = self.loc(node);
+        let name = node.child_text(NAME).map(str::to_owned);
+        let mut ctx = ctx;
+        let id = self.builder.reserve_stmt();
+        if let Some(name) = &name {
+            let scope = self.builder.add_scope(Scope {
+                name: name.clone(),
+                parent: Some(ctx.scope),
+                instance: ctx.instance,
+                objects: Vec::new(),
+                loc,
+            });
+            ctx.scope = scope;
+            self.blocks.push((name.clone(), id));
+        }
+        for item in node.child_nodes(BLOCK_ITEM) {
+            let loc = self.loc(&item);
+            self.unsupported(
+                Section::LocalDeclarations,
+                loc,
+                "a declaration inside a block",
+            );
+        }
+        let mut stmts = Vec::new();
+        for statement in self.branches(node) {
+            stmts.push(self.lower_stmt(ctx, &statement));
+        }
+        if name.is_some() {
+            self.blocks.pop();
+        }
+        let kind = if node.kind() == SEQ_BLOCK {
+            StmtKind::Block {
+                name,
+                stmts: stmts.into_boxed_slice(),
+            }
+        } else {
+            StmtKind::Parallel {
+                name,
+                join,
+                stmts: stmts.into_boxed_slice(),
+            }
+        };
+        self.builder.set_stmt(id, Stmt { kind, loc });
+        id
+    }
+
+    /// An `if` statement (IEEE 1364-2005 §9.4). A `unique`, `unique0` or
+    /// `priority` before it is of IEEE 1800 (§12.4.2) and is reported.
+    fn if_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+        let statement = ast::IfStmt::from_syntax(node.clone());
+        if statement.qualifier().is_some() {
+            self.unsupported(
+                Section::SvStatements,
+                self.loc(node),
+                "a `unique`, `unique0` or `priority` qualifier",
+            );
+        }
+        let cond = self.condition(ctx, node);
+        let then = self.statement(ctx, node, 0);
+        let otherwise = self
+            .branches(node)
+            .get(1)
+            .map(|branch| self.lower_stmt(ctx, branch));
+        StmtKind::If {
+            qualifier: None,
+            cond,
+            then,
+            otherwise,
+        }
+    }
+
+    /// A `case`, `casez` or `casex` statement (IEEE 1364-2005 §9.5).
+    fn case_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+        let statement = ast::CaseStmt::from_syntax(node.clone());
+        let loc = self.loc(node);
+        let kind = match statement.keyword() {
+            Some("casez") => CaseKind::CaseZ,
+            Some("casex") => CaseKind::CaseX,
+            _ => CaseKind::Case,
+        };
+        if statement.is_inside() || statement.is_matches() || statement.qualifier().is_some() {
+            self.unsupported(
+                Section::SvStatements,
+                loc,
+                "a `case` statement of IEEE 1800",
+            );
+        }
+        let selector = self.condition(ctx, node);
+        let mut arms = Vec::new();
+        let mut default = None;
+        for arm in node
+            .children()
+            .filter(|child| matches!(child.kind(), CASE_ITEM | CASE_DEFAULT))
+        {
+            if arm.kind() == CASE_DEFAULT {
+                default = default.or_else(|| {
+                    self.branches(&arm)
+                        .first()
+                        .map(|statement| self.lower_stmt(ctx, statement))
+                });
+                continue;
+            }
+            let item = ast::CaseItem::from_syntax(arm.clone());
+            let mut patterns = Vec::new();
+            for pattern in item.patterns() {
+                patterns.push(self.lower_expr(ctx, &pattern));
+            }
+            for range in arm.child_nodes(VALUE_RANGE) {
+                let loc = self.loc(&range);
+                self.unsupported(Section::SvExpressions, loc, "a value range pattern");
+                patterns.push(self.unread_expr(loc));
+            }
+            if let Some(guard) = arm.child_node(PATTERN_GUARD) {
+                self.unsupported(Section::SvExpressions, self.loc(&guard), "a pattern guard");
+            }
+            let body = self
+                .branches(&arm)
+                .first()
+                .map(|statement| self.lower_stmt(ctx, statement));
+            arms.push(CaseArm {
+                patterns: patterns.into_boxed_slice(),
+                body,
+            });
+        }
+        StmtKind::Case {
+            kind,
+            qualifier: None,
+            selector,
+            arms: arms.into_boxed_slice(),
+            default,
+        }
+    }
+
+    /// A `for` statement: the assignments of its header, its condition and
+    /// its body (IEEE 1364-2005 §9.6). A declaration or an increment in
+    /// the header is of IEEE 1800 and is reported.
+    fn for_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+        let statement = ast::ForStmt::from_syntax(node.clone());
+        let (mut init, mut cond, mut step) = (None, None, None);
+        if let Some(spec) = statement.spec() {
+            let mut clause = 0;
+            for child in spec.children_with_tokens() {
+                match child {
+                    SyntaxElement::Token(token) if token.kind() == SEMI => clause += 1,
+                    SyntaxElement::Node(child) => {
+                        if clause == 1 && cond.is_none() && super::expr::is_expression(&child) {
+                            cond = Some(self.lower_expr(ctx, &child));
+                        } else if child.kind() == BLOCKING_ASSIGN && clause == 0 && init.is_none() {
+                            init = Some(self.assignment(ctx, &child, true));
+                        } else if child.kind() == BLOCKING_ASSIGN && clause == 2 && step.is_none() {
+                            step = Some(self.assignment(ctx, &child, true));
+                        } else {
+                            let section = if clause == 0 {
+                                Section::LocalDeclarations
+                            } else {
+                                Section::SvAssignments
+                            };
+                            self.unsupported(
+                                section,
+                                self.loc(&child),
+                                "a clause of the `for` header",
+                            );
+                        }
+                    }
+                    SyntaxElement::Token(_) => {}
+                }
+            }
+        }
+        let body = self.body(ctx, node);
+        StmtKind::For {
+            init,
+            cond,
+            step,
+            body,
+        }
+    }
+
+    /// A `disable` statement: the named block it disables, when that block
+    /// encloses the statement (IEEE 1364-2005 clause 11).
+    fn disable(&mut self, node: &SyntaxNode) -> StmtKind {
+        let statement = ast::DisableStmt::from_syntax(node.clone());
+        let loc = self.loc(node);
+        if node
+            .descendant_tokens()
+            .any(|token| token.kind() == KW_fork)
+        {
+            self.unsupported(Section::SvStatements, loc, "`disable fork`");
+            return StmtKind::Unsupported;
+        }
+        let Some(target) = statement.target() else {
+            return StmtKind::Unsupported;
+        };
+        let segments: Vec<String> = target.segments().collect();
+        if segments.len() != 1 {
+            self.unsupported(Section::Names, loc, "a hierarchical reference in a disable");
+            return StmtKind::Unsupported;
+        }
+        let name = segments[0].clone();
+        let found = self
+            .blocks
+            .iter()
+            .rev()
+            .find(|(block, _)| *block == name)
+            .map(|(_, id)| *id);
+        let target = match found {
+            Some(target) => Some(target),
+            None => {
+                self.unsupported(
+                    Section::Names,
+                    loc,
+                    "a disable of a block or a task that does not enclose it",
+                );
+                None
+            }
+        };
+        StmtKind::Disable { name, target }
+    }
+
+    /// An event trigger, `-> event` (IEEE 1364-2005 §9.7.2).
+    fn trigger(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        let statement = ast::EventTrigger::from_syntax(node.clone());
+        if statement.is_nonblocking() {
+            self.unsupported(
+                Section::SvStatements,
+                self.loc(node),
+                "a nonblocking event trigger",
+            );
+        }
+        match statement.event() {
+            Some(event) => self.lower_expr(ctx, event.syntax()),
+            None => self.unread_expr(self.loc(node)),
+        }
+    }
+
+    /// `assign`, `deassign`, `force` or `release` in a process (IEEE
+    /// 1364-2005 §6.3).
+    fn procedural_assign(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+        let statement = ast::ProcdAssign::from_syntax(node.clone());
+        let kind = match statement.keyword() {
+            Some("deassign") => ProcdAssignKind::Deassign,
+            Some("force") => ProcdAssignKind::Force,
+            Some("release") => ProcdAssignKind::Release,
+            _ => ProcdAssignKind::Assign,
+        };
+        let lhs = self.lvalue_of(ctx, node);
+        let rhs = statement.value().map(|value| self.lower_expr(ctx, &value));
+        StmtKind::ProceduralAssign { kind, lhs, rhs }
+    }
+
+    /// A blocking or a nonblocking assignment, with the timing control
+    /// after its operator when it has one (IEEE 1364-2005 §6.2).
+    fn assignment(&mut self, ctx: Ctx, node: &SyntaxNode, blocking: bool) -> StmtId {
+        let loc = self.loc(node);
+        let expected = if blocking { EQ } else { LE };
+        let mut after_lvalue = false;
+        let operator = node
+            .children_with_tokens()
+            .find_map(|element| match element {
+                SyntaxElement::Node(node) => {
+                    after_lvalue |= node.kind() == LVALUE;
+                    None
+                }
+                SyntaxElement::Token(token) => {
+                    (after_lvalue && !token.is_trivia()).then(|| token.kind())
+                }
+            });
+        if operator != Some(expected) {
+            self.unsupported(Section::SvAssignments, loc, "an operator assignment");
+            return self.unread_stmt(loc);
+        }
+        let value = if blocking {
+            ast::BlockingAssign::from_syntax(node.clone()).value()
+        } else {
+            ast::NonblockingAssign::from_syntax(node.clone()).value()
+        };
+        let lhs = self.lvalue_of(ctx, node);
+        let rhs = match value {
+            Some(value) => self.lower_expr(ctx, &value),
+            None => {
+                self.unsupported(Section::Statements, loc, "an assignment without a value");
+                self.unread_expr(loc)
+            }
+        };
+        let control = self.timing_control(ctx, node);
+        let kind = StmtKind::Assign {
+            blocking,
+            lhs,
+            rhs,
+            control,
+        };
+        self.builder.add_stmt(Stmt { kind, loc })
+    }
+
+    /// A task call as a statement: a system task by name; a task of the
+    /// design is reported until tasks are elaborated.
+    fn task(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
+        let loc = self.loc(node);
+        let statement = ast::TaskEnable::from_syntax(node.clone());
+        let Some(call) = statement.call() else {
+            return match node.descendant_text(PATH_NAME) {
+                Some(name) if name.starts_with('$') => StmtKind::Call {
+                    call: self.builder.add_expr(Expr {
+                        kind: ExprKind::Call {
+                            callee: Callee::System(name.trim_start_matches('$').to_owned()),
+                            args: Box::from([]),
+                        },
+                        loc,
+                    }),
+                },
+                _ => {
+                    self.unsupported(Section::TasksFunctions, loc, "a call of a task");
+                    StmtKind::Unsupported
+                }
+            };
+        };
+        if call.callee().is_some_and(|path| path.is_system()) {
+            return StmtKind::Call {
+                call: self.lower_expr(ctx, call.syntax()),
+            };
+        }
+        let name = call
+            .callee()
+            .and_then(|path| path.name().map(str::to_owned))
+            .unwrap_or_default();
+        self.unsupported(
+            Section::TasksFunctions,
+            loc,
+            &format!("a call of a task `{name}`"),
+        );
+        StmtKind::Unsupported
+    }
+
+    // ---- parts of statements --------------------------------------------
+
+    /// The single expression a statement is about: its condition, its
+    /// count or its selector.
+    fn condition(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        match ast::exprs(node).next() {
+            Some(condition) => self.lower_expr(ctx, &condition),
+            None => self.unread_expr(self.loc(node)),
+        }
+    }
+
+    /// The statements a construct holds directly: its statements, and a
+    /// null statement where it holds one.
+    fn branches(&self, node: &SyntaxNode) -> Vec<SyntaxNode> {
+        node.children()
+            .filter(|child| matches!(child.kind(), STMT | NULL_STMT))
+            .collect()
+    }
+
+    /// The statement a construct holds.
+    fn body(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
+        self.statement(ctx, node, 0)
+    }
+
+    /// The `index`th statement a construct holds, or an unread statement
+    /// when it holds none.
+    fn statement(&mut self, ctx: Ctx, node: &SyntaxNode, index: usize) -> StmtId {
+        match self.branches(node).into_iter().nth(index) {
+            Some(statement) => self.lower_stmt(ctx, &statement),
+            None => {
+                let loc = self.loc(node);
+                self.unsupported(Section::Statements, loc, "a statement without a body");
+                self.unread_stmt(loc)
+            }
+        }
+    }
+
+    /// The statement after a timing control, when there is one.
+    fn optional(&mut self, ctx: Ctx, statement: Option<&Written>) -> Option<StmtId> {
+        statement.map(|statement| self.lower_stmt(ctx, statement.syntax()))
+    }
+
+    /// The left side of an assignment.
+    fn lvalue_of(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        match node
+            .child_node(LVALUE)
+            .and_then(|lvalue| lvalue.children().next())
+        {
+            Some(target) => self.lvalue(ctx, &target, false),
+            None => self.unread_expr(self.loc(node)),
+        }
+    }
+
+    /// The delay or event control inside an assignment, after its
+    /// operator.
+    fn timing_control(&mut self, ctx: Ctx, node: &SyntaxNode) -> Option<TimingControl> {
+        let control = node
+            .children()
+            .find(|child| matches!(child.kind(), DELAY_CONTROL | EVENT_CONTROL | CYCLE_DELAY))?;
+        match control.kind() {
+            DELAY_CONTROL => Some(TimingControl::Delay(self.delay(ctx, &control))),
+            EVENT_CONTROL => Some(TimingControl::Event(self.event_control(ctx, &control))),
+            _ => {
+                self.unsupported(
+                    Section::SvStatements,
+                    self.loc(&control),
+                    "a cycle delay in an assignment",
+                );
+                None
+            }
+        }
+    }
+
+    /// A delay: one value, or the rise, fall and turn-off values, each
+    /// possibly a `min:typ:max` (Annex A A.2.2.4).
+    pub(crate) fn delay(&mut self, ctx: Ctx, node: &SyntaxNode) -> Delay {
+        let values: Vec<ExprId> = node
+            .children()
+            .filter(|child| matches!(child.kind(), EXPR | MIN_TYP_MAX))
+            .map(|value| self.lower_expr(ctx, &value))
+            .collect();
+        if values.is_empty() || values.len() > 3 {
+            self.unsupported(Section::ContinuousAssign, self.loc(node), "a delay");
+        }
+        Delay {
+            values: values.into_boxed_slice(),
+        }
+    }
+
+    /// An event control: what it is sensitive to, or `@*`, which is
+    /// sensitive to everything the statement reads (IEEE 1364-2005 §9.7).
+    pub(crate) fn event_control(&mut self, ctx: Ctx, node: &SyntaxNode) -> EventControl {
+        let implicit = node
+            .descendant_tokens()
+            .any(|token| token.kind() == STAR && !token.is_trivia());
+        if implicit {
+            return EventControl {
+                items: Box::from([]),
+                implicit: true,
+            };
+        }
+        let mut items = Vec::new();
+        if let Some(event) = node.child_node(EVENT_EXPR).and_then(ast::EventExpr::cast) {
+            if event
+                .syntax()
+                .descendant_tokens()
+                .any(|token| matches!(token.kind(), KW_iff | KW_edge))
+            {
+                self.unsupported(
+                    Section::SvStatements,
+                    self.loc(event.syntax()),
+                    "an `iff` qualifier or an `edge` keyword",
+                );
+                return EventControl {
+                    items: items.into_boxed_slice(),
+                    implicit: false,
+                };
+            }
+            let expressions: Vec<SyntaxNode> = event.expressions().collect();
+            let edges: Vec<Option<&str>> = event.edges().collect();
+            for (expression, edge) in expressions.iter().zip(edges) {
+                let edge = match edge {
+                    Some("posedge") => Some(Edge::Posedge),
+                    Some("negedge") => Some(Edge::Negedge),
+                    _ => None,
+                };
+                items.push(Sensitivity {
+                    edge,
+                    expr: self.lower_expr(ctx, expression),
+                });
+            }
+        }
+        EventControl {
+            items: items.into_boxed_slice(),
+            implicit: false,
+        }
+    }
+
+    /// A delay or event control and the statement after it, as one
+    /// statement: the body of an `always` that opens with a control.
+    pub(crate) fn control_statement(
+        &mut self,
+        ctx: Ctx,
+        control: &SyntaxNode,
+        body: Option<StmtId>,
+    ) -> StmtId {
+        let loc = self.loc(control);
+        let kind = match control.kind() {
+            DELAY_CONTROL => StmtKind::Delay {
+                delay: self.delay(ctx, control),
+                body,
+            },
+            EVENT_CONTROL => StmtKind::Event {
+                control: self.event_control(ctx, control),
+                body,
+            },
+            _ => return self.unread_stmt(loc),
+        };
+        self.builder.add_stmt(Stmt { kind, loc })
+    }
+}
+
+/// The section an unread statement belongs to, and how to name it.
+fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
+    match kind {
+        WrittenKind::DoWhile(_) => (Section::SvStatements, "a `do` statement"),
+        WrittenKind::Foreach(_) => (Section::SvStatements, "a `foreach` statement"),
+        WrittenKind::Break => (Section::SvStatements, "a `break` statement"),
+        WrittenKind::Continue => (Section::SvStatements, "a `continue` statement"),
+        WrittenKind::Return(_) => (Section::SvStatements, "a `return` statement"),
+        WrittenKind::WaitOrder(_) => (Section::SvStatements, "a `wait_order` statement"),
+        WrittenKind::ClockingBlock(_) => (Section::SvStatements, "a clocking block statement"),
+        WrittenKind::Cycle(..) => (Section::SvStatements, "a cycle delay"),
+        WrittenKind::Expr(_) => (Section::SvStatements, "an expression statement"),
+        WrittenKind::IncDec(_) => (Section::SvAssignments, "an increment or a decrement"),
+        WrittenKind::Assertion(_) | WrittenKind::Immediate(_) => {
+            (Section::Assertions, "an assertion")
+        }
+        WrittenKind::Randcase(_) => (Section::SvStatements, "a `randcase` statement"),
+        WrittenKind::Randsequence(_) => (Section::SvStatements, "a `randsequence` statement"),
+        _ => (Section::SvStatements, "a statement of IEEE 1800"),
+    }
+}

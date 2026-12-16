@@ -1,0 +1,267 @@
+//! The expressions of an elaborated design: trees of operators, literals
+//! and references to objects, by index into the design.
+
+use iapyx_value::Vec4;
+
+use super::source::Loc;
+use super::types::TimeUnit;
+use crate::design::{ExprId, ObjectId};
+
+/// A unary operator (IEEE 1364-2005 §5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnaryOp {
+    Plus,
+    Minus,
+    LogicalNot,
+    BitNot,
+    ReduceAnd,
+    ReduceNand,
+    ReduceOr,
+    ReduceNor,
+    ReduceXor,
+    ReduceXnor,
+}
+
+impl UnaryOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            UnaryOp::Plus => "+",
+            UnaryOp::Minus => "-",
+            UnaryOp::LogicalNot => "!",
+            UnaryOp::BitNot => "~",
+            UnaryOp::ReduceAnd => "&",
+            UnaryOp::ReduceNand => "~&",
+            UnaryOp::ReduceOr => "|",
+            UnaryOp::ReduceNor => "~|",
+            UnaryOp::ReduceXor => "^",
+            UnaryOp::ReduceXnor => "~^",
+        }
+    }
+}
+
+/// A binary operator: those of IEEE 1364-2005 §5.1, with the logical
+/// implication, the equivalence and the wildcard equality of IEEE 1800
+/// (§11.4.6, §11.4.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Pow,
+    LogicalAnd,
+    LogicalOr,
+    Less,
+    LessEq,
+    Greater,
+    GreaterEq,
+    Eq,
+    Ne,
+    CaseEq,
+    CaseNe,
+    WildcardEq,
+    WildcardNe,
+    BitAnd,
+    BitOr,
+    BitXor,
+    BitXnor,
+    ShiftLeft,
+    ShiftRight,
+    ArithShiftLeft,
+    ArithShiftRight,
+    Implies,
+    Equiv,
+}
+
+impl BinaryOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinaryOp::Add => "+",
+            BinaryOp::Sub => "-",
+            BinaryOp::Mul => "*",
+            BinaryOp::Div => "/",
+            BinaryOp::Rem => "%",
+            BinaryOp::Pow => "**",
+            BinaryOp::LogicalAnd => "&&",
+            BinaryOp::LogicalOr => "||",
+            BinaryOp::Less => "<",
+            BinaryOp::LessEq => "<=",
+            BinaryOp::Greater => ">",
+            BinaryOp::GreaterEq => ">=",
+            BinaryOp::Eq => "==",
+            BinaryOp::Ne => "!=",
+            BinaryOp::CaseEq => "===",
+            BinaryOp::CaseNe => "!==",
+            BinaryOp::WildcardEq => "==?",
+            BinaryOp::WildcardNe => "!=?",
+            BinaryOp::BitAnd => "&",
+            BinaryOp::BitOr => "|",
+            BinaryOp::BitXor => "^",
+            BinaryOp::BitXnor => "^~",
+            BinaryOp::ShiftLeft => "<<",
+            BinaryOp::ShiftRight => ">>",
+            BinaryOp::ArithShiftLeft => "<<<",
+            BinaryOp::ArithShiftRight => ">>>",
+            BinaryOp::Implies => "->",
+            BinaryOp::Equiv => "<->",
+        }
+    }
+}
+
+/// A literal's value, as the standard fixes it from what is written.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Const {
+    /// An integer literal: its bits, and whether it is signed (IEEE
+    /// 1364-2005 §2.5). The vector's width is the literal's size, 32 for
+    /// an unsized one.
+    Int { value: Vec4, signed: bool },
+    /// A real literal's value.
+    Real(f64),
+    /// A string literal's characters, its escape sequences decoded (IEEE
+    /// 1364-2005 §2.6.1).
+    Str(Vec<u8>),
+    /// A time literal, `1ns`, as written (IEEE 1800 §5.8).
+    Time { value: f64, unit: TimeUnit },
+}
+
+impl Const {
+    /// An integer of `width` bits from a value that fits in 64 bits.
+    pub fn int(value: u64, width: u32, signed: bool) -> Const {
+        Const::Int {
+            value: Vec4::from_u64(width, value),
+            signed,
+        }
+    }
+
+    /// An integer's bits, or `None` for any other constant.
+    pub fn bits(&self) -> Option<&Vec4> {
+        match self {
+            Const::Int { value, .. } => Some(value),
+            Const::Real(_) | Const::Str(_) | Const::Time { .. } => None,
+        }
+    }
+
+    /// What kind of constant it is, for a diagnostic.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Const::Int { .. } => "an integer",
+            Const::Real(_) => "a real",
+            Const::Str(_) => "a string",
+            Const::Time { .. } => "a time",
+        }
+    }
+}
+
+/// What a select after a name selects (IEEE 1364-2005 §5.2.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Select {
+    /// `a[i]`: one bit.
+    Bit(ExprId),
+    /// `a[m:l]`: a constant part select.
+    Part { left: ExprId, right: ExprId },
+    /// `a[i+:w]`: `w` bits counting up from `i`.
+    Up { base: ExprId, width: ExprId },
+    /// `a[i-:w]`: `w` bits counting down from `i`.
+    Down { base: ExprId, width: ExprId },
+}
+
+/// What a call names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Callee {
+    /// A system task or function, by the name after the `$`.
+    System(String),
+    /// A function of the design, by name. Elaboration does not resolve
+    /// it until tasks and functions are elaborated; it is reported.
+    Function(String),
+}
+
+/// What an expression does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExprKind {
+    Const(Const),
+    /// A name that resolves to an object of the design.
+    Ref(ObjectId),
+    Unary {
+        op: UnaryOp,
+        operand: ExprId,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    },
+    /// `cond ? then : otherwise`.
+    Conditional {
+        cond: ExprId,
+        then: ExprId,
+        otherwise: ExprId,
+    },
+    /// `{a, b, ...}`.
+    Concat(Box<[ExprId]>),
+    /// `{n{a, b, ...}}`.
+    Replicate {
+        count: ExprId,
+        parts: Box<[ExprId]>,
+    },
+    /// A select of a name: the reference, and what follows it.
+    Select {
+        base: ExprId,
+        select: Select,
+    },
+    Call {
+        callee: Callee,
+        args: Box<[ExprId]>,
+    },
+    /// `min:typ:max`.
+    MinTypMax {
+        min: ExprId,
+        typ: ExprId,
+        max: ExprId,
+    },
+    /// An expression elaboration could not read. It is reported where it
+    /// stands, and a design that holds one is not run.
+    Unsupported,
+}
+
+/// One expression: what it does and where it was written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub loc: Loc,
+}
+
+impl Expr {
+    /// Every expression this one takes as an operand, in order.
+    pub fn operands(&self) -> Vec<ExprId> {
+        match &self.kind {
+            ExprKind::Const(_) | ExprKind::Ref(_) | ExprKind::Unsupported => Vec::new(),
+            ExprKind::Unary { operand, .. } => vec![*operand],
+            ExprKind::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
+            ExprKind::Conditional {
+                cond,
+                then,
+                otherwise,
+            } => vec![*cond, *then, *otherwise],
+            ExprKind::Concat(parts) => parts.to_vec(),
+            ExprKind::Replicate { count, parts } => {
+                let mut operands = vec![*count];
+                operands.extend_from_slice(parts);
+                operands
+            }
+            ExprKind::Select { base, select } => {
+                let mut operands = vec![*base];
+                operands.extend(match select {
+                    Select::Bit(index) => vec![*index],
+                    Select::Part { left, right } => vec![*left, *right],
+                    Select::Up { base, width } | Select::Down { base, width } => {
+                        vec![*base, *width]
+                    }
+                });
+                operands
+            }
+            ExprKind::Call { args, .. } => args.to_vec(),
+            ExprKind::MinTypMax { min, typ, max } => vec![*min, *typ, *max],
+        }
+    }
+}

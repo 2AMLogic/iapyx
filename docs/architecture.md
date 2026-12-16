@@ -1,9 +1,10 @@
 # Architecture
 
 **Status: nothing simulates yet.** The workspace holds the kernel's value
-layer, the preprocessor and the lexer and parser for Verilog-2005 and
-SystemVerilog, and the `iapyx` crate holds a
-placeholder. This document is the map the engine is
+layer, the preprocessor, the lexer and parser for Verilog-2005 and
+SystemVerilog, and the elaborated design representation with the
+elaborator that reads the structural core of the language into it. This
+document is the map the engine is
 built into: the crates, the path data takes from source text to results, and
 the rules that keep the map true to the repository as code lands.
 
@@ -20,7 +21,7 @@ workspace member as `Cargo.toml` names it.
 
 | Crate | Stage | Status | What it does |
 |---|---|---|---|
-| `iapyx` | driver | built | The published crate. Today it holds a placeholder and no functionality. A stage that has no crate of its own yet starts here. |
+| `iapyx` | elaboration, driver | built | The elaborated design representation, `design`, and the elaborator that builds it from the syntax tree, `elab` ([elaborated-design.md](elaborated-design.md)). A stage that has no crate of its own yet starts here. |
 | `tools/preproc-fuzz` | tool | built | The fuzz target of `iapyx-preproc`: random directive soup preprocessed for a bounded time in CI, with the source map checked on every input. It takes no part in a run. |
 | `tools/result-compare` | tool | built | Compares two simulation runs: value change dumps signal by signal at each time with four-state values, `$display` output as text under a normalisation list, and exit status and `$finish` time ([README](../tools/result-compare/README.md), [rules](comparison.md)). It takes no part in a run. |
 | `tools/timing-census` | tool | built | Counts the gate-level timing and SDF constructs in pinned cell libraries; the census behind [`gate-level.md`](gate-level.md). It takes no part in a run. |
@@ -55,7 +56,7 @@ stage's input.
 |---|---|---|---|---|
 | Preprocessing | Source text | Directives resolved: macros expanded, files included, conditionals decided. Every position still maps to its original file, line and column. | `iapyx-preproc` | built |
 | Parsing | Preprocessed text | A lossless syntax tree that keeps every token, and a typed view over it. | `iapyx-syntax` | built |
-| Elaboration | A syntax tree | The design as a hierarchy of instances, nets and processes, with parameters and generate constructs resolved. | `iapyx` | planned |
+| Elaboration | A syntax tree | The design as a hierarchy of instances, nets and processes, with parameters and generate constructs resolved. The sections that elaborate today are in [elaboration-coverage.md](elaboration-coverage.md); the others are reported where they stand. | `iapyx` | built |
 | Annotation | An elaborated gate-level design and an SDF file | The same design with delays attached. | `iapyx` | planned |
 | Compilation | An elaborated design, annotated where it has an SDF file | The kernel's intermediate representation. | `iapyx` | planned |
 | Simulation | The intermediate representation and the run options | Value changes over simulated time, under the standard's scheduling semantics, until the design finishes. | `iapyx`, `iapyx-value` | planned |
@@ -84,7 +85,8 @@ piece of behaviour implements is cited where it is implemented. By stage:
   [grammar-coverage.md](grammar-coverage.md) lists as read, and cites
   them in the code.
 - Elaboration and compilation: hierarchy, parameters and generate
-  constructs, assignments, gate and switch types, specify blocks.
+  constructs, assignments, gate and switch types, specify blocks
+  ([elaborated-design.md](elaborated-design.md)).
 - Annotation: IEEE 1497, Standard Delay Format.
 - Simulation: the scheduling semantics (IEEE 1800, clause 4), four-state
   logic and strengths.
@@ -111,5 +113,6 @@ piece of behaviour implements is cited where it is implemented. By stage:
 - A stage is marked *built* in the pull request that lands its code, and
   its crate is marked *built* in the same change.
 - A part of the engine gets a design note of its own under `docs/` when it
-  is designed: the kernel, the VPI surface, gate-level timing, batching.
-  The note holds the detail; this document stays the map and links it.
+  is designed: the kernel, the VPI surface, gate-level timing, batching,
+  the elaborated design. The note holds the detail; this document stays
+  the map and links it.
