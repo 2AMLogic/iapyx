@@ -592,7 +592,10 @@ fn allowed_licences(deny: &str) -> Result<Vec<String>, String> {
         .enumerate()
         .map(|(index, value)| {
             value.as_str().map(String::from).ok_or_else(|| {
-                format!("{DENY}: licenses.allow entry {} must be a string", index + 1)
+                format!(
+                    "{DENY}: licenses.allow entry {} must be a string",
+                    index + 1
+                )
             })
         })
         .collect()
