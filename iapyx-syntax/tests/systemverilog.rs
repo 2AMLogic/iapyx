@@ -1194,6 +1194,15 @@ fn ref_port_direction_in_module_headers_bodies_and_modports() {
         assert_eq!(port.direction(), Some("ref"));
         assert_eq!(port.names()[0].name(), Some("p"));
     }
+    let parsed = ok("module m(a, b); input wire a; ref logic b; endmodule");
+    let body = items(&parsed);
+    let [Item::Port(input), Item::Port(reference)] = body.as_slice() else {
+        panic!("expected two body port declarations");
+    };
+    assert_eq!(input.direction(), Some("input"));
+    assert_eq!(reference.direction(), Some("ref"));
+    assert_eq!(reference.names()[0].name(), Some("b"));
+
     let parsed = ok("interface bus; logic p; modport sink(ref p); endinterface");
     let port = ast::ModportPort::cast(node(&parsed, MODPORT_PORT)).unwrap();
     assert_eq!(port.direction(), Some("ref"));
@@ -1950,6 +1959,101 @@ fn a_list_element_that_reads_nothing_is_reported_once_with_or_without_white_spac
                 "the tree does not round-trip"
             );
         }
+    }
+}
+
+#[test]
+fn a_token_no_item_reads_is_reported_once_after_a_good_item_of_every_body_of_ieee_1800() {
+    // Each pair differs only in the white space before the offending
+    // token, which the recovery's error node emits before it skips.
+    let cases: [(&str, &str, SyntaxKind, SyntaxKind); 3] = [
+        (
+            "module m;\n  logic a;\n  +\nendmodule\n",
+            "module m;\n  logic a;+\nendmodule\n",
+            MODULE_DECL,
+            KW_endmodule,
+        ),
+        (
+            "interface i;\n  logic a;\n  +\nendinterface\n",
+            "interface i;\n  logic a;+\nendinterface\n",
+            INTERFACE_DECL,
+            KW_endinterface,
+        ),
+        (
+            "package p;\n  int a;\n  +\nendpackage\n",
+            "package p;\n  int a;+\nendpackage\n",
+            PACKAGE_DECL,
+            KW_endpackage,
+        ),
+    ];
+    for (spaced, tight, body, closer) in cases {
+        for source in [spaced, tight] {
+            let parsed = parse_systemverilog(source);
+            let rendered = parsed.render("test.sv");
+            let (line, column) = position(source, "+");
+            assert_eq!(
+                rendered,
+                format!("test.sv:{line}:{column}: error: expected a module item, found `+`\n"),
+                "{source}"
+            );
+            assert_eq!(
+                parsed.syntax().text(),
+                source,
+                "the tree does not round-trip"
+            );
+            // The item before the token and the closer after it are whole,
+            // and the token is kept in an error node between them.
+            let body = node(&parsed, body);
+            let items: Vec<_> = body.child_nodes(MODULE_ITEM).map(Item::from_node).collect();
+            assert_eq!(
+                items.iter().map(Item::kind).collect::<Vec<_>>(),
+                [VAR_DECL],
+                "{source}"
+            );
+            let error = body.child_node(ERROR).unwrap();
+            assert_eq!(error.text(), "+", "{source}");
+            assert!(
+                body.children_with_tokens()
+                    .any(|element| element.kind() == closer),
+                "{source}"
+            );
+        }
+    }
+    // An item of the compilation-unit scope (§3.8.1) is read the same
+    // way, and the item after the token is a separate item still.
+    for source in ["int a;\n  +\nint b;\n", "int a;+\nint b;\n"] {
+        let parsed = parse_systemverilog(source);
+        let (line, column) = position(source, "+");
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!("test.sv:{line}:{column}: error: expected a module item, found `+`\n"),
+            "{source}"
+        );
+        assert_eq!(
+            parsed.syntax().text(),
+            source,
+            "the tree does not round-trip"
+        );
+        let items: Vec<Item> = parsed
+            .syntax()
+            .child_nodes(MODULE_ITEM)
+            .map(Item::from_node)
+            .collect();
+        assert_eq!(
+            items.iter().map(Item::kind).collect::<Vec<_>>(),
+            [VAR_DECL, VAR_DECL],
+            "{source}"
+        );
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.syntax().text())
+                .collect::<Vec<_>>(),
+            ["int a;", "int b;"],
+            "{source}"
+        );
+        let error = parsed.syntax().child_node(ERROR).unwrap();
+        assert_eq!(error.text(), "+", "{source}");
     }
 }
 
@@ -4338,6 +4442,37 @@ fn a_cross_bin_filter_follows_the_intersect_range_list() {
         parsed.diagnostics()[0].message,
         "expected `;`, found `intersect`"
     );
+}
+
+#[test]
+fn a_coverpoint_bin_reads_its_size_filter_guard_and_transition_list() {
+    for bin in [
+        "bins mid[4] = {[4:7]};",
+        "bins mid[n + 1] = {[4:7]};",
+        "bins all[] = {[0:7]};",
+        "bins filt[] = {[0:9]} with (item % 3 == 0);",
+        "bins iffd = {11} iff (a);",
+        "bins filt = {[0:9]} with (item % 3 == 0) iff (a);",
+        "bins tl[] = (1 => 2), (3 => 4);",
+        "bins tl = (1 => 2), (3 => 4 [*2]) iff (a);",
+        "bins trr = (1 => 2 [*3] => 4);",
+        "bins hi = cp with (item > 3) iff (a);",
+        "bins other = default iff (a);",
+        "ignore_bins ig[2] = {1, 2};",
+    ] {
+        let source = format!(
+            "module m(input int a, n); covergroup cg; cp: coverpoint a {{ {bin} }} endgroup \
+             int after; endmodule"
+        );
+        let parsed = ok(&source);
+        assert_eq!(node(&parsed, BINS_DECL).text(), bin, "{bin}");
+    }
+    // The old reading, a second bracket group after `[]`, is not a bin.
+    let source = "module m(input int a); covergroup cg; cp: coverpoint a { bins b[] [4] = {1}; } \
+                  endgroup endmodule";
+    let parsed = parse_systemverilog(source);
+    assert_eq!(parsed.syntax().text(), source);
+    assert!(!parsed.diagnostics().is_empty());
 }
 
 #[test]

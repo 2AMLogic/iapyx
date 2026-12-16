@@ -1801,21 +1801,24 @@ impl<'s> Parser<'s> {
         self.expect(RBRACE);
     }
 
-    /// A `bins_selection_or_option_declaration` (§A.1.5, §19.5.1):
-    /// `[wildcard] bins name [ [ [index] ] ] = selection ;`, the keyword
-    /// being `bins`, `ignore_bins` or `illegal_bins`.
+    /// A `bins_or_options` declaration (§A.1.5, §19.5.1):
+    /// `[wildcard] bins name [ [ [size] ] ] = selection [iff (expr)] ;`, the
+    /// keyword being `bins`, `ignore_bins` or `illegal_bins`. The selection
+    /// is `default [sequence]`, a `{ range list }` with an optional
+    /// `with ( expr )` filter, a `trans_list`, or a set expression.
     fn bins_decl(&mut self) {
         let mark = self.start(BINS_DECL);
         self.eat(KW_wildcard);
         self.bump(); // bins, ignore_bins or illegal_bins
         self.name();
-        // `bins b[] = ...`: an array of bins, with an optional size.
-        if self.at(LBRACKET) && self.nth(1) == RBRACKET {
+        // `bins b[] = ...` and `bins b[4] = ...`: an array of bins, whose
+        // size is optional.
+        if self.at(LBRACKET) {
             self.bump();
-            self.bump();
-            if self.at(LBRACKET) {
-                self.select();
+            if !self.at(RBRACKET) {
+                self.expr();
             }
+            self.expect(RBRACKET);
         }
         self.expect(EQ);
         if self.at(KW_default) {
@@ -1824,11 +1827,26 @@ impl<'s> Parser<'s> {
         } else if self.at(LBRACE) {
             // `{ [1:3], 5 }`: a list of ranges and values.
             self.range_list();
+            if self.at(KW_with) && self.nth(1) == LPAREN {
+                self.bump();
+                self.paren_expr();
+            }
         } else if self.at_transition() {
-            // `(0 => 255)`: a transition, in parentheses.
-            self.transition_set();
+            // `(0 => 255), (1 => 2)`: a list of transitions, each in
+            // parentheses.
+            loop {
+                self.transition_set();
+                if self.at(COMMA) && self.nth(1) == LPAREN {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
         } else {
             self.select_expression();
+        }
+        if self.eat(KW_iff) {
+            self.paren_expr();
         }
         self.expect(SEMI);
         self.complete(mark);
