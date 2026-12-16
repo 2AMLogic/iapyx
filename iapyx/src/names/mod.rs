@@ -28,6 +28,7 @@
 //! ```
 
 mod build;
+mod instances;
 mod path;
 mod resolve;
 mod symbol;
@@ -110,8 +111,8 @@ pub enum Target {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Site {
     /// The instance the upward search started from: an instance of the
-    /// element the name is written in, or `$root` when that element is never
-    /// instantiated.
+    /// element the name is written in, or `$root` for a non-instance context
+    /// such as a package.
     pub instance: InstanceId,
     /// What the name resolved to in that instance; `None` when it did not
     /// resolve there, in which case a diagnostic names the instance.
@@ -130,13 +131,13 @@ pub struct Reference {
     /// The file the name is in.
     pub file: FileId,
     /// What it resolved to; `None` when it did not resolve, in which case a
-    /// diagnostic says why. For a name searched upward through instances it
-    /// is what the name resolved to in the first of them.
+    /// diagnostic says why when the reference is active. For an upward search
+    /// this is the first site’s target, or `None` when there are no sites.
     pub target: Option<Target>,
     /// The instance a hierarchical name descended through, when it did.
     pub instance: Option<InstanceId>,
     /// An upward search of the first name, through every instance of the
-    /// element the name is written in (IEEE 1800 §23.8): what the name
+    /// element where the reference exists (IEEE 1800 §23.8): what the name
     /// resolved to in each, in the order of the instance tree. `target` and
     /// `instance` are those of the first. Empty for every other name.
     pub sites: Vec<Site>,

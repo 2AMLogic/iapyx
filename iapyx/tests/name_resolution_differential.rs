@@ -77,6 +77,14 @@ const ACCEPTED: &[(&str, &str)] = &[
         ),
     ),
     (
+        "only_instantiation_in_an_inactive_block",
+        concat!(
+            "module leaf; wire q; endmodule\n",
+            "module child; wire z = l.q; endmodule\n",
+            "module top; if (0) begin : gone leaf l(); child c(); end endmodule\n",
+        ),
+    ),
+    (
         "instance_array",
         concat!(
             "module leaf; wire q; endmodule\n",
@@ -105,6 +113,18 @@ const ACCEPTED: &[(&str, &str)] = &[
 
 /// Programs both references refuse, and what name resolution says of each.
 const REJECTED: &[(&str, &str, &[&str])] = &[
+    (
+        "case_equality_selects_the_missing_name",
+        concat!(
+            "module leaf; wire q; endmodule\n",
+            "module child; wire z = l.q; endmodule\n",
+            "module top; case (4'shf)\n",
+            "  4'hf: begin : bad child c(); end\n",
+            "  default: begin : unused leaf l(); child c(); end\n",
+            "endcase endmodule\n",
+        ),
+        &["`l` is not declared", "(l.q)"],
+    ),
     (
         "wire_in_one_parent",
         concat!(
@@ -279,6 +299,34 @@ fn the_references_and_iapyx_accept_the_same_names() {
     }
     fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Only top.live.c exists (§27.4–§27.5). Its upward search finds top.live.l
+/// (§23.8). Icarus accepts this design and Verilator diagnoses the name.
+#[test]
+fn upward_lookup_from_a_live_generate_block_matches_icarus() {
+    let program = concat!(
+        "module leaf; wire q; endmodule\n",
+        "module child; wire z = l.q; endmodule\n",
+        "module top; localparam OFF = 0;\n",
+        "  if (1) begin : live leaf l(); child c(); end\n",
+        "  if (OFF) begin : dead child c(); end\n",
+        "  for (genvar i=0; i<OFF; ++i) begin : empty_loop child c(); end\n",
+        "endmodule\n",
+    );
+    assert_eq!(ours(program).unwrap(), Vec::<String>::new());
+    let work = scratch_directory("active-generate");
+    let source = work.join("top.sv");
+    fs::write(&source, program).unwrap();
+    for (name, _, version) in references() {
+        if name == "iverilog" {
+            iverilog(&source, &work, 0).unwrap();
+        } else {
+            let error = verilator(&source).expect_err("Verilator rejects the upward reference");
+            assert!(error.contains("scope/variable: 'l'"), "{version}: {error}");
+        }
+    }
+    fs::remove_dir_all(work).unwrap();
 }
 
 #[test]

@@ -144,14 +144,6 @@ struct Tables<'a> {
     symbols: &'a [Symbol],
 }
 
-/// What an instance is declared as.
-struct Declaration {
-    symbol: Option<SymbolId>,
-    scope: ScopeId,
-    name: String,
-    array: bool,
-}
-
 impl Tables<'_> {
     /// A member of a class, its base classes included.
     fn class_member(&self, element: ElementId, name: &str) -> Option<SymbolId> {
@@ -904,107 +896,6 @@ impl Builder {
         done.insert(element);
     }
 
-    /// The static instance tree under `$root`: every module, interface and
-    /// program nothing else instantiates is a top-level instance, and each
-    /// instance contains an instance per instantiation its element writes.
-    fn build_instances(&mut self) {
-        let instantiated: BTreeSet<ElementId> = self
-            .symbols
-            .iter()
-            .filter_map(|symbol| match symbol.kind {
-                SymbolKind::Instance {
-                    target: Some(element),
-                    ..
-                } => Some(element),
-                _ => None,
-            })
-            .collect();
-        for element in 0..self.elements.len() {
-            if !self.elements[element].kind.is_instantiated() || instantiated.contains(&element) {
-                continue;
-            }
-            let declaration = Declaration {
-                symbol: None,
-                scope: self.elements[element].scope,
-                name: self.elements[element].name.clone(),
-                array: false,
-            };
-            let mut path = Vec::new();
-            self.instantiate(element, declaration, Some(ROOT), &mut path);
-        }
-        let mut sites_of = vec![Vec::new(); self.elements.len()];
-        for (id, instance) in self.instances.iter().enumerate() {
-            if let Some(element) = instance.element {
-                sites_of[element].push(id);
-            }
-        }
-        self.sites_of = sites_of;
-    }
-
-    fn instantiate(
-        &mut self,
-        element: ElementId,
-        declaration: Declaration,
-        parent: Option<InstanceId>,
-        path: &mut Vec<ElementId>,
-    ) {
-        // The declaration graph reports cycles once, even without a top.
-        if path.contains(&element) {
-            return;
-        }
-        let Declaration {
-            symbol,
-            scope,
-            name,
-            array,
-        } = declaration;
-        let id = self.instances.len();
-        self.instances.push(Instance::new(
-            name,
-            symbol,
-            Some(element),
-            parent,
-            scope,
-            array,
-        ));
-        path.push(element);
-        let scopes = self.elements[element].scopes.clone();
-        for scope in scopes {
-            let symbols: Vec<(String, SymbolId)> = self.scopes[scope]
-                .symbols
-                .iter()
-                .map(|(name, &symbol)| (name.clone(), symbol))
-                .collect();
-            for (name, symbol) in symbols {
-                if let SymbolKind::Instance {
-                    target: Some(child),
-                    gate: false,
-                } = self.symbols[symbol].kind.clone()
-                {
-                    if self.inactive(scope) {
-                        continue;
-                    }
-                    let declaration = Declaration {
-                        symbol: Some(symbol),
-                        scope,
-                        name,
-                        array: self.symbols[symbol].array,
-                    };
-                    self.instantiate(child, declaration, Some(id), path);
-                }
-            }
-        }
-        path.pop();
-    }
-
-    /// Whether a generate branch a constant condition does not take encloses
-    /// `scope`, so that nothing declared in it is elaborated.
-    fn inactive(&self, scope: ScopeId) -> bool {
-        std::iter::successors(Some(scope), |&scope| self.scopes[scope].parent)
-            .take_while(|&scope| self.scopes[scope].element.is_none())
-            .any(|scope| self.inactive_scopes.contains(&scope))
-    }
-
     /// The base class of each class with an `extends` clause.
     fn resolve_base(&mut self, scope: ScopeId) {
         let Some(element) = self.scopes[scope].element else {
@@ -1726,7 +1617,7 @@ impl Builder {
             let named = format!("{text} {}", self.among(&instances));
             self.follow(cursor, parsed, file, &named, is_call);
         }
-        let (target, instance) = read[0].unwrap_or((None, None));
+        let (target, instance) = read.first().copied().flatten().unwrap_or((None, None));
         let sites = found
             .into_iter()
             .zip(read)
@@ -1762,7 +1653,7 @@ impl Builder {
     }
 
     /// The path of an instance as a hierarchical name writes it, through the
-    /// named generate blocks it is declared in (§27.6): `top.dead.c`, not
+    /// explicit and implicit generate block names (§27.6): `top.dead.c`, not
     /// `top.c`, when `c` is declared in the block `dead` of `top`.
     fn hierarchical_path(&self, mut instance: InstanceId) -> String {
         let mut names: Vec<&str> = Vec::new();
@@ -1778,7 +1669,13 @@ impl Builder {
                             ScopeKind::GenerateBlock | ScopeKind::GenerateLoop
                         )
                     })
-                    .filter_map(|scope| self.scopes[scope].name.as_deref());
+                    .filter_map(|scope| {
+                        self.scopes[scope]
+                            .name
+                            .as_ref()
+                            .or_else(|| self.generate_names.get(&scope))
+                            .map(String::as_str)
+                    });
             names.extend(blocks);
             instance = node.parent.unwrap_or(ROOT);
         }
@@ -1792,13 +1689,9 @@ impl Builder {
         self.sites(scope).first().copied()
     }
 
-    /// Every instance of the element `scope` is written in, in the order of
-    /// the instance tree: none when the element is never instantiated, and
-    /// none before the instance tree is built.
+    /// Instances in which this lexical scope is active, in instance-tree order.
     fn sites(&self, scope: ScopeId) -> &[InstanceId] {
-        self.element_of(scope)
-            .and_then(|element| self.sites_of.get(element))
-            .map_or(&[], Vec::as_slice)
+        self.sites_of.get(scope).map_or(&[], Vec::as_slice)
     }
 
     /// The diagnostic for an invalid or missing index before descending.
@@ -1922,11 +1815,14 @@ impl Builder {
         first: &Segment,
     ) -> Vec<(InstanceId, Option<Cursor>)> {
         let name = first.text.as_str();
-        let mut sites: Vec<InstanceId> = self.sites(scope).to_vec();
-        if sites.is_empty() {
-            // An element that is never instantiated is enclosed by `$root` alone.
-            sites.push(ROOT);
-        }
+        let sites = match self.element_of(scope) {
+            Some(element)
+                if !self.sites_of.is_empty() && self.elements[element].kind.is_instantiated() =>
+            {
+                self.sites(scope)
+            }
+            _ => &[ROOT][..],
+        };
         let found: Vec<(InstanceId, Option<Cursor>)> = sites
             .iter()
             .map(|&site| (site, self.search_upward(site, name)))

@@ -58,7 +58,7 @@ pub(crate) struct Builder {
     pub scopes: Vec<Scope>,
     pub symbols: Vec<Symbol>,
     pub instances: Vec<Instance>,
-    /// The instances of each element, in the order of the instance tree.
+    /// The instances in which each lexical scope exists, in instance-tree order.
     pub(super) sites_of: Vec<Vec<InstanceId>>,
     pub references: Vec<Reference>,
     pub diagnostics: Vec<Diagnostic>,
@@ -68,9 +68,10 @@ pub(crate) struct Builder {
     pub(super) targets: Vec<PendingTarget>,
     /// Scopes whose instances depend on a generate condition or loop.
     pub(super) guarded_scopes: BTreeSet<ScopeId>,
-    /// Scopes of a generate branch a constant condition does not take: the
-    /// instances in them do not exist (IEEE 1800 §27.1).
-    pub(super) inactive_scopes: BTreeSet<ScopeId>,
+    /// The source node elaboration uses for each generated scope. A loop body
+    /// and its surrounding implicit conditional block may share a source node.
+    pub(super) generate_sources: BTreeMap<ScopeId, TextRange>,
+    pub(super) generate_names: BTreeMap<ScopeId, String>,
     modport_items: Vec<(ElementId, SymbolId, ModportItem)>,
     pub(super) types: Vec<Vec<PendingType>>,
     pub(super) type_bindings: BTreeMap<SymbolId, SymbolId>,
@@ -105,7 +106,8 @@ impl Builder {
             definitions: BTreeMap::new(),
             targets: Vec::new(),
             guarded_scopes: BTreeSet::new(),
-            inactive_scopes: BTreeSet::new(),
+            generate_sources: BTreeMap::new(),
+            generate_names: BTreeMap::new(),
             modport_items: Vec::new(),
             types: Vec::new(),
             type_bindings: BTreeMap::new(),
@@ -1292,6 +1294,7 @@ impl Builder {
                     Some(scope_node.clone()),
                     file,
                 );
+                self.generate_sources.insert(inner, node.text_range());
                 self.guarded_scopes.insert(inner);
                 if let Some(name) = &name {
                     if let Some(symbol) =
@@ -1326,7 +1329,7 @@ impl Builder {
                 }
             }
             GENERATE_IF | GENERATE_CASE => {
-                self.conditional_generate(scope, file, node, &mut BTreeMap::new(), false);
+                self.conditional_generate(scope, file, node, &mut BTreeMap::new());
             }
             _ => {}
         }
@@ -1340,50 +1343,39 @@ impl Builder {
         file: FileId,
         node: &SyntaxNode,
         labels: &mut BTreeMap<String, SymbolId>,
-        dead: bool,
     ) {
-        let branches: Vec<(GenerateItem, bool)> = if node.kind() == GENERATE_IF {
+        let items: Vec<_> = if node.kind() == GENERATE_IF {
             let generate = GenerateIf::from_syntax(node.clone());
-            let taken = generate
-                .condition()
-                .and_then(|condition| constant_value(&condition))
-                .and_then(|value| value.truth());
-            [(generate.then_item(), true), (generate.else_item(), false)]
+            [generate.then_item(), generate.else_item()]
                 .into_iter()
-                .filter_map(|(item, is_then)| {
-                    item.map(|item| (item, taken.is_none_or(|taken| taken == is_then)))
-                })
+                .flatten()
                 .collect()
         } else {
-            let generate = GenerateCase::from_syntax(node.clone());
-            let arms: Vec<SyntaxNode> = generate.arms().collect();
-            let chosen = generate
-                .selector()
-                .and_then(|selector| constant_value(&selector))
-                .and_then(|selector| selected_arm(&selector, &arms));
-            arms.iter()
-                .enumerate()
-                .flat_map(|(index, arm)| {
-                    let live = chosen.is_none_or(|chosen| chosen == Some(index));
+            GenerateCase::from_syntax(node.clone())
+                .arms()
+                .flat_map(|arm| {
                     arm.child_nodes(GENERATE_ITEM)
                         .filter_map(GenerateItem::cast)
-                        .map(move |item| (item, live))
                 })
                 .collect()
         };
-        for (item, live) in branches {
-            let live = live && !dead;
+        for item in items {
             let inner = match item.kind() {
                 GenerateKind::Block(block) => self.generate_block(scope, file, &block, labels),
                 GenerateKind::If(branch) => {
-                    self.conditional_generate(scope, file, branch.syntax(), labels, !live);
+                    self.conditional_generate(scope, file, branch.syntax(), labels);
                     continue;
                 }
                 GenerateKind::Case(branch) => {
-                    self.conditional_generate(scope, file, branch.syntax(), labels, !live);
+                    self.conditional_generate(scope, file, branch.syntax(), labels);
                     continue;
                 }
-                _ => {
+                kind => {
+                    let source = match kind {
+                        GenerateKind::For(inner) => inner.syntax().text_range(),
+                        GenerateKind::Item(item) => item.syntax().text_range(),
+                        _ => item.syntax().text_range(),
+                    };
                     let inner = self.new_scope(
                         ScopeKind::GenerateBlock,
                         None,
@@ -1391,13 +1383,11 @@ impl Builder {
                         Some(item.syntax().clone()),
                         file,
                     );
+                    self.generate_sources.insert(inner, source);
                     self.declare_generate_item(inner, file, &item);
                     inner
                 }
             };
-            if !live {
-                self.inactive_scopes.insert(inner);
-            }
             self.guarded_scopes.insert(inner);
         }
     }
@@ -1418,6 +1408,7 @@ impl Builder {
             Some(node.clone()),
             file,
         );
+        self.generate_sources.insert(inner, node.text_range());
         if let Some(name) = name {
             if let Some(&symbol) = labels.get(&name) {
                 let symbol = &mut self.symbols[symbol];
@@ -1613,30 +1604,4 @@ impl Instance {
             array,
         }
     }
-}
-
-/// The value of a generate condition or selector that needs no name, or
-/// `None` when it names something or is not a known constant.
-fn constant_value(expr: &SyntaxNode) -> Option<crate::typing::Value> {
-    let scope = crate::typing::MapScope::default();
-    let mut diagnostics = crate::typing::Diagnostics::new();
-    let value = crate::typing::Evaluator::new(&scope, &mut diagnostics).evaluate(expr, None)?;
-    (diagnostics.is_empty() && !value.is_unknown()).then_some(value)
-}
-
-/// The arm a generate case selects: `Some(None)` when no arm does, and
-/// `None` when a label is not a known constant, so the arm is not known.
-fn selected_arm(selector: &crate::typing::Value, arms: &[SyntaxNode]) -> Option<Option<usize>> {
-    let wanted = selector.to_i128()?;
-    for (index, arm) in arms.iter().enumerate() {
-        if arm.kind() != CASE_ITEM {
-            continue;
-        }
-        for label in arm.children().filter(|label| label.kind() != GENERATE_ITEM) {
-            if constant_value(&label)?.to_i128()? == wanted {
-                return Some(Some(index));
-            }
-        }
-    }
-    Some(arms.iter().position(|arm| arm.kind() == CASE_DEFAULT))
 }

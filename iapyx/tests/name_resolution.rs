@@ -2242,6 +2242,138 @@ fn a_generate_branch_a_constant_condition_does_not_take_has_no_instances() {
 }
 
 #[test]
+fn a_generate_case_uses_case_equality_to_choose_lookup_sites() {
+    for (selector, label) in [("4'shf", "4'hf"), ("4'b10xz", "4'b10xz")] {
+        let design = resolve(&format!(
+            "module leaf; wire q; endmodule
+             module child; wire z = l.q; endmodule
+             module top;
+               case ({selector})
+                 {label}: begin : bad child c(); end
+                 default: begin : unused leaf l(); child c(); end
+               endcase
+             endmodule"
+        ));
+        one_error(&design, &["`l` is not declared", "(l.q)"]);
+        let sites = &reference(&design, "l.q").sites;
+        assert_eq!(sites.len(), 1);
+        assert_eq!(
+            design
+                .scope(design.instance(sites[0].instance).scope)
+                .name
+                .as_deref(),
+            Some("bad")
+        );
+        assert_eq!(sites[0].target, None);
+    }
+}
+
+#[test]
+fn inactive_generated_children_do_not_contribute_lookup_sites() {
+    for inactive in [
+        "if (OFF) begin : dead child c(); end",
+        "for (genvar i=0; i<OFF; i++) begin : dead child c(); end",
+    ] {
+        let design = resolve(&format!(
+            "module leaf; wire q; endmodule
+             module child; wire z = l.q; endmodule
+             module top; localparam OFF = 0;
+               if (1) begin : live leaf l(); child c(); end
+               {inactive}
+             endmodule"
+        ));
+        clean(&design);
+        let sites = &reference(&design, "l.q").sites;
+        assert_eq!(sites.len(), 1);
+        assert!(sites[0].target.is_some());
+    }
+}
+
+#[test]
+fn a_parameter_override_selects_the_child_lookup_sites() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule module child; wire z = l.q; endmodule ",
+        "module parent #(parameter COUNT=0); for (genvar i=0; i<COUNT; ++i) child c(); endmodule ",
+        "module top; if (1) begin : live leaf l(); parent #(.COUNT(1)) a(); end ",
+        "parent b(); endmodule",
+    ));
+    clean(&design);
+    let sites = &reference(&design, "l.q").sites;
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].instance, instance_at(&design, "top.a.c"));
+    assert!(sites[0].target.is_some());
+}
+
+#[test]
+fn upward_lookup_uses_only_instances_with_an_active_reference() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child #(parameter ON=0); if (ON) begin : g function int f(); return l.q; endfunction end endmodule ",
+        "module good; leaf l(); child #(.ON(1)) c(); endmodule ",
+        "module other; child c(); endmodule ",
+        "module top; other a(); good b(); endmodule",
+    ));
+    clean(&design);
+    let sites = &reference(&design, "l.q").sites;
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].instance, instance_at(&design, "top.b.c"));
+    assert!(sites[0].target.is_some());
+}
+
+#[test]
+fn an_inactive_reference_and_an_uninstantiated_module_have_no_lookup_sites() {
+    for source in [
+        "module child; if (0) begin : dead wire z = missing.q; end endmodule
+         module top; child a(); child b(); endmodule",
+        "module child; wire z = missing.q; endmodule
+         module top; if (0) begin : gone child c(); end endmodule",
+    ] {
+        let design = resolve(source);
+        clean(&design);
+        let found = reference(&design, "missing.q");
+        assert!(found.sites.is_empty());
+        assert_eq!(found.target, None);
+    }
+}
+
+#[test]
+fn a_declared_interface_instance_uses_its_active_generate_scopes() {
+    let design = resolve(concat!(
+        "interface bus; localparam OFF=0; if (OFF) begin : dead wire z=missing.q; end endinterface ",
+        "module top; bus b; endmodule",
+    ));
+    clean(&design);
+    assert!(reference(&design, "missing.q").sites.is_empty());
+}
+
+#[test]
+fn an_unevaluable_generate_control_reports_its_location() {
+    let source = "module child; wire z = missing.q; endmodule
+                  package p; parameter ON = 1; endpackage
+                  module top; if (p::ON) child c(); endmodule";
+    let design = resolve(source);
+    one_error(&design, &["cannot determine the active generate scopes"]);
+    let range = design.diagnostics()[0].range;
+    assert_eq!(
+        source[range.start.as_usize()..range.end.as_usize()].trim(),
+        "p::ON"
+    );
+}
+
+#[test]
+fn an_unnamed_generate_block_identifies_the_failing_instance() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule module child; wire z = l.q; endmodule ",
+        "module top; if (1) begin leaf l(); child c(); end ",
+        "if (1) begin child c(); end endmodule",
+    ));
+    one_error(
+        &design,
+        &["`l` is not declared in the instance `top.genblk2.c`"],
+    );
+}
+
+#[test]
 fn a_failing_generated_instance_is_named_through_its_generate_blocks() {
     let design = resolve(concat!(
         "module leaf; wire q; endmodule ",
