@@ -554,6 +554,9 @@ impl Builder {
                     {
                         Ok(symbol)
                     }
+                    // An interface is a type where a data type is written,
+                    // though the lexical scopes do not hold it.
+                    Some(symbol) if lexical == Err(Miss::NotFound) => Ok(symbol),
                     _ => lexical,
                 }
             };
@@ -930,6 +933,35 @@ impl Builder {
             .parent
             .unwrap_or(self.unit);
         let file = self.elements[element].file;
+        let parsed = path::parse(path.syntax());
+        if parsed.segments.len() > 1 {
+            // A qualified base such as `p::A` resolves like any other path.
+            // The reference walk of the class reports a path that does not
+            // resolve; only the base binding is wanted here.
+            let reported = self.diagnostics.len();
+            let (target, _) = self.resolve_path(scope, file, path.syntax(), &parsed, false);
+            self.diagnostics.truncate(reported);
+            let class = match target {
+                Some(Target::Symbol(symbol)) => match self.symbols[symbol].kind {
+                    SymbolKind::Element(base) => Some(base),
+                    _ => None,
+                },
+                Some(Target::Scope(found)) => self.scopes[found].element,
+                _ => None,
+            };
+            match (target, class) {
+                (_, Some(base)) if self.elements[base].kind == ElementKind::Class => {
+                    self.elements[element].base = Some(base);
+                }
+                (Some(Target::Builtin) | None, _) => {}
+                _ => self.error(
+                    file,
+                    path.syntax().text_range(),
+                    format!("`{}` is not a class and cannot be extended", parsed.text()),
+                ),
+            }
+            return;
+        }
         let Some(name) = path
             .syntax()
             .child_node(PATH_NAME)
@@ -1027,6 +1059,7 @@ impl Builder {
                     }
                 }
                 NET_ASSIGN => self.walk_net_assignment(scope, file, &child),
+                PORT_CONNECTION => self.implicit_connection(scope, file, &child),
                 BIND_DECL => self.error(
                     file,
                     child.text_range(),
@@ -1042,6 +1075,36 @@ impl Builder {
                 _ => self.walk(scope, file, &child),
             }
         }
+    }
+
+    /// A bare `.x` connection reads `x` in the instantiating scope (IEEE 1800
+    /// §23.3.2.3); `.x()` is explicitly open and `.x(expr)` is walked as written.
+    fn implicit_connection(&mut self, scope: ScopeId, file: FileId, connection: &SyntaxNode) {
+        let bare = connection
+            .children_with_tokens()
+            .any(|element| element.kind() == DOT)
+            && connection.child_node(ARG_LIST).is_none();
+        let Some(name) = connection.child_node(NAME).filter(|_| bare) else {
+            self.walk(scope, file, connection);
+            return;
+        };
+        let Some(text) = path::identifier(&name) else {
+            return;
+        };
+        let target = match self.lookup(scope, &text) {
+            Ok(symbol) => Some(Target::Symbol(symbol)),
+            Err(miss) => {
+                self.miss(file, &name, &text, miss);
+                None
+            }
+        };
+        self.references.push(Reference {
+            node: name,
+            scope,
+            file,
+            target,
+            instance: None,
+        });
     }
 
     fn walk_net_assignment(&mut self, scope: ScopeId, file: FileId, assignment: &SyntaxNode) {
@@ -1424,6 +1487,23 @@ impl Builder {
                     None
                 }
             },
+            Err(Miss::NotFound) if self.definitions.contains_key(&first.text) => {
+                // A definition is not a value; `::` cannot reach through it.
+                let SymbolKind::Element(element) = self.symbols[self.definitions[&first.text]].kind
+                else {
+                    return None;
+                };
+                let what = self.elements[element].kind.with_article();
+                self.error(
+                    file,
+                    first.node.text_range(),
+                    format!(
+                        "`{}` is {what}, not a package, a type or a class ({text})",
+                        first.text
+                    ),
+                );
+                None
+            }
             Err(miss) => {
                 self.miss(file, &first.node, &first.text, miss);
                 None

@@ -1558,3 +1558,53 @@ fn generate_dependent_recursion_reports_the_elaboration_limit() {
     assert!(errors[0].contains("requires generate elaboration"));
     assert!(errors[1].contains("an element cannot contain itself"));
 }
+
+#[test]
+fn a_class_declared_in_a_package_is_built_once() {
+    let design = resolve("package p; class A; int x; endclass endpackage module top; endmodule");
+    clean(&design);
+}
+
+#[test]
+fn a_qualified_base_class_is_resolved_from_the_whole_path() {
+    let design = resolve("package p; class A; endclass endpackage module top; class B extends p::A; endclass endmodule");
+    clean(&design);
+    let design = resolve(
+        "package p; class A; int x; endclass endpackage module top; class B extends p::A; function int f(); return x; endfunction endclass endmodule",
+    );
+    clean(&design);
+    let design =
+        resolve("package p; endpackage module top; class B extends p::Missing; endclass endmodule");
+    assert_eq!(rendered(&design).len(), 1, "{}", design.render());
+}
+
+#[test]
+fn an_implicit_named_port_connection_reads_the_signal_in_the_instantiating_scope() {
+    let design =
+        resolve("module child(input logic x); endmodule module top; child u(.x); endmodule");
+    one_error(&design, &["`x` is not declared"]);
+    let design = resolve(
+        "module child(input logic x); endmodule module top; logic x; child u(.x); endmodule",
+    );
+    clean(&design);
+    assert!(matches!(target(&design, "x"), Target::Symbol(_)));
+    let design =
+        resolve("module child(input logic x); endmodule module top; child u(.x()); endmodule");
+    clean(&design);
+}
+
+#[test]
+fn a_module_definition_is_not_a_value() {
+    let design = resolve("module leaf; endmodule module top; leaf u(); wire z = leaf; endmodule");
+    one_error(&design, &["`leaf` is not declared"]);
+    let design = resolve(
+        "module leaf; endmodule module top; wire leaf = 1'b0; leaf u(); wire z = leaf; endmodule",
+    );
+    assert!(
+        !rendered(&design)
+            .iter()
+            .any(|line| line.contains("`leaf` is not declared")),
+        "{}",
+        design.render()
+    );
+}

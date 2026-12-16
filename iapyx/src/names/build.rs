@@ -110,23 +110,18 @@ impl Builder {
         builder.collect_elements();
         builder.declare_unit();
         // A package is built before what imports it.
-        for element in 0..builder.elements.len() {
+        // Elements appended while building (nested classes) are built where
+        // they are declared; only the collected ones get a pass here.
+        let collected = builder.elements.len();
+        for element in 0..collected {
             if builder.elements[element].kind == ElementKind::Package {
                 builder.build_element(element);
             }
         }
-        for element in 0..builder.elements.len() {
+        for element in 0..collected {
             if builder.elements[element].kind != ElementKind::Package {
                 builder.build_element(element);
             }
-        }
-        // Keep unshadowed design elements available through the public lexical
-        // lookup as well. Instantiations always use the definitions namespace.
-        for (name, &symbol) in &builder.definitions {
-            builder.scopes[builder.unit]
-                .symbols
-                .entry(name.clone())
-                .or_insert(symbol);
         }
         for (element, owner, item) in std::mem::take(&mut builder.modport_items) {
             builder.define_modport(element, owner, &item);
