@@ -1,6 +1,4 @@
 import hashlib
-import importlib.machinery
-import importlib.util
 import io
 import os
 import shutil
@@ -13,6 +11,11 @@ from pathlib import Path
 
 ORACLE_DIR = Path(__file__).resolve().parent.parent
 ORACLE = ORACLE_DIR / "oracle"
+
+sys.path.insert(0, str(ORACLE_DIR.parent))
+
+from testsupport import load_module  # noqa: E402
+
 PIN_KEYS = ("version", "url", "sha256")
 FAKE_OUTPUT = ["cycle=0 reset=1 en=0 count=0", "cycle=1 reset=0 en=1 count=1"]
 
@@ -84,11 +87,7 @@ exit 0
 
 
 def load_oracle():
-    loader = importlib.machinery.SourceFileLoader("oracle", str(ORACLE))
-    spec = importlib.util.spec_from_loader("oracle", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return load_module("oracle", ORACLE)
 
 
 def quoted(lines):

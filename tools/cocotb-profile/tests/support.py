@@ -5,14 +5,18 @@ one run of `cocotb_profile.py test` writes, from a few numbers, so that the
 arithmetic of the split can be checked against a picture drawn by hand.
 """
 
-import importlib.machinery
-import importlib.util
+import sys
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent.parent
 REPO = TOOLS.parent.parent
 DATA = TOOLS / "data"
 DOC = REPO / "docs" / "cocotb-profile.md"
+
+sys.path.insert(0, str(TOOLS.parent))
+
+from testsupport import load_module  # noqa: E402
+
 ROUTINES = (
     "vpi_chk_error", "vpi_control", "vpi_free_object", "vpi_get", "vpi_get_str", "vpi_get_time",
     "vpi_get_value", "vpi_get_vlog_info", "vpi_handle", "vpi_handle_by_index", "vpi_handle_by_name",
@@ -25,11 +29,7 @@ REASONS = (
 
 
 def tool(name):
-    loader = importlib.machinery.SourceFileLoader(name, str(TOOLS / f"{name}.py"))
-    spec = importlib.util.spec_from_loader(name, loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return load_module(name, TOOLS / f"{name}.py")
 
 
 def profile(*, load=1_000, first=5_000, last=25_000, exit=27_000, vpi=(), callbacks=(), python=(0, 0, 0), clocks=0):

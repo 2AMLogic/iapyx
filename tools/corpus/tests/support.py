@@ -8,8 +8,6 @@ tools/corpus_fixture.py's; only the fake simulator scripts are the corpus's
 own.
 """
 
-import importlib.machinery
-import importlib.util
 import os
 import subprocess
 import sys
@@ -21,6 +19,10 @@ TOOLS = Path(__file__).resolve().parent.parent
 SCRIPT = TOOLS / "corpus"
 REPO = TOOLS.parent.parent
 ROOT_MANIFEST = REPO / "corpus" / "manifest.toml"
+
+sys.path.insert(0, str(TOOLS.parent))
+
+from testsupport import load_fixture  # noqa: E402
 
 FAKE_IVERILOG = """#!/bin/sh
 while [ $# -gt 0 ]; do
@@ -129,16 +131,6 @@ def cocotb_design(name="tiny", **overrides):
     )
     entry.update(overrides)
     return entry
-
-
-def load_fixture():
-    """tools/corpus_fixture.py, loaded as a module: the corpus fixtures the
-    tools' tests share."""
-    loader = importlib.machinery.SourceFileLoader("corpus_fixture", str(TOOLS.parent / "corpus_fixture.py"))
-    spec = importlib.util.spec_from_loader("corpus_fixture", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
 
 
 FIXTURE = load_fixture()
