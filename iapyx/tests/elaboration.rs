@@ -569,6 +569,76 @@ fn integer_literals_take_the_size_the_base_and_the_digits_give() {
 }
 
 #[test]
+fn elaboration_and_typing_agree_on_integer_literal_bits() {
+    use iapyx::typing::{Diagnostics, Evaluator, MapScope, Sign, Value};
+
+    let scope = MapScope::new();
+    for literal in [
+        "0",
+        "1_000",
+        "2147483647",
+        "'h1_0000_0000",
+        "3'd9",
+        "8'sd255",
+        "4'bx1",
+        "4'b?01?",
+        "8'Oz",
+        "7'sHXf",
+        "5'o777",
+        "4'h0f",
+        "'d?",
+    ] {
+        let source = format!("module m; wire y = {literal}; endmodule");
+        let found = plain(&source);
+        assert!(problems(&found, Severity::Error).is_empty(), "{literal}");
+        let (_, rhs) = assigns(&found, "m")[0];
+        let Const(Const::Int { value, signed }) = &expr(&found, rhs).kind else {
+            panic!("expected an integer for {literal}");
+        };
+
+        let node = parse(&source)
+            .syntax()
+            .descendant(iapyx_syntax::SyntaxKind::NUMBER)
+            .unwrap();
+        let mut diagnostics = Diagnostics::new();
+        let typed = Evaluator::new(&scope, &mut diagnostics).evaluate(&node, None);
+        let sign = if *signed {
+            Sign::Signed
+        } else {
+            Sign::Unsigned
+        };
+        assert_eq!(typed, Some(Value::Int(value.clone(), sign)), "{literal}");
+        assert!(!diagnostics.has_errors(), "{literal}");
+    }
+}
+
+#[test]
+fn invalid_literal_sizes_report_errors_and_recover_at_the_width_limits() {
+    let found = plain("module m; wire a = 0'b1, b = 1048577'h1; endmodule");
+    let errors: Vec<_> = found
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error && d.code == Code::Literal)
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "an integer literal has size zero",
+            "an integer literal of more than 1048576 bits",
+        ]
+    );
+    let widths: Vec<_> = assigns(&found, "m")
+        .into_iter()
+        .map(|(_, rhs)| match &expr(&found, rhs).kind {
+            Const(Const::Int { value, .. }) => value.width(),
+            kind => panic!("expected an integer, got {kind:?}"),
+        })
+        .collect();
+    assert_eq!(widths, [0, 1_048_576]);
+}
+
+#[test]
 fn real_string_and_time_literals_take_their_values() {
     let found = systemverilog(concat!(
         "module top;\n",

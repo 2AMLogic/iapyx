@@ -81,6 +81,10 @@ pub(crate) struct Builder {
     /// The type names the third pass has read, so that the walk of names
     /// does not read them again.
     pub(super) typed: Vec<SyntaxNode>,
+    /// Whether names are being read inside the port list of a module
+    /// header, where a port name binds to its declaration in the body
+    /// wherever that is written (IEEE 1800 §23.2.2.1).
+    pub(super) binding_ports: bool,
 }
 
 impl Builder {
@@ -114,6 +118,7 @@ impl Builder {
             variable_lifetimes: BTreeMap::new(),
             split_ports: BTreeSet::new(),
             typed: Vec::new(),
+            binding_ports: false,
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();
@@ -199,7 +204,7 @@ impl Builder {
     }
 
     /// `line:column` of the start of a range in its file.
-    fn position(&self, file: FileId, range: TextRange) -> String {
+    pub(super) fn position(&self, file: FileId, range: TextRange) -> String {
         self.files[file]
             .parse
             .line_index()
