@@ -851,6 +851,8 @@ impl Item {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum StmtKind {
     Null,
+    /// A statement whose syntax could not be classified.
+    Unclassified,
     Seq(SeqBlock),
     Par(ParBlock),
     If(IfStmt),
@@ -915,11 +917,12 @@ impl AstNode for Stmt {
 
     fn from_syntax(node: SyntaxNode) -> Self {
         let mut children = node.children();
-        // The label of a statement (§A.6.3) is a `NAME` before what the
-        // statement does; what it does is the first child after it.
-        let first = children.find(|child| child.kind() != NAME);
+        // A statement label (§A.6.3) and attribute instances precede
+        // the child that describes what the statement does.
+        let first = children.find(|child| !matches!(child.kind(), NAME | ATTRIBUTE));
         let kind = match first {
-            None => StmtKind::Null,
+            None if node.kind() == NULL_STMT => StmtKind::Null,
+            None => StmtKind::Unclassified,
             Some(child) => match child.kind() {
                 NULL_STMT => StmtKind::Null,
                 SEQ_BLOCK => StmtKind::Seq(SeqBlock::from_syntax(child)),
@@ -965,7 +968,7 @@ impl AstNode for Stmt {
                     EventControl::from_syntax(child),
                     children.next().and_then(Stmt::cast).map(Box::new),
                 ),
-                _ => StmtKind::Null,
+                _ => StmtKind::Unclassified,
             },
         };
         Self { node, kind }

@@ -434,6 +434,75 @@ fn every_statement_of_verilog_2005_lowers_to_a_tree() {
     );
 }
 
+#[test]
+fn statements_with_attributes_keep_their_bodies() {
+    let source = "\
+module top;
+  reg [3:0] r;
+  reg a;
+  initial begin
+    (* k1 *) (* k2 = 1 *) a = 1;
+    a = 0;
+    if (a) (* k *) r = 1; else r = 2;
+    case (a) 1'b0: (* k *) r = 3; default: r = 4; endcase
+    while (a) (* k *) r = 5;
+    for (r = 0; r < 2; r = r + 1) (* k *) a = 1;
+    #1 (* k *) r = 6;
+    (* k *) ;
+    if (a) ;
+  end
+endmodule
+";
+    for found in [plain(source), systemverilog(source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert!(found.design.is_complete());
+        let (_, body) = procedural(&found, "top", 0);
+        let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+            panic!("expected an initial block");
+        };
+        let text: Vec<_> = stmts.iter().map(|id| found.design.stmt_text(*id)).collect();
+        assert_eq!(
+            text,
+            [
+                "a = 1;",
+                "a = 0;",
+                "if (a) r = 1; else r = 2;",
+                "case (a) 1'd0: r = 3; default: r = 4; endcase",
+                "while (a) r = 5;",
+                "for (r = 0; r < 2; r = r + 1) a = 1;",
+                "#1 r = 6;",
+                ";",
+                "if (a) ;",
+            ]
+        );
+    }
+}
+
+#[test]
+fn statements_with_unrecognized_syntax_are_reported() {
+    for invalid in ["", "+;"] {
+        let found = plain(&format!(
+            "module top;\ninitial begin\n  (* k *) {invalid}\nend\nendmodule\n"
+        ));
+        assert!(found.has_errors());
+        assert!(!found.design.is_complete());
+        let diagnostic = found
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.section == Some(Section::Statements))
+            .expect("a diagnostic for the unrecognized statement");
+        let loc = diagnostic.loc.expect("a statement location");
+        let position = found.design.position(loc).unwrap();
+        assert_eq!((position.file.as_str(), position.line), ("top.v", 3));
+        assert!(found.design.unread().contains(&loc));
+        let (_, body) = procedural(&found, "top", 0);
+        let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+            panic!("expected an initial block");
+        };
+        assert!(matches!(stmt(&found, stmts[0]).kind, StmtKind::Unsupported));
+    }
+}
+
 // ---- literals ---------------------------------------------------------------
 
 /// The bits of `value` in `width` bits, most significant first.

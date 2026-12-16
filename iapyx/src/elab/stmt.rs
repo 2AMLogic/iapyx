@@ -611,6 +611,7 @@ impl Elaborator {
 /// The section an unread statement belongs to, and how to name it.
 fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
     match kind {
+        WrittenKind::Unclassified => (Section::Statements, "a statement with unrecognized syntax"),
         WrittenKind::DoWhile(_) => (Section::SvStatements, "a `do` statement"),
         WrittenKind::Foreach(_) => (Section::SvStatements, "a `foreach` statement"),
         WrittenKind::Break => (Section::SvStatements, "a `break` statement"),
