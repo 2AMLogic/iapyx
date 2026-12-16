@@ -4573,6 +4573,33 @@ fn sequence_operands_exclude_property_operators() {
 }
 
 #[test]
+fn implication_antecedents_must_be_sequences() {
+    let property = |antecedent: &str| {
+        format!(
+            "module m(input clk, a, b);\n\
+             property p; @(posedge clk) {antecedent} |-> b; endproperty\n\
+             endmodule"
+        )
+    };
+    for antecedent in ["not a", "(not a)", "strong(a)"] {
+        let parsed = parse_systemverilog(&property(antecedent));
+        let [diagnostic] = parsed.diagnostics() else {
+            panic!(
+                "expected one diagnostic for `{antecedent}`\n{}",
+                parsed.render("test.sv")
+            );
+        };
+        assert_eq!(
+            diagnostic.message, "expected a sequence operand, found a property",
+            "antecedent: {antecedent}"
+        );
+    }
+    for antecedent in ["a and b", "(a ##1 b)"] {
+        ok(&property(antecedent));
+    }
+}
+
+#[test]
 fn type_arguments_and_parameterized_scopes() {
     let parsed = ok(concat!(
         "package p; class Base; endclass endpackage\n",
