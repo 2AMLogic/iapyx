@@ -154,6 +154,7 @@ dependencies = [
  "iapyx-preproc",
  "iapyx-syntax",
  "iapyx-value",
+ "rustix",
  "toml_edit",
 ]
 
