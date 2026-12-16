@@ -59,7 +59,7 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
     });
     let diagnostics: Vec<Diagnostic> = lexed
         .errors
-        .iter()
+        .into_iter()
         .map(|error| Diagnostic::error(error.range, error.message))
         .collect();
     let lines = LineIndex::new(source);
@@ -69,6 +69,7 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
         pos: 0,
         language,
         events: Vec::new(),
+        lexical_diagnostic_count: diagnostics.len(),
         diagnostics,
         suppress: false,
         reported_at: None,
@@ -103,6 +104,8 @@ struct Parser<'s> {
     /// The language the text is read as.
     language: Language,
     events: Vec<Event>,
+    /// The lexer diagnostics occupy the start of `diagnostics` in source order.
+    lexical_diagnostic_count: usize,
     diagnostics: Vec<Diagnostic>,
     /// Whether a diagnostic was already recorded for the construct being
     /// parsed; set by `error`, cleared at each statement or item boundary.
@@ -398,15 +401,20 @@ impl<'s> Parser<'s> {
             | KW_endtable | KW_endconfig | KW_module | KW_macromodule | KW_primitive
             | KW_config | KW_always | KW_initial | KW_assign | KW_defparam | KW_parameter
             | KW_localparam | KW_specparam | KW_specify | KW_generate | KW_if | KW_case
-            | KW_casez | KW_casex | KW_for | KW_input | KW_output | KW_inout | KW_reg
-            | KW_integer | KW_real | KW_time | KW_realtime | KW_event | KW_genvar | KW_function
-            | KW_task | IDENT | ESCAPED_IDENT | MACRO_CALL | LPAREN | EOF => true,
+            | KW_casez | KW_casex | KW_for | KW_reg | KW_integer | KW_real | KW_time
+            | KW_realtime | KW_event | KW_genvar | KW_function | KW_task | IDENT
+            | ESCAPED_IDENT | MACRO_CALL | LPAREN | EOF => true,
             KW_endinterface | KW_endpackage | KW_interface | KW_package | KW_always_comb
             | KW_always_ff | KW_always_latch | KW_final | KW_typedef | KW_import | KW_export
             | KW_timeunit | KW_timeprecision | KW_nettype | KW_bind | KW_let | KW_modport
             | KW_var | KW_const | KW_struct | KW_union | KW_enum | KW_void | KW_type => true,
             kind if kind.is_unsupported_item() || kind.is_lifetime() => true,
-            kind => kind.is_net_type() || kind.is_gate_type() || kind.is_data_type_keyword(),
+            kind => {
+                kind.is_port_direction()
+                    || kind.is_net_type()
+                    || kind.is_gate_type()
+                    || kind.is_data_type_keyword()
+            }
         }
     }
 
@@ -1007,18 +1015,36 @@ impl<'s> Parser<'s> {
     /// One item of a body, then its recovery. A token that may start an
     /// item, and so is left in place by the recovery, but that no item
     /// reads would stop the body: it is wrapped in an `ERROR` node so the
-    /// body goes on. Progress is measured at the next token, not at the
-    /// position: opening the item's node emits the white space before that
-    /// token, which would otherwise pass for progress, and the item would
-    /// be reported a second time on the next pass.
+    /// body goes on. A token no item reads that the recovery skips is
+    /// reported first when the item before it reported nothing. Progress
+    /// is measured at the next token, not at the position: opening the
+    /// item's node emits the white space before that token, which would
+    /// otherwise pass for progress, and the item would be reported a
+    /// second time on the next pass.
     fn body_item(&mut self) {
         let before = self.raw();
         self.module_item();
+        self.report_unread_token();
         self.recover_items();
         if self.raw() == before {
             let error = self.start(ERROR);
             self.bump();
             self.complete(error);
+        }
+    }
+
+    /// Reports the first token recovery skips after a body item, unless the
+    /// item reported an error or the lexer already diagnosed that token.
+    fn report_unread_token(&mut self) {
+        if self.suppress || self.at_item_start() {
+            return;
+        }
+        let start = self.range().start;
+        if self.diagnostics[..self.lexical_diagnostic_count]
+            .binary_search_by_key(&start, |diagnostic| diagnostic.range.start)
+            .is_err()
+        {
+            self.error(format!("expected a module item, found {}", self.found()));
         }
     }
 
