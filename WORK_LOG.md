@@ -12,6 +12,15 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-16
 
+- **PR #202**: fix(syntax): read the typed ports of a task or a function
+- **PR #191**: feat: add the elaborated design representation and its elaborator
+- **PR #197**: fix(preproc): report a file that cannot be read by name, not a panic
+- **PR #189**: feat: elaborate hierarchy, parameters, defparam and generate
+- **PR #193**: fix(syntax): read inherited ports, typeless var, randsequence
+- **Issue #198** (closed): Parse the typed task/function port declaration `input integer n;` (IEEE 1364-2005 A.2.7 `task_port_type`)
+- **Issue #181** (closed): [Epic #12] Phase 2: Elaborated design representation shared with the kernel and capsaicin's netlist layer
+- **Issue #195** (closed): iapyx-preproc panics on an unreadable root file instead of reporting it
+- **Issue #190** (closed): iapyx-syntax: fix Verilog-2005 ANSI port continuations, implicit var types, and empty randsequence selectors
 - **PR #187**: fix(syntax): report once the token a function or task body stopped at
 - **Issue #184** (closed): A function or task body reports a token twice when a statement stopped at the token it reported
 - **PR #185**: fix(syntax): report once the token a statement or case arm stopped at
