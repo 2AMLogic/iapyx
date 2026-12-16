@@ -814,6 +814,24 @@ fn structs_unions_enums_and_typedefs() {
 }
 
 #[test]
+fn typedef_declarations_distinguish_forward_declarations_from_definitions() {
+    for (declaration, is_forward) in [
+        ("typedef s;", true),
+        ("typedef struct s2;", true),
+        ("typedef enum e3;", true),
+        ("typedef union u4;", true),
+        ("typedef struct { int member; } s2;", false),
+        ("typedef enum { Value } e3;", false),
+        ("typedef union { int member; } u4;", false),
+        ("typedef existing_t alias_t;", false),
+    ] {
+        let parsed = ok(&format!("module m; {declaration} endmodule"));
+        let typedef = ast::TypedefDecl::cast(node(&parsed, TYPEDEF_DECL)).unwrap();
+        assert_eq!(typedef.is_forward(), is_forward, "{declaration}");
+    }
+}
+
+#[test]
 fn a_package_export_names_a_wildcard_or_items() {
     // The three shapes of `package_export_declaration` (§26.6).
     for source in [

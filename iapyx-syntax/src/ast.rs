@@ -2593,10 +2593,14 @@ impl TypedefDecl {
         DataType::cast(self.0.child_node(DATA_TYPE)?)
     }
 
-    /// Whether the declaration names a type defined elsewhere.
+    /// Whether this is a forward declaration by name or by an `enum`,
+    /// `struct` or `union` keyword (§6.18).
     pub fn is_forward(&self) -> bool {
         self.0.first_token_text() == Some("typedef")
-            && self.0.children().all(|child| child.kind() == NAME)
+            && (self.0.children().all(|child| child.kind() == NAME)
+                || self
+                    .data_type()
+                    .is_some_and(|data_type| data_type.is_forward()))
     }
 
     /// The name the type is given.
