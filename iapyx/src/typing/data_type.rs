@@ -1,0 +1,726 @@
+//! The data types of the two standards: IEEE 1364-2005 clause 3 and IEEE
+//! 1800-2017 clauses 6 and 7.
+//!
+//! A type here is what typing an expression needs of it. An integral type
+//! has a bit width and a signedness; a real, a string or an aggregate has
+//! neither. The integer atom types keep their name, because `int` and
+//! `logic signed [31:0]` print differently although they type the same, and
+//! a packed struct or an enum keeps its members, because a select of one
+//! has the member's type.
+
+use std::fmt;
+
+use iapyx_value::{Sign, Vec4};
+
+/// A declared range `[left:right]` of a dimension, as written: descending
+/// as `[7:0]` usually, or ascending (IEEE 1364-2005 §3.4, §3.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Range {
+    pub left: i128,
+    pub right: i128,
+}
+
+impl Range {
+    pub const fn new(left: i128, right: i128) -> Self {
+        Self { left, right }
+    }
+
+    /// How many elements the range has.
+    pub fn width(&self) -> u32 {
+        self.left.abs_diff(self.right) as u32 + 1
+    }
+
+    /// Whether the left bound is the smaller one.
+    pub fn is_ascending(&self) -> bool {
+        self.left < self.right
+    }
+}
+
+impl fmt::Display for Range {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}:{}]", self.left, self.right)
+    }
+}
+
+/// The element of an integral type: a one-bit `bit` or `logic` (also `reg`
+/// and every net type), or one of the integer atom types (IEEE 1364-2005
+/// §3.3; IEEE 1800-2017 §6.3.1, §6.3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ElementType {
+    /// `bit`: two-state.
+    Bit,
+    /// `logic`, `reg` and the net types: four-state.
+    Logic,
+    Byte,
+    Shortint,
+    Int,
+    Longint,
+    Integer,
+    Time,
+}
+
+impl ElementType {
+    /// Every element type, in the order of the grammar.
+    pub const ALL: [ElementType; 8] = [
+        Self::Bit,
+        Self::Logic,
+        Self::Byte,
+        Self::Shortint,
+        Self::Int,
+        Self::Longint,
+        Self::Integer,
+        Self::Time,
+    ];
+
+    /// The bits of one element.
+    pub const fn width(self) -> u32 {
+        match self {
+            Self::Bit | Self::Logic => 1,
+            Self::Byte => 8,
+            Self::Shortint => 16,
+            Self::Int | Self::Integer => 32,
+            Self::Longint | Self::Time => 64,
+        }
+    }
+
+    /// Whether an element holds `x` and `z`: the one-bit `logic`, `reg` and
+    /// nets, `integer` and `time` do; `bit`, `byte`, `shortint`, `int` and
+    /// `longint` do not (IEEE 1800-2017 §6.3.2).
+    pub const fn is_two_state(self) -> bool {
+        matches!(
+            self,
+            Self::Bit | Self::Byte | Self::Shortint | Self::Int | Self::Longint
+        )
+    }
+
+    /// The signedness of the element when none is written: `time` and the
+    /// one-bit types are unsigned, the other atom types signed (IEEE
+    /// 1364-2005 §3.11; IEEE 1800-2017 §6.3.2).
+    pub const fn default_sign(self) -> Sign {
+        match self {
+            Self::Bit | Self::Logic | Self::Time => Sign::Unsigned,
+            _ => Sign::Signed,
+        }
+    }
+
+    /// The keyword that spells the element type.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Bit => "bit",
+            Self::Logic => "logic",
+            Self::Byte => "byte",
+            Self::Shortint => "shortint",
+            Self::Int => "int",
+            Self::Longint => "longint",
+            Self::Integer => "integer",
+            Self::Time => "time",
+        }
+    }
+
+    /// The element a data type keyword spells.
+    pub fn from_keyword(text: &str) -> Option<Self> {
+        Some(match text {
+            "bit" => Self::Bit,
+            "logic" | "reg" => Self::Logic,
+            "byte" => Self::Byte,
+            "shortint" => Self::Shortint,
+            "int" => Self::Int,
+            "longint" => Self::Longint,
+            "integer" => Self::Integer,
+            "time" => Self::Time,
+            _ => return None,
+        })
+    }
+}
+
+impl fmt::Display for ElementType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// An integral type that is one element repeated by packed dimensions: a
+/// `logic [7:0]`, a `bit`, an `int`, or an `int [3:0]` (IEEE 1800-2017
+/// §7.4.1). A scalar has no dimension.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VectorType {
+    pub element: ElementType,
+    pub sign: Sign,
+    pub dims: Vec<Range>,
+}
+
+impl VectorType {
+    /// The one-bit four-state scalar `logic`, unsigned.
+    pub const LOGIC: Self = Self {
+        element: ElementType::Logic,
+        sign: Sign::Unsigned,
+        dims: Vec::new(),
+    };
+
+    /// The scalar `element`, with the signedness it has when none is written.
+    pub fn scalar(element: ElementType) -> Self {
+        Self {
+            element,
+            sign: element.default_sign(),
+            dims: Vec::new(),
+        }
+    }
+
+    /// The one-bit four-state type of `width` bits, `[width-1:0]`.
+    pub fn of_width(width: u32, sign: Sign) -> Self {
+        let dims = if width > 1 {
+            vec![Range::new(width as i128 - 1, 0)]
+        } else {
+            Vec::new()
+        };
+        Self {
+            element: ElementType::Logic,
+            sign,
+            dims,
+        }
+    }
+
+    /// The number of bits: the element's width times every dimension.
+    pub fn width(&self) -> u32 {
+        self.dims
+            .iter()
+            .map(Range::width)
+            .fold(self.element.width(), |bits, dim| bits.saturating_mul(dim))
+    }
+}
+
+impl fmt::Display for VectorType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.element)?;
+        if self.sign != self.element.default_sign() {
+            write!(
+                f,
+                " {}",
+                if self.sign.is_signed() {
+                    "signed"
+                } else {
+                    "unsigned"
+                }
+            )?;
+        }
+        for dim in &self.dims {
+            write!(f, " {dim}")?;
+        }
+        Ok(())
+    }
+}
+
+/// A real type: `real` and `realtime` are doubles, `shortreal` a single
+/// (IEEE 1364-2005 §3.9, §3.10; IEEE 1800-2017 §6.3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RealType {
+    Real,
+    Shortreal,
+    Realtime,
+}
+
+impl RealType {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Real => "real",
+            Self::Shortreal => "shortreal",
+            Self::Realtime => "realtime",
+        }
+    }
+}
+
+impl fmt::Display for RealType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// One member of a struct or a union.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Member {
+    pub name: String,
+    pub ty: DataType,
+    /// The least significant bit of the member in a packed struct.
+    pub offset: u32,
+}
+
+/// A struct or a union, packed or not (IEEE 1364-2005 has neither; IEEE
+/// 1800-2017 §7.2, §7.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructType {
+    pub packed: bool,
+    pub union: bool,
+    pub sign: Sign,
+    pub members: Vec<Member>,
+}
+
+impl StructType {
+    /// The bits of a packed struct, the sum of its members' widths, or of a
+    /// packed union, the common width of its members.
+    pub fn width(&self) -> u32 {
+        let mut widths = self
+            .members
+            .iter()
+            .filter_map(|member| member.ty.bit_width());
+        if self.union {
+            widths.next().unwrap_or(0)
+        } else {
+            widths.fold(0, |sum, width| sum.saturating_add(width))
+        }
+    }
+
+    /// The member of a name.
+    pub fn member(&self, name: &str) -> Option<&Member> {
+        self.members.iter().find(|member| member.name == name)
+    }
+}
+
+/// One name of an enum and its encoding in the base type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumName {
+    pub name: String,
+    pub value: Vec4,
+}
+
+/// An enum: its base type and its names in order (IEEE 1800-2017 §6.19).
+/// The value of a name is read in the base type; the first name is 0 and
+/// each name without a value is one more than the one before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnumType {
+    pub base: Box<DataType>,
+    pub names: Vec<EnumName>,
+}
+
+impl EnumType {
+    pub fn width(&self) -> u32 {
+        self.base.bit_width().unwrap_or(32)
+    }
+
+    pub fn sign(&self) -> Sign {
+        self.base.sign().unwrap_or(Sign::Unsigned)
+    }
+}
+
+/// A dimension after a declared name, which makes an unpacked array (IEEE
+/// 1800-2017 §7.4.2, §7.5, §7.8, §7.10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArrayDimension {
+    /// `[left:right]`: a fixed number of elements.
+    Fixed(Range),
+    /// `[]`: as many as the array holds.
+    Dynamic,
+    /// `[$]` or `[$:bound]`.
+    Queue { bound: Option<i128> },
+    /// `[*]`, an associative array indexed by any integral value.
+    Any,
+    /// `[type]`, an associative array indexed by that type.
+    Associative(Box<DataType>),
+}
+
+impl fmt::Display for ArrayDimension {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fixed(range) => write!(f, "{range}"),
+            Self::Dynamic => write!(f, "[]"),
+            Self::Queue { bound: None } => write!(f, "[$]"),
+            Self::Queue { bound: Some(bound) } => write!(f, "[$:{bound}]"),
+            Self::Any => write!(f, "[*]"),
+            Self::Associative(index) => write!(f, "[{index}]"),
+        }
+    }
+}
+
+/// An unpacked array: an element type and its dimensions (IEEE 1364-2005
+/// §3.10 has the fixed form; IEEE 1800-2017 §7.4 the rest).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArrayType {
+    pub element: Box<DataType>,
+    pub dims: Vec<ArrayDimension>,
+}
+
+impl ArrayType {
+    /// The number of elements of a fixed-size array; `None` when any
+    /// dimension is not fixed.
+    pub fn element_count(&self) -> Option<u128> {
+        let mut count = 1u128;
+        for dim in &self.dims {
+            match dim {
+                ArrayDimension::Fixed(range) => count = count.checked_mul(range.width() as u128)?,
+                _ => return None,
+            }
+        }
+        Some(count)
+    }
+
+    /// The type after one index: the element with the remaining dimensions.
+    pub fn element_type(&self) -> DataType {
+        if self.dims.len() <= 1 {
+            (*self.element).clone()
+        } else {
+            DataType::Array(Self {
+                element: self.element.clone(),
+                dims: self.dims[1..].to_vec(),
+            })
+        }
+    }
+}
+
+/// A data type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DataType {
+    /// An integral type of one element and packed dimensions.
+    Vector(VectorType),
+    Real(RealType),
+    String,
+    Chandle,
+    Event,
+    Void,
+    Struct(StructType),
+    Enum(EnumType),
+    Array(ArrayType),
+    /// A type named by a path the resolver did not resolve: a type
+    /// parameter before its substitution, or a name that is not a type here.
+    Named(Vec<String>),
+    /// A type that could not be read; a diagnostic was reported.
+    Error,
+}
+
+impl DataType {
+    /// The scalar `bit`.
+    pub fn bit() -> Self {
+        Self::Vector(VectorType::scalar(ElementType::Bit))
+    }
+
+    /// The scalar `logic`.
+    pub fn logic() -> Self {
+        Self::Vector(VectorType::LOGIC)
+    }
+
+    /// A four-state vector of `width` bits.
+    pub fn vector(width: u32, sign: Sign) -> Self {
+        Self::Vector(VectorType::of_width(width, sign))
+    }
+
+    /// `integer`: 32 bits, signed, four-state (IEEE 1364-2005 §3.11).
+    pub fn integer() -> Self {
+        Self::Vector(VectorType::scalar(ElementType::Integer))
+    }
+
+    /// `time`: 64 bits, unsigned, four-state (IEEE 1364-2005 §3.12).
+    pub fn time() -> Self {
+        Self::Vector(VectorType::scalar(ElementType::Time))
+    }
+
+    /// `int`: 32 bits, signed, two-state (IEEE 1800-2017 §6.3.2).
+    pub fn int() -> Self {
+        Self::Vector(VectorType::scalar(ElementType::Int))
+    }
+
+    /// `real` (IEEE 1364-2005 §3.9).
+    pub fn real() -> Self {
+        Self::Real(RealType::Real)
+    }
+
+    /// `realtime` (IEEE 1364-2005 §3.10).
+    pub fn realtime() -> Self {
+        Self::Real(RealType::Realtime)
+    }
+
+    /// `shortreal` (IEEE 1800-2017 §6.3.3).
+    pub fn shortreal() -> Self {
+        Self::Real(RealType::Shortreal)
+    }
+
+    /// The bits of an integral type: a vector, a packed struct or an enum.
+    pub fn bit_width(&self) -> Option<u32> {
+        match self {
+            Self::Vector(vector) => Some(vector.width()),
+            Self::Struct(record) if record.packed => Some(record.width()),
+            Self::Enum(enumeration) => Some(enumeration.width()),
+            _ => None,
+        }
+    }
+
+    /// Whether the type is integral: a vector, a packed struct or an enum.
+    pub fn is_integral(&self) -> bool {
+        matches!(
+            self,
+            Self::Vector(_) | Self::Struct(StructType { packed: true, .. }) | Self::Enum(_)
+        )
+    }
+
+    /// Whether the type is a real.
+    pub fn is_real(&self) -> bool {
+        matches!(self, Self::Real(_))
+    }
+
+    /// The signedness of an integral type.
+    pub fn sign(&self) -> Option<Sign> {
+        match self {
+            Self::Vector(vector) => Some(vector.sign),
+            Self::Struct(record) if record.packed => Some(record.sign),
+            Self::Enum(enumeration) => Some(enumeration.sign()),
+            _ => None,
+        }
+    }
+
+    /// Whether the type holds only `0` and `1`: a two-state element with
+    /// two-state packed members.
+    pub fn is_two_state(&self) -> bool {
+        match self {
+            Self::Vector(vector) => vector.element.is_two_state(),
+            Self::Struct(record) if record.packed => {
+                record.members.iter().all(|m| m.ty.is_two_state())
+            }
+            Self::Enum(enumeration) => enumeration.base.is_two_state(),
+            Self::Real(_) | Self::String | Self::Chandle | Self::Event | Self::Void => true,
+            Self::Array(_) | Self::Named(_) | Self::Error | Self::Struct(_) => false,
+        }
+    }
+
+    /// The type with another signedness, when it is integral: a vector, a
+    /// packed struct or an enum; any other type as it is.
+    pub fn with_sign(&self, sign: Sign) -> DataType {
+        match self {
+            Self::Vector(vector) => Self::Vector(VectorType {
+                sign,
+                ..vector.clone()
+            }),
+            Self::Struct(record) if record.packed => Self::Struct(StructType {
+                sign,
+                ..record.clone()
+            }),
+            Self::Enum(enumeration) => Self::Enum(EnumType {
+                base: Box::new(enumeration.base.with_sign(sign)),
+                names: enumeration.names.clone(),
+            }),
+            other => other.clone(),
+        }
+    }
+
+    /// The first unpacked dimension, when the type is an array.
+    pub fn array(&self) -> Option<&ArrayType> {
+        match self {
+            Self::Array(array) => Some(array),
+            _ => None,
+        }
+    }
+
+    /// The member of a name, for a struct or a union.
+    pub fn member(&self, name: &str) -> Option<&Member> {
+        match self {
+            Self::Struct(record) => record.member(name),
+            _ => None,
+        }
+    }
+
+    /// The packed dimensions, for the array query functions on a vector.
+    pub fn packed_dims(&self) -> &[Range] {
+        match self {
+            Self::Vector(vector) => &vector.dims,
+            _ => &[],
+        }
+    }
+}
+
+impl fmt::Display for DataType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Vector(vector) => write!(f, "{vector}"),
+            Self::Real(real) => write!(f, "{real}"),
+            Self::String => write!(f, "string"),
+            Self::Chandle => write!(f, "chandle"),
+            Self::Event => write!(f, "event"),
+            Self::Void => write!(f, "void"),
+            Self::Struct(record) => {
+                write!(f, "{}", if record.union { "union" } else { "struct" })?;
+                if record.packed {
+                    f.write_str(" packed")?;
+                }
+                if record.sign.is_signed() {
+                    f.write_str(" signed")?;
+                }
+                f.write_str(" { ")?;
+                for (index, member) in record.members.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{} {}", member.ty, member.name)?;
+                }
+                f.write_str(" }")
+            }
+            Self::Enum(enumeration) => {
+                write!(f, "enum {} {{ ", enumeration.base)?;
+                for (index, name) in enumeration.names.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    f.write_str(&name.name)?;
+                }
+                f.write_str(" }")
+            }
+            Self::Array(array) => {
+                // The standard's spelling of a data type without a name:
+                // `int $ [2:0]`, the `$` standing where a name would.
+                write!(f, "{} $", array.element)?;
+                for dim in &array.dims {
+                    write!(f, " {dim}")?;
+                }
+                Ok(())
+            }
+            Self::Named(path) => write!(f, "{}", path.join("::")),
+            Self::Error => write!(f, "error"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, Range,
+        RealType, Sign, StructType, Vec4, VectorType,
+    };
+
+    fn record(union: bool, packed: bool, members: Vec<(&str, DataType)>) -> DataType {
+        let mut offset = 0;
+        let members = members
+            .into_iter()
+            .map(|(name, ty)| {
+                let member = Member {
+                    name: name.to_owned(),
+                    ty: ty.clone(),
+                    offset: if union { 0 } else { offset },
+                };
+                offset += ty.bit_width().unwrap_or(0);
+                member
+            })
+            .collect();
+        DataType::Struct(StructType {
+            packed,
+            union,
+            sign: Sign::Unsigned,
+            members,
+        })
+    }
+
+    #[test]
+    fn widths_of_vectors_structs_and_enums() {
+        assert_eq!(DataType::logic().bit_width(), Some(1));
+        assert_eq!(DataType::integer().bit_width(), Some(32));
+        assert_eq!(DataType::integer().sign(), Some(Sign::Signed));
+        assert_eq!(DataType::time().bit_width(), Some(64));
+        assert_eq!(DataType::time().sign(), Some(Sign::Unsigned));
+        assert_eq!(DataType::int().bit_width(), Some(32));
+        assert_eq!(DataType::real().bit_width(), None);
+        assert!(DataType::real().is_real());
+        let packed = record(
+            false,
+            true,
+            vec![
+                ("a", DataType::vector(3, Sign::Unsigned)),
+                ("b", DataType::vector(5, Sign::Unsigned)),
+            ],
+        );
+        assert_eq!(packed.bit_width(), Some(8));
+        let union = record(
+            true,
+            true,
+            vec![
+                ("a", DataType::vector(5, Sign::Signed)),
+                ("b", DataType::vector(5, Sign::Unsigned)),
+            ],
+        );
+        assert_eq!(union.bit_width(), Some(5));
+        let loose = record(
+            false,
+            false,
+            vec![("a", DataType::vector(3, Sign::Unsigned))],
+        );
+        assert_eq!(loose.bit_width(), None);
+        assert!(!loose.is_integral());
+        let enumeration = DataType::Enum(EnumType {
+            base: Box::new(DataType::vector(3, Sign::Unsigned)),
+            names: vec![EnumName {
+                name: "A".into(),
+                value: Vec4::zero(3),
+            }],
+        });
+        assert_eq!(enumeration.bit_width(), Some(3));
+        assert_eq!(enumeration.sign(), Some(Sign::Unsigned));
+    }
+
+    #[test]
+    fn two_state_types() {
+        assert!(DataType::bit().is_two_state());
+        assert!(DataType::int().is_two_state());
+        assert!(!DataType::logic().is_two_state());
+        assert!(!DataType::integer().is_two_state());
+        assert!(!DataType::time().is_two_state());
+        let packed = record(
+            false,
+            true,
+            vec![("a", DataType::bit()), ("b", DataType::logic())],
+        );
+        assert!(!packed.is_two_state());
+        let bits = record(
+            false,
+            true,
+            vec![("a", DataType::bit()), ("b", DataType::int())],
+        );
+        assert!(bits.is_two_state());
+    }
+
+    #[test]
+    fn ranges_arrays_and_display() {
+        assert_eq!(Range::new(7, 0).width(), 8);
+        assert_eq!(Range::new(0, 7).width(), 8);
+        assert_eq!(Range::new(-3, 3).width(), 7);
+        assert!(!Range::new(7, 0).is_ascending());
+        assert!(Range::new(0, 7).is_ascending());
+        let array = ArrayType {
+            element: Box::new(DataType::int()),
+            dims: vec![
+                ArrayDimension::Fixed(Range::new(0, 3)),
+                ArrayDimension::Fixed(Range::new(2, 0)),
+            ],
+        };
+        assert_eq!(array.element_count(), Some(12));
+        assert_eq!(array.element_type().to_string(), "int $ [2:0]");
+        assert_eq!(
+            DataType::Array(array.clone()).to_string(),
+            "int $ [0:3] [2:0]"
+        );
+        let queue = ArrayType {
+            element: Box::new(DataType::int()),
+            dims: vec![
+                ArrayDimension::Queue { bound: Some(7) },
+                ArrayDimension::Dynamic,
+                ArrayDimension::Any,
+            ],
+        };
+        assert_eq!(queue.element_count(), None);
+        assert_eq!(DataType::Array(queue).to_string(), "int $ [$:7] [] [*]");
+        assert_eq!(
+            VectorType::of_width(12, Sign::Signed).to_string(),
+            "logic signed [11:0]"
+        );
+        assert_eq!(VectorType::scalar(ElementType::Int).to_string(), "int");
+        assert_eq!(
+            VectorType {
+                element: ElementType::Int,
+                sign: Sign::Unsigned,
+                dims: vec![Range::new(3, 0)]
+            }
+            .to_string(),
+            "int unsigned [3:0]"
+        );
+        assert_eq!(
+            DataType::Vector(VectorType::scalar(ElementType::Longint)).to_string(),
+            "longint"
+        );
+        assert_eq!(RealType::Shortreal.to_string(), "shortreal");
+        assert_eq!(ElementType::from_keyword("reg"), Some(ElementType::Logic));
+        assert_eq!(ElementType::from_keyword("wire"), None);
+        assert_eq!(ElementType::ALL.len(), 8);
+    }
+}

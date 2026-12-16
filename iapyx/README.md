@@ -1,7 +1,8 @@
 # iapyx
 
-This crate provides name resolution and elaboration for iapyx, a
-from-scratch, MIT-licensed Rust simulator for Verilog and SystemVerilog.
+This crate provides name resolution, expression typing, constant evaluation
+and elaboration for iapyx, a from-scratch, MIT-licensed Rust simulator
+for Verilog and SystemVerilog.
 The simulation kernel is planned. See <https://github.com/2AMLogic/iapyx>
 for the project status.
 
@@ -10,6 +11,9 @@ for the project status.
 - **`names`** resolves scopes, package imports and exports, hierarchical
   names, and interfaces and modports over the syntax tree. It records
   resolved references and reports unresolved names with source locations.
+- **`typing`** determines expression types and evaluates constants. See
+  the [typing rules](../docs/typing.md) and their
+  [coverage by language section](../docs/typing-coverage.md).
 - **`elab`** reads parsed compilation units directly to resolve the instance
   hierarchy, evaluate parameters and localparams per instance, select
   generate blocks and apply `defparam` overrides. It declares the objects
@@ -46,7 +50,7 @@ its language section and source position. The design tables, elaboration
 rules and overlap with capsaicin's netlist layer are described in
 [`docs/elaborated-design.md`](../docs/elaborated-design.md).
 
-`cargo test -p iapyx` checks the resolver, the elaborator, both coverage
+`cargo test -p iapyx` checks name resolution, typing, elaboration, the coverage
 tables and the boundary that keeps the `design` module free of syntax.
 Inspect an elaborated design with the `elaborate` example.
 
