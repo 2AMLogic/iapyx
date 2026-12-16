@@ -12,11 +12,14 @@
 #[path = "typing_common/mod.rs"]
 mod common;
 
-use common::{eval_in_sv, eval_sv, eval_sv_diags, expr_sv, scope_of_sv, typed_sv, typed_sv_diags};
+use common::{
+    declared_in, eval_in_sv, eval_sv, eval_sv_diags, expr_sv, scope_of_sv, typed_sv, typed_sv_diags,
+};
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
     MapScope, Member, Range, Sign, StructType, Value, VectorType,
 };
+use iapyx_syntax::Language;
 use iapyx_value::Vec4;
 
 fn vector(element: ElementType, sign: Sign, dims: &[Range]) -> DataType {
@@ -66,6 +69,69 @@ fn integer_atom_types_have_their_widths_and_signs() {
     );
     assert_eq!(
         typed_sv(&scope, "u + i"),
+        DataType::vector(32, Sign::Unsigned)
+    );
+}
+
+/// A net has the data type its declaration writes after the net type: the
+/// element type, the signing and the packed dimensions, through
+/// `type_of_declaration` and in its binding (IEEE 1800-2017 clause 6). A
+/// net with no type is one bit of `logic`; a net of an array type has the
+/// packed element type as its declaration type and its unpacked dimensions
+/// in its binding.
+#[test]
+fn a_net_keeps_the_data_type_of_its_declaration() {
+    let scope = scope_of_sv(
+        "wire [3:0] w1; wire logic [3:0] w2; wire bit signed [3:0] w3; \
+         wire logic [3:0] wb [2]; wire plain; wire int wi; \
+         typedef logic [7:0] T; wire T wt [2]; wire vectored [3:0] v; reg [3:0] r;",
+    );
+    let bound = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let declared = |text: &str| declared_in(&scope, Language::SystemVerilog, text);
+    let four_bits = [Range::new(3, 0)];
+    let logic4 = vector(ElementType::Logic, Sign::Unsigned, &four_bits);
+    for (text, name, expected) in [
+        ("wire [3:0] w1", "w1", logic4.clone()),
+        ("wire logic [3:0] w2", "w2", logic4.clone()),
+        (
+            "wire bit signed [3:0] w3",
+            "w3",
+            vector(ElementType::Bit, Sign::Signed, &four_bits),
+        ),
+        ("wire plain", "plain", DataType::logic()),
+        ("wire int wi", "wi", DataType::int()),
+        ("wire vectored [3:0] v", "v", logic4.clone()),
+        ("reg [3:0] r", "r", logic4),
+    ] {
+        assert_eq!(declared(text), expected, "the type of `{text}`");
+        assert_eq!(bound(name), expected, "the binding of `{name}`");
+    }
+    let unpacked = || vec![ArrayDimension::Fixed(Range::new(0, 1))];
+    for (text, name, element) in [
+        (
+            "wire logic [3:0] wb [2]",
+            "wb",
+            DataType::vector(4, Sign::Unsigned),
+        ),
+        ("wire T wt [2]", "wt", DataType::vector(8, Sign::Unsigned)),
+    ] {
+        assert_eq!(declared(text), element, "the type of `{text}`");
+        assert_eq!(
+            bound(name),
+            DataType::Array(ArrayType {
+                element: Box::new(element),
+                dims: unpacked(),
+            }),
+            "the binding of `{name}`"
+        );
+    }
+    assert_eq!(bound("wb").to_string(), "logic [3:0] $ [0:1]");
+    assert_eq!(
+        typed_sv(&scope, "w3 + 1"),
+        DataType::vector(32, Sign::Signed)
+    );
+    assert_eq!(
+        typed_sv(&scope, "w1 + 1"),
         DataType::vector(32, Sign::Unsigned)
     );
 }

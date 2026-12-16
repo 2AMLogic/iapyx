@@ -45,6 +45,15 @@ fn fixture(decls: &str, language: Language) -> Fixture {
     Fixture { scope, language }
 }
 
+/// The type `Evaluator::type_of_declaration` gives the declaration `text`,
+/// a declaration without its `;`, read in `language` over `scope`.
+pub fn declared_in(scope: &MapScope, language: Language, text: &str) -> DataType {
+    let item = declaration(language, text);
+    with_scope(scope, &mut Diagnostics::new(), |evaluator| {
+        evaluator.type_of_declaration(&item)
+    })
+}
+
 pub(super) fn module_items(parse: &iapyx_syntax::Parse) -> Vec<ast::Item> {
     let module = ast::ModuleDecl::cast(
         parse

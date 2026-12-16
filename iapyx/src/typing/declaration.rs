@@ -175,6 +175,11 @@ impl Evaluator<'_> {
 
     fn type_node(&mut self, child: &SyntaxNode, parts: &mut TypeParts) -> TypeStep {
         match child.kind() {
+            SyntaxKind::NET_TYPE | SyntaxKind::VECTOR_KIND => match child.first_token() {
+                Some(token) => self.type_token(&token, parts),
+                None => TypeStep::More,
+            },
+            SyntaxKind::DRIVE_STRENGTH | SyntaxKind::CHARGE_STRENGTH => TypeStep::More,
             SyntaxKind::SIGNING => {
                 parts.signing = Some(if child.first_token_text() == Some("signed") {
                     Sign::Signed
