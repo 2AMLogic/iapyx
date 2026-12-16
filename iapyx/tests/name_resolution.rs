@@ -1815,12 +1815,85 @@ fn a_value_is_not_a_type_parameter_actual() {
 }
 
 #[test]
+fn names_in_type_parameter_dimensions_are_value_references() {
+    for actual in ["logic [W-1:0]", "type(W)"] {
+        let design = resolve(&format!(
+            "module child #(parameter type T=int) (); T x; endmodule\n\
+             module top; localparam int W=4; child #(.T({actual})) u(); endmodule"
+        ));
+        clean(&design);
+        assert_eq!(
+            target(&design, "W"),
+            Target::Symbol(design.symbols_of(body(&design, "top"))["W"])
+        );
+    }
+}
+
+#[test]
+fn qualified_type_parameter_actuals_must_name_types() {
+    let source = concat!(
+        "package p; localparam int BAD=1; typedef int GOOD; endpackage\n",
+        "module child #(parameter type T=int) (); T x; endmodule\n",
+        "module top; child #(.T(p::GOOD)) u(); endmodule",
+    );
+    let design = resolve(source);
+    clean(&design);
+    assert_eq!(
+        target(&design, "p::GOOD"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["GOOD"])
+    );
+    let design = resolve(&source.replace("p::GOOD", "p::BAD"));
+    one_error(&design, &["t.sv:3:27:", "`p::BAD`", "not a type"]);
+    assert_eq!(reference(&design, "p::BAD").target, None);
+    let design = resolve(&source.replace("p::GOOD", "p::BAD + 1"));
+    one_error(&design, &["t.sv:3:24:", "override requires a type"]);
+    assert_eq!(
+        target(&design, "p::BAD"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["BAD"])
+    );
+}
+
+#[test]
 fn named_subprogram_arguments_bind_to_the_formals() {
     let source =
         "module t; task show(input int a); $display(a); endtask initial show(.a(1)); endmodule";
     clean(&resolve(source));
     let design = resolve(&source.replace(".a(1)", ".miss(1)"));
     one_error(&design, &["argument `miss`", "`show`"]);
+}
+
+#[test]
+fn named_subprogram_arguments_exclude_locals() {
+    for (declaration, call, callee) in [
+        (
+            "task show(input int a=0); int hidden; $display(a); endtask",
+            "show(.a(1));",
+            "show",
+        ),
+        (
+            "function int read; input int a; int hidden; return a; endfunction",
+            "$display(read(.a(1)));",
+            "read",
+        ),
+    ] {
+        let source = format!("module top; {declaration} initial {call} endmodule");
+        let design = resolve(&source);
+        clean(&design);
+        let subprogram = design.symbols_of(body(&design, "top"))[callee];
+        let formals = design.symbol(subprogram).members.unwrap();
+        let formal = design.symbols_of(formals)["a"];
+        let spelling = source.rfind(".a(1)").unwrap() + 1;
+        let argument = design
+            .references()
+            .iter()
+            .find(|reference| reference.node.text_range().start.as_usize() == spelling)
+            .expect("the named argument should have a reference");
+        assert_eq!(argument.target, Some(Target::Symbol(formal)));
+
+        let design = resolve(&source.replace(".a(1)", ".hidden(1)"));
+        one_error(&design, &["argument `hidden`", callee]);
+        assert_eq!(reference(&design, "hidden").target, None);
+    }
 }
 
 #[test]
@@ -1835,6 +1908,52 @@ fn a_header_name_needs_a_port_declaration() {
         "module top; wire a; child u(.a(a)); endmodule",
     ));
     clean(&design);
+}
+
+#[test]
+fn a_non_ansi_typedef_variable_needs_a_port_direction() {
+    for connection in [".a(a)", ".*"] {
+        let source = format!(
+            "module child(a); typedef logic bit_t; bit_t a; endmodule\n\
+             module top; wire a; child u({connection}); endmodule"
+        );
+        let design = resolve(&source);
+        let diagnostics = rendered(&design);
+        assert!(diagnostics
+            .iter()
+            .any(|message| message.contains("non-ANSI port `a` requires a port direction")));
+        let child = body(&design, "child");
+        assert_eq!(
+            design.symbol(design.symbols_of(child)["a"]).kind,
+            SymbolKind::Var
+        );
+        if connection == ".*" {
+            assert!(!design
+                .references()
+                .iter()
+                .any(|reference| reference.node.text() == ".*"));
+        } else {
+            let top = body(&design, "top");
+            let formal = design
+                .references()
+                .iter()
+                .find(|reference| reference.scope == top && reference.node.text() == "a")
+                .expect("the named port should have a reference");
+            assert_eq!(formal.target, None);
+        }
+
+        let directed = resolve(&source.replace("bit_t a;", "input bit_t a;"));
+        clean(&directed);
+        let (connected, scope) = if connection == ".*" {
+            (".*", "top")
+        } else {
+            ("a", "child")
+        };
+        assert_eq!(
+            target(&directed, connected),
+            Target::Symbol(directed.symbols_of(body(&directed, scope))["a"])
+        );
+    }
 }
 
 #[test]

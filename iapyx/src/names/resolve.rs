@@ -284,6 +284,9 @@ impl Builder {
         }
         for &scope in &other {
             self.resolve_types(scope);
+            if let Some(element) = self.scopes[scope].element {
+                self.finalize_ports(element);
+            }
         }
         self.resolve_type_members();
         self.resolve_targets();
@@ -685,6 +688,25 @@ impl Builder {
                 target: target.map(Target::Symbol),
                 instance: None,
             });
+        }
+    }
+
+    /// A named body type can make a non-ANSI header name an interface
+    /// port. Any candidate still classified as a variable is internal.
+    fn finalize_ports(&mut self, element: ElementId) {
+        let invalid: Vec<_> = self.elements[element]
+            .ports
+            .extract_if(.., |_, symbol| {
+                self.symbols[*symbol].kind == SymbolKind::Var
+            })
+            .collect();
+        for (name, symbol) in invalid {
+            let declaration = &self.symbols[symbol];
+            self.error(
+                declaration.file,
+                declaration.node.text_range(),
+                format!("non-ANSI port `{name}` requires a port direction"),
+            );
         }
     }
 
@@ -1268,7 +1290,12 @@ impl Builder {
             let Some(text) = path::identifier(&name) else {
                 continue;
             };
-            let formal = self.scopes[formals].symbols.get(&text).copied();
+            // Both header and body formals retain their TF_PORT declaration.
+            let formal = self.scopes[formals]
+                .symbols
+                .get(&text)
+                .copied()
+                .filter(|&symbol| self.symbols[symbol].node.kind() == TF_PORT);
             if formal.is_none() {
                 self.error(
                     file,
@@ -1280,30 +1307,79 @@ impl Builder {
         }
     }
 
-    /// The actual of a type-parameter override names a type (IEEE 1800
-    /// §6.20.3): a name that declares a value is diagnosed at its use.
+    /// Checks the outer type of an override (§6.20.3). The ordinary walk
+    /// resolves dimensions and other nested expressions in the caller.
     fn check_type_actual(&mut self, scope: ScopeId, file: FileId, value: &SyntaxNode) {
-        let formal = value.child_node(NAME);
-        let Some(actual) = value
-            .descendants()
-            .find(|node| node.kind() == PATH_EXPR && Some(node) != formal.as_ref())
+        let Some(argument) = value
+            .child_node(ARG_LIST)
+            .and_then(|list| list.child_node(ARG))
         else {
             return;
         };
-        let parsed = path::parse(&actual);
-        let [segment] = parsed.segments.as_slice() else {
+        let actual = if let Some(data_type) = argument.child_node(DATA_TYPE) {
+            data_type
+                .child_node(CLASS_TYPE)
+                .filter(|class| {
+                    class
+                        .first_token()
+                        .is_some_and(|token| token.kind() != KW_virtual)
+                })
+                .and_then(|class| class.child_node(PATH_EXPR))
+        } else {
+            let expression = argument
+                .child_node(EXPR)
+                .and_then(|expr| expr.children().next());
+            match expression {
+                Some(node) if node.kind() == PATH_EXPR => Some(node),
+                Some(node) if matches!(node.kind(), TYPE_EXPR | MACRO_ITEM | ERROR) => None,
+                _ => {
+                    self.error(
+                        file,
+                        argument.text_range(),
+                        "a type parameter override requires a type".to_owned(),
+                    );
+                    None
+                }
+            }
+        };
+        let Some(actual) = actual else {
             return;
         };
-        if segment.system || segment.keyword.is_some() {
-            return;
+        let parsed = path::parse(&actual);
+        let (mut target, instance) = self.resolve_path(scope, file, &actual, &parsed, false);
+        let wrong_kind = match target {
+            Some(Target::Symbol(id) | Target::Member(id)) => match &self.symbols[id].kind {
+                SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => None,
+                SymbolKind::Element(element)
+                    if self.elements[*element].kind == ElementKind::Class =>
+                {
+                    None
+                }
+                kind => Some(kind.as_str()),
+            },
+            Some(Target::Scope(id)) if self.scopes[id].kind == ScopeKind::Class => None,
+            Some(Target::Scope(_)) => Some("a scope"),
+            Some(Target::Instance(_)) => Some("an instance"),
+            Some(Target::Builtin) => Some("a built-in name"),
+            None => None,
+        };
+        if let Some(kind) = wrong_kind {
+            let name = parsed.text();
+            let range = parsed
+                .segments
+                .last()
+                .map_or(actual.text_range(), |segment| segment.node.text_range());
+            self.error(file, range, format!("`{name}` is {kind}, not a type"));
+            target = None;
         }
-        if let Ok(symbol) = self.lookup(scope, &segment.text) {
-            let kind = &self.symbols[symbol].kind;
-            if kind.is_value() || matches!(kind, SymbolKind::Var | SymbolKind::Instance { .. }) {
-                let message = format!("`{}` is {}, not a type", segment.text, kind.as_str());
-                self.error(file, actual.text_range(), message);
-            }
-        }
+        self.typed.push(actual.clone());
+        self.references.push(Reference {
+            node: actual,
+            scope,
+            file,
+            target,
+            instance,
+        });
     }
 
     /// A bare `.x` connection reads `x` in the instantiating scope (IEEE 1800
