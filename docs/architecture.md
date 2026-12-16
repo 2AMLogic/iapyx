@@ -2,10 +2,10 @@
 
 The simulation kernel is planned. The workspace holds the kernel's value
 layer, the preprocessor, and the lexer and parser for Verilog-2005 and
-SystemVerilog. The `iapyx` crate provides name resolution over the syntax
-tree. Its elaborator reads parsed units directly, resolves the instance
-hierarchy, parameters and generate blocks, and lowers declarations and
-processes into the design tables.
+SystemVerilog. The `iapyx` crate resolves names, types expressions and
+evaluates constants over the syntax tree. Its elaborator reads parsed
+units directly, resolves the instance hierarchy, parameters and generate
+blocks, and lowers declarations and processes into the design tables.
 
 `iapyx/tests/docs.rs` reads this document next to `Cargo.toml`. A crate
 that joins or leaves the workspace fails `cargo test` until the crate table
@@ -20,7 +20,7 @@ workspace member as `Cargo.toml` names it.
 
 | Crate | Stage | Status | What it does |
 |---|---|---|---|
-| `iapyx` | driver | built | The published crate holds [name resolution](../iapyx/src/names/mod.rs), the elaborator and the kernel-facing [design tables](elaborated-design.md). See the coverage by language section for [name resolution](name-resolution-coverage.md) and [elaboration](elaboration-coverage.md). A stage that has no crate of its own yet starts here. |
+| `iapyx` | driver | built | The published crate holds [name resolution](../iapyx/src/names/mod.rs), [expression typing and constant evaluation](typing.md), the elaborator and the kernel-facing [design tables](elaborated-design.md). See the coverage by language section for [name resolution](name-resolution-coverage.md), [typing](typing-coverage.md) and [elaboration](elaboration-coverage.md). A stage that has no crate of its own yet starts here. |
 | `tools/preproc-fuzz` | tool | built | The fuzz target of `iapyx-preproc`: random directive soup preprocessed for a bounded time in CI, with the source map checked on every input. It takes no part in a run. |
 | `tools/result-compare` | tool | built | Compares two simulation runs: value change dumps signal by signal at each time with four-state values, `$display` output as text under a normalisation list, and exit status and `$finish` time ([README](../tools/result-compare/README.md), [rules](comparison.md)). It takes no part in a run. |
 | `tools/timing-census` | tool | built | Counts the gate-level timing and SDF constructs in pinned cell libraries; the census behind [`gate-level.md`](gate-level.md). It takes no part in a run. |
@@ -83,9 +83,12 @@ piece of behaviour implements is cited where it is implemented. By stage:
   1800 clause 5 with the productions of its Annex A that
   [grammar-coverage.md](grammar-coverage.md) lists as read, and cites
   them in the code.
-- Elaboration and compilation: hierarchy, parameters and generate
-  constructs, assignments, gates, switches and timing constructs, tracked
-  by section in [elaboration-coverage.md](elaboration-coverage.md).
+- Elaboration and compilation cover data types, expression widths and
+  signedness (IEEE 1364-2005 clause 3, §5.4 and §5.5 and IEEE 1800 clauses
+  6 and 7, §11.6), documented in [typing.md](typing.md). Hierarchy,
+  parameters, generate constructs, assignments, gates, switches and timing
+  constructs are tracked by section in
+  [elaboration-coverage.md](elaboration-coverage.md).
 - Annotation: IEEE 1497, Standard Delay Format.
 - Simulation: the scheduling semantics (IEEE 1800, clause 4), four-state
   logic and strengths.

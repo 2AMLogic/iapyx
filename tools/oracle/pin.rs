@@ -1,6 +1,7 @@
 //! The pin check of the reference simulators, shared by the differential
 //! tests: `iapyx-value/tests/differential.rs`,
-//! `iapyx-preproc/tests/differential.rs` and
+//! `iapyx-preproc/tests/differential.rs`,
+//! `iapyx/tests/typing_differential.rs` and
 //! `iapyx-syntax/tests/conformance.rs` include this file with `#[path]`.
 //!
 //! Each including test crate compiles its own copy, so `CARGO_MANIFEST_DIR`
