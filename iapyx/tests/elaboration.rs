@@ -1056,3 +1056,103 @@ fn integral_casts_use_context_and_clog2_uses_the_full_unsigned_vector() {
         assert_eq!(decimal(&design, "top", parameter), value, "{parameter}");
     }
 }
+
+#[test]
+fn a_defparam_in_a_discarded_generate_branch_does_not_reach_its_replacement() {
+    let design = design(concat!(
+        "module leaf #(parameter A=0); endmodule\n",
+        "module top;\n",
+        "  parameter ENABLE=1;\n",
+        "  if (ENABLE) begin : g\n",
+        "    leaf u();\n",
+        "    defparam u.A=7;\n",
+        "  end else begin : g\n",
+        "    leaf u();\n",
+        "  end\n",
+        "  defparam ENABLE=0;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(decimal(&design, "top.g.u", "A"), "0");
+    assert!(
+        design
+            .render_diagnostics()
+            .contains("is no longer in the design"),
+        "{}",
+        design.render_diagnostics()
+    );
+}
+
+#[test]
+fn a_loop_standing_alone_in_a_conditional_branch_takes_the_implicit_block() {
+    let design = design(concat!(
+        "module top;\n",
+        "  if (1) for (genvar i=0; i<2; i++) begin : lanes end\n",
+        "endmodule\n",
+    ));
+    let all = paths(&design);
+    assert!(all.contains(&"top.genblk1.lanes[0]".to_owned()), "{all:?}");
+    assert!(all.contains(&"top.genblk1.lanes[1]".to_owned()), "{all:?}");
+}
+
+#[test]
+fn a_multidimensional_instance_array_is_reported_not_truncated() {
+    let design = design(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  leaf u[1:0][1:0]();\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design
+            .render_diagnostics()
+            .contains("not supported yet: a multidimensional instance array"),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert!(design.find("top.u[0]").is_none());
+}
+
+#[test]
+fn an_escaped_simple_identifier_names_the_same_module_and_parameter() {
+    for instance in [
+        "\\leaf #(.V(3)) u();",
+        "leaf #(.\\V (3)) u();",
+        "\\leaf #(.\\V (3)) u();",
+    ] {
+        let source = format!(
+            "module leaf #(parameter V=1); endmodule\nmodule top;\n  {instance}\nendmodule\n"
+        );
+        let design = design(&source);
+        assert!(
+            design.diagnostics.is_empty(),
+            "{instance}: {}",
+            design.render_diagnostics()
+        );
+        assert_eq!(decimal(&design, "top.u", "V"), "3", "{instance}");
+    }
+}
+
+#[test]
+fn a_named_type_a_wide_signed_negative_and_an_unknown_bit_index_are_not_misread() {
+    let design = design(concat!(
+        "module top;\n",
+        "  typedef logic [3:0] nibble_t;\n",
+        "  localparam nibble_t P=8'hff;\n",
+        "  localparam real R=-128'sd1;\n",
+        "  localparam real S = (R < 0) ? 1.0 : 2.0;\n",
+        "  parameter [7:0] W=8'hff;\n",
+        "  localparam X=W[1'bx];\n",
+        "endmodule\n",
+    ));
+    let rendered = design.render_diagnostics();
+    assert!(
+        rendered.contains("a parameter of a named type"),
+        "{rendered}"
+    );
+    assert_eq!(decimal(&design, "top", "S"), "1");
+    assert_eq!(decimal(&design, "top", "X"), "x");
+    assert!(
+        !rendered.contains("`X`") && !rendered.contains("unsupported"),
+        "{rendered}"
+    );
+}

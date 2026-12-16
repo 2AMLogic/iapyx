@@ -50,8 +50,13 @@ impl Value {
     pub fn to_i128(&self) -> Option<i128> {
         match self {
             Value::Int(bits, sign) => {
-                let raw = i128::try_from(bits.to_u128()?).ok()?;
+                let unsigned = bits.to_u128()?;
                 let width = bits.width();
+                if *sign == Sign::Signed && width == 128 {
+                    // The sign bit is the top bit of the 128: reinterpret.
+                    return Some(unsigned as i128);
+                }
+                let raw = i128::try_from(unsigned).ok()?;
                 if *sign == Sign::Signed && width > 0 && width < 128 && raw >> (width - 1) & 1 == 1
                 {
                     Some(raw - (1i128 << width))

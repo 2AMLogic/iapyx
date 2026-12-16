@@ -497,6 +497,13 @@ fn part_select(
     {
         return Value::Error;
     }
+    // A bit select whose index has an `x` or `z` bit reads `x` (IEEE
+    // 1364-2005 §4.2.1); only a range needs known bounds.
+    if let (Some(Value::Int(index, _)), None) = (first.as_ref(), second.as_ref()) {
+        if !index.is_two_state() {
+            return Value::Int(Vec4::filled(1, Bit::X), Sign::Unsigned);
+        }
+    }
     let as_bound = |value: Option<&Value>| match value {
         Some(value @ Value::Int(_, _)) => value.to_i128(),
         _ => None,

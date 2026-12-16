@@ -95,7 +95,7 @@ fn from_assign(
     declared_type: &ParamType,
 ) -> Declared {
     let parsed = iapyx_syntax::ast::ParamAssign::from_syntax(assign.clone());
-    let name = parsed.name().unwrap_or_default().to_owned();
+    let name = super::simple_name(parsed.name().unwrap_or_default());
     let value = parsed.value();
     let is_type = value.as_ref().is_some_and(|node| node.kind() == DATA_TYPE);
     let ty = if is_type {
@@ -141,6 +141,14 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
                 || token.kind() == KW_string
         });
     let typed = list.child_node(DATA_TYPE);
+    // A typedef or class-scoped name is not an inferred type: its width and
+    // sign come from the declaration it names, which is not resolved yet.
+    if typed
+        .as_ref()
+        .is_some_and(|node| node.child_node(PATH_EXPR).is_some())
+    {
+        return ParamType::Unsupported("a parameter of a named type");
+    }
     let mut ranges = list
         .child_nodes(DIMENSION)
         .chain(typed.iter().flat_map(|node| node.child_nodes(DIMENSION)));

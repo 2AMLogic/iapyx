@@ -2,7 +2,7 @@
 //! their parameters, the generate constructs of each body as scopes, and the
 //! `defparam` overrides (IEEE 1364-2005 clause 12; IEEE 1800 clause 27).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode, GenerateKind, Item};
 use iapyx_syntax::syntax_kind::SyntaxKind::*;
@@ -122,6 +122,7 @@ pub(super) fn run(design: &mut super::Design, top: Option<&str>) {
         defparams: Vec::new(),
         defparam_values: BTreeMap::new(),
         defparam_diagnostics: Vec::new(),
+        defparam_targets: HashMap::new(),
         applied: HashSet::new(),
         applying: false,
         depth: 0,
@@ -206,7 +207,7 @@ fn instantiation_target(inst: &ast::Instantiation) -> Option<String> {
     if names.len() != 1 {
         return None;
     }
-    names[0].first_token_text().map(str::to_owned)
+    names[0].first_token_text().map(super::simple_name)
 }
 
 /// The simple name of an lvalue that is one identifier.
@@ -280,6 +281,10 @@ struct Builder {
     /// source order wins (IEEE 1364-2005 §12.2.1).
     defparam_values: BTreeMap<Vec<ScopeSegment>, BTreeMap<String, (usize, Value)>>,
     defparam_diagnostics: Vec<Diagnostic>,
+    /// The instance or construct node each defparam resolved to in the
+    /// first pass. A scope with the same path but another node is a
+    /// different instance, so the defparam does not apply to it.
+    defparam_targets: HashMap<usize, Option<SyntaxNode>>,
     applied: HashSet<usize>,
     /// Whether defparams are applied rather than collected: the second pass.
     applying: bool,
@@ -652,8 +657,12 @@ impl Builder {
         let Some(values) = self.defparam_values.get(&self.scope_segments(id)) else {
             return;
         };
+        let node = self.scopes[id].scope.node.clone();
         for param in &mut self.scopes[id].params {
             if let Some((index, value)) = values.get(&param.declared.name) {
+                if self.defparam_targets.get(index) != Some(&node) {
+                    continue;
+                }
                 self.applied.insert(*index);
                 param.given = Some(Given::Defparam(value.clone()));
                 param.origin = Origin::Defparam;
@@ -1222,6 +1231,18 @@ impl Builder {
             GenerateKind::Case(inner) => {
                 self.generate(design, scope, inner.syntax().clone(), number)
             }
+            // A loop is not a conditional: standing alone as the branch of
+            // one, it takes the branch's implicit block (IEEE 1800 §27.5).
+            GenerateKind::For(inner)
+                if matches!(construct, GenerateConstruct::If | GenerateConstruct::Case) =>
+            {
+                let spec = Block {
+                    name: None,
+                    construct,
+                    node: inner.syntax().clone(),
+                };
+                self.generate_scope(design, scope, spec, number, &[GenerateKind::For(inner)]);
+            }
             GenerateKind::For(inner) => {
                 self.generate(design, scope, inner.syntax().clone(), number)
             }
@@ -1358,7 +1379,7 @@ impl Builder {
         {
             let named = value.first_token().is_some_and(|token| token.kind() == DOT);
             let name = if named {
-                value.child_text(NAME).map(str::to_owned)
+                value.child_text(NAME).map(super::simple_name)
             } else {
                 None
             };
@@ -1403,6 +1424,14 @@ impl Builder {
             );
             return;
         };
+        if let Some(extra) = instance.syntax().child_nodes(DIMENSION).nth(1) {
+            self.report(
+                &extra,
+                file,
+                "not supported yet: a multidimensional instance array".to_owned(),
+            );
+            return;
+        }
         let mut bounds = array.children().filter(is_expression);
         let left = bounds.next().map(|bound| {
             let mut cx = Context {
@@ -1717,6 +1746,8 @@ impl Builder {
             let value = eval::eval_with_width(&mut cx, &defparam.expr, width);
             diagnostics.extend(self.diagnostics.drain(before..));
             if !matches!(value, Value::Error) {
+                self.defparam_targets
+                    .insert(index, self.scopes[target].scope.node.clone());
                 found
                     .entry(self.scope_segments(target))
                     .or_default()
