@@ -1851,6 +1851,29 @@ fn a_text_macro_left_unexpanded_and_an_attribute_are_read() {
 }
 
 #[test]
+fn a_specparam_declaration_is_reported_where_it_stands() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  specparam delay = 50, rise = 10;\n",
+        "  parameter p = 3;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!(
+            "top.sv:2:3: a specparam declaration ({}) is not elaborated yet",
+            Section::Specify.citation()
+        )]
+    );
+    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Specify]);
+    assert!(matches!(
+        &found.design.object(object(&found, "top.p")).kind,
+        ObjKind::Param { value: Some(value), .. } if value == &Const::int(3, 32, true)
+    ));
+}
+
+#[test]
 fn an_attribute_instance_does_not_rename_the_declaration_it_precedes() {
     let read = |language: Language, text: &str| {
         let unit = SourceUnit::file("top.v", Arc::from(text));
