@@ -27,9 +27,9 @@ things from here:
 | Layer | Module | What it does |
 |---|---|---|
 | Types | `data_type` | The data types of IEEE 1364-2005 clause 3 and IEEE 1800 clauses 6 and 7: vectors with an element, a signing and packed dimensions; the integer atom types; reals; strings; packed and unpacked structs and unions; enums; unpacked arrays with their dimensions. |
-| Values | `value` | A constant value: a [`Vec4`](../iapyx-value/src/vec4.rs) of `iapyx-value` with a signedness, a real, or a string; and the conversion an assignment makes to a target's type. |
+| Values | `value` | A constant value: a [`Vec4`](../iapyx-value/src/vec4.rs) of `iapyx-value` with a signedness, a real, a string, or an aggregate of these (the elements of an unpacked array, the members of an unpacked struct); and the conversion an assignment makes to a target's type. |
 | Literals | `literal`, `time` | Number and string literals read from their tokens; time units and the scale of time of a scope. |
-| The walk | `evaluator`, `expr`, `operators`, `constructs` | One recursive walk over an expression that gives its type and, when it is constant, its value. |
+| The walk | `evaluator`, `expr`, `operators`, `constructs` | One recursive walk over an expression that gives its type and, when it is constant, its value; the constructs that are not operators (calls, casts, `inside`, streaming, assignment patterns). |
 | Declarations | `declaration` | The type a declaration writes, and the bindings its names make: parameters, specparams, typedefs, variables, a function's return type. |
 | Functions | `const_fn`, `system` | A constant function run on constant arguments; the constant system functions. |
 | Names | `scope` | The [`Resolver`](../iapyx/src/typing/scope.rs) boundary and a flat table that answers it. |
@@ -75,6 +75,32 @@ allowed to overflow the stack. The bound is an [`Options`] field.
 
 [`Options`]: ../iapyx/src/typing/evaluator.rs
 
+## Aggregates
+
+A constant of an unpacked array type is a `Value::Array` of its elements, in
+the order of the outermost range from its left bound on; an element that
+has a range of its own is an array of its own. A constant of an unpacked
+struct type is a `Value::Struct` of its members, in the order of the
+declaration. A packed struct or union is an integral value as before.
+
+An assignment pattern has the type of its target (IEEE 1800-2017 §10.9),
+so it is read where a target is known: at the top of an initializer, in
+[`Evaluator::evaluate`] and [`Evaluator::check_assignment`]. A positional
+pattern gives a fixed-size unpacked array or an unpacked struct one value
+per element or member; each value is evaluated in the context of the type
+the declaration gives it and converted to that type, as an assignment
+converts (§10.8), and a pattern with another count is an error at the
+pattern. The other forms of pattern, and a pattern for a value of another
+type, are reported as unsupported at the element that has the form.
+
+An index of an array constant picks the element at the position the index
+has in the declared range. A member of a struct constant is the value
+stored for it. An index outside the range, or one with an `x` or a `z`,
+gives the default value of the element type (§11.5.1, Table 6-7), the same
+value a local of that type starts with in a constant function. An
+aggregate is bounded as a vector is: its values together may hold at most
+2^20 bits, and a wider one is reported, not allocated.
+
 ## Names
 
 Nothing here resolves a name. A [`Resolver`](../iapyx/src/typing/scope.rs)
@@ -99,10 +125,13 @@ evaluated with the same walk as any expression, including nested calls.
 A construct iapyx does not read is reported as *unsupported*, apart from
 the errors of the language, with the range of the construct; the
 [coverage table](typing-coverage.md) lists each with a test that proves
-it is reported where it is written. Today those are array constants and
-assignment patterns, the methods of strings and enums, `type ( ... )` as a
-data type, classes, interfaces, tagged unions, randomize, and any name or
-type in another scope.
+it is reported where it is written. Today those are the assignment
+patterns that are not positional and bare (with keys, `default`, a
+replication, a nested pattern), patterns and constants of dynamic,
+associative and queue types, an assignment to an element of an array in a
+constant function, the methods of strings and enums, `foreach` in a
+constant function, `type ( ... )` as a data type, classes, interfaces,
+tagged unions, randomize, and any name or type in another scope.
 
 ## Tests
 

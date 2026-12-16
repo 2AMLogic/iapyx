@@ -31,6 +31,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::Sign;
@@ -133,6 +134,19 @@ impl Evaluated {
         }
     }
 
+    /// Check the declared types even when only typing. When evaluating,
+    /// also check the aggregate shape supplied by the resolver before conversion.
+    pub(crate) fn incompatible_aggregate(&self, target: &DataType, want: bool) -> bool {
+        if (target.is_aggregate() || self.ty.is_aggregate())
+            && !target.accepts_aggregate_assignment(&self.ty)
+        {
+            return true;
+        }
+        want && self.value.as_ref().is_some_and(|value| {
+            (target.is_aggregate() || value.is_aggregate()) && !value.fits(target)
+        })
+    }
+
     pub(crate) fn error() -> Self {
         Self::new(DataType::Error, None)
     }
@@ -177,22 +191,76 @@ impl<'a> Evaluator<'a> {
     /// The value of the constant expression `expr`. With a `target`, the
     /// expression is evaluated in the width of the target and its value is
     /// converted to the target's type, as an assignment does (§5.4.1); with
-    /// none, on its own. `None` when the expression is not constant or
-    /// reports a diagnostic.
+    /// none, on its own. An assignment pattern at the top of `expr` takes
+    /// `target` for its type (IEEE 1800-2017 §10.9). `None` when the
+    /// expression is not constant, reports a diagnostic or is a value that
+    /// cannot take an aggregate target.
     pub fn evaluate(&mut self, expr: &SyntaxNode, target: Option<&DataType>) -> Option<Value> {
+        if let Some(evaluated) = self.assignment_pattern(expr, target, true) {
+            return evaluated.value;
+        }
         let context = target.map_or(SELF, Context::of_target);
         let result = self.eval(expr, context, true);
-        match (result.value, target) {
-            (Some(value), Some(target)) => Some(value.convert_to(target)),
-            (value, _) => value,
+        let Some(target) = target else {
+            return result.value;
+        };
+        if result.incompatible_aggregate(target, true) {
+            self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
+            return None;
         }
+        result.value.map(|value| value.convert_to(target))
     }
 
     /// Types `expr` as the right-hand side of an assignment to `target`
     /// without asking for a value: an initializer of a variable or a net is
-    /// not a constant expression, so only its type is checked.
+    /// not a constant expression, so only its type is checked. An assignment
+    /// pattern at its top has its elements typed one by one, in the types
+    /// the target declares for them.
     pub fn check_assignment(&mut self, expr: &SyntaxNode, target: &DataType) {
-        self.eval(expr, Context::of_target(target), false);
+        if self.assignment_pattern(expr, Some(target), false).is_some() {
+            return;
+        }
+        let result = self.eval(expr, Context::of_target(target), false);
+        if result.incompatible_aggregate(target, false) {
+            self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
+        }
+    }
+
+    /// The error of an expression of one type where an aggregate of another
+    /// is assigned to (IEEE 1800-2017 §6.22).
+    fn cannot_take(&mut self, range: TextRange, text: &str, from: &DataType, target: &DataType) {
+        self.diags.error(
+            range,
+            format!("`{text}` is a value of type `{from}`, and the target has type `{target}`"),
+        );
+    }
+
+    /// An assignment pattern at the top of `expr`, through any grouping
+    /// parentheses, typed by `target` (IEEE 1800-2017 §10.9).
+    fn assignment_pattern(
+        &mut self,
+        expr: &SyntaxNode,
+        target: Option<&DataType>,
+        want: bool,
+    ) -> Option<Evaluated> {
+        let mut expr = expr.clone();
+        let start_depth = self.spendings.depth.get();
+        for depth in start_depth..self.options.max_depth {
+            let Unwrapped::Node(node) = Self::unwrap(&expr) else {
+                return None;
+            };
+            if node.kind() == SyntaxKind::PAREN_EXPR {
+                expr = ast::ParenExpr::from_syntax(node).inner()?;
+                continue;
+            }
+            let pattern = ast::AssignPattern::cast(node)?;
+            self.spendings.depth.set(depth + 1);
+            let evaluated = self.assign_pattern(&pattern, target, want);
+            self.spendings.depth.set(start_depth);
+            return Some(evaluated);
+        }
+        // Let ordinary evaluation report the depth limit.
+        None
     }
 
     /// The scale of time of the scope.
@@ -266,5 +334,16 @@ pub(crate) fn checked_width(width: u32, what: &str) -> Result<u32, String> {
         ))
     } else {
         Ok(width)
+    }
+}
+
+/// [`checked_width`] for the bits of an aggregate, which may not fit in 32.
+pub(crate) fn checked_total(bits: u128, what: &str) -> Result<(), String> {
+    if bits > u128::from(MAX_WIDTH) {
+        Err(format!(
+            "{what} would be {bits} bits wide: the widest a value may be is {MAX_WIDTH}"
+        ))
+    } else {
+        Ok(())
     }
 }

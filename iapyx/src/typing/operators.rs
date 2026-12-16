@@ -25,6 +25,10 @@ fn type_of_branches(if_true: &DataType, if_false: &DataType) -> DataType {
     if *if_true == DataType::String && *if_false == DataType::String {
         return DataType::String;
     }
+    // Branches of one enum type keep it (IEEE 1800-2017 §11.4.11).
+    if matches!(if_true, DataType::Enum(_)) && if_true == if_false {
+        return if_true.clone();
+    }
     let sign = signs_together(
         if_true.sign().unwrap_or_default(),
         if_false.sign().unwrap_or_default(),
@@ -789,14 +793,48 @@ impl Evaluator<'_> {
                 format!("the condition of `?:` shall be integral, real or a string, not `{condition_type}`"),
             );
         }
+        let aggregate = true_type.is_aggregate() || false_type.is_aggregate();
+        if aggregate
+            && !(true_type.is_aggregate()
+                && false_type.is_aggregate()
+                && true_type.equivalent_element(&false_type))
+        {
+            return self.error(
+                node.text_range(),
+                format!("the branches of `?:` are `{true_type}` and `{false_type}`"),
+            );
+        }
         if !want {
-            return Evaluated::new(type_of_branches(&true_type, &false_type), None);
+            let ty = if aggregate {
+                true_type
+            } else {
+                type_of_branches(&true_type, &false_type)
+            };
+            return Evaluated::new(ty, None);
         }
         let condition = self.eval_element(condition, SELF, want);
         if condition.ty == DataType::Error {
             return Self::poison();
         }
         let truth = condition.value.as_ref().and_then(truth_of);
+        if aggregate {
+            let selected = match truth {
+                Some(true) => if_true,
+                Some(false) => if_false,
+                None => {
+                    return self.unsupported(
+                        node.text_range(),
+                        "an ambiguous condition with unpacked branches",
+                    );
+                }
+            };
+            let branch = self.value_of_element(selected, SELF, true);
+            return if branch.ty == DataType::Error {
+                branch
+            } else {
+                Evaluated::new(true_type, branch.value)
+            };
+        }
         if true_type.is_real() || false_type.is_real() {
             if !numeric(&true_type) || !numeric(&false_type) {
                 return self.error(
@@ -878,10 +916,12 @@ impl Evaluator<'_> {
             _ => None,
         }
         .map(|bits| Value::Int(bits, sign));
-        Evaluated::new(
-            DataType::Vector(VectorType::of_width(width, own_sign)),
-            value,
-        )
+        let result = if matches!(true_type, DataType::Enum(_)) && true_type == false_type {
+            true_type
+        } else {
+            DataType::Vector(VectorType::of_width(width, own_sign))
+        };
+        Evaluated::new(result, value)
     }
 
     /// A branch of `?:`: run when `run` is set, and only typed otherwise, so a

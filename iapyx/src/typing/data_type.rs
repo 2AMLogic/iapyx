@@ -25,14 +25,32 @@ impl Range {
         Self { left, right }
     }
 
-    /// How many elements the range has.
+    /// Exact cardinality, unless the range spans all 2^128 index values.
+    pub(crate) fn checked_len(&self) -> Option<u128> {
+        self.left.abs_diff(self.right).checked_add(1)
+    }
+
+    /// The width for packed-width arithmetic, saturating at its representation limit.
     pub fn width(&self) -> u32 {
-        self.left.abs_diff(self.right) as u32 + 1
+        u32::try_from(self.left.abs_diff(self.right))
+            .unwrap_or(u32::MAX)
+            .saturating_add(1)
     }
 
     /// Whether the left bound is the smaller one.
     pub fn is_ascending(&self) -> bool {
         self.left < self.right
+    }
+
+    /// The position of an index in the order of the range, counting from
+    /// its left bound: `Some(0)` for the left bound itself, and `None` for
+    /// an index outside the range (IEEE 1364-2005 §3.10: the left bound is
+    /// the first element, whichever way the range runs).
+    pub fn position(&self, index: i128) -> Option<usize> {
+        if !(self.left.min(self.right)..=self.left.max(self.right)).contains(&index) {
+            return None;
+        }
+        usize::try_from(self.left.abs_diff(index)).ok()
     }
 }
 
@@ -317,6 +335,32 @@ pub enum ArrayDimension {
     Associative(Box<DataType>),
 }
 
+impl ArrayDimension {
+    fn equivalent(&self, from: &Self) -> bool {
+        match (self, from) {
+            (Self::Fixed(a), Self::Fixed(b)) => {
+                a.left.abs_diff(a.right) == b.left.abs_diff(b.right)
+            }
+            (Self::Associative(a), Self::Associative(b)) => a.equivalent_element(b),
+            _ => self == from,
+        }
+    }
+
+    /// The outer dimension may change between fixed, dynamic and queue
+    /// forms in an assignment (§7.6). A fixed target needs a matching
+    /// length, which can only be checked statically for a fixed source.
+    fn accepts_assignment(&self, from: &Self) -> bool {
+        match (self, from) {
+            (
+                Self::Dynamic | Self::Queue { .. },
+                Self::Fixed(_) | Self::Dynamic | Self::Queue { .. },
+            )
+            | (Self::Fixed(_), Self::Dynamic | Self::Queue { .. }) => true,
+            _ => self.equivalent(from),
+        }
+    }
+}
+
 impl fmt::Display for ArrayDimension {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -345,7 +389,7 @@ impl ArrayType {
         let mut count = 1u128;
         for dim in &self.dims {
             match dim {
-                ArrayDimension::Fixed(range) => count = count.checked_mul(range.width() as u128)?,
+                ArrayDimension::Fixed(range) => count = count.checked_mul(range.checked_len()?)?,
                 _ => return None,
             }
         }
@@ -452,6 +496,86 @@ impl DataType {
     /// Whether the type is a real.
     pub fn is_real(&self) -> bool {
         matches!(self, Self::Real(_))
+    }
+
+    /// Whether the type is an aggregate a constant holds part by part: an
+    /// unpacked array or a struct that is not packed (IEEE 1800-2017 §6.4).
+    pub fn is_aggregate(&self) -> bool {
+        matches!(
+            self,
+            Self::Array(_) | Self::Struct(StructType { packed: false, .. })
+        )
+    }
+
+    /// Equivalent element types for an unpacked aggregate assignment
+    /// (§6.22.2). Fixed array dimensions correspond by length.
+    pub(crate) fn equivalent_element(&self, from: &Self) -> bool {
+        match (self, from) {
+            (Self::Named(_) | Self::Error, _) | (_, Self::Named(_) | Self::Error) => true,
+            (Self::Array(a), Self::Array(b)) => matches!(
+                (a.dims.first(), b.dims.first()),
+                (Some(x), Some(y))
+                    if x.equivalent(y) && a.element_type().equivalent_element(&b.element_type())
+            ),
+            (Self::Enum(_), _) | (_, Self::Enum(_)) => self == from,
+            (a, b) if a.is_integral() && b.is_integral() => {
+                a.bit_width() == b.bit_width()
+                    && a.sign() == b.sign()
+                    && a.is_two_state() == b.is_two_state()
+            }
+            (
+                Self::Real(RealType::Real | RealType::Realtime),
+                Self::Real(RealType::Real | RealType::Realtime),
+            ) => true,
+            _ => self == from,
+        }
+    }
+
+    /// Declared compatibility for an aggregate assignment (§6.22, §7.6).
+    /// Array element types must be equivalent, even when the outer
+    /// dimensions allow different array kinds.
+    pub(crate) fn accepts_aggregate_assignment(&self, from: &Self) -> bool {
+        if let (Self::Array(target), Self::Array(source)) = (self, from) {
+            return match (target.dims.first(), source.dims.first()) {
+                (Some(a), Some(b)) => {
+                    a.accepts_assignment(b)
+                        && target
+                            .element_type()
+                            .equivalent_element(&source.element_type())
+                }
+                _ => false,
+            };
+        }
+        self.equivalent_element(from)
+    }
+
+    /// The bits a value of the type holds: the width of an integral type,
+    /// 64 or 32 of a real, 8 of a string, and the sum over the parts of an
+    /// aggregate. `None` when an aggregate has a dimension that is not
+    /// fixed, or a part that is no value here. A constant is bounded by it
+    /// as a vector is by [`MAX_WIDTH`](crate::typing::literal::MAX_WIDTH).
+    pub fn value_bits(&self) -> Option<u128> {
+        match self {
+            Self::Array(array) => {
+                let ArrayDimension::Fixed(range) = array.dims.first()? else {
+                    return None;
+                };
+                range
+                    .checked_len()?
+                    .checked_mul(array.element_type().value_bits()?)
+            }
+            Self::Struct(StructType {
+                packed: false,
+                members,
+                ..
+            }) => members.iter().try_fold(0u128, |bits, member| {
+                bits.checked_add(member.ty.value_bits()?)
+            }),
+            Self::Real(RealType::Shortreal) => Some(32),
+            Self::Real(_) => Some(64),
+            Self::String => Some(8),
+            _ => self.bit_width().map(Into::into),
+        }
     }
 
     /// The signedness of an integral type.
@@ -672,11 +796,33 @@ mod tests {
 
     #[test]
     fn ranges_arrays_and_display() {
+        assert_eq!(Range::new(i128::MIN, i128::MAX).checked_len(), None);
+        assert_eq!(
+            Range::new(i128::MAX, i128::MIN + 1).checked_len(),
+            Some(u128::MAX)
+        );
         assert_eq!(Range::new(7, 0).width(), 8);
         assert_eq!(Range::new(0, 7).width(), 8);
         assert_eq!(Range::new(-3, 3).width(), 7);
         assert!(!Range::new(7, 0).is_ascending());
         assert!(Range::new(0, 7).is_ascending());
+        // A position counts from the left bound, whichever way the range
+        // runs, and an index outside the range has none.
+        assert_eq!(Range::new(7, 0).position(7), Some(0));
+        assert_eq!(Range::new(7, 0).position(0), Some(7));
+        assert_eq!(Range::new(7, 0).position(8), None);
+        assert_eq!(Range::new(7, 0).position(-1), None);
+        assert_eq!(Range::new(0, 7).position(0), Some(0));
+        assert_eq!(Range::new(0, 7).position(7), Some(7));
+        assert_eq!(Range::new(0, 7).position(8), None);
+        assert_eq!(Range::new(0, 7).position(-1), None);
+        assert_eq!(Range::new(4, 7).position(5), Some(1));
+        assert_eq!(Range::new(7, 4).position(5), Some(2));
+        assert_eq!(Range::new(-3, 3).position(-3), Some(0));
+        assert_eq!(Range::new(3, -3).position(-3), Some(6));
+        assert_eq!(Range::new(2, 2).position(2), Some(0));
+        assert_eq!(Range::new(2, 2).position(3), None);
+        assert_eq!(Range::new(2, 2).position(1), None);
         let array = ArrayType {
             element: Box::new(DataType::int()),
             dims: vec![
@@ -690,6 +836,36 @@ mod tests {
             DataType::Array(array.clone()).to_string(),
             "int $ [0:3] [2:0]"
         );
+        // The bits of an aggregate's values bound it as a vector is bounded.
+        assert!(DataType::Array(array.clone()).is_aggregate());
+        assert!(!DataType::Array(array.clone()).is_integral());
+        assert_eq!(DataType::Array(array.clone()).value_bits(), Some(12 * 32));
+        assert_eq!(DataType::int().value_bits(), Some(32));
+        assert_eq!(DataType::real().value_bits(), Some(64));
+        assert_eq!(DataType::shortreal().value_bits(), Some(32));
+        assert_eq!(DataType::String.value_bits(), Some(8));
+        assert_eq!(
+            record(
+                false,
+                false,
+                vec![
+                    ("a", DataType::int()),
+                    ("b", DataType::vector(8, Sign::Unsigned)),
+                    ("r", DataType::real()),
+                ]
+            )
+            .value_bits(),
+            Some(32 + 8 + 64)
+        );
+        assert_eq!(
+            DataType::Array(ArrayType {
+                element: Box::new(DataType::int()),
+                dims: vec![ArrayDimension::Queue { bound: None }],
+            })
+            .value_bits(),
+            None
+        );
+        assert_eq!(DataType::Chandle.value_bits(), None);
         let queue = ArrayType {
             element: Box::new(DataType::int()),
             dims: vec![

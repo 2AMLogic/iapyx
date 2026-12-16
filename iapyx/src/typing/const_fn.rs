@@ -17,7 +17,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::DataType;
 use crate::typing::evaluator::{Context, Evaluated, Evaluator};
-use crate::typing::expr::{integral_bits, signs_together, Selection};
+use crate::typing::expr::{integral_bits, signs_together, Selected, Selection};
 use crate::typing::operators::Operand;
 use crate::typing::scope::{Binding, Resolver};
 use crate::typing::time::TimeScale;
@@ -86,20 +86,6 @@ type Ran = Result<Flow, ()>;
 fn fail(evaluator: &mut Evaluator<'_>, range: TextRange, message: impl Into<String>) -> Ran {
     evaluator.diags.error(range, message);
     Err(())
-}
-
-/// Default initialization of the types represented by a constant value
-/// (IEEE 1800-2017 Table 6-7).
-fn initial(ty: &DataType) -> Option<Value> {
-    if let Some(width) = ty.bit_width() {
-        let bit = if ty.is_two_state() { Bit::Zero } else { Bit::X };
-        return Some(Value::filled(bit, width, ty.sign().unwrap_or_default()));
-    }
-    match ty {
-        DataType::Real(_) => Some(Value::Real(0.0)),
-        DataType::String => Some(Value::Str(Vec::new())),
-        _ => None,
-    }
 }
 
 /// Whether a value may be read as a condition.
@@ -201,20 +187,32 @@ impl Evaluator<'_> {
         }
         // A port with no type of its own has the type of the port before it,
         // as `input int a, b` makes `b` an `int` too (IEEE 1800-2017 §13.3).
-        let mut previous = None;
+        let mut previous = DataType::logic();
         for (port, actual) in ports.iter().zip(actuals) {
             let Some(port_name) = port.name().map(str::to_owned) else {
                 continue;
             };
-            let own = self.in_scope(declaring_scope).type_in(port.syntax());
-            let port_type = own
-                .clone()
-                .or_else(|| declared.get(&port_name).cloned())
-                .or_else(|| previous.clone())
-                .unwrap_or_else(DataType::logic);
-            if own.is_some() {
-                previous = own;
+            let mut signature = self.in_scope(declaring_scope);
+            let explicit = signature.type_in(port.syntax());
+            // Inherit the base type only. Each ANSI declarator supplies its
+            // own unpacked dimensions. A separate body declaration already
+            // includes the dimensions of its declarator.
+            let body_type = declared.get(&port_name).filter(|_| explicit.is_none());
+            if let Some(base) = explicit {
+                previous = base;
             }
+            let port_type = if let Some(ty) = body_type {
+                ty.clone()
+            } else {
+                match port
+                    .syntax()
+                    .child_node(SyntaxKind::DECL_ITEM)
+                    .and_then(ast::DeclItem::cast)
+                {
+                    Some(item) => signature.with_dimensions(&previous, &item),
+                    None => previous.clone(),
+                }
+            };
             if port_type == DataType::Error {
                 return None;
             }
@@ -224,6 +222,7 @@ impl Evaluator<'_> {
                 Some(ast::Expr::Node(ast::ExprKind::Paren(paren))) => paren.inner().is_some(),
                 Some(_) => true,
             });
+            let supplied_range = supplied.map_or(range, |argument| argument.syntax().text_range());
             let evaluated = if let Some(argument) = supplied {
                 self.argument(argument, ctx, want)
             } else if let Some(default) = port.default_value() {
@@ -243,6 +242,16 @@ impl Evaluator<'_> {
                 self.diags.error(
                     range,
                     format!("the argument `{port_name}` of `{name}` is not a constant"),
+                );
+                return None;
+            }
+            if evaluated.incompatible_aggregate(&port_type, want) {
+                self.diags.error(
+                    supplied_range,
+                    format!(
+                        "the argument `{port_name}` of `{name}` is a value of type `{}`, and the port has type `{port_type}`",
+                        evaluated.ty
+                    ),
                 );
                 return None;
             }
@@ -365,7 +374,7 @@ impl Evaluator<'_> {
                         .and_then(|binding| binding.value().cloned())
                     {
                         Some(value) => Some(value.convert_to(&item_type)),
-                        None => initial(&item_type),
+                        None => Value::initial(&item_type),
                     };
                     variables.insert(
                         declared_name.clone(),
@@ -384,7 +393,7 @@ impl Evaluator<'_> {
             name.to_owned(),
             Binding::Value {
                 ty: return_type.clone(),
-                value: initial(return_type),
+                value: Value::initial(return_type),
             },
         );
         let mut frame = Frame {
@@ -556,7 +565,7 @@ impl Frame {
             let item_type = self.read(evaluator, |inner| inner.with_dimensions(&ty, &declared));
             let value = match declared.value() {
                 Some(init) => Some(self.value_of(evaluator, &init, Some(&item_type))?),
-                None => initial(&item_type),
+                None => Value::initial(&item_type),
             };
             let previous = self.variables.insert(
                 name.clone(),
@@ -1029,7 +1038,8 @@ impl Frame {
     }
 
     /// Resolve each select once, using the remaining packed dimensions to
-    /// interpret the next index.
+    /// interpret the next index. A select that names an element of an array
+    /// is not assigned yet.
     fn selection_path(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -1044,11 +1054,22 @@ impl Frame {
             .clone();
         let mut path = Vec::new();
         for select in selects {
-            let (selection, width) = self
+            match self
                 .read(evaluator, |inner| inner.selection(&ty, select, true))
-                .map_err(|_| ())?;
-            path.push(selection);
-            ty = Evaluator::selected_type(&ty, width);
+                .map_err(|_| ())?
+            {
+                Selected::Bits(selection, width) => {
+                    path.push(selection);
+                    ty = Evaluator::selected_type(&ty, width);
+                }
+                Selected::Element(_) => {
+                    evaluator.diags.unsupported(
+                        select.text_range(),
+                        "an assignment to an element of an array in a constant function",
+                    );
+                    return Err(());
+                }
+            }
         }
         Ok((ty, path))
     }
