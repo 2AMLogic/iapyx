@@ -85,6 +85,10 @@ pub(crate) struct Builder {
     /// header, where a port name binds to its declaration in the body
     /// wherever that is written (IEEE 1800 §23.2.2.1).
     pub(super) binding_ports: bool,
+    /// The `.name` connections that would give a generic interface port its
+    /// interface implicitly (§25.3.3). The instantiation reports them, so
+    /// the walk does not read their name again.
+    pub(super) implicit_ports: Vec<SyntaxNode>,
 }
 
 impl Builder {
@@ -119,6 +123,7 @@ impl Builder {
             split_ports: BTreeSet::new(),
             typed: Vec::new(),
             binding_ports: false,
+            implicit_ports: Vec::new(),
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();
