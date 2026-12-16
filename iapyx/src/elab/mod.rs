@@ -510,7 +510,8 @@ impl Elaborator {
     /// is reported (IEEE 1364-2005 clause 8).
     fn add_primitive(&mut self, node: SyntaxNode) {
         let loc = self.loc(&node);
-        let name = node.descendant_text(NAME).unwrap_or_default();
+        let primitive = ast::UdpDecl::from_syntax(node.clone());
+        let name = primitive.name().unwrap_or_default();
         let def = self.builder.add_def(Def {
             name: name.to_owned(),
             kind: DefKind::Udp,
