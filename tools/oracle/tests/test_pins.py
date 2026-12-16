@@ -40,6 +40,12 @@ INLINE_MARKDOWN = re.compile(
     r"(?P=mark)(?![^\W_])"
 )
 CODE_FENCE = re.compile(r"^ {0,3}(`{3,}(?!`)(?=[^`]*$)|~{3,})(.*)")
+QUOTE_PREFIX = re.compile(r"^ {0,3}> ?")
+LIST_PREFIX = re.compile(r"^( {0,3}(?:[-+*]|[0-9]{1,9}[.)]))( +|$)")
+PARAGRAPH_BREAK = re.compile(
+    r"^ {0,3}(?:#{1,6}(?: |$)|(?:\* *){3,}$|(?:- *){3,}$|(?:_ *){3,}$)"
+)
+SETEXT_UNDERLINE = re.compile(r"^ {0,3}(?:=+|-+) *$")
 PIN_OF = {
     "verilator": "verilator",
     "icarus verilog": "iverilog",
@@ -162,6 +168,68 @@ def without_emphasis(line):
         line = unwrapped
 
 
+def version_match_lines(text):
+    """Unwrap prose emphasis while keeping code and line numbers intact."""
+    containers = []
+    fence = ""
+    paragraph = False
+    for line in text.split("\n"):
+        content = line.expandtabs(4)
+        # A list item continues by indentation. A quote requires its marker
+        # on every code line. Leaving either container ends its fence.
+        for index, indent in enumerate(containers):
+            if indent is None:
+                quote = QUOTE_PREFIX.match(content)
+                if quote:
+                    content = content[quote.end():]
+                    continue
+            elif content.startswith(" " * indent) or not content.strip():
+                content = content[indent:]
+                continue
+            del containers[index:]
+            fence = ""
+            paragraph = False
+            break
+
+        # Inside a fence, a list or quote marker can be literal code.
+        paragraph_break = False
+        while not fence:
+            if PARAGRAPH_BREAK.match(content) or (
+                paragraph and SETEXT_UNDERLINE.match(content)
+            ):
+                paragraph_break = True
+                break
+            quote = QUOTE_PREFIX.match(content)
+            item = LIST_PREFIX.match(content)
+            if quote:
+                containers.append(None)
+                content = content[quote.end():]
+            elif item:
+                marker, spaces = item.groups()
+                padding = len(spaces) if 1 <= len(spaces) <= 4 else 1
+                indent = len(marker) + padding
+                containers.append(indent)
+                content = content[indent:]
+            else:
+                break
+            paragraph = False
+
+        marker = CODE_FENCE.match(content)
+        if fence or marker:
+            if not fence:
+                fence = marker[1]
+            elif marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            paragraph = False
+            yield line
+        elif not paragraph and content.startswith("    "):
+            yield line
+        else:
+            # Indentation can continue a paragraph without opening code.
+            paragraph = bool(content.strip()) and not paragraph_break
+            yield without_emphasis(line)
+
+
 def version_problems(relative, text, pins):
     """Where a document names a run of a simulator at a version other than
     its pin, one `path:line: ...` string per naming."""
@@ -170,17 +238,7 @@ def version_problems(relative, text, pins):
         if text is None:
             return [f"{relative}: no table with the header {list(REGISTER_HEADER)}"]
     problems = []
-    fence = ""
-    for number, line in enumerate(text.split("\n"), 1):
-        marker = CODE_FENCE.match(line)
-        if marker:
-            run, info = marker.groups()
-            if not fence:
-                fence = run
-            elif run.startswith(fence) and not info.strip():
-                fence = ""
-        elif not fence:
-            line = without_emphasis(line)
+    for number, line in enumerate(version_match_lines(text), 1):
         for name, version in NAMED_VERSION.findall(line):
             tool = PIN_OF[name.lower()]
             if version.replace("_", ".") != pins[tool]["version"]:
@@ -408,6 +466,23 @@ class RecordedVersionTest(unittest.TestCase):
                         " pins.toml pins iverilog 13.0"
                     ],
                 )
+        report = "Tested with Verilator **5.050**.\n"
+        for text, number in (
+            ("- ```sh\n  make test\n  ```\n\n" + report, 5),
+            ("- ```sh\n  make test\n\n" + report, 4),
+            ("> ```sh\n> make test\n\n" + report, 4),
+            ("Tested with\n    Verilator **5.050**.\n", 2),
+            ("    Verilator 5.050\n", 1),
+            ("> ```text\n> Verilator 5.050\n> ```\n", 2),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(
+                    version_problems("README.md", text, self.PINS),
+                    [
+                        f"README.md:{number}: names a run of Verilator 5.050;"
+                        " pins.toml pins verilator 5.054"
+                    ],
+                )
 
     def test_a_version_that_is_not_a_run_passes(self):
         for text in (
@@ -423,6 +498,11 @@ class RecordedVersionTest(unittest.TestCase):
             "Run `_verilator 5.050` or `_verilator_ 5.050`.\n",
             "**Run `ls *verilator* 5.050`.**\n",
             "```sh\nls *verilator* 5.050\n```\n",
+            "    ls *verilator* 5.050\n",
+            "Search the cache\n-\n    ls *verilator* 5.050\n",
+            "> ```sh\n> ls *verilator* 5.050\n> ```\n",
+            "1. > ~~~sh\n   > ls *verilator* 5.050\n   > ~~~\n",
+            "- Search the cache:\n\n      ls *verilator* 5.050\n",
         ):
             with self.subTest(text=text):
                 self.assertEqual(version_problems("README.md", text, self.PINS), [])
