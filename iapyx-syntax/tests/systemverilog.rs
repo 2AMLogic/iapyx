@@ -1883,6 +1883,14 @@ fn position(source: &str, needle: &str) -> (u32, u32) {
     (line, column)
 }
 
+/// Whether `keyword` is a token directly under `node`: the construct
+/// closed with it, and no recovery inside swallowed it.
+fn closes_with(node: &SyntaxNode, keyword: SyntaxKind) -> bool {
+    node.children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .any(|token| token.kind() == keyword)
+}
+
 #[test]
 fn a_list_element_that_reads_nothing_is_reported_once_with_or_without_white_space() {
     // Each pair differs only in the white space before the offending
@@ -1958,6 +1966,103 @@ fn a_list_element_that_reads_nothing_is_reported_once_with_or_without_white_spac
                 source,
                 "the tree does not round-trip"
             );
+        }
+    }
+}
+
+#[test]
+fn a_stray_token_after_a_statement_is_reported_once_and_the_statements_around_it_are_whole() {
+    // A token that cannot start a statement and that no statement reads,
+    // after a good statement: it is reported once, at the token, in every
+    // loop that reads statements, and the statements and the closer around
+    // it are whole. Each pair differs only in the white space before the
+    // offending token.
+    let cases: [(&str, &str, &str, SyntaxKind, SyntaxKind); 5] = [
+        (
+            "module m;\n  always_comb begin\n    x = 1;\n    +\n    y = 2;\n  end\nendmodule\n",
+            "module m;\n  always_comb begin\n    x = 1;+\n    y = 2;\n  end\nendmodule\n",
+            "+",
+            SEQ_BLOCK,
+            KW_end,
+        ),
+        (
+            "module m;\n  initial fork\n    x = 1;\n    )\n    y = 2;\n  join_none\nendmodule\n",
+            "module m;\n  initial fork\n    x = 1;)\n    y = 2;\n  join_none\nendmodule\n",
+            ")",
+            PAR_BLOCK,
+            KW_join_none,
+        ),
+        (
+            "module m;\n  function automatic void f();\n    begin\n      x = 1;\n      +\n      y = 2;\n    end\n  endfunction\nendmodule\n",
+            "module m;\n  function automatic void f();\n    begin\n      x = 1;+\n      y = 2;\n    end\n  endfunction\nendmodule\n",
+            "+",
+            SEQ_BLOCK,
+            KW_end,
+        ),
+        (
+            "module m;\n  function automatic int f;\n    x = 1;\n    )\n    y = 2;\n  endfunction\nendmodule\n",
+            "module m;\n  function automatic int f;\n    x = 1;)\n    y = 2;\n  endfunction\nendmodule\n",
+            ")",
+            FUNCTION_DECL,
+            KW_endfunction,
+        ),
+        (
+            "module m;\n  task automatic t;\n    begin\n      x = 1;\n      )\n      y = 2;\n    end\n  endtask\nendmodule\n",
+            "module m;\n  task automatic t;\n    begin\n      x = 1;)\n      y = 2;\n    end\n  endtask\nendmodule\n",
+            ")",
+            SEQ_BLOCK,
+            KW_end,
+        ),
+    ];
+    for (spaced, tight, stray, construct, closer) in cases {
+        for source in [spaced, tight] {
+            let parsed = parse_systemverilog(source);
+            let rendered = parsed.render("test.sv");
+            let diagnostics = parsed.diagnostics();
+            assert_eq!(diagnostics.len(), 1, "{source}\n{rendered}");
+            assert_eq!(
+                diagnostics[0].message,
+                format!("expected a statement, found `{stray}`"),
+                "{source}"
+            );
+            let span = parsed.line_index().span(source, diagnostics[0].range.start);
+            assert_eq!(
+                (span.line, span.column),
+                position(source, stray),
+                "{source}\n{rendered}"
+            );
+            let root = parsed.syntax();
+            let node = root.descendant(construct).unwrap();
+            assert!(closes_with(&node, closer), "{source}\n{}", dump(&root));
+            // The statements before and after are whole, and the recovery
+            // holds the stray token alone.
+            let read: Vec<(SyntaxKind, String)> = node
+                .children()
+                .filter(|child| matches!(child.kind(), STMT | ERROR))
+                .map(|child| (child.kind(), child.text().to_string()))
+                .collect();
+            assert_eq!(
+                read,
+                [
+                    (STMT, "x = 1;".to_string()),
+                    (ERROR, stray.to_string()),
+                    (STMT, "y = 2;".to_string())
+                ],
+                "{source}\n{}",
+                dump(&root)
+            );
+            // A function, a task or a module around it closes with its
+            // keyword.
+            for (enclosing, keyword) in [
+                (FUNCTION_DECL, KW_endfunction),
+                (TASK_DECL, KW_endtask),
+                (MODULE_DECL, KW_endmodule),
+            ] {
+                if let Some(outer) = root.descendant(enclosing) {
+                    assert!(closes_with(&outer, keyword), "{source}\n{}", dump(&root));
+                }
+            }
+            assert_eq!(root.text(), source, "the tree does not round-trip");
         }
     }
 }
@@ -3791,6 +3896,54 @@ fn wait_order_waits_for_its_events_in_order() {
     let verilog = parse("module m; event a, b; initial wait_order(a, b); endmodule\n");
     assert!(verilog.is_ok());
     assert_eq!(node(&verilog, TASK_ENABLE).text(), "wait_order(a, b);");
+}
+
+#[test]
+fn a_stray_token_before_a_missing_closer_leaves_both_reported() {
+    // The report of the skipped token does not hide a closer that is missing
+    // on its own: both are reported, the token first.
+    for source in [
+        "module m; initial begin x = 1; +\n",
+        "module m; function f; x = 1; +\n",
+        "module m; task t; x = 1; +\n",
+    ] {
+        let parse = parse_systemverilog(source);
+        let rendered = parse.render("t.v");
+        let diagnostics = parse.diagnostics();
+        assert_eq!(diagnostics.len(), 2, "{source}\n{rendered}");
+        assert_eq!(
+            diagnostics[0].message, "expected a statement, found `+`",
+            "{rendered}"
+        );
+        let plus = parse.line_index().span(source, diagnostics[0].range.start);
+        assert_eq!(
+            (plus.line, plus.column),
+            position(source, "+"),
+            "{rendered}"
+        );
+        let closer = parse.line_index().span(source, diagnostics[1].range.start);
+        assert_eq!((closer.line, closer.column), (2, 1), "{rendered}");
+        assert_eq!(parse.syntax().text(), source);
+    }
+}
+
+#[test]
+fn a_stray_token_the_lexer_reported_is_reported_once() {
+    // The lexer reports these before parsing; the recovery adds nothing.
+    for source in [
+        "module m;\n  initial begin\n    x = 1;\n    \u{a7}\n    y = 2;\n  end\nendmodule\n",
+        "module m;\n  initial begin\n    x = 1;\n    \"open\n    y = 2;\n  end\nendmodule\n",
+    ] {
+        let parse = parse_systemverilog(source);
+        let rendered = parse.render("t.v");
+        let diagnostics = parse.diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{source}\n{rendered}");
+        assert!(
+            !diagnostics[0].message.starts_with("expected a statement"),
+            "{rendered}"
+        );
+        assert_eq!(parse.syntax().text(), source);
+    }
 }
 
 // ---- review of #155: regressions through the public parser and view ------

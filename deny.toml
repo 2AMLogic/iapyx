@@ -18,10 +18,14 @@ version = 2
 confidence-threshold = 0.8
 # The licences a dependency may carry: the list in CONTRIBUTING.md, and no
 # others. Admitting one is a pull request of its own that names the dependency
-# which needs it.
+# which needs it. `Apache-2.0 WITH LLVM-exception` was admitted that way for
+# Cranelift, the code generator the `jit` feature of `tools/kernel-exec` uses
+# (PR #47). Its exception only drops the attribution requirement for combined
+# works, so it is more permissive than `Apache-2.0`. Ruling recorded in #53.
 allow = [
     "MIT",
     "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "ISC",

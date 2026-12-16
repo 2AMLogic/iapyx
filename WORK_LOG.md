@@ -12,6 +12,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-16
 
+- **PR #161**: fix(syntax): report a token skipped after a good item of a body
+- **PR #162**: fix(syntax): report once the token a partly read item stopped at
+- **PR #159**: fix(syntax): stop item recovery at endtable and endconfig
+- **Issue #157** (closed): A token no item reads is skipped without a diagnostic after a good item of a body
+- **Issue #158** (closed): A bad token after a partly read primitive table entry is reported twice
+- **Issue #154** (closed): A stuck UDP table entry recovers past `endtable` and `endprimitive` is reported as a table symbol
 - **PR #153**: fix(syntax): measure parser progress at the next token
 - **PR #150**: feat: read const casts, tagged payloads, pattern guards, wait_order
 - **PR #152**: fix(syntax): read clocking modports and event as a data type
