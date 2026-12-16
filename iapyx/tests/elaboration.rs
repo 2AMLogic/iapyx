@@ -1156,3 +1156,19 @@ fn a_named_type_a_wide_signed_negative_and_an_unknown_bit_index_are_not_misread(
         "{rendered}"
     );
 }
+
+#[test]
+fn a_parameter_of_an_inline_packed_type_is_reported_not_read_as_inferred() {
+    for decl in [
+        "localparam struct packed { logic [3:0] a; } Q=8'hff;",
+        "localparam union packed { logic [1:0] a; logic [1:0] b; } Q=8'hff;",
+        "localparam enum logic [1:0] {A,B} Q=8'hff;",
+    ] {
+        let design = design(&format!("module top;\n  {decl}\nendmodule\n"));
+        let rendered = design.render_diagnostics();
+        assert!(
+            rendered.contains("a parameter of an inline struct, union or enum type"),
+            "{decl}: {rendered}"
+        );
+    }
+}

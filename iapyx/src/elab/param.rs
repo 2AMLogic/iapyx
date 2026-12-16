@@ -149,6 +149,16 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
     {
         return ParamType::Unsupported("a parameter of a named type");
     }
+    // An inline packed `struct`, `union` or `enum` fixes the width of the
+    // value just as a named type does, and the declaration it sits in is not
+    // resolved yet either.
+    if typed.as_ref().is_some_and(|node| {
+        [STRUCT_DECL, UNION_DECL, ENUM_DECL]
+            .into_iter()
+            .any(|kind| node.child_node(kind).is_some())
+    }) {
+        return ParamType::Unsupported("a parameter of an inline struct, union or enum type");
+    }
     let mut ranges = list
         .child_nodes(DIMENSION)
         .chain(typed.iter().flat_map(|node| node.child_nodes(DIMENSION)));
