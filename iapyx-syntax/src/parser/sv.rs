@@ -14,7 +14,7 @@ use alloc::format;
 
 use crate::syntax_kind::SyntaxKind::{self, *};
 
-use super::{is_compound_assignment, Parser};
+use super::{is_compound_assignment, ExprContext, Parser};
 
 impl<'s> Parser<'s> {
     // ---- what starts a construct only IEEE 1800 has ---------------------------
@@ -51,6 +51,7 @@ impl<'s> Parser<'s> {
                 | KW_clocking
                 | KW_randcase
                 | KW_randsequence
+                | KW_wait_order
                 | APOSTROPHE
                 | PLUS2
                 | DASH2
@@ -59,12 +60,12 @@ impl<'s> Parser<'s> {
 
     /// Whether the keyword starts a primary of IEEE 1800 (§A.8.1):
     /// `type ( ... )`, `new`, `null`, `tagged`, `this`, an assignment
-    /// pattern, or a cast whose type is a keyword.
+    /// pattern, or a cast whose type is a keyword or `const` (§6.24).
     pub(super) fn sv_at_expr_start(&self, kind: SyntaxKind) -> bool {
         self.is_sv()
             && match kind {
                 KW_type | KW_new | KW_null | KW_tagged | KW_this | KW_super | APOSTROPHE => true,
-                KW_signed | KW_unsigned => self.nth(1) == APOSTROPHE,
+                KW_signed | KW_unsigned | KW_const => self.nth(1) == APOSTROPHE,
                 kind => {
                     (kind.is_data_type_keyword() || kind == KW_void) && self.nth(1) == APOSTROPHE
                 }
@@ -1175,6 +1176,7 @@ impl<'s> Parser<'s> {
         match self.kind() {
             KW_do => self.do_while_stmt(),
             KW_foreach => self.foreach_stmt(),
+            KW_wait_order => self.wait_order_stmt(),
             KW_break => self.keyword_statement(BREAK_STMT),
             KW_continue => self.keyword_statement(CONTINUE_STMT),
             KW_return => self.return_stmt(),
@@ -1219,6 +1221,62 @@ impl<'s> Parser<'s> {
         let mark = self.start(kind);
         self.bump();
         self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// `wait_order ( event {, event} ) statement [else statement]` (§A.6.5,
+    /// §15.5.4): the events waited for in order, then the statement that
+    /// runs when they trigger in it, or alone before the `else` statement
+    /// that runs when one triggers out of turn.
+    fn wait_order_stmt(&mut self) {
+        let mark = self.start(WAIT_ORDER_STMT);
+        self.bump();
+        self.expect(LPAREN);
+        self.event_path();
+        while self.eat(COMMA) {
+            self.event_path();
+        }
+        self.expect(RPAREN);
+        if self.at(SEMI) {
+            // A null action is complete: an `else` after it belongs to the
+            // enclosing `if` (§A.6.9).
+            self.statement_or_null();
+        } else if self.eat(KW_else) {
+            self.statement_or_null();
+        } else {
+            self.statement_or_null();
+            if self.eat(KW_else) {
+                self.statement_or_null();
+            }
+        }
+        self.complete(mark);
+    }
+
+    /// A hierarchical event name whose components may be selected, as in
+    /// `$root.top.u[0].ready` (§A.9.3).
+    fn event_path(&mut self) {
+        let mark = self.start(PATH_EXPR);
+        if self.at(SYSTEM_IDENT) && self.text() == "$root" {
+            let root = self.start(PATH_NAME);
+            self.bump();
+            self.complete(root);
+            self.expect(DOT);
+        }
+        loop {
+            let part = self.start(PATH_NAME);
+            if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                self.bump();
+            } else {
+                self.error("expected a name");
+            }
+            self.complete(part);
+            while self.at(LBRACKET) {
+                self.select();
+            }
+            if !self.eat(DOT) {
+                break;
+            }
+        }
         self.complete(mark);
     }
 
@@ -1359,7 +1417,10 @@ impl<'s> Parser<'s> {
                     self.error("expression nested too deeply");
                     return;
                 }
+                self.flush_trivia();
+                let start = self.events.len();
                 self.expr_bp(9);
+                self.wrap_literal(start);
                 self.leave();
             }
         }
@@ -1371,29 +1432,38 @@ impl<'s> Parser<'s> {
         self.at(DOT) && (self.nth(1) == STAR || matches!(self.nth(1), IDENT | ESCAPED_IDENT))
     }
 
-    /// The `&&& expression` after a case arm's pattern (§A.6.7.1). The lexer
-    /// reads `&&&` as `&&` then `&`.
+    /// The `&&& expression` after a case arm's pattern (§A.6.7.1, §12.6.1):
+    /// its guard, in a node of its own, read to the `:` of its arm.
     pub(super) fn opt_pattern_guard(&mut self) {
-        if self.at(AND2) && self.nth(1) == AMP {
-            self.bump();
+        if self.at(AND3) {
+            let guard = self.start(PATTERN_GUARD);
             self.bump();
             self.expr();
+            self.complete(guard);
         }
     }
 
-    /// `tagged member [pattern]` as a pattern (§A.6.7.1): the member's own
-    /// pattern follows unless the arm, the guard or the enclosing
-    /// expression ends here.
+    /// The `&&& expression` terms after the pattern of `matches`, or after
+    /// the first term of a predicate (§12.4, §12.6.3): each is a whole
+    /// expression, so `a matches p &&& b || c` has the guard `b || c`, and
+    /// the next `&&&` starts another term.
+    pub(super) fn guard_terms(&mut self) {
+        while self.at(AND3) {
+            let guard = self.start(PATTERN_GUARD);
+            self.bump();
+            self.expr_in(ExprContext::PredicateTerm);
+            self.complete(guard);
+        }
+    }
+
+    /// `tagged member [pattern]` as a pattern (§A.6.7.1, §12.6.1): the
+    /// member's own pattern follows unless the arm, the guard or the
+    /// enclosing expression ends here.
     fn tagged_pattern(&mut self) {
         let mark = self.start(TAGGED_EXPR);
         self.bump();
         self.scoped_name();
-        if self.at_paren_expr() {
-            self.call_args(false);
-        } else if self.at(APOSTROPHE)
-            || self.at(STAR)
-            || self.at_binding_pattern()
-            || self.at_expr_start()
+        if self.at(APOSTROPHE) || self.at(STAR) || self.at_binding_pattern() || self.at_expr_start()
         {
             self.pattern();
         }
@@ -1447,6 +1517,7 @@ impl<'s> Parser<'s> {
             KW_null => self.bump(),
             KW_tagged => self.tagged_expr(),
             KW_this | KW_super => self.path_or_call(),
+            KW_const if self.nth(1) == APOSTROPHE => self.bump(),
             KW_signed | KW_unsigned if self.nth(1) == APOSTROPHE => {
                 self.opt_signing();
                 self.packed_dimensions();
@@ -1486,15 +1557,15 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `tagged member [( expression )]` (§A.8.1, §7.3.3).
+    /// `tagged member [expression]` (§A.8.1, §11.9): the value of the
+    /// member, when one follows; bare, in parentheses or an assignment
+    /// pattern.
     fn tagged_expr(&mut self) {
         let mark = self.start(TAGGED_EXPR);
         self.bump();
         self.scoped_name();
-        if self.at_paren_expr() {
-            self.call_args(false);
-        } else if self.at(APOSTROPHE) {
-            self.assign_pattern(true);
+        if self.at_expr_start() {
+            self.expr();
         }
         self.complete(mark);
     }

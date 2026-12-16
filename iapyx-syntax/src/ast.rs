@@ -353,6 +353,10 @@ node_type!(
     WaitStmt = WAIT_STMT
 );
 node_type!(
+    /// A `wait_order` statement, with the events it waits for in order.
+    WaitOrderStmt = WAIT_ORDER_STMT
+);
+node_type!(
     /// A `disable` statement.
     DisableStmt = DISABLE_STMT
 );
@@ -381,12 +385,14 @@ node_type!(
     EventExpr = EVENT_EXPR
 );
 
-/// An expression of the tree: a node, or a string literal, which is a
-/// token.
+/// An expression of the tree: a node, or a literal that is a lone token:
+/// a string, or a keyword such as `null`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Expr {
     Node(ExprKind),
     Str(SyntaxToken),
+    /// A keyword literal such as `null`, which has no node of its own.
+    Token(SyntaxToken),
 }
 
 impl Expr {
@@ -394,7 +400,7 @@ impl Expr {
     pub fn text(&self) -> &str {
         match self {
             Expr::Node(kind) => kind.syntax().text(),
-            Expr::Str(token) => token.text(),
+            Expr::Str(token) | Expr::Token(token) => token.text(),
         }
     }
 
@@ -402,7 +408,7 @@ impl Expr {
     pub fn node(&self) -> Option<&SyntaxNode> {
         match self {
             Expr::Node(kind) => Some(kind.syntax()),
-            Expr::Str(_) => None,
+            Expr::Str(_) | Expr::Token(_) => None,
         }
     }
 
@@ -410,7 +416,7 @@ impl Expr {
     pub fn string(&self) -> Option<&SyntaxToken> {
         match self {
             Expr::Str(token) => Some(token),
-            Expr::Node(_) => None,
+            Expr::Node(_) | Expr::Token(_) => None,
         }
     }
 }
@@ -438,6 +444,7 @@ pub enum ExprKind {
     New(NewExpr),
     Tagged(TaggedExpr),
     Postfix(PostfixExpr),
+    Predicate(CondPredicate),
 }
 
 impl ExprKind {
@@ -464,6 +471,7 @@ impl ExprKind {
             ExprKind::New(node) => node.syntax(),
             ExprKind::Tagged(node) => node.syntax(),
             ExprKind::Postfix(node) => node.syntax(),
+            ExprKind::Predicate(node) => node.syntax(),
         }
     }
 }
@@ -477,9 +485,7 @@ pub fn expr_of(node: SyntaxNode) -> Option<Expr> {
             .find(|element| !element.is_trivia())?
         {
             crate::syntax::SyntaxElement::Node(inner) => expr_of(inner),
-            crate::syntax::SyntaxElement::Token(token) => {
-                (token.kind() == STRING).then_some(Expr::Str(token))
-            }
+            crate::syntax::SyntaxElement::Token(token) => Some(token_expr(token)),
         };
     }
     expr_kind(node).map(Expr::Node)
@@ -513,6 +519,7 @@ pub fn expr_kind(node: SyntaxNode) -> Option<ExprKind> {
         NEW_EXPR => ExprKind::New(NewExpr::from_syntax(node)),
         TAGGED_EXPR => ExprKind::Tagged(TaggedExpr::from_syntax(node)),
         POSTFIX_EXPR => ExprKind::Postfix(PostfixExpr::from_syntax(node)),
+        COND_PREDICATE => ExprKind::Predicate(CondPredicate::from_syntax(node)),
         _ => return None,
     })
 }
@@ -539,6 +546,16 @@ fn expr_from_element(element: SyntaxElement) -> Option<Expr> {
     match element {
         SyntaxElement::Node(node) => expr_of(node),
         SyntaxElement::Token(token) => (token.kind() == STRING).then_some(Expr::Str(token)),
+    }
+}
+
+/// The expression a lone token stands for: a string literal, or a
+/// keyword literal such as `null`.
+fn token_expr(token: SyntaxToken) -> Expr {
+    if token.kind() == STRING {
+        Expr::Str(token)
+    } else {
+        Expr::Token(token)
     }
 }
 
@@ -761,6 +778,8 @@ pub enum StmtKind {
     /// `@event statement`, the statement being possibly empty.
     Event(EventControl, Option<Box<Stmt>>),
     Wait(WaitStmt),
+    /// `wait_order ( events ) statement [else statement]`.
+    WaitOrder(WaitOrderStmt),
     Disable(DisableStmt),
     Trigger(EventTrigger),
     ProcdAssign(ProcdAssign),
@@ -813,6 +832,7 @@ impl AstNode for Stmt {
                 REPEAT_STMT => StmtKind::Repeat(RepeatStmt::from_syntax(child)),
                 FOREVER_STMT => StmtKind::Forever(ForeverStmt::from_syntax(child)),
                 WAIT_STMT => StmtKind::Wait(WaitStmt::from_syntax(child)),
+                WAIT_ORDER_STMT => StmtKind::WaitOrder(WaitOrderStmt::from_syntax(child)),
                 DISABLE_STMT => StmtKind::Disable(DisableStmt::from_syntax(child)),
                 EVENT_TRIGGER => StmtKind::Trigger(EventTrigger::from_syntax(child)),
                 PROCD_ASSIGN => StmtKind::ProcdAssign(ProcdAssign::from_syntax(child)),
@@ -2164,6 +2184,14 @@ impl CaseItem {
         exprs(&self.0)
     }
 
+    /// The guard after `&&&` (§12.6.1), evaluated only when the pattern
+    /// matched, when the arm has one.
+    pub fn guard(&self) -> Option<SyntaxNode> {
+        self.0
+            .child_node(PATTERN_GUARD)
+            .and_then(|g| exprs(&g).next())
+    }
+
     /// The statement of the arm.
     pub fn statement(&self) -> Option<Stmt> {
         Stmt::cast(self.0.child_node(STMT)?)
@@ -2229,6 +2257,41 @@ impl WaitStmt {
     /// The body of the wait.
     pub fn body(&self) -> Option<Stmt> {
         Stmt::cast(self.0.child_node(STMT)?)
+    }
+}
+
+impl WaitOrderStmt {
+    /// The events waited for, in the order they have to trigger.
+    pub fn events(&self) -> impl Iterator<Item = PathExpr> + use<> {
+        self.0.children().filter_map(PathExpr::cast)
+    }
+
+    /// The statement that runs when they trigger in order, when there is
+    /// one and it is not empty.
+    pub fn action(&self) -> Option<Stmt> {
+        self.actions().0
+    }
+
+    /// The statement after `else`, which runs when one of them triggers out
+    /// of order, when there is one and it is not empty.
+    pub fn else_action(&self) -> Option<Stmt> {
+        self.actions().1
+    }
+
+    /// The statement before `else` and the one after it.
+    fn actions(&self) -> (Option<Stmt>, Option<Stmt>) {
+        let else_at = direct_tokens(&self.0)
+            .find(|token| token.kind() == KW_else)
+            .map_or(self.0.text_range().end, |token| token.text_range().start);
+        let mut actions = (None, None);
+        for statement in self.0.children().filter_map(Stmt::cast) {
+            if statement.syntax().text_range().end <= else_at {
+                actions.0 = Some(statement);
+            } else {
+                actions.1 = Some(statement);
+            }
+        }
+        actions
     }
 }
 
@@ -2423,6 +2486,10 @@ node_type!(
     IncDecStmt = INC_DEC_STMT
 );
 node_type!(
+    /// The terms of a conditional predicate joined by `&&&` (§12.4).
+    CondPredicate = COND_PREDICATE
+);
+node_type!(
     /// A postfix `++` or `--`.
     PostfixExpr = POSTFIX_EXPR
 );
@@ -2468,7 +2535,7 @@ node_type!(
     NewExpr = NEW_EXPR
 );
 node_type!(
-    /// `tagged member [( expression )]`.
+    /// A tagged union expression, `tagged member [expression]`.
     TaggedExpr = TAGGED_EXPR
 );
 node_type!(
@@ -2915,6 +2982,16 @@ impl IncDecStmt {
     }
 }
 
+impl CondPredicate {
+    /// The terms, in order: the first, then each after a `&&&`.
+    pub fn terms(&self) -> impl Iterator<Item = Expr> + use<> {
+        self.0.children().filter_map(|child| match child.kind() {
+            PATTERN_GUARD => first_expr(&child),
+            _ => expr_of(child),
+        })
+    }
+}
+
 impl PostfixExpr {
     /// The operand.
     pub fn operand(&self) -> Option<SyntaxNode> {
@@ -3004,6 +3081,20 @@ impl MatchesExpr {
     /// The pattern it is tested against.
     pub fn pattern(&self) -> Option<SyntaxNode> {
         self.0.children().nth(1)
+    }
+
+    /// The guard after `&&&` (§12.6.3), evaluated only when the pattern
+    /// matched, when there is one.
+    pub fn guard(&self) -> Option<Expr> {
+        self.guards().next()
+    }
+
+    /// Every term after `&&&`, in order: `a matches p &&& b &&& c` has the
+    /// guards `b` and `c`.
+    pub fn guards(&self) -> impl Iterator<Item = Expr> + use<> {
+        self.0
+            .child_nodes(PATTERN_GUARD)
+            .filter_map(|guard| first_expr(&guard))
     }
 }
 
@@ -3115,9 +3206,10 @@ impl TaggedExpr {
         PathExpr::cast(self.0.child_node(PATH_EXPR)?)
     }
 
-    /// The value tagged with the member, when there is one.
+    /// The value tagged with the member, when there is one: `5` in
+    /// `tagged Word 5` and `(5)` as written in `tagged Word (5)`.
     pub fn value(&self) -> Option<Expr> {
-        first_expr(&self.0.child_node(ARG_LIST)?.child_node(ARG)?)
+        expr_of(self.0.children().nth(1)?)
     }
 }
 

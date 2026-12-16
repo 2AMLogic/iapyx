@@ -736,6 +736,7 @@ endmodule";
             StmtKind::Delay(..) => "delay",
             StmtKind::Event(..) => "event",
             StmtKind::Wait(_) => "wait",
+            StmtKind::WaitOrder(_) => "wait-order",
             StmtKind::Disable(_) => "disable",
             StmtKind::Trigger(_) => "trigger",
             StmtKind::ProcdAssign(_) => "procd",
