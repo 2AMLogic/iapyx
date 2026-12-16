@@ -11,7 +11,7 @@
 #[path = "typing_common/mod.rs"]
 mod common;
 
-use common::{eval_in_sv, eval_sv, expr_sv, scope_of_sv, typed_sv, typed_sv_diags};
+use common::{eval_in_sv, eval_sv, eval_sv_diags, expr_sv, scope_of_sv, typed_sv, typed_sv_diags};
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
     MapScope, Member, Range, Sign, StructType, Value, VectorType,
@@ -1200,5 +1200,45 @@ fn constant_function_cases_compare_at_the_common_width_and_sign() {
             Some(9),
             "{expression}"
         );
+    }
+}
+
+/// A replication count or a streaming slice size too large for 32 bits is
+/// reported, not narrowed: it neither panics nor wraps to another count
+/// (IEEE 1800-2017 §11.4.12, §11.4.14).
+#[test]
+fn oversized_replication_counts_and_slice_sizes_are_reported() {
+    let scope =
+        scope_of_sv("localparam logic [15:0] u16 = 16'h1; localparam logic [7:0] u8 = 8'hA5;");
+    for (expression, message) in [
+        ("{268435456{u16}}", "the replication is too wide"),
+        ("{33'd4294967296{u16}}", "the replication is too wide"),
+        ("{33'd4294967297{u16}}", "the replication is too wide"),
+        (
+            "{<< 33'd4294967296 {u8}}",
+            "slice size of a streaming concatenation",
+        ),
+        (
+            "{<< 33'd4294967297 {u8}}",
+            "slice size of a streaming concatenation",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.messages()[0].contains(message),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    // The evaluator reports them too, with no value and no panic.
+    for expression in ["{268435456{u16}}", "{<< 33'd4294967296 {u8}}"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        assert!(diagnostics.has_errors(), "{expression}");
     }
 }

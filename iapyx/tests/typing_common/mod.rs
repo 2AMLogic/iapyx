@@ -14,8 +14,8 @@ pub struct Fixture {
 
 /// The scope of the Verilog-2005 declarations `decls` make, in a module's
 /// body: parameters keep their values, a variable or net with an initial
-/// value is a constant of that value, and a function, a typedef or an enum
-/// is registered under its name.
+/// value is bound with no value (a constant expression may not read it), and
+/// a function, a typedef or an enum is registered under its name.
 pub fn scope_of(decls: &str) -> MapScope {
     fixture(decls, Language::Verilog2005).scope
 }
@@ -156,6 +156,15 @@ pub fn eval(scope: &MapScope, text: &str) -> Value {
 /// The value of the constant expression `text` read as IEEE 1800.
 pub fn eval_sv(scope: &MapScope, text: &str) -> Value {
     evaluate(scope, &expr_sv(scope, text), None, text)
+}
+
+/// The value of `text` read as IEEE 1800, if it has one, with the
+/// diagnostics the evaluation reports.
+pub fn eval_sv_diags(scope: &MapScope, text: &str, diagnostics: &mut Diagnostics) -> Option<Value> {
+    let node = expr_sv(scope, text);
+    with_scope(scope, diagnostics, |evaluator| {
+        evaluator.evaluate(&node, None)
+    })
 }
 
 /// The value of `text` assigned to a target declared `target`, a

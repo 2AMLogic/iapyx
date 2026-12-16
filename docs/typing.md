@@ -27,7 +27,7 @@ things from here:
 | Layer | Module | What it does |
 |---|---|---|
 | Types | `data_type` | The data types of IEEE 1364-2005 clause 3 and IEEE 1800 clauses 6 and 7: vectors with an element, a signing and packed dimensions; the integer atom types; reals; strings; packed and unpacked structs and unions; enums; unpacked arrays with their dimensions. |
-| Values | `value` | A constant value: a [`Vec4`](../../iapyx-value/src/vec4.rs) of `iapyx-value` with a signedness, a real, or a string; and the conversion an assignment makes to a target's type. |
+| Values | `value` | A constant value: a [`Vec4`](../iapyx-value/src/vec4.rs) of `iapyx-value` with a signedness, a real, or a string; and the conversion an assignment makes to a target's type. |
 | Literals | `literal`, `time` | Number and string literals read from their tokens; time units and the scale of time of a scope. |
 | The walk | `evaluator`, `expr`, `operators`, `constructs` | One recursive walk over an expression that gives its type and, when it is constant, its value. |
 | Declarations | `declaration` | The type a declaration writes, and the bindings its names make: parameters, specparams, typedefs, variables, a function's return type. |

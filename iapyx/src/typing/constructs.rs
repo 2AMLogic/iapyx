@@ -236,7 +236,18 @@ impl Evaluator<'_> {
                 let exprs: Vec<SyntaxNode> = ast::exprs(&size).collect();
                 match exprs.first() {
                     Some(width) => match self.index(width) {
-                        Index::Known { number, .. } if number > 0 => number as u32,
+                        Index::Known { number, .. } if number > 0 && number <= u32::MAX as i128 => {
+                            number as u32
+                        }
+                        Index::Known { number, .. } if number > 0 => {
+                            return self.error(
+                                size.text_range(),
+                                format!(
+                                    "the slice size of a streaming concatenation is {number}, which is too wide: the widest is {}",
+                                    u32::MAX
+                                ),
+                            );
+                        }
                         _ => {
                             return self.error(
                                 size.text_range(),

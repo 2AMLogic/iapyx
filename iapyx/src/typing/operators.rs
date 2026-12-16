@@ -906,7 +906,7 @@ impl Evaluator<'_> {
             _ => return self.error(inner.text_range(), "the replication has no concatenation"),
         };
         let count = match self.index_element(count) {
-            Index::Known { number, .. } if number >= 0 => number as u32,
+            Index::Known { number, .. } if number >= 0 => number,
             Index::Known { .. } => {
                 return self.error(
                     count.text_range(),
@@ -926,7 +926,11 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         let width = inner.ty.bit_width().unwrap_or(0);
-        let Ok(width) = checked_width(width * count, "the replication") else {
+        // A count that does not fit a `u32` is far past the widest value, so
+        // saturate rather than narrow it: the product is then reported as too
+        // wide instead of overflowing or wrapping to a different count.
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        let Ok(width) = checked_width(width.saturating_mul(count), "the replication") else {
             return self.error(node.text_range(), "the replication is too wide");
         };
         let value = inner
