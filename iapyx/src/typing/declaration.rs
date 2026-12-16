@@ -711,8 +711,16 @@ impl Evaluator<'_> {
     /// A type with the unpacked dimensions a declared name adds, the first
     /// written the outermost.
     pub(crate) fn with_dimensions(&mut self, ty: &DataType, item: &ast::DeclItem) -> DataType {
+        self.with_unpackaged(ty, item.dimensions())
+    }
+
+    fn with_unpackaged(
+        &mut self,
+        ty: &DataType,
+        dimensions: impl Iterator<Item = ast::UnpackedDimension>,
+    ) -> DataType {
         let mut dims = Vec::new();
-        for dimension in item.dimensions() {
+        for dimension in dimensions {
             match self.array_dimension(dimension.syntax()) {
                 Some(dimension) => dims.push(dimension),
                 None => return DataType::Error,
@@ -765,13 +773,24 @@ impl Evaluator<'_> {
             let ty = self.type_in(&value).unwrap_or(DataType::Error);
             return Some((name, Binding::Type(ty)));
         }
+        // The unpacked dimensions after the name make the parameter an
+        // array (IEEE 1800-2017 §A.2.1.1, §7.4.2).
+        let dimensions = || {
+            node.child_nodes(SyntaxKind::UNPACKED_DIMENSION)
+                .filter_map(ast::UnpackedDimension::cast)
+        };
         let (ty, value) = match written {
-            Some(ty) => (ty.clone(), self.evaluate(&value, Some(ty))),
+            Some(ty) => {
+                let ty = self.with_unpackaged(ty, dimensions());
+                let value = self.evaluate(&value, Some(&ty));
+                (ty, value)
+            }
             None => {
                 // The type of the value, with the signedness the declaration
                 // writes when it writes one (§3.11: `parameter signed P`).
                 let ty = self.type_of(&value);
                 let ty = signing.map_or(ty.clone(), |sign| ty.with_sign(sign));
+                let ty = self.with_unpackaged(&ty, dimensions());
                 let value = self.evaluate(&value, Some(&ty));
                 (ty, value)
             }

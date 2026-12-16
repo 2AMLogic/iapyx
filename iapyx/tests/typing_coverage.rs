@@ -122,16 +122,11 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 16] = [
+const PROBES: [Probe; 24] = [
     Probe {
         section: "§20.9",
         construct: "$countbits",
         source: "localparam int N = $countbits(8'hA5, 1'b1);",
-    },
-    Probe {
-        section: "§3.10",
-        construct: "assignment pattern",
-        source: "localparam int A[2] = '{1, 2};",
     },
     Probe {
         section: "§3.12",
@@ -159,14 +154,60 @@ const PROBES: [Probe; 16] = [
         source: "typedef union tagged { int a; bit b; } u_t;",
     },
     Probe {
-        section: "§6.7",
-        construct: "assignment pattern",
-        source: "typedef struct { int a; int b; } s_t; localparam s_t S = '{1, 2};",
+        section: "§10.9",
+        construct: "keys",
+        source: "localparam int A[2] = '{0: 1, 1: 2};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "default",
+        source: "localparam int A[2] = '{default: 1};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "replication",
+        source: "localparam int A[4] = '{2{1, 2}};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "nested",
+        source: "localparam int A[2][2] = '{'{1, 2}, '{3, 4}};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "dynamic array",
+        source: "localparam int A[] = '{1, 2};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "queue",
+        source: "localparam int A[$] = '{1, 2};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "associative array",
+        source: "localparam int A[*] = '{1, 2};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "value of another type",
+        source: "localparam int A = '{1};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "no type from its context",
+        source: "localparam P = '{1, 2};",
     },
     Probe {
         section: "§7.5, §7.8, §7.10",
         construct: "new",
         source: "int d[] = new[3];",
+    },
+    Probe {
+        section: "§10.3.5",
+        construct: "element of an array",
+        source: "function integer f; input integer x; integer a [0:2]; \
+                 begin a[0] = x; f = a[0]; end endfunction localparam P = f(1);",
     },
     Probe {
         section: "§13.4",

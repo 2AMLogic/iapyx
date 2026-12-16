@@ -37,7 +37,7 @@ reported as unsupported where it is written.
 | 1364-2005 | §2.5.3 | Real literals | done | | `real` | `tests/typing.rs::real_literals` |
 | 1364-2005 | §2.6 | A string literal is an unsigned constant of eight bits a character | done | | `string`, `string_literal` | `tests/typing.rs::string_literals_are_eight_bits_a_character` |
 | 1364-2005 | §3.2 to §3.10 | Nets, registers, `integer`, `time`, `real` and `realtime` read from their declarations, with a range and a signing | done | | `type_in`, `bit_width` | `tests/typing.rs::the_helpers_report_what_an_expression_is`, `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs` |
-| 1364-2005 | §3.10 | Arrays: the element type and the dimensions of a declared array | partial | an array constant, an `assignment pattern` as its value | `element_count`, `with_dimensions` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions` |
+| 1364-2005 | §3.10 | Arrays: the element type and the dimensions of a declared array, of a variable as of a parameter; a constant of a fixed-size array, read by index inside the declared range and outside it | done | | `element_count`, `with_dimensions`, `selection` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions`, `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::an_index_outside_an_array_constant_reads_the_default_value`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1364-2005 | §3.11 | Parameters: typed, untyped, with a range, `signed` with no type; the type is the value's | done | | `parameter`, `signing_only`, `with_sign` | `tests/typing.rs::signed_parameters_and_specparams`, `tests/typing.rs::the_helpers_report_what_an_expression_is` |
 | 1364-2005 | §3.12 | Specparams: a constant of the type of its value | partial | `PATHPULSE$` | `specparam` | `tests/typing.rs::signed_parameters_and_specparams` |
 | 1364-2005 | §5.1.1 | `+ - * / %`, unary `-`, the power `**`, division by zero and the sign of the remainder | done | | `arithmetic`, `power` | `tests/typing.rs::arithmetic_and_bitwise_operators_are_as_wide_as_their_widest_operand`, `tests/typing.rs::division_by_zero_is_x_and_signed_division_rounds_toward_zero`, `tests/typing.rs::a_power_is_as_wide_as_its_base`, `tests/typing_differential.rs::constant_expressions_match_icarus_verilog` |
@@ -52,7 +52,7 @@ reported as unsupported where it is written.
 | 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended` |
 | 1364-2005 | §5.5.2 | `$signed` and `$unsigned` | done | | `sign_function` | `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign` |
 | 1364-2005 | §7.12 | `min:typ:max`, the typical value | done | | `min_typ_max` | `tests/typing.rs::min_typ_max_gives_the_typical_value` |
-| 1364-2005 | §10.3.5 | Constant functions: arguments, local variables, assignments, `if`, `case`, the loops, the function's name, calls of other constant functions, and what such a function may not contain | done | | `call_function` | `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`, `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`, `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`, `tests/typing.rs::a_constant_function_that_does_not_end_is_reported` |
+| 1364-2005 | §10.3.5 | Constant functions: arguments, local variables, assignments, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain | partial | an assignment to an `element of an array` | `call_function` | `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`, `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`, `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`, `tests/typing.rs::a_constant_function_that_does_not_end_is_reported`, `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array` |
 | 1364-2005 | §17.11 | The mathematical functions and `$clog2` | done | | `math_function`, `clog2` | `tests/typing.rs::mathematical_functions`, `tests/typing.rs::clog2` |
 | 1364-2005 | §17.4 | `$itor`, `$rtoi`, `$bitstoreal`, `$realtobits` | done | | `conversion_function` | `tests/typing.rs::conversion_functions` |
 | 1364-2005 | §4 | What a constant expression may hold; a variable is not a constant | done | | `path` | `tests/typing.rs::a_variable_is_not_a_constant`, `tests/typing.rs::a_non_constant_system_function_is_an_error` |
@@ -67,9 +67,10 @@ reported as unsupported where it is written.
 | 1800-2017 | §7.2 | Packed structs: the width, the members and their offsets, `packed signed` | done | | `record` | `tests/typing_sv.rs::packed_structs_sum_their_members` |
 | 1800-2017 | §7.3 | Packed unions: members of equal width, all at bit 0 | partial | `tagged` unions | `record` | `tests/typing_sv.rs::packed_unions_require_equal_member_widths`, `tests/typing_sv.rs::unsupported_types_report_a_diagnostic_with_their_location` |
 | 1800-2017 | §7.4 | Packed arrays of several dimensions | done | | `packed_dims` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions` |
-| 1800-2017 | §6.7 | An unpacked struct is an aggregate: its type and its members' types | partial | a constant of an unpacked struct type, an `assignment pattern` as its value | `record`, `member` | `tests/typing_sv.rs::unpacked_structs_are_aggregates` |
+| 1800-2017 | §6.7 | An unpacked struct is an aggregate: its type, its members' types, a constant of it and a member of the constant | done | | `record`, `member` | `tests/typing_sv.rs::unpacked_structs_are_aggregates`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Dynamic arrays, associative arrays and queues as declared types | done | | `array_dimension` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Values of dynamic arrays, associative arrays and queues | not started | `new` with a size, and a constant of such a type | | |
+| 1800-2017 | §10.9 | Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member, each converted to its declared type; a count that differs from the aggregate is an error at the pattern | partial | a pattern with `keys`, a `default` value, a `replication`, a `nested` pattern, a pattern for a `dynamic array`, a `queue`, an `associative array`, a `value of another type`, and a pattern with `no type from its context` | `assign_pattern`, `pattern_value` | `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::assignment_pattern_elements_convert_to_their_declared_types`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern`, `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`, `tests/typing_sv.rs::assignment_patterns_type_the_initializers_of_variables` |
 | 1800-2017 | §20.7 | `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` | done | | `array_query` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.5.1 | Selects of a packed array and of a packed struct's members | done | | `selection`, `path` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
 | 1800-2017 | §11.6.1 | Expression bit lengths (Table 11-21), including `'1`, a cast and a time literal (a realtime) | done | | `type_of` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`, `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_differential.rs::known_expressions_match_both_references` |
@@ -87,7 +88,7 @@ reported as unsupported where it is written.
 
 ## Totals
 
-51 rows: 38 done, 7 partial, 6 not started.
+52 rows: 39 done, 7 partial, 6 not started.
 
 ## Reference disagreements
 
@@ -176,6 +177,42 @@ and returns 0.0 when the values differ. Icarus Verilog 13.0 returns 1.5 for
 `1'bx ? 1.5 : 1.5` and 0.0 for `1'bx ? 1.5 : 2.5`. The regression also
 covers an unknown condition with one integral branch converted to real.
 
+### An index outside the range of a constant array
+
+For `localparam int A[2] = '{1, 2};`, `A[2]` is 0 in this crate: IEEE
+1800-2017 §11.5.1 gives an index outside the declared range, or one with
+an `x` or a `z`, the default value of the element type, which Table 6-7
+makes `0` for `int` and `x` for `integer`. Verilator 5.054 prints `1` for
+`A[2]`, `4` for `B[4]` where `localparam int B[3:0] = '{4, 3, 2, 1};` and
+`10` for `C[4]` where `localparam int C[0:3] = '{10, 20, 30, 40};`: the
+value is whatever stands next in memory, with a `SELRANGE` warning. For an
+index of `1'bx` it stops with an internal error. Such reads are not in the
+differential test; `tests/typing_sv.rs::an_index_outside_an_array_constant_reads_the_default_value`
+checks them against the standard.
+
+### An assignment pattern of the wrong count
+
+For `localparam int A[2] = '{1, 2, 3};` Verilator 5.054 reports `Assignment
+pattern with too many elements`, and for two values in a pattern for three
+elements `Assignment pattern missed initializing elements`, both errors at
+the pattern. This crate reports an error at the pattern too, as IEEE
+1800-2017 §10.9 gives a positional pattern one value per element. Verilator
+accepts `localparam int A[2] = 5;` without a diagnostic, and reports
+`types are not assignment compatible` for the same assignment to a struct
+constant; this crate reports the error for the array as well (§6.22).
+
+### An array assigned to an array of other bounds
+
+For `localparam logic [3:0] D[3:0] = '{4, 3, 2, 1};`, Verilator 5.054 gives
+the first element of `localparam logic [3:0] E[0:3] = D;` the value of
+`D[3]`, and the first element of a function port `input logic [3:0] a[4]`
+called with `D` the same: an array takes the values in order from the left
+bound, whichever bounds it declares, as a matching type takes an assignment
+(IEEE 1800-2017 §6.22.1, §11.8.2). This crate reads it the same way
+(`tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`).
+Verilator 5.050 instead gave `a[0]` the value of `D[0]`, so the differential
+test passes an array to a port of its own bounds.
+
 ### What Icarus Verilog 13.0 does not read
 
 Checked against Verilator alone, because Icarus Verilog refuses them or
@@ -183,7 +220,11 @@ stops on them: `inside`, the streaming concatenation, `<->`, `const'`, a
 member of a struct parameter in a constant expression, the dimension
 argument of an array query on a variable, a cast to an enum type (it
 aborts), and a power whose two operands are one bit wide or whose exponent
-is zero-sized, signed or a compound expression (it aborts).
+is zero-sized, signed or a compound expression (it aborts). It also refuses
+a parameter of an unpacked array type (`sorry: unpacked array parameters
+are not supported yet`) and of an unpacked struct type (`sorry: Unpacked
+structs not supported`), so the constants an assignment pattern writes and
+the elements and members of them are compared with Verilator alone.
 
 ## How the table is kept true
 
@@ -193,8 +234,8 @@ is zero-sized, signed or a compound expression (it aborts).
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-16, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 659 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,274 comparisons with zero mismatches. The command is in
+  Across 689 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.054 made 1,304 comparisons with zero mismatches. The command is in
   [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table

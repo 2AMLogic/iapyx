@@ -1,5 +1,6 @@
 //! A constant value: an integral value of a width and a signedness, a real,
-//! or a string.
+//! a string, or an aggregate of them: the elements of an unpacked array or
+//! the members of an unpacked struct.
 //!
 //! The bits of an integral value are a [`Vec4`] of `iapyx-value`, so `x`
 //! and `z` travel through constant expressions the way they do through the
@@ -7,7 +8,8 @@
 
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{DataType, RealType};
+use crate::typing::data_type::{ArrayDimension, DataType, RealType, StructType};
+use crate::typing::literal::MAX_WIDTH;
 
 /// A constant value.
 #[derive(Clone, Debug, PartialEq)]
@@ -19,6 +21,13 @@ pub enum Value {
     Real(f64),
     /// A SystemVerilog string stores bytes.
     Str(Vec<u8>),
+    /// The elements of a constant of an unpacked array type, in the order
+    /// of its outermost range from its left bound on; an element that has
+    /// a range of its own is an array of its own.
+    Array(Vec<Value>),
+    /// The members of a constant of an unpacked struct type, in the order
+    /// of the declaration.
+    Struct(Vec<Value>),
 }
 
 impl Value {
@@ -90,17 +99,17 @@ impl Value {
     pub fn bits(&self) -> Option<&Vec4> {
         match self {
             Value::Int(bits, _) => Some(bits),
-            Value::Real(_) | Value::Str(_) => None,
+            Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => None,
         }
     }
 
-    /// The real, or the integral value read as a real; `None` for a string
-    /// and when an integral value has an unknown bit.
+    /// The real, or the integral value read as a real; `None` for a string,
+    /// an aggregate and when an integral value has an unknown bit.
     pub fn as_real(&self) -> Option<f64> {
         match self {
             Value::Real(real) => Some(*real),
             Value::Int(bits, sign) if bits.is_two_state() => Some(real_of_bits(bits, *sign)),
-            Value::Int(_, _) | Value::Str(_) => None,
+            Value::Int(_, _) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => None,
         }
     }
 
@@ -108,7 +117,7 @@ impl Value {
     pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Value::Str(bytes) => Some(bytes),
-            Value::Int(_, _) | Value::Real(_) => None,
+            Value::Int(_, _) | Value::Real(_) | Value::Array(_) | Value::Struct(_) => None,
         }
     }
 
@@ -118,12 +127,14 @@ impl Value {
     }
 
     /// Whether the value is not known: an integral value with an `x` or a
-    /// `z`, or a real that is NaN.
+    /// `z`, a real that is NaN, or an aggregate with a part that is not
+    /// known.
     pub fn is_unknown(&self) -> bool {
         match self {
             Value::Int(bits, _) => !bits.is_two_state(),
             Value::Real(real) => real.is_nan(),
             Value::Str(_) => false,
+            Value::Array(parts) | Value::Struct(parts) => parts.iter().any(Value::is_unknown),
         }
     }
 
@@ -136,7 +147,7 @@ impl Value {
     pub fn sign(&self) -> Option<Sign> {
         match self {
             Value::Int(_, sign) => Some(*sign),
-            Value::Real(_) | Value::Str(_) => None,
+            Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => None,
         }
     }
 
@@ -162,12 +173,14 @@ impl Value {
     }
 
     /// Whether the value is true: `None` when an unknown bit decides it
-    /// (IEEE 1364-2005 §5.1.4).
+    /// (IEEE 1364-2005 §5.1.4), and for an aggregate, which no condition
+    /// reads.
     pub fn truth(&self) -> Option<bool> {
         match self {
             Value::Int(bits, _) => bits.truth(),
             Value::Real(real) => (!real.is_nan()).then_some(*real != 0.0),
             Value::Str(bytes) => Some(bytes.iter().any(|&byte| byte != 0)),
+            Value::Array(_) | Value::Struct(_) => None,
         }
     }
 
@@ -176,18 +189,18 @@ impl Value {
     pub fn unknown_bits(&self) -> Option<Vec4> {
         match self {
             Value::Int(bits, _) => (!bits.is_two_state()).then(|| bits.clone()),
-            Value::Real(_) | Value::Str(_) => None,
+            Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => None,
         }
     }
 
     /// The integral value extended or truncated to `width` bits: the sign
     /// bit fills when `fill` is signed, zeros otherwise (IEEE 1364-2005
-    /// §5.4.1). The value keeps its own signedness. A real or a string is
-    /// returned as it is.
+    /// §5.4.1). The value keeps its own signedness. A real, a string or an
+    /// aggregate is returned as it is.
     pub fn resized(&self, width: u32, fill: Sign) -> Value {
         match self {
             Value::Int(bits, sign) => Value::Int(bits.resized(width, fill), *sign),
-            Value::Real(_) | Value::Str(_) => self.clone(),
+            Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => self.clone(),
         }
     }
 
@@ -195,8 +208,9 @@ impl Value {
     /// §5.4.1, §5.4.2; IEEE 1800-2017 §6.3.2, §6.12, §11.8.2): an integral
     /// value is extended by its own signedness and truncated, a real rounds
     /// half away from zero, an `x` or a `z` becomes `0` in a two-state type,
-    /// and a string is its bytes. A value that cannot take the type is
-    /// returned as it is, for the caller to report.
+    /// a string is its bytes, and an aggregate takes its parts one by one.
+    /// A value that cannot take the type is returned as it is, for the
+    /// caller to report.
     pub fn convert_to(&self, target: &DataType) -> Value {
         match target {
             DataType::Vector(vector) => {
@@ -217,11 +231,23 @@ impl Value {
                         Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
                         sign,
                     ),
+                    Value::Array(_) | Value::Struct(_) => self.clone(),
                 }
             }
-            DataType::Struct(record) if record.packed => {
-                let width = record.width();
-                let sign = record.sign;
+            DataType::Struct(record) => {
+                if !record.packed {
+                    return match self {
+                        Value::Struct(members) if self.fits(target) => Value::Struct(
+                            members
+                                .iter()
+                                .zip(&record.members)
+                                .map(|(value, member)| value.convert_to(&member.ty))
+                                .collect(),
+                        ),
+                        _ => self.clone(),
+                    };
+                }
+                let (width, sign) = (record.width(), record.sign);
                 match self {
                     Value::Int(bits, own) => Value::Int(bits.resized(width, *own), sign),
                     Value::Real(real) => {
@@ -231,14 +257,24 @@ impl Value {
                         Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
                         sign,
                     ),
+                    Value::Array(_) | Value::Struct(_) => self.clone(),
                 }
             }
+            DataType::Array(array) => match self {
+                Value::Array(elements) if self.fits(target) => Value::Array(
+                    elements
+                        .iter()
+                        .map(|value| value.convert_to(&array.element_type()))
+                        .collect(),
+                ),
+                _ => self.clone(),
+            },
             DataType::Enum(enumeration) => self.convert_to(&enumeration.base),
             DataType::Real(RealType::Shortreal) => {
                 let rounded = match self {
                     Value::Int(bits, sign) => shortreal_of_bits(bits, *sign),
                     Value::Real(real) => *real as f32,
-                    Value::Str(_) => f32::NAN,
+                    Value::Str(_) | Value::Array(_) | Value::Struct(_) => f32::NAN,
                 };
                 Value::Real(f64::from(rounded))
             }
@@ -247,10 +283,9 @@ impl Value {
                 Value::Str(_) => self.clone(),
                 Value::Real(real) => Value::Str(real.to_string().into_bytes()),
                 Value::Int(bits, _) => Value::Str(bytes_of(bits)),
+                Value::Array(_) | Value::Struct(_) => self.clone(),
             },
-            DataType::Array(_)
-            | DataType::Struct(_)
-            | DataType::Chandle
+            DataType::Chandle
             | DataType::Event
             | DataType::Void
             | DataType::Named(_)
@@ -258,11 +293,104 @@ impl Value {
         }
     }
 
+    /// Whether the value is an aggregate: the elements of an unpacked
+    /// array or the members of an unpacked struct.
+    pub fn is_aggregate(&self) -> bool {
+        matches!(self, Value::Array(_) | Value::Struct(_))
+    }
+
+    /// Whether the value can take the type `target`, as an assignment gives
+    /// it one (IEEE 1800-2017 §10.8): an integral value, a real or a string
+    /// takes an integral type, a real takes a real type, a string takes a
+    /// string type, and an aggregate takes an aggregate whose dimensions
+    /// and members its parts fit one by one. A type that is not resolved
+    /// here takes any value.
+    pub fn fits(&self, target: &DataType) -> bool {
+        if matches!(target, DataType::Named(_) | DataType::Error) {
+            return true;
+        }
+        match self {
+            Value::Int(_, _) => {
+                target.bit_width().is_some() || target.is_real() || *target == DataType::String
+            }
+            Value::Real(_) => target.bit_width().is_some() || target.is_real(),
+            Value::Str(_) => target.bit_width().is_some() || *target == DataType::String,
+            Value::Array(elements) => match target {
+                DataType::Array(array) => {
+                    matches!(
+                        array.dims.first(),
+                        Some(ArrayDimension::Fixed(range))
+                            if range.width() as usize == elements.len()
+                    ) && elements
+                        .iter()
+                        .all(|value| value.fits(&array.element_type()))
+                }
+                _ => false,
+            },
+            Value::Struct(members) => match target {
+                DataType::Struct(record) => {
+                    !record.packed
+                        && !record.union
+                        && members.len() == record.members.len()
+                        && members
+                            .iter()
+                            .zip(&record.members)
+                            .all(|(value, member)| value.fits(&member.ty))
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// The default value of a type (IEEE 1800-2017 Table 6-7): `x` in a
+    /// four-state integral type, `0` in a two-state one, 0.0 in a real, the
+    /// empty string, and an aggregate of the defaults of its parts. `None`
+    /// where no value of the type is read: a type that is none, or an
+    /// aggregate wider than [`MAX_WIDTH`], which is not allocated.
+    pub(crate) fn initial(ty: &DataType) -> Option<Value> {
+        if let Some(width) = ty.bit_width() {
+            let bit = if ty.is_two_state() { Bit::Zero } else { Bit::X };
+            return Some(Value::filled(bit, width, ty.sign().unwrap_or_default()));
+        }
+        match ty {
+            DataType::Real(_) => Some(Value::Real(0.0)),
+            DataType::String => Some(Value::Str(Vec::new())),
+            DataType::Array(_)
+            | DataType::Struct(StructType {
+                packed: false,
+                union: false,
+                ..
+            }) => {
+                if ty.value_bits()? > u128::from(MAX_WIDTH) {
+                    return None;
+                }
+                match ty {
+                    DataType::Array(array) => match array.dims.first() {
+                        Some(ArrayDimension::Fixed(range)) => Some(Value::Array(vec![
+                            Value::initial(&array.element_type())?;
+                            range.width() as usize
+                        ])),
+                        _ => None,
+                    },
+                    DataType::Struct(record) => Some(Value::Struct(
+                        record
+                            .members
+                            .iter()
+                            .map(|member| Value::initial(&member.ty))
+                            .collect::<Option<Vec<_>>>()?,
+                    )),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the integral value fills every one of its bits with `bit`.
     pub fn is_filled_with(&self, bit: Bit) -> bool {
         match self {
             Value::Int(bits, _) => (0..bits.width()).all(|i| bits.bit(i) == bit),
-            Value::Real(_) | Value::Str(_) => false,
+            Value::Real(_) | Value::Str(_) | Value::Array(_) | Value::Struct(_) => false,
         }
     }
 }
@@ -391,7 +519,8 @@ fn bytes_of(bits: &Vec4) -> Vec<u8> {
 
 impl core::fmt::Display for Value {
     /// What `%b` prints for an integral value inside its width, `width'b`
-    /// and its bits; a real as Rust prints it; a string in quotes.
+    /// and its bits; a real as Rust prints it; a string in quotes; an
+    /// aggregate as the assignment pattern that writes its values.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Value::Int(bits, _) => write!(f, "{}'b{}", bits.width(), bits),
@@ -406,6 +535,10 @@ impl core::fmt::Display for Value {
                     write!(f, "\"{escaped}\"")
                 }
             },
+            Value::Array(elements) | Value::Struct(elements) => {
+                let values: Vec<String> = elements.iter().map(Value::to_string).collect();
+                write!(f, "'{{{}}}", values.join(", "))
+            }
         }
     }
 }
@@ -546,5 +679,131 @@ mod tests {
         assert!(Value::filled(Bit::One, 3, Sign::Unsigned).is_filled_with(Bit::One));
         assert_eq!(Value::int(5, 8, Sign::Unsigned).unknown_bits(), None);
         assert!(Value::real(1.0).unknown_bits().is_none());
+    }
+
+    #[test]
+    fn aggregates_convert_fit_and_initialize() {
+        use super::MAX_WIDTH;
+        use crate::typing::data_type::{ArrayDimension, ArrayType, Member, Range, StructType};
+        let pair = DataType::Array(ArrayType {
+            element: Box::new(DataType::vector(8, Sign::Signed)),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+        });
+        let values = Value::Array(vec![Value::int(300, 32, Sign::Signed), Value::real(-1.5)]);
+        let converted = values.convert_to(&pair);
+        assert_eq!(
+            converted.to_string(),
+            // The real rounds half away from zero to -2 (§5.4.1).
+            format!(
+                "'{{{}, {}}}",
+                Value::int(44, 8, Sign::Signed),
+                Value::int(-2, 8, Sign::Signed)
+            )
+        );
+        assert!(converted.fits(&pair));
+        assert!(values.fits(&pair));
+        // As many elements as the first fixed dimension declares, each of
+        // the element's type; anything else is refused.
+        assert!(!Value::Array(vec![Value::int(1, 32, Sign::Signed)]).fits(&pair));
+        assert!(!Value::Array(vec![converted.clone(), converted.clone()]).fits(&pair));
+        assert!(!Value::int(1, 32, Sign::Signed).fits(&pair));
+        assert!(!converted.fits(&DataType::int()));
+        assert!(!converted.fits(&DataType::Struct(StructType {
+            packed: false,
+            union: false,
+            sign: Sign::Unsigned,
+            members: vec![],
+        })));
+        assert!(!Value::Struct(vec![]).fits(&pair));
+        assert_eq!(
+            Value::int(1, 32, Sign::Signed).convert_to(&pair).width(),
+            Some(32)
+        );
+        let record = DataType::Struct(StructType {
+            packed: false,
+            union: false,
+            sign: Sign::Unsigned,
+            members: vec![
+                Member {
+                    name: "a".to_owned(),
+                    ty: DataType::vector(8, Sign::Signed),
+                    offset: 0,
+                },
+                Member {
+                    name: "b".to_owned(),
+                    ty: DataType::real(),
+                    offset: 0,
+                },
+            ],
+        });
+        let members = Value::Struct(vec![
+            Value::int(300, 32, Sign::Signed),
+            Value::int(3, 32, Sign::Signed),
+        ]);
+        assert!(members.fits(&record));
+        assert_eq!(
+            members.convert_to(&record),
+            Value::Struct(vec![Value::int(44, 8, Sign::Signed), Value::real(3.0),])
+        );
+        assert!(!members.fits(&pair));
+        assert_eq!(
+            members.to_string(),
+            format!(
+                "'{{{}, {}}}",
+                Value::int(300, 32, Sign::Signed),
+                Value::int(3, 32, Sign::Signed)
+            )
+        );
+        // The defaults of Table 6-7, an aggregate of the defaults of its parts.
+        assert_eq!(
+            Value::initial(&pair).map(|value| value.to_string()),
+            Some(format!(
+                "'{{{}, {}}}",
+                Value::unknown(8, Sign::Signed),
+                Value::unknown(8, Sign::Signed)
+            ))
+        );
+        assert!(Value::initial(&pair).unwrap().is_unknown());
+        assert!(!converted.is_unknown());
+        let of_int = DataType::Array(ArrayType {
+            element: Box::new(DataType::int()),
+            dims: vec![ArrayDimension::Fixed(Range::new(0, 1))],
+        });
+        assert_eq!(
+            Value::initial(&of_int),
+            Some(Value::Array(vec![
+                Value::int(0, 32, Sign::Signed),
+                Value::int(0, 32, Sign::Signed)
+            ]))
+        );
+        assert_eq!(
+            Value::initial(&record),
+            Some(Value::Struct(vec![
+                Value::unknown(8, Sign::Signed),
+                Value::real(0.0),
+            ]))
+        );
+        assert_eq!(
+            Value::initial(&DataType::Array(ArrayType {
+                element: Box::new(DataType::int()),
+                dims: vec![ArrayDimension::Dynamic],
+            })),
+            None
+        );
+        // An aggregate wider than the widest vector is not allocated.
+        assert_eq!(
+            Value::initial(&DataType::Array(ArrayType {
+                element: Box::new(DataType::int()),
+                dims: vec![ArrayDimension::Fixed(Range::new(
+                    0,
+                    i128::from(MAX_WIDTH / 32 + 1),
+                ))],
+            })),
+            None
+        );
+        assert_eq!(Value::Array(vec![Value::real(f64::NAN)]).truth(), None);
+        assert!(Value::Array(vec![Value::real(f64::NAN)]).is_unknown());
+        assert_eq!(Value::Array(vec![]).width(), None);
+        assert_eq!(Value::Array(vec![]).sign(), None);
     }
 }

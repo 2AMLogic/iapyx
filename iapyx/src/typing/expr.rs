@@ -7,7 +7,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{DataType, ElementType, Range, VectorType};
+use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
 use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::literal;
 use crate::typing::scope::Binding;
@@ -75,7 +75,7 @@ pub(crate) fn integral_bits(value: &Value) -> Option<Vec4> {
     match value {
         Value::Int(bits, _) => Some(bits.clone()),
         Value::Str(bytes) => Some(Value::byte_string_bits(bytes)),
-        Value::Real(_) => None,
+        Value::Real(_) | Value::Array(_) | Value::Struct(_) => None,
     }
 }
 
@@ -122,6 +122,15 @@ pub(crate) enum Index {
     Known { number: i128 },
     Unknown,
     Broken,
+}
+
+/// What a select of a value takes from it.
+pub(crate) enum Selected {
+    /// Bits of an integral type, where the selection places them.
+    Bits(Selection, u32),
+    /// An element of an unpacked array, at its position in the declared
+    /// range; `None` for an index outside the range or one that is not known.
+    Element(Option<usize>),
 }
 
 /// A selection's least significant storage position and its width in bits.
@@ -603,7 +612,7 @@ impl Evaluator<'_> {
         // selects from it.
         let rest = if is_type_binding { len + 1 } else { len };
         for segment in &names[rest.min(names.len())..] {
-            let Some(member) = ty.member(segment) else {
+            let DataType::Struct(record) = &ty else {
                 // The methods of a string, an enum, a real or an array are
                 // not read yet; a name after a value of such a type is one.
                 return match ty {
@@ -622,6 +631,17 @@ impl Evaluator<'_> {
                     ),
                 };
             };
+            let Some((index, member)) = record
+                .members
+                .iter()
+                .enumerate()
+                .find(|(_, member)| member.name == *segment)
+            else {
+                return self.error(
+                    node.text_range(),
+                    format!("`{ty}` has no member `{segment}`"),
+                );
+            };
             let member_type = member.ty.clone();
             let (offset, width) = (member.offset, member.ty.bit_width().unwrap_or(0));
             value = match value.take() {
@@ -630,6 +650,8 @@ impl Evaluator<'_> {
                         .unwrap_or_else(|| Vec4::unknown(width)),
                     member_type.sign().unwrap_or(Sign::Unsigned),
                 )),
+                // A member of an unpacked struct is a value of its own.
+                Some(Value::Struct(members)) => members.into_iter().nth(index),
                 _ => None,
             };
             ty = member_type;
@@ -667,13 +689,15 @@ impl Evaluator<'_> {
                 ctx,
             ),
             Value::Real(_) | Value::Str(_) => value,
+            Value::Array(_) | Value::Struct(_) => value,
             Value::Int(_, _) => value,
         });
         Evaluated::new(ty, value)
     }
 
     /// One select of a path: `[i]`, `[msb:lsb]`, `[base+:width]` or
-    /// `[base-:width]` (IEEE 1364-2005 §5.2.1; IEEE 1800-2017 §11.5.1).
+    /// `[base-:width]` (IEEE 1364-2005 §5.2.1; IEEE 1800-2017 §11.5.1), or
+    /// the element of an unpacked array that `[i]` names.
     fn select(
         &mut self,
         ty: &DataType,
@@ -682,7 +706,7 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         match self.selection(ty, select, want) {
-            Ok((selection, width)) => {
+            Ok(Selected::Bits(selection, width)) => {
                 let selected =
                     value
                         .filter(|value| matches!(value, Value::Int(_, _)))
@@ -694,19 +718,32 @@ impl Evaluator<'_> {
                         });
                 Evaluated::new(Self::selected_type(ty, width), selected)
             }
+            Ok(Selected::Element(position)) => {
+                let element = ty.array().expect("an array").element_type();
+                let selected = match (value, position) {
+                    (Some(Value::Array(elements)), Some(position)) => {
+                        elements.get(position).cloned()
+                    }
+                    // An index outside the range, or one with an `x` or a
+                    // `z`, reads the default value of the element type
+                    // (IEEE 1800-2017 §11.5.1).
+                    (Some(Value::Array(_)), None) => Value::initial(&element),
+                    _ => None,
+                };
+                Evaluated::new(element, selected)
+            }
             Err(selected) => selected,
         }
     }
 
-    /// What a select of a value of type `ty` takes: the selection, and the
-    /// width it has. `Err` carries what an element of an array selects, or
-    /// the error a select reports.
+    /// What a select of a value of type `ty` takes. `Err` carries the error
+    /// a select reports.
     pub(crate) fn selection(
         &mut self,
         ty: &DataType,
         select: &SyntaxNode,
         want: bool,
-    ) -> Result<(Selection, u32), Evaluated> {
+    ) -> Result<Selected, Evaluated> {
         let exprs: Vec<SyntaxNode> = ast::exprs(select).collect();
         let operator = select
             .children_with_tokens()
@@ -725,13 +762,17 @@ impl Evaluator<'_> {
                     "an element of an array is selected by one index",
                 ));
             }
-            if self.index_for(&exprs[0], want) == Index::Broken {
-                return Err(Self::poison());
-            }
-            if want {
-                self.unsupported(select.text_range(), "an element of an array constant");
-            }
-            return Err(Evaluated::new(array.element_type(), None));
+            // The position is in the declared range, from its left bound;
+            // an array whose dimension is not fixed has no element to read.
+            let position = match self.index_for(&exprs[0], want) {
+                Index::Known { number } => match array.dims.first() {
+                    Some(ArrayDimension::Fixed(range)) => range.position(number),
+                    _ => None,
+                },
+                Index::Unknown => None,
+                Index::Broken => return Err(Self::poison()),
+            };
+            return Ok(Selected::Element(position));
         }
         if ty.bit_width().is_none() {
             return Err(self.error(select.text_range(), format!("`{ty}` has no bits to select")));
@@ -817,7 +858,7 @@ impl Evaluator<'_> {
         if checked_width(width, "the select").is_err() {
             return Err(self.error(select.text_range(), "the select is too wide"));
         }
-        Ok((Selection { lsb, width }, width))
+        Ok(Selected::Bits(Selection { lsb, width }, width))
     }
 
     /// The type of `width` bits selected from a value of type `ty`: whole

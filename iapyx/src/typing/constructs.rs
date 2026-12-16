@@ -1,13 +1,14 @@
 //! The constructs of IEEE 1800 that are not operators: calls, casts, the
-//! `inside` operator and the streaming concatenation, and how each reports
-//! what iapyx does not read yet.
+//! `inside` operator, the streaming concatenation and the assignment
+//! patterns, and how each reports what iapyx does not read yet.
 
 use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::DataType;
-use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, SELF};
+use crate::typing::data_type::{ArrayDimension, DataType};
+use crate::typing::evaluator::{checked_total, checked_width, Context, Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
 use crate::typing::scope::Binding;
 use crate::typing::value::Value;
@@ -315,5 +316,218 @@ impl Evaluator<'_> {
             DataType::vector(total, Sign::Unsigned),
             want.then_some(Value::Int(value, Sign::Unsigned)),
         )
+    }
+
+    // ---- assignment patterns (IEEE 1800-2017 §10.9) ------------------------------
+
+    /// An assignment pattern `'{ ... }`, typed by the target an
+    /// assignment-like context gives it (IEEE 1800-2017 §10.9). A positional
+    /// pattern gives a fixed-size unpacked array or an unpacked struct one
+    /// value per element or member, in order, each converted to the type
+    /// the declaration gives it. A pattern for a value of another type, and
+    /// the other forms of pattern, are reported as unsupported where they
+    /// are written.
+    pub(crate) fn assign_pattern(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        target: Option<&DataType>,
+        want: bool,
+    ) -> Evaluated {
+        let node = pattern.syntax();
+        let Some(target) = target.filter(|target| **target != DataType::Error) else {
+            return self.unsupported(node.text_range(), "an assignment pattern");
+        };
+        let mut members = false;
+        let parts: Vec<DataType> = match target {
+            DataType::Array(array) => match array.dims.first() {
+                Some(ArrayDimension::Fixed(range)) => {
+                    vec![array.element_type(); range.width() as usize]
+                }
+                Some(ArrayDimension::Dynamic) => {
+                    return self.unsupported(
+                        node.text_range(),
+                        "an assignment pattern for a dynamic array",
+                    );
+                }
+                Some(ArrayDimension::Queue { .. }) => {
+                    return self
+                        .unsupported(node.text_range(), "an assignment pattern for a queue");
+                }
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => {
+                    return self.unsupported(
+                        node.text_range(),
+                        "an assignment pattern for an associative array",
+                    );
+                }
+            },
+            DataType::Struct(record) if record.union => {
+                return self.unsupported(node.text_range(), "an assignment pattern for a union");
+            }
+            DataType::Struct(record) if !record.packed => {
+                members = true;
+                record
+                    .members
+                    .iter()
+                    .map(|member| member.ty.clone())
+                    .collect()
+            }
+            other => {
+                return self.unsupported(
+                    node.text_range(),
+                    format!("an assignment pattern for a value of type `{other}`"),
+                );
+            }
+        };
+        let items: Vec<ast::PatternItem> = pattern.items().collect();
+        // A pattern of another form is reported before its count is read.
+        for item in &items {
+            if let Some(construct) = pattern_form(item) {
+                return self.unsupported(item.syntax().text_range(), construct);
+            }
+        }
+        if items.len() != parts.len() {
+            let values = items.len();
+            return self.error(
+                node.text_range(),
+                format!(
+                    "the assignment pattern has {values} value{}, and `{target}` has {} {}",
+                    if values == 1 { "" } else { "s" },
+                    parts.len(),
+                    if members { "members" } else { "elements" },
+                ),
+            );
+        }
+        if let Some(bits) = target.value_bits() {
+            if let Err(message) = checked_total(bits, "the constant") {
+                return self.error(node.text_range(), message);
+            }
+        }
+        let mut values = Vec::with_capacity(parts.len());
+        for (item, part) in items.iter().zip(&parts) {
+            let value = self.pattern_value(item, part, want);
+            if value.ty == DataType::Error {
+                return value;
+            }
+            values.push(value.value);
+        }
+        let values = values.into_iter().collect::<Option<Vec<_>>>();
+        Evaluated::new(
+            target.clone(),
+            if members {
+                values.map(Value::Struct)
+            } else {
+                values.map(Value::Array)
+            },
+        )
+    }
+
+    /// One value of a positional assignment pattern, read in the type of
+    /// the element or the member it is written for.
+    fn pattern_value(&mut self, item: &ast::PatternItem, ty: &DataType, want: bool) -> Evaluated {
+        let node = item.syntax();
+        let Some(value) = item.value() else {
+            return self.error(
+                node.text_range(),
+                "an element of an assignment pattern has no value",
+            );
+        };
+        let ctx = Context::of_target(ty);
+        let evaluated = match value {
+            ast::Expr::Node(kind) => self.value_of_node(kind.syntax(), ctx, want),
+            ast::Expr::Str(token) => self.string_literal(&token, ctx),
+            ast::Expr::Token(token) => self.token(&token, ctx),
+        };
+        if evaluated.ty == DataType::Error {
+            return Self::poison();
+        }
+        // An aggregate takes an aggregate of the same type (IEEE 1800-2017
+        // §6.22.2), typed or evaluated.
+        if (ty.is_aggregate() || evaluated.ty.is_aggregate()) && !takes_aggregate(ty, &evaluated.ty)
+        {
+            return self.mismatch(node.text_range(), node.text(), &evaluated.ty, ty);
+        }
+        if !want {
+            return Evaluated::new(ty.clone(), None);
+        }
+        let Some(value) = evaluated.value else {
+            return Self::poison();
+        };
+        let converted = value.convert_to(ty);
+        if !converted.fits(ty) {
+            return self.mismatch(node.text_range(), node.text(), &evaluated.ty, ty);
+        }
+        Evaluated::new(ty.clone(), Some(converted))
+    }
+
+    /// The error of a value that cannot take the type of the element of a
+    /// pattern it is written for.
+    fn mismatch(
+        &mut self,
+        range: TextRange,
+        text: &str,
+        value: &DataType,
+        ty: &DataType,
+    ) -> Evaluated {
+        self.error(
+            range,
+            format!(
+                "`{text}` is a value of type `{value}`, and this element of the assignment pattern has type `{ty}`"
+            ),
+        )
+    }
+}
+
+/// Whether a type takes an aggregate of type `from`, as [`Value::fits`]
+/// reads a value of it: an array of as many elements in its first fixed
+/// dimension and an element that takes the other's, or a struct whose
+/// members take the other's one by one (IEEE 1800-2017 §6.22.1).
+pub(crate) fn takes_aggregate(ty: &DataType, from: &DataType) -> bool {
+    match (ty, from) {
+        (DataType::Named(_) | DataType::Error, _) | (_, DataType::Named(_) | DataType::Error) => {
+            true
+        }
+        (DataType::Array(to), DataType::Array(from)) => {
+            matches!(
+                (to.dims.first(), from.dims.first()),
+                (Some(ArrayDimension::Fixed(a)), Some(ArrayDimension::Fixed(b)))
+                    if a.width() == b.width()
+            ) && takes_aggregate(&to.element_type(), &from.element_type())
+        }
+        (DataType::Struct(to), DataType::Struct(from)) => {
+            !to.packed
+                && !to.union
+                && !from.packed
+                && !from.union
+                && to.members.len() == from.members.len()
+                && to
+                    .members
+                    .iter()
+                    .zip(&from.members)
+                    .all(|(to, from)| takes_aggregate(&to.ty, &from.ty))
+        }
+        _ => false,
+    }
+}
+
+/// The form of an element of an assignment pattern that is not a bare
+/// value, when it is one: a key before a `:` or a `.name` on its own, a
+/// `default`, a replication or a pattern of its own (IEEE 1800-2017 §10.9).
+fn pattern_form(item: &ast::PatternItem) -> Option<&'static str> {
+    let node = item.syntax();
+    if node
+        .children_with_tokens()
+        .any(|element| matches!(element.kind(), SyntaxKind::COLON | SyntaxKind::DOT))
+    {
+        return Some(if item.is_default() {
+            "a `default` value in an assignment pattern"
+        } else {
+            "an assignment pattern with keys"
+        });
+    }
+    let value = item.value()?;
+    match value.node().map(|inner| inner.kind()) {
+        Some(SyntaxKind::ASSIGN_PATTERN) => Some("a nested assignment pattern"),
+        Some(SyntaxKind::REPLICATION) => Some("a replication in an assignment pattern"),
+        _ => None,
     }
 }
