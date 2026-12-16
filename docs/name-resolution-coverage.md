@@ -119,15 +119,17 @@ A string literal is an unsigned vector of eight bits a character (IEEE
 (§11.4.7, §27.5). Icarus Verilog 13.0 ran with `-g2012 -s top` and Verilator
 5.054 with `-Wno-fatal --top-module top`: `--lint-only --timing` for the
 first probe, whose exit status is what the differential test reads, and a
-build run to completion (`vvp`, `--binary --timing`) for the other two, whose
-output is the cell. `iapyx/tests/name_resolution_differential.rs` runs the
-first program.
+build run to completion (`vvp`, `--binary --timing`) for the other probes.
+`iapyx/tests/name_resolution_differential.rs` runs the first program.
+`iapyx/tests/elaboration_differential.rs` compares the hexadecimal escape
+probe's selected scopes and parameter values.
 
 | Probe | Resolver rule (IEEE 1800-2017) | Icarus 13.0 | Verilator 5.054 |
 |---|---|---|---|
 | `if ("abc") begin : g wire y; end`, then `assign w = g.y` | The block `g` is the active branch; `g.y` is its `y` (§27.5, §23.7). | Accept | Accept, `WIDTHTRUNC`: `If's CONST '24'h616263' generates 24 bits` |
 | `if ("") begin : then ... end else begin : otherwise ... end` | An empty string is a zero vector, so `otherwise` is the active branch (§27.5). | `else top.otherwise` | `else top.otherwise` |
 | `("abc") ? 3 : 4` and `("") ? 3 : 4` as local parameters | The condition selects as a vector condition does (§11.4.7). | `3`, `4` | `3`, `4` |
+| `"\x00"` and `"\x00A"` as generate and conditional operator tests | Decode at most two hexadecimal digits per escape (§5.9.2). The zero byte selects false. The zero byte followed by `A` selects true (§11.4.7, §27.5). | `top.zero`, `top.mixed`, parameters `0`, `1` | `top.zero`, `top.mixed`, parameters `0`, `1` |
 
 ## How the table is kept true
 

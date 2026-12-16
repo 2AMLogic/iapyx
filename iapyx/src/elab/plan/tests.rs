@@ -282,6 +282,28 @@ fn a_string_literal_condition_is_true_when_a_byte_is_not_zero() {
 }
 
 #[test]
+fn hexadecimal_string_escapes_are_decoded_before_testing_truth() {
+    let design = design(
+        r#"module top;
+  localparam ZERO = ("\x00") ? 1 : 0;
+  localparam MIXED = ("\x00A") ? 1 : 0;
+  if ("\x00") begin : wrong_zero initial $display("%m"); end
+  else begin : zero initial $display("%m"); end
+  if ("\x00A") begin : mixed initial $display("%m"); end
+  else begin : wrong_mixed initial $display("%m"); end
+endmodule"#,
+    );
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(decimal(&design, "top", "ZERO"), "0");
+    assert_eq!(decimal(&design, "top", "MIXED"), "1");
+    assert_eq!(design.probe_lines().unwrap(), ["top.zero", "top.mixed"]);
+}
+
+#[test]
 fn instance_arrays_and_loop_iterations_are_scopes_named_with_their_index() {
     let design = design(concat!(
         "module leaf; initial $display(\"%m\"); endmodule\n",
