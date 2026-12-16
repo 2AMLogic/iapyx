@@ -134,7 +134,57 @@ struct Override {
     node: SyntaxNode,
 }
 
-pub(super) fn run(design: &mut super::Plan, top: Option<&str>) {
+/// The definitions elaboration starts from: `top` when it is named, else
+/// every module no other module instantiates (IEEE 1364-2005 §12.1.3).
+pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> Vec<usize> {
+    let file = design.files.len().saturating_sub(1);
+    if let Some(top) = top {
+        return match design.definition(top) {
+            Some(definition) => vec![definition],
+            None => {
+                design.diagnostics.push(Diagnostic::error(
+                    Code::Definition,
+                    loc(
+                        file,
+                        iapyx_syntax::TextRange::empty(iapyx_syntax::TextSize::new(0)),
+                    ),
+                    format!("no module named `{top}` to elaborate"),
+                ));
+                Vec::new()
+            }
+        };
+    }
+    let mut instantiated: Vec<(String, String)> = Vec::new();
+    for definition in &design.definitions {
+        for item in &definition.items {
+            let syntax = item.syntax();
+            for inner in std::iter::once(syntax.clone())
+                .chain(syntax.descendants())
+                .filter(|node| node.kind() == INSTANTIATION)
+            {
+                if let Some(target) =
+                    instantiation_target(&ast::Instantiation::from_syntax(inner.clone()))
+                {
+                    instantiated.push((definition.name.clone(), target));
+                }
+            }
+        }
+    }
+    design
+        .definitions
+        .iter()
+        .enumerate()
+        .filter(|(_, definition)| {
+            definition.kind == DefinitionKind::Module
+                && !instantiated.iter().any(|(parent, target)| {
+                    target == &definition.name && parent != &definition.name
+                })
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
     let mut builder = Builder {
         scopes: Vec::new(),
         roots: Vec::new(),
@@ -147,12 +197,12 @@ pub(super) fn run(design: &mut super::Plan, top: Option<&str>) {
         applying: false,
         depth: 0,
     };
-    builder.pass(design, top);
+    builder.pass(design, roots);
     if !builder.defparams.is_empty() {
         builder.resolve_defparams(design);
         builder.diagnostics.clear();
         builder.applying = true;
-        builder.pass(design, top);
+        builder.pass(design, roots);
         let applied = builder.applied.clone();
         let unapplied: Vec<(SyntaxNode, usize, String)> = builder
             .defparam_values
@@ -350,10 +400,10 @@ struct Builder {
 }
 
 impl Builder {
-    fn pass(&mut self, design: &super::Plan, top: Option<&str>) {
+    fn pass(&mut self, design: &super::Plan, roots: &[usize]) {
         self.scopes.clear();
         self.roots.clear();
-        for definition in self.root_definitions(design, top) {
+        for &definition in roots {
             let name = design.definitions[definition].name.clone();
             self.instantiate(
                 design,
@@ -368,56 +418,6 @@ impl Builder {
                 },
             );
         }
-    }
-
-    /// The definitions elaboration starts from: `top` when it is named, else
-    /// every module no other module instantiates (IEEE 1364-2005 §12.1.3).
-    fn root_definitions(&mut self, design: &super::Plan, top: Option<&str>) -> Vec<usize> {
-        let file = design.files.len().saturating_sub(1);
-        if let Some(top) = top {
-            return match design.definition(top) {
-                Some(definition) => vec![definition],
-                None => {
-                    self.diagnostics.push(Diagnostic::error(
-                        Code::Definition,
-                        loc(
-                            file,
-                            iapyx_syntax::TextRange::empty(iapyx_syntax::TextSize::new(0)),
-                        ),
-                        format!("no module named `{top}` to elaborate"),
-                    ));
-                    Vec::new()
-                }
-            };
-        }
-        let mut instantiated: Vec<(String, String)> = Vec::new();
-        for definition in &design.definitions {
-            for item in &definition.items {
-                let syntax = item.syntax();
-                for inner in std::iter::once(syntax.clone())
-                    .chain(syntax.descendants())
-                    .filter(|node| node.kind() == INSTANTIATION)
-                {
-                    if let Some(target) =
-                        instantiation_target(&ast::Instantiation::from_syntax(inner.clone()))
-                    {
-                        instantiated.push((definition.name.clone(), target));
-                    }
-                }
-            }
-        }
-        design
-            .definitions
-            .iter()
-            .enumerate()
-            .filter(|(_, definition)| {
-                definition.kind == DefinitionKind::Module
-                    && !instantiated.iter().any(|(parent, target)| {
-                        target == &definition.name && parent != &definition.name
-                    })
-            })
-            .map(|(index, _)| index)
-            .collect()
     }
 
     fn push_scope(&mut self, scope: Scope) -> ScopeId {
@@ -653,6 +653,7 @@ impl Builder {
             kind,
             parent,
             children: Vec::new(),
+            incomplete_generates: Vec::new(),
             file: design.definitions[definition].file,
             params: Vec::new(),
             genvars: Vec::new(),
@@ -959,15 +960,23 @@ impl Builder {
         format!("genblk{digits}")
     }
 
-    /// Evaluates an expression in `scope` and takes its truth; `None` for an
-    /// error or an ambiguous value.
-    fn truth(&mut self, design: &super::Plan, scope: ScopeId, node: &SyntaxNode) -> Option<bool> {
+    /// An X/Z condition takes the false arm. An unevaluable expression leaves
+    /// the hierarchy incomplete and carries the location of the condition.
+    fn generate_truth(
+        &mut self,
+        design: &super::Plan,
+        scope: ScopeId,
+        node: &SyntaxNode,
+    ) -> Result<bool, TextRange> {
         let mut cx = Context {
             builder: self,
             design,
             scope,
         };
-        eval::eval(&mut cx, node).truth()
+        match eval::eval(&mut cx, node) {
+            Value::Error | Value::Str(_) => Err(node.text_range()),
+            value => Ok(value.truth().unwrap_or(false)),
+        }
     }
 
     fn generate(
@@ -981,15 +990,31 @@ impl Builder {
             self.scopes[scope].generate_counter += 1;
             self.scopes[scope].generate_counter
         });
+        if let Err(range) = self.select_generate(design, scope, &node, number) {
+            self.scopes[scope].scope.incomplete_generates.push(range);
+        }
+    }
+
+    fn select_generate(
+        &mut self,
+        design: &super::Plan,
+        scope: ScopeId,
+        node: &SyntaxNode,
+        number: u32,
+    ) -> Result<(), TextRange> {
         let file = self.file(scope);
         match node.kind() {
             GENERATE_IF => {
                 let generate = ast::GenerateIf::from_syntax(node.clone());
                 // An ambiguous condition takes the else branch, as a false one does.
-                let truth = generate
-                    .condition()
-                    .map(|condition| self.truth(design, scope, &condition));
-                let chosen = if truth == Some(Some(true)) {
+                let condition = generate.condition().ok_or(node.text_range())?;
+                let active = self
+                    .generate_truth(design, scope, &condition)
+                    .unwrap_or_else(|range| {
+                        self.scopes[scope].scope.incomplete_generates.push(range);
+                        false
+                    });
+                let chosen = if active {
                     generate.then_item()
                 } else {
                     generate.else_item()
@@ -1000,9 +1025,7 @@ impl Builder {
             }
             GENERATE_CASE => {
                 let generate = ast::GenerateCase::from_syntax(node.clone());
-                let Some(selector_node) = generate.selector() else {
-                    return;
-                };
+                let selector_node = generate.selector().ok_or(node.text_range())?;
                 let mut cx = Context {
                     builder: self,
                     design,
@@ -1010,7 +1033,7 @@ impl Builder {
                 };
                 let selector = eval::eval(&mut cx, &selector_node);
                 match selector {
-                    Value::Error => return,
+                    Value::Error => return Err(selector_node.text_range()),
                     Value::Real(_) => {
                         self.unsupported(
                             &selector_node,
@@ -1018,7 +1041,7 @@ impl Builder {
                             Section::Generate,
                             "not supported yet: a real generate case selector",
                         );
-                        return;
+                        return Err(selector_node.text_range());
                     }
                     _ => {}
                 }
@@ -1044,10 +1067,10 @@ impl Builder {
                                 a.case_eq(&b, expression_sign([*a_sign, b_sign])) == Bit::One
                             }
                             (Value::Str(a), Value::Str(b)) => *a == b,
-                            (_, Value::Error) => return,
+                            (_, Value::Error) => return Err(pattern.text_range()),
                             _ => {
                                 self.unsupported(&pattern, file, Section::Generate, "not supported yet: comparing different types in a generate case");
-                                return;
+                                return Err(pattern.text_range());
                             }
                         };
                         if matches {
@@ -1066,13 +1089,10 @@ impl Builder {
                     );
                 }
             }
-            GENERATE_FOR => self.generate_for(design, scope, &node, number),
-            _ => self.report(
-                &node,
-                file,
-                "this generate construct is not read".to_owned(),
-            ),
+            GENERATE_FOR => self.generate_for(design, scope, node, number)?,
+            _ => self.report(node, file, "this generate construct is not read".to_owned()),
         }
+        Ok(())
     }
 
     fn generate_for(
@@ -1081,12 +1101,10 @@ impl Builder {
         scope: ScopeId,
         node: &SyntaxNode,
         number: u32,
-    ) {
+    ) -> Result<(), TextRange> {
         let file = self.file(scope);
         let generate = ast::GenerateFor::from_syntax(node.clone());
-        let Some(spec) = generate.spec() else {
-            return;
-        };
+        let spec = generate.spec().ok_or(node.text_range())?;
         let mut parts = spec.children();
         let (Some(init), Some(condition), Some(step)) = (parts.next(), parts.next(), parts.next())
         else {
@@ -1095,11 +1113,11 @@ impl Builder {
                 file,
                 "an incomplete loop generate construct".to_owned(),
             );
-            return;
+            return Err(spec.text_range());
         };
         let init = ast::BlockingAssign::from_syntax(init);
         let (Some(init_lvalue), Some(init_value)) = (init.lvalue(), init.value()) else {
-            return;
+            return Err(spec.text_range());
         };
         let Some(variable) = lvalue_name(init_lvalue.syntax()) else {
             self.report(
@@ -1108,7 +1126,7 @@ impl Builder {
                 "the initial assignment of the loop generate construct names no variable"
                     .to_owned(),
             );
-            return;
+            return Err(spec.text_range());
         };
         let step = ast::BlockingAssign::from_syntax(step);
         if step
@@ -1122,7 +1140,7 @@ impl Builder {
                 file,
                 format!("the step of the loop generate construct shall assign `{variable}`"),
             );
-            return;
+            return Err(spec.text_range());
         }
         if parts.next().is_some() {
             self.unsupported(
@@ -1131,7 +1149,7 @@ impl Builder {
                 Section::Generate,
                 "not supported yet: multiple assignments in a loop generate header",
             );
-            return;
+            return Err(spec.text_range());
         }
         let Some(operator) = step
             .syntax()
@@ -1145,7 +1163,7 @@ impl Builder {
                 file,
                 "a loop generate step without an operator".to_owned(),
             );
-            return;
+            return Err(spec.text_range());
         };
         // The index is a genvar, declared in the initialization or before (IEEE 1364-2005 §12.4.1).
         let declared = init
@@ -1159,7 +1177,7 @@ impl Builder {
                 file,
                 format!("`{variable}` is not a genvar: the index of a loop generate construct shall be one"),
             );
-            return;
+            return Err(spec.text_range());
         }
         let start = {
             let mut cx = Context {
@@ -1177,7 +1195,7 @@ impl Builder {
                     "the initial value of the loop index is not a constant integer".to_owned(),
                 );
             }
-            return;
+            return Err(spec.text_range());
         };
         let (block_name, items) = match generate.body() {
             Some(body) if body.kind() == GENERATE_BLOCK => {
@@ -1193,17 +1211,7 @@ impl Builder {
         let named = block_name.is_some();
         let block_name = block_name.unwrap_or_else(|| self.implicit_generate_name(scope, number));
         let step_value = step.value();
-        for iteration in 0..=MAX_ELEMENTS {
-            if iteration == MAX_ELEMENTS {
-                self.report(
-                    node,
-                    file,
-                    format!(
-                        "the loop generate construct takes more than {MAX_ELEMENTS} iterations"
-                    ),
-                );
-                break;
-            }
+        for _ in 0..MAX_ELEMENTS {
             let segment = ScopeSegment::new(block_name.as_str(), Some(current));
             let id = self.push_scope(Scope {
                 name: segment.local_name(),
@@ -1215,6 +1223,7 @@ impl Builder {
                 },
                 parent: Some(scope),
                 children: Vec::new(),
+                incomplete_generates: Vec::new(),
                 file,
                 params: Vec::new(),
                 genvars: Vec::new(),
@@ -1223,9 +1232,10 @@ impl Builder {
                 instantiation: None,
                 node: Some(node.clone()),
             });
-            if self.truth(design, id, &condition) != Some(true) {
+            let active = self.generate_truth(design, id, &condition);
+            if active != Ok(true) {
                 self.pop_scope(id);
-                break;
+                return active.map(|_| ());
             }
             self.elab_items(design, id, &items);
             // The step reads the enclosing declarations and the genvar, not the
@@ -1241,11 +1251,14 @@ impl Builder {
                 file,
             );
             self.scopes[id].params = body_params;
-            let Some(next) = next else {
-                break;
-            };
-            current = next;
+            current = next.ok_or_else(|| step.syntax().text_range())?;
         }
+        self.report(
+            node,
+            file,
+            format!("the loop generate construct takes more than {MAX_ELEMENTS} iterations"),
+        );
+        Err(spec.text_range())
     }
 
     /// The value the loop index takes after one iteration; `None` after a
@@ -1434,6 +1447,7 @@ impl Builder {
             },
             parent: Some(parent),
             children: Vec::new(),
+            incomplete_generates: Vec::new(),
             file: self.file(parent),
             params: Vec::new(),
             genvars: Vec::new(),
@@ -1681,6 +1695,7 @@ impl Builder {
                     },
                     parent: Some(scope),
                     children: Vec::new(),
+                    incomplete_generates: Vec::new(),
                     file: self.file(scope),
                     params: Vec::new(),
                     genvars: Vec::new(),

@@ -2,7 +2,7 @@
 //! with the diagnostic a violation gets. The rules are tracked by language
 //! section in `docs/name-resolution-coverage.md`.
 
-use iapyx::names::{Design, ElementKind, ScopeKind, SourceFile, SymbolKind, Target, ROOT};
+use iapyx::names::{Design, ElementKind, ScopeKind, Site, SourceFile, SymbolKind, Target, ROOT};
 
 /// The design of one file read as IEEE 1800 SystemVerilog.
 fn resolve(text: &str) -> Design {
@@ -89,6 +89,17 @@ fn declared(design: &Design, element: usize, name: &str) -> SymbolKind {
             )
         });
     design.symbol(symbol).kind.clone()
+}
+
+/// The instance at `path`, written `a.b.c` from `$root`.
+fn instance_at(design: &Design, path: &str) -> usize {
+    design
+        .instances()
+        .iter()
+        .enumerate()
+        .find(|(id, _)| design.instance_path(*id).join(".") == path)
+        .map(|(id, _)| id)
+        .unwrap_or_else(|| panic!("no instance {path:?}"))
 }
 
 /// The only instance under `$root`, and its only child.
@@ -434,6 +445,233 @@ fn a_name_of_an_enclosing_module_is_not_reachable_by_its_simple_name() {
         "module top; integer x; child c(); endmodule module child; initial $display(x); endmodule",
     );
     one_error(&design, &["`x` is not declared"]);
+}
+
+// ---- upward name referencing through every instance (§23.8)
+
+/// An element instantiated under each of two parents under `top`, where
+/// each parent declares what the upward name `l.q` finds.
+fn two_parents(p1: &str, p2: &str) -> String {
+    format!(
+        "module top; p1 a(); p2 b(); endmodule module p1; {p1} child c(); endmodule \
+         module p2; {p2} child c(); endmodule module child; wire z; assign z = l.q; endmodule"
+    )
+}
+
+#[test]
+fn an_upward_name_is_searched_through_every_instance_of_its_element() {
+    let design = resolve("module leaf; wire q; endmodule module p1; leaf l(); child c(); endmodule module p2; leaf l(); child c(); endmodule module top; p1 a(); p2 b(); endmodule module child; wire z; assign z = l.q; endmodule");
+    clean(&design);
+    let reference = reference(&design, "l.q");
+    let (first, second) = (&reference.sites[0], &reference.sites[1]);
+    assert_eq!(reference.sites.len(), 2);
+    assert_eq!(first.instance, instance_at(&design, "top.a.c"));
+    assert_eq!(second.instance, instance_at(&design, "top.b.c"));
+    let q = Some(Target::Symbol(
+        *design.symbols_of(body(&design, "leaf")).get("q").unwrap(),
+    ));
+    assert_eq!((first.target, second.target), (q, q));
+    assert_eq!(first.descended, Some(instance_at(&design, "top.a.l")));
+    assert_eq!(second.descended, Some(instance_at(&design, "top.b.l")));
+    assert_eq!(
+        (reference.target, reference.instance),
+        (first.target, first.descended)
+    );
+}
+
+#[test]
+fn an_upward_name_may_denote_a_different_declaration_in_each_instance() {
+    let design = resolve(&format!(
+        "{} {}",
+        "module leaf; wire q; endmodule module leaf2; wire q; endmodule",
+        two_parents("leaf l();", "leaf2 l();")
+    ));
+    clean(&design);
+    let reference = reference(&design, "l.q");
+    let q_of = |name: &str| {
+        Some(Target::Symbol(
+            *design.symbols_of(body(&design, name)).get("q").unwrap(),
+        ))
+    };
+    let (first, second) = (&reference.sites[0], &reference.sites[1]);
+    assert_eq!(first.instance, instance_at(&design, "top.a.c"));
+    assert_eq!(first.target, q_of("leaf"));
+    assert_eq!(second.instance, instance_at(&design, "top.b.c"));
+    assert_eq!(second.target, q_of("leaf2"));
+    assert_eq!(
+        (reference.target, reference.instance),
+        (first.target, first.descended)
+    );
+}
+
+#[test]
+fn an_upward_name_that_does_not_resolve_in_one_instance_is_reported_there() {
+    let design = resolve(&format!(
+        "{} {}",
+        "module leaf; wire q; endmodule",
+        two_parents("leaf l();", "wire l;")
+    ));
+    one_error(
+        &design,
+        &["`l` is a net and has no member `q` (l.q in the instance `top.b.c`)"],
+    );
+    let reference = reference(&design, "l.q");
+    assert!(reference.sites[0].target.is_some());
+    assert_eq!(reference.sites[1].instance, instance_at(&design, "top.b.c"));
+    assert_eq!(
+        (reference.sites[1].target, reference.sites[1].descended),
+        (None, None)
+    );
+}
+
+#[test]
+fn an_upward_name_one_instance_cannot_find_is_reported_as_missing_from_that_instance() {
+    let design = resolve(&format!(
+        "{} {}",
+        "module leaf; wire q; endmodule",
+        two_parents("leaf l();", "")
+    ));
+    one_error(&design, &["`l` is not declared in the instance `top.b.c`: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (l.q)"]);
+    assert_eq!(reference(&design, "l.q").sites.len(), 2);
+}
+
+#[test]
+fn an_upward_name_missing_from_several_instances_names_each() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module p1; leaf l(); child c(); endmodule module p2; child c(); endmodule module p3; child c(); endmodule ",
+        "module top; p1 a(); p2 b(); p3 d(); endmodule ",
+        "module child; wire z; assign z = l.q; endmodule",
+    ));
+    one_error(
+        &design,
+        &["`l` is not declared in the instances `top.b.c` and `top.d.c`: "],
+    );
+}
+
+#[test]
+fn an_upward_name_is_reported_once_for_each_way_it_fails() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module p1; leaf l(); child c(); endmodule module p2; wire l; child c(); endmodule module p3; child c(); endmodule ",
+        "module top; p1 a(); p2 b(); p3 d(); endmodule ",
+        "module child; wire z; assign z = l.q; endmodule",
+    ));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 2, "{}", rendered.join("\n"));
+    assert!(
+        rendered.iter().any(|line| line
+            .contains("`l` is a net and has no member `q` (l.q in the instance `top.b.c`)")),
+        "{}",
+        rendered.join("\n")
+    );
+    assert!(
+        rendered
+            .iter()
+            .any(|line| line.contains("`l` is not declared in the instance `top.d.c`: ")),
+        "{}",
+        rendered.join("\n")
+    );
+}
+
+#[test]
+fn an_upward_name_no_instance_finds_is_reported_once() {
+    let design = resolve(concat!(
+        "module p1; child c(); endmodule module p2; child c(); endmodule ",
+        "module top; p1 a(); p2 b(); endmodule ",
+        "module child; wire z; assign z = nowhere.q; endmodule",
+    ));
+    one_error(&design, &["`nowhere` is not declared: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (nowhere.q)"]);
+    let reference = reference(&design, "nowhere.q");
+    assert_eq!(reference.sites.len(), 2);
+    assert!(reference.sites.iter().all(|site| site.target.is_none()));
+}
+
+#[test]
+fn every_instance_of_an_element_is_a_site_wherever_it_is_instantiated() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule module mid; child c(); endmodule ",
+        "module top; leaf l(); mid m1(); mid m2(); endmodule ",
+        "module child; wire z; assign z = l.q; endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        reference(&design, "l.q")
+            .sites
+            .iter()
+            .map(|site| site.instance)
+            .collect::<Vec<_>>(),
+        [
+            instance_at(&design, "top.m1.c"),
+            instance_at(&design, "top.m2.c")
+        ],
+        "two levels down"
+    );
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module top; leaf l(); if (1) begin : g1 child c(); end if (1) begin : g2 child c(); end endmodule ",
+        "module child; wire z; assign z = l.q; endmodule",
+    ));
+    clean(&design);
+    let sites: Vec<_> = reference(&design, "l.q").sites.iter().collect();
+    assert_eq!(sites.len(), 2, "inside generate blocks");
+    let scopes: Vec<_> = sites
+        .iter()
+        .map(|site| design.instance(site.instance).scope)
+        .collect();
+    let named = |name: &str| {
+        design
+            .scopes()
+            .iter()
+            .position(|scope| scope.name.as_deref() == Some(name))
+            .unwrap()
+    };
+    assert_eq!(scopes, [named("g1"), named("g2")]);
+}
+
+#[test]
+fn a_lexically_found_first_name_has_no_sites_and_an_array_is_one_site() {
+    let design = resolve("module leaf; wire q; endmodule module top; leaf u(); leaf v(); wire z; assign z = v.q; endmodule");
+    clean(&design);
+    let found = reference(&design, "v.q");
+    assert!(found.sites.is_empty());
+    assert_eq!(found.instance, Some(instance_at(&design, "top.v")));
+    let design = resolve("module leaf; wire q; endmodule module top; leaf l(); child c[1:0](); endmodule module child; wire z; assign z = l.q; endmodule");
+    clean(&design);
+    assert_eq!(
+        reference(&design, "l.q").sites.len(),
+        1,
+        "an instance array is one instance"
+    );
+}
+
+#[test]
+fn an_element_instantiated_once_is_searched_through_that_instance() {
+    let design = resolve("module m; wire z; assign z = top.w[1]; endmodule");
+    one_error(&design, &["`top` is not declared"]);
+    assert_eq!(
+        reference(&design, "top.w[1]").sites,
+        [Site {
+            instance: instance_at(&design, "m"),
+            target: None,
+            descended: None,
+        }]
+    );
+}
+
+#[test]
+fn an_upward_search_before_the_instance_tree_is_built_starts_from_root() {
+    // The names of a package are resolved before any instance exists.
+    let design = resolve("package p; function automatic int f; return top.x; endfunction endpackage module top; int x; int y = p::f(); endmodule");
+    one_error(&design, &["`top` is not declared"]);
+    assert_eq!(
+        reference(&design, "top.x").sites,
+        [Site {
+            instance: ROOT,
+            target: None,
+            descended: None,
+        }]
+    );
 }
 
 #[test]
@@ -1976,4 +2214,212 @@ fn the_enum_name_method_resolves_and_a_misspelling_does_not() {
         &resolve(&source.replace("name()", "nam()")),
         &["no member `nam`"],
     );
+}
+
+#[test]
+fn a_generate_branch_a_constant_condition_does_not_take_has_no_instances() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child; wire z; assign z = l.q; endmodule ",
+        "module top; if (1) begin : live leaf l(); child c(); end ",
+        "if (0) begin : dead child c(); end endmodule",
+    ));
+    clean(&design);
+    assert_eq!(reference(&design, "l.q").sites.len(), 1);
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child; wire z; assign z = l.q; endmodule ",
+        "module top; if (0) begin : dead leaf l(); end else begin : live child c(); end endmodule",
+    ));
+    one_error(&design, &["`l` is not declared: "]);
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child; wire z; assign z = l.q; endmodule ",
+        "module top; case (2) 1: begin : one child c(); end 2: begin : two leaf l(); child c(); end ",
+        "default: begin : other child d(); end endcase endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_generate_case_uses_case_equality_to_choose_lookup_sites() {
+    for (selector, label) in [("4'shf", "4'hf"), ("4'b10xz", "4'b10xz")] {
+        let design = resolve(&format!(
+            "module leaf; wire q; endmodule
+             module child; wire z = l.q; endmodule
+             module top;
+               case ({selector})
+                 {label}: begin : bad child c(); end
+                 default: begin : unused leaf l(); child c(); end
+               endcase
+             endmodule"
+        ));
+        one_error(&design, &["`l` is not declared", "(l.q)"]);
+        let sites = &reference(&design, "l.q").sites;
+        assert_eq!(sites.len(), 1);
+        assert_eq!(
+            design
+                .scope(design.instance(sites[0].instance).scope)
+                .name
+                .as_deref(),
+            Some("bad")
+        );
+        assert_eq!(sites[0].target, None);
+    }
+}
+
+#[test]
+fn inactive_generated_children_do_not_contribute_lookup_sites() {
+    for inactive in [
+        "if (OFF) begin : dead child c(); end",
+        "for (genvar i=0; i<OFF; i++) begin : dead child c(); end",
+    ] {
+        let design = resolve(&format!(
+            "module leaf; wire q; endmodule
+             module child; wire z = l.q; endmodule
+             module top; localparam OFF = 0;
+               if (1) begin : live leaf l(); child c(); end
+               {inactive}
+             endmodule"
+        ));
+        clean(&design);
+        let sites = &reference(&design, "l.q").sites;
+        assert_eq!(sites.len(), 1);
+        assert!(sites[0].target.is_some());
+    }
+}
+
+#[test]
+fn a_parameter_override_selects_the_child_lookup_sites() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule module child; wire z = l.q; endmodule ",
+        "module parent #(parameter COUNT=0); for (genvar i=0; i<COUNT; ++i) child c(); endmodule ",
+        "module top; if (1) begin : live leaf l(); parent #(.COUNT(1)) a(); end ",
+        "parent b(); endmodule",
+    ));
+    clean(&design);
+    let sites = &reference(&design, "l.q").sites;
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].instance, instance_at(&design, "top.a.c"));
+    assert!(sites[0].target.is_some());
+}
+
+#[test]
+fn upward_lookup_uses_only_instances_with_an_active_reference() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child #(parameter ON=0); if (ON) begin : g function int f(); return l.q; endfunction end endmodule ",
+        "module good; leaf l(); child #(.ON(1)) c(); endmodule ",
+        "module other; child c(); endmodule ",
+        "module top; other a(); good b(); endmodule",
+    ));
+    clean(&design);
+    let sites = &reference(&design, "l.q").sites;
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].instance, instance_at(&design, "top.b.c"));
+    assert!(sites[0].target.is_some());
+}
+
+#[test]
+fn an_inactive_reference_and_an_uninstantiated_module_have_no_lookup_sites() {
+    for source in [
+        "module child; if (0) begin : dead wire z = missing.q; end endmodule
+         module top; child a(); child b(); endmodule",
+        "module child; wire z = missing.q; endmodule
+         module top; if (0) begin : gone child c(); end endmodule",
+    ] {
+        let design = resolve(source);
+        clean(&design);
+        let found = reference(&design, "missing.q");
+        assert!(found.sites.is_empty());
+        assert_eq!(found.target, None);
+    }
+}
+
+#[test]
+fn a_declared_interface_instance_uses_its_active_generate_scopes() {
+    let design = resolve(concat!(
+        "interface bus; localparam OFF=0; if (OFF) begin : dead wire z=missing.q; end endinterface ",
+        "module top; bus b; endmodule",
+    ));
+    clean(&design);
+    assert!(reference(&design, "missing.q").sites.is_empty());
+}
+
+#[test]
+fn an_unevaluable_generate_control_reports_its_location() {
+    let source = "module child; wire z = missing.q; endmodule
+                  package p; parameter ON = 1; endpackage
+                  module top; if (p::ON) child c(); endmodule";
+    let design = resolve(source);
+    one_error(&design, &["cannot determine the active generate scopes"]);
+    let range = design.diagnostics()[0].range;
+    assert_eq!(
+        source[range.start.as_usize()..range.end.as_usize()].trim(),
+        "p::ON"
+    );
+}
+
+#[test]
+fn an_unnamed_generate_block_identifies_the_failing_instance() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule module child; wire z = l.q; endmodule ",
+        "module top; if (1) begin leaf l(); child c(); end ",
+        "if (1) begin child c(); end endmodule",
+    ));
+    one_error(
+        &design,
+        &["`l` is not declared in the instance `top.genblk2.c`"],
+    );
+}
+
+#[test]
+fn a_failing_generated_instance_is_named_through_its_generate_blocks() {
+    let design = resolve(concat!(
+        "module leaf; wire q; endmodule ",
+        "module child; wire z; assign z = l.q; endmodule ",
+        "module top; if (1) begin : live leaf l(); child c(); end ",
+        "if (1) begin : dead child c(); end endmodule",
+    ));
+    one_error(
+        &design,
+        &["`l` is not declared in the instance `top.dead.c`: "],
+    );
+}
+
+#[test]
+fn a_member_every_parent_lacks_is_reported_once() {
+    let design = resolve(concat!(
+        "module leaf; wire r; endmodule ",
+        "module parent; leaf l(); child c(); endmodule ",
+        "module top; parent a(); parent b(); endmodule ",
+        "module child; wire z; assign z = l.q; endmodule",
+    ));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 1, "{}", rendered.join("\n"));
+    assert_eq!(reference(&design, "l.q").sites.len(), 2);
+}
+
+#[test]
+fn named_arguments_are_bound_for_each_upward_callee() {
+    let source = concat!(
+        "module leaf1; function int f(int x); return x; endfunction endmodule ",
+        "module leaf2; function int f(int y); return y; endfunction endmodule ",
+        "module p1; leaf1 l(); child c(); endmodule ",
+        "module p2; leaf2 l(); child c(); endmodule ",
+        "module child; int z; initial z = l.f(.x(1)); endmodule ",
+    );
+    for top in [
+        "module top; p1 a(); p2 b(); endmodule",
+        "module top; p2 a(); p1 b(); endmodule",
+    ] {
+        let design = resolve(&format!("{source}{top}"));
+        let rendered = rendered(&design);
+        assert_eq!(rendered.len(), 1, "{}", rendered.join("\n"));
+        assert!(
+            rendered[0].contains("argument `x` is not declared by `f`"),
+            "{}",
+            rendered[0]
+        );
+    }
 }

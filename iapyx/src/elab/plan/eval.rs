@@ -11,7 +11,7 @@
 //! hold, a hierarchical name, a constant function call or a construct of a
 //! later stage, is reported where it stands and gives [`Value::Error`].
 
-use iapyx_syntax::ast::AstNode;
+use iapyx_syntax::ast::{AstNode, BinaryExpr, ConditionalExpr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
@@ -172,7 +172,7 @@ fn prepare(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
     let value = match node.kind() {
         EXPR => match node
             .children_with_tokens()
-            .find(|element| !element.is_trivia())
+            .find(|element| !element.is_trivia() && element.kind() != ATTRIBUTE)
         {
             Some(SyntaxElement::Node(inner)) => return prepare(cx, &inner),
             Some(SyntaxElement::Token(token)) if token.kind() == STRING => {
@@ -644,7 +644,8 @@ fn part_select(
 }
 
 fn unary(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
-    if let (Some(op), Some(operand)) = (operator(node), node.children().next()) {
+    let unary = UnaryExpr::from_syntax(node.clone());
+    if let (Some(op), Some(operand)) = (operator(node), unary.operand()) {
         let operand = prepare(cx, &operand);
         if matches!(op, PLUS | DASH | TILDE) {
             match operand.into_integral() {
@@ -713,9 +714,8 @@ fn implication(a: &Vec4, b: &Vec4, equivalent: bool) -> Bit {
 }
 
 fn binary_expr(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
-    let mut children = node.children();
-    let (Some(op), Some(lhs), Some(rhs)) = (operator(node), children.next(), children.next())
-    else {
+    let binary = BinaryExpr::from_syntax(node.clone());
+    let (Some(op), Some(lhs), Some(rhs)) = (operator(node), binary.lhs(), binary.rhs()) else {
         return Prepared::Value(unsupported(cx, node, "an incomplete binary expression"));
     };
     let lhs = prepare(cx, &lhs);
@@ -893,10 +893,12 @@ fn real_comparison(truth: bool) -> Value {
 /// `c ? a : b` (IEEE 1364-2005 §5.1.9): the result is as wide as the wider
 /// branch, and an ambiguous condition merges the branches bit by bit.
 fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
-    let mut children = node.children();
-    let (Some(condition), Some(then), Some(otherwise)) =
-        (children.next(), children.next(), children.next())
-    else {
+    let conditional = ConditionalExpr::from_syntax(node.clone());
+    let (Some(condition), Some(then), Some(otherwise)) = (
+        conditional.condition(),
+        conditional.then_expr(),
+        conditional.else_expr(),
+    ) else {
         return Prepared::Value(unsupported(
             cx,
             node,

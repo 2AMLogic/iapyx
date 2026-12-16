@@ -17,7 +17,7 @@ pub mod expr;
 pub mod items;
 pub mod stmt;
 
-mod plan;
+pub(crate) mod plan;
 
 pub use crate::design::ParameterOrigin as Origin;
 pub use plan::param::{Declared, ParamType};

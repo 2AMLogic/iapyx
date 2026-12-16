@@ -83,6 +83,11 @@ jobs:
         env:
           IAPYX_REQUIRE_ORACLES: "1"
 
+      - name: Run name resolution's differential test against the pinned references
+        run: cargo test -p iapyx --test name_resolution_differential -- --nocapture
+        env:
+          IAPYX_REQUIRE_ORACLES: "1"
+
       - name: Test the conformance runner
         run: python3 -m unittest discover -s tools/conformance/tests -v
 

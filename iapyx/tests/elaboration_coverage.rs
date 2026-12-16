@@ -12,7 +12,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use iapyx::design::{Code, Section, Severity, SourceUnit};
+use iapyx::design::{Code, ProcessKind, Section, Severity, SourceUnit};
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::Language;
 
@@ -393,7 +393,15 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ("macros", UNREAD("`define W 1\nmodule top; `W wire w; endmodule\n")),
         (
             "attributes",
-            VERILOG("module top; (* keep *) wire w; (* full_case *) assign w = 1; endmodule\n"),
+            VERILOG(concat!(
+                "module top; (* keep *) wire w; (* full_case *) assign w = 1;\n",
+                "  reg b, c, d; reg [3:0] r;\n",
+                "  initial begin\n",
+                "    (* k *) r = b + (* k *) c;\n",
+                "    r = !(* k *) b; r = b ? (* k *) c : d;\n",
+                "  end\n",
+                "endmodule\n",
+            )),
         ),
     ])
 }
@@ -508,7 +516,15 @@ fn probe_section(id: &str, status: &str) {
                 );
             }
         }
-        ("partial", Shown::Clean) => {}
+        ("partial", Shown::Clean) => {
+            // The part of the section the row reads is read whole: a probe
+            // of it reports nothing.
+            assert!(
+                found.diagnostics.is_empty(),
+                "`{id}` is {status}, and its probe of what is read reports:\n{}",
+                found.render()
+            );
+        }
         (status, shown) => panic!("`{id}` is {status} in the table, and its probe is {shown:?}"),
     }
 }
@@ -673,4 +689,85 @@ fn a_probe_that_elaborates_whole_is_not_reported_under_its_section() {
     let found = elaborate_probe(&probes().remove("literals").unwrap());
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert!(found.design.is_complete());
+}
+
+/// The text of the statement of every procedural process of a design.
+fn bodies(found: &Elaborated) -> Vec<String> {
+    let design = &found.design;
+    design
+        .roots()
+        .iter()
+        .flat_map(|root| design.processes_of(*root))
+        .filter_map(|id| match &design.process(id).kind {
+            ProcessKind::Procedural { body, .. } => Some(design.stmt_text(*body)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_attribute_instance_is_read_after_an_operator_and_rejected_before_an_operand() {
+    // What the row says of attribute instances. After an operator the
+    // instance is read and dropped, and the operand is intact; before a bare
+    // operand it is a syntax error, and the operand is intact too. Icarus
+    // Verilog 13.0 rejects the second kind and Verilator 5.054 accepts it.
+    const MESSAGE: &str = "an attribute instance may stand before an operand only after a unary operator, a binary operator or the `?` of a conditional";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let probe = probes().remove("attributes").unwrap();
+        let found = elaborate_probe(&Probe { language, ..probe });
+        assert!(
+            found.diagnostics.is_empty(),
+            "{language:?}:\n{}",
+            found.render()
+        );
+        assert!(found.design.is_complete(), "{language:?}");
+        assert_eq!(
+            bodies(&found),
+            ["begin r = b + c; r = !b; r = b ? c : d; end"],
+            "{language:?}"
+        );
+        for (text, kept) in [
+            (
+                "module top; reg b, c; reg [3:0] r; initial r = {(* k *) b, c}; endmodule\n",
+                "r = {b, c};",
+            ),
+            (
+                "module top; reg b; reg [3:0] r; initial r = {2{(* k *) b}}; endmodule\n",
+                "r = {2{b}};",
+            ),
+        ] {
+            let probe = Probe {
+                language,
+                text,
+                shown: Shown::Clean,
+            };
+            let found = elaborate_probe(&probe);
+            let errors: Vec<_> = found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == Severity::Error)
+                .collect();
+            let [error] = errors.as_slice() else {
+                panic!("{language:?}: one error for {text}:\n{}", found.render())
+            };
+            assert_eq!(
+                error.code,
+                Code::Syntax,
+                "{language:?}:\n{}",
+                found.render()
+            );
+            assert_eq!(error.message, MESSAGE, "{language:?}");
+            assert_eq!(
+                found.design.sources().text(error.loc.expect("a location")),
+                Some("("),
+                "{language:?}"
+            );
+            assert!(
+                found.design.is_complete(),
+                "{language:?}:\n{}",
+                found.render()
+            );
+            assert_eq!(bodies(&found), [kept], "{language:?}:\n{}", found.render());
+        }
+    }
 }
