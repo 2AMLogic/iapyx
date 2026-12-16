@@ -301,6 +301,10 @@ pub struct Connection {
 pub struct Override {
     /// The parameter's name for a named override, `.W(8)`.
     pub name: Option<String>,
+    /// The expression written. `None` for an empty override, `.N()`, and
+    /// when a data type or an assignment pattern stands in its place,
+    /// `#(.T(int))` or `#(.p('{1}))`: the value those give is on the
+    /// instantiated parameter.
     pub value: Option<ExprId>,
     pub loc: Loc,
 }
@@ -1080,6 +1084,17 @@ impl Design {
             Const::Time { value, unit } => {
                 out.push_str(&value.to_string());
                 out.push_str(unit.name());
+            }
+            Const::Type(ty) => out.push_str(&self.r#type(*ty).name()),
+            Const::Array(elements) => {
+                out.push_str("'{");
+                for (index, element) in elements.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(", ");
+                    }
+                    self.write_const(out, element);
+                }
+                out.push('}');
             }
         }
     }

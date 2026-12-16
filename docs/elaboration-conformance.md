@@ -62,34 +62,35 @@ that is not elaborated.
 |---|---|---|---|---|---|---|
 | `chapter-13/13.4.3--const-function.sv` | accept | `unsupported` | `elaborated` | `elaborated` | a call to the function `fun` in a constant expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet | Constant function calls |
 | `chapter-6/6.20.2--parameter.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
-| `chapter-6/6.20.2--parameter_aggregate.sv` | accept | `unsupported` | `unsupported` | `elaborated` | an array parameter (IEEE 1364-2005 §12.2; IEEE 1800 §23.10) is not elaborated yet | unpacked array parameters |
+| `chapter-6/6.20.2--parameter_aggregate.sv` | accept | `elaborated` | `unsupported` | `elaborated` | — | — |
 | `chapter-6/6.20.2--parameter_dep.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
 | `chapter-6/6.20.2--parameter_port_list.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
 | `chapter-6/6.20.2--parameter_range.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
 | `chapter-6/6.20.2--parameter_real.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
-| `chapter-6/6.20.3--parameter_type.sv` | accept | `unsupported` | `elaborated` | `elaborated` | a type parameter (IEEE 1364-2005 §12.2; IEEE 1800 §23.10) is not elaborated yet | Type parameters |
+| `chapter-6/6.20.3--parameter_type.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
 | `chapter-6/6.20.4--localparam.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
 | `chapter-6/6.20.4--localparam_int.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
 | `chapter-6/6.20.4--localparam_logic.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
-| `chapter-6/6.20.4--localparam_string.sv` | accept | `unsupported` | `elaborated` | `elaborated` | a string parameter (IEEE 1364-2005 §12.2; IEEE 1800 §23.10) is not elaborated yet | string parameters |
+| `chapter-6/6.20.4--localparam_string.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
 | `chapter-6/6.20.4--localparam_unsigned_int.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
 | `chapter-6/6.20.5--specparam.sv` | accept | `unsupported` | `elaborated` | `elaborated` | a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet | a specparam declaration outside a specify block |
 | `chapter-6/6.20.5--specparam_inv.sv` | reject | `unsupported` | `elaborated` | `rejected` | a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet | a specparam declaration outside a specify block |
 | `chapter-6/6.20.6--const.sv` | accept | `unsupported` | `elaborated` | `elaborated` | a class declaration (IEEE 1800 clause 8) is not elaborated yet | class and an interface class |
 
-16 tests: iapyx elaborates 9 and reports 7 as unsupported; Icarus Verilog
+16 tests: iapyx elaborates 12 and reports 4 as unsupported; Icarus Verilog
 13.0 elaborates 15 and reports 1 as unsupported; Verilator 5.054 elaborates
-15 and rejects 1. The suite's expectations are met for 9 tests by iapyx, for
+15 and rejects 1. The suite's expectations are met for 12 tests by iapyx, for
 14 by Icarus Verilog 13.0 and for 16 by Verilator 5.054.
 
-- Nine tests of §6.20.2 and §6.20.4 elaborate: a value parameter with its
-  default, one whose value depends on another, one in the header's `#( ... )`,
-  a sized literal and a real; a local parameter of an implicit, `int`,
-  `logic` or `int unsigned` type.
-- Seven are reported `unsupported`, each naming its construct at its source
-  location: a constant function call (§13.4.3), an unpacked array parameter
-  (§6.20.2), a type parameter (§6.20.3), a string parameter (§6.20.4) and a
-  specparam declaration in both tests of §6.20.5. In `6.20.6--const.sv`,
+- Twelve tests of §6.20.2, §6.20.3 and §6.20.4 elaborate: a value parameter
+  with its default, one whose value depends on another, one in the header's
+  `#( ... )`, a sized literal and a real; an unpacked array parameter given
+  an assignment pattern; a type parameter with its default type; a local
+  parameter of an implicit, `int`, `logic` or `int unsigned` type, and one
+  of an implicit and one of a `string` type, each given a string literal.
+- Four are reported `unsupported`, each naming its construct at its source
+  location: a constant function call (§13.4.3) and a specparam declaration
+  in both tests of §6.20.5. In `6.20.6--const.sv`,
   iapyx reports the class declaration first, then the `const` variable,
   its type and its `new` expression.
 - `chapter-6/6.20.5--specparam_inv.sv` is the test the suite expects to be
@@ -105,7 +106,7 @@ that is not elaborated.
 
 | Test | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
 |---|---|---|---|---|
-| `chapter-6/6.20.2--parameter_aggregate.sv`, a parameter of an unpacked array type | `unsupported`: `sorry: unpacked array parameters are not supported yet.` | `elaborated` | `unsupported`, with an array parameter diagnostic | IEEE 1800 §6.20.2, the clause the suite tags the test with. Icarus Verilog names the construct as one it does not support yet, so Verilator is the reference for it until it does. |
+| `chapter-6/6.20.2--parameter_aggregate.sv`, a parameter of an unpacked array type | `unsupported`: `sorry: unpacked array parameters are not supported yet.` | `elaborated` | `elaborated` | IEEE 1800 §6.20.2, the clause the suite tags the test with. Icarus Verilog names the construct as one it does not support yet, so Verilator is the reference for it until it does; what elaboration reads of these parameters was measured against Verilator 5.054 and is recorded in `elaboration-coverage.md`. |
 | `chapter-6/6.20.5--specparam_inv.sv`, a parameter whose value reads a specparam | `elaborated`, with a warning that the specparam is used in a constant expression | `rejected`: `Expecting expression to be constant, but variable isn't const: 'delay'` | `unsupported`, with a specparam declaration diagnostic | The suite tags the test IEEE 1800 §6.20.5 and declares the program illegal. Icarus Verilog accepts it. |
 
 ## How the record is kept true

@@ -865,8 +865,7 @@ impl Elaborator {
                     loc,
                 },
                 &plan::Value::integer(*value),
-                None,
-                None,
+                &plan::param::ResolvedType::Inferred,
             );
         }
         for param in &scope.params {
@@ -890,8 +889,7 @@ impl Elaborator {
                     loc,
                 },
                 &param.value,
-                param.packed_range,
-                Some(&param.declared.ty),
+                &param.ty,
             );
         }
         if let Some(def) = def {
@@ -933,65 +931,137 @@ impl Elaborator {
         }
     }
 
+    /// Declares a parameter with its value. The object's type is the type
+    /// the parameter took: a type parameter's object names the type it
+    /// stands for, an array parameter's its dimensions.
     fn declare_parameter(
         &mut self,
         mut object: Object,
         value: &plan::Value,
-        range: Option<(i128, i128)>,
-        declared: Option<&plan::param::ParamType>,
+        ty: &plan::param::ResolvedType,
     ) {
         use iapyx_value::Sign;
-        use plan::param::ParamType;
+        use plan::param::ResolvedType;
+        let loc = object.loc;
         let (value, ty) = match value {
             plan::Value::Int(bits, sign) => {
                 let signed = *sign == Sign::Signed;
-                let element = match declared {
-                    Some(ParamType::Integer { keyword, .. }) => decl::parameter_element(keyword),
-                    Some(ParamType::Range {
-                        two_state: true, ..
-                    }) => Element::Bit,
-                    _ => Element::Logic,
-                };
-                let packed = match range {
-                    Some((left, right)) => match (i64::try_from(left), i64::try_from(right)) {
-                        (Ok(left), Ok(right)) => vec![Dim::new(left, right)],
-                        _ => {
-                            self.unsupported(
-                                Section::Parameters,
-                                object.loc,
-                                "a packed parameter index outside 64 bits",
-                            );
-                            Vec::new()
-                        }
+                // A value that takes its type from its expression is a
+                // vector as wide as the value.
+                let ty = match ty {
+                    ResolvedType::Integral { .. } => ty.clone(),
+                    _ => ResolvedType::Integral {
+                        width: bits.width(),
+                        sign: *sign,
+                        range: None,
+                        two_state: false,
+                        element: Element::Logic,
                     },
-                    None if element.bits() != Some(bits.width()) => {
-                        vec![Dim::new(i64::from(bits.width()) - 1, 0)]
-                    }
-                    None => Vec::new(),
                 };
-                let ty = Type {
-                    element,
-                    packed,
-                    unpacked: Vec::new(),
-                    signed,
-                };
+                let mut ty = self.parameter_type(&ty, loc);
+                ty.signed = signed;
                 (
                     Some(Const::Int {
                         value: bits.clone(),
                         signed,
                     }),
-                    ty,
+                    self.builder.add_type(ty),
                 )
             }
-            plan::Value::Real(real) => (Some(Const::Real(*real)), Type::of(Element::Real)),
-            plan::Value::Str(bytes) => (Some(Const::Str(bytes.clone())), Type::of(Element::String)),
-            plan::Value::Error => (None, Type::ERROR),
+            plan::Value::Real(real) => (
+                Some(Const::Real(*real)),
+                self.builder.add_type(Type::of(Element::Real)),
+            ),
+            plan::Value::Str(bytes) => (
+                Some(Const::Str(bytes.clone())),
+                self.builder.add_type(Type::of(Element::String)),
+            ),
+            plan::Value::Type(ty) => {
+                // The parameter's object is of the type it names.
+                let id = self.builder.add_type(ty.clone());
+                (Some(Const::Type(id)), id)
+            }
+            plan::Value::Array { .. } => {
+                let ty = self.parameter_type(ty, loc);
+                (constant(value), self.builder.add_type(ty))
+            }
+            plan::Value::Error => (None, self.builder.add_type(Type::ERROR)),
         };
-        object.ty = self.builder.add_type(ty);
+        object.ty = ty;
         if let ObjKind::Param { value: slot, .. } = &mut object.kind {
             *slot = value;
         }
         self.declare(object);
+    }
+
+    /// The type of a design object that has a parameter's type: its
+    /// element, its packed range, and for an array a dimension per
+    /// unpacked one, the first written outermost.
+    fn parameter_type(&mut self, ty: &plan::param::ResolvedType, loc: Loc) -> Type {
+        use iapyx_value::Sign;
+        use plan::param::ResolvedType;
+        let dimension = |left: i128, right: i128| match (i64::try_from(left), i64::try_from(right))
+        {
+            (Ok(left), Ok(right)) => Some(Dim::new(left, right)),
+            _ => None,
+        };
+        match ty {
+            ResolvedType::Array {
+                left,
+                right,
+                element,
+            } => {
+                let Some(dim) = dimension(*left, *right) else {
+                    self.unsupported(
+                        Section::Parameters,
+                        loc,
+                        "an array parameter index outside 64 bits",
+                    );
+                    return Type::ERROR;
+                };
+                let mut ty = self.parameter_type(element, loc);
+                ty.unpacked.insert(0, dim);
+                ty
+            }
+            ResolvedType::Integral {
+                width,
+                sign,
+                range,
+                element,
+                ..
+            } => {
+                let (element, width) = (*element, *width);
+                let packed = match *range {
+                    Some((left, right)) => match dimension(left, right) {
+                        Some(dim) => vec![dim],
+                        None => {
+                            self.unsupported(
+                                Section::Parameters,
+                                loc,
+                                "a packed parameter index outside 64 bits",
+                            );
+                            Vec::new()
+                        }
+                    },
+                    None if element.bits() != Some(width) => {
+                        vec![Dim::new(i64::from(width) - 1, 0)]
+                    }
+                    None => Vec::new(),
+                };
+                Type {
+                    element,
+                    packed,
+                    unpacked: Vec::new(),
+                    signed: *sign == Sign::Signed,
+                }
+            }
+            ResolvedType::Real => Type::of(Element::Real),
+            ResolvedType::String => Type::of(Element::String),
+            ResolvedType::Type
+            | ResolvedType::Error
+            | ResolvedType::Inferred
+            | ResolvedType::Signing(_) => Type::ERROR,
+        }
     }
 
     /// The time scale a module's delays are read in: what `` `timescale ``
@@ -1224,6 +1294,23 @@ impl Elaborator {
             _ => (Section::SvExpressions, "an item of IEEE 1800"),
         };
         self.unsupported(section, loc, what);
+    }
+}
+
+/// A parameter's value as the design holds it; `None` for one elaboration
+/// could not evaluate.
+fn constant(value: &plan::Value) -> Option<Const> {
+    match value {
+        plan::Value::Int(bits, sign) => Some(Const::Int {
+            value: bits.clone(),
+            signed: *sign == iapyx_value::Sign::Signed,
+        }),
+        plan::Value::Real(real) => Some(Const::Real(*real)),
+        plan::Value::Str(bytes) => Some(Const::Str(bytes.clone())),
+        plan::Value::Array { elements, .. } => Some(Const::Array(
+            elements.iter().map(constant).collect::<Option<_>>()?,
+        )),
+        plan::Value::Type(_) | plan::Value::Error => None,
     }
 }
 

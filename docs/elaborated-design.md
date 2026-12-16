@@ -60,7 +60,11 @@ and delay on the process and its terminals, in order, on the instance.
 The hierarchy pass evaluates parameters and generate conditions before
 lowering each selected scope. A parameter object records its evaluated
 constant, the location of its declared default, and the source and origin
-of its value. In a loop, the implicit localparam records that iteration’s
+of its value. Two kinds of constant belong to parameters alone: a type
+parameter's object is of the data type it names and holds that type as its
+value, and an unpacked array parameter's object holds its elements in
+order, from the left bound of its first dimension, while its type names
+the dimensions. In a loop, the implicit localparam records that iteration’s
 genvar value. Declaration bounds use the parameters visible in the
 declaring scope.
 
@@ -173,6 +177,36 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   two and `tranif` three, `pullup` and `pulldown` one or more. Icarus
   Verilog gives these verdicts; Verilator stops at the syntax, and does
   not read `cmos` or the `tran` switches at all.
+- **Type parameters.** A type parameter's value is a data type (IEEE 1800
+  §6.20.3): the default of its declaration, a data type written in an
+  override, `#(bit [3:0])` or `#(.T(bit [3:0]))`, or the name of another
+  type parameter of the instantiating scope (IEEE 1800 §23.10.2); an empty
+  override, `#(.T())`, keeps the default. A declaration may name the
+  parameter as its data type, `T x;`, and another parameter may be of that
+  type, `parameter T P = 1;`. In a constant expression `$bits(T)` gives the
+  bits of an integral type and `T'(x)` casts to the type. An expression that
+  is not a type given to a type parameter, and a defparam naming one, are
+  errors, as both references report them. `$bits` of a real, a string or an
+  event type is an error (IEEE 1800 §20.6.2), where Verilator 5.054 gives
+  64 for a real type and Icarus Verilog 13.0 rejects it too.
+- **Unpacked array parameters.** A parameter with unpacked dimensions
+  (IEEE 1800 §6.20.2, §6.7) takes an assignment pattern with one element
+  per position, from the left bound of each dimension, or the name of
+  another array parameter with as many elements, whose elements take the
+  same positions and are converted to the element type. A pattern with
+  another number of elements is an error. In a constant expression,
+  `[index]` after the parameter's name selects an element, one select per
+  dimension; an index out of range or not known reads unknown. A keyed, a
+  default or a replicated element of a pattern, and a pattern for a packed
+  parameter, are not read yet. Icarus Verilog 13.0 does not read unpacked
+  array parameters, so Verilator 5.054 is the reference for them.
+- **String parameters.** A parameter declared `string` keeps a string
+  (IEEE 1800 §6.16) and takes an integer as its bytes, the zero bytes
+  dropped wherever they stand, leading, embedded or trailing. A string
+  literal given to an integer parameter is its bytes as an unsigned value
+  (IEEE 1364-2005 §2.6.1), and to a real parameter that value as a real.
+  Icarus Verilog 13.0 rejects an integer given to a `string` parameter;
+  Verilator 5.054 takes its bytes, as elaboration does.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over

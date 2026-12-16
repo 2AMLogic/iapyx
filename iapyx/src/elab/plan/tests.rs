@@ -84,6 +84,28 @@ fn a_parameter_takes_its_default_its_override_or_a_defparam() {
 }
 
 #[test]
+fn a_defparam_uses_the_range_set_by_another_defparam() {
+    let design = design(concat!(
+        "module inner #(parameter W = 8, parameter [W-1:0] P = 0); endmodule\n",
+        "module top;\n",
+        "  inner narrow();\n",
+        "  inner wide();\n",
+        "  defparam narrow.W = 4;\n",
+        "  defparam narrow.P = 8'hFF;\n",
+        "  defparam wide.W = 12;\n",
+        "  defparam wide.P = 12'hFFF;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(decimal(&design, "top.narrow", "P"), "15");
+    assert_eq!(decimal(&design, "top.wide", "P"), "4095");
+}
+
+#[test]
 fn a_parameter_is_evaluated_with_the_width_and_sign_of_its_declaration() {
     let design = design(concat!(
         "module top;\n",
@@ -523,7 +545,7 @@ fn every_bad_elaboration_is_reported_with_its_file_line_and_column() {
         "  defparam u0.C = 3;\n",
         "  defparam u0.nope = 3;\n",
         "  defparam ghost.A = 3;\n",
-        "  parameter type T = int;\n",
+        "  parameter struct packed { logic a; } R = 1;\n",
         "  parameter H = top.X;\n",
         "  parameter F = func(1);\n",
         "endmodule\n",
@@ -555,7 +577,11 @@ fn every_bad_elaboration_is_reported_with_its_file_line_and_column() {
         ),
         (12, 12, "no parameter named `nope` in `inner`"),
         (13, 12, "no instance named `ghost.A`"),
-        (14, 18, "not supported yet: a type parameter"),
+        (
+            14,
+            40,
+            "not supported yet: a parameter of an inline struct, union or enum type",
+        ),
         (
             15,
             17,
@@ -1297,5 +1323,412 @@ fn a_parameter_of_an_inline_packed_type_is_reported_not_read_as_inferred() {
             rendered.contains("a parameter of an inline struct, union or enum type"),
             "{decl}: {rendered}"
         );
+    }
+}
+
+/// The value of a parameter as the elements of an unpacked array, from its
+/// left bound to its right.
+fn elements(design: &Plan, path: &str, name: &str) -> Vec<Value> {
+    match &design
+        .parameter(design.find(path).unwrap(), name)
+        .unwrap()
+        .value
+    {
+        Value::Array { elements, .. } => elements.clone(),
+        other => panic!("{path}.{name}: {other:?}"),
+    }
+}
+
+/// The data type a type parameter names.
+fn named(design: &Plan, path: &str, name: &str) -> crate::design::Type {
+    match &design
+        .parameter(design.find(path).unwrap(), name)
+        .unwrap()
+        .value
+    {
+        Value::Type(ty) => ty.clone(),
+        other => panic!("{path}.{name}: {other:?}"),
+    }
+}
+
+#[test]
+fn a_type_parameter_takes_a_data_type_or_another_type_parameter() {
+    let design = design(concat!(
+        "module inner #(type T = int, parameter V = 1);\n",
+        "  localparam W = $bits(T);\n",
+        "endmodule\n",
+        "module real_leaf #(type T = int);\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter type U = logic [7:0];\n",
+        "  localparam type L = bit [3:0];\n",
+        "  inner a();\n",
+        "  inner #(shortint) b();\n",
+        "  inner #(.T(logic signed [1:0][3:0])) c();\n",
+        "  inner #(.T(U)) d();\n",
+        "  inner #(.T(L), .V(2)) e();\n",
+        "  inner #(.T()) f();\n",
+        "  inner #(.T(int unsigned)) g();\n",
+        "  real_leaf #(real) r();\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    use crate::design::{Dim, Element, Type};
+    assert_eq!(named(&design, "top.a", "T"), Type::of(Element::Int));
+    assert_eq!(named(&design, "top.b", "T"), Type::of(Element::ShortInt));
+    assert_eq!(named(&design, "top.r", "T"), Type::of(Element::Real));
+    assert_eq!(
+        named(&design, "top.c", "T"),
+        Type::logic(vec![Dim::new(1, 0), Dim::new(3, 0)], true)
+    );
+    assert_eq!(
+        named(&design, "top.d", "T"),
+        Type::logic(vec![Dim::new(7, 0)], false)
+    );
+    assert_eq!(
+        named(&design, "top.e", "T"),
+        Type {
+            element: Element::Bit,
+            packed: vec![Dim::new(3, 0)],
+            unpacked: Vec::new(),
+            signed: false
+        }
+    );
+    assert_eq!(named(&design, "top.f", "T"), Type::of(Element::Int));
+    assert_eq!(
+        named(&design, "top.g", "T"),
+        Type {
+            element: Element::Int,
+            packed: Vec::new(),
+            unpacked: Vec::new(),
+            signed: false
+        }
+    );
+    assert_eq!(
+        named(&design, "top", "U"),
+        Type::logic(vec![Dim::new(7, 0)], false)
+    );
+    for (path, bits) in [
+        ("top.a", "32"),
+        ("top.b", "16"),
+        ("top.c", "8"),
+        ("top.d", "8"),
+        ("top.e", "4"),
+        ("top.f", "32"),
+        ("top.g", "32"),
+    ] {
+        assert_eq!(decimal(&design, path, "W"), bits, "{path}");
+    }
+    assert_eq!(decimal(&design, "top.e", "V"), "2");
+}
+
+#[test]
+fn a_parameter_may_take_its_type_from_a_type_parameter_and_be_cast_to_it() {
+    let design = design(concat!(
+        "module top;\n",
+        "  parameter type T = int;\n",
+        "  parameter T P = 300;\n",
+        "  localparam T Q = -1;\n",
+        "  localparam R = P + 1;\n",
+        "  localparam S = Q + 1;\n",
+        "  localparam C = T'(8'hff);\n",
+        "  parameter type B = bit [3:0];\n",
+        "  localparam B K = 4'hxz;\n",
+        "  localparam D = B'(8'hff);\n",
+        "  localparam [7:0] L = T'(8'hff) + D;\n",
+        "  parameter type F = real;\n",
+        "  localparam F G = 7 / 2;\n",
+        "  localparam H = F'(3);\n",
+        "  parameter type N = string;\n",
+        "  localparam N I = \"ab\";\n",
+        "  localparam J = N'(65);\n",
+        "  localparam W = $bits(T), X = $bits(B);\n",
+        "  if (1) begin : g\n",
+        "    parameter type U = T;\n",
+        "    localparam W = $bits(U);\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, value) in [
+        ("P", "300"),
+        ("Q", "-1"),
+        ("R", "301"),
+        ("S", "0"),
+        ("C", "255"),
+        ("K", "0"),
+        ("D", "15"),
+        ("L", "14"),
+        ("W", "32"),
+        ("X", "4"),
+    ] {
+        assert_eq!(decimal(&design, "top", name), value, "{name}");
+    }
+    let value = |name: &str| {
+        design
+            .parameter(design.find("top").unwrap(), name)
+            .unwrap()
+            .value
+            .clone()
+    };
+    assert_eq!(value("G"), Value::Real(3.0));
+    assert_eq!(value("H"), Value::Real(3.0));
+    assert_eq!(value("I"), Value::Str(b"ab".to_vec()));
+    assert_eq!(value("J"), Value::Str(b"A".to_vec()));
+    assert_eq!(decimal(&design, "top.g", "W"), "32");
+    let scope = design.find("top").unwrap();
+    let width = |name: &str| match &design.parameter(scope, name).unwrap().value {
+        Value::Int(bits, _) => bits.width(),
+        other => panic!("{name}: {other:?}"),
+    };
+    assert_eq!(width("P"), 32);
+    assert_eq!(width("Q"), 32);
+    assert_eq!(width("K"), 4);
+}
+
+#[test]
+fn an_unpacked_array_parameter_holds_its_elements_from_its_left_bound() {
+    let design = design(concat!(
+        "module inner #(parameter logic [31:0] p [3:0] = '{1, 2, 3, 4});\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter logic [31:0] p [3:0] = '{1, 2, 3, 4};\n",
+        "  localparam E = p[1];\n",
+        "  localparam [31:0] q [0:3] = p;\n",
+        "  localparam F = q[1];\n",
+        "  parameter int m [1:0][2:0] = '{'{1, 2, 3}, '{4, 5, 6}};\n",
+        "  localparam G = m[1][2];\n",
+        "  localparam H = m[0][1];\n",
+        "  parameter logic [7:0] s [4] = '{1, 2, 3, 4};\n",
+        "  localparam S0 = s[0], S3 = s[3], S4 = s[4];\n",
+        "  parameter real r [1:0] = '{1.5, 2};\n",
+        "  parameter string n [1:0] = '{\"a\", 8'h41};\n",
+        "  parameter byte t [1:0] = '{300, -129};\n",
+        "  localparam T0 = t[0], T1 = t[1];\n",
+        "  localparam Z = p[7];\n",
+        "  parameter logic [31:0] u [3:0] = '{1, 2, 3, 4};\n",
+        "  parameter logic [31:0] v [3:0] = u;\n",
+        "  localparam V1 = v[1];\n",
+        "  parameter w [1:0] = '{1, 0};\n",
+        "  localparam W0 = w[0], W1 = w[1];\n",
+        "  inner i0();\n",
+        "  inner #(.p('{5, 6, 7, 8})) i1();\n",
+        "  inner #(.p(v)) i2();\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, value) in [
+        ("E", "3"),
+        ("F", "2"),
+        ("G", "1"),
+        ("H", "5"),
+        ("S0", "1"),
+        ("S3", "4"),
+        ("S4", "x"),
+        ("T0", "127"),
+        ("T1", "44"),
+        ("Z", "x"),
+        ("V1", "3"),
+        ("W0", "0"),
+        ("W1", "1"),
+    ] {
+        assert_eq!(decimal(&design, "top", name), value, "{name}");
+    }
+    let shown = |path: &str, name: &str| {
+        elements(&design, path, name)
+            .iter()
+            .map(|element| element.format_decimal())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shown("top", "p"), ["1", "2", "3", "4"]);
+    assert_eq!(shown("top", "s"), ["1", "2", "3", "4"]);
+    assert_eq!(shown("top.i0", "p"), ["1", "2", "3", "4"]);
+    assert_eq!(shown("top.i1", "p"), ["5", "6", "7", "8"]);
+    assert_eq!(shown("top.i2", "p"), ["1", "2", "3", "4"]);
+    assert_eq!(
+        elements(&design, "top", "r"),
+        [Value::Real(1.5), Value::Real(2.0)]
+    );
+    assert_eq!(
+        elements(&design, "top", "n"),
+        [Value::Str(b"a".to_vec()), Value::Str(b"A".to_vec())]
+    );
+    let nested = elements(&design, "top", "m");
+    assert_eq!(nested.len(), 2);
+    assert_eq!(shown("top", "m"), ["'{1, 2, 3}", "'{4, 5, 6}"]);
+    assert_eq!(
+        design
+            .parameter(design.find("top").unwrap(), "w")
+            .unwrap()
+            .value,
+        Value::Array {
+            left: 1,
+            right: 0,
+            elements: vec![Value::uint(1, 1), Value::uint(1, 0)],
+        }
+    );
+}
+
+#[test]
+fn a_string_parameter_keeps_its_text_and_reads_an_integer_as_its_bytes() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam string a = \"foo\";\n",
+        "  localparam string b = 40'h68656c6c6f;\n",
+        "  localparam string c = 16'h0041;\n",
+        "  localparam string d = '0;\n",
+        "  localparam string e = 9'h141;\n",
+        "  localparam string f = a;\n",
+        "  localparam [7:0] g = \"A\";\n",
+        "  localparam [15:0] h = \"abc\";\n",
+        "  localparam [23:0] i = \"ab\";\n",
+        "  localparam real j = \"a\";\n",
+        "  localparam k = string'(65);\n",
+        "  localparam m = string'(\"ab\");\n",
+        "  localparam string u = 24'h410042;\n",
+        "  localparam string v = 16'h4100;\n",
+        "  localparam real r = \"ABCDEFGHI\";\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    let scope = design.find("top").unwrap();
+    let value = |name: &str| design.parameter(scope, name).unwrap().value.clone();
+    for (name, text) in [
+        ("a", "foo"),
+        ("b", "hello"),
+        ("c", "A"),
+        ("d", ""),
+        ("e", "\u{1}A"),
+        ("f", "foo"),
+        ("k", "A"),
+        ("m", "ab"),
+        ("u", "AB"),
+        ("v", "A"),
+    ] {
+        assert_eq!(value(name), Value::Str(text.as_bytes().to_vec()), "{name}");
+    }
+    for (name, number) in [("g", "65"), ("h", "25187"), ("i", "24930")] {
+        assert_eq!(decimal(&design, "top", name), number, "{name}");
+    }
+    assert_eq!(value("j"), Value::Real(97.0));
+    // The whole literal, nine bytes, is read as an unsigned value.
+    assert_eq!(
+        value("r"),
+        Value::Real(0x41_4243_4445_4647_4849_u128 as f64)
+    );
+}
+
+#[test]
+fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parameters() {
+    use iapyx_syntax::Language;
+    let reports = |sources: &[(&str, &str)]| -> String {
+        let files: Vec<_> = sources
+            .iter()
+            .map(|(name, text)| SourceFile::new(*name, Language::SystemVerilog.parse(text)))
+            .collect();
+        elaborate(files, None).render_diagnostics()
+    };
+    let one = |source: &str| reports(&[("top.sv", source)]);
+    for (source, expected) in [
+        (
+            "module inner #(type T = int); endmodule\nmodule top; inner #(.T(8'd1)) u(); endmodule\n",
+            "top.sv:2:24: error: `8'd1` is not a type: the type parameter `T` of `inner` takes a data type",
+        ),
+        (
+            "module inner #(type T = int); endmodule\nmodule top; parameter N = 5; inner #(.T(N)) u(); endmodule\n",
+            "top.sv:2:41: error: `N` is a value parameter, not a type: the type parameter `T` of `inner` takes a data type",
+        ),
+        (
+            "module inner #(type T = int); endmodule\nmodule top; inner u(); defparam u.T = 8'd1; endmodule\n",
+            "top.sv:2:33: error: a defparam shall not override the type parameter `T` of `inner`",
+        ),
+        (
+            "module leaf #(parameter V = 2); endmodule\nmodule top; leaf #(.V(int)) a(); endmodule\n",
+            "top.sv:2:23: error: the value parameter `V` of `leaf` takes an expression, not the type `int`",
+        ),
+        (
+            "module leaf #(parameter V = 2); endmodule\nmodule top; leaf #(int) b(); endmodule\n",
+            "top.sv:2:20: error: the value parameter `V` of `leaf` takes an expression, not the type `int`",
+        ),
+        (
+            "module top; parameter logic [31:0] p [3:0] = '{1, 2, 3}; endmodule\n",
+            "top.sv:1:46: error: an assignment pattern of 3 elements for an array parameter of 4",
+        ),
+        (
+            "module top; parameter logic [31:0] p [3:0] = '{1, 2, 3, 4, 5}; endmodule\n",
+            "top.sv:1:46: error: an assignment pattern of 5 elements for an array parameter of 4",
+        ),
+        (
+            "module leaf #(parameter logic [31:0] p [3:0] = '{1, 2, 3, 4}); endmodule\nmodule top; leaf #(.p(5)) a(); endmodule\n",
+            "top.sv:2:23: error: the array parameter `p` of `leaf` takes an array, not `5`",
+        ),
+        (
+            "module top; parameter logic [31:0] r [3:0] = '{1, 2, 3, 4}; parameter logic [31:0] s [0:2] = r; endmodule\n",
+            "top.sv:1:94: error: an array of 4 elements, `[3:0]`, given to an array parameter of 3 elements",
+        ),
+        (
+            "module top; localparam string s = 2.5; endmodule\n",
+            "top.sv:1:35: error: a string parameter given a real",
+        ),
+        (
+            "module top; localparam string e = 8'hx; endmodule\n",
+            "top.sv:1:35: error: a string parameter given a value with x or z bits",
+        ),
+        (
+            "module top; parameter type T = int; localparam string s = T; endmodule\n",
+            "top.sv:1:59: error: `T` is a type parameter and is not a value",
+        ),
+        (
+            "module top; parameter N = 1; parameter N x = 2; endmodule\n",
+            "top.sv:1:40: error: `N` is a value parameter and does not name a type",
+        ),
+    ] {
+        let rendered = one(source);
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+        assert_eq!(rendered.lines().count(), 1, "{rendered}");
+    }
+    for (source, expected) in [
+        (
+            "module top; parameter [31:0] p = '{1, 2, 3, 4}; endmodule\n",
+            "not supported yet: an assignment pattern for a parameter that is not an unpacked array",
+        ),
+        (
+            "module top; parameter logic [31:0] p [3:0] = '{4{8'hff}}; endmodule\n",
+            "not supported yet: a replication in an assignment pattern",
+        ),
+        (
+            "module top; parameter logic [31:0] p [3:0] = '{default: 8'hff}; endmodule\n",
+            "not supported yet: a default or a keyed element of an assignment pattern",
+        ),
+        (
+            "module top; parameter logic [31:0] p [3:0] = '{0: 8'hff, 1: 8'h00, 2: 8'h00, 3: 8'h00}; endmodule\n",
+            "not supported yet: a default or a keyed element of an assignment pattern",
+        ),
+    ] {
+        let rendered = one(source);
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in:\n{rendered}"
+        );
+        assert_eq!(rendered.lines().count(), 1, "{rendered}");
     }
 }

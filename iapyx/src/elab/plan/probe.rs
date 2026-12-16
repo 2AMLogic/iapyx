@@ -147,8 +147,10 @@ impl Probe<'_> {
     }
 }
 
-impl Constants for Probe<'_> {
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+impl Probe<'_> {
+    /// The constant a name denotes in the scope, or in the generate blocks
+    /// that enclose it: a loop index at its iteration, or a parameter.
+    fn find(&self, name: &str) -> Option<(Value, Option<(i128, i128)>)> {
         let mut current = Some(self.scope);
         while let Some(id) = current {
             let scope = &self.design.scopes[id];
@@ -163,14 +165,27 @@ impl Constants for Probe<'_> {
             }
             current = scope.parent;
         }
-        self.report(
-            at,
-            format!(
-                "`{name}` does not name a parameter of `{}`",
-                self.design.path(self.scope)
-            ),
-        );
         None
+    }
+}
+
+impl Constants for Probe<'_> {
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+        let found = self.find(name);
+        if found.is_none() {
+            self.report(
+                at,
+                format!(
+                    "`{name}` does not name a parameter of `{}`",
+                    self.design.path(self.scope)
+                ),
+            );
+        }
+        found
+    }
+
+    fn lookup(&mut self, name: &str) -> Option<Value> {
+        self.find(name).map(|(value, _)| value)
     }
 
     fn report(&mut self, _node: &SyntaxNode, message: String) {
