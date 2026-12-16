@@ -74,6 +74,12 @@ The standard says an `` `include `` file is found by the tool's own search
 the directory of the including file, then each `-I` directory. The `<file>`
 form searches the `-I` directories alone.
 
+A file that cannot be read, whether named on the command line or found by
+an `` `include ``, is an error that names it and the reason: at the
+`` `include `` for the latter, and by its path alone for a file of the
+command line, which has no line to point at. The other files are still
+preprocessed.
+
 ## The source map
 
 [`Preprocessed`] holds the text and its [`SourceMap`]. For any byte offset,

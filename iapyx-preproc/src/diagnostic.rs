@@ -2,6 +2,7 @@
 //! expansion on the way there.
 
 use std::fmt;
+use std::path::Path;
 
 use crate::source::{Origin, Position, Sources};
 
@@ -62,6 +63,17 @@ impl Diagnostic {
             message: message.into(),
             primary,
             notes,
+        }
+    }
+
+    /// A diagnostic about a file that could not be read. It names the file
+    /// alone: there is no text to point at.
+    pub fn at_path(severity: Severity, path: &Path, message: impl Into<String>) -> Self {
+        Diagnostic {
+            severity,
+            message: message.into(),
+            primary: Position::unreadable(path),
+            notes: Vec::new(),
         }
     }
 
