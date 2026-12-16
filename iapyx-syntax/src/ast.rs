@@ -3589,11 +3589,26 @@ impl ProgramDecl {
     }
 }
 
-/// The text of the last `NAME` child of a node: the label after an `end`
-/// keyword, which follows the declared name.
+/// The text of the end label of a node: the `NAME` child that follows a
+/// `:`, after the `end` keyword. A declaration without a label has only its
+/// declared name, which is not an end label.
 fn last_name_text(node: &SyntaxNode) -> Option<&str> {
-    let last = node.child_nodes(NAME).last()?;
-    Some(node.text_at(last.text_range()))
+    let mut after_colon = false;
+    let mut label = None;
+    for element in node.children_with_tokens() {
+        if element.is_trivia() {
+            continue;
+        }
+        match element {
+            SyntaxElement::Node(inner) if inner.kind() == NAME && after_colon => {
+                label = Some(inner);
+                after_colon = false;
+            }
+            other => after_colon = other.kind() == COLON,
+        }
+    }
+    let label = label?;
+    Some(node.text_at(label.text_range()))
 }
 
 /// The class types an `extends` or an `implements` clause lists.
@@ -4274,17 +4289,17 @@ impl CycleDelay {
         has_direct_token(&self.0, DOLLAR)
     }
 
-    /// Whether the delay is any number of cycles, `## [*]`.
+    /// Whether the delay has no bound, `## [*]` or `## [+]`.
     pub fn is_unbounded(&self) -> bool {
-        has_direct_token(&self.0, STAR)
+        has_direct_token(&self.0, STAR) || has_direct_token(&self.0, PLUS)
     }
 }
 
 impl SequenceRepeat {
-    /// The kind of repetition: `*` (consecutive), `->` (goto) or `=`
-    /// (nonconsecutive), or `None` when the token is not one of them.
+    /// The kind of repetition: `*` (consecutive), `->` (goto), `=`
+    /// (nonconsecutive) or `+` (`[+]`, one or more), or `None` when the token is not one of them.
     pub fn kind(&self) -> Option<&str> {
-        direct_token_text(&self.0, &[STAR, ARROW, EQ])
+        direct_token_text(&self.0, &[STAR, ARROW, EQ, PLUS])
     }
 
     /// The count of the repetition, when it is one: `[*2]`.
@@ -4306,6 +4321,11 @@ impl SequenceRepeat {
     /// Whether the repetition is any number of times, `[*]`.
     pub fn is_unbounded(&self) -> bool {
         exprs(&self.0).next().is_none() && !self.is_open()
+    }
+
+    /// Whether the repetition is `[+]`, one or more times.
+    pub fn is_one_or_more(&self) -> bool {
+        has_direct_token(&self.0, PLUS)
     }
 }
 
@@ -4362,12 +4382,13 @@ impl PropertyExpr {
 
 impl SequenceExpr {
     /// The operator: `and`, `or`, `throughout`, `within`, `intersect`, or
-    /// `##`, whose node follows.
+    /// `##` (its cycle delay is [`Self::cycle_delay`]); `None` for an
+    /// operand alone, with or without a repetition.
     pub fn operator(&self) -> Option<&str> {
         self.0
             .children_with_tokens()
             .filter_map(SyntaxElement::into_token)
-            .find(|token| token.kind().is_keyword() || token.kind() == HASH)
+            .find(|token| token.kind().is_keyword())
             .map(|token| match token.kind() {
                 KW_and => "and",
                 KW_or => "or",
@@ -4376,6 +4397,13 @@ impl SequenceExpr {
                 KW_intersect => "intersect",
                 _ => "##",
             })
+            // The `##` lives in the cycle delay node, not among the tokens.
+            .or_else(|| self.0.child_node(CYCLE_DELAY).map(|_| "##"))
+    }
+
+    /// The repetition that follows the operand, `a[*2]`, when there is one.
+    pub fn repetition(&self) -> Option<SequenceRepeat> {
+        SequenceRepeat::cast(self.0.child_node(SEQUENCE_REPEAT)?)
     }
 
     /// The clocking event before the sequence, when there is one.

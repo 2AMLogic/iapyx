@@ -66,15 +66,20 @@ the rest of the file is parsed and one file reports one such diagnostic
 per construct.
 
 A property or a sequence expression is read in layers over the boolean
-expression: the sequence operators `##`, `throughout`, `within`,
-`intersect`, `and` and `or` bind tighter than the property operators,
-the implications `|->` and `|=>` group to the right over the `until`
-family, and `implies` and `iff` bind loosest of all (§16.12). A prefix
-operator, `not`, `always`, `nexttime` or an abort form, applies to the
-whole property that follows it. While one is being read the parser is in
-its property context: a parenthesised expression inside it is read as a
-property again, and a `[` after an operand may open a repetition, `[*3]`,
-rather than a select.
+expression. From the tightest: `not` as an operand, then the sequence
+operators `##`, `throughout`, `within` and `intersect`, then `and`, then
+`or` (`a or b and c` is `a or (b and c)`), and all of them bind tighter
+than the property operators: the implications `|->` and `|=>` group to
+the right over the `until` family, and `implies` and `iff` bind loosest of
+all (§16.12). A prefix operator, `not`, `always`, `nexttime` or an abort
+form, applies to the whole property that follows it when it opens an
+expression, and to the one operand after it when it follows `and`, `or`,
+`implies` or `until`. A repetition, `a[*2]` or `a[+]`, is one
+`SEQUENCE_EXPR` with its operand, and `SequenceExpr::repetition` reads it;
+a delay between two operands makes `SequenceExpr::operator` answer `##`.
+While one is being read the parser is in its property context: a
+parenthesised expression inside it is read as a property again, and a `[`
+after an operand may open a repetition, `[*3]`, rather than a select.
 
 ## Lossless by construction
 

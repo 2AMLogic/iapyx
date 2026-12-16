@@ -145,7 +145,12 @@ impl<'s> Parser<'s> {
             KW_extern if self.nth(1) == KW_constraint => self.constraint_decl(),
             KW_class => self.class_decl(),
             KW_interface if self.nth(1) == KW_class => self.class_decl(),
-            KW_virtual if matches!(self.nth(1), KW_class | KW_interface) => self.class_decl(),
+            KW_virtual
+                if self.nth(1) == KW_class
+                    || (self.nth(1) == KW_interface && self.nth(2) == KW_class) =>
+            {
+                self.class_decl()
+            }
             KW_pure if self.nth(1) == KW_constraint => self.constraint_decl(),
             KW_extern | KW_pure | KW_static | KW_protected | KW_local | KW_virtual | KW_rand
             | KW_randc => {
@@ -160,7 +165,8 @@ impl<'s> Parser<'s> {
                     KW_virtual,
                     KW_rand,
                     KW_randc,
-                ]) {
+                ]) && !self.at_virtual_interface_type()
+                {
                     prototype |= self.at_any(&[KW_extern, KW_pure]);
                     self.bump();
                 }
@@ -182,6 +188,14 @@ impl<'s> Parser<'s> {
             }
             _ => self.item_content(),
         }
+    }
+
+    /// Whether a `virtual` here opens the type of a virtual interface,
+    /// `virtual interface bus vif;` or `virtual bus.rd vif;` (§25.9), and is
+    /// not the qualifier of a method or a class.
+    fn at_virtual_interface_type(&self) -> bool {
+        self.at(KW_virtual)
+            && (self.nth(1) == KW_interface || matches!(self.nth(1), IDENT | ESCAPED_IDENT))
     }
 
     /// A method (§A.1.2 `class_method`, §8.24): a function or a task with
@@ -549,6 +563,15 @@ impl<'s> Parser<'s> {
     /// One `prod_item` or procedural production (§18.17): a production
     /// called by name, a function call, an `if`, a `case` or a loop.
     fn production_one(&mut self) {
+        if !self.enter() {
+            self.error("expression nested too deeply");
+            return;
+        }
+        self.production_one_inner();
+        self.leave();
+    }
+
+    fn production_one_inner(&mut self) {
         match self.kind() {
             KW_if => self.production_if(),
             KW_case | KW_casez | KW_casex => self.production_case(),
@@ -586,14 +609,7 @@ impl<'s> Parser<'s> {
                 }
                 self.production_one();
             }
-            _ => {
-                if !self.enter() {
-                    self.error("expression nested too deeply");
-                    return;
-                }
-                self.expr();
-                self.leave();
-            }
+            _ => self.expr(),
         }
     }
 
@@ -1029,17 +1045,51 @@ impl<'s> Parser<'s> {
         self.events.push(Event::Finish);
     }
 
-    /// `sequence_expr and sequence_expr` and `... or ...`, to the left.
+    /// `sequence_expr or sequence_expr`, to the left. `and` binds tighter
+    /// than `or` (§16.12, Table 16-1).
     fn sequence_and_or(&mut self) {
         self.flush_trivia();
         let start = self.events.len();
-        self.sequence_within();
-        while self.at(KW_and) || self.at(KW_or) {
+        self.sequence_and();
+        while self.at(KW_or) {
             self.open_before(start, SEQUENCE_EXPR);
             self.bump();
-            self.sequence_within();
+            self.sequence_and();
             self.events.push(Event::Finish);
         }
+    }
+
+    /// `sequence_expr and sequence_expr`, to the left.
+    fn sequence_and(&mut self) {
+        self.flush_trivia();
+        let start = self.events.len();
+        self.and_or_operand();
+        while self.at(KW_and) {
+            self.open_before(start, SEQUENCE_EXPR);
+            self.bump();
+            self.and_or_operand();
+            self.events.push(Event::Finish);
+        }
+    }
+
+    /// An operand of `and`/`or`: `not` binds tighter than both (§16.12), so
+    /// `a and not b` reads `not b` as the right operand.
+    fn and_or_operand(&mut self) {
+        if !self.enter() {
+            self.error("expression nested too deeply");
+            return;
+        }
+        if self.at(KW_not) {
+            self.flush_trivia();
+            let start = self.events.len();
+            self.open_before(start, PROPERTY_EXPR);
+            self.bump();
+            self.and_or_operand();
+            self.events.push(Event::Finish);
+        } else {
+            self.sequence_within();
+        }
+        self.leave();
     }
 
     /// `sequence_expr within sequence_expr` and `... intersect ...`.
@@ -1085,6 +1135,17 @@ impl<'s> Parser<'s> {
     /// expression with its repetition, a `##` cycle delay before it, a
     /// clocking event before it, `first_match`, an `if` or a `case`.
     fn sequence_operand(&mut self) {
+        // The guard comes before the branches that read another operand
+        // (`##`, a clocking event, `first_match`), which recurse here.
+        if !self.enter() {
+            self.error("expression nested too deeply");
+            return;
+        }
+        self.sequence_operand_inner();
+        self.leave();
+    }
+
+    fn sequence_operand_inner(&mut self) {
         if self.at(HASH) && self.nth(1) == HASH {
             self.flush_trivia();
             let start = self.events.len();
@@ -1117,32 +1178,33 @@ impl<'s> Parser<'s> {
             self.property_case(true);
             return;
         }
-        if !self.enter() {
-            self.error("expression nested too deeply");
-            return;
-        }
+        self.flush_trivia();
+        let start = self.events.len();
         self.boolean_expr();
-        // The repetition follows its operand as a node of its own, as a
-        // cycle delay does.
+        // The repetition and its operand are one sequence expression, so
+        // the operand's text and the repetition are read together.
         if self.at_sequence_repeat() {
+            self.open_before(start, SEQUENCE_EXPR);
             let mark = self.start(SEQUENCE_REPEAT);
             self.sequence_repeat();
             self.complete(mark);
+            self.events.push(Event::Finish);
         }
-        self.leave();
     }
 
     /// Whether a `[` here opens the repetition of a sequence rather than
-    /// a select: `[*`, `[->` or `[=`.
+    /// a select: `[*`, `[->`, `[=` or `[+]`.
     pub(super) fn at_sequence_repeat(&self) -> bool {
-        self.at(LBRACKET) && matches!(self.nth(1), STAR | ARROW | EQ)
+        self.at(LBRACKET)
+            && (matches!(self.nth(1), STAR | ARROW | EQ)
+                || (self.nth(1) == PLUS && self.nth(2) == RBRACKET))
     }
 
     /// The `[* n]`, `[-> n]` or `[= n]` of a sequence (§A.2.10, §16.9):
     /// a count, a range `[a:b]` or an open range `[a:$]`.
     fn sequence_repeat(&mut self) {
         self.bump(); // [
-        self.bump(); // *, -> or =
+        self.bump(); // *, ->, = or +
         if !self.at(RBRACKET) {
             self.expr();
             if self.eat(COLON) && !self.eat(DOLLAR) {
@@ -1159,8 +1221,8 @@ impl<'s> Parser<'s> {
         self.bump();
         self.bump();
         if self.eat(LBRACKET) {
-            // `## [*]` has no bound; a range may end at `$`.
-            if !self.eat(STAR) && !self.at(RBRACKET) {
+            // `## [*]` and `## [+]` have no bound; a range may end at `$`.
+            if !self.eat(STAR) && !self.eat(PLUS) && !self.at(RBRACKET) {
                 self.expr();
                 if self.eat(COLON) && !self.eat(DOLLAR) {
                     self.expr();
@@ -1256,6 +1318,7 @@ impl<'s> Parser<'s> {
     /// `final`, and the `assume` and `cover` forms.
     pub(super) fn immediate_assertion(&mut self) {
         let mark = self.start(IMMEDIATE_ASSERTION);
+        self.opt_statement_label();
         self.bump();
         if self.at(HASH) {
             self.delay_control();
@@ -1292,6 +1355,7 @@ impl<'s> Parser<'s> {
     /// property ( ... ) ;` and `cover sequence ( ... ) statement`.
     pub(super) fn concurrent_assertion(&mut self, kind: SyntaxKind) {
         let mark = self.start(CONCURRENT_ASSERTION);
+        self.opt_statement_label();
         self.bump(); // assert, assume, cover or restrict
         let sequence = self.at(KW_sequence);
         self.expect(if sequence { KW_sequence } else { KW_property });
@@ -1394,9 +1458,24 @@ impl<'s> Parser<'s> {
     }
 
     /// Whether a `clocking_item` opens here (§A.1.4): `default`, a
-    /// direction, an attribute or an assertion.
+    /// direction, an attribute, an assertion or an assertion item
+    /// declaration (`property`, `sequence`, `let`).
     fn at_clocking_item(&self) -> bool {
-        self.at_attribute() || matches!(self.kind(), KW_default | KW_input | KW_output | KW_inout)
+        self.at_attribute()
+            || matches!(
+                self.kind(),
+                KW_default
+                    | KW_input
+                    | KW_output
+                    | KW_inout
+                    | KW_property
+                    | KW_sequence
+                    | KW_let
+                    | KW_assert
+                    | KW_assume
+                    | KW_cover
+                    | KW_restrict
+            )
     }
 
     /// One `clocking_item` (§A.1.4): `default clocking_item ;`, a
@@ -1428,6 +1507,9 @@ impl<'s> Parser<'s> {
             KW_assert | KW_assume | KW_cover | KW_restrict => {
                 self.concurrent_assertion(self.kind());
             }
+            KW_property => self.property_decl(),
+            KW_sequence => self.sequence_decl(),
+            KW_let => self.let_decl(),
             _ => {
                 self.error(format!("expected a clocking item, found {}", self.found()));
                 self.recover_items();

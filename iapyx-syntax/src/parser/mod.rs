@@ -77,6 +77,7 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
         depth: 0,
         nest: 0,
         prop: false,
+        type_param: false,
         production: 0,
     };
     parser.source_text();
@@ -118,6 +119,9 @@ struct Parser<'s> {
     /// the operators of IEEE 1800 §16 apply and a `[` after an operand may
     /// open a repetition.
     prop: bool,
+    /// Whether the last parameter assignment read was a `type` parameter's,
+    /// so the one that follows after a comma takes a data type as well.
+    type_param: bool,
     /// How many `randsequence` bodies are being read, where a statement
     /// may be a production of IEEE 1800 §18.17.
     production: usize,
@@ -748,12 +752,20 @@ impl<'s> Parser<'s> {
     fn param_decl_or_assign(&mut self) {
         let mark = self.start(PARAM_DECL);
         self.attributes();
+        if !self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            // A name alone continues the list before it; anything else
+            // opens a declaration of its own.
+            self.type_param = false;
+        }
         if self.eat(KW_parameter) || self.is_sv() && (self.eat(KW_localparam) || self.at(KW_type)) {
             self.param_type_and_assigns();
         } else if self.is_sv() && self.sv_at_data_type() {
             // `#(int N = 4)`: a parameter port led by its data type, with
             // or without a `parameter` before an earlier element (§A.1.3).
             self.sv_param_type_and_assigns();
+        } else if self.is_sv() && self.type_param && self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            // `#(type A = int, B = p::t)`: B continues the type list.
+            self.type_assign();
         } else if self.at_any(&[IDENT, ESCAPED_IDENT]) {
             self.param_assign();
         } else {
@@ -808,9 +820,10 @@ impl<'s> Parser<'s> {
     /// Whether a parameter's value is a data type that is one keyword,
     /// standing alone before the `,` or `;` that ends the assignment.
     fn at_type_value(&self) -> bool {
+        // An identifier-led value (`p::N + 1`, `C#(T)`) is read as an
+        // expression here: only the `type` branch of a declaration, which
+        // knows the parameter is a type, reads a named type as its value.
         self.kind().is_data_type_keyword() && matches!(self.nth(1), COMMA | SEMI | RPAREN)
-            || (self.at_any(&[IDENT, ESCAPED_IDENT])
-                && (self.nth(1) == COLON2 || (self.nth(1) == HASH && self.nth(2) == LPAREN)))
     }
 
     /// The optional `integer`, `real`, `time` or `realtime` of a parameter.
@@ -1240,6 +1253,7 @@ impl<'s> Parser<'s> {
     fn param_decl(&mut self) {
         let mark = self.start(PARAM_DECL);
         self.bump();
+        self.type_param = false;
         if self.is_sv() {
             self.sv_param_type_and_assigns();
             self.sv_param_assigns_rest();
@@ -1847,7 +1861,12 @@ impl<'s> Parser<'s> {
             let path = self.start(PATH_EXPR);
             loop {
                 let part = self.start(PATH_NAME);
-                self.name();
+                if self.at(KW_new) {
+                    // `C::new`, the constructor declared outside its class.
+                    self.bump();
+                } else {
+                    self.name();
+                }
                 self.complete(part);
                 if !self.eat(COLON2) {
                     break;

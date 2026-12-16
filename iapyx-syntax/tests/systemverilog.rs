@@ -3688,3 +3688,214 @@ fn wait_order_waits_for_its_events_in_order() {
     assert!(verilog.is_ok());
     assert_eq!(node(&verilog, TASK_ENABLE).text(), "wait_order(a, b);");
 }
+
+// ---- review of #155: regressions through the public parser and view ------
+
+/// The expression of the first `sequence`/`property` declaration of `body`
+/// in a module, as the typed view gives it.
+fn assertion_expr(body: &str, kind: SyntaxKind) -> Expr {
+    let parsed = ok(&format!(
+        "module m(input clk, a, b, c);\n{body}\nendmodule\n"
+    ));
+    let spec = node(&parsed, kind);
+    let spec = ast::PropertySpec::cast(spec.descendant(PROPERTY_SPEC).unwrap()).unwrap();
+    spec.expression().expect("an expression")
+}
+
+fn sequence_view(expr: &Expr) -> ast::SequenceExpr {
+    match expr {
+        Expr::Node(ExprKind::Sequence(sequence)) => sequence.clone(),
+        other => panic!("not a sequence expression: {}", other.text()),
+    }
+}
+
+#[test]
+fn a_scoped_constant_is_a_value_in_a_parameter_default() {
+    let parsed = ok("package p; parameter int N = 2; endpackage\n\
+         module m; localparam int X = p::N + 1; parameter int Y = p::N; endmodule\n");
+    let text = dump(&parsed.syntax());
+    assert!(text.contains("BINARY_EXPR"), "p::N + 1 is a sum:\n{text}");
+    // A type parameter still takes a scoped type.
+    ok("package p; typedef int t; endpackage\nmodule m; parameter type T = p::t; endmodule\n");
+    // A list that continues a `type` parameter keeps reading types, and the
+    // next declaration reads values again.
+    ok(
+        "package p; parameter int N = 2; typedef int t; endpackage\n\
+        module m #(parameter type A = int, B = p::t, parameter C = p::N + 1, D = p::N + 2)();\n\
+        localparam type X = int, Y = p::t; parameter M = p::N + 1; endmodule\n",
+    );
+}
+
+#[test]
+fn and_binds_tighter_than_or_in_a_sequence() {
+    let top = assertion_expr("sequence s; a or b and c; endsequence", SEQUENCE_DECL);
+    let top = sequence_view(&top);
+    assert_eq!(top.operator(), Some("or"));
+    let operands = top.operands();
+    assert_eq!(operands.len(), 2);
+    assert_eq!(operands[0].text(), "a");
+    assert_eq!(sequence_view(&operands[1]).operator(), Some("and"));
+    // `a and b or c` groups the other way.
+    let top = assertion_expr("sequence s; a and b or c; endsequence", SEQUENCE_DECL);
+    let top = sequence_view(&top);
+    assert_eq!(top.operator(), Some("or"));
+    assert_eq!(sequence_view(&top.operands()[0]).operator(), Some("and"));
+}
+
+#[test]
+fn not_is_an_operand_of_the_binary_property_operators() {
+    for operator in ["and", "or", "implies", "until"] {
+        let source = format!("property p; a {operator} not b; endproperty");
+        let expr = assertion_expr(&source, PROPERTY_DECL);
+        let nodes = expr.node().unwrap().descendants().collect::<Vec<_>>();
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.kind() == PROPERTY_EXPR && n.text().starts_with("not")),
+            "`a {operator} not b` has a `not b` operand"
+        );
+    }
+}
+
+#[test]
+fn an_assertion_item_may_carry_a_label() {
+    let parsed = ok("module m(input clk, a, b);\n\
+         must_follow: assert property (@(posedge clk) a |=> b);\n\
+         c1: cover property (@(posedge clk) a);\n\
+         i1: assert (a);\n\
+         endmodule\n");
+    let assertion = node(&parsed, CONCURRENT_ASSERTION);
+    assert!(assertion.text().starts_with("must_follow: assert"));
+    assert!(parsed.syntax().descendant(IMMEDIATE_ASSERTION).is_some());
+}
+
+#[test]
+fn a_constructor_may_be_declared_outside_its_class() {
+    let parsed = ok("class C; extern function new(); endclass\nfunction C::new(); endfunction\n");
+    assert!(dump(&parsed.syntax()).contains("FUNCTION_DECL"));
+}
+
+#[test]
+fn a_class_field_may_be_a_virtual_interface() {
+    ok(
+        "interface bus; modport rd(input a); logic a; endinterface\n\
+        class C;\n  virtual interface bus vif;\n  virtual bus.rd vif2;\n\
+        virtual bus vif3;\n  virtual function void f(); endfunction\nendclass\n",
+    );
+}
+
+#[test]
+fn a_sequence_repetition_and_a_cycle_delay_are_read_by_the_view() {
+    // `[+]` and `##[+]` are one or more.
+    ok(
+        "module m(input clk, a, b); property p; a[+] |=> b; endproperty\n\
+        sequence s; a ##[+] b; endsequence endmodule\n",
+    );
+    // The repetition is part of its operand.
+    let repeated = sequence_view(&assertion_expr(
+        "sequence s; a[*2]; endsequence",
+        SEQUENCE_DECL,
+    ));
+    assert_eq!(repeated.operands()[0].text(), "a");
+    let repetition = repeated.repetition().expect("a repetition");
+    assert_eq!(repetition.kind(), Some("*"));
+    assert_eq!(repetition.count().unwrap().text(), "2");
+    let plus = sequence_view(&assertion_expr(
+        "sequence s; a[+]; endsequence",
+        SEQUENCE_DECL,
+    ));
+    let plus = plus.repetition().unwrap();
+    assert_eq!(plus.kind(), Some("+"));
+    assert!(plus.is_one_or_more());
+    // A delay joining two operands is the `##` operator.
+    let delayed = sequence_view(&assertion_expr(
+        "sequence s; a ##1 a; endsequence",
+        SEQUENCE_DECL,
+    ));
+    assert_eq!(delayed.operator(), Some("##"));
+    assert_eq!(delayed.cycle_delay().unwrap().count().unwrap().text(), "1");
+    let open = sequence_view(&assertion_expr(
+        "sequence s; a ##[+] b; endsequence",
+        SEQUENCE_DECL,
+    ));
+    assert!(open.cycle_delay().unwrap().is_unbounded());
+}
+
+#[test]
+fn an_omitted_end_label_is_not_the_declared_name() {
+    let parsed = ok("class C; endclass\nclass D; endclass : D\n");
+    let labels: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::ClassDecl::cast)
+        .map(|class| class.end_label().map(str::to_owned))
+        .collect();
+    assert_eq!(labels, [None, Some("D".to_owned())]);
+
+    let parsed = ok("module m(input clk, a, b);\n\
+         sequence s; a; endsequence\n sequence s2; a; endsequence : s2\n\
+         property p; a; endproperty\n property p2; a; endproperty : p2\n\
+         clocking cb @(posedge clk); endclocking\n\
+         clocking cb2 @(posedge clk); endclocking : cb2\n\
+         covergroup g @(posedge clk); endgroup\n\
+         covergroup g2 @(posedge clk); endgroup : g2\n\
+         endmodule\n");
+    let sequences: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::SequenceDecl::cast)
+        .map(|d| d.end_label().map(str::to_owned))
+        .collect();
+    assert_eq!(sequences, [None, Some("s2".to_owned())]);
+    let properties: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::PropertyDecl::cast)
+        .map(|d| d.end_label().map(str::to_owned))
+        .collect();
+    assert_eq!(properties, [None, Some("p2".to_owned())]);
+    let clocking: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::ClockingDecl::cast)
+        .map(|d| d.end_label().map(str::to_owned))
+        .collect();
+    assert_eq!(clocking, [None, Some("cb2".to_owned())]);
+    let groups: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::CovergroupDecl::cast)
+        .map(|d| d.end_label().map(str::to_owned))
+        .collect();
+    assert_eq!(groups, [None, Some("g2".to_owned())]);
+}
+
+#[test]
+fn deeply_nested_sequence_prefixes_are_reported_not_a_crash() {
+    let delays = "##1 ".repeat(5000);
+    let clocks = "@(posedge clk) ".repeat(5000);
+    for prefix in [delays, clocks, "first_match(".repeat(5000)] {
+        let source =
+            format!("module m(input clk, a); sequence s; {prefix}a; endsequence endmodule\n");
+        let parsed = parse_systemverilog(&source);
+        assert!(!parsed.is_ok());
+    }
+}
+
+#[test]
+fn a_clocking_block_holds_assertion_item_declarations() {
+    let parsed = ok("module m(input clk, a, b);\n\
+         clocking cb @(posedge clk);\n  property p; a |=> b; endproperty\n\
+         sequence s; a ##1 b; endsequence\n  assert property (p);\nendclocking\n\
+         endmodule\n");
+    let clocking = node(&parsed, CLOCKING_DECL);
+    for kind in [PROPERTY_DECL, SEQUENCE_DECL, CONCURRENT_ASSERTION] {
+        assert!(
+            clocking
+                .children()
+                .filter(|item| item.kind() == CLOCKING_ITEM)
+                .any(|item| item.children().any(|child| child.kind() == kind)),
+            "{kind:?} is a clocking item"
+        );
+    }
+}

@@ -792,18 +792,32 @@ impl<'s> Parser<'s> {
     fn sv_param_type_assign(&mut self) {
         if self.at(KW_type) && !matches!(self.nth(1), APOSTROPHE | COLON2) {
             self.bump();
-            let mark = self.start(PARAM_ASSIGN);
-            self.name();
-            self.unpacked_dimensions();
-            self.expect(EQ);
-            let data_type = self.start(DATA_TYPE);
-            self.sv_data_type();
-            self.complete(data_type);
-            self.complete(mark);
+            self.type_assign();
             return;
         }
+        if self.type_param && self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            // The next assignment of a `type` parameter's list is a type
+            // assignment too (§A.2.1.1 `list_of_type_assignments`).
+            self.type_assign();
+            return;
+        }
+        self.type_param = false;
         self.sv_data_type_or_implicit();
         self.param_assign();
+    }
+
+    /// `name { dimension } = data_type`: one assignment of a `type`
+    /// parameter, whose value is a data type (§6.20).
+    pub(super) fn type_assign(&mut self) {
+        self.type_param = true;
+        let mark = self.start(PARAM_ASSIGN);
+        self.name();
+        self.unpacked_dimensions();
+        self.expect(EQ);
+        let data_type = self.start(DATA_TYPE);
+        self.sv_data_type();
+        self.complete(data_type);
+        self.complete(mark);
     }
 
     /// `nettype data_type name [dimension] [with [function|task] [data_type]
@@ -835,7 +849,7 @@ impl<'s> Parser<'s> {
     }
 
     /// `let name ( ports ) = expression ;` (§11.12).
-    fn let_decl(&mut self) {
+    pub(super) fn let_decl(&mut self) {
         let mark = self.start(LET_DECL);
         self.bump();
         self.name();
@@ -1090,9 +1104,29 @@ impl<'s> Parser<'s> {
     pub(super) fn function_return_type(&mut self) {
         if self.at(KW_void) {
             self.bump();
+        } else if self.at_scoped_method_name() {
+            // `function C::new();`: the scoped name is the method's, and
+            // the return type is implicit (§8.7, §8.24).
         } else {
             self.sv_data_type_or_implicit();
         }
+    }
+
+    /// Whether `C::name` or `C::new` stands here and ends at the `(` or
+    /// `;` of the method's header: the name of a method declared outside
+    /// its class, not a scoped type.
+    fn at_scoped_method_name(&self) -> bool {
+        if !matches!(self.nth(0), IDENT | ESCAPED_IDENT) || self.nth(1) != COLON2 {
+            return false;
+        }
+        let mut n = 1;
+        while self.nth(n) == COLON2 {
+            if !matches!(self.nth(n + 1), IDENT | ESCAPED_IDENT | KW_new) {
+                return false;
+            }
+            n += 2;
+        }
+        matches!(self.nth(n), LPAREN | SEMI)
     }
 
     /// One port of a task or function (§A.2.3 `tf_port_item`):
@@ -1230,6 +1264,14 @@ impl<'s> Parser<'s> {
             // deferred immediate assertion stands there as the references
             // read it.
             KW_assert | KW_assume | KW_cover | KW_restrict => self.assertion(self.kind()),
+            // `label : assert property ...`: the optional label is part of
+            // the assertion item (§A.6.10, §16.14).
+            IDENT | ESCAPED_IDENT
+                if self.nth(1) == COLON
+                    && matches!(self.nth(2), KW_assert | KW_assume | KW_cover | KW_restrict) =>
+            {
+                self.assertion_after(2)
+            }
             kind if kind.is_unsupported_item() => self.unsupported_item(),
             IDENT | ESCAPED_IDENT if self.sv_at_declaration() => self.sv_typed_decl(),
             _ => return false,
@@ -1387,8 +1429,15 @@ impl<'s> Parser<'s> {
 
     /// An assertion statement (§A.6.15, §16): `assert`, `assume` or
     /// `cover`, immediate or, before `property` or `sequence`, concurrent.
-    fn assertion(&mut self, kind: SyntaxKind) {
-        if self.nth(1) == KW_property || self.nth(1) == KW_sequence {
+    fn assertion(&mut self, _kind: SyntaxKind) {
+        self.assertion_after(0);
+    }
+
+    /// The assertion whose keyword stands `label` tokens ahead, the tokens
+    /// before it being its `name :` label (none, or two).
+    fn assertion_after(&mut self, label: usize) {
+        let kind = self.nth(label);
+        if self.nth(label + 1) == KW_property || self.nth(label + 1) == KW_sequence {
             self.concurrent_assertion(kind);
         } else {
             self.immediate_assertion();
