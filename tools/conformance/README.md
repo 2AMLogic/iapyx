@@ -223,7 +223,8 @@ the path from fetch to classification fails there. The conformance test is
 the step `Run the syntax parser's conformance test against the pinned suite`:
 `cargo test -p iapyx-syntax --test conformance -- --nocapture` with
 `IAPYX_REQUIRE_ORACLES=1`, so a missing `iverilog` or an unfetched suite
-fails the test instead of skipping it. `WorkflowTest` in
+fails the test instead of skipping it, and an `iverilog` that reports
+another version than the pinned one fails it too. `WorkflowTest` in
 [`tests/test_baselines.py`](tests/test_baselines.py) fails when that step
 leaves the workflow or loses the variable.
 

@@ -17,18 +17,25 @@
 //! file is not required to parse, and those it refuses for its syntax are
 //! parsed only to count the ones this parser takes without a diagnostic.
 //!
-//! Icarus Verilog that is not on `PATH` is reported and skipped, so the
-//! test still runs where none is installed. The `pinned-oracles` CI job
-//! sets `IAPYX_REQUIRE_ORACLES`, which makes a missing simulator fail the
-//! test instead. `IAPYX_CONFORMANCE_IVERILOG` names another binary. The
-//! files of [`MISREAD`] are the exception in the elaboration bucket:
+//! The test selects the simulator named by `IAPYX_CONFORMANCE_IVERILOG`
+//! or the first executable `iverilog` on `PATH`. It skips when no
+//! simulator is found. The `pinned-oracles` CI job sets
+//! `IAPYX_REQUIRE_ORACLES`, which requires the selected simulator to
+//! report the version in `tools/oracle/pins.toml`. The test includes
+//! the version check from `tools/oracle/pin.rs` with `#[path]`, as the
+//! two differential suites do.
+//! The files of [`MISREAD`] are the exception in the elaboration bucket:
 //! SystemVerilog that the oracle reads as Verilog-2005 and this parser
 //! rejects.
 
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+#[path = "../../tools/oracle/pin.rs"]
+mod oracle_pin;
 
 /// Files Icarus Verilog reads as Verilog-2005 although they are
 /// SystemVerilog. It reads the constructs of the later language in this
@@ -128,15 +135,43 @@ fn suite_dir() -> Option<PathBuf> {
     (!path.is_empty() && Path::new(path).is_dir()).then(|| PathBuf::from(path))
 }
 
-fn iverilog() -> Option<PathBuf> {
-    let named = env::var_os("IAPYX_CONFORMANCE_IVERILOG").map(PathBuf::from);
-    named.or_else(|| {
-        env::var_os("PATH").and_then(|paths| {
-            env::split_paths(&paths)
-                .map(|dir| dir.join("iverilog"))
-                .find(|binary| binary.is_file())
+/// Resolve the override or find the first executable `iverilog` on `PATH`.
+/// Look up bare command names on `PATH` and resolve explicit relative paths
+/// from the caller's directory. Make the result absolute so the suite can
+/// run it from its own directory, preserving the filename the pinned
+/// launchers read to identify the simulator. In required mode, check the
+/// selected simulator against the version pin.
+fn select_iverilog(
+    named: Option<OsString>,
+    path: Option<OsString>,
+    required: bool,
+) -> Option<PathBuf> {
+    let on_path = |command: &OsStr| {
+        path.as_ref().and_then(|paths| {
+            env::split_paths(paths)
+                .map(|dir| dir.join(command))
+                .find(|binary| {
+                    #[cfg(unix)]
+                    if rustix::fs::access(binary, rustix::fs::Access::EXEC_OK).is_err() {
+                        return false;
+                    }
+                    binary.is_file()
+                })
         })
-    })
+    };
+    let found = match named {
+        // A bare name is a command, looked up on `PATH` as a spawn would.
+        Some(name) if Path::new(&name).components().count() == 1 && !name.is_empty() => {
+            on_path(&name)?
+        }
+        Some(name) => PathBuf::from(name),
+        None => on_path(OsStr::new("iverilog"))?,
+    };
+    let found = std::path::absolute(&found).unwrap_or(found);
+    if required {
+        oracle_pin::check_pin("iverilog", found.as_os_str());
+    }
+    Some(found)
 }
 
 fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
@@ -210,7 +245,12 @@ fn every_verilog_2005_test_of_the_suite_parses() {
         assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
         return;
     };
-    let Some(iverilog) = iverilog() else {
+    let required = env::var_os("IAPYX_REQUIRE_ORACLES").is_some();
+    let Some(iverilog) = select_iverilog(
+        env::var_os("IAPYX_CONFORMANCE_IVERILOG"),
+        env::var_os("PATH"),
+        required,
+    ) else {
         eprintln!("skipped: Icarus Verilog is not on PATH");
         assert!(env::var_os("IAPYX_REQUIRE_ORACLES").is_none());
         return;
@@ -366,4 +406,200 @@ fn every_verilog_2005_test_of_the_suite_parses() {
         silently,
         syntax.len()
     );
+}
+
+/// The selection and the pin check of the test, through
+/// [`select_iverilog`] with the override and `PATH` given as arguments (the
+/// process environment is shared by the parallel tests): both directions of
+/// `IAPYX_CONFORMANCE_IVERILOG`, and a relative override.
+#[cfg(unix)]
+mod selected_binary {
+    use super::{oracle_pin, select_iverilog};
+    use std::env;
+    use std::ffi::OsString;
+    use std::fs;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::panic::catch_unwind;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use tempfile::TempDir;
+
+    /// A directory holding an `iverilog` that reports `version` the way
+    /// `iverilog -V` does.
+    fn stub(version: &str) -> TempDir {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        // A concurrent spawn can inherit a writable descriptor to a freshly
+        // written script and cause ETXTBSY. Only write the banner data here.
+        fs::write(dir.path().join("version"), format!("{version}\n")).unwrap();
+        symlink(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/iverilog-version.sh"),
+            dir.path().join("iverilog"),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn pinned() -> String {
+        oracle_pin::pinned_version("iverilog")
+    }
+
+    fn other() -> String {
+        format!("{}.1", pinned())
+    }
+
+    /// `target` as a path relative to the working directory of the test.
+    fn relative(target: &Path) -> PathBuf {
+        let cwd = env::current_dir().unwrap();
+        let mut common = 0;
+        let (a, b): (Vec<_>, Vec<_>) = (cwd.components().collect(), target.components().collect());
+        while common < a.len() && common < b.len() && a[common] == b[common] {
+            common += 1;
+        }
+        let mut path = PathBuf::new();
+        for _ in common..a.len() {
+            path.push("..");
+        }
+        b[common..].iter().for_each(|part| path.push(part));
+        path
+    }
+
+    fn run(
+        named: Option<&Path>,
+        path_dir: Option<&Path>,
+        required: bool,
+    ) -> std::thread::Result<Option<PathBuf>> {
+        let named = named.map(|path| OsString::from(path.as_os_str()));
+        let path = path_dir.map(|dir| OsString::from(dir.as_os_str()));
+        catch_unwind(|| select_iverilog(named, path, required))
+    }
+
+    fn assert_pin_diagnostic<T: std::fmt::Debug>(result: std::thread::Result<T>, expected: &str) {
+        let panic = result.expect_err("expected the pin check to fail");
+        let message = panic.downcast_ref::<String>().expect("pin diagnostic");
+        assert!(
+            message.contains(expected),
+            "unexpected diagnostic: {message}"
+        );
+    }
+
+    fn assert_version_mismatch(result: std::thread::Result<Option<PathBuf>>) {
+        assert_pin_diagnostic(
+            result,
+            &format!(
+                "reports {}; tools/oracle/pins.toml pins {}",
+                other(),
+                pinned()
+            ),
+        );
+    }
+
+    #[test]
+    fn the_override_at_the_pin_passes_with_another_version_first_on_path() {
+        let good = stub(&pinned());
+        let bad = stub(&other());
+        let binary = good.path().join("iverilog");
+        let selected = run(Some(&binary), Some(bad.path()), true).unwrap();
+        assert_eq!(selected, Some(binary));
+    }
+
+    #[test]
+    fn the_override_at_another_version_fails_with_the_pin_first_on_path() {
+        let bad = stub(&other());
+        let good = stub(&pinned());
+        assert_version_mismatch(run(
+            Some(&bad.path().join("iverilog")),
+            Some(good.path()),
+            true,
+        ));
+    }
+
+    #[test]
+    fn the_first_iverilog_on_path_is_checked_without_an_override() {
+        let bad = stub(&other());
+        let good = stub(&pinned());
+        assert_version_mismatch(run(None, Some(bad.path()), true));
+        assert_eq!(
+            run(None, Some(good.path()), true).unwrap(),
+            Some(good.path().join("iverilog"))
+        );
+    }
+
+    #[test]
+    fn another_version_is_only_reported_when_oracles_are_not_required() {
+        let bad = stub(&other());
+        assert_eq!(
+            run(None, Some(bad.path()), false).unwrap(),
+            Some(bad.path().join("iverilog"))
+        );
+    }
+
+    #[test]
+    fn a_relative_override_is_made_absolute_and_runs_from_another_directory() {
+        let dir = stub(&pinned());
+        let given = relative(&dir.path().join("iverilog"));
+        assert!(given.is_relative());
+        let selected = run(Some(&given), None, true).unwrap().unwrap();
+        assert!(selected.is_absolute());
+        // The suite runs the binary from its own directory.
+        let output = Command::new(&selected)
+            .arg("-V")
+            .current_dir("/")
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&pinned()));
+        // A relative override at another version is rejected too.
+        let bad = stub(&other());
+        let given = relative(&bad.path().join("iverilog"));
+        assert_version_mismatch(run(Some(&given), None, true));
+    }
+
+    #[test]
+    fn a_bare_override_name_is_looked_up_on_path() {
+        let good = stub(&pinned());
+        let bad = stub(&other());
+        // `iverilog` names a command, not a file next to the test: it is the
+        // first one on `PATH`, as before the override was made absolute.
+        let both = env::join_paths([good.path(), bad.path()]).unwrap();
+        let selected = run_with(Some("iverilog"), Some(&both), true).unwrap();
+        assert_eq!(selected, Some(good.path().join("iverilog")));
+        // Both lookups skip a file that cannot be executed.
+        let nonexec = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let shadow = nonexec.path().join("iverilog");
+        fs::write(&shadow, "").unwrap();
+        fs::set_permissions(shadow, fs::Permissions::from_mode(0o644)).unwrap();
+        let fallback = env::join_paths([nonexec.path(), good.path()]).unwrap();
+        for name in [Some("iverilog"), None] {
+            let selected = run_with(name, Some(&fallback), true).unwrap();
+            assert_eq!(selected, Some(good.path().join("iverilog")));
+        }
+        // The command found on `PATH` is the one checked.
+        let both = env::join_paths([bad.path(), good.path()]).unwrap();
+        assert_version_mismatch(run_with(Some("iverilog"), Some(&both), true));
+        // Not on `PATH` at all: nothing is selected.
+        let empty = env::join_paths([bad.path().join("missing")]).unwrap();
+        assert_eq!(
+            run_with(Some("iverilog"), Some(&empty), true).unwrap(),
+            None
+        );
+        // `./iverilog` stays a path relative to the caller's directory.
+        let cwd = env::current_dir().unwrap();
+        let selected = run_with(Some("./iverilog"), Some(&both), false).unwrap();
+        assert_eq!(selected, Some(cwd.join("iverilog")));
+    }
+
+    fn run_with(
+        named: Option<&str>,
+        path: Option<&OsString>,
+        required: bool,
+    ) -> std::thread::Result<Option<PathBuf>> {
+        let named = named.map(OsString::from);
+        let path = path.cloned();
+        catch_unwind(|| select_iverilog(named, path, required))
+    }
+
+    #[test]
+    fn a_binary_that_prints_no_banner_fails() {
+        let result = catch_unwind(|| oracle_pin::check_pin("iverilog", "/bin/true".as_ref()));
+        assert_pin_diagnostic(result, "/bin/true -V prints no version banner");
+    }
 }
