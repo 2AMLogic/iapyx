@@ -13,7 +13,7 @@
 
 use iapyx_syntax::ast::{AstNode, BinaryExpr, ConditionalExpr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
+use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, TextRange};
 use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
@@ -52,6 +52,27 @@ pub trait Constants {
 /// Evaluates `node` as a constant expression.
 pub fn eval(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     eval_with_width(cx, node, None)
+}
+
+/// A condition may have unknown bits. An invalid operand is an error at
+/// the condition, so it cannot be mistaken for an X/Z result.
+pub(super) fn eval_condition(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+) -> Result<Option<bool>, TextRange> {
+    match eval(cx, node) {
+        Value::Type(_) => cx.report(
+            node,
+            "a type parameter cannot be used as a condition".to_owned(),
+        ),
+        Value::Array { .. } => cx.report(
+            node,
+            "an unpacked array cannot be used as a condition".to_owned(),
+        ),
+        Value::Error => {}
+        value => return Ok(value.truth()),
+    }
+    Err(node.text_range())
 }
 
 pub(super) fn eval_with_width(
@@ -268,62 +289,36 @@ fn sign_of(signed: bool) -> Sign {
     }
 }
 
-/// The text of a string literal without its quotes, its escapes read
+/// The bytes of a string literal without its quotes, its escapes read
 /// (IEEE 1364-2005 §2.6; IEEE 1800-2017 §5.9.2).
-pub(super) fn unescape(literal: &str) -> String {
+pub(super) fn unescape(literal: &str) -> Vec<u8> {
     let body = literal
         .strip_prefix('"')
         .and_then(|body| body.strip_suffix('"'))
         .unwrap_or(literal);
-    let mut out = String::new();
-    let mut characters = body.chars().peekable();
-    while let Some(character) = characters.next() {
-        if character != '\\' {
-            if character != '\n' && character != '\r' {
-                out.push(character);
+    let mut out = Vec::with_capacity(body.len());
+    let mut bytes = body.bytes().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            if byte != b'\n' && byte != b'\r' {
+                out.push(byte);
             }
             continue;
         }
-        match characters.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some('\\') => out.push('\\'),
-            Some('"') => out.push('"'),
-            Some('v') => out.push('\u{0b}'),
-            Some('f') => out.push('\u{0c}'),
-            Some('a') => out.push('\u{07}'),
-            Some('d') => out.push('$'),
-            Some('x') => {
-                if let Some(first) = characters.peek().and_then(|digit| digit.to_digit(16)) {
-                    characters.next();
-                    let mut value = first as u8;
-                    if let Some(second) = characters.peek().and_then(|digit| digit.to_digit(16)) {
-                        characters.next();
-                        value = value * 16 + second as u8;
-                    }
-                    out.push(char::from(value));
-                } else {
-                    out.push_str("\\x");
-                }
-            }
-            Some(digit @ '0'..='7') => {
-                let mut value = digit.to_digit(8).unwrap_or(0);
-                for _ in 0..2 {
-                    match characters.peek() {
-                        Some(next @ '0'..='7') => {
-                            value = value * 8 + next.to_digit(8).unwrap_or(0);
-                            characters.next();
-                        }
-                        _ => break,
-                    }
-                }
-                out.push(char::from_u32(value).unwrap_or('\u{fffd}'));
-            }
-            Some(other) => {
-                out.push('\\');
-                out.push(other);
-            }
-            None => out.push('\\'),
+        match bytes.next() {
+            Some(b'n') => out.push(b'\n'),
+            Some(b't') => out.push(b'\t'),
+            Some(b'\\') => out.push(b'\\'),
+            Some(b'"') => out.push(b'"'),
+            Some(b'v') => out.push(0x0b),
+            Some(b'f') => out.push(0x0c),
+            Some(b'a') => out.push(0x07),
+            Some(b'd') => out.push(b'$'),
+            Some(other) => match crate::typing::literal::numeric_escape(other, &mut bytes) {
+                Some(byte) => out.push(byte),
+                None => out.extend([b'\\', other]),
+            },
+            None => out.push(b'\\'),
         }
     }
     out
@@ -564,7 +559,7 @@ fn default_element(cx: &mut impl Constants, select: &SyntaxNode, element: Option
     match element {
         Some(Value::Int(bits, sign)) => Value::Int(Vec4::unknown(bits.width()), *sign),
         Some(Value::Real(_)) => Value::Real(f64::NAN),
-        Some(Value::Str(_)) => Value::Str(String::new()),
+        Some(Value::Str(_)) => Value::Str(Vec::new()),
         _ => unsupported(
             cx,
             select,
@@ -918,16 +913,15 @@ fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
             "an incomplete conditional expression",
         ));
     };
-    let condition = eval(cx, &condition);
+    let truth = eval_condition(cx, &condition);
     let then = prepare(cx, &then).into_integral();
     let otherwise = prepare(cx, &otherwise).into_integral();
-    if matches!(condition, Value::Error)
-        || matches!(then, Err(Value::Error))
-        || matches!(otherwise, Err(Value::Error))
-    {
+    let Ok(truth) = truth else {
+        return Prepared::Value(Value::Error);
+    };
+    if matches!(then, Err(Value::Error)) || matches!(otherwise, Err(Value::Error)) {
         return Prepared::Value(Value::Error);
     }
-    let truth = condition.truth();
     let value = match (then, otherwise) {
         (Ok(then), Ok(otherwise)) => {
             let width = width::conditional(then.width, otherwise.width);

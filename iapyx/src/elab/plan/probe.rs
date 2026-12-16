@@ -39,6 +39,7 @@ impl Plan {
                     else {
                         continue;
                     };
+                    let format = String::from_utf8_lossy(&format);
                     if !format.contains("%m") {
                         continue;
                     }

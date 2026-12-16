@@ -974,10 +974,7 @@ impl Builder {
             design,
             scope,
         };
-        match eval::eval(&mut cx, node) {
-            Value::Error => Err(node.text_range()),
-            value => Ok(value.truth().unwrap_or(false)),
-        }
+        eval::eval_condition(&mut cx, node).map(|truth| truth.unwrap_or(false))
     }
 
     fn generate(

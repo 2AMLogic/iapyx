@@ -277,10 +277,13 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
         Language::SystemVerilog,
     ),
     (
-        "hexadecimal string escapes in generate and ternary conditions",
+        "string escapes in parameters and conditions",
         r#"module top;
   localparam ZERO = ("\x00") ? 1 : 0;
   localparam MIXED = ("\x00A") ? 1 : 0;
+  localparam [15:0] P = "\377";
+  localparam real R = "\x80A";
+  if (P == 255 && R == 32833.0) begin : high_bytes initial $display("%m"); end
   if ("\x00") begin : wrong_zero initial $display("%m"); end
   else begin : zero initial $display("%m"); end
   if ("\x00A") begin : mixed initial $display("%m"); end
@@ -463,6 +466,8 @@ const VERILATOR_ONLY: &[(&str, &str, &str)] = &[
             "  localparam H = m[0][1];\n",
             "  parameter logic [7:0] u [4] = '{1,2,3,4};\n",
             "  parameter byte t [1:0] = '{300, -129};\n",
+            "  parameter signed a_signed[2] = '{2, 3};\n",
+            "  initial $display(\"%m signed_width=%0d\", $bits(a_signed[0]));\n",
             "  parameter w [1:0] = '{1, 0};\n",
             "  localparam string text = 40'h68656c6c6f;\n",
             "  localparam string from = text;\n",
@@ -480,6 +485,11 @@ const VERILATOR_ONLY: &[(&str, &str, &str)] = &[
 ];
 
 const REJECTED: &[&str] = &[
+    "module top; parameter type T = int; if (T) begin : g end endmodule\n",
+    concat!(
+        "module top; localparam int A[2] = '{1, 2}; localparam int B[2][3] = A;\n",
+        "  if (B[0][0]) begin : g end endmodule\n",
+    ),
     "module inner #(type T = int); endmodule\nmodule top; inner #(.T(8'd1)) u(); endmodule\n",
     "module inner #(type T = int); endmodule\nmodule top; inner u(); defparam u.T = 8'd1; endmodule\n",
     "module leaf #(parameter V = 2); endmodule\nmodule top; leaf #(.V(int)) a(); endmodule\n",

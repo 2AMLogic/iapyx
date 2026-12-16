@@ -141,33 +141,39 @@ pub fn string(token: &str) -> Vec<u8> {
             Some(b'f') => out.push(0x0c),
             Some(b'a') => out.push(0x07),
             Some(b'\n') => {}
-            Some(b'x') => {
-                let mut value = 0;
-                let mut found = false;
-                for _ in 0..2 {
-                    let Some(digit) = bytes.next_if(u8::is_ascii_hexdigit) else {
-                        break;
-                    };
-                    found = true;
-                    value = value * 16 + char::from(digit).to_digit(16).unwrap_or(0) as u8;
-                }
-                out.push(if found { value } else { b'x' });
-            }
-            Some(digit @ b'0'..=b'7') => {
-                let mut value = digit - b'0';
-                for _ in 0..2 {
-                    let Some(digit) = bytes.next_if(|digit| (b'0'..=b'7').contains(digit)) else {
-                        break;
-                    };
-                    value = (value << 3) | (digit - b'0');
-                }
-                out.push(value);
-            }
-            Some(other) => out.push(other),
+            Some(other) => out.push(numeric_escape(other, &mut bytes).unwrap_or(other)),
             None => out.push(b'\\'),
         }
     }
     out
+}
+
+/// The byte denoted by a hex or octal escape, consuming its remaining digits.
+pub(crate) fn numeric_escape(
+    first: u8,
+    bytes: &mut std::iter::Peekable<std::str::Bytes<'_>>,
+) -> Option<u8> {
+    match first {
+        b'x' => {
+            let mut digit = || {
+                let byte = bytes.next_if(u8::is_ascii_hexdigit)?;
+                char::from(byte).to_digit(16).map(|n| n as u8)
+            };
+            let first = digit()?;
+            Some(digit().map_or(first, |second| first * 16 + second))
+        }
+        b'0'..=b'7' => {
+            let mut value = first - b'0';
+            for _ in 0..2 {
+                let Some(digit) = bytes.next_if(|digit| (b'0'..=b'7').contains(digit)) else {
+                    break;
+                };
+                value = (value << 3) | (digit - b'0');
+            }
+            Some(value)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

@@ -2959,6 +2959,91 @@ fn vectored_and_scalared_net_modifiers_are_reported() {
     assert_eq!(names(&found, "m"), ["v1", "v2", "plain_net"]);
 }
 
+#[test]
+fn escaped_string_bytes_reach_integer_and_real_parameters() {
+    let found = systemverilog(
+        r#"module top;
+  localparam [15:0] P = "\377";
+  localparam real R = "\x80A";
+  localparam string S = "\377";
+  localparam [15:0] Q = S;
+  localparam string B = 8'hff;
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("top.P", Const::int(255, 16, false)),
+        ("top.R", Const::Real(f64::from(0x8041))),
+        ("top.S", Const::Str(vec![255])),
+        ("top.Q", Const::int(255, 16, false)),
+        ("top.B", Const::Str(vec![255])),
+    ] {
+        let ObjKind::Param { value, .. } = &found.design.object(object(&found, name)).kind else {
+            panic!("{name} is not a parameter");
+        };
+        assert_eq!(value.as_ref(), Some(&expected), "{name}");
+    }
+}
+
+#[test]
+fn signing_alone_declares_one_bit_array_elements() {
+    use iapyx::design::{Dim, Type};
+
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  parameter signed A[2] = '{2, 3};\n",
+        "  parameter unsigned B[2] = '{2, 3};\n",
+        "  if ($bits(A[0]) == 1 && A[1] < 0 && $bits(B[0]) == 1 && B[1] > 0)\n",
+        "    begin : matched leaf u(); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, signed) in [("top.A", true), ("top.B", false)] {
+        let ty = found.design.object(object(&found, name)).ty;
+        assert_eq!(
+            found.design.r#type(ty),
+            &Type {
+                element: Element::Logic,
+                packed: Vec::new(),
+                unpacked: vec![Dim::new(0, 1)],
+                signed,
+            },
+            "{name}"
+        );
+    }
+    instance(&found, "top.matched.u");
+}
+
+#[test]
+fn a_type_parameter_in_a_generate_condition_reports_the_reference() {
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  parameter type T = int;\n",
+        "  if (T) begin : yes end else begin : no leaf u(); end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:4:7: a type parameter cannot be used as a condition"]
+    );
+}
+
+#[test]
+fn assigning_an_array_with_too_few_dimensions_reports_the_initializer() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam int A[2] = '{1, 2};\n",
+        "  localparam int B[2][3] = A;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:28: incompatible unpacked array dimensions: expected an array, found an integer"]
+    );
+}
+
 /// A cast to a type parameter in the range of a declaration reads the type
 /// (IEEE 1800 §6.24.1): `T'(19)` is 4 bits wide for `T = bit [3:0]`, so the
 /// range `[T'(19):0]` is `[3:0]`.

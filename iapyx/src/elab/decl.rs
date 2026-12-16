@@ -978,7 +978,7 @@ fn scalar(value: &Const) -> Value {
             },
         ),
         Const::Real(value) => Value::Real(*value),
-        Const::Str(value) => Value::Str(String::from_utf8_lossy(value).into_owned()),
+        Const::Str(value) => Value::Str(value.clone()),
         Const::Fill(_) | Const::Time { .. } | Const::Type(_) | Const::Array(_) => Value::Error,
     }
 }

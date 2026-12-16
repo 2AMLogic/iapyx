@@ -1401,8 +1401,8 @@ fn a_parameter_may_take_its_type_from_a_type_parameter_and_be_cast_to_it() {
     };
     assert_eq!(value("G"), Value::Real(3.0));
     assert_eq!(value("H"), Value::Real(3.0));
-    assert_eq!(value("I"), Value::Str("ab".to_owned()));
-    assert_eq!(value("J"), Value::Str("A".to_owned()));
+    assert_eq!(value("I"), Value::Str(b"ab".to_vec()));
+    assert_eq!(value("J"), Value::Str(b"A".to_vec()));
     assert_eq!(decimal(&design, "top.g", "W"), "32");
     let scope = design.find("top").unwrap();
     let width = |name: &str| match &design.parameter(scope, name).unwrap().value {
@@ -1483,7 +1483,7 @@ fn an_unpacked_array_parameter_holds_its_elements_from_its_left_bound() {
     );
     assert_eq!(
         elements(&design, "top", "n"),
-        [Value::Str("a".to_owned()), Value::Str("A".to_owned())]
+        [Value::Str(b"a".to_vec()), Value::Str(b"A".to_vec())]
     );
     let nested = elements(&design, "top", "m");
     assert_eq!(nested.len(), 2);
@@ -1541,7 +1541,7 @@ fn a_string_parameter_keeps_its_text_and_reads_an_integer_as_its_bytes() {
         ("u", "AB"),
         ("v", "A"),
     ] {
-        assert_eq!(value(name), Value::Str(text.to_owned()), "{name}");
+        assert_eq!(value(name), Value::Str(text.as_bytes().to_vec()), "{name}");
     }
     for (name, number) in [("g", "65"), ("h", "25187"), ("i", "24930")] {
         assert_eq!(decimal(&design, "top", name), number, "{name}");

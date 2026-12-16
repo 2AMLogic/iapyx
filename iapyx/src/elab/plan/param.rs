@@ -113,8 +113,21 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
     let ty = if is_type {
         ParamType::Type
     } else if !dims.is_empty() {
+        // In an unpacked array, implicit elements are scalar logic even when
+        // a signing is written. Scalar parameters can infer the RHS width.
+        let element = match declared {
+            ParamType::Inferred => ParamType::Integer {
+                keyword: "logic",
+                sign: None,
+            },
+            ParamType::Signing(sign) => ParamType::Integer {
+                keyword: "logic",
+                sign: Some(*sign),
+            },
+            ty => ty.clone(),
+        };
         ParamType::Array {
-            element: Box::new(declared.clone()),
+            element: Box::new(element),
             dims,
         }
     } else {
@@ -552,22 +565,10 @@ pub(crate) fn resolve_type(
             }
         }
         ParamType::Array { element, dims } => {
-            // An element type the declaration does not name is one bit wide,
-            // the implicit type.
-            let element = match resolve_type(cx, element, node) {
-                ResolvedType::Inferred => ResolvedType::Integral {
-                    width: 1,
-                    sign: Sign::Unsigned,
-                    range: None,
-                    two_state: false,
-                    element: Element::Logic,
-                },
-                found => found,
-            };
-            if matches!(element, ResolvedType::Error) {
+            let mut ty = resolve_type(cx, element, node);
+            if matches!(ty, ResolvedType::Error) {
                 return ResolvedType::Error;
             }
-            let mut ty = element;
             let mut inner = 1;
             for dim in dims.iter().rev() {
                 let Some((left, right)) = unpacked_dim(cx, dim, inner) else {
@@ -849,36 +850,27 @@ pub(crate) fn to_string(
     while raw.len() % 8 != 0 {
         raw.insert(0, Bit::Zero);
     }
-    let bytes: Vec<u8> = raw
+    let bytes = raw
         .chunks(8)
         .map(|byte| {
             byte.iter()
                 .fold(0u8, |byte, bit| (byte << 1) | u8::from(*bit == Bit::One))
         })
+        .filter(|&byte| byte != 0)
         .collect();
-    // A zero byte is no character: it is dropped wherever it stands.
-    let bytes: Vec<u8> = bytes.into_iter().filter(|&byte| byte != 0).collect();
-    match String::from_utf8(bytes) {
-        Ok(text) => Value::Str(text),
-        Err(_) => {
-            cx.report(
-                node,
-                format!("{what} given an integer with bytes that are not UTF-8 text"),
-            );
-            Value::Error
-        }
-    }
+    Value::Str(bytes)
 }
 
 /// The report of a value of another kind given to a parameter of the kind
-/// named; an error or an array reports its own.
+/// named. An earlier error already has its diagnostic.
 fn mismatch(cx: &mut impl Constants, value: Value, node: &SyntaxNode, what: &str) -> Value {
     let given = match value {
         Value::Real(_) => "a real",
         Value::Str(_) => "a string",
         Value::Type(_) => "a type parameter's value",
         Value::Array { .. } => "an array",
-        Value::Int(..) | Value::Error => return Value::Error,
+        Value::Int(..) => "an integer",
+        Value::Error => return Value::Error,
     };
     cx.report(node, format!("{what} {given}"));
     Value::Error
@@ -930,25 +922,29 @@ pub(crate) fn convert(
                             elements.len()
                         ),
                     );
-                    Value::Error
-                } else {
-                    let converted: Vec<Value> = elements
-                        .into_iter()
-                        .map(|value| convert(cx, value, element, node))
-                        .collect();
-                    if converted.iter().any(|value| matches!(value, Value::Error)) {
-                        Value::Error
-                    } else {
-                        Value::Array {
-                            left: *left,
-                            right: *right,
-                            elements: converted,
-                        }
+                    return Value::Error;
+                }
+                let mut converted = Vec::with_capacity(count);
+                for value in elements {
+                    let value = convert(cx, value, element, node);
+                    if matches!(value, Value::Error) {
+                        return Value::Error;
                     }
+                    converted.push(value);
+                }
+                Value::Array {
+                    left: *left,
+                    right: *right,
+                    elements: converted,
                 }
             }
             Value::Error => Value::Error,
-            value => mismatch(cx, value, node, "an array parameter given"),
+            value => mismatch(
+                cx,
+                value,
+                node,
+                "incompatible unpacked array dimensions: expected an array, found",
+            ),
         },
         ResolvedType::Integral {
             width,
@@ -961,8 +957,10 @@ pub(crate) fn convert(
             Value::Int(_, _) | Value::Str(_) => {
                 let real = match &value {
                     // The whole literal, as an unsigned value (IEEE 1364-2005 §2.6.1).
-                    Value::Str(text) => Some(
-                        text.bytes()
+                    Value::Str(bytes) => Some(
+                        bytes
+                            .iter()
+                            .copied()
                             .fold(0f64, |value, byte| value * 256.0 + f64::from(byte)),
                     ),
                     _ => value.to_f64(),
@@ -986,25 +984,10 @@ pub(crate) fn convert(
 /// The bits of a string read as an integer: its bytes, the ones the width
 /// cannot hold dropped at the left, extended with zeros at the left when
 /// short (IEEE 1364-2005 §2.6.1; IEEE 1800 §5.9).
-pub(crate) fn string_bits(text: &str, width: u32) -> Vec4 {
-    let bytes = text.as_bytes();
-    let keep = (width as usize).div_ceil(8).max(1);
+fn string_bits(bytes: &[u8], width: u32) -> Vec4 {
+    let keep = (width as usize).div_ceil(8);
     let start = bytes.len().saturating_sub(keep);
-    let mut raw: Vec<Bit> = Vec::new();
-    for byte in &bytes[start..] {
-        for shift in (0..8).rev() {
-            raw.push(if byte >> shift & 1 == 1 {
-                Bit::One
-            } else {
-                Bit::Zero
-            });
-        }
-    }
-    if raw.is_empty() {
-        Vec4::zero(width)
-    } else {
-        Vec4::from_bits(&raw).resized(width, Sign::Unsigned)
-    }
+    crate::typing::Value::byte_string_bits(&bytes[start..]).resized(width, Sign::Unsigned)
 }
 
 pub(crate) fn to_integer(

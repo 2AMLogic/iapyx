@@ -972,8 +972,8 @@ impl Elaborator {
                 Some(Const::Real(*real)),
                 self.builder.add_type(Type::of(Element::Real)),
             ),
-            plan::Value::Str(text) => (
-                Some(Const::Str(text.as_bytes().to_vec())),
+            plan::Value::Str(bytes) => (
+                Some(Const::Str(bytes.clone())),
                 self.builder.add_type(Type::of(Element::String)),
             ),
             plan::Value::Type(ty) => {
@@ -1306,7 +1306,7 @@ fn constant(value: &plan::Value) -> Option<Const> {
             signed: *sign == iapyx_value::Sign::Signed,
         }),
         plan::Value::Real(real) => Some(Const::Real(*real)),
-        plan::Value::Str(text) => Some(Const::Str(text.as_bytes().to_vec())),
+        plan::Value::Str(bytes) => Some(Const::Str(bytes.clone())),
         plan::Value::Array { elements, .. } => Some(Const::Array(
             elements.iter().map(constant).collect::<Option<_>>()?,
         )),
