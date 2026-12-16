@@ -7,7 +7,10 @@
 //! names agrees with what the parser does to its probe.
 
 use iapyx_syntax::ast::{self, AstNode};
-use iapyx_syntax::{parse_systemverilog, SyntaxKind::TYPEDEF_DECL};
+use iapyx_syntax::{
+    parse_systemverilog,
+    SyntaxKind::{CHECKER_DECL, TYPEDEF_DECL},
+};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -199,25 +202,109 @@ fn reads_forward_typedef(declaration: &str) -> Result<(), String> {
     ))
 }
 
+/// Whether `item`, one item of a checker's body, parses without a
+/// diagnostic into one `CHECKER_ITEM` that covers it whole (§A.1.8);
+/// otherwise, what the parser reports or reads instead.
+fn reads_checker_item(item: &str) -> Result<(), String> {
+    let source = format!(
+        "checker c (input logic a);\n  {item}\nendchecker\nmodule top(input logic a);\n  c u1(a);\nendmodule\n"
+    );
+    let parsed = parse_systemverilog(&source);
+    if !parsed.diagnostics().is_empty() {
+        return Err(format!("reports:\n{}", parsed.render("probe.sv")));
+    }
+    // The checker at the compilation-unit scope, not a checker nested in it.
+    let Some(outer) = parsed.syntax().child_node(CHECKER_DECL) else {
+        return Err("reads no checker at the compilation-unit scope".to_string());
+    };
+    let items: Vec<String> = ast::CheckerDecl::from_syntax(outer)
+        .items()
+        .map(|item| item.text().to_string())
+        .collect();
+    if items.as_slice() != [item] {
+        return Err(format!("reads {items:?} as the checker's items"));
+    }
+    Ok(())
+}
+
 /// The rows with probes: the A.2 `typedef_declaration` row, whose
-/// alternatives are those of a forward `typedef` (§6.18), by name or by
-/// a keyword before the name.
-const PROBED_ROWS: [ProbedRow; 1] = [ProbedRow {
-    section: "A.2",
-    production: "typedef_declaration",
-    reads: reads_forward_typedef,
-    alternatives: &[
-        ("typedef name ;", "typedef t;"),
-        ("typedef enum name ;", "typedef enum t;"),
-        ("typedef struct name ;", "typedef struct t;"),
-        ("typedef union name ;", "typedef union t;"),
-        ("typedef class name ;", "typedef class t;"),
-        (
-            "typedef interface class name ;",
-            "typedef interface class t;",
-        ),
-    ],
-}];
+/// alternatives are those of a forward `typedef` (§6.18), by name or by a
+/// keyword before the name; and the A.1.8 `checker_or_generate_item` row, whose
+/// alternatives are what a checker's body admits, each written in a
+/// checker's body as the probe of it.
+const PROBED_ROWS: [ProbedRow; 2] = [
+    ProbedRow {
+        section: "A.2",
+        production: "typedef_declaration",
+        reads: reads_forward_typedef,
+        alternatives: &[
+            ("typedef name ;", "typedef t;"),
+            ("typedef enum name ;", "typedef enum t;"),
+            ("typedef struct name ;", "typedef struct t;"),
+            ("typedef union name ;", "typedef union t;"),
+            ("typedef class name ;", "typedef class t;"),
+            (
+                "typedef interface class name ;",
+                "typedef interface class t;",
+            ),
+        ],
+    },
+    ProbedRow {
+        section: "A.1.8",
+        production: "checker_or_generate_item",
+        reads: reads_checker_item,
+        alternatives: &[
+            ("data_declaration", "int x;"),
+            ("rand data_declaration", "rand int r;"),
+            (
+                "function_declaration",
+                "function int f(int y);\n    return y + 1;\n  endfunction",
+            ),
+            (
+                "checker_declaration",
+                "checker inner (input logic b);\n    int z;\n  endchecker : inner",
+            ),
+            (
+                "assertion_item_declaration",
+                "property p1;\n    a |=> a;\n  endproperty",
+            ),
+            (
+                "covergroup_declaration",
+                "covergroup cg @(posedge a);\n    cp: coverpoint a;\n  endgroup",
+            ),
+            ("genvar_declaration", "genvar i;"),
+            (
+                "clocking_declaration",
+                "clocking cb @(posedge a);\n    input a;\n  endclocking",
+            ),
+            (
+                "default clocking clocking_identifier ;",
+                "default clocking cb;",
+            ),
+            (
+                "default disable iff expression_or_dist ;",
+                "default disable iff a;",
+            ),
+            (";", ";"),
+            ("initial_construct", "initial a = 0;"),
+            ("always_construct", "always_ff @(posedge a) a <= 1;"),
+            ("final_construct", "final $display(\"done\");"),
+            ("continuous_assign", "assign a = 1;"),
+            ("assertion_item", "a1: assert property (@(posedge a) a);"),
+            ("checker_instantiation", "child u(a);"),
+            (
+                "loop_generate_construct",
+                "for (genvar i = 0; i < 2; i++) begin : g\n    int t;\n  end",
+            ),
+            (
+                "conditional_generate_construct",
+                "if (a) begin : h\n    int y;\n  end",
+            ),
+            ("generate_region", "generate\n    int q;\n  endgenerate"),
+            ("elaboration_system_task", "$error(\"in checker\");"),
+        ],
+    },
+];
 
 #[test]
 fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it() {
