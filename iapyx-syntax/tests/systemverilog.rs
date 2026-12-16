@@ -3,7 +3,7 @@
 //! Verilog-2005 through the typed view, what is reported as not read yet,
 //! and what stays Verilog-2005 when the same text is read as that.
 
-use iapyx_syntax::ast::{self, AstNode, Expr, ExprKind, Item, Stmt, StmtKind};
+use iapyx_syntax::ast::{self, AstNode, Description, Expr, ExprKind, Item, Stmt, StmtKind};
 use iapyx_syntax::{
     dump, lex, lex_in, parse, parse_systemverilog, Language,
     SyntaxKind::{self, *},
@@ -85,6 +85,12 @@ impl Named for StmtKind {
             StmtKind::Return(_) => "return",
             StmtKind::Expr(_) => "expression",
             StmtKind::IncDec(_) => "increment",
+            StmtKind::Assertion(_) => "assertion",
+            StmtKind::Immediate(_) => "immediate",
+            StmtKind::Randcase(_) => "randcase",
+            StmtKind::Randsequence(_) => "randsequence",
+            StmtKind::ClockingBlock(_) => "clocking",
+            StmtKind::Cycle(..) => "cycle",
         }
     }
 }
@@ -2066,5 +2072,801 @@ fn a_pattern_binds_a_name_or_a_wildcard_under_tagged_and_in_a_case_arm() {
         "    if (tu matches tagged Invalid) i = 0;\n",
         "  end\n",
         "endmodule\n",
+    ));
+}
+
+// ---- the verification half of IEEE 1800 --------------------------------------
+
+/// The statements of the `initial` block of a module, in order.
+fn initial_statements(parsed: &iapyx_syntax::Parse) -> Vec<Stmt> {
+    ast::Initial::cast(node(parsed, INITIAL))
+        .unwrap()
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == SEQ_BLOCK)
+        .find_map(ast::SeqBlock::cast)
+        .expect("a block in the initial")
+        .statements()
+        .collect()
+}
+
+#[test]
+fn program_blocks_are_read_like_modules() {
+    // §A.1.4 `program_declaration`: the shape of a module, `endprogram`
+    // closing it.
+    let parsed = ok(concat!(
+        "program automatic prog(input wire a, output int b);\n",
+        "  int c;\n",
+        "  initial b = a + c;\n",
+        "endprogram : prog\n",
+        "module top();\n",
+        "  wire a;\n",
+        "  int b;\n",
+        "  prog p(.a(a), .b(b));\n",
+        "endmodule\n",
+    ));
+    let descriptions: Vec<Description> = ast::SourceFile::cast(parsed.syntax())
+        .unwrap()
+        .descriptions()
+        .collect();
+    assert_eq!(descriptions.len(), 2);
+    let Description::Program(program) = &descriptions[0] else {
+        panic!("the first description is not a program: {descriptions:?}");
+    };
+    assert_eq!(program.name(), Some("prog"));
+    assert_eq!(program.header().unwrap().lifetime(), Some("automatic"));
+    assert_eq!(program.end_label(), Some("prog"));
+    let kinds: Vec<SyntaxKind> = program.items().map(|item| item.kind()).collect();
+    assert_eq!(kinds, [VAR_DECL, INITIAL]);
+    assert_eq!(descriptions[1].name(), Some("top"));
+}
+
+#[test]
+fn classes_and_their_members() {
+    // §A.1.2 `class_declaration` and `class_item`, §8.
+    let parsed = ok(concat!(
+        "typedef class C2;\n",
+        "typedef interface class C3;\n",
+        "virtual class Base #(int W = 8, type T = logic);\n",
+        "  static int id;\n",
+        "  protected rand int value;\n",
+        "  local const bit [W-1:0] mask = '0;\n",
+        "  C2 next;\n",
+        "  pure virtual function void print();\n",
+        "  virtual task run(int n = 1);\n",
+        "    id++;\n",
+        "  endtask\n",
+        "  extern function new(int v);\n",
+        "  static constraint limits { value dist { [0:W] :/ 9, W+1 := 1 }; }\n",
+        "endclass : Base\n",
+        "interface class Sink #(type D = int);\n",
+        "  pure virtual function void put(D d);\n",
+        "endclass\n",
+        "class Derived extends Base #(4) implements Sink #(int), pkg::Other;\n",
+        "  function void print();\n",
+        "    $display(\"%d\", value);\n",
+        "  endfunction\n",
+        "endclass\n",
+        "module m;\n",
+        "  Derived#(9) d;\n",
+        "  virtual interface bus v;\n",
+        "  virtual Base v;\n",
+        "  virtual bus.slave b;\n",
+        "  initial begin\n",
+        "    d = new(3);\n",
+        "    d = new d;\n",
+        "    d.value = this.x;\n",
+        "    v = d;\n",
+        "    if (v == null) $error(\"none\");\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let classes: Vec<ast::ClassDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == CLASS_DECL)
+        .map(ast::ClassDecl::from_syntax)
+        .collect();
+    assert_eq!(
+        classes.iter().map(|class| class.name()).collect::<Vec<_>>(),
+        [Some("Base"), Some("Sink"), Some("Derived")]
+    );
+    let [base, sink, derived] = classes.as_slice() else {
+        unreachable!()
+    };
+    assert!(base.is_virtual() && !base.is_interface());
+    assert_eq!(base.end_label(), Some("Base"));
+    assert_eq!(base.parameters().unwrap().assignments().count(), 2);
+    assert!(base.extends().next().is_none());
+    let members: Vec<ast::ClassItemKind> = base.items().map(|item| item.kind()).collect();
+    assert_eq!(members.len(), 8);
+    let ast::ClassItemKind::Property(id) = &members[0] else {
+        panic!("the first item is not a property: {members:?}");
+    };
+    assert_eq!(id.names()[0].name(), Some("id"));
+    let ast::ClassItemKind::Method(print) = &members[4] else {
+        panic!("the fifth item is not a method: {members:?}");
+    };
+    assert!(print.is_pure() && print.is_virtual() && print.is_prototype());
+    let ast::ClassItemKind::Method(run) = &members[5] else {
+        panic!("the sixth item is not a method: {members:?}");
+    };
+    assert!(run.is_virtual() && !run.is_prototype());
+    assert!(matches!(run.body(), Some(ast::MethodBody::Task(_))));
+    let ast::ClassItemKind::Method(new) = &members[6] else {
+        panic!("the seventh item is not a method: {members:?}");
+    };
+    assert!(new.is_extern() && new.is_prototype());
+    assert_eq!(new.body().unwrap().name(), Some("new"));
+    let ast::ClassItemKind::Constraint(limits) = &members[7] else {
+        panic!("the eighth item is not a constraint: {members:?}");
+    };
+    assert!(limits.is_static());
+    assert!(sink.is_interface());
+    assert_eq!(
+        derived
+            .extends()
+            .map(|class| class.name().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        ["Base"]
+    );
+    assert_eq!(
+        derived
+            .extends()
+            .flat_map(|class| class.parameters())
+            .map(|values| values.text().to_string())
+            .collect::<Vec<_>>(),
+        ["#(4)"]
+    );
+    assert_eq!(
+        derived
+            .implements()
+            .map(|class| class.path().unwrap().text().to_string())
+            .collect::<Vec<_>>(),
+        ["Sink", "pkg::Other"]
+    );
+    let derived_items: Vec<ast::ClassItem> = derived.items().collect();
+    assert!(matches!(
+        derived_items[0].kind(),
+        ast::ClassItemKind::Method(_)
+    ));
+    // A forward declaration of a class is a forward `typedef` (§8.27).
+    let forwards: Vec<ast::TypedefDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == TYPEDEF_DECL)
+        .map(ast::TypedefDecl::from_syntax)
+        .collect();
+    assert_eq!(forwards.len(), 2);
+    assert!(forwards.iter().all(|typedef| typedef.is_forward()));
+    assert_eq!(
+        forwards
+            .iter()
+            .map(|typedef| typedef.name())
+            .collect::<Vec<_>>(),
+        [Some("C2"), Some("C3")]
+    );
+    // Class types in declarations, and the handles used in statements.
+    let items: Vec<Item> = items(&parsed);
+    let [derived_var, _, base_var, bus_var, _] = items.as_slice() else {
+        panic!("the module's items: {items:?}");
+    };
+    let Item::Var(derived_var) = derived_var else {
+        panic!("not a variable: {items:?}");
+    };
+    let class_type = derived_var.data_type().unwrap().class_type().unwrap();
+    assert!(!class_type.is_virtual());
+    assert_eq!(class_type.name(), Some("Derived"));
+    assert_eq!(class_type.parameters().unwrap().text(), "#(9)");
+    assert_eq!(
+        derived_var.data_type().unwrap().type_name().unwrap().text(),
+        "Derived"
+    );
+    let Item::Var(base_var) = base_var else {
+        panic!("not a variable: {items:?}");
+    };
+    let virtual_class = base_var.data_type().unwrap().class_type().unwrap();
+    assert!(virtual_class.is_virtual() && !virtual_class.is_interface());
+    let Item::Var(bus_var) = bus_var else {
+        panic!("not a variable: {items:?}");
+    };
+    let virtual_bus = bus_var.data_type().unwrap().class_type().unwrap();
+    assert!(virtual_bus.is_virtual() && !virtual_bus.is_interface());
+    assert_eq!(virtual_bus.path().unwrap().text(), "bus");
+    assert_eq!(virtual_bus.modport(), Some("slave"));
+    let Item::Var(virtual_if) = &items[1] else {
+        panic!("not a variable: {items:?}");
+    };
+    let interface_type = virtual_if.data_type().unwrap().class_type().unwrap();
+    assert!(interface_type.is_interface());
+    assert_eq!(interface_type.path().unwrap().text(), "bus");
+    let statements = initial_statements(&parsed);
+    assert_eq!(statements.len(), 5);
+    let StmtKind::Blocking(assign) = statements[0].kind() else {
+        panic!("{:?}", statements[0].kind());
+    };
+    let new = match expr_of_kind(assign.syntax()) {
+        Some(ExprKind::New(new)) => new,
+        _ => panic!("no `new` in {}", assign.syntax().text()),
+    };
+    assert_eq!(new.args().unwrap().exprs().count(), 1);
+    assert!(new.copied().is_none());
+    let StmtKind::Blocking(copy) = statements[1].kind() else {
+        panic!("{:?}", statements[1].kind());
+    };
+    let copy = match expr_of_kind(copy.syntax()) {
+        Some(ExprKind::New(new)) => new,
+        _ => panic!("no `new` in {}", copy.syntax().text()),
+    };
+    assert_eq!(copy.copied().unwrap().text(), "d");
+    let StmtKind::Blocking(this) = statements[2].kind() else {
+        panic!("{:?}", statements[2].kind());
+    };
+    assert!(this.syntax().text().contains("this.x"));
+    let StmtKind::If(condition) = statements[4].kind() else {
+        panic!("{:?}", statements[4].kind());
+    };
+    assert!(condition.syntax().text().contains("v == null"));
+}
+
+/// The first expression of a kind among a node's descendants.
+fn expr_of_kind(node: &SyntaxNode) -> Option<ExprKind> {
+    node.clone()
+        .descendants()
+        .filter_map(ast::expr_kind)
+        .find(|kind| matches!(kind, ExprKind::New(_)))
+}
+
+#[test]
+fn methods_are_declared_outside_their_class_and_prototyped_inside_it() {
+    // §8.24 and §A.2.3 `function_prototype`: the name is scoped, and a
+    // prototype ends at its header.
+    let parsed = ok(concat!(
+        "class C;\n",
+        "  extern function void f(int a, output int b);\n",
+        "  extern local static task t();\n",
+        "  function new;\n",
+        "  endfunction : new\n",
+        "endclass\n",
+        "function void C::f(int a, output int b);\n",
+        "  b = a;\n",
+        "endfunction\n",
+        "task C::t();\n",
+        "  $display(\"t\");\n",
+        "endtask\n",
+    ));
+    let methods: Vec<ast::ClassMethod> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == CLASS_METHOD)
+        .map(ast::ClassMethod::from_syntax)
+        .collect();
+    assert_eq!(methods.len(), 3);
+    assert_eq!(methods[0].body().unwrap().name(), Some("f"));
+    assert!(methods[0].is_prototype());
+    assert_eq!(methods[1].visibility(), Some("local"));
+    assert!(methods[1].is_static());
+    assert!(!methods[2].is_prototype());
+    assert_eq!(methods[2].body().unwrap().name(), Some("new"));
+    let outside: Vec<ast::FunctionDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == FUNCTION_DECL)
+        .map(ast::FunctionDecl::from_syntax)
+        .filter(|function| function.syntax().text().contains("::"))
+        .collect();
+    assert_eq!(outside.len(), 1);
+    assert_eq!(
+        outside[0].syntax().text(),
+        "function void C::f(int a, output int b);\n  b = a;\nendfunction"
+    );
+}
+
+#[test]
+fn assertions_properties_and_sequences() {
+    // §A.6.15, §16.
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  logic clk, a, b, c, d;\n",
+        "  assert #0 (a != 0) else $error(\"deferred\");\n",
+        "  assert final (b != 0);\n",
+        "  cover property (@(posedge clk) a ##1 b);\n",
+        "  restrict property (@(posedge clk) a |-> b);\n",
+        "  property p(x, untyped y);\n",
+        "    int v;\n",
+        "    @(posedge clk) disable iff (c) (a, v = d) |-> ##[1:3] b until_with y;\n",
+        "  endproperty : p\n",
+        "  sequence s;\n",
+        "    @(posedge clk) a [*2:10] ##1 b[->2] ##1 c[=3] throughout d;\n",
+        "  endsequence\n",
+        "  initial begin : checks\n",
+        "    assert (a) $display(\"ok\");\n",
+        "    assume (b) else $error(\"bad\");\n",
+        "    cover (c);\n",
+        "    assert property (p(a, b)) else $error(\"p failed\");\n",
+        "    expect (@(posedge clk) a ##1 b);\n",
+        "    assert property (@(posedge clk) not ((a and b) or c intersect d within a\n",
+        "                       |=> always s_eventually d ##[*] a));\n",
+        "    assert property (@(posedge clk) if (a) b |-> c else d |=> a);\n",
+        "    assert property (@(posedge clk) first_match(b ##1 c, v = d) |-> a);\n",
+        "    assert property (@(posedge clk) a implies b iff c);\n",
+        "  end : checks\n",
+        "endmodule\n",
+    ));
+    let items: Vec<Item> = items(&parsed);
+    // Two deferred immediate assertions, a cover, a restrict, a property
+    // and a sequence.
+    assert_eq!(items[1].kind(), IMMEDIATE_ASSERTION);
+    let deferred = ast::ImmediateAssertion::from_syntax(items[1].syntax().clone());
+    assert!(deferred.is_deferred() && !deferred.is_final());
+    assert_eq!(deferred.kind(), ast::AssertionKind::Assert);
+    assert_eq!(
+        deferred.action().unwrap().fail().unwrap().syntax().text(),
+        "$error(\"deferred\");"
+    );
+    assert!(deferred.action().unwrap().pass().is_none());
+    let final_assertion = ast::ImmediateAssertion::from_syntax(items[2].syntax().clone());
+    assert!(final_assertion.is_final());
+    let cover = ast::ConcurrentAssertion::from_syntax(items[3].syntax().clone());
+    assert!(!cover.is_sequence());
+    assert_eq!(cover.kind(), ast::AssertionKind::Cover);
+    assert!(
+        cover.action().is_none(),
+        "a `cover property` has no action block"
+    );
+    assert!(cover.body().is_some());
+    assert_eq!(
+        cover.spec().unwrap().expression().unwrap().text(),
+        "a ##1 b"
+    );
+    let restrict = ast::ConcurrentAssertion::from_syntax(items[4].syntax().clone());
+    assert_eq!(restrict.kind(), ast::AssertionKind::Restrict);
+    assert_eq!(
+        restrict.spec().unwrap().expression().unwrap().text(),
+        "a |-> b"
+    );
+    let Item::Property(property) = &items[5] else {
+        panic!("{:?}", items[5].kind());
+    };
+    assert_eq!(property.name(), Some("p"));
+    assert_eq!(property.ports().unwrap().exprs().count(), 0);
+    assert_eq!(property.variables().count(), 1);
+    assert_eq!(property.end_label(), Some("p"));
+    let spec = property.spec().unwrap();
+    assert!(spec.has_disable());
+    assert_eq!(spec.disable_condition().unwrap().text(), "c");
+    let implication = match ast::expr_kind(spec.expression().unwrap().node().unwrap().clone()) {
+        Some(ExprKind::Property(property_expr)) => property_expr,
+        _ => panic!("not a property expression"),
+    };
+    assert_eq!(implication.operator(), Some("|"));
+    assert_eq!(implication.operands().len(), 2);
+    let Item::Sequence(sequence) = &items[6] else {
+        panic!("{:?}", items[6].kind());
+    };
+    assert_eq!(sequence.name(), Some("s"));
+    assert_eq!(
+        sequence.spec().unwrap().clock().unwrap().syntax().text(),
+        "@(posedge clk)"
+    );
+    // The repetition of a sequence and the cycle delay.
+    let repeats: Vec<ast::SequenceRepeat> = sequence
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == SEQUENCE_REPEAT)
+        .map(ast::SequenceRepeat::from_syntax)
+        .collect();
+    assert_eq!(
+        repeats
+            .iter()
+            .map(|repeat| repeat.kind())
+            .collect::<Vec<_>>(),
+        [Some("*"), Some("->"), Some("=")]
+    );
+    assert_eq!(repeats[0].range().count(), 2);
+    assert!(!repeats[0].is_open());
+    assert_eq!(repeats[1].count().unwrap().text(), "2");
+    let statements = initial_statements(&parsed);
+    assert_eq!(statements.len(), 9);
+    assert!(matches!(statements[0].kind(), StmtKind::Immediate(_)));
+    let StmtKind::Immediate(expect) = statements[4].kind() else {
+        panic!("{:?}", statements[4].kind());
+    };
+    assert!(expect.syntax().text().starts_with("expect"));
+    assert!(expect.action().unwrap().pass().unwrap().kind() == &StmtKind::Null);
+    let StmtKind::Assertion(matched) = statements[7].kind() else {
+        panic!("{:?}", statements[7].kind());
+    };
+    let first = match ast::expr_kind(
+        matched
+            .spec()
+            .unwrap()
+            .expression()
+            .unwrap()
+            .node()
+            .unwrap()
+            .descendants()
+            .find(|inner| inner.kind() == FIRST_MATCH_EXPR)
+            .unwrap(),
+    ) {
+        Some(ExprKind::FirstMatch(first)) => first,
+        _ => panic!("no first_match"),
+    };
+    assert_eq!(first.sequence().unwrap().text(), "b ##1 c");
+    assert_eq!(first.match_items().count(), 1);
+    let StmtKind::Assertion(alternate) = statements[6].kind() else {
+        panic!("{:?}", statements[6].kind());
+    };
+    // `iff` binds loosest and groups to the right, so its right operand is
+    // `q implies p(a, b)`.
+    // `iff` binds loosest: `a implies b iff c` is `(a implies b) iff c`.
+    let StmtKind::Assertion(qualified) = statements[8].kind() else {
+        panic!("{:?}", statements[8].kind());
+    };
+    let iff = ast::PropertyExpr::from_syntax(
+        qualified
+            .spec()
+            .unwrap()
+            .syntax()
+            .children()
+            .find(|node| node.kind() == PROPERTY_EXPR)
+            .unwrap(),
+    );
+    assert_eq!(iff.operator(), Some("iff"));
+    assert_eq!(iff.operands()[0].text(), "a implies b");
+    assert_eq!(iff.operands()[1].text(), "c");
+    // A prefix operator over an implication, and an `if` in a property.
+    let conditional = alternate
+        .spec()
+        .unwrap()
+        .syntax()
+        .descendant(PROPERTY_IF)
+        .unwrap();
+    let conditional = ast::PropertyIf::from_syntax(conditional);
+    assert_eq!(conditional.condition().unwrap().text(), "a");
+    assert_eq!(conditional.branches().count(), 2);
+    assert!(parsed.syntax().text() == parsed.source());
+}
+
+#[test]
+fn clocking_blocks_and_their_statements() {
+    // §A.1.4 `clocking_declaration`, §14.
+    let parsed = ok(concat!(
+        "module top(input clk, input a, output logic b);\n",
+        "  global clocking gck @(posedge clk); endclocking\n",
+        "  clocking ck @(posedge clk);\n",
+        "    default input #10ns output #5ns;\n",
+        "    input a;\n",
+        "    output #3ns b;\n",
+        "    input posedge #1step output negedge #0 c;\n",
+        "  endclocking : ck\n",
+        "  default clocking ck;\n",
+        "  initial begin\n",
+        "    ck.b <= a;\n",
+        "    ##5 b = 1;\n",
+        "    @cb;\n",
+        "    @cb b = 0;\n",
+        "    ->> ev;\n",
+        "    -> ev;\n",
+        "    clocking ck;\n",
+        "      ##2 b = 1;\n",
+        "    endclocking\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let items: Vec<Item> = items(&parsed);
+    let Item::Clocking(global) = &items[0] else {
+        panic!("{:?}", items[0].kind());
+    };
+    assert!(global.is_global());
+    assert_eq!(global.name(), Some("gck"));
+    let Item::Clocking(ck) = &items[1] else {
+        panic!("{:?}", items[1].kind());
+    };
+    assert!(!ck.is_default() && !ck.is_global());
+    assert_eq!(ck.name(), Some("ck"));
+    assert_eq!(ck.event().unwrap().syntax().text(), "@(posedge clk)");
+    assert_eq!(ck.end_label(), Some("ck"));
+    let clocking_items: Vec<ast::ClockingItem> = ck.items().collect();
+    assert_eq!(clocking_items.len(), 4);
+    assert!(clocking_items[0].is_default());
+    assert_eq!(clocking_items[0].skews().count(), 2);
+    assert_eq!(clocking_items[1].direction(), Some("input"));
+    assert_eq!(clocking_items[1].skews().count(), 0);
+    assert_eq!(
+        clocking_items[1].signals().next().unwrap().name(),
+        Some("a")
+    );
+    assert_eq!(clocking_items[2].direction(), Some("output"));
+    assert_eq!(
+        clocking_items[2]
+            .skews()
+            .next()
+            .unwrap()
+            .delay()
+            .unwrap()
+            .syntax()
+            .text(),
+        "#3ns"
+    );
+    assert!(clocking_items[3].is_input_output());
+    assert_eq!(clocking_items[3].skews().count(), 2);
+    assert_eq!(
+        clocking_items[3]
+            .skews()
+            .map(|skew| skew.edge().unwrap().to_string())
+            .collect::<Vec<_>>(),
+        ["posedge", "negedge"]
+    );
+    let Item::Clocking(default) = &items[2] else {
+        panic!("{:?}", items[2].kind());
+    };
+    assert!(default.is_default());
+    assert!(default.event().is_none());
+    let statements = initial_statements(&parsed);
+    assert_eq!(statements.len(), 7);
+    assert!(matches!(statements[0].kind(), StmtKind::Nonblocking(_)));
+    let StmtKind::Cycle(delay, body) = statements[1].kind() else {
+        panic!("{:?}", statements[1].kind());
+    };
+    assert_eq!(delay.count().unwrap().text(), "5");
+    assert!(body.is_some());
+    assert!(matches!(statements[2].kind(), StmtKind::Event(..)));
+    let StmtKind::Trigger(trigger) = statements[4].kind() else {
+        panic!("{:?}", statements[4].kind());
+    };
+    assert!(trigger.is_nonblocking());
+    let StmtKind::Trigger(trigger) = statements[5].kind() else {
+        panic!("{:?}", statements[5].kind());
+    };
+    assert!(!trigger.is_nonblocking());
+    let StmtKind::ClockingBlock(block) = statements[6].kind() else {
+        panic!("{:?}", statements[6].kind());
+    };
+    assert_eq!(block.name(), Some("ck"));
+    assert_eq!(block.statements().count(), 1);
+}
+
+#[test]
+fn randomization_and_constraints() {
+    // §18.5, §18.7, §18.16 and §18.17.
+    let parsed = ok(concat!(
+        "class C #(int W = 4);\n",
+        "  rand int x, y;\n",
+        "  randc bit [3:0] z[4];\n",
+        "  constraint c {\n",
+        "    soft x inside {[0:W], 9};\n",
+        "    x dist { [1:2] := 5, 3 :/ 1 };\n",
+        "    x > 0 -> { y < x; }\n",
+        "    if (x == 1) y == 2; else if (x == 2) y == 3; else y == 4;\n",
+        "    foreach (z[i]) z[i] != 0;\n",
+        "    unique {x, y};\n",
+        "    disable soft x;\n",
+        "    solve x before y;\n",
+        "  }\n",
+        "  pure constraint pure_c;\n",
+        "  extern constraint ext_c;\n",
+        "  function void go();\n",
+        "    int r;\n",
+        "    r = std::randomize(x) with (x) { x < local::x; };\n",
+        "    r = this.randomize() with { x > 0; };\n",
+        "  endfunction\n",
+        "endclass\n",
+        "constraint C::ext_c { x >= 0; }\n",
+        "module m;\n",
+        "  int v;\n",
+        "  function int F();\n",
+        "    randcase\n",
+        "      0: v = 5;\n",
+        "      1: v = 10;\n",
+        "      default: v = 0;\n",
+        "    endcase\n",
+        "    randsequence(main)\n",
+        "      int pick : first := 1 | second := 0;\n",
+        "      first : { v = 1; };\n",
+        "      second : repeat (2) first;\n",
+        "      void set(int n) : { if (n) v = n; else return; };\n",
+        "    endsequence\n",
+        "    return v;\n",
+        "  endfunction\n",
+        "endmodule\n",
+    ));
+    let constraints: Vec<ast::ConstraintDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == CONSTRAINT_DECL)
+        .map(ast::ConstraintDecl::from_syntax)
+        .collect();
+    assert_eq!(
+        constraints
+            .iter()
+            .map(|constraint| constraint.name())
+            .collect::<Vec<_>>(),
+        [Some("c"), Some("pure_c"), Some("ext_c"), Some("ext_c")]
+    );
+    let [c, pure, external, outside] = constraints.as_slice() else {
+        unreachable!()
+    };
+    assert!(pure.is_pure() && pure.block().is_none());
+    assert!(external.is_extern() && external.block().is_none());
+    assert_eq!(outside.qualified_name().unwrap().text(), "C::ext_c");
+    assert_eq!(outside.name(), Some("ext_c"));
+    assert!(outside.block().is_some());
+    let items: Vec<ast::ConstraintItem> = c.block().unwrap().items().collect();
+    assert_eq!(items.len(), 8);
+    assert!(items[0].is_soft());
+    assert!(items[1].expression().is_some());
+    assert!(items[2].set().is_some());
+    assert!(items[3].conditional().is_some());
+    assert!(items[4].conditional().is_some());
+    assert!(items[6].is_disable_soft());
+    assert_eq!(items[6].variables().next().unwrap().syntax().text(), "x");
+    let solve = items[7].solve_before().unwrap();
+    assert_eq!(solve.solved().len(), 1);
+    assert_eq!(solve.before().len(), 1);
+    let dist: Vec<ast::DistExpr> = items[1]
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == DIST_EXPR)
+        .map(ast::DistExpr::from_syntax)
+        .collect();
+    assert_eq!(dist.len(), 1);
+    let dist_items: Vec<ast::DistItem> = dist[0].items().collect();
+    assert_eq!(dist_items.len(), 2);
+    assert!(dist_items[0].range().is_some());
+    assert_eq!(dist_items[0].weight().unwrap().text(), "5");
+    assert!(!dist_items[0].is_proportional());
+    assert_eq!(dist_items[1].value().unwrap().text(), "3");
+    assert!(dist_items[1].is_proportional());
+    let randcase =
+        ast::RandcaseStmt::from_syntax(parsed.syntax().descendant(RANDCASE_STMT).unwrap());
+    assert_eq!(randcase.items().count(), 2);
+    let sequence =
+        ast::RandsequenceStmt::from_syntax(parsed.syntax().descendant(RANDSEQUENCE_STMT).unwrap());
+    assert_eq!(sequence.root(), Some("main"));
+    let productions: Vec<ast::Production> = sequence.productions().collect();
+    assert_eq!(productions.len(), 4);
+    assert_eq!(
+        productions[0]
+            .data_type()
+            .map(|data_type| data_type.text().to_string()),
+        Some("int".to_string())
+    );
+    // The two alternatives, `first := 1 | second := 0`, and their weights.
+    assert_eq!(
+        productions[0]
+            .item()
+            .unwrap()
+            .expressions()
+            .map(|expression| expression.text().to_string())
+            .collect::<Vec<_>>(),
+        ["first", "1", "second", "0"]
+    );
+    assert_eq!(productions[1].item().unwrap().statements().count(), 1);
+    assert_eq!(productions[3].name(), Some("set"));
+    assert_eq!(productions[3].ports().unwrap().exprs().count(), 0);
+    assert_eq!(productions[3].item().unwrap().statements().count(), 1);
+}
+
+#[test]
+fn covergroups_and_the_direct_programming_interface() {
+    // §19 and §35.
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  logic [7:0] addr;\n",
+        "  logic wr, rd;\n",
+        "  covergroup cg @(posedge clk);\n",
+        "    option.per_instance = 1;\n",
+        "    type_option.comment = \"a\";\n",
+        "    low: coverpoint addr iff (wr) {\n",
+        "      bins low[] = {[0:63]};\n",
+        "      bins one = 64;\n",
+        "      wildcard bins wc = {?1?};\n",
+        "      ignore_bins ig = {200, [201:255]};\n",
+        "      illegal_bins bad = (0 => 255);\n",
+        "      bins others = default;\n",
+        "    }\n",
+        "    cp_rd: coverpoint rd;\n",
+        "    cross low, cp_rd {\n",
+        "      bins hit = binsof(low) intersect {[0:63]} && binsof(cp_rd);\n",
+        "    }\n",
+        "  endgroup : cg\n",
+        "  covergroup sampled with function sample(int x);\n",
+        "    option.auto_bin_max = 4;\n",
+        "  endgroup\n",
+        "  covergroup with_args(int n) @(n);\n",
+        "    x: coverpoint n;\n",
+        "  endgroup\n",
+        "  import \"DPI-C\" function void c_add(input int a, output int b);\n",
+        "  import \"DPI-C\" context function int c_get();\n",
+        "  import \"DPI-C\" pure function void c_pure();\n",
+        "  import \"DPI-C\" c_name = function void c_named();\n",
+        "  export \"DPI-C\" function sv_f;\n",
+        "  export \"DPI-C\" task sv_t;\n",
+        "  function void sv_f();\n",
+        "  endfunction\n",
+        "  task sv_t();\n",
+        "  endtask\n",
+        "endmodule\n",
+    ));
+    let covergroups: Vec<ast::CovergroupDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == COVERGROUP_DECL)
+        .map(ast::CovergroupDecl::from_syntax)
+        .collect();
+    assert_eq!(
+        covergroups
+            .iter()
+            .map(|group| group.name())
+            .collect::<Vec<_>>(),
+        [Some("cg"), Some("sampled"), Some("with_args")]
+    );
+    let [cg, sampled, with_args] = covergroups.as_slice() else {
+        unreachable!()
+    };
+    assert_eq!(cg.end_label(), Some("cg"));
+    assert!(cg.event().is_some());
+    assert!(!cg.samples_with_function());
+    assert_eq!(cg.options().count(), 2);
+    let options: Vec<ast::CoverageOption> = cg.options().collect();
+    assert!(!options[0].is_type_option());
+    assert_eq!(options[0].name(), Some("per_instance"));
+    assert!(options[1].is_type_option());
+    let points: Vec<ast::CoverpointDecl> = cg.coverpoints().collect();
+    assert_eq!(
+        points.iter().map(|point| point.label()).collect::<Vec<_>>(),
+        [Some("low"), Some("cp_rd")]
+    );
+    assert!(points[0].condition().is_some());
+    let bins: Vec<ast::BinsDecl> = points[0].bins().collect();
+    assert_eq!(bins.len(), 6);
+    assert_eq!(
+        bins.iter().map(|bins| bins.keyword()).collect::<Vec<_>>(),
+        [
+            Some("bins"),
+            Some("bins"),
+            Some("bins"),
+            Some("ignore_bins"),
+            Some("illegal_bins"),
+            Some("bins")
+        ]
+    );
+    assert!(bins[0].is_array());
+    assert!(bins[2].is_wildcard());
+    assert!(bins[5].is_default());
+    assert_eq!(bins[1].values().next().unwrap().text(), "64");
+    let crosses: Vec<ast::CrossDecl> = cg.crosses().collect();
+    assert_eq!(crosses[0].identifiers(), ["low", "cp_rd"]);
+    assert_eq!(crosses[0].bins().count(), 1);
+    assert!(sampled.samples_with_function());
+    assert!(sampled.event().is_none());
+    assert_eq!(with_args.ports().unwrap().exprs().count(), 0);
+    let imports: Vec<ast::DpiImportDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == DPI_IMPORT_DECL)
+        .map(ast::DpiImportDecl::from_syntax)
+        .collect();
+    assert_eq!(imports.len(), 4);
+    assert_eq!(imports[0].method().unwrap().name(), Some("c_add"));
+    assert!(!imports[0].is_context() && !imports[0].is_pure());
+    assert!(imports[1].is_context());
+    assert!(imports[2].is_pure());
+    assert_eq!(imports[3].c_name(), Some("c_name"));
+    let exports: Vec<ast::DpiExportDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == DPI_EXPORT_DECL)
+        .map(ast::DpiExportDecl::from_syntax)
+        .collect();
+    assert_eq!(exports.len(), 2);
+    assert!(matches!(
+        exports[0].method(),
+        Some(ast::MethodBody::Function(_))
+    ));
+    assert!(matches!(
+        exports[1].method(),
+        Some(ast::MethodBody::Task(_))
     ));
 }

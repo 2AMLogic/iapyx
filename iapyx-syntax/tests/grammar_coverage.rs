@@ -22,12 +22,13 @@ const COLUMNS: [&str; 6] = [
     "Read by",
     "Tests",
 ];
-const SOURCE_FILES: [&str; 8] = [
+const SOURCE_FILES: [&str; 9] = [
     "src/lib.rs",
     "src/lexer.rs",
     "src/syntax_kind.rs",
     "src/parser/mod.rs",
     "src/parser/sv.rs",
+    "src/parser/verification.rs",
     "src/ast.rs",
     "src/syntax.rs",
     "src/green.rs",

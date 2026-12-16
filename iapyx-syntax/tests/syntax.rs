@@ -752,6 +752,12 @@ endmodule";
             StmtKind::Return(_) => "return",
             StmtKind::Expr(_) => "expression",
             StmtKind::IncDec(_) => "increment",
+            StmtKind::Assertion(_) => "assertion",
+            StmtKind::Immediate(_) => "immediate",
+            StmtKind::Randcase(_) => "randcase",
+            StmtKind::Randsequence(_) => "randsequence",
+            StmtKind::ClockingBlock(_) => "clocking",
+            StmtKind::Cycle(..) => "cycle",
         })
         .collect();
     assert_eq!(

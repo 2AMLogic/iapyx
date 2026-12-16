@@ -134,14 +134,13 @@ impl<'s> Parser<'s> {
                 self.method_decl(false);
                 self.complete(method);
             }
-            KW_constraint => self.constraint_decl(),
+            KW_constraint | KW_static if self.nth(1) == KW_constraint || self.at(KW_constraint) => {
+                self.constraint_decl()
+            }
+            KW_extern if self.nth(1) == KW_constraint => self.constraint_decl(),
             KW_class => self.class_decl(),
             KW_interface if self.nth(1) == KW_class => self.class_decl(),
             KW_virtual if matches!(self.nth(1), KW_class | KW_interface) => self.class_decl(),
-            KW_extern if self.nth(1) == KW_constraint => {
-                self.bump();
-                self.constraint_decl();
-            }
             KW_pure if self.nth(1) == KW_constraint => self.constraint_decl(),
             KW_extern | KW_pure | KW_static | KW_protected | KW_local | KW_virtual | KW_rand
             | KW_randc => {
@@ -200,7 +199,7 @@ impl<'s> Parser<'s> {
     /// constraint name ;` and `extern constraint name ;`.
     pub(super) fn constraint_decl(&mut self) {
         let mark = self.start(CONSTRAINT_DECL);
-        while self.at(KW_static) || self.at(KW_pure) {
+        while self.at(KW_static) || self.at(KW_pure) || self.at(KW_extern) {
             self.bump();
         }
         self.expect(KW_constraint);
@@ -750,7 +749,19 @@ impl<'s> Parser<'s> {
         }
         self.expect(SEMI);
         self.assertion_variables();
+        // What a sequence opens with, a clocking event and a `disable
+        // iff`, is read like a property's specification.
+        let spec = self.start(PROPERTY_SPEC);
+        self.assertion_clock();
+        if self.at(KW_disable) && self.nth(1) == KW_iff {
+            self.bump();
+            self.bump();
+            self.expect(LPAREN);
+            self.expr();
+            self.expect(RPAREN);
+        }
         self.sequence_expr();
+        self.complete(spec);
         self.eat(SEMI);
         self.expect(KW_endsequence);
         self.end_label();
@@ -942,23 +953,25 @@ impl<'s> Parser<'s> {
         if self.at_property_implication() {
             self.open_before(start, PROPERTY_EXPR);
             self.bump();
-            if matches!(self.kind(), ARROW | GT) {
+            if matches!(self.kind(), ARROW | EQ_GT | GT) {
                 self.bump();
             } else {
                 self.bump();
                 self.bump();
             }
-            self.property_antecedent();
+            // The consequent is a property, which a prefix operator may
+            // open: `a |=> always b`.
+            self.property_iff();
             self.events.push(Event::Finish);
         }
         self.leave();
     }
 
     /// Whether `|->`, `|=>`, `#-#` or `#=#` stands here. The lexer reads
-    /// `|=>` as `|=` then `>`, and each form as the tokens it is made of.
+    /// `|=>` as `|` then `=>`, and each form as the tokens it is made of.
     fn at_property_implication(&self) -> bool {
         match (self.kind(), self.nth(1)) {
-            (PIPE, ARROW) | (PIPE_EQ, GT) => true,
+            (PIPE, ARROW) | (PIPE, EQ_GT) | (PIPE_EQ, GT) => true,
             (HASH, DASH) | (HASH, EQ) => self.nth(2) == HASH,
             _ => false,
         }
@@ -988,8 +1001,16 @@ impl<'s> Parser<'s> {
         self.flush_trivia();
         let start = self.events.len();
         self.open_before(start, PROPERTY_EXPR);
+        // Only the abort forms take a condition in parentheses after the
+        // keyword; `not ( ... )` opens its operand's own parentheses.
+        let abort = self.at_any(&[
+            KW_accept_on,
+            KW_reject_on,
+            KW_sync_accept_on,
+            KW_sync_reject_on,
+        ]);
         self.bump();
-        if self.at_paren_expr() {
+        if abort && self.at_paren_expr() {
             self.paren_expr_node();
         } else if self.at(LBRACKET) {
             self.select();
@@ -1077,7 +1098,9 @@ impl<'s> Parser<'s> {
             return;
         }
         if self.at(KW_if) {
-            self.property_conditional(true);
+            // The branches are properties, of which a sequence is a leaf
+            // (§A.2.10), so `b |-> c` may be one.
+            self.property_conditional(false);
             return;
         }
         if self.kind().is_case_keyword() {
@@ -1088,13 +1111,13 @@ impl<'s> Parser<'s> {
             self.error("expression nested too deeply");
             return;
         }
-        self.flush_trivia();
-        let start = self.events.len();
         self.boolean_expr();
+        // The repetition follows its operand as a node of its own, as a
+        // cycle delay does.
         if self.at_sequence_repeat() {
-            self.open_before(start, SEQUENCE_REPEAT);
+            let mark = self.start(SEQUENCE_REPEAT);
             self.sequence_repeat();
-            self.events.push(Event::Finish);
+            self.complete(mark);
         }
         self.leave();
     }
@@ -1126,7 +1149,8 @@ impl<'s> Parser<'s> {
         self.bump();
         self.bump();
         if self.eat(LBRACKET) {
-            if !self.at(RBRACKET) {
+            // `## [*]` has no bound; a range may end at `$`.
+            if !self.eat(STAR) && !self.at(RBRACKET) {
                 self.expr();
                 if self.eat(COLON) && !self.eat(DOLLAR) {
                     self.expr();
@@ -1145,17 +1169,11 @@ impl<'s> Parser<'s> {
         self.bump();
         self.expect(LPAREN);
         self.sequence_expr();
-        if self.at_paren_expr() {
-            self.bump();
-            while !self.at_any(&[RPAREN, EOF]) {
-                self.lvalue();
-                self.expect(EQ);
-                self.expr();
-                if !self.eat(COMMA) {
-                    break;
-                }
-            }
-            self.expect(RPAREN);
+        // The match items follow a comma: `first_match (a ##1 b, x = y)`.
+        while self.eat(COMMA) {
+            self.lvalue();
+            self.expect(EQ);
+            self.expr();
         }
         self.expect(RPAREN);
         self.complete(mark);
@@ -1431,8 +1449,19 @@ impl<'s> Parser<'s> {
         }
         if self.at(HASH) {
             self.delay_control();
+            // `#1step`: the time check unit of an input skew (§14.4),
+            // which the lexer reads as the number `1` and an identifier.
+            self.eat_step();
         }
         self.complete(mark);
+    }
+
+    /// The `step` of `#1step`, the unit of a clocking skew's input delay
+    /// (§14.4), which follows the number `1` as an identifier.
+    fn eat_step(&mut self) {
+        if self.at_word("step") {
+            self.bump();
+        }
     }
 
     /// The statement `clocking cb ; { statement } endclocking` (§14.13),
@@ -1469,6 +1498,7 @@ impl<'s> Parser<'s> {
         if self.at_paren_expr() {
             // The ports of a covergroup that is instantiated with
             // arguments, its event possibly among them (§19.4).
+            let list = self.start(ARG_LIST);
             self.bump();
             if self.at(AT) {
                 self.event_control();
@@ -1476,23 +1506,25 @@ impl<'s> Parser<'s> {
             if self.at(KW_with) {
                 self.covergroup_sample();
             }
-            if !self.at(RPAREN) {
-                self.tf_header_ports();
+            while !self.at_any(&[RPAREN, EOF]) {
+                let before = self.pos;
+                self.reset_suppress();
+                self.sv_tf_port(true);
+                if !self.eat(COMMA) || self.pos == before {
+                    break;
+                }
             }
             self.expect(RPAREN);
+            self.complete(list);
         }
         if self.at(AT) {
             self.event_control();
         } else if self.at(KW_with) {
             self.covergroup_sample();
         }
-        if self.at(SEMI) {
-            self.bump();
-            self.complete(mark);
-            return;
-        }
-        self.expect(LBRACE);
-        while !self.at_any(&[RBRACE, EOF]) {
+        // The items stand between the `;` and the `endgroup`, in no block.
+        self.expect(SEMI);
+        while !self.at_any(&[KW_endgroup, EOF]) {
             let before = self.pos;
             self.reset_suppress();
             self.covergroup_item();
@@ -1500,7 +1532,6 @@ impl<'s> Parser<'s> {
                 break;
             }
         }
-        self.expect(RBRACE);
         self.expect(KW_endgroup);
         self.end_label();
         self.complete(mark);
@@ -1525,6 +1556,8 @@ impl<'s> Parser<'s> {
         match self.kind() {
             _ if self.at_word("option") || self.at_word("type_option") => self.coverage_option(),
             KW_coverpoint => self.coverpoint_decl(),
+            IDENT | ESCAPED_IDENT if self.nth(1) == COLON => self.coverpoint_decl(),
+            KW_bins | KW_wildcard | KW_ignore_bins | KW_illegal_bins => self.bins_decl(),
             KW_cross => self.cross_decl(),
             SEMI => self.bump(),
             _ => {
@@ -1570,26 +1603,19 @@ impl<'s> Parser<'s> {
     /// declaration directly.
     fn coverpoint_decl(&mut self) {
         let mark = self.start(COVERPOINT_DECL);
-        self.bump();
         if self.at_any(&[IDENT, ESCAPED_IDENT]) && self.nth(1) == COLON {
+            // `label : coverpoint`: the coverpoint's name before it.
             self.name();
             self.bump();
         }
+        self.bump(); // coverpoint
         self.expr();
         if self.eat(KW_iff) {
             self.paren_expr();
         }
-        if self.at(LBRACE) {
-            self.bump();
-            while !self.at_any(&[RBRACE, EOF]) {
-                let before = self.pos;
-                self.reset_suppress();
-                self.covergroup_item();
-                if self.pos == before {
-                    break;
-                }
-            }
-            self.expect(RBRACE);
+        let braced = self.at(LBRACE);
+        if braced {
+            self.bins_block();
         } else if self.at(KW_bins)
             || self.at(KW_wildcard)
             || self.at(KW_ignore_bins)
@@ -1597,7 +1623,13 @@ impl<'s> Parser<'s> {
         {
             self.bins_decl();
         }
-        self.expect(SEMI);
+        // The `;` ends a coverpoint with no braces, or one declaration of
+        // bins; after a block of bins the references take either.
+        if braced {
+            self.eat(SEMI);
+        } else {
+            self.expect(SEMI);
+        }
         self.complete(mark);
     }
 
@@ -1616,19 +1648,27 @@ impl<'s> Parser<'s> {
             self.paren_expr();
         }
         if self.at(LBRACE) {
-            self.bump();
-            while !self.at_any(&[RBRACE, EOF]) {
-                let before = self.pos;
-                self.reset_suppress();
-                self.covergroup_item();
-                if self.pos == before {
-                    break;
-                }
-            }
-            self.expect(RBRACE);
+            self.bins_block();
+            self.eat(SEMI);
+        } else {
+            self.expect(SEMI);
         }
-        self.expect(SEMI);
         self.complete(mark);
+    }
+
+    /// The `{ ... }` of a coverpoint or a cross, holding its bins and
+    /// coverage options.
+    fn bins_block(&mut self) {
+        self.expect(LBRACE);
+        while !self.at_any(&[RBRACE, EOF]) {
+            let before = self.pos;
+            self.reset_suppress();
+            self.covergroup_item();
+            if self.pos == before {
+                break;
+            }
+        }
+        self.expect(RBRACE);
     }
 
     /// A `bins_selection_or_option_declaration` (§A.1.5, §19.5.1):
@@ -1653,14 +1693,10 @@ impl<'s> Parser<'s> {
             self.eat(KW_sequence);
         } else if self.at(LBRACE) {
             // `{ [1:3], 5 }`: a list of ranges and values.
-            self.bump();
-            while !self.at_any(&[RBRACE, EOF]) {
-                self.transition_set();
-                if !self.eat(COMMA) {
-                    break;
-                }
-            }
-            self.expect(RBRACE);
+            self.range_list();
+        } else if self.at_transition() {
+            // `(0 => 255)`: a transition, in parentheses.
+            self.transition_set();
         } else {
             self.select_expression();
         }
@@ -1668,14 +1704,66 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// One `trans_set` of a transition list (§19.5.1): `a`, `[a:b]`, or
-    /// values joined by `=>`, each with its repetition.
+    /// The `{ [1:3], 5 }` a bins selection lists: ranges and values, each
+    /// possibly a transition.
+    fn range_list(&mut self) {
+        let mark = self.start(LIST);
+        self.bump();
+        while !self.at_any(&[RBRACE, EOF]) {
+            self.transition_set();
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+        self.expect(RBRACE);
+        self.complete(mark);
+    }
+
+    /// Whether a parenthesised transition follows `=`: a `=>` stands
+    /// inside the parentheses before they close.
+    fn at_transition(&self) -> bool {
+        if !self.at(LPAREN) {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut n = 0usize;
+        loop {
+            match self.nth(n) {
+                EOF => return false,
+                LPAREN | LBRACKET | LBRACE => depth += 1,
+                RPAREN | RBRACKET | RBRACE => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                EQ_GT if depth == 1 => return true,
+                SEMI if depth == 0 => return false,
+                _ => {}
+            }
+            n += 1;
+        }
+    }
+
+    /// One `trans_set` of a transition list (§19.5.1): `a`, `[a:b]`, a
+    /// wildcard value `?1?`, or values joined by `=>`, each with its
+    /// repetition.
     fn transition_set(&mut self) {
         loop {
             if self.at(LBRACKET) && self.nth(1) != RBRACKET {
                 self.case_inside_expr();
-            } else if self.at_paren_expr() {
-                self.paren_expr_node();
+            } else if self.at(QUESTION) || (self.at(INT_NUMBER) && self.nth(1) == QUESTION) {
+                // A wildcard value: `?`, digits and bases up to the next
+                // separator.
+                let mark = self.start(NUMBER);
+                while self.at_any(&[QUESTION, INT_NUMBER, BASE, BASED_DIGITS]) {
+                    self.bump();
+                }
+                self.complete(mark);
+            } else if self.at_paren_expr() && self.at_transition() {
+                self.bump();
+                self.transition_set();
+                self.expect(RPAREN);
                 self.opt_transition_repeat();
             } else {
                 self.expr();
@@ -1699,38 +1787,46 @@ impl<'s> Parser<'s> {
     /// condition and its `&&`, `||` and `!`, optionally qualified by
     /// `with ( { option } )`.
     fn select_expression(&mut self) {
-        self.expr();
-        if self.at(KW_with) && self.nth(1) == LPAREN {
-            self.bump();
-            self.bump();
-            if self.at(LBRACE) {
+        let mark = self.start(EXPR);
+        loop {
+            // `binsof ( x )` and the conditions joined to it by `&&` and
+            // `||`, which the expression reads.
+            self.cond_expr();
+            if self.at(KW_with) && self.nth(1) == LPAREN {
                 self.bump();
-                while self.at_word("option") || self.at_word("type_option") {
-                    self.coverage_option();
-                }
-                self.expect(RBRACE);
-            } else {
-                self.expr();
-            }
-            self.expect(RPAREN);
-            // `cross_id with ( ... ) select_expression`: the condition
-            // the option qualifies follows it.
-            if self.at(KW_intersect) {
                 self.bump();
                 if self.at(LBRACE) {
-                    self.bump();
-                    while !self.at_any(&[RBRACE, EOF]) {
-                        self.transition_set();
-                        if !self.eat(COMMA) {
-                            break;
-                        }
-                    }
-                    self.expect(RBRACE);
+                    self.bins_options();
                 } else {
-                    self.select_expression();
+                    self.expr();
+                }
+                self.expect(RPAREN);
+            }
+            // `intersect { ... }`: the values the condition selects.
+            if self.eat(KW_intersect) {
+                if self.at(LBRACE) {
+                    self.range_list();
+                } else {
+                    self.cond_expr();
                 }
             }
+            // A condition may follow: `binsof(a) intersect { ... } && binsof(b)`.
+            if self.at_any(&[AND2, OR2]) {
+                self.bump();
+                continue;
+            }
+            break;
         }
+        self.complete(mark);
+    }
+
+    /// The `{ option ... }` a `with` clause of a cross bin holds.
+    fn bins_options(&mut self) {
+        self.bump();
+        while self.at_word("option") || self.at_word("type_option") {
+            self.coverage_option();
+        }
+        self.expect(RBRACE);
     }
 
     // ---- the direct programming interface ----------------------------------------

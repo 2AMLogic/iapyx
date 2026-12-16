@@ -1428,7 +1428,9 @@ impl<'s> Parser<'s> {
         };
         let mark = self.start(kind);
         self.bump();
-        if self.at(HASH) || self.at(AT) {
+        // `## n` is the cycle delay of the statement that follows, not a
+        // delay control of the process (IEEE 1800 §14.13).
+        if self.at(AT) || (self.at(HASH) && !(self.is_sv() && self.nth(1) == HASH)) {
             self.delay_or_event_control();
         }
         self.statement();

@@ -154,7 +154,9 @@ impl<'s> Parser<'s> {
     pub(super) fn sv_at_class_decl(&self) -> bool {
         self.at(KW_class)
             || (self.at(KW_interface) && self.nth(1) == KW_class)
-            || (self.at(KW_virtual) && matches!(self.nth(1), KW_class | KW_interface))
+            || (self.at(KW_virtual)
+                && (self.nth(1) == KW_class
+                    || (self.nth(1) == KW_interface && self.nth(2) == KW_class)))
     }
 
     /// Reports a description of the verification half of IEEE 1800 that is
@@ -458,8 +460,12 @@ impl<'s> Parser<'s> {
             self.eat(KW_interface);
         }
         self.scoped_name();
-        if self.at_any(&[IDENT, ESCAPED_IDENT]) {
-            // The modport of a virtual interface: `virtual bus.slave`.
+        // The modport of a virtual interface: `virtual bus.slave`, or a
+        // second name with the declared name still to come.
+        if self.eat(DOT)
+            || (self.at_any(&[IDENT, ESCAPED_IDENT])
+                && matches!(self.nth(1), IDENT | ESCAPED_IDENT))
+        {
             self.name();
         }
         if self.at(HASH) && self.nth(1) == LPAREN {
@@ -1159,7 +1165,7 @@ impl<'s> Parser<'s> {
                     self.sv_data_declaration(VAR_DECL)
                 }
                 KW_type if self.nth(1) == LPAREN => self.sv_data_declaration(VAR_DECL),
-                KW_virtual if self.nth(1) == KW_interface => self.sv_data_declaration(VAR_DECL),
+                KW_virtual => self.sv_data_declaration(VAR_DECL),
                 kind if kind.is_data_type_keyword() => self.var_decl(),
                 IDENT | ESCAPED_IDENT if self.sv_at_declaration() => self.sv_typed_decl(),
                 _ => {
@@ -1217,11 +1223,10 @@ impl<'s> Parser<'s> {
             KW_sequence => self.sequence_decl(),
             KW_covergroup => self.covergroup_decl(),
             KW_constraint => self.constraint_decl(),
-            KW_extern | KW_pure if self.nth(1) == KW_constraint => {
-                self.bump();
-                self.constraint_decl();
-            }
-            KW_virtual if self.nth(1) == KW_interface => self.sv_data_declaration(VAR_DECL),
+            KW_extern | KW_pure if self.nth(1) == KW_constraint => self.constraint_decl(),
+            // A `virtual` class type or a `virtual interface` as the type
+            // of a declaration (§8.21, §25.9).
+            KW_virtual => self.sv_data_declaration(VAR_DECL),
             // A concurrent assertion is an item of a body (§A.4.1), and a
             // deferred immediate assertion stands there as the references
             // read it.
@@ -1368,11 +1373,9 @@ impl<'s> Parser<'s> {
             KW_clocking => self.clocking_block_stmt(),
             HASH if self.nth(1) == HASH => {
                 // `## n statement`: the clock cycle delay of a clocking
-                // block (§A.6.1, §14.13).
-                let mark = self.start(CYCLE_DELAY);
+                // block (§A.6.1, §14.13), laid out like `#delay statement`.
                 self.cycle_delay();
                 self.statement_or_null();
-                self.complete(mark);
             }
             KW_assert | KW_assume | KW_cover | KW_restrict => self.assertion(self.kind()),
             KW_expect => self.expect_stmt(),
