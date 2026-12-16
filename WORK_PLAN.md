@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T04:34:46Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T06:19:52Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -46,14 +46,16 @@ Issues currently being built (`loom:building`).
 - **#11**: [Epic #7] Pass-rate report published on every merge
 - **#16**: [Epic #12] SystemVerilog grammar: classes, assertions, constraints, coverage and the testbench constructs
 - **#18**: [Epic #17] Architecture note: the kernel
+- **#53**: Admit Apache-2.0 WITH LLVM-exception, or rule it out, for the Cranelift JIT dependency
 - **#71**: [Epic #2] Release workflow and changelog for the first functional crate version
-- **#154**: A stuck UDP table entry recovers past `endtable` and `endprimitive` is reported as a table symbol
+- **#160**: A token no statement reads is skipped without a diagnostic after a good statement of a block
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-_None._
+- **#155**: feat(syntax): read the verification half of IEEE 1800
+- **#163**: fix(syntax): report a stray token skipped after a good statement
 
 ## Approved (Awaiting Merge)
 
@@ -66,7 +68,8 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 Issues carrying `loom:curated`.
 
-- **#154**: A stuck UDP table entry recovers past `endtable` and `endprimitive` is reported as a table symbol *(curated)*
+- **#53**: Admit Apache-2.0 WITH LLVM-exception, or rule it out, for the Cranelift JIT dependency *(curated)*
+- **#160**: A token no statement reads is skipped without a diagnostic after a good statement of a block *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -89,11 +92,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 5 |
-| Held, no other bucket | 1 |
-| PRs awaiting review | 0 |
+| In Progress (`loom:building`) | 6 |
+| Held, no other bucket | 0 |
+| PRs awaiting review | 2 |
 | Approved PRs awaiting merge | 2 |
-| Curated | 1 |
+| Curated | 2 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
