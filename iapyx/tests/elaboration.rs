@@ -5,7 +5,7 @@
 //! with `-g2012` and `-g2005`, Verilator 5.054 with `--binary --timing`);
 //! `tests/elaboration_differential.rs` runs the references themselves.
 
-use iapyx::elab::{elaborate, Origin, ScopeKind, SourceFile, Value};
+use iapyx::elab::{elaborate, DefinitionKind, Origin, ScopeKind, SourceFile, Value};
 use iapyx_syntax::{parse_systemverilog, Language};
 
 fn design(source: &str) -> iapyx::elab::Design {
@@ -826,6 +826,93 @@ fn bind_clocking_and_config_report_where_they_stand() {
         assert!(rendered.contains(expected), "{expected}\n{rendered}");
     }
     assert_eq!(rendered.lines().count(), 3, "{rendered}");
+}
+
+#[test]
+fn an_attribute_instance_does_not_rename_the_declaration_it_precedes() {
+    let module = concat!(
+        "(* keep *) (* full_case *) module leaf(input a, output y);\n",
+        "  assign y = ~a;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  wire a, y;\n",
+        "  leaf u(a, y);\n",
+        "endmodule\n",
+    );
+    let primitive = concat!(
+        "(* keep *) primitive leaf(output y, input a);\n",
+        "  table\n",
+        "    0 : 0 ;\n",
+        "    1 : 1 ;\n",
+        "  endtable\n",
+        "endprimitive\n",
+        "module top;\n",
+        "  wire a, y;\n",
+        "  leaf u(y, a);\n",
+        "endmodule\n",
+    );
+    let interface = concat!(
+        "(* keep *) interface leaf(input logic a);\n",
+        "  logic y;\n",
+        "  assign y = ~a;\n",
+        "endinterface\n",
+        "module top;\n",
+        "  logic a;\n",
+        "  leaf u(a);\n",
+        "endmodule\n",
+    );
+    let program = concat!(
+        "(* keep *) program leaf(input a);\n",
+        "  initial $display(\"%m\");\n",
+        "endprogram\n",
+        "module top;\n",
+        "  wire a;\n",
+        "  leaf u(a);\n",
+        "endmodule\n",
+    );
+    let both = [Language::Verilog2005, Language::SystemVerilog];
+    for (source, kind, languages) in [
+        (module, DefinitionKind::Module, &both[..]),
+        (primitive, DefinitionKind::Primitive, &both[..]),
+        (interface, DefinitionKind::Interface, &both[1..]),
+        (program, DefinitionKind::Program, &both[1..]),
+    ] {
+        for &language in languages {
+            let files = vec![SourceFile::new("top.v", language.parse(source))];
+            let design = elaborate(files, Some("top"));
+            assert!(
+                design.diagnostics.is_empty(),
+                "{kind:?} in {language:?}:\n{}",
+                design.render_diagnostics()
+            );
+            let top = design.find("top").expect("a scope `top`");
+            let u = design.find("top.u").expect("a scope `top.u`");
+            assert_eq!(design.scopes[u].parent, Some(top));
+            let ScopeKind::Instance { definition } = &design.scopes[u].kind else {
+                panic!("`top.u` is {:?}", design.scopes[u].kind);
+            };
+            assert_eq!(design.definitions[*definition].kind, kind);
+            assert_eq!(design.definitions[*definition].name, "leaf");
+        }
+    }
+}
+
+#[test]
+fn an_attributed_configuration_still_reports_where_it_stands() {
+    let source = "(* keep *) config cfg;\n  design work.top;\nendconfig\n";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let files = vec![SourceFile::new("top.v", language.parse(source))];
+        let design = elaborate(files, None);
+        assert!(
+            design.scopes.is_empty() && design.definitions.is_empty(),
+            "{language:?}"
+        );
+        assert_eq!(
+            design.render_diagnostics(),
+            "top.v:1:1: error: not supported yet: a configuration and its library mapping\n",
+            "{language:?}"
+        );
+    }
 }
 
 #[test]

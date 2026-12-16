@@ -1077,7 +1077,10 @@ impl ModuleDecl {
 
     /// The module's name.
     pub fn name(&self) -> Option<&str> {
-        self.0.descendant_text(NAME)
+        self.0
+            .child_node(MODULE_HEADER)
+            .and_then(|header| header.child_node(NAME))
+            .map(|name| self.0.text_at(name.text_range()))
     }
 
     /// The keyword that opens the declaration: `module` or `macromodule`.
@@ -2739,7 +2742,10 @@ impl InterfaceDecl {
 
     /// The interface's name.
     pub fn name(&self) -> Option<&str> {
-        self.0.descendant_text(NAME)
+        self.0
+            .child_node(MODULE_HEADER)
+            .and_then(|header| header.child_node(NAME))
+            .map(|name| self.0.text_at(name.text_range()))
     }
 
     /// The items of the body.
@@ -3636,7 +3642,10 @@ impl ProgramDecl {
 
     /// The program's name.
     pub fn name(&self) -> Option<&str> {
-        self.0.descendant_text(NAME)
+        self.0
+            .child_node(MODULE_HEADER)
+            .and_then(|header| header.child_node(NAME))
+            .map(|name| self.0.text_at(name.text_range()))
     }
 
     /// The items of the body.

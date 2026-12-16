@@ -2297,6 +2297,19 @@ fn a_configuration_use_clause_takes_a_library_and_the_config_suffix() {
 }
 
 #[test]
+fn an_attribute_instance_does_not_rename_the_configuration_it_precedes() {
+    let source = "(* keep *) (* full_case *) config cfg;\n  design top;\nendconfig";
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let parsed = language.parse(source);
+        assert!(parsed.is_ok(), "{language:?}:\n{}", parsed.render("test.v"));
+        let config =
+            ast::ConfigDecl::cast(parsed.syntax().child_node(CONFIG_DECL).unwrap()).unwrap();
+        assert_eq!(config.name(), Some("cfg"), "{language:?}");
+        assert_eq!(config.clauses().count(), 1, "{language:?}");
+    }
+}
+
+#[test]
 fn an_unterminated_attribute_instance_does_not_panic() {
     for source in [
         "module m;\n  wire w;\nendmodule\n(* keep\n",
