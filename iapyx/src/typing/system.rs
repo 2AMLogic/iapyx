@@ -10,6 +10,7 @@
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
+use iapyx_syntax::SyntaxKind;
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::constructs::flag;
@@ -111,11 +112,12 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let name = callee.trim_start_matches('$').to_ascii_lowercase();
+        if name == "countbits" {
+            // A constant function (IEEE 1800-2017 §20.9), not read yet.
+            return self.unsupported(range, "`$countbits`");
+        }
         if !FUNCTIONS.contains(&name.as_str()) {
-            return self.error(
-                range,
-                format!("`${name}` is not a constant system function"),
-            );
+            return self.non_constant_function(&name, args, range, want);
         }
         let result = self.dispatch(&name, args, range, want);
         if want {
@@ -126,6 +128,44 @@ impl Evaluator<'_> {
                 ..result
             }
         }
+    }
+
+    /// A system function outside the constant ones (IEEE 1800-2017 §20.15,
+    /// §21): its type is known and it has no constant value. Where a
+    /// constant is required (`want`) that is an error of the language; where
+    /// only the type is wanted, as in a variable or net initializer, it is
+    /// not. The arguments are still read, so a name they use is checked.
+    fn non_constant_function(
+        &mut self,
+        name: &str,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
+        if want {
+            return self.error(
+                range,
+                format!("`${name}` is not a constant system function"),
+            );
+        }
+        let ty = match name {
+            "time" => DataType::time(),
+            "realtime" => DataType::realtime(),
+            "stime" | "urandom" | "urandom_range" => DataType::vector(32, Sign::Unsigned),
+            "random" | "fopen" | "feof" | "fgetc" | "ferror" | "fscanf" | "sscanf"
+            | "test$plusargs" | "value$plusargs" | "dist_uniform" | "dist_normal"
+            | "dist_exponential" | "dist_poisson" | "dist_chi_square" | "dist_t"
+            | "dist_erlang" => DataType::int(),
+            _ => {
+                return self.unsupported(range, format!("the system function `${name}`"));
+            }
+        };
+        for arg in args {
+            if self.type_or_expression(arg).ty == DataType::Error {
+                return Evaluated::error();
+            }
+        }
+        Evaluated::new(ty, None)
     }
 
     fn dispatch(
@@ -215,11 +255,26 @@ impl Evaluator<'_> {
     }
 
     /// `$bits(x)`: the number of bits of an expression or of a type.
+    /// An argument that is a type or an expression, as `$bits` and the array
+    /// query functions take (IEEE 1800-2017 §20.6.2, §20.7): a built-in type
+    /// keyword is a `DATA_TYPE` node, read as the type it writes; anything
+    /// else is read as an expression, self-determined and without a value.
+    fn type_or_expression(&mut self, arg: &ast::Arg) -> Evaluated {
+        let written = arg
+            .syntax()
+            .children()
+            .find(|child| child.kind() == SyntaxKind::DATA_TYPE);
+        match written {
+            Some(node) => Evaluated::new(self.data_type(&node), None),
+            None => self.argument(arg, SELF, false),
+        }
+    }
+
     fn bits_function(&mut self, args: &[ast::Arg], range: TextRange) -> Evaluated {
         let [arg] = args else {
             return self.error(range, "`$bits` takes one argument");
         };
-        let evaluated = self.argument(arg, SELF, false);
+        let evaluated = self.type_or_expression(arg);
         match bits_of(&evaluated.ty) {
             Some(width) => int(width as i128),
             None if evaluated.ty == DataType::Error => Evaluated::error(),
@@ -298,7 +353,7 @@ impl Evaluator<'_> {
         let [arg, rest @ ..] = args else {
             return self.error(range, format!("`${name}` takes one or two arguments"));
         };
-        let evaluated = self.argument(arg, SELF, false);
+        let evaluated = self.type_or_expression(arg);
         if evaluated.ty == DataType::Error {
             return Evaluated::error();
         }

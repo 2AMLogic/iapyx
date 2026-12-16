@@ -77,8 +77,9 @@ reported as unsupported where it is written.
 | 1800-2017 | §11.4.7 | The logical implication `->` and the equivalence `<->` | done | | `logical` | `tests/typing_sv.rs::implication_and_equivalence` |
 | 1800-2017 | §11.4.13 | `inside`, with ranges | done | | `inside` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1800-2017 | §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type; `$countones`, `$onehot`, `$onehot0`, `$isunknown` | done | | `bits_function`, `bit_query` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions` |
+| 1800-2017 | §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type; `$countones`, `$onehot`, `$onehot0`, `$isunknown` | done | | `bits_function`, `bit_query` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword` |
 | 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return` | partial | `foreach` | `call_function`, `frame` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits` |
+| 1800-2017 | §20.9 | `$countbits` | not started | `$countbits` | | |
 | 1800-2017 | §6.23 | `type ( expression )` as a data type | not started | `type ( expression )` | | |
 | 1800-2017 | §8, §25 | Classes, virtual classes and interfaces as types | not started | `class`, `virtual` interface | | |
 | 1800-2017 | §18 | Randomize and its constraints | not started | `randomize` | | |
@@ -86,7 +87,7 @@ reported as unsupported where it is written.
 
 ## Totals
 
-50 rows: 38 done, 7 partial, 5 not started.
+51 rows: 38 done, 7 partial, 6 not started.
 
 ## Reference disagreements
 
@@ -146,6 +147,22 @@ For `real r;`, Icarus Verilog 13.0 reports 1 for `$bits(r)` and
 Verilator 5.054 reports 64. IEEE 1800-2017 §20.6.2 restricts the argument to the
 bit-stream types defined in §6.24.3. That list excludes real types, so
 iapyx diagnoses the call. `$realtobits(r)` gives its 64-bit encoding.
+
+### A part-select past the declared range
+
+For `localparam logic [7:0] V = 8'b10100101;`, `V[9:6]` is `xx10` in
+this crate and in Icarus Verilog 13.0, and `0010` in Verilator 5.054, which
+also warns `SELRANGE`. IEEE 1800-2017 §11.5.1 makes the bits outside the
+declared range `x`, so the crate follows the standard and Icarus Verilog.
+
+### The array queries of an integer atom type
+
+`$size(int)` and `$dimensions(int)`: this crate reads a type with no declared
+dimension as one element, as it reads `$size(s)` for `int s;` (IEEE 1800-2017
+§7.6), and gives 1 and 0. Verilator 5.050 gave `$size(int) == 32` and
+`$size(s) == 32` on a local probe, taking the atom type as one packed
+dimension `[N-1:0]`; Icarus Verilog 13.0 refuses a type name in an array
+query. The row stays as written and this difference is carried, not decided.
 
 ### The scale of time a scope declares
 

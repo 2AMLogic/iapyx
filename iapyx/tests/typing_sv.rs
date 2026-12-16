@@ -1568,3 +1568,64 @@ fn bits_requires_a_bit_stream_type() {
         .iter()
         .any(|msg| msg.contains("bit-stream") && msg.contains("real")));
 }
+
+/// A system function that is not a constant one still has a type, so a
+/// variable or net initializer that calls it type-checks (IEEE 1800-2017
+/// §20.15, §20.3); only a constant context reports it.
+#[test]
+fn non_constant_system_functions_have_types() {
+    let scope = scope_of_sv("logic [7:0] v;");
+    for (call, ty) in [
+        ("$random", DataType::int()),
+        ("$urandom", DataType::vector(32, Sign::Unsigned)),
+        ("$time", DataType::time()),
+        ("$realtime", DataType::realtime()),
+        ("$fopen(\"x\")", DataType::int()),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(typed_sv_diags(&scope, call, &mut diagnostics), ty, "{call}");
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    let mut diagnostics = Diagnostics::new();
+    typed_sv_diags(&scope, "v + $random", &mut diagnostics);
+    assert!(diagnostics.messages().is_empty());
+    // A constant context still reports it.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "$random", &mut diagnostics).is_none());
+    assert!(diagnostics
+        .messages()
+        .iter()
+        .any(|msg| msg.contains("not a constant system function")));
+    // The declarations of the review build with no diagnostic.
+    let scope = scope_of_sv("logic [31:0] r = $random; wire [63:0] t = $time;");
+    assert!(scope.get("r").is_some() && scope.get("t").is_some());
+}
+
+/// `$bits` and the array query functions take a built-in type keyword as
+/// well as an expression or a typedef name (IEEE 1800-2017 §20.6.2, §20.7).
+#[test]
+fn bits_and_array_queries_take_a_type_keyword() {
+    let scope = scope_of_sv("");
+    for (call, bits) in [
+        ("$bits(int)", 32),
+        ("$bits(logic)", 1),
+        ("$bits(byte)", 8),
+        ("$bits(logic [3:0])", 4),
+        ("$bits(bit [15:0])", 16),
+        ("$size(int)", 1),
+        ("$left(logic [3:0])", 3),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let value = eval_sv_diags(&scope, call, &mut diagnostics);
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(value.and_then(|v| v.to_i128()), Some(bits), "{call}");
+    }
+}

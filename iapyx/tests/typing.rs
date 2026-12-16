@@ -7,7 +7,9 @@
 #[path = "typing_common/mod.rs"]
 mod common;
 
-use common::{bin, dec, eval, eval_in, expr, hex, scope_of, typed, typed_diags, with_scope};
+use common::{
+    bin, dec, eval, eval_in, eval_sv_diags, expr, hex, scope_of, typed, typed_diags, with_scope,
+};
 use iapyx::typing::{DataType, Diagnostics, Evaluator, Options, Sign, Value};
 use iapyx_value::Vec4;
 
@@ -929,33 +931,36 @@ fn conversion_functions() {
     );
 }
 
-/// A system function that is not a constant one is an error.
+/// A system function that is not a constant one is an error where a constant
+/// is required, and has its type where only the type is wanted. One this
+/// crate does not know is reported, and so is `$bits` with no argument.
 #[test]
 fn a_non_constant_system_function_is_an_error() {
     let scope = scope_of("");
-    for name in [
-        "$time",
-        "$random",
-        "$display",
-        "$finish",
-        "$value$plusargs",
-        "$bits",
-    ] {
-        let expression = if name == "$bits" {
-            "$bits()".to_owned()
-        } else {
-            format!("{name}(1)")
-        };
+    for expression in ["$display(1)", "$finish(1)", "$bits()"] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
-            typed_diags(&scope, &expression, &mut diagnostics),
+            typed_diags(&scope, expression, &mut diagnostics),
             DataType::Error,
             "{expression}"
         );
         assert!(!diagnostics.messages().is_empty(), "{expression}");
     }
+    for (expression, ty) in [
+        ("$time", DataType::time()),
+        ("$random", DataType::int()),
+        ("$value$plusargs(1)", DataType::int()),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_diags(&scope, expression, &mut diagnostics),
+            ty,
+            "{expression}"
+        );
+        assert!(diagnostics.messages().is_empty(), "{expression}");
+    }
     let mut diagnostics = Diagnostics::new();
-    typed_diags(&scope, "$time", &mut diagnostics);
+    assert!(eval_sv_diags(&scope, "$time", &mut diagnostics).is_none());
     assert!(
         diagnostics.messages()[0].contains("not a constant system function"),
         "{:?}",

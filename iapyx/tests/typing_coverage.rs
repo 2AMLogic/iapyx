@@ -122,7 +122,12 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 15] = [
+const PROBES: [Probe; 16] = [
+    Probe {
+        section: "§20.9",
+        construct: "$countbits",
+        source: "localparam int N = $countbits(8'hA5, 1'b1);",
+    },
     Probe {
         section: "§3.10",
         construct: "assignment pattern",
