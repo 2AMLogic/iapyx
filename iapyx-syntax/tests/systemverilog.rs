@@ -4113,3 +4113,211 @@ fn sequence_match_items_include_calls_assignments_and_increments() {
         assert_eq!(bare_call.text(), "f");
     }
 }
+
+#[test]
+fn class_members_keep_visibility_after_other_members() {
+    let parsed =
+        ok("class C; int x; local int hidden; protected function void f(); endfunction endclass");
+    assert!(parsed.syntax().descendant(ERROR).is_none());
+    let class = ast::ClassDecl::cast(node(&parsed, CLASS_DECL)).unwrap();
+    let members: Vec<_> = class.items().map(|item| item.kind()).collect();
+    let [ast::ClassItemKind::Property(public), ast::ClassItemKind::Property(hidden), ast::ClassItemKind::Method(method)] =
+        members.as_slice()
+    else {
+        panic!("unexpected class members: {members:?}");
+    };
+    assert_eq!(public.names()[0].name(), Some("x"));
+    assert_eq!(hidden.names()[0].name(), Some("hidden"));
+    assert!(hidden
+        .syntax()
+        .descendant_tokens()
+        .any(|token| token.kind() == KW_local));
+    assert_eq!(method.visibility(), Some("protected"));
+}
+
+#[test]
+fn class_recovery_counts_significant_tokens() {
+    let source = "class C;   endmodule endclass module next; endmodule";
+    let parsed = parse_systemverilog(source);
+    assert_eq!(parsed.syntax().text(), source);
+    assert_eq!(
+        parsed.diagnostics().len(),
+        1,
+        "{}",
+        parsed.render("test.sv")
+    );
+    assert_eq!(
+        ast::ModuleDecl::cast(node(&parsed, MODULE_DECL))
+            .unwrap()
+            .name(),
+        Some("next")
+    );
+}
+
+#[test]
+fn property_cases_keep_property_operands() {
+    let source = "property p; case (c) 1: a |=> b; default: b; endcase endproperty";
+    let Expr::Node(ExprKind::PropertyConditional(case)) = assertion_expr(source, PROPERTY_DECL)
+    else {
+        panic!("expected a property case");
+    };
+    let case = ast::PropertyCase::cast(case).unwrap();
+    let arms: Vec<_> = case.items().collect();
+    assert_eq!(arms.len(), 2);
+    let implication = ast::PropertyExpr::cast(arms[0].child_node(PROPERTY_EXPR).unwrap()).unwrap();
+    assert_eq!(implication.operator(), Some("|=>"));
+    assert_eq!(
+        implication
+            .operands()
+            .iter()
+            .map(Expr::text)
+            .collect::<Vec<_>>(),
+        ["a", "b"]
+    );
+    assert_eq!(arms[1].kind(), CASE_DEFAULT);
+}
+
+#[test]
+fn sequence_operands_exclude_property_operators() {
+    for body in ["not a", "a and always b", "(a |=> b)", "(a ##1 (not b))"] {
+        let source = format!("sequence s; {body}; endsequence");
+        let parsed = parse_systemverilog(&source);
+        assert_eq!(parsed.syntax().text(), source);
+        assert!(!parsed.is_ok(), "accepted a property operator in {source}");
+    }
+    let expr = assertion_expr("sequence s; (a ##1 b) and c; endsequence", SEQUENCE_DECL);
+    assert_eq!(sequence_view(&expr).operator(), Some("and"));
+    let expr = assertion_expr("property p; (a |=> b); endproperty", PROPERTY_DECL);
+    let Expr::Node(ExprKind::Paren(paren)) = expr else {
+        panic!("expected a parenthesized property");
+    };
+    assert_eq!(paren.inner().unwrap().kind(), PROPERTY_EXPR);
+}
+
+#[test]
+fn type_arguments_and_parameterized_scopes() {
+    let parsed = ok(concat!(
+        "package p; class Base; endclass endpackage\n",
+        "class Box #(type T = int); typedef T value_t; endclass\n",
+        "class Child extends p::Base; endclass\n",
+        "interface bus #(parameter int W = 1); logic [W-1:0] data; modport rd(input data); endinterface\n",
+        "module m;\n",
+        "  Box#(.T(int)) named_arg;\n",
+        "  Box#(logic [7:0]) packed_arg;\n",
+        "  Box#(int)::value_t scoped;\n",
+        "  virtual bus#(4).rd vif;\n",
+        "endmodule\n",
+    ));
+    let items = items(&parsed);
+    let [Item::Var(named), Item::Var(packed), Item::Var(scoped), Item::Var(vif)] = items.as_slice()
+    else {
+        panic!("unexpected items: {items:?}");
+    };
+    for (decl, argument) in [(named, "int"), (packed, "logic [7:0]"), (scoped, "int")] {
+        let ty = decl.data_type().unwrap().class_type().unwrap();
+        let argument_node = ty.syntax().descendant(DATA_TYPE).unwrap();
+        assert_eq!(argument_node.text(), argument);
+    }
+    let scoped = scoped.data_type().unwrap().class_type().unwrap();
+    assert_eq!(scoped.name(), Some("value_t"));
+    assert_eq!(
+        scoped.path().unwrap().segments().collect::<Vec<_>>(),
+        ["Box", "value_t"]
+    );
+    let vif = vif.data_type().unwrap().class_type().unwrap();
+    assert_eq!(vif.name(), Some("bus"));
+    assert_eq!(vif.parameters().unwrap().text(), "#(4)");
+    assert_eq!(vif.modport(), Some("rd"));
+
+    let child = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::ClassDecl::cast)
+        .find(|class| class.name() == Some("Child"))
+        .unwrap();
+    let base = child.extends().next().unwrap();
+    assert_eq!(base.name(), Some("Base"));
+    assert_eq!(base.path().unwrap().text(), "p::Base");
+}
+
+#[test]
+fn a_labeled_coverage_cross_keeps_its_coverpoints() {
+    let parsed = ok(concat!(
+        "module m(input bit a, b);\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a;\n",
+        "    pb: coverpoint b;\n",
+        "    ab: cross pa, pb;\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    let group = ast::CovergroupDecl::cast(node(&parsed, COVERGROUP_DECL)).unwrap();
+    assert_eq!(
+        group
+            .coverpoints()
+            .map(|point| point.label().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        ["pa", "pb"]
+    );
+    let crosses: Vec<_> = group.crosses().collect();
+    assert_eq!(crosses.len(), 1);
+    assert_eq!(crosses[0].label(), Some("ab"));
+    assert_eq!(crosses[0].identifiers(), ["pa", "pb"]);
+}
+
+#[test]
+fn inline_randomization_constraints_accept_multiple_identifiers() {
+    let parsed = ok(concat!(
+        "class C;\n",
+        "  rand int x, y;\n",
+        "  function bit f(); return this.randomize() with (x, y) { x < y; }; endfunction\n",
+        "endclass\n",
+        "module m;\n",
+        "  int values[], result[$];\n",
+        "  initial result = values.find() with (item > 0);\n",
+        "endmodule\n",
+    ));
+    let clauses: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == WITH_CLAUSE)
+        .collect();
+    assert_eq!(clauses.len(), 2);
+    assert_eq!(
+        clauses[0]
+            .child_nodes(NAME)
+            .map(|name| name.text().to_owned())
+            .collect::<Vec<_>>(),
+        ["x", "y"]
+    );
+    assert_eq!(
+        clauses[0].child_node(CONSTRAINT_BLOCK).unwrap().text(),
+        "{ x < y; }"
+    );
+    assert_eq!(clauses[1].text(), "with (item > 0)");
+    assert_eq!(
+        clauses[1].descendant(BINARY_EXPR).unwrap().text(),
+        "item > 0"
+    );
+}
+
+#[test]
+fn default_disable_and_assertion_are_sibling_module_items() {
+    let parsed = ok(concat!(
+        "module m(input clk, rst, a, b);\n",
+        "  default clocking cb @(posedge clk); endclocking\n",
+        "  default disable iff (rst);\n",
+        "  assert property (a |=> b);\n",
+        "endmodule\n",
+    ));
+    let items = items(&parsed);
+    let [Item::Clocking(clocking), Item::DefaultDisable(disable), Item::Assertion(assertion)] =
+        items.as_slice()
+    else {
+        panic!("unexpected items: {items:?}");
+    };
+    assert!(clocking.is_default());
+    assert_eq!(disable.syntax().text(), "default disable iff (rst);");
+    assert_eq!(disable.condition().unwrap().text(), "rst");
+    assert_eq!(assertion.text(), "assert property (a |=> b);");
+}

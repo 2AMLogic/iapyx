@@ -694,6 +694,8 @@ pub enum Item {
     Class(ClassDecl),
     /// A clocking block, `default clocking` or `global clocking` (§14).
     Clocking(ClockingDecl),
+    /// A module's default assertion disable condition (§16.15).
+    DefaultDisable(DefaultDisableDecl),
     /// A property declaration (§16.15).
     Property(PropertyDecl),
     /// A sequence declaration (§16.7).
@@ -747,6 +749,7 @@ impl Item {
             GENERATE_IF | GENERATE_CASE | GENERATE_FOR => Item::GenerateConstruct(inner),
             CLASS_DECL => Item::Class(ClassDecl::from_syntax(inner)),
             CLOCKING_DECL => Item::Clocking(ClockingDecl::from_syntax(inner)),
+            DEFAULT_DISABLE_DECL => Item::DefaultDisable(DefaultDisableDecl::from_syntax(inner)),
             PROPERTY_DECL => Item::Property(PropertyDecl::from_syntax(inner)),
             SEQUENCE_DECL => Item::Sequence(SequenceDecl::from_syntax(inner)),
             CONSTRAINT_DECL => Item::Constraint(ConstraintDecl::from_syntax(inner)),
@@ -783,6 +786,7 @@ impl Item {
             Item::GenerateConstruct(node) => node,
             Item::Class(node) => node.syntax(),
             Item::Clocking(node) => node.syntax(),
+            Item::DefaultDisable(node) => node.syntax(),
             Item::Property(node) => node.syntax(),
             Item::Sequence(node) => node.syntax(),
             Item::Constraint(node) => node.syntax(),
@@ -823,6 +827,7 @@ impl Item {
             Item::GenerateConstruct(node) => node.kind(),
             Item::Class(_) => CLASS_DECL,
             Item::Clocking(_) => CLOCKING_DECL,
+            Item::DefaultDisable(_) => DEFAULT_DISABLE_DECL,
             Item::Property(_) => PROPERTY_DECL,
             Item::Sequence(_) => SEQUENCE_DECL,
             Item::Constraint(_) => CONSTRAINT_DECL,
@@ -3517,19 +3522,22 @@ node_type!(
     PropertyExpr = PROPERTY_EXPR
 );
 node_type!(
-    /// `if ( ... ) expr [else expr]` inside a property, a sequence, a
-    /// constraint or a production.
+    /// `if ( ... ) expr [else expr]` inside a property, a constraint or a
+    /// production.
     PropertyIf = PROPERTY_IF
 );
 node_type!(
-    /// `case ( ... ) ... endcase` inside a property, a sequence or a
-    /// production.
+    /// `case ( ... ) ... endcase` inside a property or a production.
     PropertyCase = PROPERTY_CASE
 );
 node_type!(
     /// A clocking block, `default clocking` or `global clocking` (§A.1.4,
     /// §14).
     ClockingDecl = CLOCKING_DECL
+);
+node_type!(
+    /// A module's `default disable iff ( expression );` (§16.15).
+    DefaultDisableDecl = DEFAULT_DISABLE_DECL
 );
 node_type!(
     /// One item of a clocking block (§A.1.4 `clocking_item`).
@@ -3806,9 +3814,9 @@ impl ClassMethod {
 impl ClassType {
     /// The class's name, the last segment of its scope.
     pub fn name(&self) -> Option<&str> {
-        self.0
-            .descendant_text(NAME)
-            .or_else(|| self.0.descendant_text(PATH_NAME))
+        let path = self.0.child_node(PATH_EXPR)?;
+        let name = path.child_nodes(PATH_NAME).last()?.first_token()?;
+        Some(self.0.text_at(name.text_range()))
     }
 
     /// The scope that qualifies the name, when one does.
@@ -4526,6 +4534,13 @@ impl PropertyCase {
     }
 }
 
+impl DefaultDisableDecl {
+    /// The expression that disables the module's assertions by default.
+    pub fn condition(&self) -> Option<Expr> {
+        first_expr(&self.0)
+    }
+}
+
 impl ClockingDecl {
     /// The clocking block's name, when it has one.
     pub fn name(&self) -> Option<&str> {
@@ -4692,10 +4707,18 @@ impl CoverpointDecl {
 }
 
 impl CrossDecl {
+    /// The cross's label, when it has one.
+    pub fn label(&self) -> Option<&str> {
+        has_direct_token(&self.0, COLON)
+            .then(|| self.0.child_text(NAME))
+            .flatten()
+    }
+
     /// The coverpoints crossed.
     pub fn identifiers(&self) -> Vec<&str> {
         self.0
             .child_nodes(NAME)
+            .skip(usize::from(self.label().is_some()))
             .map(|name| self.0.text_at(name.text_range()))
             .collect()
     }

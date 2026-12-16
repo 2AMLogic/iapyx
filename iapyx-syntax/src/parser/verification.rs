@@ -14,16 +14,16 @@
 //! (`|->`, `|=>`, the `until` family, `implies`, `iff`). Prefix operators
 //! may open a property operand. In particular, `not` binds tighter than
 //! `and` and `or` (§16.12). While one is being read the parser
-//! is in its *property context*: a parenthesised expression inside it is
-//! read as a property expression again, and a `[` after an operand may open
-//! a repetition rather than a select.
+//! preserves the assertion grammar inside parentheses: sequences admit
+//! sequence operators, and properties also admit property operators. A
+//! `[` after an operand may open a repetition rather than a select.
 
 use alloc::format;
 
 use crate::green::Event;
 use crate::syntax_kind::SyntaxKind::{self, *};
 
-use super::{is_compound_assignment, ExprContext, Parser};
+use super::{is_compound_assignment, AssertionContext, ExprContext, Parser};
 
 impl<'s> Parser<'s> {
     // ---- program blocks ------------------------------------------------------
@@ -69,14 +69,14 @@ impl<'s> Parser<'s> {
         }
         self.expect(SEMI);
         while !self.at_any(&[KW_endclass, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             let item = self.start(CLASS_ITEM);
             self.attributes();
             self.class_item();
             self.complete(item);
             self.recover_items();
-            if self.pos == before {
+            if self.raw() == before {
                 let error = self.start(ERROR);
                 self.bump();
                 self.complete(error);
@@ -110,13 +110,20 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// The scoped name of a class type: `pkg::C`, `outer::inner::C`.
-    fn class_type_name(&mut self) {
+    /// The scoped name of a class type, including parameter values on
+    /// qualifying segments: `pkg::C`, `outer#(T)::inner`.
+    pub(super) fn class_type_name(&mut self) {
         let path = self.start(PATH_EXPR);
         loop {
             let part = self.start(PATH_NAME);
             self.name();
             self.complete(part);
+            if self.at(HASH)
+                && self.nth(1) == LPAREN
+                && self.nth(self.after_balanced_parens(1)) == COLON2
+            {
+                self.param_value_assignment();
+            }
             if !self.eat(COLON2) {
                 break;
             }
@@ -871,15 +878,31 @@ impl<'s> Parser<'s> {
     pub(super) fn property_spec(&mut self) {
         let mark = self.start(PROPERTY_SPEC);
         self.assertion_clock();
-        if self.at(KW_disable) && self.nth(1) == KW_iff {
-            self.bump();
-            self.bump();
-            self.expect(LPAREN);
-            self.expr();
-            self.expect(RPAREN);
-        }
+        self.opt_disable_iff();
         self.property_expr();
         self.complete(mark);
+    }
+
+    /// The module-wide default disable condition (§16.15).
+    pub(super) fn default_disable_decl(&mut self) {
+        let mark = self.start(DEFAULT_DISABLE_DECL);
+        self.bump(); // default
+        self.expect(KW_disable);
+        self.disable_iff_condition();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    fn opt_disable_iff(&mut self) {
+        if self.at(KW_disable) && self.nth(1) == KW_iff {
+            self.bump();
+            self.disable_iff_condition();
+        }
+    }
+
+    fn disable_iff_condition(&mut self) {
+        self.expect(KW_iff);
+        self.paren_expr();
     }
 
     /// The clocking event a property, a sequence or a `cover sequence` may
@@ -890,27 +913,24 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// A `property_expr` (§A.2.10, §16.12), in the property context.
+    /// A `property_expr` (§A.2.10, §16.12).
     pub(super) fn property_expr(&mut self) {
-        let saved = self.prop;
-        self.prop = true;
-        self.property_iff();
-        self.prop = saved;
+        self.assertion_expr(AssertionContext::Property);
     }
 
-    /// A `sequence_expr` (§A.2.10, §16.9): a property expression without
-    /// the property operators, in the property context.
+    /// A `sequence_expr` (§A.2.10, §16.9).
     pub(super) fn sequence_expr(&mut self) {
-        let saved = self.prop;
-        self.prop = true;
-        self.sequence_and_or();
-        self.prop = saved;
+        self.assertion_expr(AssertionContext::Sequence);
     }
 
-    /// The property context's expression (§A.2.10): what [`Self::expr`]
-    /// reads while a property is being parsed.
-    pub(super) fn property_context_expr(&mut self) {
-        self.property_iff();
+    /// Reads an assertion expression, preserving its grammar for nested operands.
+    pub(super) fn assertion_expr(&mut self, context: AssertionContext) {
+        let saved = self.assertion_context.replace(context);
+        match context {
+            AssertionContext::Property => self.property_iff(),
+            AssertionContext::Sequence => self.sequence_and_or(),
+        }
+        self.assertion_context = saved;
     }
 
     /// `property_expr iff property_expr`, to the right.
@@ -1077,7 +1097,7 @@ impl<'s> Parser<'s> {
             self.error("expression nested too deeply");
             return;
         }
-        if self.at_property_prefix() {
+        if self.assertion_context == Some(AssertionContext::Property) && self.at_property_prefix() {
             self.property_prefix();
         } else {
             self.sequence_within();
@@ -1126,7 +1146,8 @@ impl<'s> Parser<'s> {
 
     /// One operand of a sequence (§A.2.10 `sequence_expr`): a boolean
     /// expression with its repetition, a `##` cycle delay before it, a
-    /// clocking event before it, `first_match`, an `if` or a `case`.
+    /// clocking event before it, or `first_match`. A property operand
+    /// can also be an `if` or a `case`.
     fn sequence_operand(&mut self) {
         // The guard comes before the branches that read another operand
         // (`##`, a clocking event, `first_match`), which recurse here.
@@ -1161,15 +1182,15 @@ impl<'s> Parser<'s> {
             self.first_match_expr();
             return;
         }
-        if self.at(KW_if) {
-            // The branches are properties, of which a sequence is a leaf
-            // (§A.2.10), so `b |-> c` may be one.
-            self.property_conditional(false);
-            return;
-        }
-        if self.kind().is_case_keyword() {
-            self.property_case(true);
-            return;
+        if self.assertion_context == Some(AssertionContext::Property) {
+            if self.at(KW_if) {
+                self.property_conditional();
+                return;
+            }
+            if self.at(KW_case) {
+                self.property_case();
+                return;
+            }
         }
         self.flush_trivia();
         let start = self.events.len();
@@ -1242,8 +1263,7 @@ impl<'s> Parser<'s> {
     /// The assignments, increments and subroutine calls that follow a
     /// sequence in parentheses (§A.2.10).
     pub(super) fn sequence_match_items(&mut self) {
-        let saved = self.prop;
-        self.prop = false;
+        let saved = self.assertion_context.take();
         while self.eat(COMMA) {
             self.flush_trivia();
             let start = self.events.len();
@@ -1267,34 +1287,25 @@ impl<'s> Parser<'s> {
                 }
             }
         }
-        self.prop = saved;
+        self.assertion_context = saved;
     }
 
-    /// `if ( expression ) expr [else expr]` in a property or a sequence
-    /// (§A.2.10); under `sequence` the branches are sequences.
-    fn property_conditional(&mut self, sequence: bool) {
+    /// `if ( expression ) property_expr [else property_expr]` (§A.2.10).
+    fn property_conditional(&mut self) {
         let mark = self.start(PROPERTY_IF);
         self.bump();
         if self.paren_expr() {
-            self.property_branch(sequence);
+            self.property_iff();
             if self.eat(KW_else) {
-                self.property_branch(sequence);
+                self.property_iff();
             }
         }
         self.complete(mark);
     }
 
-    fn property_branch(&mut self, sequence: bool) {
-        if sequence {
-            self.sequence_and_or();
-        } else {
-            self.property_iff();
-        }
-    }
-
-    /// `case ( expression ) expression : expr ; ... endcase` in a property
-    /// or a sequence (§A.2.10).
-    fn property_case(&mut self, sequence: bool) {
+    /// `case ( expression ) expression : property_expr ; ... endcase`
+    /// (§A.2.10).
+    fn property_case(&mut self) {
         let mark = self.start(PROPERTY_CASE);
         self.bump();
         self.paren_expr();
@@ -1305,7 +1316,7 @@ impl<'s> Parser<'s> {
                 let default = self.start(CASE_DEFAULT);
                 self.bump();
                 self.eat(COLON);
-                self.property_branch(sequence);
+                self.property_iff();
                 self.eat(SEMI);
                 self.complete(default);
             } else if self.at_expr_start() {
@@ -1317,7 +1328,7 @@ impl<'s> Parser<'s> {
                     }
                 }
                 self.expect(COLON);
-                self.property_branch(sequence);
+                self.property_iff();
                 self.eat(SEMI);
                 self.complete(item);
             } else {
@@ -1384,13 +1395,7 @@ impl<'s> Parser<'s> {
             self.expect(LPAREN);
             let spec = self.start(PROPERTY_SPEC);
             self.assertion_clock();
-            if self.at(KW_disable) && self.nth(1) == KW_iff {
-                self.bump();
-                self.bump();
-                self.expect(LPAREN);
-                self.expr();
-                self.expect(RPAREN);
-            }
+            self.opt_disable_iff();
             self.sequence_expr();
             self.complete(spec);
             self.expect(RPAREN)
@@ -1662,9 +1667,13 @@ impl<'s> Parser<'s> {
     fn covergroup_item(&mut self) {
         self.attributes();
         match self.kind() {
+            IDENT | ESCAPED_IDENT if self.nth(1) == COLON => match self.nth(2) {
+                KW_coverpoint => self.coverpoint_decl(),
+                KW_cross => self.cross_decl(),
+                _ => self.error("expected `coverpoint` or `cross` after the label"),
+            },
             _ if self.at_word("option") || self.at_word("type_option") => self.coverage_option(),
             KW_coverpoint => self.coverpoint_decl(),
-            IDENT | ESCAPED_IDENT if self.nth(1) == COLON => self.coverpoint_decl(),
             KW_bins | KW_wildcard | KW_ignore_bins | KW_illegal_bins => self.bins_decl(),
             KW_cross => self.cross_decl(),
             SEMI => self.bump(),
@@ -1716,7 +1725,7 @@ impl<'s> Parser<'s> {
             self.name();
             self.bump();
         }
-        self.bump(); // coverpoint
+        self.expect(KW_coverpoint);
         self.expr();
         if self.eat(KW_iff) {
             self.paren_expr();
@@ -1741,11 +1750,12 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `cross` (§A.1.5, §19.6): `cross identifier {, identifier} [iff (
-    /// expression )] { bins } ;`.
+    /// `cross` (§A.1.5, §19.6): `[name :] cross identifier {, identifier}
+    /// [iff ( expression )] { bins } ;`.
     fn cross_decl(&mut self) {
         let mark = self.start(CROSS_DECL);
-        self.bump();
+        self.opt_statement_label();
+        self.expect(KW_cross);
         loop {
             self.name();
             if !self.eat(COMMA) {

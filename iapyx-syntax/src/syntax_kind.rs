@@ -755,8 +755,8 @@ pub enum SyntaxKind {
     NEW_EXPR,
     /// `tagged member [expression]` (§A.8.1, §11.9).
     TAGGED_EXPR,
-    /// `with ( expression )` after a call or `with [ range ]` after an
-    /// expression of a streaming concatenation (§A.8.1, §7.12.2).
+    /// `with ( expression )` after an array method, `with [ range ]` in a
+    /// streaming concatenation, or an inline constraint (§18.7).
     WITH_CLAUSE,
     /// `let name ( ports ) = expression ;` (§11.12).
     LET_DECL,
@@ -836,15 +836,17 @@ pub enum SyntaxKind {
     /// `throughout`, `within`, `intersect`, and a clocking event before a
     /// sequence (§A.2.10 `sequence_expr`).
     SEQUENCE_EXPR,
-    /// `if ( expression ) expr [else expr]` in a property, a sequence or a
-    /// production (§A.2.10, §18.17).
+    /// `if ( expression ) expr [else expr]` in a property, a constraint or
+    /// a production (§A.2.10, §18.17).
     PROPERTY_IF,
-    /// `case ( expression ) expr : expr ; ... endcase` in a property, a
-    /// sequence or a production (§A.2.10, §18.17).
+    /// `case ( expression ) expr : expr ; ... endcase` in a property or a
+    /// production (§A.2.10, §18.17).
     PROPERTY_CASE,
     /// `[default | global] clocking name event ;` or `... { item }
     /// endclocking [: name]` (§A.1.4, §14).
     CLOCKING_DECL,
+    /// `default disable iff ( expression ) ;` (§16.15).
+    DEFAULT_DISABLE_DECL,
     /// One item of a clocking block (§A.1.4 `clocking_item`).
     CLOCKING_ITEM,
     /// The `#10ns`, `posedge #1step` or `##2` skew of a clocking direction
@@ -1308,6 +1310,8 @@ impl SyntaxKind {
                 | Self::KW_virtual
                 | Self::KW_rand
                 | Self::KW_randc
+                | Self::KW_local
+                | Self::KW_protected
                 | Self::KW_assert
                 | Self::KW_assume
                 | Self::KW_cover

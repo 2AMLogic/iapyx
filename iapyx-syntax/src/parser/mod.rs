@@ -76,7 +76,7 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
         suppress: false,
         depth: 0,
         nest: 0,
-        prop: false,
+        assertion_context: None,
         production: 0,
     };
     parser.source_text();
@@ -114,13 +114,18 @@ struct Parser<'s> {
     depth: usize,
     /// Nesting depth of statements and generate items, bounded by `MAX_NEST`.
     nest: usize,
-    /// Whether a property or a sequence expression is being read, where
-    /// the operators of IEEE 1800 §16 apply and a `[` after an operand may
-    /// open a repetition.
-    prop: bool,
+    /// The assertion grammar in use, if any. Both grammars allow sequence
+    /// repetition, but they differ in the operators an operand can contain.
+    assertion_context: Option<AssertionContext>,
     /// How many `randsequence` bodies are being read, where a statement
     /// may be a production of IEEE 1800 §18.17.
     production: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AssertionContext {
+    Property,
+    Sequence,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1630,6 +1635,10 @@ impl<'s> Parser<'s> {
 
     /// `#( ordered )` or `#( .name(value), ... )` (§12.2.1).
     fn param_value_assignment(&mut self) {
+        if !self.enter() {
+            self.error("parameter values nested too deeply");
+            return;
+        }
         let mark = self.start(PARAM_VALUE_ASSIGNMENT);
         let list = self.start(PARAM_VALUE_LIST);
         self.expect(HASH);
@@ -1644,23 +1653,14 @@ impl<'s> Parser<'s> {
                     self.bump();
                     if !self.at(RPAREN) {
                         let arg = self.start(ARG);
-                        self.expr();
+                        self.param_value();
                         self.complete(arg);
                     }
                     self.expect(RPAREN);
                     self.complete(args);
                 }
-            } else if self.is_sv()
-                && self.kind().is_data_type_keyword()
-                && matches!(self.nth(1), COMMA | RPAREN)
-            {
-                // A type parameter overridden with a data type that is one
-                // keyword, `mailbox #(string)` (§A.4.1.2 `param_expression`).
-                let data_type = self.start(DATA_TYPE);
-                self.sv_data_type();
-                self.complete(data_type);
             } else {
-                self.expr();
+                self.param_value();
             }
             self.complete(value);
             if !self.eat(COMMA) {
@@ -1673,6 +1673,21 @@ impl<'s> Parser<'s> {
         self.expect(RPAREN);
         self.complete(list);
         self.complete(mark);
+        self.leave();
+    }
+
+    /// An ordered or named parameter value (§A.4.1.2 `param_expression`).
+    fn param_value(&mut self) {
+        if self.is_sv()
+            && ((self.kind().is_data_type_keyword() && self.nth(1) != APOSTROPHE)
+                || self.at_any(&[KW_event, KW_struct, KW_union, KW_enum, KW_virtual]))
+        {
+            let ty = self.start(DATA_TYPE);
+            self.sv_data_type();
+            self.complete(ty);
+        } else {
+            self.expr();
+        }
     }
 
     /// `instance {, instance}`, each `[name [range]] ( connections )`.
@@ -3054,13 +3069,10 @@ impl<'s> Parser<'s> {
     }
 
     fn expr_in(&mut self, context: ExprContext) {
-        if self.is_sv() && self.prop {
-            // The operators of properties and sequences stand over the
-            // boolean expression (IEEE 1800 §16.12).
-            self.property_context_expr();
-            return;
+        match self.assertion_context {
+            Some(context) => self.assertion_expr(context),
+            None => self.boolean_expr_in(context),
         }
-        self.boolean_expr_in(context);
     }
 
     /// A boolean expression: a conditional, then the logical implication
@@ -3277,7 +3289,7 @@ impl<'s> Parser<'s> {
                 self.flush_trivia();
                 let inner = self.events.len();
                 self.expr();
-                if self.prop && self.at(COMMA) {
+                if self.assertion_context.is_some() && self.at(COMMA) {
                     self.sequence_match_items();
                 } else if self.at(COLON) {
                     self.open_before(inner, MIN_TYP_MAX);
@@ -3381,7 +3393,9 @@ impl<'s> Parser<'s> {
                 self.error("expected a name");
             }
             self.complete(part);
-            while self.at(LBRACKET) && !(self.prop && self.at_sequence_repeat()) {
+            while self.at(LBRACKET)
+                && !(self.assertion_context.is_some() && self.at_sequence_repeat())
+            {
                 self.select();
             }
             if self.is_sv()
@@ -3458,7 +3472,10 @@ impl<'s> Parser<'s> {
         }
         self.expect(RBRACE);
         // A part select of the concatenation: `{b, c}[9:6]` (§11.4.12).
-        while self.is_sv() && self.at(LBRACKET) && !(self.prop && self.at_sequence_repeat()) {
+        while self.is_sv()
+            && self.at(LBRACKET)
+            && !(self.assertion_context.is_some() && self.at_sequence_repeat())
+        {
             self.select();
         }
         self.complete(mark);

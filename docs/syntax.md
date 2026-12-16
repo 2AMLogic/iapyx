@@ -82,9 +82,11 @@ repetition available through `SequenceExpr::repetition`. For `a ##1 b`,
 have assignments, increments or decrements, and subroutine calls as match
 items. Their typed views expose these through `sequence_match_items`.
 
-While one is being read the parser is in its property context: a
-parenthesised expression inside it is read as a property again, and a `[`
-after an operand may open a repetition, `[*3]`, rather than a select.
+Parentheses preserve the enclosing assertion grammar. Inside a sequence,
+they can group a sequence such as `(a ##1 b)`. Inside a property, they can
+also group a property such as `(a |=> b)`. The branches of a property's
+`if` and `case` are properties. In either grammar a `[` after an operand
+may open a repetition such as `[*3]`.
 
 ## Lossless by construction
 
@@ -325,10 +327,12 @@ the file still parses.
   method qualified with `extern` or `pure` is a prototype that ends at
   the `;` of its header; any other method has a body, which `endfunction`
   or `endtask` closes, even when it is empty.
-- A class type with its parameter values, `C #(T)` or `pkg::C #(T)`, and
-  a `virtual` class or `virtual interface` as a type are a `CLASS_TYPE`
-  node inside the declaration's `DATA_TYPE`; the view finds the name
-  through it.
+- Parameterized class types and virtual interface types have a
+  `CLASS_TYPE` node inside the declaration's `DATA_TYPE`. A type argument
+  can be named, as in `Box#(.T(int))`, or include packed dimensions, as
+  in `Box#(logic [7:0])`. A specialization can qualify another name, as
+  in `Box#(int)::value_t`. `ClassType::name` returns the last segment,
+  and `ClassType::modport` returns `rd` for `virtual bus#(4).rd`.
 - The lexer reads `|=>` as `|` then `=>`, `|->` as `|` then `->`, and
   `##`, `#-#` and `#=#` as the tokens they are made of; the parser reads
   each as one property operator. The nonblocking event trigger `->>` is
@@ -341,11 +345,15 @@ the file still parses.
   `#(type T = int, T N = 4)`.
 - `default clocking cb;` is a reference to a clocking block and ends at
   the semicolon. A clocking block ends at `endclocking` (§14).
+- A module's `default disable iff (rst);` is an `Item::DefaultDisable`.
+  `DefaultDisableDecl::condition` returns its condition (§16.15).
 - The header of a `for` may declare several variables, each with its own
   type: `for (int i = 0, bit c = 1; ...)` (§A.6.8).
-- A covergroup is closed by `endgroup` with no block: its items stand
-  between the `;` of its event and that keyword, a coverpoint's bins in a
-  `{ ... }` of their own (§19).
+- A covergroup's items stand between its header's `;` and `endgroup`.
+  For `ab: cross pa, pb;`, `CrossDecl::label` gives `ab` and
+  `CrossDecl::identifiers` gives `pa` and `pb` (§19).
+- In `randomize() with (x, y) { x < y; }`, the `WITH_CLAUSE` holds the
+  names `x` and `y` and the `CONSTRAINT_BLOCK` (§18.7).
 
 ## Evidence from the suite
 

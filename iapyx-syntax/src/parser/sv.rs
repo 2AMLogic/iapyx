@@ -412,13 +412,10 @@ impl<'s> Parser<'s> {
     pub(super) fn named_type(&mut self) {
         // A class type with its parameter values is a node of its own; a
         // plain name, scoped or not, stays the type's own path.
-        let class = self.sv_at_class_type().then(|| self.start(CLASS_TYPE));
-        self.scoped_name();
-        if self.at(HASH) && self.nth(1) == LPAREN {
-            self.param_value_assignment();
-        }
-        if let Some(class) = class {
-            self.complete(class);
+        if self.sv_at_class_type() {
+            self.class_type();
+        } else {
+            self.scoped_name();
         }
         self.packed_dimensions();
     }
@@ -441,14 +438,18 @@ impl<'s> Parser<'s> {
     }
 
     /// A `virtual` class type or a `virtual interface` as a type (§A.2.2.1
-    /// `virtual_interface`, §25.9): `virtual [interface] ifc [. modport]`.
+    /// `virtual_interface`, §25.9): `virtual [interface] ifc [#( values )]
+    /// [. modport]`.
     fn virtual_type(&mut self) {
         let mark = self.start(CLASS_TYPE);
         self.bump();
         if !self.eat(KW_class) {
             self.eat(KW_interface);
         }
-        self.scoped_name();
+        self.class_type_name();
+        if self.at(HASH) && self.nth(1) == LPAREN {
+            self.param_value_assignment();
+        }
         // The modport of a virtual interface: `virtual bus.slave`, or a
         // second name with the declared name still to come.
         if self.eat(DOT)
@@ -456,9 +457,6 @@ impl<'s> Parser<'s> {
                 && matches!(self.nth(1), IDENT | ESCAPED_IDENT))
         {
             self.name();
-        }
-        if self.at(HASH) && self.nth(1) == LPAREN {
-            self.param_value_assignment();
         }
         self.complete(mark);
         self.packed_dimensions();
@@ -524,19 +522,9 @@ impl<'s> Parser<'s> {
     pub(super) fn sv_at_type_name(&self) -> bool {
         match self.nth(1) {
             IDENT | ESCAPED_IDENT | COLON2 => true,
-            HASH => {
-                matches!(self.nth(2), LPAREN)
-                    && matches!(
-                        self.nth(self.after_balanced_parens(2)),
-                        IDENT | ESCAPED_IDENT
-                    )
-            }
-            LBRACKET => {
-                matches!(
-                    self.nth(self.after_balanced_brackets(1)),
-                    IDENT | ESCAPED_IDENT
-                )
-            }
+            HASH | LBRACKET => self
+                .after_named_type()
+                .is_some_and(|n| matches!(self.nth(n), IDENT | ESCAPED_IDENT)),
             _ => false,
         }
     }
@@ -1243,6 +1231,7 @@ impl<'s> Parser<'s> {
             KW_class | KW_interface | KW_virtual if self.sv_at_class_decl() => self.class_decl(),
             KW_clocking => self.clocking_decl(),
             KW_default if self.nth(1) == KW_clocking => self.clocking_decl(),
+            KW_default if self.nth(1) == KW_disable => self.default_disable_decl(),
             KW_global if self.nth(1) == KW_clocking => self.clocking_decl(),
             KW_property => self.property_decl(),
             KW_sequence => self.sequence_decl(),
@@ -1283,29 +1272,35 @@ impl<'s> Parser<'s> {
     /// instantiation's second name is followed by its array and its
     /// connections; a statement's name by an operator.
     pub(super) fn sv_at_declaration(&self) -> bool {
-        let mut n = 0usize;
-        if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
+        let Some(n) = self.after_named_type() else {
             return false;
-        }
-        n += 1;
-        while self.nth(n) == COLON2 {
-            if !matches!(self.nth(n + 1), IDENT | ESCAPED_IDENT) {
-                return false;
-            }
-            n += 2;
-        }
-        // A class type's parameter values, then the type's packed
-        // dimensions, then the declared name.
-        if matches!(self.nth(n), HASH) && matches!(self.nth(n + 1), LPAREN) {
-            n = self.after_balanced_parens(n + 1);
-        }
-        n = self.after_balanced_brackets(n);
+        };
         if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
             return false;
         }
         // The declared name's own dimensions precede what ends the item.
         let after = self.after_balanced_brackets(n + 1);
         !matches!(self.nth(after), LPAREN | HASH)
+    }
+
+    /// The token after a possibly specialized, scoped type name and its
+    /// packed dimensions.
+    fn after_named_type(&self) -> Option<usize> {
+        let mut n = 0usize;
+        loop {
+            if !matches!(self.nth(n), IDENT | ESCAPED_IDENT) {
+                return None;
+            }
+            n += 1;
+            if self.nth(n) == HASH && self.nth(n + 1) == LPAREN {
+                n = self.after_balanced_parens(n + 1);
+            }
+            if self.nth(n) != COLON2 {
+                break;
+            }
+            n += 1;
+        }
+        Some(self.after_balanced_brackets(n))
     }
 
     /// The index of the first token after the balanced `( ... )` that
@@ -1954,9 +1949,9 @@ impl<'s> Parser<'s> {
         self.leave();
     }
 
-    /// `with ( expression )` after a call, or `with [ expression ]` after
-    /// an expression of a streaming concatenation (§A.8.1, §7.12.2,
-    /// §11.4.14.2).
+    /// `with ( expression )` after an array method, `with [ expression ]`
+    /// in a streaming concatenation, or an inline randomization constraint
+    /// with an optional identifier list (§7.12.2, §11.4.14.2, §18.7).
     pub(super) fn opt_with_clause(&mut self) {
         if !self.at(KW_with) {
             return;
@@ -1965,15 +1960,22 @@ impl<'s> Parser<'s> {
         self.bump();
         if self.at(LBRACKET) {
             self.select();
+        } else if self.at(LPAREN) && self.nth(self.after_balanced_parens(0)) == LBRACE {
+            self.bump();
+            if !self.at(RPAREN) {
+                loop {
+                    self.name();
+                    if !self.eat(COMMA) {
+                        break;
+                    }
+                }
+            }
+            self.expect(RPAREN);
+            self.constraint_block();
+        } else if self.at(LBRACE) {
+            self.constraint_block();
         } else {
-            // `with ( names ) { constraints }` and `with { constraints }`:
-            // the inline constraints of a `randomize` (§18.7).
-            if self.at_paren_expr() {
-                self.paren_expr();
-            }
-            if self.at(LBRACE) {
-                self.constraint_block();
-            }
+            self.paren_expr();
         }
         self.complete(mark);
     }
