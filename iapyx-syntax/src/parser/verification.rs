@@ -444,6 +444,7 @@ impl<'s> Parser<'s> {
         if self.is_sv() && (self.at(EQUIV) || (implication && self.at(ARROW))) {
             self.open_before(start, BINARY_EXPR);
             self.bump();
+            self.attributes();
             self.boolean_expr();
             self.complete(start);
         }

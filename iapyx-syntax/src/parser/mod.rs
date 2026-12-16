@@ -3244,14 +3244,15 @@ impl<'s> Parser<'s> {
     /// The expression of a left-hand side: a hierarchical identifier with
     /// selects, or a concatenation (§A.4.2). A `<=` after it is the
     /// nonblocking assignment, never the operator. A task called as a
-    /// statement takes no attribute instance before its arguments.
+    /// statement takes an attribute instance before its arguments in
+    /// IEEE 1800 only (A.6.9, A.8.2 `tf_call`); IEEE 1364 has none there.
     fn lvalue_expr(&mut self) {
         if self.is_sv() && self.at_stream_concat() {
             self.stream_concat();
         } else if self.at(LBRACE) {
             self.concat();
         } else {
-            self.path_from(false, false);
+            self.path_from(false, self.is_sv());
         }
     }
 
@@ -3493,14 +3494,14 @@ impl<'s> Parser<'s> {
             }
             LBRACE => self.concat(),
             // `expression` takes an attribute instance only after an
-            // operator (A.8.1).
+            // operator (A.8.3).
             LPAREN if self.at_attribute() => {
                 self.error(
                     "an attribute instance may stand before an operand only after a unary \
                      operator, a binary operator or the `?` of a conditional",
                 );
                 self.attributes();
-                self.primary();
+                self.operand();
             }
             LPAREN if self.at_paren_expr() => {
                 let mark = self.start(PAREN_EXPR);
@@ -3592,7 +3593,7 @@ impl<'s> Parser<'s> {
     /// §10.2); in IEEE 1800 with the scope operator `::` (§6.20.2) and the
     /// `with` clause of a call (§7.12.2). In an expression an attribute
     /// instance may stand between the name and the argument list of a call,
-    /// `f (* k *) (b)` (IEEE 1800 §A.8.5).
+    /// `f (* k *) (b)` (IEEE 1800 §A.8.2).
     fn path_or_call(&mut self) {
         self.path_from(false, true);
     }

@@ -2406,7 +2406,7 @@ fn an_attribute_instance_after_an_operator_is_read_and_dropped() {
 #[test]
 fn a_call_takes_an_attribute_instance_before_its_argument_list() {
     // `hierarchical_identifier [ attribute_instance ] ( list_of_arguments )`
-    // of IEEE 1800 (A.8.5), which Icarus Verilog 13.0 reads in its
+    // of IEEE 1800 (A.8.2), which Icarus Verilog 13.0 reads in its
     // Verilog-2005 mode as well.
     for language in [Language::Verilog2005, Language::SystemVerilog] {
         let parsed = language
@@ -2427,7 +2427,9 @@ fn a_call_takes_an_attribute_instance_before_its_argument_list() {
             .map(|node| node.text().to_owned())
             .collect();
         assert_eq!(instances, ["(* k1 *)", "(* k2 = 1 *)"], "{language:?}");
-        // An argument takes one before it.
+        // An argument takes one before it: an iapyx extension, since an
+        // ordered argument is an expression (A.8.3); Icarus Verilog 13.0
+        // rejects it and Verilator 5.054 accepts it.
         let parsed = language
             .parse("module m; reg a, b, c; initial a = f((* k1 *) b, (* k2 *) c); endmodule");
         assert!(parsed.is_ok(), "{language:?}:\n{}", parsed.render("test.v"));
@@ -2439,17 +2441,35 @@ fn a_call_takes_an_attribute_instance_before_its_argument_list() {
             .map(|expr| expr.text().to_owned())
             .collect();
         assert_eq!(arguments, ["b", "c"], "{language:?}");
-        // A task called as a statement takes none, nor does a system task.
-        for statement in [
-            "module m; task t(input a); endtask initial t (* k *) (1); endmodule",
-            "module m; reg b; initial $display (* k *) (b); endmodule",
-        ] {
-            assert!(
-                !language.parse(statement).is_ok(),
-                "{language:?}: {statement}"
-            );
-        }
+        // A system task takes none.
+        let system = "module m; reg b; initial $display (* k *) (b); endmodule";
+        assert!(!language.parse(system).is_ok(), "{language:?}: {system}");
+        // A task called as a statement takes one in IEEE 1800 only
+        // (A.6.9, A.8.2); Icarus Verilog 13.0 rejects it in 2012 mode.
+        let task = "module m; task t(input a); endtask initial t (* k *) (1); endmodule";
+        let parsed = language.parse(task);
+        assert_eq!(
+            parsed.is_ok(),
+            language == Language::SystemVerilog,
+            "{language:?}:\n{}",
+            parsed.render("test.v")
+        );
     }
+}
+
+#[test]
+fn an_attribute_instance_after_a_binary_operator_of_a_constraint_is_read() {
+    let source = "class c; rand bit a, b; constraint k { a <-> (* k *) b; if (a -> (* k *) b) a; if (a <-> (* k *) b) a; } endclass";
+    let parsed = Language::SystemVerilog.parse(source);
+    assert!(parsed.is_ok(), "{}", parsed.render("test.sv"));
+}
+
+#[test]
+fn a_misplaced_attribute_instance_keeps_a_unary_operand() {
+    let parsed = Language::Verilog2005
+        .parse("module m; reg b, c; reg [3:0] r; initial r = {(* k *) -b, c}; endmodule");
+    assert_eq!(parsed.diagnostics().len(), 1, "{}", parsed.render("test.v"));
+    assert!(parsed.syntax().descendant(UNARY_EXPR).is_some());
 }
 
 #[test]

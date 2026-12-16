@@ -473,17 +473,17 @@ const ICARUS_SYNTAX: &[(&str, &str, &str)] = &[
     (
         "an attribute instance before a concatenation operand",
         "module top; reg b, c; reg [3:0] r; initial r = {(* k *) b, c}; endmodule\n",
-        "`expression` takes an `attribute_instance` after an operator only (IEEE 1364-2005 A.8.1); Icarus Verilog 13.0 reports a syntax error",
+        "`expression` takes an `attribute_instance` after an operator only (IEEE 1364-2005 A.8.3; the operands of a concatenation, A.8.1, are expressions); Icarus Verilog 13.0 reports a syntax error",
     ),
     (
         "an attribute instance before a replication operand",
         "module top; reg b; reg [3:0] r; initial r = {2{(* k *) b}}; endmodule\n",
-        "`expression` takes an `attribute_instance` after an operator only (IEEE 1364-2005 A.8.1); Icarus Verilog 13.0 reports a syntax error",
+        "`expression` takes an `attribute_instance` after an operator only (IEEE 1364-2005 A.8.3; the operands of a concatenation, A.8.1, are expressions); Icarus Verilog 13.0 reports a syntax error",
     ),
     (
         "an attribute instance before a bare operand",
         "module top; reg b; reg [3:0] r; initial r = (* k *) b; endmodule\n",
-        "`expression` takes an `attribute_instance` after an operator only (IEEE 1364-2005 A.8.1); Icarus Verilog 13.0 reports a syntax error",
+        "`expression` takes an `attribute_instance` after an operator only (IEEE 1364-2005 A.8.3; the operands of a concatenation, A.8.1, are expressions); Icarus Verilog 13.0 reports a syntax error",
     ),
 ];
 
