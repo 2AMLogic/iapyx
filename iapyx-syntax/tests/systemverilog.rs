@@ -893,6 +893,48 @@ fn structs_unions_enums_and_typedefs() {
 }
 
 #[test]
+fn a_struct_member_reads_its_type_past_its_attributes_and_rand_qualifier() {
+    // §A.2.2.1 `struct_union_member ::= { attribute_instance }
+    // [ random_qualifier ] data_type_or_void
+    // list_of_variable_decl_assignments ;`: the attribute instances and the
+    // `rand` / `randc` qualifier (§18.4) stand in the member before its type.
+    for (member, type_text, data_type) in [
+        ("bit [3:0] plain;", Some("bit"), None),
+        ("(* keep *) bit [3:0] attributed;", Some("bit"), None),
+        ("rand bit [3:0] random;", Some("bit"), None),
+        ("randc bit [3:0] cyclic;", Some("bit"), None),
+        ("(* keep *) rand bit [3:0] both;", Some("bit"), None),
+        (
+            "(* keep, mark_debug = \"true\" *) randc bit [3:0] two;",
+            Some("bit"),
+            None,
+        ),
+        ("void none;", Some("void"), None),
+        ("(* keep *) void none;", Some("void"), None),
+        ("rand void none;", Some("void"), None),
+        ("rand event ev;", Some("event"), None),
+        ("rand logic signed [7:0] bus;", Some("logic"), None),
+        ("rand int a, b;", Some("int"), None),
+        ("named_t x;", Some("named_t"), Some("named_t")),
+        ("rand named_t x;", Some("named_t"), Some("named_t")),
+    ] {
+        let parsed = ok(&format!(
+            "module m; typedef struct {{ {member} }} t; endmodule"
+        ));
+        let structure = ast::StructDecl::cast(node(&parsed, STRUCT_DECL)).unwrap();
+        let members: Vec<_> = structure.members().collect();
+        assert_eq!(members.len(), 1, "{member}");
+        assert_eq!(members[0].type_text(), type_text, "{member}");
+        let data_type_of = members[0].data_type();
+        assert_eq!(
+            data_type_of.as_ref().map(|data_type| data_type.text()),
+            data_type,
+            "{member}"
+        );
+    }
+}
+
+#[test]
 fn typedef_declarations_distinguish_forward_declarations_from_definitions() {
     for (declaration, is_forward) in [
         ("typedef s;", true),
