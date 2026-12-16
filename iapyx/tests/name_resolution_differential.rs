@@ -7,6 +7,14 @@
 //! name resolution with no diagnostic, and a program both refuse must make it
 //! report the name they refuse, in the instance they refuse it in.
 //!
+//! The programs about declaration order (IEEE 1800 §6.5, §3.12.1) are the
+//! other way round: both references accept a use before the declaration of a
+//! task or a function, which the standard permits (§13.7), and those are in
+//! `ACCEPTED`; Icarus Verilog refuses a net or a variable used before its
+//! declaration while Verilator accepts it, so that disagreement has a test
+//! of its own, as does the `$unit::` forward reference the standard's own
+//! example marks illegal.
+//!
 //! The programs are about upward name referencing from an element that is
 //! instantiated more than once (IEEE 1800 §23.8): each instance of `child`
 //! resolves `l.q` through the instances that enclose it, so one name may
@@ -107,6 +115,48 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module mid; leaf l(); child c(); endmodule\n",
             "module top; mid m1(); mid m2(); endmodule\n",
             "module child; wire z; assign z = l.q; endmodule\n",
+        ),
+    ),
+    (
+        "declared_before_the_use",
+        "module top; wire a = 1; wire y = a; initial $display(y); endmodule\n",
+    ),
+    (
+        "function_declared_after_its_call",
+        concat!(
+            "module top; int r; initial r = f(1);\n",
+            "  function int f(int y); return y + 1; endfunction\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "task_declared_after_its_call",
+        concat!(
+            "module top; initial t;\n",
+            "  task t; $display(\"t\"); endtask\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "unit_function_declared_after_its_call",
+        concat!(
+            "task t; int x; x = f(1); endtask\n",
+            "function int f(int y); return y + 1; endfunction\n",
+            "module top; initial t; endmodule\n",
+        ),
+    ),
+    (
+        "instance_declared_after_the_hierarchical_name",
+        concat!(
+            "module leaf; wire q = 1; endmodule\n",
+            "module top; wire z; assign z = u.q; leaf u(); endmodule\n",
+        ),
+    ),
+    (
+        "later_declaration_leaves_the_earlier_one_visible",
+        concat!(
+            "int x = 1;\n",
+            "module top; initial $display(x); int x = 2; endmodule\n",
         ),
     ),
 ];
@@ -325,6 +375,78 @@ fn upward_lookup_from_a_live_generate_block_matches_icarus() {
             let error = verilator(&source).expect_err("Verilator rejects the upward reference");
             assert!(error.contains("scope/variable: 'l'"), "{version}: {error}");
         }
+    }
+    fs::remove_dir_all(work).unwrap();
+}
+
+/// A net or a variable is declared before it is used, wherever the use is
+/// (§6.5). Icarus Verilog follows the clause and refuses each program.
+/// Verilator 5.054 reads a name as visible in its whole scope and accepts
+/// them, so none of them can be in `REJECTED`.
+#[test]
+fn use_before_declaration_matches_icarus_and_the_standard() {
+    let programs = [
+        "module top;\n  assign z = 1;\n  wire z;\nendmodule\n",
+        "module top;\n  initial v = 1;\n  int v;\nendmodule\n",
+        concat!(
+            "task t;\n  int x;\n  x = 5 + b;\nendtask\n",
+            "bit b;\n",
+            "module top; initial t; endmodule\n",
+        ),
+    ];
+    let work = scratch_directory("declaration-order");
+    for (index, program) in programs.iter().enumerate() {
+        let ours = ours(program).unwrap();
+        assert_eq!(ours.len(), 1, "case {index}: {ours:?}");
+        assert!(
+            ours[0].contains("is used before its declaration"),
+            "case {index}: {ours:?}"
+        );
+        let source = work.join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in references() {
+            if name == "iverilog" {
+                let error = iverilog(&source, &work, index)
+                    .expect_err("Icarus Verilog refuses the use before the declaration");
+                assert!(error.contains("error:"), "{version}: {error}");
+            } else {
+                verilator(&source).unwrap_or_else(|error| {
+                    panic!("Verilator {version} refuses the program, as §6.5 requires; update docs/name-resolution-coverage.md: {error}")
+                });
+            }
+        }
+    }
+    fs::remove_dir_all(work).unwrap();
+}
+
+/// `$unit::` does not reach a name the compilation unit defines later
+/// (§3.12.1). Both references accept the program, against the clause: Icarus
+/// Verilog reads `$unit::` over the whole compilation unit, and Verilator
+/// reads every name that way.
+#[test]
+fn unit_qualification_forward_reference_matches_the_standard_not_the_references() {
+    let program = concat!(
+        "task t;\n  int x;\n  x = 5 + $unit::b;\nendtask\n",
+        "bit b;\n",
+        "module top; initial t; endmodule\n",
+    );
+    let ours = ours(program).unwrap();
+    assert_eq!(ours.len(), 1, "{ours:?}");
+    assert!(
+        ours[0].contains("is used before its declaration"),
+        "{ours:?}"
+    );
+    let work = scratch_directory("unit-order");
+    let source = work.join("top.sv");
+    fs::write(&source, program).unwrap();
+    for (name, _, version) in references() {
+        let accepted = match name {
+            "iverilog" => iverilog(&source, &work, 0),
+            _ => verilator(&source),
+        };
+        accepted.unwrap_or_else(|error| {
+            panic!("{name} {version} refuses the program, as §3.12.1 requires; update docs/name-resolution-coverage.md: {error}")
+        });
     }
     fs::remove_dir_all(work).unwrap();
 }

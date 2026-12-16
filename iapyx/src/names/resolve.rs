@@ -6,12 +6,15 @@
 //! imports (an explicit import is a symbol of the scope), then what its
 //! wildcard imports export, and only then the enclosing scope. Icarus
 //! Verilog 13.0 reads it the same way: a wildcard import of a block hides
-//! a declaration of the enclosing module.
+//! a declaration of the enclosing module. A declaration that follows the
+//! use is not visible to it (§6.5, §3.12.1): the search passes over it, and
+//! a miss names it when nothing else is found.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use iapyx_syntax::ast::{AstNode, ClassDecl};
 use iapyx_syntax::syntax::SyntaxNode;
+use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
 
 use super::build::Builder;
@@ -30,6 +33,25 @@ pub(crate) enum Miss {
     NotFound,
     /// More than one wildcard import exports the name, from these packages.
     Ambiguous(Vec<ElementId>),
+    /// The nearest scope that declares the name declares it after the use,
+    /// so the declaration is not visible there (IEEE 1800 §6.5, §3.12.1).
+    DeclaredLater(SymbolId),
+}
+
+/// Where a name is used: its file and where it starts.
+#[derive(Clone, Copy)]
+pub(crate) struct Use {
+    pub file: FileId,
+    pub start: TextSize,
+}
+
+impl Use {
+    fn at(file: FileId, node: &SyntaxNode) -> Self {
+        Self {
+            file,
+            start: node.text_range().start,
+        }
+    }
 }
 
 /// The methods every value of a built-in type has, the array methods of
@@ -162,13 +184,58 @@ impl Tables<'_> {
     }
 }
 
+/// Whether the declaration of `symbol`, in the names `scope` holds, is
+/// visible to a name used at `used`. A net or a variable is declared before
+/// it is used (IEEE 1800 §6.5). In the compilation unit, only a task or a
+/// function and a name of a global name space may be defined after the
+/// reference (§3.12.1, §13.7, §23.3.2); `$unit::` does not change that. A
+/// symbol declared in another scope, which an import brings in, is visible
+/// where the import is.
+fn declared_before(t: &Tables, scope: ScopeId, symbol: SymbolId, used: Option<Use>) -> bool {
+    let Some(used) = used else {
+        return true;
+    };
+    let declaration = &t.symbols[symbol];
+    if declaration.scope != scope {
+        return true;
+    }
+    let global = |element: ElementId| {
+        t.elements[element].kind.is_instantiated()
+            || matches!(
+                t.elements[element].kind,
+                ElementKind::Package | ElementKind::Primitive | ElementKind::Config
+            )
+    };
+    let ordered = match &declaration.kind {
+        SymbolKind::Net | SymbolKind::Var | SymbolKind::Port { .. } => true,
+        SymbolKind::Function | SymbolKind::Task => false,
+        SymbolKind::Element(element) => {
+            t.scopes[scope].kind == ScopeKind::Unit && !global(*element)
+        }
+        _ => t.scopes[scope].kind == ScopeKind::Unit,
+    };
+    !ordered || (declaration.file, declaration.node.text_range().start) < (used.file, used.start)
+}
+
 /// Finds the simple name `name` as seen from `start`: each scope up to
-/// `$unit`, its declarations, then its wildcard imports (§23.8).
-fn lookup(t: &Tables, start: ScopeId, name: &str) -> Result<(ScopeId, SymbolId), Miss> {
+/// `$unit`, its declarations, then its wildcard imports (§23.8). A
+/// declaration that follows the use is not visible to it (§6.5, §23.7), so
+/// the search goes on; when nothing else is found, the name that was passed
+/// is what the miss reports.
+fn lookup(
+    t: &Tables,
+    start: ScopeId,
+    name: &str,
+    used: Option<Use>,
+) -> Result<(ScopeId, SymbolId), Miss> {
     let mut scope = Some(start);
+    let mut later = None;
     while let Some(id) = scope {
         if let Some(&symbol) = t.scopes[id].symbols.get(name) {
-            return Ok((id, symbol));
+            if declared_before(t, id, symbol, used) {
+                return Ok((id, symbol));
+            }
+            later = later.or(Some(symbol));
         }
         if let Some(base) = t.scopes[id]
             .element
@@ -198,7 +265,10 @@ fn lookup(t: &Tables, start: ScopeId, name: &str) -> Result<(ScopeId, SymbolId),
         }
         scope = t.scopes[id].parent;
     }
-    Err(Miss::NotFound)
+    Err(match later {
+        Some(symbol) => Miss::DeclaredLater(symbol),
+        None => Miss::NotFound,
+    })
 }
 
 /// The original declaration published by a package (§26.6).
@@ -317,8 +387,10 @@ impl Builder {
         }
     }
 
-    fn lookup(&mut self, scope: ScopeId, name: &str) -> Result<SymbolId, Miss> {
-        let (source, symbol) = lookup(&self.tables(), scope, name)?;
+    /// The simple name `name` as seen from `scope`; `used` is where, so
+    /// that a declaration which follows the use is not found.
+    fn lookup(&mut self, scope: ScopeId, name: &str, used: Option<Use>) -> Result<SymbolId, Miss> {
+        let (source, symbol) = lookup(&self.tables(), scope, name, used)?;
         if self.scopes[source].kind == ScopeKind::Package
             && !self.scopes[source].symbols.contains_key(name)
         {
@@ -339,6 +411,35 @@ impl Builder {
         Ok(symbol)
     }
 
+    /// Where the name `node` is used, for the order of declarations; `None`
+    /// in the port list of a module header, whose names bind to the
+    /// declarations of the body wherever those are written (§23.2.2.1).
+    fn used(&self, file: FileId, node: &SyntaxNode) -> Option<Use> {
+        (!self.binding_ports).then(|| Use::at(file, node))
+    }
+
+    /// The diagnostic of a name used before its declaration: what is
+    /// declared, and where, with the file when it is not the file of the use.
+    fn used_before(&self, symbol: SymbolId, file: FileId) -> String {
+        let declaration = &self.symbols[symbol];
+        let kind = declaration.kind.as_str();
+        let kind = kind
+            .strip_prefix("an ")
+            .or_else(|| kind.strip_prefix("a "))
+            .unwrap_or(kind);
+        let range = declaration.node.text_range();
+        let where_ = self.position(declaration.file, range);
+        let where_ = if declaration.file == file {
+            where_
+        } else {
+            format!("{}:{where_}", self.files[declaration.file].name)
+        };
+        format!(
+            "`{}` is used before its declaration: the {kind} is declared at {where_}",
+            declaration.name
+        )
+    }
+
     fn miss(&mut self, file: FileId, node: &SyntaxNode, name: &str, miss: Miss) {
         let range = node.text_range();
         match miss {
@@ -349,6 +450,10 @@ impl Builder {
                     "`{name}` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import"
                 ),
             ),
+            Miss::DeclaredLater(symbol) => {
+                let message = self.used_before(symbol, file);
+                self.error(file, range, message);
+            }
             Miss::Ambiguous(packages) => {
                 let names: Vec<&str> = packages
                     .iter()
@@ -423,7 +528,7 @@ impl Builder {
         {
             return Some(package);
         }
-        match self.lookup(scope, name) {
+        match self.lookup(scope, name, self.used(file, node)) {
             Ok(symbol) => match self.symbols[symbol].kind {
                 SymbolKind::Element(element)
                     if self.elements[element].kind == ElementKind::Package =>
@@ -479,7 +584,7 @@ impl Builder {
                 ));
                 if let Some(member) = member {
                     // A named export is itself a use of a wildcard candidate.
-                    let binding = self.lookup(scope, &member).ok();
+                    let binding = self.lookup(scope, &member, None).ok();
                     let actual = self.scopes[scope]
                         .imported
                         .get(&package)
@@ -560,7 +665,7 @@ impl Builder {
                     matches!(self.symbols[symbol].kind, SymbolKind::Element(element)
                         if self.elements[element].kind == ElementKind::Interface)
                 });
-                let lexical = self.lookup(scope, &name);
+                let lexical = self.lookup(scope, &name, self.used(file, &pending.node));
                 let data_type =
                     lexical
                         .as_ref()
@@ -952,7 +1057,7 @@ impl Builder {
         else {
             return;
         };
-        match self.lookup(scope, &name) {
+        match self.lookup(scope, &name, self.used(file, path.syntax())) {
             Ok(symbol) => match self.symbols[symbol].kind {
                 SymbolKind::Element(base) if self.elements[base].kind == ElementKind::Class => {
                     self.elements[element].base = Some(base);
@@ -1050,6 +1155,7 @@ impl Builder {
                         self.walk(inner, file, &child);
                     }
                 }
+                MODULE_HEADER => self.walk_header(scope, file, &child),
                 NET_ASSIGN => self.walk_net_assignment(scope, file, &child),
                 INSTANTIATION => {
                     self.check_connections(scope, file, &child);
@@ -1069,6 +1175,41 @@ impl Builder {
                 kind if opens_scope(kind) => {}
                 IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
                 _ => self.walk(scope, file, &child),
+            }
+        }
+    }
+
+    /// A module header. The name of a non-ANSI port and the expression of
+    /// an explicit port, `.external(internal)`, bind to the declarations of
+    /// the body, wherever those are written (IEEE 1800 §23.2.2.1), so the
+    /// order of declarations does not apply to them; the rest of the header,
+    /// the default value of an ANSI port included, is read as written.
+    fn walk_header(&mut self, scope: ScopeId, file: FileId, header: &SyntaxNode) {
+        for child in header.children() {
+            if child.kind() != PORT_LIST {
+                self.walk(scope, file, &child);
+                continue;
+            }
+            for port in child.children() {
+                match port.kind() {
+                    PORT => {
+                        self.binding_ports = true;
+                        self.walk(scope, file, &port);
+                        self.binding_ports = false;
+                    }
+                    PORT_DECL => {
+                        for part in port.children() {
+                            if part.kind() == ARG_LIST {
+                                self.binding_ports = true;
+                                self.walk(scope, file, &part);
+                                self.binding_ports = false;
+                            } else {
+                                self.walk(scope, file, &part);
+                            }
+                        }
+                    }
+                    _ => self.walk(scope, file, &port),
+                }
             }
         }
     }
@@ -1180,8 +1321,14 @@ impl Builder {
                 .cloned()
                 .collect();
             for port in ports {
-                let target = match self.lookup(scope, &port) {
+                let used = self.used(file, &wildcard);
+                let target = match self.lookup(scope, &port, used) {
                     Ok(symbol) => Some(symbol),
+                    Err(Miss::DeclaredLater(symbol)) => {
+                        let message = self.used_before(symbol, file);
+                        self.error(file, wildcard.text_range(), message);
+                        None
+                    }
                     Err(_) => {
                         self.error(
                             file,
@@ -1355,7 +1502,7 @@ impl Builder {
         let Some(text) = path::identifier(&name) else {
             return;
         };
-        let target = match self.lookup(scope, &text) {
+        let target = match self.lookup(scope, &text, self.used(file, &name)) {
             Ok(symbol) => Some(symbol),
             Err(miss) => {
                 self.miss(file, &name, &text, miss);
@@ -1394,7 +1541,7 @@ impl Builder {
             let parsed = path::parse(&node);
             let missing_net = matches!(parsed.segments.as_slice(), [name]
                 if !name.system && name.keyword.is_none() && name.selects.is_empty()
-                    && self.lookup(scope, &name.text) == Err(Miss::NotFound));
+                    && self.lookup(scope, &name.text, self.used(file, &node)) == Err(Miss::NotFound));
             if !missing_net {
                 self.walk(scope, file, &child);
                 continue;
@@ -1466,7 +1613,7 @@ impl Builder {
             return match first.keyword {
                 Some("this") | Some("super") => Resolved::single(Some(Target::Builtin), None),
                 _ if first.system => Resolved::single(Some(Target::Builtin), None),
-                _ => match self.lookup(scope, &first.text) {
+                _ => match self.lookup(scope, &first.text, self.used(file, node)) {
                     Ok(symbol) => Resolved::single(Some(Target::Symbol(symbol)), None),
                     Err(miss) => {
                         self.miss(file, node, &first.text, miss);
@@ -1778,9 +1925,10 @@ impl Builder {
     /// The first name of `a.b`, searched where the name is written and
     /// then upward through the enclosing instances (§23.8).
     fn head(&mut self, scope: ScopeId, file: FileId, text: &str, first: &Segment) -> Head {
-        match self.lookup(scope, &first.text) {
+        let found = self.lookup(scope, &first.text, self.used(file, &first.node));
+        match found {
             Ok(symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Element(id) if self.elements[id].kind.is_instantiated()) => {
-                Head::Upward(self.upward(scope, file, text, first))
+                Head::Upward(self.upward(scope, file, text, first, &Miss::NotFound))
             }
             Ok(symbol) => {
                 if let SymbolKind::ConditionalScope(branches) = &self.symbols[symbol].kind {
@@ -1793,7 +1941,9 @@ impl Builder {
                 }
                 Head::Lexical(self.cursor_of(symbol, self.site(scope)))
             }
-            Err(Miss::NotFound) => Head::Upward(self.upward(scope, file, text, first)),
+            Err(miss @ (Miss::NotFound | Miss::DeclaredLater(_))) => {
+                Head::Upward(self.upward(scope, file, text, first, &miss))
+            }
             Err(miss) => {
                 self.miss(file, &first.node, &first.text, miss);
                 Head::Lexical(None)
@@ -1806,13 +1956,17 @@ impl Builder {
     /// instance, then the top-level instances under `$root` (IEEE 1800
     /// §23.8). An element instantiated in more than one place resolves the
     /// name in each of its instances, so one name may be found by some and
-    /// not by others; each that does not find it is reported.
+    /// not by others; each that does not find it is reported. `miss` is why
+    /// the scopes where the name is written did not find it: a declaration
+    /// that follows the use is the reason to give when no instance finds
+    /// the name either.
     fn upward(
         &mut self,
         scope: ScopeId,
         file: FileId,
         text: &str,
         first: &Segment,
+        miss: &Miss,
     ) -> Vec<(InstanceId, Option<Cursor>)> {
         let name = first.text.as_str();
         let sites = match self.element_of(scope) {
@@ -1825,28 +1979,45 @@ impl Builder {
         };
         let found: Vec<(InstanceId, Option<Cursor>)> = sites
             .iter()
-            .map(|&site| (site, self.search_upward(site, name)))
+            .map(|&site| {
+                (
+                    site,
+                    self.search_upward(site, name, self.used(file, &first.node)),
+                )
+            })
             .collect();
         let missing: Vec<InstanceId> = found
             .iter()
             .filter(|(_, found)| found.is_none())
             .map(|(site, _)| *site)
             .collect();
-        if !missing.is_empty() {
-            let reason = "no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance";
-            let message = if missing.len() == sites.len() {
-                format!("`{name}` is not declared: {reason} ({text})")
-            } else {
+        let reason = "no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance";
+        let message = match miss {
+            Miss::DeclaredLater(symbol) if missing.len() == sites.len() => {
+                Some(format!("{} ({text})", self.used_before(*symbol, file)))
+            }
+            _ if missing.is_empty() => None,
+            _ if missing.len() == sites.len() => {
+                Some(format!("`{name}` is not declared: {reason} ({text})"))
+            }
+            _ => {
                 let where_ = self.among(&missing);
-                format!("`{name}` is not declared {where_}: {reason} ({text})")
-            };
+                Some(format!(
+                    "`{name}` is not declared {where_}: {reason} ({text})"
+                ))
+            }
+        };
+        if let Some(message) = message {
             self.error(file, first.node.text_range(), message);
         }
         found
     }
 
-    /// The upward search of `name` from the instance `site`.
-    fn search_upward(&self, site: InstanceId, name: &str) -> Option<Cursor> {
+    /// The upward search of `name` from the instance `site`. In `site`
+    /// itself the search is over the scopes the name is written in, so a
+    /// declaration that follows the use at `used` is not visible there
+    /// either (§6.5, §23.7).
+    fn search_upward(&self, site: InstanceId, name: &str, used: Option<Use>) -> Option<Cursor> {
         let mut current = site;
         while current != ROOT {
             let instance = &self.instances[current];
@@ -1859,7 +2030,9 @@ impl Builder {
             }
             let mut lexical = Some(instance.scope);
             while let Some(id) = lexical {
-                if let Some(&symbol) = self.scopes[id].symbols.get(name) {
+                if let Some(&symbol) = self.scopes[id].symbols.get(name).filter(|&symbol| {
+                    current != site || declared_before(&self.tables(), id, *symbol, used)
+                }) {
                     return self.cursor_of(symbol, instance.parent);
                 }
                 if self.scopes[id].element.is_some() {
@@ -1889,7 +2062,7 @@ impl Builder {
         text: &str,
         first: &Segment,
     ) -> Option<Cursor> {
-        match self.lookup(scope, &first.text) {
+        match self.lookup(scope, &first.text, self.used(file, &first.node)) {
             Ok(symbol) => match self.symbols[symbol].kind {
                 SymbolKind::Element(element)
                     if self.elements[element].kind == ElementKind::Package =>
@@ -1977,7 +2150,7 @@ impl Builder {
                 }
             },
             Cursor::Scope(scope, _) if scope == self.unit => {
-                match self.lookup(scope, &segment.text) {
+                match self.lookup(scope, &segment.text, self.used(file, &segment.node)) {
                     Ok(symbol) => self.cursor_of(symbol, None),
                     Err(miss) => {
                         self.miss(file, &segment.node, &segment.text, miss);
@@ -2447,7 +2620,7 @@ pub(crate) fn lookup_lexical(
     scope: ScopeId,
     name: &str,
 ) -> Result<SymbolId, Miss> {
-    lookup(&design.tables(), scope, name).map(|(_, symbol)| symbol)
+    lookup(&design.tables(), scope, name, None).map(|(_, symbol)| symbol)
 }
 
 /// The design element named `name` at the compilation unit.
