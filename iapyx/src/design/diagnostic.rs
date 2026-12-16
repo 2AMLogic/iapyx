@@ -49,9 +49,9 @@ pub enum Code {
     Recursion,
     /// A literal that cannot be read as written.
     Literal,
-    /// A range whose bounds are not integer literals.
+    /// A range whose bounds could not be evaluated or represented.
     Range,
-    /// A parameter whose value is not evaluated.
+    /// A parameter declaration or constant evaluation that failed.
     Parameter,
     /// A gate or switch with the wrong number of terminals.
     Gate,

@@ -82,7 +82,7 @@ pub struct Place {
 
 /// One unit of text that was parsed: a file, or the preprocessed text of a
 /// compilation unit with the preprocessor's map back to its files.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SourceUnit {
     name: String,
     text: Arc<str>,

@@ -11,14 +11,14 @@
 //! `docs/elaborated-design.md`.
 //!
 //! ```
-//! use iapyx::elab::{elaborate, Options};
+//! use iapyx::elab::{elaborate, SourceFile};
 //! use iapyx::design::SourceUnit;
 //! use std::sync::Arc;
 //!
 //! let text = "module m(input wire a, output wire y); assign y = ~a; endmodule\n";
 //! let parse = iapyx_syntax::parse(text);
 //! let unit = SourceUnit::file("m.v", Arc::from(text));
-//! let elaborated = elaborate(&parse, unit, &Options::default());
+//! let elaborated = elaborate(vec![SourceFile::with_source(parse, unit)], None);
 //! assert!(!elaborated.has_errors(), "{}", elaborated.render());
 //! let design = &elaborated.design;
 //! let top = design.roots()[0];
@@ -106,6 +106,8 @@ index_type!(
 pub enum DefKind {
     Module,
     Macromodule,
+    Interface,
+    Program,
     /// A gate or switch type of the language.
     Gate(GateKind),
     Udp,
@@ -311,6 +313,8 @@ pub struct Instance {
     /// gate's does.
     pub name: String,
     pub parent: Option<InstanceId>,
+    /// The enclosing scope in the parent instance, including generate blocks.
+    pub parent_scope: Option<ScopeId>,
     pub children: Vec<InstanceId>,
     /// The scope the instance declares its objects in; `None` for a
     /// gate, which declares nothing.
@@ -342,6 +346,15 @@ pub struct NetProps {
     pub delay: Option<Delay>,
 }
 
+/// Where an instance's parameter value came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParameterOrigin {
+    Default,
+    Positional,
+    Named,
+    Defparam,
+}
+
 /// What an object is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ObjKind {
@@ -351,8 +364,10 @@ pub enum ObjKind {
     /// value once evaluated.
     Param {
         local: bool,
-        default: Option<ExprId>,
+        default: Option<Loc>,
         value: Option<Const>,
+        origin: ParameterOrigin,
+        value_loc: Option<Loc>,
     },
     Event,
 }
@@ -419,6 +434,7 @@ pub enum ProcessKind {
 pub struct Process {
     pub kind: ProcessKind,
     pub instance: InstanceId,
+    pub scope: ScopeId,
     pub loc: Loc,
 }
 
@@ -426,6 +442,7 @@ pub struct Process {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Found {
     Instance(InstanceId),
+    Scope(ScopeId),
     Object(ObjectId),
 }
 
@@ -527,13 +544,6 @@ impl Builder {
     }
 
     /// Gives a parameter the lowered expression of its default.
-    pub fn set_param_default(&mut self, object: ObjectId, default: Option<ExprId>) {
-        if let ObjKind::Param { default: slot, .. } = &mut self.design.objects[object.index()].kind
-        {
-            *slot = default;
-        }
-    }
-
     pub fn add_process(&mut self, process: Process) -> ProcessId {
         let id = ProcessId::from(self.design.processes.len() as u32);
         self.design.instances[process.instance.index()]
@@ -696,76 +706,85 @@ impl Design {
         self.sources.position(loc)
     }
 
-    /// The hierarchical name of an instance (IEEE 1364-2005 §12.5):
-    /// `top`, `top.u1`, `top.u1.u2`.
+    /// The hierarchical name of an instance, including enclosing generate scopes.
     pub fn instance_path(&self, instance: InstanceId) -> String {
-        let mut segments = Vec::new();
-        let mut next = Some(instance);
-        while let Some(id) = next {
-            let found = self.instance(id);
-            segments.push(found.name.as_str());
-            next = found.parent;
-        }
-        segments.reverse();
-        segments.join(".")
-    }
-
-    /// The hierarchical name of an object: through the named blocks it is
-    /// declared in, under its instance: `top.u1.r`, `top.blk.i`.
-    pub fn object_path(&self, object: ObjectId) -> String {
-        let object = self.object(object);
-        let mut scope = object.scope;
-        let mut segments = vec![object.name.clone()];
-        while let Some(parent) = self.scope(scope).parent {
-            segments.push(self.scope(scope).name.clone());
-            scope = parent;
-        }
-        let mut path = self.instance_path(self.scope(scope).instance);
-        for segment in segments.iter().rev() {
+        let instance = self.instance(instance);
+        let mut path = instance.parent_scope.map_or_else(String::new, |scope| {
+            let mut path = self.scope_path(scope);
             path.push('.');
-            path.push_str(segment);
-        }
+            path
+        });
+        Self::write_path_name(&mut path, &instance.name);
         path
     }
 
-    /// What a hierarchical path names: an instance or an object, through
-    /// child instances and named blocks.
+    /// The hierarchical name of an instance, generate, or procedural scope.
+    pub fn scope_path(&self, scope: ScopeId) -> String {
+        let found = self.scope(scope);
+        if let Some(parent) = found.parent {
+            let mut path = self.scope_path(parent);
+            path.push('.');
+            Self::write_path_name(&mut path, &found.name);
+            path
+        } else {
+            self.instance_path(found.instance)
+        }
+    }
+
+    /// The hierarchical name of an object, through its enclosing scopes.
+    pub fn object_path(&self, object: ObjectId) -> String {
+        let object = self.object(object);
+        let mut path = self.scope_path(object.scope);
+        path.push('.');
+        Self::write_path_name(&mut path, &object.name);
+        path
+    }
+
+    /// Finds an instance, scope or object by its hierarchical name.
     pub fn find(&self, path: &str) -> Option<Found> {
-        let mut segments = path.split('.');
-        let first = segments.next()?;
+        let segments = path_segments(path)?;
+        let (first, rest) = segments.split_first()?;
         let root = self
             .roots
             .iter()
             .copied()
-            .find(|root| self.instance(*root).name == first)?;
-        let mut instance = root;
-        let mut scope = self.instance(root).scope;
-        for segment in segments {
+            .find(|root| self.instance(*root).name == *first)?;
+        let mut found = Found::Instance(root);
+        for (index, segment) in rest.iter().enumerate() {
+            let scope = match found {
+                Found::Instance(instance) => self.instance(instance).scope?,
+                Found::Scope(scope) => scope,
+                Found::Object(_) => return None,
+            };
             if let Some(child) = self
-                .children(instance)
+                .children(self.scope(scope).instance)
                 .iter()
                 .copied()
-                .find(|child| self.instance(*child).name == segment)
+                .find(|child| {
+                    let child = self.instance(*child);
+                    child.parent_scope == Some(scope) && child.name == *segment
+                })
             {
-                instance = child;
-                scope = self.instance(child).scope;
-                continue;
-            }
-            if let Some(block) = scope.and_then(|scope| {
-                self.scopes
-                    .iter()
-                    .enumerate()
-                    .find(|(_, found)| found.parent == Some(scope) && found.name == segment)
-                    .map(|(index, _)| ScopeId::from(index as u32))
+                found = Found::Instance(child);
+            } else if let Some((id, _)) = self.scopes.iter().enumerate().find(|(_, candidate)| {
+                candidate.parent == Some(scope) && candidate.name == *segment
             }) {
-                scope = Some(block);
-                continue;
+                found = Found::Scope(ScopeId::from(id as u32));
+            } else if index + 1 == rest.len() {
+                return self.lookup(scope, segment).map(Found::Object);
+            } else {
+                return None;
             }
-            return scope
-                .and_then(|scope| self.lookup(scope, segment))
-                .map(Found::Object);
         }
-        Some(Found::Instance(instance))
+        Some(found)
+    }
+
+    fn write_path_name(path: &mut String, name: &str) {
+        path.push_str(name);
+        // An index on an escaped name already follows its delimiting space.
+        if name.starts_with('\\') && !name.contains(char::is_whitespace) {
+            path.push(' ');
+        }
     }
 
     /// Where the constructs elaboration could not read were, in the
@@ -1253,6 +1272,39 @@ impl fmt::Display for Found {
         match self {
             Found::Instance(_) => f.write_str("an instance"),
             Found::Object(_) => f.write_str("an object"),
+            Found::Scope(_) => f.write_str("a scope"),
         }
+    }
+}
+
+// Split only outside an escaped identifier, and canonicalize the whitespace
+// between an escaped name and the index of its instance array element.
+fn path_segments(mut path: &str) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    loop {
+        let escaped = path.starts_with('\\');
+        let boundary = if escaped {
+            path.find(char::is_whitespace)
+        } else {
+            path.find(['.', '['])
+        };
+        let (name, rest) = path.split_at(boundary.unwrap_or(path.len()));
+        if name.is_empty() {
+            return None;
+        }
+        let rest = rest.trim_start();
+        let (segment, rest) = if let Some(select) = rest.strip_prefix('[') {
+            let (index, rest) = select.split_once(']')?;
+            let index = index.trim().parse::<i128>().ok()?;
+            let separator = if escaped { " " } else { "" };
+            (format!("{name}{separator}[{index}]"), rest.trim_start())
+        } else {
+            (name.to_owned(), rest)
+        };
+        segments.push(segment);
+        if rest.is_empty() {
+            return Some(segments);
+        }
+        path = rest.strip_prefix('.')?;
     }
 }

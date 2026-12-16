@@ -1,0 +1,715 @@
+//! Differential test of elaboration against Icarus Verilog and Verilator.
+//!
+//! Each program prints `%m`, the hierarchical name of the scope each process
+//! stands in, and the parameters it names, with `$display("%m %0d", P)`.
+//! Elaboration answers the same lines from the instance tree it builds
+//! ([`iapyx::elab::probe::lines`]), so the paths of every instance,
+//! instance array element and generate block, and the value of every
+//! parameter under its overrides, are compared with what the references
+//! print. The programs are ones both references accept, so every difference
+//! is a defect here; the one place the references disagree with each other is
+//! recorded in `DISAGREEMENTS`.
+//!
+//! A second set, programs both references refuse to elaborate, must each make
+//! this crate report an error.
+//!
+//! Either simulator that is not on `PATH` is reported and skipped. The
+//! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
+//! missing simulator fail the test there, and the version each simulator
+//! reports must equal the one `tools/oracle/pins.toml` pins.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use iapyx::design::{Code, Found, Section};
+use iapyx::elab::{elaborate, probe, SourceFile};
+use iapyx_syntax::Language;
+
+#[path = "../../tools/oracle/pin.rs"]
+mod oracle_pin;
+
+const PROGRAMS: &[(&str, &str, Language)] = &[
+    (
+        "hierarchy",
+        concat!(
+            "module leaf; initial $display(\"%m\"); endmodule\n",
+            "module inner #(parameter P = 1, localparam L = P * 2, parameter Q = L + 1);\n",
+            "  initial $display(\"%m P=%0d L=%0d Q=%0d\", P, L, Q);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  parameter W = 8;\n",
+            "  localparam N = W / 2;\n",
+            "  if (W == 8) begin : named_blk\n",
+            "    localparam K = 3;\n",
+            "    leaf u_leaf();\n",
+            "    inner #(.P(K), .Q(9)) u_in();\n",
+            "    initial $display(\"%m K=%0d W=%0d N=%0d\", K, W, N);\n",
+            "  end else begin\n",
+            "    initial $display(\"else %m\");\n",
+            "  end\n",
+            "  if (W == 1) begin\n",
+            "    initial $display(\"never %m\");\n",
+            "  end\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin\n",
+            "    leaf u_a();\n",
+            "    for (genvar j = 0; j < 2; j = j + 1) begin : inner_loop\n",
+            "      leaf u_b();\n",
+            "    end\n",
+            "  end\n",
+            "  for (genvar k = 0; k < N; k = k + 1) begin : arrayed\n",
+            "    leaf u_c();\n",
+            "  end\n",
+            "  leaf arr[2:0]();\n",
+            "  leaf up[0:1]();\n",
+            "  inner #(-1, 5) u_pos();\n",
+            "  case (W) 8: leaf u_case(); default: leaf u_default(); endcase\n",
+            "  initial $display(\"top %m\");\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "names",
+        concat!(
+            "module top;\n",
+            "  parameter A = 0;\n",
+            "  if (A) begin : nm_a initial $display(\"a %m\"); end else begin initial $display(\"b %m\"); end\n",
+            "  if (!A) begin : nm_c initial $display(\"c %m\"); end else begin initial $display(\"d %m\"); end\n",
+            "  if (!A) begin if (!A) begin initial $display(\"e %m\"); end end\n",
+            "  if (!A) begin if (A) begin : inner_n initial $display(\"f %m\"); end else begin initial $display(\"g %m\"); end end\n",
+            "  case (A) 0: begin : cz initial $display(\"h %m\"); end 1: begin initial $display(\"i %m\"); end default: begin initial $display(\"j %m\"); end endcase\n",
+            "  if (!A) begin initial $display(\"k %m\"); if (A) begin : deep initial $display(\"l %m\"); end else begin initial $display(\"m %m\"); end end\n",
+            "  if (!A) initial $display(\"n %m\");\n",
+            "  if (A) begin initial $display(\"o %m\"); end else begin initial $display(\"p %m\"); end\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) initial $display(\"q %m\");\n",
+            "  for (genvar i = 0; i < 1; i = i + 1) begin initial $display(\"r %m\"); initial $display(\"s %m\"); end\n",
+            "  for (genvar i = 0; i < 1; i = i + 1) begin : blk2 if (A) begin : sub initial $display(\"t %m\"); end else begin initial $display(\"u %m\"); end end\n",
+            "  initial $display(\"top %m\");\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "values",
+        concat!(
+            "module inner #(parameter A = 1, localparam C = A * 2, parameter [7:0] W = 8, parameter integer D = 5);\n",
+            "  localparam L = C + A;\n",
+            "  initial $display(\"%m %0d %0d %0d %0d %0d\", A, C, W, D, L);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  parameter K = 3;\n",
+            "  inner u1();\n",
+            "  inner #(K) u2();\n",
+            "  inner #(.A(2), .D(300)) u3();\n",
+            "  inner #(.W(9'd300), .D(-1)) u4();\n",
+            "  parameter [7:0] T = 300;\n",
+            "  parameter signed [3:0] S = -2;\n",
+            "  parameter U = S >>> 1;\n",
+            "  parameter V = $clog2(K) + {2{4'hA}} / 3 + (K == 3 ? 1 : 0);\n",
+            "  parameter integer I = 2.5 * 2;\n",
+            "  localparam [15:0] X = 8'shFF;\n",
+            "  parameter M = -7 / 2;\n",
+            "  parameter O = 8'd255 + 1;\n",
+            "  parameter P = 8'sd255 > 0;\n",
+            "  parameter Y = {4'hA, 4'b1010} ^ ~|8'h00;\n",
+            "  parameter Z = 7 % 0;\n",
+            "  parameter AA = $bits(8'd3) + (K == 3 ? 1 : 0);\n",
+            "  initial $display(\"%m %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d\", T, S, U, V, I, X, M, O, P, Y, AA);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "defparam",
+        concat!(
+            "module inner #(parameter A = 1, parameter B = A + 1);\n",
+            "  localparam C = A * 10;\n",
+            "  initial $display(\"%m %0d %0d %0d\", A, B, C);\n",
+            "endmodule\n",
+            "module mid;\n",
+            "  parameter P = 5;\n",
+            "  inner u0();\n",
+            "  inner #(.A(2)) u1();\n",
+            "  defparam u0.A = P;\n",
+            "endmodule\n",
+            "module top;\n",
+            "  mid m();\n",
+            "  inner u0();\n",
+            "  defparam u0.B = 100;\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "generate region declarations, genvar updates, and legacy overrides",
+        concat!(
+            "module legacy; parameter N = 3; initial $display(\"%m N=%0d\", N); endmodule\n",
+            "module top;\n",
+            "  generate\n",
+            "    localparam K = 3;\n",
+            "    if (K == 3) begin : active legacy #(9) u(); end\n",
+            "    for (genvar i = 0; i < 2; i++) begin : g initial $display(\"%m\"); end\n",
+            "    for (genvar j = 1; j >= 0; j--) begin : down initial $display(\"%m\"); end\n",
+            "    for (genvar k = 0; k < 4; k += 2) begin : stride initial $display(\"%m\"); end\n",
+            "  endgenerate\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "packed parameter contexts and selects",
+        concat!(
+            "module top;\n",
+            "  localparam LIT = 8'hF;\n",
+            "  localparam [8:0] SUM = 8'd255 + 8'd1;\n",
+            "  localparam [7:0] MASK = '1;\n",
+            "  localparam C = 1 ? 4'd3 : 8'd4;\n",
+            "  localparam [4:1] R = 4'b1000;\n",
+            "  localparam [1:4] A = 4'b1010;\n",
+            "  localparam [1:-2] N = 4'b0010;\n",
+            "  initial $display(\"%m LIT=%0d SUM=%0d MASK=%0d C=%0d CBITS=%0d R=%0d A=%0d N=%0d\",\n",
+            "                   LIT, SUM, MASK, C, $bits(C), R[4], A[1:3], N[-1]);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "declared signing, two-state types, casts and unknown digits",
+        concat!(
+            "module top;\n",
+            "  localparam int unsigned A = -1;\n",
+            "  localparam byte unsigned B = -1;\n",
+            "  localparam signed C = 4'hF;\n",
+            "  localparam F = int'(8'hFF);\n",
+            "  localparam G = $clog2(-1);\n",
+            "  localparam H = (4'b000? === 4'b000z);\n",
+            "  initial $display(\"%m A=%0d B=%0d C=%0d F=%0d G=%0d H=%0d\",\n",
+            "                   A, B, C, F, G, H);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "empty named overrides",
+        concat!(
+            "module leaf #(parameter N = 3); initial $display(\"%m N=%0d\", N); endmodule\n",
+            "module top;\n",
+            "  leaf #(.N()) e();\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "header continuations, contextual casts and wide clog2",
+        concat!(
+            "module top #(parameter logic [3:0] A = 4'hf, B = 8'hff,\n",
+            "             parameter int unsigned C = -1, D = -1);\n",
+            "  localparam CARRY = int'(8'd255 + 8'd1), ROUND = int'(1.75);\n",
+            "  localparam WIDE = $clog2(128'hffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff);\n",
+            "  initial $display(\"%m %0d %0d %0d %0d %0d\", B, D, CARRY, ROUND, WIDE);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "escaped defparam targets with the same printed path",
+        concat!(
+            "module leaf;\n",
+            "  parameter V = 1, \\p.q  = 2;\n",
+            "  initial $display(\"%m %0d %0d\", V, \\p.q );\n",
+            "endmodule\n",
+            "module branch; leaf b(); endmodule\n",
+            "module top;\n",
+            "  branch \\a.x ();\n",
+            "  leaf \\a.x.b ();\n",
+            "  defparam \\a.x.b .V = 7;\n",
+            "  defparam \\a.x.b .\\p.q  = 9;\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "string generate case and loop index in a nested probe",
+        concat!(
+            "module top;\n",
+            "  localparam MODE = \"fast\";\n",
+            "  case (MODE)\n",
+            "    \"slow\", \"fast\": begin : chosen\n",
+            "      for (genvar i = 0; i < 2; i++) begin : g\n",
+            "        if (1) begin : sub initial $display(\"%m %0d\", i); end\n",
+            "      end\n",
+            "    end\n",
+            "    default: begin : unused initial $display(\"%m\"); end\n",
+            "  endcase\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "gates",
+        concat!(
+            "module leaf; initial $display(\"%m\"); endmodule\n",
+            "module top;\n",
+            "  parameter W = 2;\n",
+            "  wire [W-1:0] a, b, c;\n",
+            "  wire out;\n",
+            "  and g0(out, a[0], b[0]);\n",
+            "  and g1[1:0](c, a, b);\n",
+            "  generate\n",
+            "    if (W == 2) begin : two leaf u(); end\n",
+            "    else begin : other leaf v(); end\n",
+            "  endgenerate\n",
+            "  initial $display(\"%m\");\n",
+            "endmodule\n",
+        ),
+        Language::Verilog2005,
+    ),
+];
+
+/// Programs where iapyx follows Icarus Verilog and Verilator rejects the
+/// program or prints different values.
+const ICARUS_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "implicit generate names collide with declarations",
+        concat!(
+            "module top;\n",
+            "  if (1) begin initial $display(\"%m\"); end\n",
+            "  for (genvar i = 0; i < 1; i++) begin initial $display(\"%m\"); end\n",
+            "  localparam genblk1 = 1, genblk01 = 1;\n",
+            "  wire genblk2;\n",
+            "endmodule\n",
+        ),
+        "Icarus Verilog adds leading zeroes to the implicit names (IEEE 1800 §27.6); Verilator reports `Variable has same name as generate block`",
+    ),
+    (
+        "wide unsized literal and packed parameter overrides",
+        concat!(
+            "module leaf #(parameter [8:0] P = 0, parameter [7:0] M = 0);\n",
+            "  initial $display(\"%m P=%0d M=%0d\", P, M);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  localparam WIDE = 'h1_0000_0000;\n",
+            "  leaf #(.P(8'd255 + 8'd1), .M('1)) u();\n",
+            "  leaf v();\n",
+            "  defparam v.P = 8'd255 + 8'd1;\n",
+            "  defparam v.M = '1;\n",
+            "  initial $display(\"%m WIDE=%0d\", WIDE);\n",
+            "endmodule\n",
+        ),
+        "Icarus Verilog keeps the wide literal and the carry in the 9-bit parameter overrides; Verilator prints zero in both cases",
+    ),
+    (
+        "defparam over an instance override",
+        concat!(
+            "module inner #(parameter A = 1);\n",
+            "  initial $display(\"%m %0d\", A);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  inner #(2) u0();\n",
+            "  defparam u0.A = 9;\n",
+            "endmodule\n",
+        ),
+        "A defparam overrides a parameter the instantiation also overrides: Icarus Verilog 13.0 takes the defparam, IEEE 1364-2005 §12.2.1 names no error for it, and Verilator reports `Duplicate parameter connection`",
+    ),
+    (
+        "a defparam written in another module",
+        concat!(
+            "module inner #(parameter B = 1);\n",
+            "  initial $display(\"%m %0d\", B);\n",
+            "endmodule\n",
+            "module mid;\n",
+            "  inner u1();\n",
+            "endmodule\n",
+            "module top;\n",
+            "  mid m();\n",
+            "  defparam m.u1.B = 70;\n",
+            "endmodule\n",
+        ),
+        "A defparam written in `top` names an instance below `m`: Icarus Verilog 13.0 applies it and Verilator 5.054 accepts the program without applying it",
+    ),
+    (
+        "defparam into a generate array",
+        concat!(
+            "module inner #(parameter A = 1);\n",
+            "  initial $display(\"%m %0d\", A);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i = i + 1) begin : blk\n",
+            "    inner u();\n",
+            "  end\n",
+            "  defparam blk[1].u.A = 4;\n",
+            "endmodule\n",
+        ),
+        "A defparam names an instance inside a loop generate block: Icarus Verilog 13.0 applies it and Verilator reports `Unsupported: defparam with arrayed instance`",
+    ),
+    (
+        "a two-state packed parameter drops unknown bits",
+        concat!(
+            "module top;\n",
+            "  localparam bit [3:0] D = 4'bz1x1;\n",
+            "  initial $display(\"%m D=%0d\", D);\n",
+            "endmodule\n",
+        ),
+        "A parameter declared `bit [3:0]` takes `4'bz1x1` as 5 in Icarus Verilog 13.0 (IEEE 1800 §6.11.2: a two-state type has no x or z); Verilator keeps the unknown bits and prints `X`",
+    ),
+    (
+        "a loop header does not see the body's declarations",
+        concat!(
+            "module top;\n",
+            "  localparam STEP = 1;\n",
+            "  for (genvar i = 0; i < 3; i += STEP) begin : g\n",
+            "    localparam STEP = 3;\n",
+            "    initial $display(\"%m STEP=%0d\", STEP);\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        "The step `i += STEP` names the enclosing `STEP` in Icarus Verilog 13.0, so three blocks are built (IEEE 1800 §27.4); Verilator reads the block's own `STEP` and builds one",
+    ),
+    (
+        "a constant index in a defparam target",
+        concat!(
+            "module leaf #(parameter V = 0); initial $display(\"%m V=%0d\", V); endmodule\n",
+            "module top;\n",
+            "  localparam N = 1;\n",
+            "  leaf u[1:0]();\n",
+            "  defparam u[N].V = 7;\n",
+            "endmodule\n",
+        ),
+        "A defparam names an element of an instance array by a constant index: Icarus Verilog 13.0 sets only that element (IEEE 1364-2005 §12.2.1), and Verilator reports `Unsupported: defparam with arrayed instance`",
+    ),
+    (
+        "a two-state integer cast drops unknown bits",
+        concat!(
+            "module top;\n",
+            "  localparam B = byte'(8'b10xz0101);\n",
+            "  initial $display(\"%m %0d\", B);\n",
+            "endmodule\n",
+        ),
+        "Icarus Verilog 13.0 converts the unknown bits to zero and prints -123; Verilator 5.050 prints X",
+    ),
+];
+
+const REJECTED: &[&str] = &[
+    concat!(
+        "module inner #(localparam A = 1, B = 2, parameter C = 3); endmodule\n",
+        "module top; inner #(.B(9)) u(); endmodule\n",
+    ),
+    "module top; if (1) begin : g end if (1) begin : g end endmodule\n",
+    concat!(
+        "module top;\n",
+        "  for (genvar i = 0; i < 1; i++) begin : g end\n",
+        "  for (genvar j = 1; j < 2; j++) begin : g end\n",
+        "endmodule\n",
+    ),
+    concat!(
+        "module inner #(parameter A = 1, localparam C = 2);\n",
+        "endmodule\n",
+        "module top; inner #(.C(1)) u(); endmodule\n",
+    ),
+    concat!(
+        "module inner #(parameter A = 1);\n",
+        "endmodule\n",
+        "module top; inner #(.Z(1)) u(); endmodule\n",
+    ),
+    "module top; nowhere u(); endmodule\n",
+    concat!(
+        "module inner #(parameter A = 1, localparam C = 2);\n",
+        "endmodule\n",
+        "module top; inner u(); defparam u.C = 1; endmodule\n",
+    ),
+    concat!(
+        "module inner #(parameter A);\n",
+        "endmodule\n",
+        "module top; inner u(); endmodule\n",
+    ),
+    "module top; parameter A = B, B = A; endmodule\n",
+    concat!(
+        "module leaf #(parameter A = 1, parameter B = 2); endmodule\n",
+        "module top;\n",
+        "  leaf u();\n",
+        "  defparam u.A = 3;\n",
+        "  defparam u.B = MISSING;\n",
+        "endmodule\n",
+    ),
+    concat!(
+        "module leaf; endmodule\n",
+        "module top; leaf u(); leaf u(); endmodule\n",
+    ),
+    "module top; parameter P = 1; parameter P = 2; endmodule\n",
+    "module top #(parameter P = 1, parameter P = 2); endmodule\n",
+    concat!(
+        "module leaf #(parameter A = 0); parameter B = 2; endmodule\n",
+        "module top; leaf #(.B(9)) u(); endmodule\n",
+    ),
+    concat!(
+        "module leaf #(parameter A = 0); parameter B = 2; endmodule\n",
+        "module top; leaf v(); defparam v.B = 3; endmodule\n",
+    ),
+];
+
+fn simulator(name: &str, flag: &str) -> Option<(PathBuf, String)> {
+    let output = Command::new(name).arg(flag).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let version = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    Some((PathBuf::from(name), version))
+}
+
+fn references() -> Vec<(&'static str, PathBuf, String)> {
+    let required = env::var_os("IAPYX_REQUIRE_ORACLES").is_some();
+    [("iverilog", "-V"), ("verilator", "--version")]
+        .into_iter()
+        .filter_map(|(name, flag)| match simulator(name, flag) {
+            Some((path, version)) => {
+                oracle_pin::require_pin(name);
+                Some((name, path, version))
+            }
+            None => {
+                assert!(
+                    !required,
+                    "{name} is not installed; the pinned wrappers should be on PATH"
+                );
+                eprintln!("SKIP {name}: not installed");
+                None
+            }
+        })
+        .collect()
+}
+
+/// The output's lines, trimmed and sorted.
+fn lines(output: &str) -> Vec<String> {
+    let mut lines: Vec<String> = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("- "))
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    lines
+}
+
+fn ours(source: &str, language: Language, gate_array: bool) -> Result<Vec<String>, String> {
+    let parsed = language.parse(source);
+    if !parsed.is_ok() {
+        return Err(format!("the parser reports: {}", parsed.render("top.sv")));
+    }
+    let files = vec![SourceFile::new("top.sv", parsed)];
+    let elaborated = elaborate(files.clone(), None);
+    if gate_array {
+        let [diagnostic] = elaborated.diagnostics.as_slice() else {
+            return Err(format!(
+                "expected one gate array diagnostic: {}",
+                elaborated.render()
+            ));
+        };
+        if diagnostic.code != Code::Unsupported
+            || diagnostic.section != Some(Section::InstanceArrays)
+            || diagnostic
+                .loc
+                .and_then(|loc| elaborated.design.position(loc))
+                .is_none()
+            || elaborated.design.is_complete()
+            || !matches!(
+                elaborated.design.find("top.g1[0]"),
+                Some(Found::Instance(_))
+            )
+            || !matches!(
+                elaborated.design.find("top.g1[1]"),
+                Some(Found::Instance(_))
+            )
+        {
+            return Err(format!(
+                "gate array hierarchy or diagnostic is missing: {}",
+                elaborated.render()
+            ));
+        }
+    } else if elaborated.has_errors() {
+        return Err(format!("elaboration reports: {}", elaborated.render()));
+    }
+    let mut lines = probe::lines(files, None)?;
+    lines.sort();
+    Ok(lines)
+}
+
+fn run_iverilog(source: &Path, work: &Path, index: usize) -> Result<String, String> {
+    let output = work.join(format!("case{index}.vvp"));
+    let compiled = Command::new("iverilog")
+        .args(["-g2012", "-s", "top", "-o"])
+        .arg(&output)
+        .arg(source)
+        .output()
+        .map_err(|error| format!("iverilog: {error}"))?;
+    if !compiled.status.success() {
+        return Err(format!(
+            "iverilog rejected the program: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        ));
+    }
+    let run = Command::new("vvp")
+        .arg(&output)
+        .output()
+        .map_err(|error| format!("vvp: {error}"))?;
+    if !run.status.success() {
+        return Err(format!(
+            "vvp did not end cleanly: {}",
+            String::from_utf8_lossy(&run.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
+}
+
+fn run_verilator(source: &Path, work: &Path, index: usize) -> Result<String, String> {
+    let obj = work.join(format!("obj{index}"));
+    let _ = fs::remove_dir_all(&obj);
+    let compiled = Command::new("verilator")
+        .args([
+            "--binary",
+            "--timing",
+            "-Wno-fatal",
+            "-Wno-lint",
+            "-Wno-style",
+            "--top-module",
+            "top",
+            "-o",
+            "sim",
+            "--Mdir",
+        ])
+        .arg(&obj)
+        .arg(source)
+        .output()
+        .map_err(|error| format!("verilator: {error}"))?;
+    if !compiled.status.success() {
+        return Err(format!(
+            "verilator rejected the program: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        ));
+    }
+    let run = Command::new(obj.join("sim"))
+        .output()
+        .map_err(|error| format!("verilator's model: {error}"))?;
+    if !run.status.success() {
+        return Err(format!(
+            "verilator's model did not end cleanly: {}",
+            String::from_utf8_lossy(&run.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
+}
+
+fn lint(name: &str, source: &Path) -> Result<(), String> {
+    let output = Command::new(name)
+        .args([
+            "--lint-only",
+            "--timing",
+            "-Wno-fatal",
+            "--top-module",
+            "top",
+        ])
+        .arg(source)
+        .output()
+        .map_err(|error| format!("{name}: {error}"))?;
+    if output.status.success() {
+        return Err(format!("{name} accepted the program"));
+    }
+    Ok(())
+}
+
+fn scratch_directory(name: &str) -> PathBuf {
+    let work = env::temp_dir().join(format!("iapyx-elab-{name}-{}", std::process::id()));
+    fs::create_dir_all(&work).expect("a scratch directory");
+    work
+}
+
+#[test]
+fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters() {
+    let references = references();
+    let work = scratch_directory("differential");
+    let mut failures = Vec::new();
+    let programs: Vec<(&str, &str, Language, Option<&str>)> = PROGRAMS
+        .iter()
+        .map(|(name, program, language)| (*name, *program, *language, None))
+        .chain(ICARUS_ONLY.iter().map(|(name, program, reason)| {
+            (*name, *program, Language::SystemVerilog, Some(*reason))
+        }))
+        .collect();
+    for (index, (name, program, language, icarus_only)) in programs.iter().enumerate() {
+        let source = work.join(format!(
+            "case{index}.{}",
+            if *language == Language::Verilog2005 {
+                "v"
+            } else {
+                "sv"
+            }
+        ));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program, *language, *name == "gates");
+        eprintln!("case {index} ({name}): {ours:?}");
+        for (simulator, _path, version) in &references {
+            if let Some(reason) = icarus_only.filter(|_| *simulator == "verilator") {
+                eprintln!(
+                    "case {index} ({name}) against verilator: recorded disagreement: {reason}"
+                );
+                continue;
+            }
+            let reference = match *simulator {
+                "iverilog" => run_iverilog(&source, &work, index),
+                _ => run_verilator(&source, &work, index),
+            };
+            match (reference, &ours) {
+                (Ok(reference), Ok(ours)) if lines(&reference) == **ours => {}
+                (Ok(reference), Ok(ours)) => failures.push(format!(
+                    "case {index} ({name}) against {simulator} {version}: iapyx {ours:?}, reference {:?}",
+                    lines(&reference)
+                )),
+                (Err(error), _) => failures.push(format!("case {index} ({name}) against {simulator} {version}: {error}")),
+                (Ok(_), Err(error)) => failures.push(format!("case {index} ({name}): iapyx: {error}")),
+            }
+        }
+        if let Err(error) = &ours {
+            failures.push(format!("case {index} ({name}): iapyx: {error}"));
+        }
+    }
+    fs::remove_dir_all(&work).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
+    let references = references();
+    let work = scratch_directory("rejected");
+    let mut failures = Vec::new();
+    for (index, program) in REJECTED.iter().enumerate() {
+        let source = work.join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        match ours(program, Language::SystemVerilog, false) {
+            Err(error) if !error.starts_with("the parser") => {}
+            Err(error) => failures.push(format!(
+                "rejected case {index}: iapyx reports a parse error: {error}"
+            )),
+            Ok(lines) => failures.push(format!(
+                "rejected case {index}: iapyx accepted the program: {lines:?}"
+            )),
+        }
+        for (simulator, _path, _) in &references {
+            let rejected: Result<(), String> = match *simulator {
+                "iverilog" => run_iverilog(&source, &work, index)
+                    .map_or(Ok(()), |_| Err("iverilog accepted the program".to_owned())),
+                _ => lint("verilator", &source),
+            };
+            if let Err(error) = rejected {
+                failures.push(format!(
+                    "rejected case {index} against {simulator}: {error}"
+                ));
+            }
+        }
+    }
+    fs::remove_dir_all(&work).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

@@ -6,13 +6,13 @@ use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::SyntaxNode;
 
 use super::expr::expression_children;
-use super::{Ctx, DefId, Elaborator, Site};
+use super::{Ctx, DefId, Elaborator};
 use crate::design::{
     Assign, Charge, Code, Connection, Construct, DefKind, Drive, Expr, ExprId, ExprKind, GateKind,
     Instance, Loc, NetProps, Override, Port, Process, ProcessKind, Section, Strength,
 };
 
-impl Elaborator<'_> {
+impl Elaborator {
     /// A continuous assignment: a process with one assignment per `lvalue
     /// = expression` (IEEE 1364-2005 §6.1).
     pub(crate) fn continuous_assign(&mut self, ctx: Ctx, node: &SyntaxNode) {
@@ -52,6 +52,7 @@ impl Elaborator<'_> {
                 delay,
             },
             instance: ctx.instance,
+            scope: ctx.scope,
             loc,
         });
     }
@@ -108,6 +109,7 @@ impl Elaborator<'_> {
             self.builder.add_process(Process {
                 kind,
                 instance: ctx.instance,
+                scope: ctx.scope,
                 loc,
             });
         }
@@ -146,91 +148,39 @@ impl Elaborator<'_> {
         self.builder.add_process(Process {
             kind: ProcessKind::Procedural { construct, body },
             instance: ctx.instance,
+            scope: ctx.scope,
             loc,
         });
     }
 
-    /// An instantiation of modules, of gates or of primitives (IEEE
-    /// 1364-2005 §12.1, clause 7, clause 8).
-    pub(crate) fn instantiation(&mut self, ctx: Ctx, node: &SyntaxNode, stack: &mut Vec<DefId>) {
-        let inst = ast::Instantiation::from_syntax(node.clone());
-        if inst.is_gate() {
-            if let Some(kind) = inst.target().and_then(GateKind::from_name) {
-                self.gates(ctx, &inst, kind);
-            }
-            return;
-        }
-        let Some(target) = inst.target() else {
-            return;
-        };
-        let Some(def) = self.defs.get(target).copied() else {
-            let loc = self.word_loc(node);
-            self.error(
-                Code::Definition,
-                loc,
-                format!("the design defines no module `{target}`"),
-            );
-            return;
-        };
-        let params = self.overrides(ctx, &inst);
-        let module = matches!(
-            self.design().def(def).kind,
-            DefKind::Module | DefKind::Macromodule
-        );
-        for instance in inst.instances() {
-            let node = instance.syntax();
-            let loc = self.name_loc(node);
-            if let Some(array) = instance.array() {
+    /// Lowers an instance's connections in the scope that instantiates it.
+    pub(super) fn instance_inputs(
+        &mut self,
+        ctx: Ctx,
+        def: DefId,
+        node: &SyntaxNode,
+        instantiation: &ast::Instantiation,
+    ) -> (Vec<Connection>, Vec<Override>) {
+        let instance = ast::Instance::from_syntax(node.clone());
+        if let Some(array) = instance.array() {
+            if instance
+                .connections()
+                .is_some_and(|list| list.connections().any(|c| !c.is_empty()))
+            {
                 self.unsupported(
                     Section::InstanceArrays,
                     self.loc(&array),
-                    "an instance array",
+                    "port binding for an instance array",
                 );
-                continue;
-            }
-            let name = instance.name().unwrap_or_default().to_owned();
-            if module && name.is_empty() {
-                self.error(
-                    Code::Definition,
-                    loc,
-                    format!("an instance of `{target}` without a name"),
-                );
-                continue;
-            }
-            // A user-defined primitive has no ports to bind by name yet:
-            // its terminals are kept as written.
-            let connections = if module {
-                self.connections(ctx, &instance, def)
-            } else {
-                self.terminals(ctx, &instance)
-            };
-            if module {
-                self.instantiate(
-                    def,
-                    Site {
-                        name,
-                        parent: Some(ctx.instance),
-                        loc,
-                        connections,
-                        params: params.clone(),
-                    },
-                    stack,
-                );
-            } else {
-                self.builder.add_instance(Instance {
-                    def,
-                    name,
-                    parent: Some(ctx.instance),
-                    children: Vec::new(),
-                    scope: None,
-                    processes: Vec::new(),
-                    connections,
-                    params: params.clone(),
-                    time_scale: None,
-                    loc,
-                });
+                return (Vec::new(), self.overrides(ctx, instantiation));
             }
         }
+        let connections = if self.design().def(def).kind == DefKind::Udp {
+            self.terminals(ctx, &instance)
+        } else {
+            self.connections(ctx, &instance, def)
+        };
+        (connections, self.overrides(ctx, instantiation))
     }
 
     /// The terminals of an instance of a user-defined primitive, in
@@ -256,8 +206,7 @@ impl Elaborator<'_> {
             .collect()
     }
 
-    /// The parameter overrides of an instantiation, as written. They are
-    /// reported until parameters are elaborated (IEEE 1364-2005 §12.2).
+    /// The written parameter overrides (IEEE 1364-2005 §12.2).
     fn overrides(&mut self, ctx: Ctx, inst: &ast::Instantiation) -> Vec<Override> {
         let mut overrides = Vec::new();
         let Some(list) = inst.params() else {
@@ -277,7 +226,6 @@ impl Elaborator<'_> {
                         .and_then(|args| args.descendants().find(|arg| arg.kind() == EXPR))
                 })
                 .map(|expr| self.lower_expr(ctx, &expr));
-            self.unsupported(Section::Parameters, loc, "a parameter override");
             overrides.push(Override {
                 name,
                 value: expression,
@@ -417,7 +365,15 @@ impl Elaborator<'_> {
 
     /// A gate or switch instantiation: an instance of the gate type and a
     /// process that evaluates it, per instance (IEEE 1364-2005 clause 7).
-    fn gates(&mut self, ctx: Ctx, inst: &ast::Instantiation, kind: GateKind) {
+    pub(super) fn lower_gate(
+        &mut self,
+        ctx: Ctx,
+        inst: &ast::Instantiation,
+        node: &SyntaxNode,
+        name: &str,
+        kind: GateKind,
+    ) {
+        let instance = ast::Instance::from_syntax(node.clone());
         let drive = self.drive_strength(inst.syntax());
         let delay = inst
             .syntax()
@@ -426,84 +382,95 @@ impl Elaborator<'_> {
         let Some(def) = self.defs.get(kind.name()).copied() else {
             return;
         };
-        let (fewest, most) = kind.terminals();
-        let outputs = kind.outputs().0;
-        for instance in inst.instances() {
-            let node = instance.syntax();
-            let loc = self.name_loc(node);
-            if let Some(array) = instance.array() {
-                self.unsupported(
-                    Section::InstanceArrays,
-                    self.loc(&array),
-                    "an instance array",
-                );
-                continue;
-            }
-            let Some(list) = instance.connections() else {
-                continue;
-            };
-            let connections: Vec<ast::PortConnection> = list.connections().collect();
-            let count = connections.len();
-            if count < fewest || most.is_some_and(|most| count > most) {
-                let takes = match most {
-                    Some(most) if most == fewest => format!("takes {fewest} terminals"),
-                    Some(most) => format!("takes {fewest} to {most} terminals"),
-                    None => format!("takes at least {fewest} terminals"),
-                };
-                self.error(
-                    Code::Gate,
-                    loc,
-                    format!("the gate `{}` {takes}, and has {count}", kind.name()),
-                );
-            }
-            let mut terminals = Vec::new();
-            for (index, connection) in connections.iter().enumerate() {
-                let loc = self.loc(connection.syntax());
-                let Some(target) = connection
-                    .expr()
-                    .and_then(|written| written.node().cloned())
-                else {
-                    continue;
-                };
-                let output = index < outputs;
-                let expr = self.lvalue(ctx, &target, true);
-                if output && !self.is_lvalue(expr) {
-                    let text = self.design().expr_text(expr);
-                    self.error(
-                        Code::Connection,
-                        self.design().expr(expr).loc,
-                        format!("`{text}` cannot take the output of the gate"),
-                    );
-                }
-                terminals.push(Connection {
-                    port: Some(index as u32),
-                    expr: Some(expr),
-                    loc,
-                });
-            }
-            let name = instance.name().unwrap_or_default().to_owned();
-            let gate = self.builder.add_instance(Instance {
+        let loc = self.name_loc(node);
+        if let Some(array) = instance.array() {
+            self.unsupported(
+                Section::InstanceArrays,
+                self.loc(&array),
+                "terminal binding for a gate array",
+            );
+            self.builder.add_instance(Instance {
                 def,
-                name,
+                name: name.to_owned(),
                 parent: Some(ctx.instance),
+                parent_scope: Some(ctx.scope),
                 children: Vec::new(),
                 scope: None,
                 processes: Vec::new(),
-                connections: terminals,
+                connections: Vec::new(),
                 params: Vec::new(),
                 time_scale: None,
                 loc,
             });
-            self.builder.add_process(Process {
-                kind: ProcessKind::Gate {
-                    instance: gate,
-                    drive,
-                    delay: delay.clone(),
-                },
-                instance: ctx.instance,
+            return;
+        }
+        let (fewest, most) = kind.terminals();
+        let outputs = kind.outputs().0;
+        let Some(list) = instance.connections() else {
+            return;
+        };
+        let connections: Vec<ast::PortConnection> = list.connections().collect();
+        let count = connections.len();
+        if count < fewest || most.is_some_and(|most| count > most) {
+            let takes = match most {
+                Some(most) if most == fewest => format!("takes {fewest} terminals"),
+                Some(most) => format!("takes {fewest} to {most} terminals"),
+                None => format!("takes at least {fewest} terminals"),
+            };
+            self.error(
+                Code::Gate,
+                loc,
+                format!("the gate `{}` {takes}, and has {count}", kind.name()),
+            );
+        }
+        let mut terminals = Vec::new();
+        for (index, connection) in connections.iter().enumerate() {
+            let loc = self.loc(connection.syntax());
+            let Some(target) = connection
+                .expr()
+                .and_then(|written| written.node().cloned())
+            else {
+                continue;
+            };
+            let output = index < outputs;
+            let expr = self.lvalue(ctx, &target, true);
+            if output && !self.is_lvalue(expr) {
+                let text = self.design().expr_text(expr);
+                self.error(
+                    Code::Connection,
+                    self.design().expr(expr).loc,
+                    format!("`{text}` cannot take the output of the gate"),
+                );
+            }
+            terminals.push(Connection {
+                port: Some(index as u32),
+                expr: Some(expr),
                 loc,
             });
         }
+        let gate = self.builder.add_instance(Instance {
+            def,
+            name: name.to_owned(),
+            parent: Some(ctx.instance),
+            parent_scope: Some(ctx.scope),
+            children: Vec::new(),
+            scope: None,
+            processes: Vec::new(),
+            connections: terminals,
+            params: Vec::new(),
+            time_scale: None,
+            loc,
+        });
+        self.builder.add_process(Process {
+            kind: ProcessKind::Gate {
+                instance: gate,
+                drive,
+                delay: delay.clone(),
+            },
+            instance: ctx.instance,
+            scope: ctx.scope,
+            loc,
+        });
     }
 
     // ---- strengths and delays -------------------------------------------

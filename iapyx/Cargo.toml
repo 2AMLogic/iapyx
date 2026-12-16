@@ -1,6 +1,6 @@
 [package]
 name = "iapyx"
-description = "The elaborated design representation of a Verilog and SystemVerilog design, and the elaborator that builds it from the syntax tree."
+description = "A from-scratch Verilog and SystemVerilog simulator with an elaborator that builds design tables from parsed compilation units."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

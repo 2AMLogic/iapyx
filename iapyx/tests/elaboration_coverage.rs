@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use iapyx::design::{Code, Section, Severity, SourceUnit};
-use iapyx::elab::{elaborate, Elaborated, Options};
+use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::Language;
 
 const DOC: &str = "docs/elaboration-coverage.md";
@@ -100,7 +100,7 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "typing",
-            UNREAD("module top; parameter W = 4; wire [W - 1:0] w; endmodule\n"),
+            UNREAD("module top; parameter W = constant_function(4); endmodule\n"),
         ),
         (
             "system_calls",
@@ -184,11 +184,11 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "parameters",
-            UNREAD("module top; parameter W = 4; localparam N = W; m #(.P(2)) u (); endmodule\nmodule m; parameter P = 1; endmodule\n"),
+            SV_UNREAD("module top; parameter type T = int; endmodule\n"),
         ),
         (
             "generate",
-            UNREAD(concat!(
+            VERILOG(concat!(
                 "module top; genvar i; wire [3:0] w;\n",
                 "  generate\n",
                 "    for (i = 0; i < 4; i = i + 1) begin : g assign w[i] = 1; end\n",
@@ -456,7 +456,13 @@ fn test_defined(file: &str, name: &str) -> bool {
 
 fn elaborate_probe(probe: &Probe) -> Elaborated {
     let unit = SourceUnit::file("probe.v", Arc::from(probe.text));
-    elaborate(&probe.language.parse(probe.text), unit, &Options::default())
+    elaborate(
+        vec![SourceFile::with_source(
+            probe.language.parse(probe.text),
+            unit,
+        )],
+        None,
+    )
 }
 
 /// Elaborates the probe of a section and checks what it shows against the

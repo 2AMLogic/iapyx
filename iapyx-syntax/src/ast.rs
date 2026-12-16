@@ -1003,7 +1003,9 @@ impl GenerateItem {
             GENERATE_BLOCK => GenerateKind::Block(GenerateBlock::from_syntax(inner)),
             CHECKER_ITEM => GenerateKind::CheckerItem(CheckerItem::from_syntax(inner)),
             MODULE_ITEM => GenerateKind::Item(Item::from_node(inner)),
-            _ => GenerateKind::Item(Item::Error(self.0.clone())),
+            // A module item stands directly in the generate item, without
+            // the `MODULE_ITEM` a body wraps it in (A.4.2).
+            _ => GenerateKind::Item(Item::from_node(self.0.clone())),
         }
     }
 }

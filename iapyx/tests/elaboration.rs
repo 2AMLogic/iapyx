@@ -11,23 +11,25 @@ use iapyx::design::{
     ExprKind::*, Found, GateKind, NetType, ObjKind, ProcessKind, Section, Select, Severity,
     SourceUnit, StmtId, StmtKind, Strength, TimeUnit,
 };
-use iapyx::elab::{elaborate, Elaborated, Options};
+use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
 use iapyx_syntax::{parse, Language};
 
 /// Elaborates text read as Verilog-2005 from one file.
 fn plain(text: &str) -> Elaborated {
     let unit = SourceUnit::file("top.v", Arc::from(text));
-    elaborate(&parse(text), unit, &Options::default())
+    elaborate(vec![SourceFile::with_source(parse(text), unit)], None)
 }
 
 /// Elaborates text read as IEEE 1800 from one file.
 fn systemverilog(text: &str) -> Elaborated {
     let unit = SourceUnit::file("top.sv", Arc::from(text));
     elaborate(
-        &Language::SystemVerilog.parse(text),
-        unit,
-        &Options::default(),
+        vec![SourceFile::with_source(
+            Language::SystemVerilog.parse(text),
+            unit,
+        )],
+        None,
     )
 }
 
@@ -73,7 +75,7 @@ fn preprocessed(sources: &[(&str, &str)], files: &[&str]) -> Elaborated {
         out.diagnostics
     );
     let unit = SourceUnit::preprocessed(Arc::from(out.text.as_str()), Arc::new(out.map));
-    elaborate(&parse(&out.text), unit, &Options::default())
+    elaborate(vec![SourceFile::with_source(parse(&out.text), unit)], None)
 }
 
 /// Every diagnostic rendered, one per line.
@@ -680,7 +682,7 @@ fn a_location_resolves_through_an_include_and_a_macro_expansion() {
 fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
     let found = preprocessed(
         &[
-            ("defs.vh", "`define LIMIT localparam L = 2;\n"),
+            ("defs.vh", "`define LIMIT localparam L = f(2);\n"),
             (
                 "top.v",
                 "`include \"defs.vh\"\nmodule top;\n  `LIMIT\nendmodule\n",
@@ -688,18 +690,19 @@ fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
         ],
         &["top.v"],
     );
+    let diagnostics = lines(&found);
+    assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+    assert!(diagnostics[0].starts_with("defs.vh:1:"));
+    assert!(diagnostics[0].contains("a call to the function"));
     assert_eq!(
-        lines(&found),
-        [
-            "defs.vh:1:26: error: the value of localparam `L` (IEEE 1364-2005 §12.2; IEEE 1800 §23.10) is not elaborated yet".to_owned(),
-            "top.v:3:3: note: in this expansion of macro `LIMIT`".to_owned(),
-            "defs.vh:1:9: note: macro `LIMIT` defined here".to_owned(),
-        ]
+        diagnostics[1],
+        "top.v:3:3: note: in this expansion of macro `LIMIT`"
     );
     assert_eq!(
-        found.unsupported().collect::<Vec<_>>(),
-        [Section::Parameters]
+        diagnostics[2],
+        "defs.vh:1:9: note: macro `LIMIT` defined here"
     );
+    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Typing]);
 }
 
 #[test]
@@ -924,6 +927,16 @@ fn a_port_declaration_of_the_body_is_reported_once_per_module() {
 }
 
 #[test]
+fn an_unread_location_is_recorded_once_for_a_repeated_module() {
+    let found = plain(concat!(
+        "module leaf; wire scalared [1:0] v; endmodule\n",
+        "module top; leaf a(); leaf b(); endmodule\n",
+    ));
+    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Nets]);
+    assert_eq!(found.design.unread(), [found.diagnostics[0].loc.unwrap()]);
+}
+
+#[test]
 fn connections_bind_by_order_by_name_and_implicitly() {
     let found = plain(concat!(
         "module top;\n",
@@ -1079,7 +1092,7 @@ fn gates_check_their_terminals_and_keep_their_delay_and_strength() {
             "top.v:7:7: the gate `buf` takes at least 2 terminals, and has 1".to_owned(),
             "top.v:8:10: the gate `bufif0` takes 3 terminals, and has 2".to_owned(),
             "top.v:9:11: `1'd0` cannot take the output of the gate".to_owned(),
-            "top.v:10:9: an instance array (IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28) is not elaborated yet".to_owned(),
+            "top.v:10:9: terminal binding for a gate array (IEEE 1364-2005 clause 7, §12.1; IEEE 1800 clause 23, clause 28) is not elaborated yet".to_owned(),
         ]
     );
     let design = &found.design;
@@ -1109,6 +1122,10 @@ fn gates_check_their_terminals_and_keep_their_delay_and_strength() {
             ("top.b1".to_owned(), GateKind::Buf, "b1".to_owned()),
             ("top.bf".to_owned(), GateKind::Bufif0, "bf".to_owned()),
             ("top.g2".to_owned(), GateKind::And, "g2".to_owned()),
+            ("top.b3[0]".to_owned(), GateKind::Buf, "b3[0]".to_owned()),
+            ("top.b3[1]".to_owned(), GateKind::Buf, "b3[1]".to_owned()),
+            ("top.b3[2]".to_owned(), GateKind::Buf, "b3[2]".to_owned()),
+            ("top.b3[3]".to_owned(), GateKind::Buf, "b3[3]".to_owned()),
         ]
     );
     let mut delays = Vec::new();
@@ -1164,93 +1181,88 @@ fn gates_check_their_terminals_and_keep_their_delay_and_strength() {
 }
 
 #[test]
-fn parameters_are_declared_with_their_defaults_but_not_evaluated() {
-    let found = plain(concat!(
+fn generated_instances_use_their_evaluated_parameters_and_parent_scope() {
+    use iapyx::design::ParameterOrigin;
+
+    let top = concat!(
         "module top;\n",
-        "  parameter W = 8, X = W + 1;\n",
-        "  localparam N = 3;\n",
-        "  defparam u.W = 4;\n",
-        "  m #(.P(2), 3) u ();\n",
+        "  parameter N = 2;\n",
+        "  for (genvar i = 0; i < N; i++) begin : g\n",
+        "    wire signal;\n",
+        "    child #(.W(i + 3)) u (.a(signal));\n",
+        "    initial $display(\"%0d\", i);\n",
+        "  end\n",
+        "  defparam g[1].u.W = 7;\n",
+        "  if (0) begin : never unknown_module u(); end\n",
         "endmodule\n",
-        "module m #(parameter integer P = 1, parameter real R = 0.5); endmodule\n",
-    ));
-    let errors = problems(&found, Severity::Error);
-    for wanted in [
-        "top.v:2:13: the value of parameter `W`",
-        "top.v:2:20: the value of parameter `X`",
-        "top.v:3:14: the value of localparam `N`",
-        "top.v:4:3: a defparam",
-        "top.v:5:7: a parameter override",
-        "top.v:5:14: a parameter override",
-        "top.v:7:30: the value of parameter `P`",
-        "top.v:7:52: the value of parameter `R`",
-    ] {
-        assert!(has(&errors, wanted), "wanted {wanted:?} in {errors:#?}");
-    }
-    assert_eq!(errors.len(), 8, "{errors:#?}");
+    );
+    let child = concat!(
+        "module child #(parameter int W = 1) (input wire a);\n",
+        "  wire [W - 1:0] bus;\n",
+        "endmodule\n",
+    );
+    let found = elaborate(
+        vec![
+            SourceFile::new("top.sv", Language::SystemVerilog.parse(top)),
+            SourceFile::new("child.sv", Language::SystemVerilog.parse(child)),
+        ],
+        Some("top"),
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
     let design = &found.design;
-    let w = design.object(object(&found, "top.W"));
-    let ObjKind::Param {
-        local,
-        default,
-        value,
-    } = &w.kind
-    else {
-        panic!("a parameter");
-    };
-    assert!(!local && value.is_none());
-    assert_eq!(design.expr_text(default.unwrap()), "8");
-    assert_eq!(design.r#type(w.ty).to_string(), "<unread type>");
-    let x = design.object(object(&found, "top.X"));
-    let ObjKind::Param {
-        default: Some(default),
-        ..
-    } = &x.kind
-    else {
-        panic!("a parameter with a default");
-    };
-    assert_eq!(design.expr_text(*default), "W + 1");
-    let Binary { lhs, .. } = &expr(&found, *default).kind else {
-        panic!("a sum");
-    };
-    assert_eq!(refers(&found, *lhs), "W");
-    let n = design.object(object(&found, "top.N"));
-    assert!(matches!(&n.kind, ObjKind::Param { local: true, .. }));
-    assert_eq!(names(&found, "top.u"), ["P", "R"]);
-    let p = design.object(object(&found, "top.u.P"));
-    assert_eq!(design.r#type(p.ty).to_string(), "integer");
-    let r = design.object(object(&found, "top.u.R"));
-    assert_eq!(design.r#type(r.ty).element, Element::Real);
-    let overrides = &design.instance(instance(&found, "top.u")).params;
-    assert_eq!(overrides.len(), 2);
-    assert_eq!(
-        (
-            overrides[0].name.as_deref(),
-            overrides[1].name.as_deref(),
-            overrides[0].value.map(|value| design.expr_text(value)),
-            overrides[1].value.map(|value| design.expr_text(value))
-        ),
-        (Some("P"), None, Some("2".to_owned()), Some("3".to_owned()))
-    );
-    assert_eq!(
-        found
-            .design
-            .def(
-                found
-                    .design
-                    .defs()
-                    .iter()
-                    .position(|def| def.name == "m")
-                    .map(|index| iapyx::design::DefId::from(index as u32))
-                    .unwrap()
-            )
-            .params
-            .iter()
-            .map(|param| param.name.clone())
-            .collect::<Vec<_>>(),
-        ["P", "R"]
-    );
-    assert!(found.has_errors());
+    assert!(design.is_complete());
+    for (iteration, width, expected_origin) in [
+        (0, 3, ParameterOrigin::Named),
+        (1, 7, ParameterOrigin::Defparam),
+    ] {
+        let path = format!("top.g[{iteration}].u");
+        let id = instance(&found, &path);
+        assert_eq!(design.instance_path(id), path);
+        let found_instance = design.instance(id);
+        let enclosing = found_instance.parent_scope.unwrap();
+        assert_eq!(
+            design.find(&format!("top.g[{iteration}]")),
+            Some(Found::Scope(enclosing))
+        );
+        assert_eq!(design.position(found_instance.loc).unwrap().file, "top.sv");
+        let connection = found_instance.connections[0].expr.unwrap();
+        let ExprKind::Ref(signal) = design.expr(connection).kind else {
+            panic!("a signal reference")
+        };
+        assert_eq!(
+            design.object_path(signal),
+            format!("top.g[{iteration}].signal")
+        );
+        let bus = design.object(object(&found, &format!("{path}.bus")));
+        assert_eq!(design.r#type(bus.ty).width(), Some(width));
+        assert_eq!(design.position(bus.loc).unwrap().file, "child.sv");
+        let parameter = design.object(object(&found, &format!("{path}.W")));
+        let ObjKind::Param {
+            value:
+                Some(Const::Int {
+                    value,
+                    signed: true,
+                }),
+            default: Some(default),
+            origin,
+            value_loc: Some(value_loc),
+            ..
+        } = &parameter.kind
+        else {
+            panic!("an evaluated parameter")
+        };
+        assert_eq!(value.to_u128(), Some(u128::from(width)));
+        assert_eq!(*origin, expected_origin);
+        assert_eq!(design.position(*value_loc).unwrap().file, "top.sv");
+        assert_eq!(design.sources().text(*default), Some("1"));
+    }
+    assert!(design.find("top.never").is_none());
+    let root = design.roots()[0];
+    let paths: Vec<_> = design
+        .processes_of(root)
+        .map(|id| design.scope_path(design.process(id).scope))
+        .collect();
+    assert_eq!(paths, ["top.g[0]", "top.g[1]"]);
 }
 
 #[test]
@@ -1261,7 +1273,7 @@ fn the_top_modules_are_the_modules_nothing_instantiates() {
         "module leaf; wire w; endmodule\n",
     );
     let unit = SourceUnit::file("top.v", Arc::from(text));
-    let found = elaborate(&parse(text), unit, &Options::default());
+    let found = elaborate(vec![SourceFile::with_source(parse(text), unit)], None);
     assert!(!found.has_errors(), "{}", found.render());
     let design = &found.design;
     fn paths(design: &iapyx::design::Design, top: iapyx::design::InstanceId) -> Vec<String> {
@@ -1279,11 +1291,8 @@ fn the_top_modules_are_the_modules_nothing_instantiates() {
 
     let unit = SourceUnit::file("top.v", Arc::from(text));
     let named = elaborate(
-        &parse(text),
-        unit,
-        &Options {
-            top: Some("mid".to_owned()),
-        },
+        vec![SourceFile::with_source(parse(text), unit)],
+        Some("mid"),
     );
     assert!(!named.has_errors(), "{}", named.render());
     assert_eq!(named.design.roots(), [instance(&named, "mid")]);
@@ -1292,21 +1301,18 @@ fn the_top_modules_are_the_modules_nothing_instantiates() {
 
     let unit = SourceUnit::file("top.v", Arc::from(text));
     let missing = elaborate(
-        &parse(text),
-        unit,
-        &Options {
-            top: Some("none".to_owned()),
-        },
+        vec![SourceFile::with_source(parse(text), unit)],
+        Some("none"),
     );
     assert!(missing.design.roots().is_empty());
     assert!(missing.design.instances().is_empty());
     assert_eq!(
         problems(&missing, Severity::Error),
-        ["<design>: the design declares no module `none`".to_owned()]
+        ["<design>: no module named `none` to elaborate".to_owned()]
     );
     assert_eq!(
         lines(&missing),
-        ["<design>: error: the design declares no module `none`".to_owned()]
+        ["<design>: error: no module named `none` to elaborate".to_owned()]
     );
 }
 
@@ -1325,11 +1331,11 @@ fn an_instance_tree_that_loops_a_module_that_is_missing_or_a_design_without_modu
     );
     let unit = SourceUnit::file("top.v", Arc::from("module a; wire w; a u(); endmodule\n"));
     let self_reference = elaborate(
-        &parse("module a; wire w; a u(); endmodule\n"),
-        unit,
-        &Options {
-            top: Some("a".to_owned()),
-        },
+        vec![SourceFile::with_source(
+            parse("module a; wire w; a u(); endmodule\n"),
+            unit,
+        )],
+        Some("a"),
     );
     assert_eq!(
         problems(&self_reference, Severity::Error),
@@ -1502,9 +1508,9 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  covergroup cg; endgroup\n",
         "  import \"DPI-C\" function void f();\n",
         "  constraint other::c { x > 0; }\n",
-        "  wire [3:0] r [0:gi];\n",
+        "  wire [3:0] r [0:fnc(gi)];\n",
         "  specify specparam t = 1; endspecify\n",
-        "  defparam u1.p = 2;\n",
+        "  parameter type T = int;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
         "  task tsk; input a; $display(a); endtask\n",
         "  initial begin\n",
@@ -1543,7 +1549,6 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
             "constraints",
             "coverage",
             "dpi",
-            "generate",
             "interfaces",
             "local_declarations",
             "names",

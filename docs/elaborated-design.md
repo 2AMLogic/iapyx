@@ -20,20 +20,19 @@ syntax, so running one never looks at the text it came from.
 
 | Table | What it holds | Key fields |
 |---|---|---|
-| definitions | A module, a `macromodule`, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order; where it was written |
-| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent, its children, its scope, its processes, its port connections, its parameter overrides, its time scale, where it was written |
-| scopes | An instance's own scope, and one per named block | name; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
+| definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order; where it was written |
+| instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, its port connections, its parameter overrides, its time scale, where it was written |
+| scopes | An instance's own scope, a generate scope, or a named statement block | name; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
 | objects | A net, a variable, a parameter, a localparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge and delay; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
-| processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance it runs in |
+| processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance and scope it runs in |
 | expressions and statements | Trees of indices | see below |
 
 The names in a scope resolve to an object of the instance whatever the
 order of declaration, because a body is read in two passes: the first
-declares, the second lowers. A hierarchical path names an instance or an
-object (`Design::find`), and every instance and object has one
-(`instance_path`, `object_path`): `top`, `top.u1`, `top.u1.q`. A gate
-instantiated without a name, as `buf (y, a);`, has none and no path.
+declares, the second lowers. `Design::find` resolves paths such as
+`top.g[1].u.q` through instance and generate scopes. Use `instance_path`,
+`scope_path` and `object_path` to render names.
 
 An expression is one of these: a constant, with its value (an integer as
 a four-state vector of the literal's width or a context-sized fill bit, a real, a string's bytes with
@@ -58,12 +57,17 @@ before starting procedural blocks (see [scheduling §S4](specs/scheduling.md#s4-
 definition and one process per instance, with the gate's drive strength
 and delay on the process and its terminals, in order, on the instance.
 
+The hierarchy pass evaluates parameters and generate conditions before
+lowering each selected scope. A parameter object records its evaluated
+constant, the location of its declared default, and the source and origin
+of its value. In a loop, the implicit localparam records that iteration’s
+genvar value. Declaration bounds use the parameters visible in the
+declaring scope.
+
 What the representation leaves to compilation, the stage after it:
 
 - **The type of every expression.** Objects have types; an expression
   does not yet record the width and signedness its operands give it.
-- **Parameter values.** A parameter object holds its default as an
-  expression and a slot for its value; the value is not evaluated yet.
 - **State numbering.** Objects are not numbered into the state vector;
   the kernel numbers them once per run, in the layout it chooses.
 - **The sensitivity of a process.** `@*` is recorded as implicit; which
@@ -166,7 +170,7 @@ section of the language it belongs to. It renders as a compiler prints
 it, with a note per macro expansion:
 
 ```
-defs.vh:1:26: error: the value of localparam `L` (IEEE 1364-2005 §12.2; IEEE 1800 §23.10) is not elaborated yet
+defs.vh:1:30: error: a call to the function `f` (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet
 top.v:3:3: note: in this expansion of macro `LIMIT`
 defs.vh:1:9: note: macro `LIMIT` defined here
 ```
@@ -195,7 +199,7 @@ concern:
 | Files of one parse | `source::SourceMap` over the files a deck `` `include `` d | `design::Sources` over the parsed texts | The same role. |
 | A diagnostic | `error::Error { kind, span, location, message }`, rendered `path:line:column: error[kind]: message` | `Diagnostic { severity, code, loc, message, notes }`, rendered `file:line:column: error: message`, with notes | The same shape and nearly the same rendering; iapyx's three stages print no `[kind]`. |
 | Hierarchy | `.subckt` definitions, `X` instances, bodies inlined with names prefixed `x1.x2.` | module definitions, an instance tree that is kept, names `top.u1.q` | The same convention, a path-qualified name per instance; the languages fix their own separators. |
-| Parameters | `.param` and subcircuit parameters evaluated to `f64` before the solver runs | parameters declared with a default and a slot for a value | The same contract, values before the kernel; not evaluated on iapyx's side yet. |
+| Parameters | `.param` and subcircuit parameters evaluated to `f64` before the solver runs | per-instance parameter values and source locations | Both designs resolve parameters before the engine runs. |
 | What the engine consumes | `Circuit`: a flat list of elements with nodes by name and values as numbers | the `Design` tables above | capsaicin flattens; iapyx keeps the hierarchy the kernel and the VPI need. |
 | Elements | `R L C V I K E F G H X` and four source waveforms | nets, variables, gates, processes and statements | Nothing in common: different languages. |
 | Reading the text back | `printer.rs`, with `parse(print(parse(d))) == parse(d)` | locations and `expr_text`, `stmt_text` for diagnostics | iapyx prints parts for messages, not the design as source. |

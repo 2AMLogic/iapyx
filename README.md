@@ -9,10 +9,10 @@ rules, the kernel's four-state value layer (`iapyx-value`), the preprocessor
 (`iapyx-preproc`), the first parsing stage, `iapyx-syntax` (the
 Verilog-2005 lexer and parser with a lossless syntax tree, which also
 reads SystemVerilog, its synthesizable half and its verification
-half), and the elaborated design representation with the elaborator that
-reads the structural core of the language into it (`iapyx`). No
-performance claim is made until one is measured and committed with its
-method.
+half), and the elaborator in `iapyx`. Elaboration resolves instance
+hierarchies, parameters, `defparam` and generate constructs and lowers
+ports, objects and processes into the design tables. No performance
+claim is made until one is measured and committed with its method.
 
 ## Why another simulator
 
@@ -93,12 +93,11 @@ keeps both references' baselines.
 - [`docs/grammar-coverage.md`](docs/grammar-coverage.md): which sections
   of the grammar of IEEE 1800 the parser reads, as done, partial or not
   started.
-- [`docs/elaborated-design.md`](docs/elaborated-design.md): the elaborated
-  design the kernel reads, where every part of it came from, the rules
-  elaboration follows, and what it shares with capsaicin's netlist layer.
+- [`docs/elaborated-design.md`](docs/elaborated-design.md): the design tables
+  and source locations the kernel can read directly.
 - [`docs/elaboration-coverage.md`](docs/elaboration-coverage.md): which
-  sections of the language the elaborator reads, as done, partial or not
-  started.
+  sections of IEEE 1364 and 1800 elaboration reads, the instance tree it
+  builds, and where the two references disagree.
 - [`docs/benchmarks.md`](docs/benchmarks.md): the rules every published
   performance number follows, the three benchmarks and the reference
   baselines, run by [`tools/bench`](tools/bench/README.md).

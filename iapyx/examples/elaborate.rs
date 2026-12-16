@@ -14,7 +14,7 @@ use std::process::exit;
 use std::sync::Arc;
 
 use iapyx::design::{DefKind, ObjKind, ProcessKind, SourceUnit};
-use iapyx::elab::{elaborate, Elaborated, Options};
+use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::Language;
 
 fn main() {
@@ -43,9 +43,11 @@ fn main() {
         Arc::new(preprocessed.map),
     );
     let found = elaborate(
-        &language.parse(&preprocessed.text),
-        unit,
-        &Options::default(),
+        vec![SourceFile::with_source(
+            language.parse(&preprocessed.text),
+            unit,
+        )],
+        None,
     );
     status |= i32::from(found.has_errors());
     for diagnostic in &found.diagnostics {

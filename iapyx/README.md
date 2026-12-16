@@ -14,27 +14,27 @@ status are in the repository: <https://github.com/2AMLogic/iapyx>.
   name is an object, a literal is its value, and a design holds no syntax,
   so the kernel runs one without parsing again.
 - **`elab`: the elaborator.** It reads the typed view of the syntax tree
-  (`iapyx-syntax`) once to list the definitions and twice per instance,
-  declaring and then lowering, so a name is known before the process that
-  uses it.
+  (`iapyx-syntax`) to resolve the instance hierarchy, parameter values and
+  selected generate blocks. It then declares the objects in each scope
+  before lowering their connections and processes.
 - **Where everything came from.** Every part carries a location that
   resolves to the file, line and column of the original source, through
   `` `include `` directives and macro expansions, with a note per
   expansion for a diagnostic.
 
 ```
-use iapyx::design::SourceUnit;
-use iapyx::elab::{elaborate, Options};
-use std::sync::Arc;
+use iapyx::elab::{elaborate, SourceFile};
 
 let text = "module m(input wire a, output wire y); assign y = ~a; endmodule\n";
-let unit = SourceUnit::file("m.v", Arc::from(text));
-let found = elaborate(&iapyx_syntax::parse(text), unit, &Options::default());
+let found = elaborate(vec![SourceFile::new("m.v", iapyx_syntax::parse(text))], None);
 assert!(!found.has_errors(), "{}", found.render());
 assert_eq!(found.design.processes_of(found.design.roots()[0]).count(), 1);
 ```
 
-## What is read, and what is not
+Each call can take several parsed files and an optional top module. Use
+`SourceFile::with_source` to attach the preprocessor’s source map.
+
+## Coverage
 
 Coverage is tracked by language section in
 [`docs/elaboration-coverage.md`](../docs/elaboration-coverage.md): the

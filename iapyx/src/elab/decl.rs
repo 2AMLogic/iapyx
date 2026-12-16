@@ -13,11 +13,13 @@ use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
 use super::expr::expression_children;
+use super::plan::{eval, Value};
 use super::{direction_of, element_of, interface_port, net_type, Ctx, DefId, Elaborator};
 use crate::design::{
     Code, Const, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind, Object,
     Port, Section, Type, TypeId,
 };
+use iapyx_value::Sign;
 
 /// What one declaration says about the object it names.
 #[derive(Clone, Debug)]
@@ -54,7 +56,7 @@ struct Scan {
     qualifiers: Vec<&'static str>,
 }
 
-impl Elaborator<'_> {
+impl Elaborator {
     /// Declares what a module's header declares: its parameters and, for
     /// a header of port declarations, its ports. A port that inherits the
     /// direction of the declaration before it, the `b` of `input a, b`,
@@ -70,9 +72,6 @@ impl Elaborator<'_> {
                 loc,
                 "a package import in a module header",
             );
-        }
-        if let Some(params) = header.params() {
-            self.declare_params(ctx, params.syntax());
         }
         let Some(list) = header.ports() else {
             return;
@@ -131,9 +130,9 @@ impl Elaborator<'_> {
             let view = if bare {
                 inherited
                     .clone()
-                    .unwrap_or_else(|| self.port_view(&node, direction))
+                    .unwrap_or_else(|| self.port_view(ctx, &node, direction))
             } else {
-                self.port_view(&node, direction)
+                self.port_view(ctx, &node, direction)
             };
             inherited = Some(view.clone());
             for item in decl.names() {
@@ -141,7 +140,7 @@ impl Elaborator<'_> {
                     continue;
                 };
                 let loc = self.name_loc(item.syntax());
-                let view = self.with_unpacked(&view, item.syntax());
+                let view = self.with_unpacked(ctx, &view, item.syntax());
                 let object = self.port_object(ctx, name, loc, direction, Some(&view), None);
                 self.declare(object);
             }
@@ -169,140 +168,8 @@ impl Elaborator<'_> {
         }
     }
 
-    /// Declares the parameters of a `parameter` or `localparam`
-    /// declaration, or of a header's `#( ... )` (IEEE 1364-2005 §12.2).
-    /// The type a declaration or a list item names goes with the
-    /// assignments that follow it, up to the next comma.
-    pub(crate) fn declare_params(&mut self, ctx: Ctx, node: &SyntaxNode) {
-        // A header's `#( ... )` holds one declaration per item of its list.
-        let items: Vec<SyntaxNode> = node.child_nodes(PARAM_DECL).collect();
-        if items.is_empty() {
-            self.declare_param_list(ctx, node);
-        } else {
-            for item in items {
-                self.declare_param_list(ctx, &item);
-            }
-        }
-    }
-
-    /// One `parameter [type] name = value {, name = value}` declaration.
-    fn declare_param_list(&mut self, ctx: Ctx, node: &SyntaxNode) {
-        let local = node.first_token_text() == Some("localparam");
-        let mut element: Option<Element> = None;
-        let mut signing: Option<bool> = None;
-        let mut dims: Vec<Dim> = Vec::new();
-        for child in node.children_with_tokens() {
-            match child {
-                Token(token) if token.is_trivia() => {}
-                Token(token) => match token.kind() {
-                    KW_parameter | KW_localparam | KW_type => {
-                        element = None;
-                        signing = None;
-                        dims.clear();
-                        if token.kind() == KW_type {
-                            self.unsupported(
-                                Section::AggregateTypes,
-                                self.token_loc(&token),
-                                "a type parameter",
-                            );
-                        }
-                    }
-                    kind => match element_of(kind) {
-                        Some(found) => element = Some(found),
-                        None => match kind {
-                            KW_signed => signing = Some(true),
-                            KW_unsigned => signing = Some(false),
-                            _ => {}
-                        },
-                    },
-                },
-                Node(found) => match found.kind() {
-                    PARAM_ASSIGN => {
-                        let Some(name) = found.child_text(NAME) else {
-                            continue;
-                        };
-                        let loc = self.name_loc(&found);
-                        let keyword = if local { "localparam" } else { "parameter" };
-                        self.unsupported(
-                            Section::Parameters,
-                            loc,
-                            &format!("the value of {keyword} `{name}`"),
-                        );
-                        // An untyped parameter has the type of its value.
-                        let ty = match element {
-                            Some(element) => {
-                                self.make_type(element, signing, &dims, Vec::new(), loc)
-                            }
-                            None => self.builder.add_type(Type::ERROR),
-                        };
-                        self.declare(Object {
-                            name: name.to_owned(),
-                            scope: ctx.scope,
-                            kind: ObjKind::Param {
-                                local,
-                                default: None,
-                                value: None,
-                            },
-                            ty,
-                            port: None,
-                            implicit: false,
-                            net: None,
-                            loc,
-                        });
-                    }
-                    DIMENSION => {
-                        if let Some(dim) = self.dimension(&found) {
-                            dims.push(dim);
-                        }
-                    }
-                    SIGNING => {
-                        signing = Some(
-                            found
-                                .descendant_tokens()
-                                .any(|token| token.kind() == KW_signed),
-                        );
-                    }
-                    DATA_TYPE => {
-                        let loc = self.loc(&found);
-                        self.unsupported(
-                            Section::AggregateTypes,
-                            loc,
-                            "a parameter of a struct, an enum, a union or a named type",
-                        );
-                        element = Some(Element::Error);
-                    }
-                    _ => {}
-                },
-            }
-        }
-    }
-
-    /// Lowers the default of every parameter of a declaration, once every
-    /// object of the scope is declared.
-    pub(crate) fn param_defaults(&mut self, ctx: Ctx, node: &SyntaxNode) {
-        let decl = ast::ParamDecl::from_syntax(node.clone());
-        for assign in decl.assignments() {
-            let Some(name) = assign.name() else {
-                continue;
-            };
-            let Some(object) = self.lookup(ctx, name) else {
-                continue;
-            };
-            let loc = self.name_loc(assign.syntax());
-            let default = assign.value().map(|value| {
-                if value.kind() == DATA_TYPE {
-                    self.unsupported(Section::AggregateTypes, loc, "a type parameter");
-                    self.unread_expr(loc)
-                } else {
-                    self.lower_expr(ctx, &value)
-                }
-            });
-            self.builder.set_param_default(object, default);
-        }
-    }
-
     /// Declares the nets of a net declaration.
-    pub(crate) fn declare_net(&mut self, ctx: Ctx, def: DefId, node: &SyntaxNode) {
+    pub(crate) fn declare_net(&mut self, ctx: Ctx, def: Option<DefId>, node: &SyntaxNode) {
         let decl = ast::NetDecl::from_syntax(node.clone());
         let Some(net) = decl.net_type().and_then(net_type) else {
             return;
@@ -316,14 +183,14 @@ impl Elaborator<'_> {
             );
         }
         let scan = self.scan(node);
-        let view = self.view(node, &scan, Some(net));
+        let view = self.view(ctx, node, &scan, Some(net));
         let props = self.net_props(ctx, node);
         for item in decl.names() {
             let Some(name) = item.name() else {
                 continue;
             };
             let loc = self.name_loc(item.syntax());
-            let named = self.with_unpacked(&view, item.syntax());
+            let named = self.with_unpacked(ctx, &view, item.syntax());
             let view = View {
                 loc,
                 props: props.clone(),
@@ -339,7 +206,7 @@ impl Elaborator<'_> {
                 net: props.clone(),
                 loc,
             };
-            if self.is_port(def, name) && self.lookup(ctx, name).is_none() {
+            if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
                 self.port_data.insert((ctx.instance, name.to_owned()), view);
             } else {
                 self.declare(object);
@@ -349,16 +216,16 @@ impl Elaborator<'_> {
 
     /// Declares the variables of a `reg`, `integer`, `real`, `time` or
     /// `realtime` declaration (IEEE 1364-2005 clause 3; IEEE 1800 §6.3).
-    pub(crate) fn declare_var(&mut self, ctx: Ctx, def: DefId, node: &SyntaxNode) {
+    pub(crate) fn declare_var(&mut self, ctx: Ctx, def: Option<DefId>, node: &SyntaxNode) {
         let decl = ast::VarDecl::from_syntax(node.clone());
         let scan = self.scan(node);
-        let view = self.view(node, &scan, None);
+        let view = self.view(ctx, node, &scan, None);
         for item in decl.names() {
             let Some(name) = item.name() else {
                 continue;
             };
             let loc = self.name_loc(item.syntax());
-            let view = self.with_unpacked(&view, item.syntax());
+            let view = self.with_unpacked(ctx, &view, item.syntax());
             let view = View { loc, ..view };
             let object = Object {
                 name: name.to_owned(),
@@ -370,7 +237,7 @@ impl Elaborator<'_> {
                 net: None,
                 loc,
             };
-            if self.is_port(def, name) && self.lookup(ctx, name).is_none() {
+            if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
                 self.port_data.insert((ctx.instance, name.to_owned()), view);
             } else {
                 self.declare(object);
@@ -379,14 +246,14 @@ impl Elaborator<'_> {
     }
 
     /// Declares the events of an `event` declaration.
-    pub(crate) fn declare_event(&mut self, ctx: Ctx, def: DefId, node: &SyntaxNode) {
+    pub(crate) fn declare_event(&mut self, ctx: Ctx, def: Option<DefId>, node: &SyntaxNode) {
         for item in node.child_nodes(DECL_ITEM) {
             let Some(name) = item.child_text(NAME) else {
                 continue;
             };
             let loc = self.name_loc(&item);
             let ty = self.scalar(Element::Event);
-            if self.is_port(def, name) && self.lookup(ctx, name).is_none() {
+            if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
                 self.port_data.insert(
                     (ctx.instance, name.to_owned()),
                     View {
@@ -419,7 +286,7 @@ impl Elaborator<'_> {
     /// body says about its ports.
     pub(crate) fn record_port(&mut self, ctx: Ctx, def: DefId, node: &SyntaxNode) {
         let decl = ast::PortDecl::from_syntax(node.clone());
-        let view = self.port_view(node, decl.direction().and_then(direction_of));
+        let view = self.port_view(ctx, node, decl.direction().and_then(direction_of));
         for item in decl.names() {
             let Some(name) = item.name() else {
                 continue;
@@ -651,7 +518,7 @@ impl Elaborator<'_> {
 
     /// Apply the port-kind defaults of IEEE 1800 §23.2.2.3. An explicit
     /// data type implies a variable only for an output port.
-    fn port_view(&mut self, node: &SyntaxNode, direction: Option<Direction>) -> View {
+    fn port_view(&mut self, ctx: Ctx, node: &SyntaxNode, direction: Option<Direction>) -> View {
         let scan = self.scan(node);
         if direction == Some(Direction::Ref) {
             self.unsupported(
@@ -669,7 +536,7 @@ impl Elaborator<'_> {
         let net = scan
             .net
             .or((!variable).then_some(default_net.unwrap_or(NetType::Wire)));
-        let mut view = self.view(node, &scan, net);
+        let mut view = self.view(ctx, node, &scan, net);
         view.reg = scan.reg;
         view.loc = self.name_loc(node);
         view
@@ -677,7 +544,7 @@ impl Elaborator<'_> {
 
     /// The view of a declaration from what its tokens say and the net
     /// type it declares, when it declares one.
-    fn view(&mut self, node: &SyntaxNode, scan: &Scan, net: Option<NetType>) -> View {
+    fn view(&mut self, ctx: Ctx, node: &SyntaxNode, scan: &Scan, net: Option<NetType>) -> View {
         let loc = self.name_loc(node);
         for qualifier in &scan.qualifiers {
             let what = match *qualifier {
@@ -699,7 +566,7 @@ impl Elaborator<'_> {
             (false, Some(element)) => element,
             (false, None) => Element::Logic,
         };
-        let (packed, ranged) = self.packed_dims(node);
+        let (packed, ranged) = self.packed_dims(ctx, node);
         let ty = self.make_type(element, scan.signing, &packed, Vec::new(), loc);
         View {
             net,
@@ -715,8 +582,8 @@ impl Elaborator<'_> {
 
     /// The view with the unpacked dimensions a name of the declaration
     /// adds, `reg mem [0:255]`.
-    fn with_unpacked(&mut self, view: &View, item: &SyntaxNode) -> View {
-        let Some(dims) = self.unpacked_dims(item) else {
+    fn with_unpacked(&mut self, ctx: Ctx, view: &View, item: &SyntaxNode) -> View {
+        let Some(dims) = self.unpacked_dims(ctx, item) else {
             return view.clone();
         };
         if dims.is_empty() {
@@ -794,7 +661,7 @@ impl Elaborator<'_> {
     }
 
     /// The packed dimensions a declaration gives, and whether it gave any.
-    fn packed_dims(&mut self, node: &SyntaxNode) -> (Vec<Dim>, bool) {
+    fn packed_dims(&mut self, ctx: Ctx, node: &SyntaxNode) -> (Vec<Dim>, bool) {
         let nodes: Vec<SyntaxNode> = node
             .child_nodes(DIMENSION)
             .chain(
@@ -804,15 +671,18 @@ impl Elaborator<'_> {
             )
             .collect();
         let ranged = !nodes.is_empty();
-        let dims = nodes.iter().filter_map(|dim| self.dimension(dim)).collect();
+        let dims = nodes
+            .iter()
+            .filter_map(|dim| self.dimension(ctx, dim))
+            .collect();
         (dims, ranged)
     }
 
     /// One packed dimension, `[msb:lsb]`.
-    fn dimension(&mut self, dim: &SyntaxNode) -> Option<Dim> {
+    fn dimension(&mut self, ctx: Ctx, dim: &SyntaxNode) -> Option<Dim> {
         let mut bounds = ast::exprs(dim);
         match (bounds.next(), bounds.next(), bounds.next()) {
-            (Some(msb), Some(lsb), None) => match (self.bound(&msb), self.bound(&lsb)) {
+            (Some(msb), Some(lsb), None) => match (self.bound(ctx, &msb), self.bound(ctx, &lsb)) {
                 (Some(msb), Some(lsb)) => Some(Dim::new(msb, lsb)),
                 _ => None,
             },
@@ -826,13 +696,15 @@ impl Elaborator<'_> {
     /// The unpacked dimensions a declared name adds, `reg mem [0:255]`.
     /// Read as Verilog-2005, a range after a name is a `SELECT` node;
     /// IEEE 1800 gives it a node of its own.
-    fn unpacked_dims(&mut self, item: &SyntaxNode) -> Option<Vec<Dim>> {
+    fn unpacked_dims(&mut self, ctx: Ctx, item: &SyntaxNode) -> Option<Vec<Dim>> {
         let mut dims = Vec::new();
         for select in item.child_nodes(SELECT) {
             let bounds: Vec<SyntaxNode> = ast::exprs(&select).collect();
             match bounds.as_slice() {
                 [left, right] => {
-                    if let (Some(left), Some(right)) = (self.bound(left), self.bound(right)) {
+                    if let (Some(left), Some(right)) =
+                        (self.bound(ctx, left), self.bound(ctx, right))
+                    {
                         dims.push(Dim::new(left, right));
                     }
                 }
@@ -857,7 +729,7 @@ impl Elaborator<'_> {
             }
             let bounds: Vec<SyntaxNode> = dim.range().collect();
             let found = match bounds.as_slice() {
-                [size] => self.bound(size).and_then(|size| {
+                [size] => self.bound(ctx, size).and_then(|size| {
                     if size > 0 {
                         Some(Dim::new(0, size - 1))
                     } else {
@@ -869,7 +741,7 @@ impl Elaborator<'_> {
                         None
                     }
                 }),
-                [left, right] => match (self.bound(left), self.bound(right)) {
+                [left, right] => match (self.bound(ctx, left), self.bound(ctx, right)) {
                     (Some(left), Some(right)) => Some(Dim::new(left, right)),
                     _ => None,
                 },
@@ -885,12 +757,13 @@ impl Elaborator<'_> {
         Some(dims)
     }
 
-    /// The value of a range bound: an integer literal, or a signed one. A
-    /// bound that is anything else is a constant expression, which
-    /// elaboration does not evaluate yet.
-    fn bound(&mut self, expr: &SyntaxNode) -> Option<i64> {
+    /// The value of a range bound in the declaring scope.
+    fn bound(&mut self, ctx: Ctx, expr: &SyntaxNode) -> Option<i64> {
         if expr.kind() == EXPR {
-            return expr.children().next().and_then(|inner| self.bound(&inner));
+            return expr
+                .children()
+                .next()
+                .and_then(|inner| self.bound(ctx, &inner));
         }
         let loc = self.loc(expr);
         let value = match expr.kind() {
@@ -906,14 +779,28 @@ impl Elaborator<'_> {
             }
             _ => None,
         };
-        if value.is_none() {
-            self.unsupported(
-                Section::Typing,
-                loc,
-                "a range bound that is not a known integer literal representable in 64 bits",
-            );
+        if value.is_some() {
+            return value;
         }
-        value
+        let mut constants = RangeConstants {
+            elaborator: self,
+            ctx,
+        };
+        let evaluated = eval::eval(&mut constants, expr);
+        match evaluated {
+            Value::Error => None,
+            value => value
+                .to_i128()
+                .and_then(|integer| i64::try_from(integer).ok())
+                .or_else(|| {
+                    self.error(
+                        Code::Range,
+                        loc,
+                        "a range bound must be a known 64-bit integer".to_owned(),
+                    );
+                    None
+                }),
+        }
     }
 
     fn literal_bound(&mut self, number: &SyntaxNode, negate: bool) -> Option<i64> {
@@ -974,5 +861,71 @@ impl Elaborator<'_> {
             unpacked,
             signed,
         })
+    }
+}
+
+pub(super) fn parameter_element(keyword: &str) -> Element {
+    match keyword {
+        "bit" => Element::Bit,
+        "byte" => Element::Byte,
+        "shortint" => Element::ShortInt,
+        "int" => Element::Int,
+        "longint" => Element::LongInt,
+        "integer" => Element::Integer,
+        "time" => Element::Time,
+        _ => Element::Logic,
+    }
+}
+
+struct RangeConstants<'a> {
+    elaborator: &'a mut Elaborator,
+    ctx: Ctx,
+}
+
+impl eval::Constants for RangeConstants<'_> {
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+        let design = self.elaborator.design();
+        let constant = self.elaborator.lookup(self.ctx, name).and_then(|id| {
+            let object = design.object(id);
+            let ObjKind::Param { value, .. } = &object.kind else {
+                return None;
+            };
+            let ty = design.r#type(object.ty);
+            let range = ty
+                .packed
+                .first()
+                .map(|dim| (i128::from(dim.left), i128::from(dim.right)));
+            let value = match value {
+                Some(Const::Int { value, signed }) => Value::Int(
+                    value.clone(),
+                    if *signed {
+                        Sign::Signed
+                    } else {
+                        Sign::Unsigned
+                    },
+                ),
+                Some(Const::Real(value)) => Value::Real(*value),
+                Some(Const::Str(value)) => Value::Str(String::from_utf8_lossy(value).into_owned()),
+                _ => Value::Error,
+            };
+            Some((value, range))
+        });
+        if constant.is_none() {
+            self.report(
+                at,
+                format!("`{name}` does not name a constant in this scope"),
+            );
+        }
+        constant
+    }
+
+    fn report(&mut self, node: &SyntaxNode, message: String) {
+        self.elaborator
+            .error(Code::Range, self.elaborator.loc(node), message);
+    }
+
+    fn unsupported(&mut self, node: &SyntaxNode, what: &str) {
+        self.elaborator
+            .unsupported(Section::Typing, self.elaborator.loc(node), what);
     }
 }

@@ -18,7 +18,7 @@ use crate::design::{
 /// The most bits an integer literal may have.
 const MAX_LITERAL_BITS: u32 = 1 << 20;
 
-impl Elaborator<'_> {
+impl Elaborator {
     /// Lowers an expression node to an expression of the design.
     pub(crate) fn lower_expr(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let loc = self.loc(node);
@@ -593,47 +593,10 @@ impl Elaborator<'_> {
     /// Multiply the accumulated magnitude by ten and add each digit, carrying
     /// in base 2^32. Keep the low words and one overflow bit for the size warning.
     fn decimal_bits(&mut self, digits: &str, width: u32, loc: Loc) -> Vec<Bit> {
-        let max_words = width.div_ceil(32) as usize;
-        let mut words: Vec<u32> = Vec::new();
-        let mut overflow = false;
-        for ch in digits.chars().filter(|&ch| ch != '_') {
-            if let Some(bit @ (Bit::X | Bit::Z)) = Bit::from_char(ch) {
-                return vec![bit];
-            }
-            let Some(digit) = ch.to_digit(10) else {
-                self.error(Code::Literal, loc, format!("`{ch}` is not a decimal digit"));
-                continue;
-            };
-            let mut carry = u64::from(digit);
-            for word in &mut words {
-                let product = 10 * u64::from(*word) + carry;
-                *word = product as u32;
-                carry = product >> 32;
-            }
-            if carry != 0 {
-                if words.len() < max_words {
-                    words.push(carry as u32);
-                } else {
-                    overflow = true;
-                }
-            }
-        }
-        let mut bits = Vec::new();
-        if overflow {
-            bits.push(Bit::One);
-        }
-        for word in words.into_iter().rev() {
-            for shift in (0..32).rev() {
-                let set = word >> shift & 1 != 0;
-                if set || !bits.is_empty() {
-                    bits.push(if set { Bit::One } else { Bit::Zero });
-                }
-            }
-        }
-        if bits.is_empty() {
-            bits.push(Bit::Zero);
-        }
-        bits
+        decimal_magnitude(digits, width).unwrap_or_else(|ch| {
+            self.error(Code::Literal, loc, format!("`{ch}` is not a decimal digit"));
+            vec![Bit::Zero]
+        })
     }
 
     /// The bits a based number's digits give, most significant first.
@@ -790,4 +753,49 @@ fn unread_expression(kind: SyntaxKind) -> (Section, &'static str) {
         | PROPERTY_CASE | COND_PREDICATE => (Section::Assertions, "a property or a sequence"),
         _ => (Section::SvExpressions, "an expression of IEEE 1800"),
     }
+}
+
+/// Accumulates decimal digits with a bounded number of words. Keeps an overflow
+/// marker ahead of the low words so callers can diagnose discarded digits.
+pub(super) fn decimal_magnitude(digits: &str, width: u32) -> Result<Vec<Bit>, char> {
+    let max_words = width.div_ceil(32) as usize;
+    let mut words: Vec<u32> = Vec::new();
+    let mut overflow = false;
+    for ch in digits.chars().filter(|&ch| ch != '_') {
+        if let Some(bit @ (Bit::X | Bit::Z)) = Bit::from_char(ch) {
+            return Ok(vec![bit]);
+        }
+        let Some(digit) = ch.to_digit(10) else {
+            return Err(ch);
+        };
+        let mut carry = u64::from(digit);
+        for word in &mut words {
+            let product = 10 * u64::from(*word) + carry;
+            *word = product as u32;
+            carry = product >> 32;
+        }
+        if carry != 0 {
+            if words.len() < max_words {
+                words.push(carry as u32);
+            } else {
+                overflow = true;
+            }
+        }
+    }
+    let mut bits = Vec::new();
+    if overflow {
+        bits.push(Bit::One);
+    }
+    for word in words.into_iter().rev() {
+        for shift in (0..32).rev() {
+            let set = word >> shift & 1 != 0;
+            if set || !bits.is_empty() {
+                bits.push(if set { Bit::One } else { Bit::Zero });
+            }
+        }
+    }
+    if bits.is_empty() {
+        bits.push(Bit::Zero);
+    }
+    Ok(bits)
 }

@@ -7,18 +7,22 @@
 //! is not complete ([`Design::is_complete`](crate::design::Design::is_complete));
 //! nothing is dropped silently.
 //!
-//! The elaborator lists the definitions of the text once, then elaborates
-//! a top instance for every top module. An instance is elaborated in two
-//! passes over its module's body: the first declares what the body
-//! declares, the second lowers its processes and its child instances, so a
-//! name is known before the process that uses it, wherever it is declared.
-//! Every position it records is a [`Loc`](crate::design::Loc) in the parsed
-//! text.
+//! The hierarchy pass resolves instances, parameter values and generate
+//! scopes. For each resulting scope, the lowering pass records declared
+//! objects before reading connections and processes. Locations refer back
+//! to the parsed units through [`Loc`](crate::design::Loc).
 
 pub mod decl;
 pub mod expr;
 pub mod items;
 pub mod stmt;
+
+mod plan;
+
+pub use crate::design::ParameterOrigin as Origin;
+pub use plan::param::{Declared, ParamType};
+pub use plan::value::Value;
+pub use plan::{eval, param, value};
 
 use std::collections::HashMap;
 
@@ -30,18 +34,43 @@ use iapyx_syntax::{
 };
 
 use crate::design::{
-    Builder, Code, Def, DefId, DefKind, Diagnostic, Direction, Element, ExprId, ExprKind, GateKind,
-    Instance, InstanceId, Loc, NetType, ObjKind, Object, ObjectId, Override, Param, Port, Scale,
-    Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId, TimeScale, Type, TypeId,
+    Builder, Code, Const, Def, DefId, DefKind, Diagnostic, Dim, Direction, Element, ExprId,
+    ExprKind, GateKind, Instance, InstanceId, Loc, NetType, ObjKind, Object, ObjectId, Param,
+    ParameterOrigin, Port, Scale, Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId,
+    TimeScale, Type, TypeId,
 };
 
-/// What a design elaborates from and how.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Options {
-    /// The module to elaborate as the top of the design. When no module is
-    /// named, every module that nothing instantiates is a top (IEEE
-    /// 1364-2005 §12.1).
-    pub top: Option<String>,
+/// One parsed compilation unit and the information needed to locate its text.
+#[derive(Clone)]
+pub struct SourceFile {
+    pub name: String,
+    pub parse: Parse,
+    source: Option<SourceUnit>,
+}
+
+impl SourceFile {
+    pub fn new(name: impl Into<String>, parse: Parse) -> Self {
+        Self {
+            name: name.into(),
+            parse,
+            source: None,
+        }
+    }
+
+    /// Retains the preprocessor's source map when the parse used expanded text.
+    pub fn with_source(parse: Parse, source: SourceUnit) -> Self {
+        Self {
+            name: source.name().to_owned(),
+            parse,
+            source: Some(source),
+        }
+    }
+
+    fn source(&self) -> SourceUnit {
+        self.source
+            .clone()
+            .unwrap_or_else(|| SourceUnit::file(&self.name, self.parse.source().into()))
+    }
 }
 
 /// A design and everything elaboration found about it.
@@ -75,16 +104,6 @@ impl Elaborated {
     }
 }
 
-/// Where and how an instance is instantiated: its name in its parent,
-/// its parent, where it was written, and what it connects and overrides.
-pub(crate) struct Site {
-    pub name: String,
-    pub parent: Option<InstanceId>,
-    pub loc: Loc,
-    pub connections: Vec<crate::design::Connection>,
-    pub params: Vec<Override>,
-}
-
 /// A scope names are resolved in: an instance's own, or a named block's
 /// inside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,24 +131,24 @@ impl Default for Directives {
     }
 }
 
-pub(crate) struct Elaborator<'a> {
+#[derive(Default)]
+struct UnitDirectives {
+    changes: Vec<(u32, Directives)>,
+    time_scale: Option<TimeScale>,
+}
+
+pub(crate) struct Elaborator {
     builder: Builder,
-    /// The root of the syntax tree.
-    root: SyntaxNode,
     /// The unit every location of this text is in.
     unit: u32,
-    options: &'a Options,
     diagnostics: Vec<Diagnostic>,
     /// Every definition, by name.
     defs: HashMap<String, DefId>,
     /// The module declaration of each definition, by definition index.
     modules: Vec<Option<ModuleDecl>>,
-    /// The directives in force from each `` `default_nettype `` or
-    /// `` `timescale `` on, by the offset of the directive.
-    directives: Vec<(u32, Directives)>,
-    /// The time unit and precision the compilation unit declares before
-    /// any module.
-    unit_time_scale: Option<TimeScale>,
+    unit_directives: UnitDirectives,
+    units: Vec<UnitDirectives>,
+    child_names: HashMap<ScopeId, Vec<String>>,
     /// What an `input`, `output` or `inout` declaration of a body says
     /// about a port, by instance and name.
     port_views: HashMap<(InstanceId, String), decl::View>,
@@ -143,51 +162,119 @@ pub(crate) struct Elaborator<'a> {
     reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
 }
 
-/// Elaborates a parsed text into a design.
-///
-/// `unit` is the text `parse` read and the map from it back to the
-/// original files; `options` names the top module or lets every module
-/// that nothing instantiates be one.
-pub fn elaborate(parse: &Parse, unit: SourceUnit, options: &Options) -> Elaborated {
+/// Elaborates parsed compilation units into a syntax-free design.
+/// With no named top, starts from the modules that no other module instantiates.
+pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
     let mut sources = Sources::new();
-    let index = sources.add(unit);
+    for file in &files {
+        sources.add(file.source());
+    }
+    let hierarchy = plan::build(files, top);
     let mut elaborator = Elaborator {
         builder: Builder::new(sources),
-        root: parse.syntax(),
-        unit: index,
-        options,
+        unit: 0,
         diagnostics: Vec::new(),
         defs: HashMap::new(),
         modules: Vec::new(),
-        directives: Vec::new(),
-        unit_time_scale: None,
+        unit_directives: UnitDirectives::default(),
+        units: Vec::new(),
+        child_names: HashMap::new(),
         port_views: HashMap::new(),
         port_data: HashMap::new(),
         blocks: Vec::new(),
         reported: std::collections::HashSet::new(),
     };
-    elaborator.run(parse);
+    elaborator.run(&hierarchy);
     Elaborated {
         design: elaborator.builder.finish(),
         diagnostics: elaborator.diagnostics,
     }
 }
 
-impl Elaborator<'_> {
-    fn run(&mut self, parse: &Parse) {
-        for found in parse.diagnostics() {
-            let range = found.range;
-            let mut diagnostic =
-                Diagnostic::error(Code::Syntax, self.range(range), found.message.clone());
-            diagnostic.severity = match found.severity {
-                iapyx_syntax::Severity::Error => Severity::Error,
-                iapyx_syntax::Severity::Warning => Severity::Warning,
-            };
-            self.diagnostics.push(diagnostic);
+/// Renders the hierarchy differential tests' display probes.
+pub mod probe {
+    use super::{plan, SourceFile};
+
+    pub fn lines(files: Vec<SourceFile>, top: Option<&str>) -> Result<Vec<String>, String> {
+        let hierarchy = plan::build(files, top);
+        if hierarchy.diagnostics.is_empty() {
+            hierarchy.probe_lines()
+        } else {
+            Err(hierarchy.render_diagnostics())
         }
-        self.collect_directives();
-        self.collect_definitions();
-        self.elaborate_roots();
+    }
+}
+
+impl Elaborator {
+    fn run(&mut self, hierarchy: &plan::Plan) {
+        self.add_gates();
+        for (unit, file) in hierarchy.files.iter().enumerate() {
+            self.unit = unit as u32;
+            let root = file.parse.syntax();
+            for found in file.parse.diagnostics() {
+                let mut diagnostic =
+                    Diagnostic::error(Code::Syntax, self.range(found.range), found.message.clone());
+                diagnostic.severity = match found.severity {
+                    iapyx_syntax::Severity::Error => Severity::Error,
+                    iapyx_syntax::Severity::Warning => Severity::Warning,
+                };
+                self.report(diagnostic);
+            }
+            self.collect_directives(&root);
+            self.collect_definitions(&root);
+            self.units.push(std::mem::take(&mut self.unit_directives));
+        }
+        for diagnostic in &hierarchy.diagnostics {
+            self.hierarchy_diagnostic(diagnostic);
+        }
+        if hierarchy.roots.is_empty()
+            && !self
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == Code::Definition)
+        {
+            let message = if self.modules.iter().any(Option::is_some) {
+                "every module is instantiated, so the design has no top-level module"
+            } else {
+                "the design declares no module"
+            };
+            self.report(Diagnostic::error(
+                Code::Definition,
+                None,
+                message.to_owned(),
+            ));
+        }
+        for &root in &hierarchy.roots {
+            self.lower_scope(hierarchy, root, None);
+        }
+    }
+
+    fn hierarchy_diagnostic(&mut self, diagnostic: &Diagnostic) {
+        if diagnostic.code == Code::Duplicate {
+            // Definition lowering reports duplicates with a note at the first definition.
+            return;
+        }
+        match (diagnostic.code, diagnostic.section, diagnostic.loc) {
+            // The syntax lowering pass reports these items.
+            (
+                Code::Unsupported,
+                Some(Section::Config | Section::Bind | Section::Clocking | Section::Specify),
+                _,
+            ) => {}
+            (Code::Unsupported, Some(section), Some(loc)) => {
+                let what = diagnostic
+                    .message
+                    .split_once(": ")
+                    .map_or(diagnostic.message.as_str(), |(_, what)| what);
+                self.unsupported(section, loc, what);
+            }
+            (Code::Definition, _, Some(loc)) if loc.is_empty() => {
+                let mut diagnostic = diagnostic.clone();
+                diagnostic.loc = None;
+                self.report(diagnostic);
+            }
+            _ => self.report(diagnostic.clone()),
+        }
     }
 
     // ---- positions and diagnostics --------------------------------------
@@ -224,7 +311,6 @@ impl Elaborator<'_> {
 
     /// A construct elaboration does not read yet.
     pub(crate) fn unsupported(&mut self, section: Section, loc: Loc, what: &str) {
-        self.builder.add_unread(loc);
         self.report(Diagnostic::unsupported(section, loc, what));
     }
 
@@ -240,6 +326,9 @@ impl Elaborator<'_> {
         if !self.reported.insert(key) {
             return;
         }
+        if let (Code::Unsupported, Some(loc)) = (diagnostic.code, diagnostic.loc) {
+            self.builder.add_unread(loc);
+        }
         self.diagnostics.push(diagnostic);
     }
 
@@ -251,9 +340,9 @@ impl Elaborator<'_> {
 
     /// Records the `` `default_nettype `` and `` `timescale `` directives
     /// of the text, by position (IEEE 1364-2005 clause 19).
-    fn collect_directives(&mut self) {
+    fn collect_directives(&mut self, root: &SyntaxNode) {
         let mut state = Directives::default();
-        for token in self.root.descendant_tokens() {
+        for token in root.descendant_tokens() {
             if token.kind() != DIRECTIVE {
                 continue;
             }
@@ -298,24 +387,26 @@ impl Elaborator<'_> {
                 },
                 _ => {}
             }
-            self.directives
+            self.unit_directives
+                .changes
                 .push((token.text_range().start.as_u32(), state));
         }
     }
 
     /// The directives in force at an offset.
     fn directives_at(&self, offset: u32) -> Directives {
-        let index = self.directives.partition_point(|(at, _)| *at <= offset);
+        let directives = &self.units[self.unit as usize].changes;
+        let index = directives.partition_point(|(at, _)| *at <= offset);
         index
             .checked_sub(1)
-            .map_or(Directives::default(), |index| self.directives[index].1)
+            .map_or(Directives::default(), |index| directives[index].1)
     }
 
     // ---- definitions ----------------------------------------------------
 
     /// Lists what the text defines: its modules, and every other
     /// description and compilation-unit item, which it reports.
-    fn collect_definitions(&mut self) {
+    fn add_gates(&mut self) {
         for kind in GATES {
             let name = kind.name().to_owned();
             let def = self.builder.add_def(Def {
@@ -328,7 +419,10 @@ impl Elaborator<'_> {
             self.defs.insert(name, def);
             self.modules.push(None);
         }
-        for node in self.root.children() {
+    }
+
+    fn collect_definitions(&mut self, root: &SyntaxNode) {
+        for node in root.children() {
             match node.kind() {
                 MODULE_DECL => self.add_module(node),
                 UDP_DECL => self.add_primitive(node),
@@ -338,7 +432,12 @@ impl Elaborator<'_> {
                 }
                 INTERFACE_DECL => {
                     let loc = self.loc(&node);
-                    self.unsupported(Section::Interfaces, loc, "an interface declaration");
+                    self.unsupported(
+                        Section::Interfaces,
+                        loc,
+                        "the full semantics of an interface declaration",
+                    );
+                    self.add_module(node);
                 }
                 PACKAGE_DECL => {
                     let loc = self.loc(&node);
@@ -346,7 +445,8 @@ impl Elaborator<'_> {
                 }
                 PROGRAM_DECL => {
                     let loc = self.loc(&node);
-                    self.unsupported(Section::Programs, loc, "a program block");
+                    self.unsupported(Section::Programs, loc, "the scheduling of a program block");
+                    self.add_module(node);
                 }
                 CLASS_DECL => {
                     let loc = self.loc(&node);
@@ -369,11 +469,12 @@ impl Elaborator<'_> {
         let Some(name) = module.name() else {
             return;
         };
+        let name = plan::simple_name(name);
         let name_loc = self.name_loc(&node);
-        if self.defs.contains_key(name) {
+        if self.defs.contains_key(&name) {
             let previous = self
                 .defs
-                .get(name)
+                .get(&name)
                 .and_then(|def| self.design().def(*def).loc);
             let mut diagnostic = Diagnostic::error(
                 Code::Definition,
@@ -388,8 +489,10 @@ impl Elaborator<'_> {
         }
         let ports = self.header_ports(&module);
         let params = self.header_params(&module);
-        let kind = match module.keyword() {
-            Some("macromodule") => DefKind::Macromodule,
+        let kind = match node.kind() {
+            INTERFACE_DECL => DefKind::Interface,
+            PROGRAM_DECL => DefKind::Program,
+            _ if module.keyword() == Some("macromodule") => DefKind::Macromodule,
             _ => DefKind::Module,
         };
         let def = self.builder.add_def(Def {
@@ -573,7 +676,8 @@ impl Elaborator<'_> {
         let loc = self.loc(item.syntax());
         match item {
             Item::Timeunit(decl) => {
-                self.unit_time_scale = self.apply_time_decl(self.unit_time_scale, &decl)
+                self.unit_directives.time_scale =
+                    self.apply_time_decl(self.unit_directives.time_scale, &decl)
             }
             Item::Error(_) => {}
             _ => self.unread_item(item, loc),
@@ -619,161 +723,277 @@ impl Elaborator<'_> {
 
     // ---- the instance tree ----------------------------------------------
 
-    /// Elaborates a top instance for every top module.
-    fn elaborate_roots(&mut self) {
-        let modules: Vec<DefId> = self
-            .design()
-            .defs()
-            .iter()
-            .enumerate()
-            .filter(|(_, def)| matches!(def.kind, DefKind::Module | DefKind::Macromodule))
-            .map(|(index, _)| DefId::from(index as u32))
-            .collect();
-        let whole = Loc::new(self.unit, 0, 0);
-        if modules.is_empty() {
-            self.report(Diagnostic::error(
-                Code::Definition,
-                None,
-                "the design declares no module".to_owned(),
-            ));
-            return;
-        }
-        let roots: Vec<DefId> = match &self.options.top {
-            Some(top) => match self
-                .defs
-                .get(top)
-                .copied()
-                .filter(|def| modules.contains(def))
-            {
-                Some(def) => vec![def],
-                None => {
-                    self.report(Diagnostic::error(
-                        Code::Definition,
-                        None,
-                        format!("the design declares no module `{top}`"),
-                    ));
-                    return;
+    /// Lowers one resolved hierarchy scope, then its children. Declarations
+    /// precede processes and port connections so they can reference any object.
+    fn lower_scope(&mut self, hierarchy: &plan::Plan, id: plan::ScopeId, parent: Option<Ctx>) {
+        let scope = &hierarchy.scopes[id];
+        let site = scope.node.as_ref();
+        let (ctx, def) = match &scope.kind {
+            plan::ScopeKind::Generate { .. } => {
+                let parent = parent.expect("generate scope has a parent");
+                self.unit = scope.file as u32;
+                let loc = self.loc(site.expect("generate scope has a source node"));
+                let block = self.builder.add_scope(Scope {
+                    name: scope.name.clone(),
+                    parent: Some(parent.scope),
+                    instance: parent.instance,
+                    objects: Vec::new(),
+                    loc,
+                });
+                (
+                    Ctx {
+                        instance: parent.instance,
+                        scope: block,
+                    },
+                    None,
+                )
+            }
+            plan::ScopeKind::Gate { kind } => {
+                let parent = parent.expect("gate has an enclosing scope");
+                let instantiation = scope.instantiation.as_ref().expect("gate instantiation");
+                if let Some(kind) = GateKind::from_name(kind) {
+                    self.lower_gate(
+                        parent,
+                        instantiation,
+                        site.expect("gate instance"),
+                        &scope.name,
+                        kind,
+                    );
                 }
-            },
-            None => {
-                let instantiated: Vec<String> = self
-                    .modules
-                    .iter()
-                    .flatten()
-                    .flat_map(|module| module.syntax().descendants())
-                    .filter(|node| node.kind() == INSTANTIATION)
-                    .filter(|node| !ast::Instantiation::from_syntax(node.clone()).is_gate())
-                    .filter_map(|node| node.first_token_text().map(str::to_owned))
-                    .collect();
-                modules
-                    .into_iter()
-                    .filter(|def| !instantiated.contains(&self.design().def(*def).name))
-                    .collect()
+                return;
+            }
+            kind => {
+                let definition = match kind {
+                    plan::ScopeKind::Top => {
+                        &hierarchy.definitions
+                            [hierarchy.definition(&scope.name).expect("root definition")]
+                    }
+                    plan::ScopeKind::Instance { definition } => &hierarchy.definitions[*definition],
+                    _ => unreachable!(),
+                };
+                let Some(def) = self.defs.get(&definition.name).copied() else {
+                    return;
+                };
+                let module = self.modules[def.index()].clone();
+                let loc = match site {
+                    Some(node) => self.name_loc(node),
+                    None => {
+                        self.unit = scope.file as u32;
+                        if let Some(header) = module.as_ref().and_then(ModuleDecl::header) {
+                            self.name_loc(header.syntax())
+                        } else {
+                            self.design().def(def).loc.expect("definition location")
+                        }
+                    }
+                };
+                let (connections, params) = match (parent, site, &scope.instantiation) {
+                    (Some(parent), Some(node), Some(instantiation)) => {
+                        self.instance_inputs(parent, def, node, instantiation)
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                };
+                let instance = self.builder.add_instance(Instance {
+                    def,
+                    name: scope.name.clone(),
+                    parent: parent.map(|parent| parent.instance),
+                    parent_scope: parent.map(|parent| parent.scope),
+                    children: Vec::new(),
+                    scope: None,
+                    processes: Vec::new(),
+                    connections,
+                    params,
+                    time_scale: None,
+                    loc,
+                });
+                if parent.is_none() {
+                    self.builder.add_root(instance);
+                }
+                let Some(module) = module else { return };
+                self.unit = scope.file as u32;
+                let own_scope = self.builder.add_scope(Scope {
+                    name: scope.name.clone(),
+                    parent: None,
+                    instance,
+                    objects: Vec::new(),
+                    loc: self.loc(module.syntax()),
+                });
+                let ctx = Ctx {
+                    instance,
+                    scope: own_scope,
+                };
+                self.builder.set_scope(instance, own_scope);
+                let scale = self.time_scale_of(&module);
+                self.builder.set_time_scale(instance, scale);
+                (ctx, Some(def))
             }
         };
-        if roots.is_empty() {
-            self.report(Diagnostic::error(
-                Code::Definition,
-                None,
-                "every module is instantiated, so the design has no top-level module".to_owned(),
-            ));
-            return;
-        }
-        for def in roots {
-            let (name, loc) = {
-                let found = self.design().def(def);
-                let name = self.modules[def.index()]
-                    .as_ref()
-                    .and_then(|module| module.header())
-                    .and_then(|header| header.syntax().child_node(NAME));
-                (
-                    found.name.clone(),
-                    name.map_or(found.loc.unwrap_or(whole), |name| self.loc(&name)),
-                )
-            };
-            let root = self.instantiate(
-                def,
-                Site {
-                    name,
-                    parent: None,
+        let unit = self.unit;
+        self.child_names.insert(
+            ctx.scope,
+            scope
+                .children
+                .iter()
+                .filter_map(|&id| {
+                    let child = &hierarchy.scopes[id];
+                    matches!(child.kind, plan::ScopeKind::Instance { .. })
+                        .then(|| child.name.clone())
+                })
+                .collect(),
+        );
+        if let plan::ScopeKind::Generate {
+            genvar: Some((name, value)),
+            ..
+        } = &scope.kind
+        {
+            let loc = self.design().scope(ctx.scope).loc;
+            self.declare_parameter(
+                Object {
+                    name: name.clone(),
+                    scope: ctx.scope,
+                    ty: 0.into(),
+                    kind: ObjKind::Param {
+                        local: true,
+                        default: None,
+                        value: None,
+                        origin: ParameterOrigin::Default,
+                        value_loc: None,
+                    },
+                    port: None,
+                    implicit: false,
+                    net: None,
                     loc,
-                    connections: Vec::new(),
-                    params: Vec::new(),
                 },
-                &mut Vec::new(),
+                &plan::Value::integer(*value),
+                None,
+                None,
             );
-            if let Some(root) = root {
-                self.builder.add_root(root);
+        }
+        for param in &scope.params {
+            let loc = self.name_loc(&param.declared.decl);
+            let default = param.declared.default.as_ref().map(|node| self.loc(node));
+            self.declare_parameter(
+                Object {
+                    name: param.name.clone(),
+                    scope: ctx.scope,
+                    ty: 0.into(),
+                    kind: ObjKind::Param {
+                        local: param.local,
+                        default,
+                        value: None,
+                        origin: param.origin,
+                        value_loc: param.value_loc,
+                    },
+                    port: None,
+                    implicit: false,
+                    net: None,
+                    loc,
+                },
+                &param.value,
+                param.packed_range,
+                Some(&param.declared.ty),
+            );
+        }
+        if let Some(def) = def {
+            if let Some(module) = self.modules[def.index()].clone() {
+                self.declare_header(ctx, &module);
             }
+        }
+        for item in &scope.items {
+            if let ast::GenerateKind::Item(item) = item {
+                self.declare_item(ctx, def, item.clone());
+            }
+        }
+        if let Some(def) = def {
+            self.finish_ports(ctx, def);
+        } else {
+            self.builder.sort_scope(ctx.scope);
+        }
+        // Connections can declare implicit nets. Lower children in source order
+        // with the enclosing items so later expressions can see those nets.
+        let mut children = scope.children.iter().copied().peekable();
+        for item in &scope.items {
+            if let ast::GenerateKind::Item(item) = item {
+                let start = item.syntax().text_range().start;
+                while let Some(child) = children.next_if(|&child| {
+                    hierarchy.scopes[child]
+                        .node
+                        .as_ref()
+                        .is_some_and(|node| node.text_range().start < start)
+                }) {
+                    self.lower_scope(hierarchy, child, Some(ctx));
+                    self.unit = unit;
+                }
+                self.elaborate_item(ctx, item.clone());
+            }
+        }
+        for child in children {
+            self.lower_scope(hierarchy, child, Some(ctx));
+            self.unit = unit;
         }
     }
 
-    /// Elaborates one instance of a module: its scope, its objects and
-    /// its processes.
-    fn instantiate(
+    fn declare_parameter(
         &mut self,
-        def: DefId,
-        site: Site,
-        stack: &mut Vec<DefId>,
-    ) -> Option<InstanceId> {
-        let Site {
-            name,
-            parent,
-            loc,
-            connections,
-            params,
-        } = site;
-        if stack.contains(&def) {
-            let module = self.design().def(def).name.clone();
-            self.error(
-                Code::Recursion,
-                loc,
-                format!("the module `{module}` instantiates itself"),
-            );
-            return None;
-        }
-        stack.push(def);
-        let instance = self.builder.add_instance(Instance {
-            def,
-            name: name.clone(),
-            parent,
-            children: Vec::new(),
-            scope: None,
-            processes: Vec::new(),
-            connections,
-            params,
-            time_scale: None,
-            loc,
-        });
-        let module = self.modules[def.index()].clone();
-        let Some(module) = module else {
-            stack.pop();
-            return None;
+        mut object: Object,
+        value: &plan::Value,
+        range: Option<(i128, i128)>,
+        declared: Option<&plan::param::ParamType>,
+    ) {
+        use iapyx_value::Sign;
+        use plan::param::ParamType;
+        let (value, ty) = match value {
+            plan::Value::Int(bits, sign) => {
+                let signed = *sign == Sign::Signed;
+                let element = match declared {
+                    Some(ParamType::Integer { keyword, .. }) => decl::parameter_element(keyword),
+                    Some(ParamType::Range {
+                        two_state: true, ..
+                    }) => Element::Bit,
+                    _ => Element::Logic,
+                };
+                let packed = match range {
+                    Some((left, right)) => match (i64::try_from(left), i64::try_from(right)) {
+                        (Ok(left), Ok(right)) => vec![Dim::new(left, right)],
+                        _ => {
+                            self.unsupported(
+                                Section::Parameters,
+                                object.loc,
+                                "a packed parameter index outside 64 bits",
+                            );
+                            Vec::new()
+                        }
+                    },
+                    None if element.bits() != Some(bits.width()) => {
+                        vec![Dim::new(i64::from(bits.width()) - 1, 0)]
+                    }
+                    None => Vec::new(),
+                };
+                let ty = Type {
+                    element,
+                    packed,
+                    unpacked: Vec::new(),
+                    signed,
+                };
+                (
+                    Some(Const::Int {
+                        value: bits.clone(),
+                        signed,
+                    }),
+                    ty,
+                )
+            }
+            plan::Value::Real(real) => (Some(Const::Real(*real)), Type::of(Element::Real)),
+            plan::Value::Str(text) => (
+                Some(Const::Str(text.as_bytes().to_vec())),
+                Type::of(Element::String),
+            ),
+            plan::Value::Error => (None, Type::ERROR),
         };
-        let scope = self.builder.add_scope(Scope {
-            name: name.to_owned(),
-            parent: None,
-            instance,
-            objects: Vec::new(),
-            loc,
-        });
-        self.builder.set_scope(instance, scope);
-        let scale = self.time_scale_of(&module);
-        self.builder.set_time_scale(instance, scale);
-        let ctx = Ctx { instance, scope };
-        self.declare_header(ctx, &module);
-        for item in module.items() {
-            self.declare_item(ctx, def, item);
+        object.ty = self.builder.add_type(ty);
+        if let ObjKind::Param { value: slot, .. } = &mut object.kind {
+            *slot = value;
         }
-        self.finish_ports(ctx, def);
-        if let Some(params) = module.header().and_then(|header| header.params()) {
-            self.param_defaults(ctx, params.syntax());
-        }
-        for item in module.items() {
-            self.elaborate_item(ctx, item, stack);
-        }
-        stack.pop();
-        Some(instance)
+        self.declare(object);
     }
 
     /// The time scale a module's delays are read in: what `` `timescale ``
@@ -785,7 +1005,7 @@ impl Elaborator<'_> {
         let mut scale = self
             .directives_at(start)
             .time_scale
-            .or(self.unit_time_scale);
+            .or(self.units[self.unit as usize].time_scale);
         for decl in module.timeunits() {
             scale = self.apply_time_decl(scale, &decl);
         }
@@ -806,9 +1026,14 @@ impl Elaborator<'_> {
     /// The object a scope, or one that encloses it, declares under a
     /// name.
     pub(crate) fn lookup(&self, ctx: Ctx, name: &str) -> Option<ObjectId> {
+        let canonical = plan::simple_name(name);
         let mut scope = Some(ctx.scope);
         while let Some(current) = scope {
-            if let Some(found) = self.design().lookup(current, name) {
+            if let Some(found) = self
+                .design()
+                .lookup(current, name)
+                .or_else(|| self.design().lookup(current, &canonical))
+            {
                 return Some(found);
             }
             scope = self.design().scope(current).parent;
@@ -818,34 +1043,20 @@ impl Elaborator<'_> {
 
     /// Whether a bare name denotes a module scope in the instance hierarchy.
     fn is_module_scope(&self, ctx: Ctx, name: &str) -> bool {
-        let ancestors =
-            std::iter::successors(Some(ctx.instance), |id| self.design().instance(*id).parent);
-        for id in ancestors {
-            let instance = self.design().instance(id);
-            if instance.name == name || self.design().def(instance.def).name == name {
+        let mut scope = Some(ctx.scope);
+        while let Some(id) = scope {
+            let found = self.design().scope(id);
+            let instance = self.design().instance(found.instance);
+            if instance.name == name
+                || self.design().def(instance.def).name == name
+                || self
+                    .child_names
+                    .get(&id)
+                    .is_some_and(|children| children.iter().any(|child| child == name))
+            {
                 return true;
             }
-            // A child can be declared after the expression that names it.
-            // Read the declarations even if those instances are not built yet.
-            let Some(module) = &self.modules[instance.def.index()] else {
-                continue;
-            };
-            let child_matches = module
-                .items()
-                .filter_map(|item| match item {
-                    Item::Instantiation(inst) => Some(inst),
-                    _ => None,
-                })
-                .filter(|inst| {
-                    inst.target()
-                        .and_then(|target| self.defs.get(target))
-                        .is_some_and(|def| self.modules[def.index()].is_some())
-                })
-                .flat_map(|inst| inst.instances())
-                .any(|child| child.name() == Some(name));
-            if child_matches {
-                return true;
-            }
+            scope = found.parent.or(instance.parent_scope);
         }
         false
     }
@@ -944,38 +1155,42 @@ impl Elaborator<'_> {
     // ---- items ----------------------------------------------------------
 
     /// The first pass over an instance's body: what it declares.
-    fn declare_item(&mut self, ctx: Ctx, def: DefId, item: Item) {
+    fn declare_item(&mut self, ctx: Ctx, def: Option<DefId>, item: Item) {
         match item {
-            Item::Param(node) => self.declare_params(ctx, node.syntax()),
             Item::Net(node) => self.declare_net(ctx, def, node.syntax()),
             Item::Var(node) => self.declare_var(ctx, def, node.syntax()),
             Item::Event(node) => self.declare_event(ctx, def, &node),
-            Item::Port(node) => self.record_port(ctx, def, node.syntax()),
+            Item::Port(node) => {
+                if let Some(def) = def {
+                    self.record_port(ctx, def, node.syntax());
+                }
+            }
             _ => {}
         }
     }
 
     /// The second pass over an instance's body: its processes and its
     /// child instances.
-    fn elaborate_item(&mut self, ctx: Ctx, item: Item, stack: &mut Vec<DefId>) {
+    fn elaborate_item(&mut self, ctx: Ctx, item: Item) {
         let loc = self.loc(item.syntax());
         match item {
             Item::Assign(node) => self.continuous_assign(ctx, node.syntax()),
-            Item::Instantiation(node) => self.instantiation(ctx, node.syntax(), stack),
             Item::Process(node) => self.process(ctx, node),
             Item::Net(node) => self.declaration_assignments(ctx, node.syntax(), false),
             Item::Var(node) => self.declaration_assignments(ctx, node.syntax(), true),
-            Item::Param(node) => self.param_defaults(ctx, node.syntax()),
-            Item::Port(_) | Item::Event(_) | Item::Timeunit(_) => {}
-            Item::Defparam(_) => self.unsupported(Section::Parameters, loc, "a defparam"),
+            Item::Param(_)
+            | Item::Defparam(_)
+            | Item::Instantiation(_)
+            | Item::Port(_)
+            | Item::Event(_)
+            | Item::Timeunit(_)
+            | Item::Generate(_)
+            | Item::GenerateConstruct(_)
+            | Item::Genvar(_) => {}
             Item::Function(_) => {
                 self.unsupported(Section::TasksFunctions, loc, "a function declaration")
             }
             Item::Task(_) => self.unsupported(Section::TasksFunctions, loc, "a task declaration"),
-            Item::Generate(_) | Item::GenerateConstruct(_) => {
-                self.unsupported(Section::Generate, loc, "a generate construct")
-            }
-            Item::Genvar(_) => self.unsupported(Section::Generate, loc, "a genvar declaration"),
             Item::Specify(_) => self.unsupported(Section::Specify, loc, "a specify block"),
             Item::Specparam(_) => {
                 self.unsupported(Section::Specify, loc, "a specparam declaration")
