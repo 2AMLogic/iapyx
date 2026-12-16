@@ -43,11 +43,17 @@ standard allows (§22.14); the keywords of 1364-2005 stand for every
 generation of 1364 the directive may name. Read as Verilog-2005, the
 directive has no effect.
 
-IEEE 1800 adds four tokens besides its keywords: the apostrophe that
+IEEE 1800 adds five tokens besides its keywords: the apostrophe that
 opens an assignment pattern `'{ ... }` or a cast `int'(x)`, which
 Verilog-2005 reports as a stray `'`; the scope operator `::`; `++` and
-`--`, which Verilog-2005 reads as two signs; and the time literal, a
-number and its unit standing directly after it, `1ns`, `2.1ms` (§5.8).
+`--`, which Verilog-2005 reads as two signs; the time literal, a number
+and its unit standing directly after it, `1ns`, `2.1ms` (§5.8); the
+equivalence operator `<->` (§11.4.7).
+
+`&&&` is not among them: both languages read it as one token, the pattern
+guard of IEEE 1800 (§12.6.1) and the condition of a timing-check event in
+IEEE 1364 (§A.7.5.2). Verilog-2005 therefore refuses `y = a &&& b;` rather
+than reading `a && &b`, as the pinned Icarus Verilog does.
 
 The verification half of IEEE 1800, the classes, the assertions, the
 constraints, the coverage, the clocking blocks and the program blocks,
@@ -207,6 +213,16 @@ the file still parses.
   union, an enum, a type named by an identifier or `type ( expression )`,
   is a `DATA_TYPE` node with its packed dimensions, and the view looks
   through it: `VarDecl::range` finds a range in either layout.
+- `event` is a data type (§A.2.2.1 lists it among the alternatives of
+  `data_type`), the keyword alone, with no signing and no packed dimension
+  (§15.5): `typedef event ev_t;` is a `TYPEDEF_DECL` whose type is the
+  keyword and not a forward declaration, and a port takes it as its type,
+  `input event ev`. A declaration of an event keeps its own node,
+  `EVENT_DECL`. The references disagree: Verilator 5.054 accepts
+  `typedef event ev_t;` (`--lint-only --timing -Wno-fatal`) and Icarus
+  Verilog 13.0 refuses it (`-g2012`, "Syntax error in typedef clause").
+  This parser reads it, as the standard does, and records the
+  disagreement here.
 - The dimensions after a declared name are `UNPACKED_DIMENSION` nodes,
   `[3:0]`, `[4]`, the `[]` of a dynamic array, the `[$]` and `[$:n]` of a
   queue and the `[*]` or `[type]` of an associative array, where
@@ -221,10 +237,59 @@ the file still parses.
   interface ports (§A.1.3). In `input logic a, b [2], c = 1`, the
   three ports share a direction and type. Each port keeps its own
   dimensions and default in its declaration.
+- A modport port may name a clocking block: `modport m (clocking cb)`
+  (§A.2.9 `modport_clocking_declaration ::= clocking clocking_identifier`).
+  The `MODPORT_PORT` keeps the keyword and the name of the block, and
+  `ModportPort::is_clocking` tells it from the other ports; the block
+  itself is read as a clocking declaration (§14). Verilator 5.054 accepts the modport
+  (`--lint-only --timing -Wno-fatal`) and Icarus Verilog 13.0 does not
+  support it (`-g2012`: "modport clocking declaration is not yet
+  supported"), so Verilator is the oracle for this form. A port that is a
+  bare name, `modport m (cb)`, is not in the grammar; Verilator 5.054
+  takes it and Icarus Verilog 13.0 refuses it, and this parser reads it
+  as Verilator does.
 - `inside` and `matches` bind with the relational operators (Table 11-5),
   and what follows `matches` is a pattern, which binds as one operand:
   `a matches b ? x : y` is `(a matches b) ? x : y`. A pattern that is a
   constant expression ends at the `:` of its case arm.
+- `&&&` is one token in both languages, as both references read it: the
+  condition of a timing check event in IEEE 1364 (§A.7.5.2), a
+  `TIMING_CONDITION` node in `$setup(d, posedge clk &&& en, 1)`, and the
+  guard of a pattern in IEEE 1800. In a conditional predicate (§12.4),
+  the header of an `if` and the condition of `?:`, each term after the
+  first is a `PATTERN_GUARD` and is a whole expression, so
+  `a matches p &&& b || c` guards with `b || c`, and `a &&& b &&& c`
+  is a `COND_PREDICATE` of three terms. In `if (a ? b : c &&& d)` the
+  first term is `a ? b : c`. In `if (a &&& b -> c)` the second is
+  `b -> c`. The guard of a `matches` is read
+  to the next `&&&`, and `MatchesExpr::guards` gives them all; it is
+  evaluated only when the pattern matched. `a matches p && &b`, with a
+  space, is the operator `&&` with a reduction. In a `case ... matches`
+  arm (§12.6.1) the guard is read to the `:` of its arm. Elsewhere `&&&`
+  is no expression: both references refuse `x &&& y`. Verilator 5.054
+  reads the token and reports the expression unsupported; in a case arm
+  it refuses the guard ("unexpected `&&&`"), which A.6.7.1 allows.
+  Icarus Verilog 13.0 reads `&&&` in a timing check in `-g2005` and
+  `-g2012`, and neither `matches` nor tagged unions.
+- `const' ( expression )` is a cast whose type is `const` (§6.24): a
+  `CAST_EXPR` whose type text is `const`. `const signed'(x)` is no cast
+  of A.8.1. Verilator 5.054 accepts the constant cast; Icarus Verilog
+  13.0 reports a syntax error on it, and both reject `const signed'`.
+- `tagged member [expression]` (§11.9) takes its payload bare, in
+  parentheses or as an assignment pattern, each an expression child of
+  the `TAGGED_EXPR`, the parentheses the payload's own; a tagged pattern
+  under `matches` keeps its pattern. Neither reference reads tagged
+  unions: Icarus Verilog 13.0 reports a syntax error and Verilator 5.054
+  reports them unsupported, so the standard alone decides the tree.
+- `wait_order ( event {, event} ) statement [else statement]` (§15.5.4)
+  is a `WAIT_ORDER_STMT` whose events are `PATH_EXPR` nodes; the
+  statement before `else` and the one after it are the two statements
+  the view gives. An empty action is the null statement, as an empty
+  branch of an `if` is, and it ends the statement: in
+  `if (en) wait_order(a, b); else x = 1;` the `else` is the `if`'s. An
+  event path may start at `$root` and select an instance, as in
+  `$root.top.u[0].ready`. Verilator 5.054 reports `wait_order`
+  unsupported. Icarus Verilog 13.0 reports a syntax error.
 - The key of an assignment pattern's element is found by a bounded look
   ahead: a `:` before the next `,` or `}` at the element's depth that is
   not the `:` of a conditional operator. The look ahead stops after 256

@@ -123,10 +123,23 @@ struct Parser<'s> {
     production: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprContext {
+    Normal,
+    /// The outermost expression of a SystemVerilog `if` may end in a predicate list.
+    IfPredicate,
+    /// Leave the next `&&&` or `?` to the predicate containing this term.
+    PredicateTerm,
+}
+
 // ---- tokens and events ----------------------------------------------------
 
 impl<'s> Parser<'s> {
-    /// The index of the first non-trivia token at or after `pos`.
+    /// The index of the first non-trivia token at or after `pos`. A loop
+    /// keeps this index before it calls a production and compares it
+    /// after, to tell whether the production read a token: `pos` alone
+    /// cannot tell, since opening a node emits the white space before a
+    /// token and moves it.
     fn raw(&self) -> usize {
         let mut index = self.pos;
         while self.tokens[index].kind.is_trivia() {
@@ -567,7 +580,7 @@ impl<'s> Parser<'s> {
         self.events.push(Event::Start(SOURCE_FILE));
         let mark = self.events.len() - 1;
         while !self.at(EOF) {
-            let before = self.pos;
+            let before = self.raw();
             match self.kind_after_attributes() {
                 KW_module | KW_macromodule => {
                     self.reset_suppress();
@@ -592,7 +605,7 @@ impl<'s> Parser<'s> {
                     self.complete(error);
                 }
             }
-            if self.pos == before {
+            if self.raw() == before {
                 let error = self.start(ERROR);
                 self.bump();
                 self.complete(error);
@@ -685,14 +698,7 @@ impl<'s> Parser<'s> {
             self.opt_timeunit_decls();
         }
         while !self.at_any(&[end, EOF]) {
-            let before = self.pos;
-            self.module_item();
-            self.recover_items();
-            if self.pos == before {
-                let error = self.start(ERROR);
-                self.bump();
-                self.complete(error);
-            }
+            self.body_item();
         }
         self.expect(end);
         if self.is_sv() {
@@ -727,9 +733,9 @@ impl<'s> Parser<'s> {
         self.expect(HASH);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.param_decl_or_assign();
-            if !self.eat(COMMA) || self.pos == before {
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
         }
@@ -880,14 +886,14 @@ impl<'s> Parser<'s> {
         self.expect(LPAREN);
         let mut ansi = false;
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             if self.is_sv() {
                 self.sv_port_or_decl(&mut ansi);
             } else {
                 self.port_or_decl();
             }
-            if !self.eat(COMMA) || self.pos == before {
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
         }
@@ -1012,6 +1018,24 @@ impl<'s> Parser<'s> {
         self.attributes();
         self.item_content();
         self.complete(mark);
+    }
+
+    /// One item of a body, then its recovery. A token that may start an
+    /// item, and so is left in place by the recovery, but that no item
+    /// reads would stop the body: it is wrapped in an `ERROR` node so the
+    /// body goes on. Progress is measured at the next token, not at the
+    /// position: opening the item's node emits the white space before that
+    /// token, which would otherwise pass for progress, and the item would
+    /// be reported a second time on the next pass.
+    fn body_item(&mut self) {
+        let before = self.raw();
+        self.module_item();
+        self.recover_items();
+        if self.raw() == before {
+            let error = self.start(ERROR);
+            self.bump();
+            self.complete(error);
+        }
     }
 
     /// A `module_or_generate_item` (§A.4.1) after its attributes.
@@ -1233,9 +1257,9 @@ impl<'s> Parser<'s> {
     /// `name = expression {, name = expression}`.
     fn param_assigns(&mut self) {
         loop {
-            let before = self.pos;
+            let before = self.raw();
             self.param_assign();
-            if !self.eat(COMMA) || self.pos == before {
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
             if self.at_any(&[SEMI, EOF]) {
@@ -1302,7 +1326,7 @@ impl<'s> Parser<'s> {
     /// (§A.2.1.2 `list_of_variable_identifiers`).
     fn decl_items(&mut self) {
         loop {
-            let before = self.pos;
+            let before = self.raw();
             let item = self.start(DECL_ITEM);
             self.attributes();
             if self.at_any(&[IDENT, ESCAPED_IDENT]) {
@@ -1334,7 +1358,7 @@ impl<'s> Parser<'s> {
             if !self.eat(COMMA) {
                 break;
             }
-            if self.pos == before || self.at(SEMI) {
+            if self.raw() == before || self.at(SEMI) {
                 break;
             }
         }
@@ -1472,7 +1496,7 @@ impl<'s> Parser<'s> {
             }
             self.expect(RPAREN);
         } else {
-            self.cond_expr();
+            self.cond_expr(ExprContext::Normal);
         }
         self.complete(mark);
     }
@@ -1501,7 +1525,6 @@ impl<'s> Parser<'s> {
     fn event_expr(&mut self) {
         let mark = self.start(EVENT_EXPR);
         loop {
-            let before = self.pos;
             if self.at(KW_posedge) || self.at(KW_negedge) {
                 self.bump();
             } else if self.is_sv() && self.at(KW_edge) {
@@ -1520,9 +1543,6 @@ impl<'s> Parser<'s> {
             self.expr();
             if self.is_sv() {
                 self.opt_iff();
-            }
-            if self.pos == before {
-                break;
             }
             if !self.eat(KW_or) && !self.eat(COMMA) {
                 break;
@@ -1654,12 +1674,12 @@ impl<'s> Parser<'s> {
     /// `instance {, instance}`, each `[name [range]] ( connections )`.
     fn instances(&mut self) {
         loop {
-            let before = self.pos;
+            let before = self.raw();
             self.instance();
             if !self.eat(COMMA) {
                 break;
             }
-            if self.pos == before || self.at(SEMI) {
+            if self.raw() == before || self.at(SEMI) {
                 break;
             }
         }
@@ -1763,10 +1783,10 @@ impl<'s> Parser<'s> {
         }
         self.tf_items();
         while !self.at_any(&[KW_endfunction, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.statement();
             self.recover_stmts();
-            if self.pos == before {
+            if self.raw() == before {
                 let error = self.start(ERROR);
                 self.bump();
                 self.complete(error);
@@ -1802,10 +1822,10 @@ impl<'s> Parser<'s> {
         }
         self.tf_items();
         while !self.at_any(&[KW_endtask, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.statement();
             self.recover_stmts();
-            if self.pos == before {
+            if self.raw() == before {
                 let error = self.start(ERROR);
                 self.bump();
                 self.complete(error);
@@ -1850,14 +1870,14 @@ impl<'s> Parser<'s> {
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
         while !self.at_any(&[RPAREN, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             if self.is_sv() {
                 self.sv_tf_port(true);
             } else {
                 self.tf_port(true);
             }
-            if !self.eat(COMMA) || self.pos == before {
+            if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
         }
@@ -1900,7 +1920,7 @@ impl<'s> Parser<'s> {
             return;
         }
         loop {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             match self.kind() {
                 KW_input | KW_output | KW_inout => {
@@ -1923,7 +1943,7 @@ impl<'s> Parser<'s> {
                 }
                 _ => break,
             }
-            if self.pos == before {
+            if self.raw() == before {
                 break;
             }
         }
@@ -1936,7 +1956,7 @@ impl<'s> Parser<'s> {
         let mark = self.start(GENERATE_REGION);
         self.bump();
         while !self.at_any(&[KW_endgenerate, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             self.generate_item();
             self.recover_stuck(before);
@@ -2029,7 +2049,7 @@ impl<'s> Parser<'s> {
             self.name();
         }
         while !self.at_any(&[KW_end, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             self.generate_item();
             self.recover_stuck(before);
@@ -2048,7 +2068,7 @@ impl<'s> Parser<'s> {
         let mark = self.start(SPECIFY_BLOCK);
         self.bump();
         while !self.at_any(&[KW_endspecify, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             let item = self.start(SPECIFY_ITEM);
             self.attributes();
@@ -2215,10 +2235,21 @@ impl<'s> Parser<'s> {
     /// `$setup(...) ;` and the other system timing checks (§13.5).
     fn timing_check(&mut self) {
         let mark = self.start(TIMING_CHECK);
+        // IEEE 1800 A.7.5.1 lists the event arguments first. Only they
+        // take a timing condition; the limits can be conditional expressions.
+        let event_count = match self.text() {
+            "$period" | "$width" => 1,
+            "$setup" | "$hold" | "$setuphold" | "$recovery" | "$removal" | "$recrem" | "$skew"
+            | "$timeskew" | "$fullskew" | "$nochange" => 2,
+            _ => 0,
+        };
         self.bump();
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
-        while !self.at_any(&[RPAREN, EOF]) {
+        for index in 0.. {
+            if self.at_any(&[RPAREN, EOF]) {
+                break;
+            }
             let arg = self.start(ARG);
             if self.at(COMMA) {
                 self.complete(arg);
@@ -2229,7 +2260,17 @@ impl<'s> Parser<'s> {
             if self.at(KW_posedge) || self.at(KW_negedge) {
                 self.bump();
             }
-            self.expr();
+            if index < event_count {
+                self.expr_in(ExprContext::PredicateTerm);
+                if self.at(AND3) {
+                    let condition = self.start(TIMING_CONDITION);
+                    self.bump();
+                    self.expr();
+                    self.complete(condition);
+                }
+            } else {
+                self.expr();
+            }
             self.complete(arg);
             if !self.eat(COMMA) {
                 break;
@@ -2266,10 +2307,10 @@ impl<'s> Parser<'s> {
             }
         } else {
             while !self.at_any(&[RPAREN, EOF]) {
-                let before = self.pos;
+                let before = self.raw();
                 self.reset_suppress();
                 self.udp_port_decl();
-                if !self.eat(COMMA) || self.pos == before {
+                if !self.eat(COMMA) || self.raw() == before {
                     break;
                 }
             }
@@ -2342,7 +2383,7 @@ impl<'s> Parser<'s> {
         let mark = self.start(UDP_TABLE);
         self.expect(KW_table);
         while !self.at_any(&[KW_endtable, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             self.udp_entry();
             self.recover_stuck(before);
@@ -2388,7 +2429,7 @@ impl<'s> Parser<'s> {
         }
         self.expect(SEMI);
         while !self.at_any(&[KW_endconfig, EOF]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             match self.kind() {
                 KW_design => {
@@ -2681,7 +2722,7 @@ impl<'s> Parser<'s> {
             KW_parameter,
             KW_localparam,
         ]) {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             let item = self.start(BLOCK_ITEM);
             if self.at(KW_event) {
@@ -2692,7 +2733,7 @@ impl<'s> Parser<'s> {
                 self.var_decl();
             }
             self.complete(item);
-            if self.pos == before {
+            if self.raw() == before {
                 break;
             }
         }
@@ -2702,10 +2743,10 @@ impl<'s> Parser<'s> {
     /// and `join_none` (§9.8.2).
     fn block_statements(&mut self, ends: &[SyntaxKind]) {
         while !ends.contains(&self.kind()) && !self.at(EOF) && !self.at_end_of_description() {
-            let before = self.pos;
+            let before = self.raw();
             self.statement();
             self.recover_stmts();
-            if self.pos == before {
+            if self.raw() == before {
                 let error = self.start(ERROR);
                 self.bump();
                 self.complete(error);
@@ -2719,7 +2760,7 @@ impl<'s> Parser<'s> {
         let mark = self.start(IF_STMT);
         self.opt_uniqueness_qualifier();
         self.bump();
-        if self.paren_expr() {
+        if self.paren_predicate() {
             self.statement_or_null();
             if self.eat(KW_else) {
                 self.statement_or_null();
@@ -2751,7 +2792,7 @@ impl<'s> Parser<'s> {
     /// each arm a pattern (§12.5.2, §12.6.1).
     fn case_items(&mut self, generate: bool, inside: bool, matches: bool) {
         while !self.at_any(&[KW_endcase, EOF]) && !self.at_end_of_description() {
-            let before = self.pos;
+            let before = self.raw();
             self.reset_suppress();
             if self.at(KW_default) {
                 let mark = self.start(CASE_DEFAULT);
@@ -2789,7 +2830,7 @@ impl<'s> Parser<'s> {
                 self.recover_stmts();
                 self.complete(error);
             }
-            if self.pos == before {
+            if self.raw() == before {
                 let error = self.start(ERROR);
                 self.bump();
                 self.complete(error);
@@ -2840,12 +2881,12 @@ impl<'s> Parser<'s> {
     /// After an item that read nothing, skips to the next boundary inside
     /// an `ERROR` node so the loop that called it makes progress.
     fn recover_stuck(&mut self, before: usize) {
-        if self.pos != before {
+        if self.raw() != before {
             return;
         }
         let error = self.start(ERROR);
         self.recover_items();
-        if self.pos == before {
+        if self.raw() == before {
             self.bump();
         }
         self.complete(error);
@@ -2880,6 +2921,18 @@ impl<'s> Parser<'s> {
     fn paren_expr(&mut self) -> bool {
         self.expect(LPAREN);
         self.expr();
+        self.expect(RPAREN)
+    }
+
+    /// `( predicate )` of an `if`: its terms may be joined by `&&&`
+    /// (§12.4).
+    fn paren_predicate(&mut self) -> bool {
+        self.expect(LPAREN);
+        if self.is_sv() {
+            self.expr_in(ExprContext::IfPredicate);
+        } else {
+            self.expr();
+        }
         self.expect(RPAREN)
     }
 
@@ -2988,31 +3041,50 @@ impl<'s> Parser<'s> {
     /// `->` and equivalence `<->` of IEEE 1800 (§11.4.7, Table 11-5), the
     /// lowest-precedence operators, which group to the right.
     fn expr(&mut self) {
+        self.expr_in(ExprContext::Normal);
+    }
+
+    fn expr_in(&mut self, context: ExprContext) {
         if self.is_sv() && self.prop {
             // The operators of properties and sequences stand over the
             // boolean expression (IEEE 1800 §16.12).
             self.property_context_expr();
             return;
         }
-        self.boolean_expr();
+        self.boolean_expr_in(context);
     }
 
     /// A boolean expression: a conditional, then the logical implication
     /// `->` and equivalence `<->` of IEEE 1800 (§11.4.7, Table 11-5), the
     /// lowest-precedence operators, which group to the right.
     fn boolean_expr(&mut self) {
+        self.boolean_expr_in(ExprContext::Normal);
+    }
+
+    fn boolean_expr_in(&mut self, context: ExprContext) {
         if !self.enter() {
             self.error("expression nested too deeply");
             return;
         }
         self.flush_trivia();
         let start = self.events.len();
-        self.cond_expr();
+        self.cond_expr(context);
         if self.is_sv() && self.at_any(&[ARROW, EQUIV]) {
             self.open_before(start, BINARY_EXPR);
             self.bump();
-            self.expr();
-            self.events.push(Event::Finish);
+            if context == ExprContext::PredicateTerm {
+                self.expr_in(context);
+            } else {
+                self.expr();
+            }
+            self.complete(start);
+        }
+        // An implication or conditional can itself be the first term,
+        // as in `if (a ? b : c &&& d)`.
+        if context == ExprContext::IfPredicate && self.at(AND3) {
+            self.open_before(start, COND_PREDICATE);
+            self.guard_terms();
+            self.complete(start);
         }
         self.leave();
     }
@@ -3020,14 +3092,33 @@ impl<'s> Parser<'s> {
     /// A binary chain, then a conditional (§A.8.1, §5.1.13): an expression
     /// without the implication operators. A delay value is read with it, so
     /// that `#5 -> ev;` stays a delay and an event trigger.
-    fn cond_expr(&mut self) {
+    fn cond_expr(&mut self, context: ExprContext) {
         if !self.enter() {
             self.error("expression nested too deeply");
             return;
         }
         let mark = self.start(EXPR);
+        self.flush_trivia();
+        let first = self.events.len();
         self.expr_bp(0);
-        if self.at(QUESTION) {
+        // The terms of a conditional predicate (§12.4): `a &&& b ? x : y`
+        // and the header of an `if`.
+        if context != ExprContext::PredicateTerm
+            && self.is_sv()
+            && self.at(AND3)
+            && (context == ExprContext::IfPredicate || self.predicate_before_question())
+        {
+            if matches!(self.events.get(first), Some(Event::Start(MATCHES_EXPR))) {
+                // Attach the guards to the match only when it is the whole term.
+                self.events.pop(); // finish of MATCHES_EXPR
+            } else {
+                self.wrap_literal(first);
+                self.open_before(first, COND_PREDICATE);
+            }
+            self.guard_terms();
+            self.complete(first);
+        }
+        if context != ExprContext::PredicateTerm && self.at(QUESTION) {
             self.retype(mark, CONDITIONAL_EXPR);
             self.bump();
             self.expr();
@@ -3035,10 +3126,30 @@ impl<'s> Parser<'s> {
             // Right-associative (§5.1.13): the false branch is itself an
             // expression, so `a ? b : c ? d : e` nests to the right. It
             // stops before `->`, which binds looser than `?:`.
-            self.cond_expr();
+            self.cond_expr(ExprContext::Normal);
         }
         self.complete(mark);
         self.leave();
+    }
+
+    /// Whether a `?` follows at this nesting before the expression ends:
+    /// what `&&&` joins is then the predicate of a conditional operator.
+    fn predicate_before_question(&self) -> bool {
+        let mut depth = 0usize;
+        for token in &self.tokens[self.pos..] {
+            match token.kind {
+                QUESTION if depth == 0 => return true,
+                LPAREN | LBRACKET | LBRACE => depth += 1,
+                RPAREN | RBRACKET | RBRACE => match depth.checked_sub(1) {
+                    Some(inner) => depth = inner,
+                    None => return false,
+                },
+                SEMI | EOF => return false,
+                COMMA | COLON if depth == 0 => return false,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// The binary operators above `min_bp`, left-associative (§5.1).
@@ -3062,8 +3173,11 @@ impl<'s> Parser<'s> {
     }
 
     /// The right side of `inside` and `matches` (§A.8.1, §11.4.13, §12.6.3):
-    /// a list in braces, or a pattern.
+    /// a list in braces, or a pattern. The enclosing predicate reads its guards.
     fn keyword_binary(&mut self, lhs_start: usize, kind: SyntaxKind) {
+        if kind == KW_matches {
+            self.wrap_literal(lhs_start);
+        }
         self.events.insert(
             lhs_start,
             Event::Start(if kind == KW_inside {
@@ -3086,6 +3200,15 @@ impl<'s> Parser<'s> {
             self.pattern();
         }
         self.events.push(Event::Finish);
+    }
+
+    /// Give a token-only expression a node where a typed operand or pattern
+    /// is read as a SyntaxNode. Compound expressions already have one.
+    fn wrap_literal(&mut self, start: Mark) {
+        if matches!(&self.events[start..], [Event::Token(..)]) {
+            self.open_before(start, EXPR);
+            self.complete(start);
+        }
     }
 
     /// A unary operator with its operand, or a primary (§5.1.1).

@@ -110,6 +110,9 @@ pub enum SyntaxKind {
     /// The increment `++` and the decrement `--` of IEEE 1800 (§11.4.1).
     PLUS2,
     DASH2,
+    /// The token `&&&`, the condition of a timing check event (§A.7.5.2 of
+    /// IEEE 1364) and the guard of a pattern (§12.6.1 of IEEE 1800).
+    AND3,
     /// The unit of a time literal, `ns` in `1ns` and `ms` in `2.1ms`
     /// (IEEE 1800 §5.8).
     TIME_UNIT,
@@ -698,6 +701,9 @@ pub enum SyntaxKind {
     NETTYPE_DECL,
     /// `final statement` (§A.6.1, §9.2.3).
     FINAL,
+    /// `wait_order ( event {, event} ) statement [else statement]` (§A.6.5,
+    /// §15.5.4).
+    WAIT_ORDER_STMT,
     /// `do statement while ( expr ) ;` (§A.6.1, §12.7.5).
     DO_WHILE_STMT,
     /// `foreach ( array [ loop variables ] ) statement` (§A.6.1, §12.7.3).
@@ -721,7 +727,16 @@ pub enum SyntaxKind {
     /// A pattern of `matches` or a case pattern: `tagged name [pattern]`,
     /// `.name`, `*` (§A.6.5, §A.8.4, §12.6).
     PATTERN,
-    /// `expression matches pattern` (§A.8.1, §12.6).
+    /// The `&&& expression` after a pattern, its guard (§A.6.7.1, §12.6.3).
+    PATTERN_GUARD,
+    /// A conditional predicate of more than one term:
+    /// `expression &&& expression {&&& expression}` (§A.6.6, §12.4); each
+    /// term after the first is a `PATTERN_GUARD`.
+    COND_PREDICATE,
+    /// The `&&& expression` after the event of a timing check argument
+    /// (§A.7.5.2).
+    TIMING_CONDITION,
+    /// `expression matches pattern [&&& expression]` (§A.8.1, §12.6).
     MATCHES_EXPR,
     /// `expression inside { ... }` (§A.8.1, §11.4.13).
     INSIDE_EXPR,
@@ -738,7 +753,7 @@ pub enum SyntaxKind {
     TYPE_EXPR,
     /// `new [size] [(value)]` and `new [(arguments)]` (§A.8.1, §7.7.1, §8.7).
     NEW_EXPR,
-    /// `tagged member [( expression )]` (§A.8.1, §7.3.3).
+    /// `tagged member [expression]` (§A.8.1, §11.9).
     TAGGED_EXPR,
     /// `with ( expression )` after a call or `with [ range ]` after an
     /// expression of a streaming concatenation (§A.8.1, §7.12.2).
@@ -1379,6 +1394,7 @@ impl SyntaxKind {
             Self::COLON2 => "`::`",
             Self::PLUS2 => "`++`",
             Self::DASH2 => "`--`",
+            Self::AND3 => "`&&&`",
             Self::TIME_UNIT => "a time unit",
             Self::PLUS_EQ => "`+=`",
             Self::DASH_EQ => "`-=`",

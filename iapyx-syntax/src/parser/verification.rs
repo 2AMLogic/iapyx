@@ -23,7 +23,7 @@ use alloc::format;
 use crate::green::Event;
 use crate::syntax_kind::SyntaxKind::{self, *};
 
-use super::Parser;
+use super::{ExprContext, Parser};
 
 impl<'s> Parser<'s> {
     // ---- program blocks ------------------------------------------------------
@@ -360,7 +360,7 @@ impl<'s> Parser<'s> {
     fn constraint_head(&mut self) {
         self.flush_trivia();
         let start = self.events.len();
-        self.cond_expr();
+        self.cond_expr(ExprContext::Normal);
         self.dist_from(start);
     }
 
@@ -1801,7 +1801,7 @@ impl<'s> Parser<'s> {
         loop {
             // `binsof ( x )` and the conditions joined to it by `&&` and
             // `||`, which the expression reads.
-            self.cond_expr();
+            self.cond_expr(ExprContext::Normal);
             if self.at(KW_with) && self.nth(1) == LPAREN {
                 self.bump();
                 self.bump();
@@ -1817,7 +1817,7 @@ impl<'s> Parser<'s> {
                 if self.at(LBRACE) {
                     self.range_list();
                 } else {
-                    self.cond_expr();
+                    self.cond_expr(ExprContext::Normal);
                 }
             }
             // A condition may follow: `binsof(a) intersect { ... } && binsof(b)`.

@@ -736,6 +736,7 @@ endmodule";
             StmtKind::Delay(..) => "delay",
             StmtKind::Event(..) => "event",
             StmtKind::Wait(_) => "wait",
+            StmtKind::WaitOrder(_) => "wait-order",
             StmtKind::Disable(_) => "disable",
             StmtKind::Trigger(_) => "trigger",
             StmtKind::ProcdAssign(_) => "procd",
@@ -1007,6 +1008,51 @@ fn recovery_continues_past_bad_constructs_at_every_level() {
         parsed.render("t.v"),
         "t.v:1:18: error: expected `endmodule`, found the end of the file\n"
     );
+}
+
+#[test]
+fn a_stuck_item_is_reported_once_with_or_without_white_space_before_it() {
+    // Each pair differs only in the white space before the offending
+    // token, which the item's node emits before it reads anything.
+    let cases: [(&str, &str, &str, &str); 3] = [
+        (
+            "module m;\n  specify\n    (a => b) = 1;\n    wire\n  endspecify\nendmodule\n",
+            "module m;\n  specify\n    (a => b) = 1;wire\n  endspecify\nendmodule\n",
+            "wire",
+            "expected a specify item, found `wire`",
+        ),
+        (
+            "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1;\n    +\n  endtable\nendprimitive\n",
+            "primitive p(o, i);\n  output o;\n  input i;\n  table\n    0 : 1 : 1;+\n  endtable\nendprimitive\n",
+            "+",
+            "expected a table symbol, found `+`",
+        ),
+        (
+            "config c;\n  design lib.top;\n  wire\nendconfig\n",
+            "config c;\n  design lib.top;wire\nendconfig\n",
+            "wire",
+            "expected a configuration clause, found `wire`",
+        ),
+    ];
+    for (spaced, tight, offending, message) in cases {
+        for source in [spaced, tight] {
+            let parse = parse(source);
+            let rendered = parse.render("t.v");
+            let named: Vec<_> = parse
+                .diagnostics()
+                .iter()
+                .filter(|diagnostic| diagnostic.message == message)
+                .collect();
+            assert_eq!(named.len(), 1, "{source}\n{rendered}");
+            let span = parse.line_index().span(source, named[0].range.start);
+            assert_eq!(
+                (span.line, span.column),
+                position(source, offending),
+                "{source}\n{rendered}"
+            );
+            assert_eq!(parse.syntax().text(), source);
+        }
+    }
 }
 
 #[test]
