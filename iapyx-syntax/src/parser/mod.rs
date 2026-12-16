@@ -660,14 +660,7 @@ impl<'s> Parser<'s> {
             self.opt_timeunit_decls();
         }
         while !self.at_any(&[end, EOF]) {
-            let before = self.pos;
-            self.module_item();
-            self.recover_items();
-            if self.pos == before {
-                let error = self.start(ERROR);
-                self.bump();
-                self.complete(error);
-            }
+            self.body_item();
         }
         self.expect(end);
         if self.is_sv() {
@@ -964,6 +957,24 @@ impl<'s> Parser<'s> {
         self.attributes();
         self.item_content();
         self.complete(mark);
+    }
+
+    /// One item of a body, then its recovery. A token that may start an
+    /// item, and so is left in place by the recovery, but that no item
+    /// reads would stop the body: it is wrapped in an `ERROR` node so the
+    /// body goes on. Progress is measured at the next token, not at the
+    /// position: opening the item's node emits the white space before that
+    /// token, which would otherwise pass for progress, and the item would
+    /// be reported a second time on the next pass.
+    fn body_item(&mut self) {
+        let before = self.raw();
+        self.module_item();
+        self.recover_items();
+        if self.raw() == before {
+            let error = self.start(ERROR);
+            self.bump();
+            self.complete(error);
+        }
     }
 
     /// A `module_or_generate_item` (§A.4.1) after its attributes.
