@@ -2,6 +2,8 @@
 //! §2.5 and §2.6, and the unbased literals and escapes of IEEE 1800-2017
 //! §5.7 and §5.9.
 
+pub(crate) mod digits;
+
 use iapyx_value::{Bit, Sign, Vec4};
 
 /// The widest vector a constant may have: 2^20 bits. The standards set no
@@ -42,32 +44,6 @@ impl LiteralError {
     }
 }
 
-/// The bits of `digits` in `base`, most significant first: an `x` digit is
-/// all `x`, a `z` or `?` digit all `z`, and `_` is nothing.
-fn digit_bits(digits: &str, base: u32) -> Option<Vec<Bit>> {
-    let per_digit = match base {
-        2 => 1,
-        8 => 3,
-        16 => 4,
-        _ => return None,
-    };
-    let mut bits = Vec::with_capacity(digits.len() * per_digit as usize);
-    for c in digits.chars() {
-        match c {
-            '_' => {}
-            'x' | 'X' => bits.extend(std::iter::repeat_n(Bit::X, per_digit as usize)),
-            'z' | 'Z' | '?' => bits.extend(std::iter::repeat_n(Bit::Z, per_digit as usize)),
-            c => {
-                let digit = c.to_digit(16).filter(|digit| *digit < base)?;
-                for shift in (0..per_digit).rev() {
-                    bits.push(Bit::from_bool(digit >> shift & 1 == 1));
-                }
-            }
-        }
-    }
-    Some(bits)
-}
-
 /// A based number `'h7F`, `8'sd15`, `4'b1x0?`: `size` is `None` when none is
 /// written. An unsized number is at least 32 bits and as wide as its digits
 /// need; a sized one is padded on the left, with zeros, or with `x` or `z`
@@ -86,48 +62,38 @@ pub fn based(
         return Err(LiteralError::TooWide(width));
     }
     let sign = if signed { Sign::Signed } else { Sign::Unsigned };
-    let text: String = digits.chars().filter(|c| *c != '_').collect();
-    if base == 10 {
-        let width = size.unwrap_or(32);
-        let value = match text.chars().next() {
-            Some('x') | Some('X') if text.chars().all(|c| matches!(c, 'x' | 'X')) => {
-                Vec4::unknown(width)
-            }
-            Some('z') | Some('Z') | Some('?')
-                if text.chars().all(|c| matches!(c, 'z' | 'Z' | '?')) =>
-            {
-                Vec4::high_impedance(width)
-            }
-            _ => {
-                if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
-                    return Err(LiteralError::BadDigit);
-                }
-                let number: u128 = text.parse().map_err(|_| LiteralError::TooLarge)?;
-                Vec4::from_u128(width, number)
-            }
-        };
-        return Ok(Literal { value, width, sign });
+    if !matches!(base, 2 | 8 | 10 | 16) || digits.trim_matches('_').is_empty() {
+        return Err(LiteralError::BadDigit);
     }
-    let bits = digit_bits(&text, base).ok_or(LiteralError::BadDigit)?;
+    let mut invalid = false;
+    let bits = digits::based(digits, base, u128::BITS, |_| invalid = true);
+    if invalid {
+        return Err(LiteralError::BadDigit);
+    }
     let needed = u32::try_from(bits.len()).unwrap_or(u32::MAX);
-    let width = size.unwrap_or_else(|| needed.max(32));
+    let width = if base == 10 {
+        // Typing accepts decimal magnitudes through 128 bits. A decimal x or
+        // z is valid only when every digit denotes that same unknown value.
+        if needed > u128::BITS {
+            return Err(LiteralError::TooLarge);
+        }
+        let first = bits[0];
+        if !first.is_known()
+            && !digits
+                .chars()
+                .all(|ch| ch == '_' || Bit::from_char(ch) == Some(first))
+        {
+            return Err(LiteralError::BadDigit);
+        }
+        size.unwrap_or(32)
+    } else {
+        size.unwrap_or(needed.max(32))
+    };
     if width > MAX_WIDTH {
         return Err(LiteralError::TooWide(width));
     }
-    if bits.is_empty() {
-        return Err(LiteralError::BadDigit);
-    }
-    let fill = bits[0];
-    let fill = if fill.is_known() { Bit::Zero } else { fill };
-    let mut fitted: Vec<Bit> = Vec::with_capacity(width as usize);
-    fitted.extend(std::iter::repeat_n(
-        fill,
-        width as usize - bits.len().min(width as usize),
-    ));
-    let keep = bits.len().min(width as usize);
-    fitted.extend(&bits[bits.len() - keep..]);
     Ok(Literal {
-        value: Vec4::from_bits(&fitted),
+        value: digits::fit(&bits, width),
         width,
         sign,
     })
@@ -137,10 +103,12 @@ pub fn based(
 /// its value, so a larger one keeps its low 32 bits (IEEE 1364-2005
 /// §2.5.1; IEEE 1800-2017 §5.7.1).
 pub fn decimal(text: &str) -> Result<Literal, LiteralError> {
-    let digits: String = text.chars().filter(|c| *c != '_').collect();
-    let number: u128 = digits.parse().map_err(|_| LiteralError::TooLarge)?;
+    let bits = digits::decimal(text, u128::BITS).map_err(|_| LiteralError::TooLarge)?;
+    if bits.len() > u128::BITS as usize || text.trim_matches('_').is_empty() {
+        return Err(LiteralError::TooLarge);
+    }
     Ok(Literal {
-        value: Vec4::from_u128(32, number),
+        value: digits::fit(&bits, 32),
         width: 32,
         sign: Sign::Signed,
     })

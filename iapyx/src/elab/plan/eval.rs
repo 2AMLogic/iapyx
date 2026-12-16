@@ -18,7 +18,7 @@ use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
 use super::value::Value;
-use crate::elab::expr::decimal_magnitude;
+use crate::typing::literal::digits::decimal;
 
 /// What an expression may ask of the scope it is written in.
 pub trait Constants {
@@ -330,7 +330,7 @@ fn literal(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         .chars()
         .filter(|c| *c != '_')
         .collect();
-    match decimal_magnitude(&text, 4096) {
+    match decimal(&text, 4096) {
         Ok(bits) if bits.len() < 4096 => {
             let width = (bits.len() as u32 + 1).max(32);
             Value::Int(
@@ -389,7 +389,7 @@ fn based(
         if let Some(fill) = fill {
             return Value::Int(Vec4::filled(declared.unwrap_or(32), fill), sign_of(signed));
         }
-        let Ok(bits) = decimal_magnitude(&digits, declared.unwrap_or(4096)) else {
+        let Ok(bits) = decimal(&digits, declared.unwrap_or(4096)) else {
             return unsupported(cx, node, "this based decimal literal");
         };
         if declared.is_none() && bits.len() > 4096 {
