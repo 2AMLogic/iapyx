@@ -157,12 +157,13 @@ declared range `x`, so the crate follows the standard and Icarus Verilog.
 
 ### The array queries of an integer atom type
 
-`$size(int)` and `$dimensions(int)`: this crate reads a type with no declared
-dimension as one element, as it reads `$size(s)` for `int s;` (IEEE 1800-2017
-§7.6), and gives 1 and 0. Verilator 5.050 gave `$size(int) == 32` and
-`$size(s) == 32` on a local probe, taking the atom type as one packed
-dimension `[N-1:0]`; Icarus Verilog 13.0 refuses a type name in an array
-query. The row stays as written and this difference is carried, not decided.
+For `int s;`, iapyx treats `int` as one element with no declared dimensions
+(IEEE 1800-2017 §7.6). It returns 1 for `$size(int)` and `$size(s)`, and 0
+for `$dimensions(int)` and `$dimensions(s)`. Verilator 5.054 returns 32
+for both `$size` calls and 1 for both `$dimensions` calls, treating `int`
+as one packed dimension `[31:0]`. Icarus Verilog 13.0 returns 32 for
+`$size(s)` and 1 for `$dimensions(s)` and rejects `int` as a type argument
+to either query.
 
 ### The scale of time a scope declares
 
