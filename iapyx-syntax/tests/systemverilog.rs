@@ -2320,6 +2320,103 @@ fn a_pattern_guard_keeps_the_match_with_its_guard() {
 }
 
 #[test]
+fn conditional_predicate_terms_keep_complete_expressions() {
+    for (predicate, expected) in [
+        (
+            "a ? b : c &&& d",
+            [(CONDITIONAL_EXPR, "a ? b : c"), (PATH_EXPR, "d")],
+        ),
+        ("a &&& b -> c", [(PATH_EXPR, "a"), (BINARY_EXPR, "b -> c")]),
+        (
+            "a -> b &&& c <-> d",
+            [(BINARY_EXPR, "a -> b"), (BINARY_EXPR, "c <-> d")],
+        ),
+        (
+            "a || b matches 1 &&& c",
+            [(BINARY_EXPR, "a || b matches 1"), (PATH_EXPR, "c")],
+        ),
+    ] {
+        let parsed = ok(&format!(
+            "module m; bit a,b,c,d; initial if ({predicate}) ; endmodule"
+        ));
+        let branch = ast::IfStmt::cast(node(&parsed, IF_STMT)).unwrap();
+        let condition = ast::expr_of(branch.condition().unwrap()).unwrap();
+        let predicate = ast::CondPredicate::cast(condition.node().unwrap().clone()).unwrap();
+        let terms: Vec<_> = predicate.terms().collect();
+        assert_eq!(
+            terms
+                .iter()
+                .map(|t| (t.node().unwrap().kind(), t.text()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    // The question mark still owns its predicate after a long second term.
+    let guard = vec!["b"; 260].join(" + ");
+    let parsed = ok(&format!(
+        "module m; bit a,b; initial a = a &&& {guard} ? 1 : 0; endmodule"
+    ));
+    let ternary = ast::ConditionalExpr::cast(node(&parsed, CONDITIONAL_EXPR)).unwrap();
+    let predicate = ast::CondPredicate::cast(ternary.condition().unwrap()).unwrap();
+    assert_eq!(predicate.terms().nth(1).unwrap().text(), guard);
+}
+
+#[test]
+fn literals_keep_their_roles_in_predicates() {
+    let parsed = ok(r#"module m; string s; bit x; initial begin
+        if ("ok" &&& x) ;
+        if ("left" matches "ok" &&& "guard") ;
+        if (s matches "ok" &&& x) ;
+    end endmodule"#);
+    let predicate = ast::CondPredicate::cast(node(&parsed, COND_PREDICATE)).unwrap();
+    let terms: Vec<_> = predicate.terms().collect();
+    assert_eq!(terms.len(), 2);
+    assert_eq!(terms[0].string().unwrap().text(), r#""ok""#);
+    assert_eq!(terms[1].text(), "x");
+    let matches: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::MatchesExpr::cast)
+        .map(|m| {
+            (
+                m.operand().unwrap().text().to_owned(),
+                m.pattern().unwrap().text().to_owned(),
+                m.guard().unwrap().text().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        matches,
+        [
+            (r#""left""#.into(), r#""ok""#.into(), r#""guard""#.into()),
+            ("s".into(), r#""ok""#.into(), "x".into()),
+        ]
+    );
+}
+
+#[test]
+fn wait_order_accepts_root_qualified_events() {
+    let parsed = ok("module top; event a,b; initial wait_order($root.top.a,b); endmodule");
+    let wait = ast::WaitOrderStmt::cast(node(&parsed, WAIT_ORDER_STMT)).unwrap();
+    assert_eq!(
+        wait.events()
+            .map(|event| event.text().to_owned())
+            .collect::<Vec<_>>(),
+        ["$root.top.a", "b"]
+    );
+    assert_eq!(
+        wait.events().next().unwrap().segments().collect::<Vec<_>>(),
+        ["$root", "top", "a"]
+    );
+    for path in ["$root", "$root.", "$display.top.a", "top.$root.a"] {
+        assert!(!parse_systemverilog(&format!(
+            "module top; initial wait_order({path}); endmodule"
+        ))
+        .is_ok());
+    }
+}
+
+#[test]
 fn a_keyword_literal_is_a_present_tagged_payload() {
     let parsed = ok(concat!(
         "module m;\n",
@@ -2350,6 +2447,7 @@ fn a_timing_check_event_takes_a_condition_after_triple_ampersand() {
         "  specify\n",
         "    $setup(d, posedge clk &&& en, 1);\n",
         "    $hold(posedge clk &&& ~en, d, 1);\n",
+        "    $setup(d &&& en ? d : clk, posedge clk &&& en ? clk : d, 1);\n",
         "  endspecify\n",
         "endmodule\n",
     );
@@ -2361,8 +2459,14 @@ fn a_timing_check_event_takes_a_condition_after_triple_ampersand() {
             .filter(|node| node.kind() == TIMING_CONDITION)
             .map(|node| node.text().to_owned())
             .collect();
-        assert_eq!(conditions, ["&&& en", "&&& ~en"]);
+        assert_eq!(
+            conditions,
+            ["&&& en", "&&& ~en", "&&& en ? d : clk", "&&& en ? clk : d"]
+        );
     }
+    let parsed = ok("module m(input clk, d, en); specify $width(posedge clk, en &&& d ? 1 : 2); endspecify endmodule");
+    assert_eq!(node(&parsed, COND_PREDICATE).text(), "en &&& d");
+    assert!(parsed.syntax().descendant(TIMING_CONDITION).is_none());
 }
 
 #[test]

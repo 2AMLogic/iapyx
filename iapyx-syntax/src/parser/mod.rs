@@ -73,8 +73,6 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
         suppress: false,
         depth: 0,
         nest: 0,
-        predicate_header: false,
-        guard_term: false,
     };
     parser.source_text();
     let mut builder = TreeBuilder::new();
@@ -111,12 +109,15 @@ struct Parser<'s> {
     depth: usize,
     /// Nesting depth of statements and generate items, bounded by `MAX_NEST`.
     nest: usize,
-    /// Set while the first expression of an `if` header is read: its
-    /// terms may be joined by `&&&` (§12.4).
-    predicate_header: bool,
-    /// Set while a term after `&&&` is read: a `matches` inside it leaves
-    /// the next `&&&` to the predicate.
-    guard_term: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExprContext {
+    Normal,
+    /// The outermost expression of a SystemVerilog `if` may end in a predicate list.
+    IfPredicate,
+    /// Leave the next `&&&` or `?` to the predicate containing this term.
+    PredicateTerm,
 }
 
 // ---- tokens and events ----------------------------------------------------
@@ -1422,7 +1423,7 @@ impl<'s> Parser<'s> {
             }
             self.expect(RPAREN);
         } else {
-            self.cond_expr();
+            self.cond_expr(ExprContext::Normal);
         }
         self.complete(mark);
     }
@@ -2108,10 +2109,21 @@ impl<'s> Parser<'s> {
     /// `$setup(...) ;` and the other system timing checks (§13.5).
     fn timing_check(&mut self) {
         let mark = self.start(TIMING_CHECK);
+        // IEEE 1800 A.7.5.1 lists the event arguments first. Only they
+        // take a timing condition; the limits can be conditional expressions.
+        let event_count = match self.text() {
+            "$period" | "$width" => 1,
+            "$setup" | "$hold" | "$setuphold" | "$recovery" | "$removal" | "$recrem" | "$skew"
+            | "$timeskew" | "$fullskew" | "$nochange" => 2,
+            _ => 0,
+        };
         self.bump();
         let list = self.start(ARG_LIST);
         self.expect(LPAREN);
-        while !self.at_any(&[RPAREN, EOF]) {
+        for index in 0.. {
+            if self.at_any(&[RPAREN, EOF]) {
+                break;
+            }
             let arg = self.start(ARG);
             if self.at(COMMA) {
                 self.complete(arg);
@@ -2122,13 +2134,16 @@ impl<'s> Parser<'s> {
             if self.at(KW_posedge) || self.at(KW_negedge) {
                 self.bump();
             }
-            self.expr();
-            // The condition of the event, `posedge clk &&& en` (§A.7.5.2).
-            if self.at(AND3) {
-                let condition = self.start(TIMING_CONDITION);
-                self.bump();
+            if index < event_count {
+                self.expr_in(ExprContext::PredicateTerm);
+                if self.at(AND3) {
+                    let condition = self.start(TIMING_CONDITION);
+                    self.bump();
+                    self.expr();
+                    self.complete(condition);
+                }
+            } else {
                 self.expr();
-                self.complete(condition);
             }
             self.complete(arg);
             if !self.eat(COMMA) {
@@ -2781,9 +2796,11 @@ impl<'s> Parser<'s> {
     /// (§12.4).
     fn paren_predicate(&mut self) -> bool {
         self.expect(LPAREN);
-        self.predicate_header = self.is_sv();
-        self.expr();
-        self.predicate_header = false;
+        if self.is_sv() {
+            self.expr_in(ExprContext::IfPredicate);
+        } else {
+            self.expr();
+        }
         self.expect(RPAREN)
     }
 
@@ -2892,46 +2909,67 @@ impl<'s> Parser<'s> {
     /// `->` and equivalence `<->` of IEEE 1800 (§11.4.7, Table 11-5), the
     /// lowest-precedence operators, which group to the right.
     fn expr(&mut self) {
+        self.expr_in(ExprContext::Normal);
+    }
+
+    fn expr_in(&mut self, context: ExprContext) {
         if !self.enter() {
             self.error("expression nested too deeply");
             return;
         }
-        // A nested expression is no term of the predicate being read.
-        let guard_term = core::mem::take(&mut self.guard_term);
         self.flush_trivia();
         let start = self.events.len();
-        self.cond_expr();
+        self.cond_expr(context);
         if self.is_sv() && self.at_any(&[ARROW, EQUIV]) {
             self.open_before(start, BINARY_EXPR);
             self.bump();
-            self.expr();
-            self.events.push(Event::Finish);
+            if context == ExprContext::PredicateTerm {
+                self.expr_in(context);
+            } else {
+                self.expr();
+            }
+            self.complete(start);
         }
-        self.guard_term = guard_term;
+        // An implication or conditional can itself be the first term,
+        // as in `if (a ? b : c &&& d)`.
+        if context == ExprContext::IfPredicate && self.at(AND3) {
+            self.open_before(start, COND_PREDICATE);
+            self.guard_terms();
+            self.complete(start);
+        }
         self.leave();
     }
 
     /// A binary chain, then a conditional (§A.8.1, §5.1.13): an expression
     /// without the implication operators. A delay value is read with it, so
     /// that `#5 -> ev;` stays a delay and an event trigger.
-    fn cond_expr(&mut self) {
+    fn cond_expr(&mut self, context: ExprContext) {
         if !self.enter() {
             self.error("expression nested too deeply");
             return;
         }
-        let header = core::mem::take(&mut self.predicate_header);
         let mark = self.start(EXPR);
         self.flush_trivia();
         let first = self.events.len();
         self.expr_bp(0);
         // The terms of a conditional predicate (§12.4): `a &&& b ? x : y`
         // and the header of an `if`.
-        if self.is_sv() && self.at(AND3) && (header || self.predicate_before_question()) {
-            self.open_before(first, COND_PREDICATE);
+        if context != ExprContext::PredicateTerm
+            && self.is_sv()
+            && self.at(AND3)
+            && (context == ExprContext::IfPredicate || self.predicate_before_question())
+        {
+            if matches!(self.events.get(first), Some(Event::Start(MATCHES_EXPR))) {
+                // Attach the guards to the match only when it is the whole term.
+                self.events.pop(); // finish of MATCHES_EXPR
+            } else {
+                self.wrap_literal(first);
+                self.open_before(first, COND_PREDICATE);
+            }
             self.guard_terms();
             self.complete(first);
         }
-        if self.at(QUESTION) {
+        if context != ExprContext::PredicateTerm && self.at(QUESTION) {
             self.retype(mark, CONDITIONAL_EXPR);
             self.bump();
             self.expr();
@@ -2939,7 +2977,7 @@ impl<'s> Parser<'s> {
             // Right-associative (§5.1.13): the false branch is itself an
             // expression, so `a ? b : c ? d : e` nests to the right. It
             // stops before `->`, which binds looser than `?:`.
-            self.cond_expr();
+            self.cond_expr(ExprContext::Normal);
         }
         self.complete(mark);
         self.leave();
@@ -2949,8 +2987,8 @@ impl<'s> Parser<'s> {
     /// what `&&&` joins is then the predicate of a conditional operator.
     fn predicate_before_question(&self) -> bool {
         let mut depth = 0usize;
-        for i in 0..512 {
-            match self.nth(i) {
+        for token in &self.tokens[self.pos..] {
+            match token.kind {
                 QUESTION if depth == 0 => return true,
                 LPAREN | LBRACKET | LBRACE => depth += 1,
                 RPAREN | RBRACKET | RBRACE => match depth.checked_sub(1) {
@@ -2986,8 +3024,11 @@ impl<'s> Parser<'s> {
     }
 
     /// The right side of `inside` and `matches` (§A.8.1, §11.4.13, §12.6.3):
-    /// a list in braces, or a pattern with its optional guard.
+    /// a list in braces, or a pattern. The enclosing predicate reads its guards.
     fn keyword_binary(&mut self, lhs_start: usize, kind: SyntaxKind) {
+        if kind == KW_matches {
+            self.wrap_literal(lhs_start);
+        }
         self.events.insert(
             lhs_start,
             Event::Start(if kind == KW_inside {
@@ -3008,11 +3049,17 @@ impl<'s> Parser<'s> {
             self.expect(RBRACE);
         } else {
             self.pattern();
-            if !self.guard_term {
-                self.guard_terms();
-            }
         }
         self.events.push(Event::Finish);
+    }
+
+    /// Give a token-only expression a node where a typed operand or pattern
+    /// is read as a SyntaxNode. Compound expressions already have one.
+    fn wrap_literal(&mut self, start: Mark) {
+        if matches!(&self.events[start..], [Event::Token(..)]) {
+            self.open_before(start, EXPR);
+            self.complete(start);
+        }
     }
 
     /// A unary operator with its operand, or a primary (§5.1.1).

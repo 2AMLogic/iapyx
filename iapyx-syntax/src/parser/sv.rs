@@ -14,7 +14,7 @@ use alloc::format;
 
 use crate::syntax_kind::SyntaxKind::{self, *};
 
-use super::{is_compound_assignment, Parser};
+use super::{is_compound_assignment, ExprContext, Parser};
 
 impl<'s> Parser<'s> {
     // ---- what starts a construct only IEEE 1800 has ---------------------------
@@ -1255,9 +1255,15 @@ impl<'s> Parser<'s> {
     }
 
     /// A hierarchical event name whose components may be selected, as in
-    /// `u[0].ready` (§A.8.3).
+    /// `$root.top.u[0].ready` (§A.9.3).
     fn event_path(&mut self) {
         let mark = self.start(PATH_EXPR);
+        if self.at(SYSTEM_IDENT) && self.text() == "$root" {
+            let root = self.start(PATH_NAME);
+            self.bump();
+            self.complete(root);
+            self.expect(DOT);
+        }
         loop {
             let part = self.start(PATH_NAME);
             if self.at_any(&[IDENT, ESCAPED_IDENT]) {
@@ -1413,7 +1419,10 @@ impl<'s> Parser<'s> {
                     self.error("expression nested too deeply");
                     return;
                 }
+                self.flush_trivia();
+                let start = self.events.len();
                 self.expr_bp(9);
+                self.wrap_literal(start);
                 self.leave();
             }
         }
@@ -1444,9 +1453,7 @@ impl<'s> Parser<'s> {
         while self.at(AND3) {
             let guard = self.start(PATTERN_GUARD);
             self.bump();
-            let outer = core::mem::replace(&mut self.guard_term, true);
-            self.expr_bp(0);
-            self.guard_term = outer;
+            self.expr_in(ExprContext::PredicateTerm);
             self.complete(guard);
         }
     }

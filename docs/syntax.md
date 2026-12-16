@@ -225,7 +225,9 @@ the file still parses.
   the header of an `if` and the condition of `?:`, each term after the
   first is a `PATTERN_GUARD` and is a whole expression, so
   `a matches p &&& b || c` guards with `b || c`, and `a &&& b &&& c`
-  is a `COND_PREDICATE` of three terms. The guard of a `matches` is read
+  is a `COND_PREDICATE` of three terms. In `if (a ? b : c &&& d)` the
+  first term is `a ? b : c`. In `if (a &&& b -> c)` the second is
+  `b -> c`. The guard of a `matches` is read
   to the next `&&&`, and `MatchesExpr::guards` gives them all; it is
   evaluated only when the pattern matched. `a matches p && &b`, with a
   space, is the operator `&&` with a reduction. In a `case ... matches`
@@ -251,9 +253,9 @@ the file still parses.
   the view gives. An empty action is the null statement, as an empty
   branch of an `if` is, and it ends the statement: in
   `if (en) wait_order(a, b); else x = 1;` the `else` is the `if`'s. An
-  event may select instances, `u[0].ready`. Verilator 5.054 parses the four forms and reports
-  the statement unsupported; Icarus Verilog 13.0 reports a syntax error
-  on each.
+  event path may start at `$root` and select an instance, as in
+  `$root.top.u[0].ready`. Verilator 5.054 reports `wait_order`
+  unsupported. Icarus Verilog 13.0 reports a syntax error.
 - The key of an assignment pattern's element is found by a bounded look
   ahead: a `:` before the next `,` or `}` at the element's depth that is
   not the `:` of a conditional operator. The look ahead stops after 256
