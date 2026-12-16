@@ -102,6 +102,9 @@ keeps both references' baselines.
 - [`docs/elaboration-coverage.md`](docs/elaboration-coverage.md): which
   sections of IEEE 1364 and 1800 elaboration reads, the instance tree it
   builds, and where the two references disagree.
+- [`docs/elaboration-conformance.md`](docs/elaboration-conformance.md): the
+  conformance suite's elaboration tests through iapyx and both references,
+  with the outcome of each recorded per test and per tool.
 - [`docs/benchmarks.md`](docs/benchmarks.md): the rules every published
   performance number follows, the three benchmarks and the reference
   baselines, run by [`tools/bench`](tools/bench/README.md).

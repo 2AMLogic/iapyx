@@ -96,6 +96,11 @@ jobs:
         env:
           IAPYX_REQUIRE_ORACLES: "1"
 
+      - name: Run elaboration's conformance test against the pinned suite
+        run: cargo test -p iapyx --test elaboration_conformance -- --nocapture
+        env:
+          IAPYX_REQUIRE_ORACLES: "1"
+
       - name: Run one chapter of the suite through both references
         run: |
           tools/conformance/conformance run --simulator iverilog --chapter 12 --strict --out /tmp/iverilog-results.json
