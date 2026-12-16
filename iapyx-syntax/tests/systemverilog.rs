@@ -824,6 +824,22 @@ fn typedef_declarations_distinguish_forward_declarations_from_definitions() {
         ("typedef enum { Value } e3;", false),
         ("typedef union { int member; } u4;", false),
         ("typedef existing_t alias_t;", false),
+        ("typedef int x;", false),
+        ("typedef logic x;", false),
+        ("typedef bit x;", false),
+        ("typedef byte x;", false),
+        ("typedef shortint x;", false),
+        ("typedef longint x;", false),
+        ("typedef integer x;", false),
+        ("typedef time x;", false),
+        ("typedef real x;", false),
+        ("typedef shortreal x;", false),
+        ("typedef realtime x;", false),
+        ("typedef string x;", false),
+        ("typedef chandle x;", false),
+        ("typedef int unsigned x;", false),
+        ("typedef logic [3:0] x;", false),
+        ("typedef int x [3];", false),
     ] {
         let parsed = ok(&format!("module m; {declaration} endmodule"));
         let typedef = ast::TypedefDecl::cast(node(&parsed, TYPEDEF_DECL)).unwrap();

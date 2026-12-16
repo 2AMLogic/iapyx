@@ -2588,19 +2588,31 @@ impl ModportPort {
 }
 
 impl TypedefDecl {
-    /// The type defined, or `None` for a forward declaration by name.
+    /// The type defined, as a `DATA_TYPE` node. `None` for a forward
+    /// declaration by name, and also when the type is a single built-in
+    /// keyword (`typedef int x;`), which is laid out as a bare token of the
+    /// declaration rather than a child node; use [`Self::is_forward`] to tell
+    /// the two apart.
     pub fn data_type(&self) -> Option<DataType> {
         DataType::cast(self.0.child_node(DATA_TYPE)?)
     }
 
     /// Whether this is a forward declaration by name or by an `enum`,
-    /// `struct` or `union` keyword (§6.18).
+    /// `struct` or `union` keyword (§6.18). A definition of a built-in type
+    /// (`typedef int x;`) is not one.
     pub fn is_forward(&self) -> bool {
-        self.0.first_token_text() == Some("typedef")
-            && (self.0.children().all(|child| child.kind() == NAME)
-                || self
-                    .data_type()
-                    .is_some_and(|data_type| data_type.is_forward()))
+        if self.0.first_token_text() != Some("typedef") {
+            return false;
+        }
+        // By name: nothing is written between `typedef` and the name, so the
+        // only direct tokens are `typedef`, trivia and `;`.
+        let by_name = self.0.children().all(|child| child.kind() == NAME)
+            && direct_tokens(&self.0)
+                .all(|token| token.kind().is_trivia() || matches!(token.kind(), KW_typedef | SEMI));
+        by_name
+            || self
+                .data_type()
+                .is_some_and(|data_type| data_type.is_forward())
     }
 
     /// The name the type is given.
