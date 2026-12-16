@@ -1,13 +1,14 @@
 //! iapyx: a from-scratch Verilog and SystemVerilog simulator.
 //!
-//! This crate holds the elaborated design representation, [`design`], and
-//! the elaborator that builds it from a syntax tree, [`elab`]. Nothing
-//! simulates yet: the kernel that runs a design is planned. The design of
-//! the representation is in `docs/elaborated-design.md`, and what
-//! elaboration reads, by language section, is in
-//! `docs/elaboration-coverage.md`.
+//! [`names`] resolves scopes, packages, hierarchical names and interfaces
+//! over the syntax tree. [`elab`] reads parsed compilation units directly
+//! and builds the [`design`] tables for the planned simulation kernel.
+//! See `docs/name-resolution-coverage.md` and `docs/elaboration-coverage.md`
+//! for coverage by language section and `docs/elaborated-design.md` for
+//! the design representation.
 
 #![forbid(unsafe_code)]
 
 pub mod design;
 pub mod elab;
+pub mod names;
