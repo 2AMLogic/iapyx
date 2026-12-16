@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T15:51:35Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T17:50:44Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -49,16 +49,16 @@ Issues currently being built (`loom:building`).
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
-- **#181**: [Epic #12] Phase 2: Elaborated design representation shared with the kernel and capsaicin's netlist layer
-- **#195**: iapyx-preproc panics on an unreadable root file instead of reporting it
+- **#192**: Bind SystemVerilog reference ports to their actual variables
+- **#199**: An attribute instance on a module declaration is read as the module's name
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#188**: feat(names): resolve scopes, packages, hierarchical names and interfaces
-- **#189**: feat: elaborate hierarchy, parameters, defparam and generate
-- **#194**: feat: add the type system, expression typing and constant evaluation
+- **#200**: test: check elaboration against the pinned suite and both references
+- **#205**: fix(syntax): read a module's name from its header, not its attributes
 
 ## Approved (Awaiting Merge)
 
@@ -71,7 +71,10 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 Issues carrying `loom:curated`.
 
-- **#195**: iapyx-preproc panics on an unreadable root file instead of reporting it *(curated)*
+- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
+- **#192**: Bind SystemVerilog reference ports to their actual variables *(curated)*
+- **#199**: An attribute instance on a module declaration is read as the module's name *(curated)*
+- **#201**: fix(syntax): an attribute instance deletes an expression operand silently *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -98,7 +101,7 @@ Issues carrying `loom:curated`.
 | Held, no other bucket | 1 |
 | PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 2 |
-| Curated | 1 |
+| Curated | 4 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
