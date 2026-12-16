@@ -48,6 +48,7 @@ pub(super) struct PendingType {
     pub node: SyntaxNode,
     /// Every name declared with that type.
     pub symbols: Vec<SymbolId>,
+    pub interface_candidate: bool,
 }
 
 pub(crate) struct Builder {
@@ -59,8 +60,11 @@ pub(crate) struct Builder {
     pub instances: Vec<Instance>,
     pub references: Vec<Reference>,
     pub diagnostics: Vec<Diagnostic>,
+    pub(super) explicit_imports: Vec<Vec<(SymbolId, SyntaxNode, FileId)>>,
+    /// Global definitions occupy their own namespace (IEEE 1800 §3.13).
+    pub(super) definitions: BTreeMap<String, SymbolId>,
     pub(super) targets: Vec<PendingTarget>,
-    pub(super) types: Vec<PendingType>,
+    pub(super) types: Vec<Vec<PendingType>>,
     /// The type names the third pass has read, so that the walk of names
     /// does not read them again.
     pub(super) typed: Vec<SyntaxNode>,
@@ -84,6 +88,8 @@ impl Builder {
             instances: Vec::new(),
             references: Vec::new(),
             diagnostics: Vec::new(),
+            explicit_imports: Vec::new(),
+            definitions: BTreeMap::new(),
             targets: Vec::new(),
             types: Vec::new(),
             typed: Vec::new(),
@@ -101,6 +107,14 @@ impl Builder {
             if builder.elements[element].kind != ElementKind::Package {
                 builder.build_element(element);
             }
+        }
+        // Keep unshadowed design elements available through the public lexical
+        // lookup as well. Instantiations always use the definitions namespace.
+        for (name, &symbol) in &builder.definitions {
+            builder.scopes[builder.unit]
+                .symbols
+                .entry(name.clone())
+                .or_insert(symbol);
         }
         builder.index_scopes();
         builder.resolve();
@@ -139,6 +153,8 @@ impl Builder {
         file: FileId,
     ) -> ScopeId {
         let id = self.scopes.len();
+        self.explicit_imports.push(Vec::new());
+        self.types.push(Vec::new());
         self.scopes.push(Scope {
             kind,
             name,
@@ -149,6 +165,7 @@ impl Builder {
             owner: None,
             symbols: BTreeMap::new(),
             wildcard_imports: Vec::new(),
+            imported: BTreeMap::new(),
             exports: Vec::new(),
         });
         id
@@ -185,7 +202,15 @@ impl Builder {
         if name.is_empty() {
             return None;
         }
-        if let Some(&first) = self.scopes[scope].symbols.get(name) {
+        let definition = scope == self.unit
+            && matches!(kind, SymbolKind::Element(id)
+            if self.elements[id].kind.is_instantiated() || self.elements[id].kind == ElementKind::Primitive);
+        let names = if definition {
+            &mut self.definitions
+        } else {
+            &mut self.scopes[scope].symbols
+        };
+        if let Some(&first) = names.get(name) {
             let first_kind = self.symbols[first].kind.clone();
             let both_imports = matches!(
                 (&first_kind, &kind),
@@ -222,7 +247,7 @@ impl Builder {
             members: None,
             array: false,
         });
-        self.scopes[scope].symbols.insert(name.to_owned(), id);
+        names.insert(name.to_owned(), id);
         Some(id)
     }
 
@@ -259,6 +284,7 @@ impl Builder {
             file,
             scopes: Vec::new(),
             modports: BTreeMap::new(),
+            reexports: BTreeMap::new(),
             exports: Vec::new(),
             base: None,
         });
@@ -306,13 +332,9 @@ impl Builder {
         for file in 0..self.files.len() {
             let root = self.files[file].parse.syntax();
             for item in root.child_nodes(MODULE_ITEM) {
-                self.declare_item(self.unit, Item::from_node(item));
+                self.declare_item(self.unit, file, Item::from_node(item));
             }
         }
-    }
-
-    fn scope_file(&self, scope: ScopeId) -> FileId {
-        self.scopes[scope].file
     }
 
     fn build_element(&mut self, element: ElementId) {
@@ -330,27 +352,27 @@ impl Builder {
                 let module = ast::ModuleDecl::from_syntax(node);
                 self.declare_header(scope, file, module.header());
                 for item in module.items().collect::<Vec<_>>() {
-                    self.declare_item(scope, item);
+                    self.declare_item(scope, file, item);
                 }
             }
             ElementKind::Interface => {
                 let interface = ast::InterfaceDecl::from_syntax(node);
                 self.declare_header(scope, file, interface.header());
                 for item in interface.items().collect::<Vec<_>>() {
-                    self.declare_item(scope, item);
+                    self.declare_item(scope, file, item);
                 }
             }
             ElementKind::Program => {
                 let program = ast::ProgramDecl::from_syntax(node);
                 self.declare_header(scope, file, program.header());
                 for item in program.items().collect::<Vec<_>>() {
-                    self.declare_item(scope, item);
+                    self.declare_item(scope, file, item);
                 }
             }
             ElementKind::Package => {
                 let package = ast::PackageDecl::from_syntax(node);
                 for item in package.items().collect::<Vec<_>>() {
-                    self.declare_item(scope, item);
+                    self.declare_item(scope, file, item);
                 }
             }
             ElementKind::Class => self.build_class(scope, &ClassDecl::from_syntax(node)),
@@ -363,7 +385,7 @@ impl Builder {
             return;
         };
         for import in header.imports().collect::<Vec<_>>() {
-            self.declare_import(scope, &import);
+            self.declare_import(scope, file, &import);
         }
         if let Some(params) = header.params() {
             for assign in params.assignments().collect::<Vec<_>>() {
@@ -371,11 +393,24 @@ impl Builder {
             }
         }
         if let Some(ports) = header.ports() {
-            for port in ports.ports() {
-                if port.kind() == PORT_DECL {
-                    let port = ast::PortDecl::from_syntax(port);
-                    self.declare_port(scope, &port);
+            let mut ports = ports.ports().filter_map(ast::PortDecl::cast).peekable();
+            let mut direction = Direction::Inout;
+            while let Some(header) = ports.next() {
+                if let Some(written) = header.direction().and_then(Direction::parse) {
+                    direction = written;
                 }
+                let mut items = header.names();
+                // With no header of its own a declarator inherits the preceding
+                // port's type, including its interface and modport (§23.2.2.3).
+                while let Some(port) = ports.next_if(|port| {
+                    port.syntax()
+                        .children_with_tokens()
+                        .find(|child| !child.is_trivia())
+                        .is_some_and(|child| child.kind() == DECL_ITEM)
+                }) {
+                    items.extend(port.names());
+                }
+                self.declare_port(scope, file, &header, direction, items);
             }
         }
     }
@@ -393,82 +428,65 @@ impl Builder {
         }
     }
 
-    /// A port of a header. A port without a direction is a port of an
-    /// interface (IEEE 1800 §25.8): `bus b`, `bus.slave b`, `interface b`
-    /// and `interface.slave b`.
-    fn declare_port(&mut self, scope: ScopeId, port: &ast::PortDecl) {
-        let file = self.scope_file(scope);
-        let node = port.syntax().clone();
-        let Some(direction) = port.direction().and_then(Direction::parse) else {
-            let generic = node
-                .first_token()
-                .is_some_and(|token| token.kind() == KW_interface);
-            let (type_node, modport) = if generic {
-                (None, node.child_text(NAME).map(str::to_owned))
-            } else if let Some(data_type) = port.data_type() {
-                let type_node = data_type
-                    .type_name()
-                    .and_then(|path| path::single_name(path.syntax()));
-                (type_node, None)
-            } else {
-                let mut names = node.child_nodes(NAME);
-                let type_node = names.next();
-                (
-                    type_node,
-                    names.next().and_then(|name| path::identifier(&name)),
-                )
-            };
-            let mut symbols = Vec::new();
-            for item in port.names() {
-                let name = item.name().unwrap_or_default();
-                if let Some(symbol) = self.declare(
-                    scope,
-                    name,
-                    SymbolKind::InterfacePort {
-                        interface: None,
-                        modport: modport.clone(),
-                        generic,
-                    },
-                    item.syntax().clone(),
-                    file,
-                ) {
-                    self.symbols[symbol].array = item.dimensions().next().is_some();
-                    symbols.push(symbol);
-                }
+    /// Declares ports that share a header, keeping unpacked dimensions per name.
+    fn declare_port(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        port: &ast::PortDecl,
+        direction: Direction,
+        items: Vec<ast::DeclItem>,
+    ) {
+        let node = port.syntax();
+        let generic = node.first_token().is_some_and(|t| t.kind() == KW_interface);
+        let mut names = node.child_nodes(NAME);
+        let interface_name = if generic { None } else { names.next() };
+        let modport = names.next().and_then(|name| path::identifier(&name));
+        let data_type = port.data_type();
+        let named = interface_name.or_else(|| {
+            data_type
+                .as_ref()?
+                .type_name()
+                .map(|path| path.syntax().clone())
+        });
+        // Without a direction, a lone type name can denote either an interface
+        // or a data type. Resolve it after the package imports are bound.
+        let interface_candidate = port.direction().is_none()
+            && named.is_some()
+            && !port.is_var()
+            && port.net_type().is_none();
+        let kind = if generic || modport.is_some() {
+            SymbolKind::InterfacePort {
+                interface: None,
+                modport,
+                generic,
             }
-            if let Some(type_node) = type_node {
-                self.types.push(PendingType {
-                    node: type_node,
-                    symbols,
-                });
-            }
-            return;
+        } else {
+            SymbolKind::Port { direction }
         };
-        for item in port.names() {
-            let name = item.name().unwrap_or_default();
-            if let Some(symbol) = self.declare(
+        let mut symbols = Vec::new();
+        for item in items {
+            let Some(symbol) = self.declare(
                 scope,
-                name,
-                SymbolKind::Port { direction },
+                item.name().unwrap_or_default(),
+                kind.clone(),
                 item.syntax().clone(),
                 file,
-            ) {
-                self.symbols[symbol].array = item.dimensions().next().is_some();
-                let data_type = port.data_type();
-                self.symbols[symbol].members = data_type
-                    .as_ref()
-                    .and_then(|data_type| self.inline_members(scope, file, symbol, data_type));
-                let named = data_type
-                    .as_ref()
-                    .and_then(|data_type| data_type.type_name())
-                    .and_then(|path| path::single_name(path.syntax()));
-                if let Some(named) = named {
-                    self.types.push(PendingType {
-                        node: named,
-                        symbols: vec![symbol],
-                    });
-                }
+            ) else {
+                continue;
+            };
+            self.symbols[symbol].array = item.dimensions().next().is_some();
+            if let Some(ty) = &data_type {
+                self.symbols[symbol].members = self.inline_members(scope, file, symbol, ty);
             }
+            symbols.push(symbol);
+        }
+        if let Some(node) = named {
+            self.types[scope].push(PendingType {
+                node,
+                symbols,
+                interface_candidate,
+            });
         }
     }
 
@@ -530,10 +548,15 @@ impl Builder {
         scope
     }
 
-    fn declare_item(&mut self, scope: ScopeId, item: Item) {
-        let file = self.scope_file(scope);
+    fn declare_item(&mut self, scope: ScopeId, file: FileId, item: Item) {
         match item {
-            Item::Port(port) => self.declare_port(scope, &port),
+            Item::Port(port) => {
+                let direction = port
+                    .direction()
+                    .and_then(Direction::parse)
+                    .unwrap_or(Direction::Inout);
+                self.declare_port(scope, file, &port, direction, port.names());
+            }
             Item::Param(param) => {
                 let local = param.keyword() == Some("localparam");
                 for assign in param.assignments().collect::<Vec<_>>() {
@@ -550,7 +573,7 @@ impl Builder {
                     }
                 }
             }
-            Item::Var(var) => self.declare_var(scope, &var),
+            Item::Var(var) => self.declare_var(scope, file, &var),
             Item::Event(node) | Item::Genvar(node) => {
                 let kind = if node.kind() == EVENT_DECL {
                     SymbolKind::Event
@@ -603,20 +626,26 @@ impl Builder {
             }
             Item::Function(_) => {
                 let node = item.syntax().clone();
-                self.declare_subprogram(scope, &node, ScopeKind::Function, SymbolKind::Function);
+                self.declare_subprogram(
+                    scope,
+                    file,
+                    &node,
+                    ScopeKind::Function,
+                    SymbolKind::Function,
+                );
             }
             Item::Task(_) => {
                 let node = item.syntax().clone();
-                self.declare_subprogram(scope, &node, ScopeKind::Task, SymbolKind::Task);
+                self.declare_subprogram(scope, file, &node, ScopeKind::Task, SymbolKind::Task);
             }
             Item::Generate(region) => {
                 for item in region.items().collect::<Vec<_>>() {
-                    self.declare_generate_item(scope, &item);
+                    self.declare_generate_item(scope, file, &item);
                 }
             }
-            Item::GenerateConstruct(node) => self.declare_generate(scope, &node),
-            Item::Typedef(typedef) => self.declare_typedef(scope, &typedef),
-            Item::Import(import) => self.declare_import(scope, &import),
+            Item::GenerateConstruct(node) => self.declare_generate(scope, file, &node),
+            Item::Typedef(typedef) => self.declare_typedef(scope, file, &typedef),
+            Item::Import(import) => self.declare_import(scope, file, &import),
             Item::Export(node) => self.scopes[scope].exports.push(node),
             Item::Modport(modport) => {
                 let element = element_of(self, scope);
@@ -634,7 +663,7 @@ impl Builder {
                 }
             }
             Item::Let(node) => {
-                self.declare_subprogram(scope, &node, ScopeKind::Block, SymbolKind::Let);
+                self.declare_subprogram(scope, file, &node, ScopeKind::Block, SymbolKind::Let);
             }
             Item::Class(_) => {
                 let class = ClassDecl::from_syntax(item.syntax().clone());
@@ -655,11 +684,11 @@ impl Builder {
             }
             Item::Property(property) => {
                 let node = property.syntax().clone();
-                self.declare_subprogram(scope, &node, ScopeKind::Block, SymbolKind::Property);
+                self.declare_subprogram(scope, file, &node, ScopeKind::Block, SymbolKind::Property);
             }
             Item::Sequence(sequence) => {
                 let node = sequence.syntax().clone();
-                self.declare_subprogram(scope, &node, ScopeKind::Block, SymbolKind::Sequence);
+                self.declare_subprogram(scope, file, &node, ScopeKind::Block, SymbolKind::Sequence);
             }
             Item::Constraint(constraint) => {
                 let name = constraint.name().unwrap_or_default();
@@ -708,7 +737,7 @@ impl Builder {
                     }
                 }
             }
-            Item::Process(node) => self.walk_statements(scope, &node),
+            Item::Process(node) => self.walk_statements(scope, file, &node),
             Item::Assign(_)
             | Item::Defparam(_)
             | Item::Timeunit(_)
@@ -724,8 +753,7 @@ impl Builder {
     /// A variable, or an interface instance: `bus b ;` declares an instance
     /// when `bus` names an interface, and its members are a class's when
     /// `bus` names a class. The third pass decides.
-    fn declare_var(&mut self, scope: ScopeId, var: &VarDecl) {
-        let file = self.scope_file(scope);
+    fn declare_var(&mut self, scope: ScopeId, file: FileId, var: &VarDecl) {
         let data_type = var.data_type();
         let named = data_type
             .as_ref()
@@ -749,15 +777,15 @@ impl Builder {
             symbols.push(symbol);
         }
         if let Some(named) = named {
-            self.types.push(PendingType {
+            self.types[scope].push(PendingType {
                 node: named,
                 symbols,
+                interface_candidate: false,
             });
         }
     }
 
-    fn declare_typedef(&mut self, scope: ScopeId, typedef: &ast::TypedefDecl) {
-        let file = self.scope_file(scope);
+    fn declare_typedef(&mut self, scope: ScopeId, file: FileId, typedef: &ast::TypedefDecl) {
         let Some(name) = typedef.name().map(str::to_owned) else {
             return;
         };
@@ -781,8 +809,7 @@ impl Builder {
         }
     }
 
-    fn declare_import(&mut self, scope: ScopeId, import: &ast::ImportDecl) {
-        let file = self.scope_file(scope);
+    fn declare_import(&mut self, scope: ScopeId, file: FileId, import: &ast::ImportDecl) {
         for item in import.items() {
             let Some(package) = item.package().map(str::to_owned) else {
                 continue;
@@ -791,17 +818,21 @@ impl Builder {
                 .filter(|&element| self.elements[element].kind == ElementKind::Package);
             if item.is_wildcard() {
                 let node = item.syntax().clone();
-                self.scopes[scope]
-                    .wildcard_imports
-                    .push(WildcardImport { package, node });
+                self.scopes[scope].wildcard_imports.push(WildcardImport {
+                    package,
+                    node,
+                    file,
+                });
             } else if let Some(name) = item.item() {
-                self.declare(
+                if let Some(symbol) = self.declare(
                     scope,
                     name,
                     SymbolKind::Imported { package },
                     item.syntax().clone(),
                     file,
-                );
+                ) {
+                    self.explicit_imports[scope].push((symbol, item.syntax().clone(), file));
+                }
             }
         }
     }
@@ -857,11 +888,11 @@ impl Builder {
     fn declare_subprogram(
         &mut self,
         scope: ScopeId,
+        file: FileId,
         node: &SyntaxNode,
         kind: ScopeKind,
         symbol_kind: SymbolKind,
     ) {
-        let file = self.scope_file(scope);
         let Some(name_node) = node.child_node(NAME) else {
             return;
         };
@@ -885,13 +916,14 @@ impl Builder {
             }
         }
         for item in node.child_nodes(BLOCK_ITEM) {
-            self.declare_item(inner, Item::from_node(item));
+            self.declare_item(inner, file, Item::from_node(item));
         }
-        self.walk_statements(inner, node);
+        self.walk_statements(inner, file, node);
     }
 
     fn build_class(&mut self, scope: ScopeId, class: &ClassDecl) {
-        let file = self.scope_file(scope);
+        let file = self.scopes[scope].file;
+
         if let Some(params) = class.parameters() {
             for assign in params.assignments().collect::<Vec<_>>() {
                 self.declare_param(scope, file, &assign, false);
@@ -907,10 +939,10 @@ impl Builder {
                             }
                             ast::MethodBody::Task(_) => (ScopeKind::Task, SymbolKind::Task),
                         };
-                        self.declare_subprogram(scope, body.syntax(), kind, symbol_kind);
+                        self.declare_subprogram(scope, file, body.syntax(), kind, symbol_kind);
                     }
                 }
-                ast::ClassItemKind::Property(property) => self.declare_var(scope, &property),
+                ast::ClassItemKind::Property(property) => self.declare_var(scope, file, &property),
                 ast::ClassItemKind::Constraint(constraint) => {
                     let name = constraint.name().unwrap_or_default();
                     self.declare(
@@ -926,8 +958,8 @@ impl Builder {
                         self.declare_param(scope, file, &assign, false);
                     }
                 }
-                ast::ClassItemKind::Typedef(typedef) => self.declare_typedef(scope, &typedef),
-                ast::ClassItemKind::Import(import) => self.declare_import(scope, &import),
+                ast::ClassItemKind::Typedef(typedef) => self.declare_typedef(scope, file, &typedef),
+                ast::ClassItemKind::Import(import) => self.declare_import(scope, file, &import),
                 ast::ClassItemKind::Class(_) => {
                     let nested = ClassDecl::from_syntax(item.syntax().clone());
                     let name = nested.name().unwrap_or_default();
@@ -951,7 +983,7 @@ impl Builder {
         }
     }
 
-    fn declare_generate(&mut self, scope: ScopeId, node: &SyntaxNode) {
+    fn declare_generate(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
         match node.kind() {
             GENERATE_FOR => {
                 let generate = GenerateFor::from_syntax(node.clone());
@@ -960,11 +992,11 @@ impl Builder {
                 };
                 if body.kind() != GENERATE_BLOCK {
                     if let Some(item) = GenerateItem::cast(body) {
-                        self.declare_generate_item(scope, &item);
+                        self.declare_generate_item(scope, file, &item);
                     }
                     return;
                 }
-                let file = self.scope_file(scope);
+
                 let block = GenerateBlock::from_syntax(body.clone());
                 let name = block.name().map(str::to_owned);
                 let inner = self.new_scope(
@@ -975,7 +1007,11 @@ impl Builder {
                     file,
                 );
                 if let Some(name) = &name {
-                    self.declare(scope, name, SymbolKind::Scope, body.clone(), file);
+                    if let Some(symbol) =
+                        self.declare(scope, name, SymbolKind::Scope, body.clone(), file)
+                    {
+                        self.symbols[symbol].members = Some(inner);
+                    }
                 }
                 if let Some(spec) = generate.spec() {
                     if spec
@@ -995,51 +1031,94 @@ impl Builder {
                     }
                 }
                 for item in block.items().collect::<Vec<_>>() {
-                    self.declare_generate_item(inner, &item);
+                    self.declare_generate_item(inner, file, &item);
                 }
             }
-            GENERATE_IF => {
-                let generate = GenerateIf::from_syntax(node.clone());
-                for branch in [generate.then_item(), generate.else_item()]
-                    .into_iter()
-                    .flatten()
-                {
-                    self.declare_generate_item(scope, &branch);
-                }
-            }
-            GENERATE_CASE => {
-                let generate = GenerateCase::from_syntax(node.clone());
-                for arm in generate.arms().collect::<Vec<_>>() {
-                    for item in arm
-                        .child_nodes(GENERATE_ITEM)
-                        .filter_map(GenerateItem::cast)
-                    {
-                        self.declare_generate_item(scope, &item);
-                    }
-                }
+            GENERATE_IF | GENERATE_CASE => {
+                self.conditional_generate(scope, file, node, &mut BTreeMap::new());
             }
             _ => {}
         }
     }
 
-    fn declare_generate_item(&mut self, scope: ScopeId, item: &GenerateItem) {
+    // Directly nested conditionals (including else-if) form one set of
+    // alternatives. Crossing a begin/end boundary starts a fresh set (§27.5).
+    fn conditional_generate(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        labels: &mut BTreeMap<String, SymbolId>,
+    ) {
+        let branches: Vec<_> = if node.kind() == GENERATE_IF {
+            let generate = GenerateIf::from_syntax(node.clone());
+            [generate.then_item(), generate.else_item()]
+                .into_iter()
+                .flatten()
+                .collect()
+        } else {
+            GenerateCase::from_syntax(node.clone())
+                .arms()
+                .flat_map(|arm| {
+                    arm.child_nodes(GENERATE_ITEM)
+                        .filter_map(GenerateItem::cast)
+                })
+                .collect()
+        };
+        for item in branches {
+            match item.kind() {
+                GenerateKind::Block(block) => self.generate_block(scope, file, &block, labels),
+                GenerateKind::If(branch) => {
+                    self.conditional_generate(scope, file, branch.syntax(), labels)
+                }
+                GenerateKind::Case(branch) => {
+                    self.conditional_generate(scope, file, branch.syntax(), labels)
+                }
+                _ => self.declare_generate_item(scope, file, &item),
+            }
+        }
+    }
+
+    fn generate_block(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        block: &GenerateBlock,
+        labels: &mut BTreeMap<String, SymbolId>,
+    ) {
+        let node = block.syntax();
+        let name = block.name().map(str::to_owned);
+        let inner = self.new_scope(
+            ScopeKind::GenerateBlock,
+            name.clone(),
+            Some(scope),
+            Some(node.clone()),
+            file,
+        );
+        if let Some(name) = name {
+            if let Some(&symbol) = labels.get(&name) {
+                let symbol = &mut self.symbols[symbol];
+                if let Some(first) = symbol.members.take() {
+                    symbol.kind = SymbolKind::ConditionalScope(vec![first, inner]);
+                } else if let SymbolKind::ConditionalScope(alternatives) = &mut symbol.kind {
+                    alternatives.push(inner);
+                }
+            } else if let Some(symbol) =
+                self.declare(scope, &name, SymbolKind::Scope, node.clone(), file)
+            {
+                self.symbols[symbol].members = Some(inner);
+                labels.insert(name, symbol);
+            }
+        }
+        for item in block.items() {
+            self.declare_generate_item(inner, file, &item);
+        }
+    }
+
+    fn declare_generate_item(&mut self, scope: ScopeId, file: FileId, item: &GenerateItem) {
         match item.kind() {
             GenerateKind::Block(block) => {
-                let file = self.scope_file(scope);
-                let name = block.name().map(str::to_owned);
-                let inner = self.new_scope(
-                    ScopeKind::GenerateBlock,
-                    name.clone(),
-                    Some(scope),
-                    Some(block.syntax().clone()),
-                    file,
-                );
-                if let Some(name) = &name {
-                    self.declare(scope, name, SymbolKind::Scope, block.syntax().clone(), file);
-                }
-                for inner_item in block.items().collect::<Vec<_>>() {
-                    self.declare_generate_item(inner, &inner_item);
-                }
+                self.generate_block(scope, file, &block, &mut BTreeMap::new())
             }
             GenerateKind::If(_) | GenerateKind::Case(_) | GenerateKind::For(_) => {
                 if let Some(node) = item
@@ -1047,13 +1126,15 @@ impl Builder {
                     .children()
                     .find(|child| child.kind() != ATTRIBUTE)
                 {
-                    self.declare_generate(scope, &node);
+                    self.declare_generate(scope, file, &node);
                 }
             }
             GenerateKind::Item(inner) => match inner {
                 // An item the view does not type is read from its node.
-                Item::Error(_) => self.declare_item(scope, Item::from_node(item.syntax().clone())),
-                item => self.declare_item(scope, item),
+                Item::Error(_) => {
+                    self.declare_item(scope, file, Item::from_node(item.syntax().clone()))
+                }
+                item => self.declare_item(scope, file, item),
             },
             GenerateKind::CheckerItem(_) => {}
         }
@@ -1062,14 +1143,13 @@ impl Builder {
     /// Declares the blocks of the statements under `node`, each in a scope
     /// of its own: a named block is reached by hierarchical name, and what
     /// a block declares is not visible outside it.
-    fn walk_statements(&mut self, scope: ScopeId, node: &SyntaxNode) {
+    fn walk_statements(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
         for child in node.children() {
-            self.statement_node(scope, child);
+            self.statement_node(scope, file, child);
         }
     }
 
-    fn statement_node(&mut self, scope: ScopeId, node: SyntaxNode) {
-        let file = self.scope_file(scope);
+    fn statement_node(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode) {
         match node.kind() {
             SEQ_BLOCK | PAR_BLOCK => {
                 let label = node
@@ -1083,12 +1163,16 @@ impl Builder {
                     file,
                 );
                 if let Some(label) = &label {
-                    self.declare(scope, label, SymbolKind::Scope, node.clone(), file);
+                    if let Some(symbol) =
+                        self.declare(scope, label, SymbolKind::Scope, node.clone(), file)
+                    {
+                        self.symbols[symbol].members = Some(inner);
+                    }
                 }
                 for item in node.child_nodes(BLOCK_ITEM) {
-                    self.declare_item(inner, Item::from_node(item));
+                    self.declare_item(inner, file, Item::from_node(item));
                 }
-                self.walk_statements(inner, &node);
+                self.walk_statements(inner, file, &node);
             }
             FOR_STMT | FOREACH_STMT => {
                 let inner = self.new_scope(
@@ -1101,7 +1185,7 @@ impl Builder {
                 if node.kind() == FOR_STMT {
                     if let Some(spec) = node.child_node(FOR_SPEC) {
                         for var in spec.child_nodes(VAR_DECL) {
-                            self.declare_var(inner, &VarDecl::from_syntax(var));
+                            self.declare_var(inner, file, &VarDecl::from_syntax(var));
                         }
                     }
                 } else if let Some(foreach) = ast::ForeachStmt::cast(node.clone()) {
@@ -1109,7 +1193,7 @@ impl Builder {
                         self.declare(inner, name, SymbolKind::Var, node.clone(), file);
                     }
                 }
-                self.walk_statements(inner, &node);
+                self.walk_statements(inner, file, &node);
             }
             STMT => {
                 let mut elements = node
@@ -1126,10 +1210,10 @@ impl Builder {
                 if let Some((label, first)) = label {
                     self.declare(scope, &label, SymbolKind::Label, first, file);
                 }
-                self.walk_statements(scope, &node);
+                self.walk_statements(scope, file, &node);
             }
             FUNCTION_DECL | TASK_DECL | CLASS_DECL => {}
-            _ => self.walk_statements(scope, &node),
+            _ => self.walk_statements(scope, file, &node),
         }
     }
 
@@ -1150,14 +1234,6 @@ impl Builder {
             }
             if let Some(element) = owner {
                 self.elements[element].scopes.push(scope);
-            }
-            let (name, parent) = (&self.scopes[scope].name, self.scopes[scope].parent);
-            if let (Some(name), Some(parent)) = (name, parent) {
-                if let Some(&symbol) = self.scopes[parent].symbols.get(name) {
-                    if self.symbols[symbol].kind == SymbolKind::Scope {
-                        self.symbols[symbol].members = Some(scope);
-                    }
-                }
             }
         }
     }

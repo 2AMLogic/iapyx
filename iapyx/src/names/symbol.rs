@@ -62,7 +62,7 @@ impl ElementKind {
     }
 }
 
-/// A modport of an interface (IEEE 1800 clause 15): the names it lets a
+/// A modport of an interface (IEEE 1800 §25.5): the names it lets a
 /// module reach.
 #[derive(Clone, Debug)]
 pub struct Modport {
@@ -103,6 +103,8 @@ pub struct Element {
     pub scopes: Vec<ScopeId>,
     /// The modports, for an interface.
     pub modports: BTreeMap<String, Modport>,
+    /// Imported declarations this package makes visible through an export.
+    pub(crate) reexports: BTreeMap<String, SymbolId>,
     /// The exports, for a package.
     pub exports: Vec<Export>,
     /// The base class of a class with an `extends` clause.
@@ -162,6 +164,8 @@ impl ScopeKind {
 /// A `import pkg::* ;` of a scope.
 #[derive(Clone, Debug)]
 pub struct WildcardImport {
+    /// File containing the import, including one at compilation-unit scope.
+    pub file: FileId,
     /// The package; `None` until the name resolves, and when it does not.
     pub package: Option<ElementId>,
     /// The `pkg::*` item.
@@ -187,6 +191,8 @@ pub struct Scope {
     pub symbols: BTreeMap<String, SymbolId>,
     /// The wildcard imports of the scope, in order.
     pub wildcard_imports: Vec<WildcardImport>,
+    /// Actual imports by immediate source package, for export declarations.
+    pub(crate) imported: BTreeMap<ElementId, BTreeMap<String, SymbolId>>,
     /// The `export` declarations of a package.
     pub exports: Vec<SyntaxNode>,
 }
@@ -247,7 +253,7 @@ pub enum SymbolKind {
         target: Option<ElementId>,
         gate: bool,
     },
-    /// A port of an interface (IEEE 1800 §25.8): `bus.slave b`,
+    /// A port of an interface (IEEE 1800 §25.3): `bus.slave b`,
     /// `interface b`. `interface` is `None` until the type name resolves,
     /// and for the generic `interface` port, which has no type of its own
     /// (`generic`).
@@ -258,6 +264,8 @@ pub enum SymbolKind {
     },
     /// A named block or generate block.
     Scope,
+    /// Mutually exclusive generate blocks that declare the same label.
+    ConditionalScope(Vec<ScopeId>),
     Modport,
     Clocking,
     /// The label of a statement.
@@ -307,7 +315,7 @@ impl SymbolKind {
             Self::Instance { gate: true, .. } => "a gate instance",
             Self::Instance { .. } => "an instance",
             Self::InterfacePort { .. } => "an interface port",
-            Self::Scope => "a named block",
+            Self::Scope | Self::ConditionalScope(_) => "a named block",
             Self::Modport => "a modport",
             Self::Clocking => "a clocking block",
             Self::Label => "a statement label",

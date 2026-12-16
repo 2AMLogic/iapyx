@@ -305,7 +305,7 @@ fn a_name_two_wildcard_imports_export_is_ambiguous() {
 #[test]
 fn the_same_name_through_two_wildcard_imports_is_not_ambiguous() {
     let design = resolve(
-        "package p; int v; endpackage package q; import p::*; export p::*; endpackage module m; import p::*, q::*; initial $display(v); endmodule",
+        "package p; int v; endpackage package q; import p::*; int used = v; export p::*; endpackage module m; import p::*, q::*; initial $display(v); endmodule",
     );
     clean(&design);
 }
@@ -353,9 +353,13 @@ fn a_name_that_is_not_a_package_is_reported() {
 #[test]
 fn a_package_exports_what_it_declares_and_what_it_exports() {
     let design = resolve(
-        "package p; int v; endpackage package q; import p::*; export p::*; endpackage module m; import q::*; int x = v; endmodule",
+        "package p; int v; endpackage package q; import p::*; int used = v; export p::*; endpackage module m; import q::*; int x = v; endmodule",
     );
     clean(&design);
+    let design = resolve(
+        "package p; int v; endpackage package q; import p::*; export p::*; endpackage module m; import q::*; int x = v; endmodule",
+    );
+    one_error(&design, &["`v` is not declared"]);
     let design = resolve(
         "package p; int v; endpackage package q; import p::*; endpackage module m; import q::*; int x = v; endmodule",
     );
@@ -849,4 +853,198 @@ fn a_scope_of_each_kind_is_built() {
         design.element_by_id(element(&design, "top")).scopes.len(),
         7
     );
+}
+
+#[test]
+fn a_bad_modport_allows_resolution_to_continue() {
+    let design = resolve("interface bus; wire a; endinterface module top(bus.bad p); wire ok; initial $display(p.a, ok); endmodule");
+    one_error(&design, &["interface `bus` has no modport `bad`"]);
+    assert_eq!(reference(&design, "p.a").target, None);
+    assert!(matches!(target(&design, "ok"), Target::Symbol(_)));
+}
+
+#[test]
+fn select_expressions_resolve_in_the_referencing_scope() {
+    let design = resolve("module leaf; logic [7:0] a; int idx; endmodule module top; leaf u(); int idx; initial $display(u.a[idx], u.a[missing]); endmodule");
+    one_error(&design, &["`missing` is not declared"]);
+    assert_eq!(
+        target(&design, "idx"),
+        Target::Symbol(design.symbols_of(body(&design, "top"))["idx"])
+    );
+    assert_eq!(reference(&design, "missing").target, None);
+}
+
+#[test]
+fn a_module_definition_and_its_instance_may_share_a_name() {
+    let design = resolve("module leaf; wire sig; endmodule module top; leaf leaf(); initial $display(leaf.sig); endmodule");
+    clean(&design);
+    assert_eq!(
+        reference(&design, "leaf.sig").instance,
+        Some(top_and_child(&design).1)
+    );
+}
+
+#[test]
+fn a_definition_name_only_reaches_an_enclosing_or_top_instance() {
+    let design = resolve("module leaf; wire sig; initial $display(leaf.sig); endmodule module top; leaf u(); initial $display(u.sig, leaf.sig); endmodule");
+    one_error(&design, &["`leaf` is not declared", "leaf.sig"]);
+    assert_eq!(
+        reference(&design, "u.sig").instance,
+        Some(top_and_child(&design).1)
+    );
+    assert_eq!(
+        design
+            .references()
+            .iter()
+            .filter(|r| r.node.text() == "leaf.sig" && r.target.is_some())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn explicit_imports_retain_the_original_declaration() {
+    let design = resolve("package a; typedef struct packed { logic s; } word_t; endpackage package b; import a::word_t; export a::word_t; endpackage module top; import a::word_t; import b::word_t; word_t x; initial $display(x.s); endmodule");
+    clean(&design);
+    let original = design.symbols_of(body(&design, "a"))["word_t"];
+    assert_eq!(target(&design, "word_t"), Target::Symbol(original));
+    assert!(matches!(target(&design, "x.s"), Target::Member(_)));
+}
+
+#[test]
+fn distinct_explicit_imports_collide() {
+    let design = resolve("package a; parameter N=1; endpackage package b; parameter N=2; endpackage module top; import a::N; import b::N; endmodule");
+    one_error(&design, &["`N`", "different declarations"]);
+}
+
+#[test]
+fn an_explicit_import_is_private_until_exported() {
+    let design = resolve("package p; parameter V=1; endpackage package q; import p::V; endpackage module top; initial $display(q::V); endmodule");
+    one_error(&design, &["`V` is not exported by package `q`"]);
+}
+
+#[test]
+fn ansi_data_ports_inherit_the_direction_and_type() {
+    let design = resolve("package p; typedef struct packed {logic [3:0] s;} word_t; endpackage module top import p::*; (word_t a, b, output logic [3:0] c, d); initial $display(a.s, b.s); endmodule");
+    clean(&design);
+    for (name, direction) in [
+        ("a", iapyx::names::Direction::Inout),
+        ("b", iapyx::names::Direction::Inout),
+        ("c", iapyx::names::Direction::Output),
+        ("d", iapyx::names::Direction::Output),
+    ] {
+        assert_eq!(
+            declared(&design, element(&design, "top"), name),
+            SymbolKind::Port { direction }
+        );
+    }
+    assert_eq!(target(&design, "a.s"), target(&design, "b.s"));
+}
+
+#[test]
+fn continuation_ports_inherit_the_interface_and_modport() {
+    let design = resolve("interface bus; logic s, hidden; modport reader(input s); endinterface module leaf(bus.reader p, q); initial $display(q.s, q.hidden); endmodule");
+    one_error(&design, &["`hidden` is not declared in modport `reader`"]);
+    assert_eq!(
+        target(&design, "q.s"),
+        Target::Symbol(design.symbols_of(body(&design, "bus"))["s"])
+    );
+}
+
+#[test]
+fn conditional_alternatives_can_share_a_label() {
+    let design = resolve("module top #(parameter A=1); if(A) begin : impl wire s; wire x=s; end else begin : impl wire s; wire y=s; end endmodule");
+    clean(&design);
+    let targets: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|r| r.node.text() == "s")
+        .map(|r| r.target.unwrap())
+        .collect();
+    assert_eq!(targets.len(), 2);
+    assert_ne!(targets[0], targets[1]);
+
+    let design = resolve(
+        "module top; if(1) begin : impl wire s; end if(1) begin : impl wire t; end endmodule",
+    );
+    one_error(&design, &["`impl` is already declared"]);
+}
+
+#[test]
+fn descending_through_a_loop_generate_requires_its_index() {
+    let design = resolve("module leaf; wire s; endmodule module top; for (genvar i=0;i<2;i++) begin : blk leaf u(); end initial $display(blk.u.s, blk[0].u.s); endmodule");
+    one_error(&design, &["`blk`", "index", "blk.u.s"]);
+    assert!(matches!(target(&design, "blk[0].u.s"), Target::Symbol(_)));
+}
+
+#[test]
+fn unit_qualification_bypasses_a_shadowing_declaration() {
+    let design = resolve(
+        "parameter W=1; module top; parameter W=2; initial $display($unit::W, W); endmodule",
+    );
+    clean(&design);
+    assert_eq!(
+        target(&design, "$unit::W"),
+        Target::Symbol(design.symbols_of(design.unit())["W"])
+    );
+    assert_ne!(target(&design, "W"), target(&design, "$unit::W"));
+}
+
+#[test]
+fn unit_declarations_keep_their_source_file_and_range() {
+    let second = "\n\n\n\nint x;\nint x;\n";
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "module top; endmodule"),
+        SourceFile::systemverilog("b.sv", second),
+    ]);
+    one_error(&design, &["b.sv:6:5", "first declaration is at 5:5"]);
+    let (start, end) = design.diagnostics()[0].range.as_usize();
+    assert_eq!(&second[start..end], "x");
+    assert_eq!(design.symbol(design.symbols_of(design.unit())["x"]).file, 1);
+}
+
+#[test]
+fn a_unit_value_and_a_module_definition_can_share_a_name() {
+    let design = resolve("int leaf; module leaf; wire sig; endmodule module top; leaf u(); initial $display(u.sig, $unit::leaf); endmodule");
+    clean(&design);
+    assert_eq!(
+        target(&design, "u.sig"),
+        Target::Symbol(design.symbols_of(body(&design, "leaf"))["sig"])
+    );
+    assert_eq!(
+        target(&design, "$unit::leaf"),
+        Target::Symbol(design.symbols_of(design.unit())["leaf"])
+    );
+}
+
+#[test]
+fn a_named_export_imports_its_candidate_and_retains_its_origin() {
+    let design = resolve("package p; parameter V=1; endpackage package q; import p::*; export p::V; endpackage package r; export *::*; import q::V; endpackage module top; import r::V; initial $display(V, r::V); endmodule");
+    clean(&design);
+    let v = Target::Symbol(design.symbols_of(body(&design, "p"))["V"]);
+    assert_eq!(target(&design, "V"), v);
+    assert_eq!(target(&design, "r::V"), v);
+    let design = resolve("package p; parameter V=1; endpackage package q; export p::V; endpackage");
+    one_error(&design, &["cannot export `p::V`"]);
+}
+
+#[test]
+fn shared_labels_resolve_inside_each_conditional_branch() {
+    let design = resolve("module top #(parameter A=1); if (A) begin : impl wire s; wire x=impl.s; end else case(A) 1: begin : impl wire s; wire y=impl.s; end default: begin : impl wire s; wire z=impl.s; end endcase initial $display(impl.s); endmodule");
+    one_error(
+        &design,
+        &["active generate block `impl` requires elaboration"],
+    );
+    let mut symbols = std::collections::BTreeSet::new();
+    for reference in design
+        .references()
+        .iter()
+        .filter(|r| r.node.text() == "impl.s")
+    {
+        if let Some(Target::Symbol(id)) = reference.target {
+            assert_eq!(design.symbol(id).scope, reference.scope);
+            symbols.insert(id);
+        }
+    }
+    assert_eq!(symbols.len(), 3);
 }

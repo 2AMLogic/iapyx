@@ -17,7 +17,7 @@ use iapyx_syntax::SyntaxKind::*;
 use super::build::Builder;
 use super::path::{Link, Path, Segment};
 use super::symbol::{
-    Element as DesignElement, ElementKind, Export, Instance, Scope, ScopeKind, SymbolKind,
+    Element as DesignElement, ElementKind, Export, Instance, Scope, ScopeKind, Symbol, SymbolKind,
 };
 use super::{
     opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, SymbolId, Target,
@@ -113,6 +113,7 @@ enum Cursor {
 struct Tables<'a> {
     scopes: &'a [Scope],
     elements: &'a [DesignElement],
+    symbols: &'a [Symbol],
 }
 
 /// What an instance is declared as.
@@ -125,16 +126,16 @@ struct Declaration {
 
 /// Finds the simple name `name` as seen from `start`: each scope up to
 /// `$unit`, its declarations, then its wildcard imports (§23.8).
-fn lookup(t: &Tables, start: ScopeId, name: &str) -> Result<SymbolId, Miss> {
+fn lookup(t: &Tables, start: ScopeId, name: &str) -> Result<(ScopeId, SymbolId), Miss> {
     let mut scope = Some(start);
     while let Some(id) = scope {
         if let Some(&symbol) = t.scopes[id].symbols.get(name) {
-            return Ok(symbol);
+            return Ok((id, symbol));
         }
         let mut found: Vec<(ElementId, SymbolId)> = Vec::new();
         for import in &t.scopes[id].wildcard_imports {
             if let Some(package) = import.package {
-                if let Some(symbol) = exported(t, package, name, &mut BTreeSet::new()) {
+                if let Some(symbol) = exported(t, package, name) {
                     if !found.iter().any(|&(_, other)| other == symbol) {
                         found.push((package, symbol));
                     }
@@ -142,7 +143,7 @@ fn lookup(t: &Tables, start: ScopeId, name: &str) -> Result<SymbolId, Miss> {
             }
         }
         if found.len() == 1 {
-            return Ok(found[0].1);
+            return Ok((id, found[0].1));
         }
         if found.len() > 1 {
             return Err(Miss::Ambiguous(
@@ -154,39 +155,18 @@ fn lookup(t: &Tables, start: ScopeId, name: &str) -> Result<SymbolId, Miss> {
     Err(Miss::NotFound)
 }
 
-/// The symbol the package `package` exports under `name`: what it declares,
-/// what it explicitly imported, and what it exports (IEEE 1800 clause 26).
-/// A name it only wildcard-imported stays its own.
-fn exported(
-    t: &Tables,
-    package: ElementId,
-    name: &str,
-    seen: &mut BTreeSet<ElementId>,
-) -> Option<SymbolId> {
-    if !seen.insert(package) {
-        return None;
-    }
-    let element = &t.elements[package];
-    if let Some(&symbol) = t.scopes[element.scope].symbols.get(name) {
-        return Some(symbol);
-    }
-    for export in &element.exports {
-        match &export.item {
-            Some(item) if item == name => {
-                if let Some(&symbol) = t.scopes[t.elements[export.package].scope].symbols.get(name)
-                {
-                    return Some(symbol);
-                }
-            }
-            Some(_) => {}
-            None => {
-                if let Some(symbol) = exported(t, export.package, name, seen) {
-                    return Some(symbol);
-                }
-            }
-        }
-    }
-    None
+/// The original declaration published by a package (§26.6).
+fn exported(t: &Tables, package: ElementId, name: &str) -> Option<SymbolId> {
+    let package = &t.elements[package];
+    t.scopes[package.scope]
+        .symbols
+        .get(name)
+        .copied()
+        .filter(|&id| {
+            t.symbols[id].scope == package.scope
+                && !matches!(t.symbols[id].kind, SymbolKind::Imported { .. })
+        })
+        .or_else(|| package.reexports.get(name).copied())
 }
 
 fn join(names: &[&str]) -> String {
@@ -226,6 +206,7 @@ impl Builder {
         Tables {
             scopes: &self.scopes,
             elements: &self.elements,
+            symbols: &self.symbols,
         }
     }
 
@@ -238,18 +219,71 @@ impl Builder {
             self.unit,
             false,
         ));
-        self.resolve_imports();
-        self.resolve_exports();
-        self.resolve_types();
+        // Finish each package before its consumers. An actual use in its
+        // body can make a wildcard candidate eligible for re-export (§26.6).
+        let mut package_scopes = vec![Vec::new(); self.elements.len()];
+        let mut other = Vec::new();
+        for scope in 0..self.scopes.len() {
+            let package = std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+                .find_map(|id| {
+                    self.scopes[id]
+                        .element
+                        .filter(|&el| self.elements[el].kind == ElementKind::Package)
+                });
+            match package {
+                Some(package) => package_scopes[package].push(scope),
+                None => other.push(scope),
+            }
+        }
+        for (element, scopes) in package_scopes.into_iter().enumerate() {
+            if scopes.is_empty() {
+                continue;
+            }
+            for &scope in &scopes {
+                self.resolve_imports(scope);
+                self.resolve_types(scope);
+                self.resolve_base(scope);
+            }
+            for scope in scopes {
+                self.resolve_names(scope);
+            }
+            self.resolve_exports(element);
+        }
+        for &scope in &other {
+            self.resolve_imports(scope);
+            self.resolve_types(scope);
+        }
         self.resolve_targets();
         self.check_recursion();
         self.build_instances();
-        self.resolve_bases();
-        self.resolve_names();
+        for &scope in &other {
+            self.resolve_base(scope);
+        }
+        for scope in other {
+            self.resolve_names(scope);
+        }
     }
 
-    fn lookup(&self, scope: ScopeId, name: &str) -> Result<SymbolId, Miss> {
-        lookup(&self.tables(), scope, name)
+    fn lookup(&mut self, scope: ScopeId, name: &str) -> Result<SymbolId, Miss> {
+        let (source, symbol) = lookup(&self.tables(), scope, name)?;
+        if self.scopes[source].kind == ScopeKind::Package
+            && !self.scopes[source].symbols.contains_key(name)
+        {
+            let packages: Vec<_> = self.scopes[source]
+                .wildcard_imports
+                .iter()
+                .filter_map(|i| i.package)
+                .filter(|&p| exported(&self.tables(), p, name) == Some(symbol))
+                .collect();
+            for package in packages {
+                self.scopes[source]
+                    .imported
+                    .entry(package)
+                    .or_default()
+                    .insert(name.to_owned(), symbol);
+            }
+        }
+        Ok(symbol)
     }
 
     fn miss(&mut self, file: FileId, node: &SyntaxNode, name: &str, miss: Miss) {
@@ -276,48 +310,47 @@ impl Builder {
         }
     }
 
-    fn resolve_imports(&mut self) {
-        for scope in 0..self.scopes.len() {
-            let file = self.scopes[scope].file;
-            for index in 0..self.scopes[scope].wildcard_imports.len() {
-                if self.scopes[scope].wildcard_imports[index].package.is_some() {
-                    continue;
-                }
-                let node = self.scopes[scope].wildcard_imports[index].node.clone();
+    fn resolve_imports(&mut self, scope: ScopeId) {
+        for index in 0..self.scopes[scope].wildcard_imports.len() {
+            let import = &self.scopes[scope].wildcard_imports[index];
+            if import.package.is_none() {
+                let file = import.file;
+                let node = import.node.clone();
                 let (package, _, _) = import_parts(&node);
-                let package =
-                    package.and_then(|package| self.package(scope, file, &package, &node));
-                self.scopes[scope].wildcard_imports[index].package = package;
+                self.scopes[scope].wildcard_imports[index].package =
+                    package.and_then(|name| self.package(scope, file, &name, &node));
             }
-            let imports: Vec<SymbolId> = self.scopes[scope]
-                .symbols
-                .values()
-                .copied()
-                .filter(|&symbol| matches!(self.symbols[symbol].kind, SymbolKind::Imported { .. }))
-                .collect();
-            for symbol in imports {
-                let node = self.symbols[symbol].node.clone();
-                let name = self.symbols[symbol].name.clone();
-                let SymbolKind::Imported { package: resolved } = self.symbols[symbol].kind.clone()
-                else {
-                    continue;
-                };
-                let (package, _, _) = import_parts(&node);
-                let package = resolved.or_else(|| {
-                    package.and_then(|package| self.package(scope, file, &package, &node))
-                });
-                self.symbols[symbol].kind = SymbolKind::Imported { package };
-                if let Some(package) = package {
-                    if exported(&self.tables(), package, &name, &mut BTreeSet::new()).is_none() {
-                        self.error(
-                            file,
-                            node.text_range(),
-                            format!(
-                                "`{name}` is not exported by package `{}`",
-                                self.elements[package].name
-                            ),
-                        );
-                    }
+        }
+        for (placeholder, node, file) in std::mem::take(&mut self.explicit_imports[scope]) {
+            let (Some(package_name), Some(name), _) = import_parts(&node) else {
+                continue;
+            };
+            let Some(package) = self.package(scope, file, &package_name, &node) else {
+                continue;
+            };
+            let Some(original) = exported(&self.tables(), package, &name) else {
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!("`{name}` is not exported by package `{package_name}`"),
+                );
+                continue;
+            };
+            let first = self.scopes[scope].symbols[&name];
+            if first != placeholder && first != original {
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!("explicit imports of `{name}` refer to different declarations"),
+                );
+            } else {
+                self.scopes[scope].symbols.insert(name.clone(), original);
+                if self.scopes[scope].kind == ScopeKind::Package {
+                    self.scopes[scope]
+                        .imported
+                        .entry(package)
+                        .or_default()
+                        .insert(name, original);
                 }
             }
         }
@@ -332,6 +365,11 @@ impl Builder {
         name: &str,
         node: &SyntaxNode,
     ) -> Option<ElementId> {
+        if let Some(package) =
+            element_named(self, name).filter(|&id| self.elements[id].kind == ElementKind::Package)
+        {
+            return Some(package);
+        }
         match self.lookup(scope, name) {
             Ok(symbol) => match self.symbols[symbol].kind {
                 SymbolKind::Element(element)
@@ -365,44 +403,66 @@ impl Builder {
         }
     }
 
-    fn resolve_exports(&mut self) {
-        for scope in 0..self.scopes.len() {
-            let Some(element) = self.scopes[scope].element else {
-                continue;
-            };
-            if self.elements[element].kind != ElementKind::Package {
-                continue;
+    fn resolve_exports(&mut self, element: ElementId) {
+        let scope = self.elements[element].scope;
+        let file = self.elements[element].file;
+        let mut reexports = BTreeMap::new();
+        let mut wildcard = Vec::new();
+        for declaration in self.scopes[scope].exports.clone() {
+            if declaration.child_node(IMPORT_ITEM).is_none() {
+                wildcard.push(None); // export *::*;
             }
-            let file = self.scopes[scope].file;
-            let exports = self.scopes[scope].exports.clone();
-            for declaration in exports {
-                for item in declaration.child_nodes(IMPORT_ITEM) {
-                    let (package, rest, wildcard) = import_parts(&item);
-                    let package =
-                        package.and_then(|package| self.package(scope, file, &package, &item));
-                    if let Some(package) = package {
-                        let item_name = if wildcard { None } else { rest };
-                        self.elements[element].exports.push(Export::new(
-                            package,
-                            item_name,
-                            item.clone(),
-                        ));
+            for item in declaration.child_nodes(IMPORT_ITEM) {
+                let (Some(name), member, _) = import_parts(&item) else {
+                    continue;
+                };
+                let Some(package) = self.package(scope, file, &name, &item) else {
+                    continue;
+                };
+                self.elements[element].exports.push(Export::new(
+                    package,
+                    member.clone(),
+                    item.clone(),
+                ));
+                if let Some(member) = member {
+                    // A named export is itself a use of a wildcard candidate.
+                    let binding = self.lookup(scope, &member).ok();
+                    let actual = self.scopes[scope]
+                        .imported
+                        .get(&package)
+                        .and_then(|imports| imports.get(&member))
+                        .copied();
+                    match actual {
+                        Some(id) if binding == Some(id) => {
+                            reexports.insert(member, id);
+                        }
+                        _ => self.error(
+                            file,
+                            item.text_range(),
+                            format!("cannot export `{name}::{member}`: it is not imported from that package"),
+                        ),
                     }
+                } else {
+                    wildcard.push(Some(package));
                 }
             }
         }
+        for (package, imports) in &self.scopes[scope].imported {
+            if wildcard.contains(&None) || wildcard.contains(&Some(*package)) {
+                reexports.extend(imports.clone());
+            }
+        }
+        self.elements[element].reexports = reexports;
     }
 
     /// Decides what a declaration with a named type declares: an instance
     /// when the type is an interface, a value with members when the type is
     /// a typedef or a class.
-    fn resolve_types(&mut self) {
-        let types = std::mem::take(&mut self.types);
-        for pending in types {
+    fn resolve_types(&mut self, scope: ScopeId) {
+        for pending in std::mem::take(&mut self.types[scope]) {
             let Some(&first) = pending.symbols.first() else {
                 continue;
             };
-            let scope = self.symbols[first].scope;
             let file = self.symbols[first].file;
             let Some(name) = path::identifier(&pending.node) else {
                 continue;
@@ -411,7 +471,39 @@ impl Builder {
                 matches!(self.symbols[symbol].kind, SymbolKind::InterfacePort { .. })
             });
             let mut target = None;
-            match self.lookup(scope, &name) {
+            let parsed = path::parse(&pending.node);
+            let binding = if parsed.segments.len() > 1 {
+                let (target, _) = self.resolve_path(scope, file, &pending.node, &parsed, false);
+                match target {
+                    Some(Target::Symbol(id)) => Ok(id),
+                    Some(Target::Scope(id)) if self.scopes[id].kind == ScopeKind::Class => {
+                        let class = &self.scopes[id];
+                        class
+                            .parent
+                            .and_then(|parent| {
+                                self.scopes[parent]
+                                    .symbols
+                                    .get(class.name.as_ref()?)
+                                    .copied()
+                            })
+                            .ok_or(Miss::NotFound)
+                    }
+                    _ => {
+                        self.typed.push(pending.node.clone());
+                        self.references.push(Reference {
+                            node: pending.node,
+                            scope,
+                            file,
+                            target: None,
+                            instance: None,
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                self.lookup(scope, &name)
+            };
+            match binding {
                 Ok(symbol) => {
                     target = Some(symbol);
                     match self.symbols[symbol].kind {
@@ -425,6 +517,13 @@ impl Builder {
                                         self.symbols[declared].kind = SymbolKind::Instance {
                                             target: Some(element),
                                             gate: false,
+                                        };
+                                    }
+                                    SymbolKind::Port { .. } if pending.interface_candidate => {
+                                        self.symbols[declared].kind = SymbolKind::InterfacePort {
+                                            interface: Some(element),
+                                            modport: None,
+                                            generic: false,
                                         };
                                     }
                                     SymbolKind::InterfacePort { modport, .. } => {
@@ -493,7 +592,7 @@ impl Builder {
                     }
                 }
                 Err(miss) => {
-                    if is_port && miss == Miss::NotFound {
+                    if (is_port || pending.interface_candidate) && miss == Miss::NotFound {
                         self.error(
                             file,
                             pending.node.text_range(),
@@ -526,47 +625,36 @@ impl Builder {
                 continue;
             };
             let node = pending.node.clone();
-            match self.lookup(pending.scope, &name) {
-                Ok(symbol) => match &self.symbols[symbol].kind {
-                    SymbolKind::Element(element)
-                        if self.elements[*element].kind.is_instantiated() =>
-                    {
-                        self.symbols[pending.symbol].kind = SymbolKind::Instance {
-                            target: Some(*element),
-                            gate: false,
-                        };
-                        self.references.push(Reference {
-                            node: pending.node,
-                            scope: pending.scope,
-                            file,
-                            target: Some(Target::Symbol(symbol)),
-                            instance: None,
-                        });
-                    }
-                    SymbolKind::Element(element) => {
-                        let what = self.elements[*element].kind.with_article();
-                        self.error(
-                            file,
-                            pending.node.text_range(),
-                            format!("`{name}` is {what} and cannot be instantiated"),
-                        );
-                    }
-                    other => {
-                        self.error(
-                            file,
-                            pending.node.text_range(),
-                            format!("`{name}` is {} and cannot be instantiated", other.as_str()),
-                        );
-                    }
-                },
-                Err(Miss::NotFound) => {
+            if let Some(&symbol) = self.definitions.get(&name) {
+                let SymbolKind::Element(element) = self.symbols[symbol].kind else {
+                    unreachable!("a definition is a design element")
+                };
+                if self.elements[element].kind.is_instantiated() {
+                    self.symbols[pending.symbol].kind = SymbolKind::Instance {
+                        target: Some(element),
+                        gate: false,
+                    };
+                    self.references.push(Reference {
+                        node: pending.node,
+                        scope: pending.scope,
+                        file,
+                        target: Some(Target::Symbol(symbol)),
+                        instance: None,
+                    });
+                } else {
+                    let what = self.elements[element].kind.with_article();
                     self.error(
                         file,
-                        pending.node.text_range(),
-                        format!("unknown module type `{name}`"),
+                        node.text_range(),
+                        format!("`{name}` is {what} and cannot be instantiated"),
                     );
                 }
-                Err(miss) => self.miss(file, &pending.node, &name, miss),
+            } else {
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!("unknown module type `{name}`"),
+                );
             }
             self.typed.push(node);
         }
@@ -722,92 +810,89 @@ impl Builder {
     }
 
     /// The base class of each class with an `extends` clause.
-    fn resolve_bases(&mut self) {
-        for element in 0..self.elements.len() {
-            if self.elements[element].kind != ElementKind::Class {
-                continue;
-            }
-            let node = self.elements[element].node.clone();
-            let Some(base) = ClassDecl::from_syntax(node).extends().next() else {
-                continue;
-            };
-            let Some(path) = base.path() else {
-                continue;
-            };
-            let scope = self.scopes[self.elements[element].scope]
-                .parent
-                .unwrap_or(self.unit);
-            let file = self.elements[element].file;
-            let Some(name) = path
-                .syntax()
-                .child_node(PATH_NAME)
-                .and_then(|name| path::identifier(&name))
-            else {
-                continue;
-            };
-            match self.lookup(scope, &name) {
-                Ok(symbol) => match self.symbols[symbol].kind {
-                    SymbolKind::Element(base) if self.elements[base].kind == ElementKind::Class => {
-                        self.elements[element].base = Some(base);
-                    }
-                    _ => {
-                        self.error(
-                            file,
-                            path.syntax().text_range(),
-                            format!("`{name}` is not a class and cannot be extended"),
-                        );
-                    }
-                },
-                Err(miss) => self.miss(file, path.syntax(), &name, miss),
-            }
+    fn resolve_base(&mut self, scope: ScopeId) {
+        let Some(element) = self.scopes[scope].element else {
+            return;
+        };
+        if self.elements[element].kind != ElementKind::Class {
+            return;
+        }
+        let node = self.elements[element].node.clone();
+        let Some(base) = ClassDecl::from_syntax(node).extends().next() else {
+            return;
+        };
+        let Some(path) = base.path() else {
+            return;
+        };
+        let scope = self.scopes[self.elements[element].scope]
+            .parent
+            .unwrap_or(self.unit);
+        let file = self.elements[element].file;
+        let Some(name) = path
+            .syntax()
+            .child_node(PATH_NAME)
+            .and_then(|name| path::identifier(&name))
+        else {
+            return;
+        };
+        match self.lookup(scope, &name) {
+            Ok(symbol) => match self.symbols[symbol].kind {
+                SymbolKind::Element(base) if self.elements[base].kind == ElementKind::Class => {
+                    self.elements[element].base = Some(base);
+                }
+                _ => {
+                    self.error(
+                        file,
+                        path.syntax().text_range(),
+                        format!("`{name}` is not a class and cannot be extended"),
+                    );
+                }
+            },
+            Err(miss) => self.miss(file, path.syntax(), &name, miss),
         }
     }
 
-    fn resolve_names(&mut self) {
-        for scope in 0..self.scopes.len() {
-            let file = self.scopes[scope].file;
-            if self.scopes[scope].kind == ScopeKind::Unit {
-                for file in 0..self.files.len() {
-                    let root = self.files[file].parse.syntax();
-                    for item in root.children().collect::<Vec<_>>() {
-                        match item.kind() {
-                            CONFIG_DECL => self.error(
-                                file,
-                                item.text_range(),
-                                "a configuration is not resolved by name resolution yet".to_owned(),
-                            ),
-                            MODULE_ITEM => self.walk(self.unit, file, &item),
-                            _ => {}
-                        }
+    fn resolve_names(&mut self, scope: ScopeId) {
+        let file = self.scopes[scope].file;
+        if self.scopes[scope].kind == ScopeKind::Unit {
+            for file in 0..self.files.len() {
+                let root = self.files[file].parse.syntax();
+                for item in root.children().collect::<Vec<_>>() {
+                    match item.kind() {
+                        CONFIG_DECL => self.error(
+                            file,
+                            item.text_range(),
+                            "a configuration is not resolved by name resolution yet".to_owned(),
+                        ),
+                        MODULE_ITEM => self.walk(self.unit, file, &item),
+                        _ => {}
                     }
                 }
-                continue;
             }
-            if matches!(self.scopes[scope].kind, ScopeKind::Struct | ScopeKind::Enum) {
-                continue;
-            }
-            if let Some(element) = self.scopes[scope].element {
-                let kind = self.elements[element].kind;
-                if kind == ElementKind::Checker {
-                    self.error(
-                        file,
-                        self.elements[element].node.text_range(),
-                        "a checker is not resolved by name resolution yet".to_owned(),
-                    );
-                    continue;
-                }
-                if !kind.is_instantiated()
-                    && kind != ElementKind::Package
-                    && kind != ElementKind::Class
-                {
-                    continue;
-                }
-            }
-            let Some(node) = self.scopes[scope].node.clone() else {
-                continue;
-            };
-            self.walk(scope, file, &node);
+            return;
         }
+        if matches!(self.scopes[scope].kind, ScopeKind::Struct | ScopeKind::Enum) {
+            return;
+        }
+        if let Some(element) = self.scopes[scope].element {
+            let kind = self.elements[element].kind;
+            if kind == ElementKind::Checker {
+                self.error(
+                    file,
+                    self.elements[element].node.text_range(),
+                    "a checker is not resolved by name resolution yet".to_owned(),
+                );
+                return;
+            }
+            if !kind.is_instantiated() && kind != ElementKind::Package && kind != ElementKind::Class
+            {
+                return;
+            }
+        }
+        let Some(node) = self.scopes[scope].node.clone() else {
+            return;
+        };
+        self.walk(scope, file, &node);
     }
 
     /// Resolves every name under `node` as written in `scope`, and does not
@@ -857,6 +942,9 @@ impl Builder {
     }
 
     fn reference(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode, is_call: bool) {
+        for select in node.child_nodes(SELECT) {
+            self.walk(scope, file, &select);
+        }
         if self.typed.contains(&node) || node.children().any(|child| self.typed.contains(&child)) {
             return;
         }
@@ -907,6 +995,9 @@ impl Builder {
             Some("super") if parsed.links[0] == Link::Member => {
                 self.class_context(scope, file, first, &text, true)
             }
+            _ if first.system && first.text == "$unit" && parsed.links[0] == Link::Scope => {
+                Some(Cursor::Scope(self.unit, None))
+            }
             _ if first.system && first.text == "$root" => Some(Cursor::Instance(ROOT)),
             _ if first.system => {
                 self.error(
@@ -929,6 +1020,19 @@ impl Builder {
             };
             let segment = &parsed.segments[index];
             let previous = &parsed.segments[index - 1];
+            if previous.selects.is_empty()
+                && matches!(&current, Cursor::Scope(scope, _) if self.scopes[*scope].kind == ScopeKind::GenerateLoop)
+            {
+                self.error(
+                    file,
+                    previous.node.text_range(),
+                    format!(
+                        "loop generate block `{}` requires an index ({text})",
+                        previous.text
+                    ),
+                );
+                return (None, last_instance);
+            }
             if !previous.selects.is_empty() {
                 if let Some(problem) = self.indexed(&current, previous, &text) {
                     self.error(file, previous.selects[0].text_range(), problem);
@@ -970,29 +1074,13 @@ impl Builder {
             .position(|instance| instance.element == Some(element))
     }
 
-    /// Whether a scope lies in a loop generate, so that a hierarchical name
-    /// indexes what it declares.
-    fn in_loop(&self, scope: ScopeId) -> bool {
-        let mut scope = Some(scope);
-        while let Some(id) = scope {
-            if self.scopes[id].kind == ScopeKind::GenerateLoop {
-                return true;
-            }
-            if self.scopes[id].element.is_some() {
-                return false;
-            }
-            scope = self.scopes[id].parent;
-        }
-        false
-    }
-
     /// The message for indexing what cannot be indexed; `None` when the
     /// index is a select of a value or of an array.
     fn indexed(&self, cursor: &Cursor, previous: &Segment, text: &str) -> Option<String> {
         match cursor {
             Cursor::Instance(id) => {
                 let instance = &self.instances[*id];
-                if instance.array || self.in_loop(instance.scope) {
+                if instance.array {
                     None
                 } else {
                     Some(format!(
@@ -1035,7 +1123,7 @@ impl Builder {
     }
 
     /// The first name of `a.b`, searched where the name is written and
-    /// then upward through the enclosing instances (§25.3).
+    /// then upward through the enclosing instances (§23.8).
     fn head(
         &mut self,
         scope: ScopeId,
@@ -1044,7 +1132,20 @@ impl Builder {
         first: &Segment,
     ) -> Option<Cursor> {
         match self.lookup(scope, &first.text) {
-            Ok(symbol) => self.cursor_of(symbol, self.site(scope)),
+            Ok(symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Element(id) if self.elements[id].kind.is_instantiated()) => {
+                self.upward(scope, file, text, first)
+            }
+            Ok(symbol) => {
+                if let SymbolKind::ConditionalScope(branches) = &self.symbols[symbol].kind {
+                    if let Some(branch) =
+                        std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+                            .find(|id| branches.contains(id))
+                    {
+                        return Some(Cursor::Scope(branch, self.site(scope)));
+                    }
+                }
+                self.cursor_of(symbol, self.site(scope))
+            }
             Err(Miss::NotFound) => self.upward(scope, file, text, first),
             Err(miss) => {
                 self.miss(file, &first.node, &first.text, miss);
@@ -1055,7 +1156,7 @@ impl Builder {
 
     /// Upward name referencing: the scopes that enclose the instance of the
     /// element the name is written in, instance by instance, then the
-    /// top-level instances under `$root` (IEEE 1800 §25.3).
+    /// top-level instances under `$root` (IEEE 1800 §23.8).
     fn upward(
         &mut self,
         scope: ScopeId,
@@ -1065,30 +1166,30 @@ impl Builder {
     ) -> Option<Cursor> {
         let name = first.text.as_str();
         if let Some(site) = self.site(scope) {
-            let mut lexical = Some(self.instances[site].scope);
-            while let Some(id) = lexical {
-                if let Some(&symbol) = self.scopes[id].symbols.get(name) {
-                    return self.cursor_of(symbol, self.instances[site].parent);
+            let mut current = site;
+            while current != ROOT {
+                let instance = &self.instances[current];
+                if instance.name == name
+                    || instance
+                        .element
+                        .is_some_and(|id| self.elements[id].name == name)
+                {
+                    return Some(Cursor::Instance(current));
                 }
-                if self.scopes[id].element.is_some() {
-                    break;
+                let mut lexical = Some(instance.scope);
+                while let Some(id) = lexical {
+                    if let Some(&symbol) = self.scopes[id].symbols.get(name) {
+                        return self.cursor_of(symbol, instance.parent);
+                    }
+                    if self.scopes[id].element.is_some() {
+                        break;
+                    }
+                    lexical = self.scopes[id].parent;
                 }
-                lexical = self.scopes[id].parent;
-            }
-            let mut ancestor = self.instances[site].parent;
-            while let Some(id) = ancestor {
-                let Some(element) = self.instances[id].element else {
-                    break;
-                };
-                let body = self.elements[element].scope;
-                if let Some(&symbol) = self.scopes[body].symbols.get(name) {
-                    return self.cursor_of(symbol, Some(id));
-                }
-                ancestor = self.instances[id].parent;
+                current = instance.parent.unwrap_or(ROOT);
             }
         }
-        let tops = self.top_instances();
-        if let Some(&top) = tops.get(name) {
+        if let Some(top) = self.children_of_root(name) {
             return Some(Cursor::Instance(top));
         }
         self.error(
@@ -1108,16 +1209,6 @@ impl Builder {
             .enumerate()
             .find(|(_, instance)| instance.parent == Some(ROOT) && instance.name == name)
             .map(|(id, _)| id)
-    }
-
-    /// The top-level instances by name.
-    fn top_instances(&self) -> BTreeMap<&str, InstanceId> {
-        self.instances
-            .iter()
-            .enumerate()
-            .filter(|(_, instance)| instance.parent == Some(ROOT))
-            .map(|(id, instance)| (instance.name.as_str(), id))
-            .collect()
     }
 
     /// What the name after `::` is read in.
@@ -1183,19 +1274,26 @@ impl Builder {
         text: &str,
     ) -> Option<Cursor> {
         match cursor {
-            Cursor::Package(package) => {
-                match exported(&self.tables(), package, &segment.text, &mut BTreeSet::new()) {
-                    Some(symbol) => self.cursor_of(symbol, None),
-                    None => {
-                        let name = self.elements[package].name.clone();
-                        self.error(
-                            file,
-                            segment.node.text_range(),
-                            format!(
-                                "`{}` is not exported by package `{name}` ({text})",
-                                segment.text
-                            ),
-                        );
+            Cursor::Package(package) => match exported(&self.tables(), package, &segment.text) {
+                Some(symbol) => self.cursor_of(symbol, None),
+                None => {
+                    let name = self.elements[package].name.clone();
+                    self.error(
+                        file,
+                        segment.node.text_range(),
+                        format!(
+                            "`{}` is not exported by package `{name}` ({text})",
+                            segment.text
+                        ),
+                    );
+                    None
+                }
+            },
+            Cursor::Scope(scope, _) if scope == self.unit => {
+                match self.lookup(scope, &segment.text) {
+                    Ok(symbol) => self.cursor_of(symbol, None),
+                    Err(miss) => {
+                        self.miss(file, &segment.node, &segment.text, miss);
                         None
                     }
                 }
@@ -1386,7 +1484,8 @@ impl Builder {
                     return None;
                 };
                 if let Some(modport) = &modport {
-                    let declaration = &self.elements[interface].modports[modport];
+                    // An unknown modport was diagnosed at its declaration.
+                    let declaration = self.elements[interface].modports.get(modport)?;
                     let name = segment.text.as_str();
                     let reachable = match self.symbols[symbol].kind {
                         SymbolKind::Net | SymbolKind::Var | SymbolKind::Port { .. } => {
@@ -1419,6 +1518,13 @@ impl Builder {
                     segment.node.text_range(),
                     format!("`{name}` is a package; its names are read with `::` ({text})"),
                 );
+                None
+            }
+            Cursor::Symbol(symbol)
+                if matches!(self.symbols[symbol].kind, SymbolKind::ConditionalScope(_)) =>
+            {
+                let label = &self.symbols[symbol].name;
+                self.error(file, segment.node.text_range(), format!("selecting the active generate block `{label}` requires elaboration ({text})"));
                 None
             }
             Cursor::Symbol(symbol) | Cursor::Member(symbol) => {
@@ -1477,11 +1583,6 @@ impl Builder {
                         child.parent == Some(instance) && child.symbol == Some(symbol)
                     })
                 })
-                .or_else(|| {
-                    self.instances
-                        .iter()
-                        .position(|child| child.symbol == Some(symbol))
-                })
                 .map(Cursor::Instance),
             SymbolKind::InterfacePort {
                 interface, modport, ..
@@ -1495,13 +1596,7 @@ impl Builder {
                 .map(|scope| Cursor::Scope(scope, instance)),
             SymbolKind::Element(element) => {
                 if self.elements[*element].kind.is_instantiated() {
-                    if let Some(site) = self
-                        .instances
-                        .iter()
-                        .position(|child| child.element == Some(*element))
-                    {
-                        return Some(Cursor::Instance(site));
-                    }
+                    return None;
                 }
                 Some(Cursor::Scope(self.elements[*element].scope, None))
             }
@@ -1577,6 +1672,7 @@ impl Design {
         Tables {
             scopes: &self.scopes,
             elements: &self.elements,
+            symbols: &self.symbols,
         }
     }
 }
@@ -1586,7 +1682,7 @@ pub(crate) fn lookup_lexical(
     scope: ScopeId,
     name: &str,
 ) -> Result<SymbolId, Miss> {
-    lookup(&design.tables(), scope, name)
+    lookup(&design.tables(), scope, name).map(|(_, symbol)| symbol)
 }
 
 /// The design element named `name` at the compilation unit.
@@ -1612,7 +1708,7 @@ pub(crate) fn wildcard_sources(design: &Design, scope: ScopeId, name: &str) -> V
         }
         for import in &design.scopes[id].wildcard_imports {
             if let Some(package) = import.package {
-                if exported(&design.tables(), package, name, &mut BTreeSet::new()).is_some() {
+                if exported(&design.tables(), package, name).is_some() {
                     sources.push(package);
                 }
             }

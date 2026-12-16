@@ -11,7 +11,7 @@
 //! scope up to `$unit`; a scope also holds its package imports (IEEE 1800
 //! clause 26), an explicit import before a wildcard import, and both before
 //! the search moves outward (§23.8). A hierarchical name is resolved in two
-//! halves (§25.3, §25.4): its first name is searched in the scopes that
+//! halves (§23.6–§23.8): its first name is searched in the scopes that
 //! enclose the reference, instance by instance up to `$root`; each name
 //! after it is searched in the scope the name before it denotes, a module
 //! instance, an interface, a generate block or a named block.
@@ -55,7 +55,7 @@ pub type ElementId = usize;
 pub type InstanceId = usize;
 
 /// The instance everything is instantiated under, the `$root` of IEEE 1800
-/// §25.3.
+/// §23.6.
 pub const ROOT: InstanceId = 0;
 
 /// A file to resolve, with the name its diagnostics carry.
