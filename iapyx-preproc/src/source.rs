@@ -219,7 +219,7 @@ impl Sources {
             path: file.path.clone(),
             line,
             column,
-            span,
+            span: Some(span),
         }
     }
 
@@ -253,22 +253,43 @@ impl<'a> Iterator for Chain<'a> {
     }
 }
 
-/// A place in a source file, as a diagnostic names it.
+/// A place in a source file, as a diagnostic names it: the file alone when
+/// it could not be read, as it then has no text to point at.
 #[derive(Clone, Debug)]
 pub struct Position {
     /// The file name as it is reported: the path it was loaded from, unless
     /// a `line directive renamed it.
     pub name: String,
-    /// The path the text was loaded from.
+    /// The path the text was loaded from, or that could not be read.
     pub path: PathBuf,
+    /// The line and column of the span's first byte; both zero for a file
+    /// that could not be read.
     pub line: u32,
     pub column: u32,
-    pub span: Span,
+    /// The text the line and column point at: `None` for a file that could
+    /// not be read.
+    pub span: Option<Span>,
+}
+
+impl Position {
+    /// The position of a file that could not be read: the file alone.
+    pub(crate) fn unreadable(path: &Path) -> Self {
+        Position {
+            name: path.to_string_lossy().into_owned(),
+            path: path.to_path_buf(),
+            line: 0,
+            column: 0,
+            span: None,
+        }
+    }
 }
 
 impl fmt::Display for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}:{}", self.name, self.line, self.column)
+        match self.span {
+            Some(_) => write!(f, "{}:{}:{}", self.name, self.line, self.column),
+            None => f.write_str(&self.name),
+        }
     }
 }
 
