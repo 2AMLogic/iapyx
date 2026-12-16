@@ -114,9 +114,10 @@ pub enum Target {
 /// written in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Site {
-    /// The instance the upward search started from: an instance of the
-    /// element the name is written in, or `$root` for a non-instance context
-    /// such as a package.
+    /// The instance the name is read in: the instance an upward search
+    /// started from, or the instance a generic interface port is connected
+    /// in. An instance of the element the name is written in, or `$root` for
+    /// a non-instance context such as a package.
     pub instance: InstanceId,
     /// What the name resolved to in that instance; `None` when it did not
     /// resolve there, in which case a diagnostic names the instance.
@@ -135,15 +136,17 @@ pub struct Reference {
     /// The file the name is in.
     pub file: FileId,
     /// What it resolved to; `None` when it did not resolve, in which case a
-    /// diagnostic says why when the reference is active. For an upward search
-    /// this is the first site’s target, or `None` when there are no sites.
+    /// diagnostic says why when the reference is active. For a name read in
+    /// each instance this is the first site’s target, or `None` when there
+    /// are no sites.
     pub target: Option<Target>,
     /// The instance a hierarchical name descended through, when it did.
     pub instance: Option<InstanceId>,
-    /// An upward search of the first name, through every instance of the
-    /// element where the reference exists (IEEE 1800 §23.8): what the name
-    /// resolved to in each, in the order of the instance tree. `target` and
-    /// `instance` are those of the first. Empty for every other name.
+    /// A name read in each instance of the element where the reference
+    /// exists: the first name of an upward search (IEEE 1800 §23.8), or a
+    /// generic interface port (§25.3.3). What the name resolved to in each,
+    /// in the order of the instance tree. `target` and `instance` are those
+    /// of the first. Empty for every other name.
     pub sites: Vec<Site>,
 }
 

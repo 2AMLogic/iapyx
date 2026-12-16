@@ -1321,12 +1321,365 @@ fn an_interface_instantiated_in_a_generate_block_is_reached_through_the_block() 
     assert!(matches!(target(&design, "blk[1].ib.s"), Target::Symbol(_)));
 }
 
+/// The symbol `member` of the interface named `interface`.
+fn interface_member(design: &Design, interface: &str, member: &str) -> Target {
+    Target::Symbol(
+        *design
+            .symbols_of(body(design, interface))
+            .get(member)
+            .unwrap(),
+    )
+}
+
+/// The sites of the name `text`, as the instance each is read in and what
+/// the name resolved to there.
+fn resolved_in(design: &Design, text: &str) -> Vec<(String, Option<Target>)> {
+    reference(design, text)
+        .sites
+        .iter()
+        .map(|site| (design.instance_path(site.instance).join("."), site.target))
+        .collect()
+}
+
 #[test]
-fn a_generic_interface_port_is_known_through_its_connection_only() {
+fn a_generic_interface_port_has_the_interface_its_connection_names_in_each_instance() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic x; endinterface ",
+        "module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module top; bus_a a(); bus_b b(); leaf u(.ib(a)); leaf v(.ib(b)); endmodule",
+    ));
+    clean(&design);
+    let reference = reference(&design, "ib.x");
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [
+            (
+                "top.u".to_owned(),
+                Some(interface_member(&design, "bus_a", "x"))
+            ),
+            (
+                "top.v".to_owned(),
+                Some(interface_member(&design, "bus_b", "x"))
+            ),
+        ]
+    );
+    assert_eq!(
+        (reference.target, reference.instance),
+        (Some(interface_member(&design, "bus_a", "x")), None)
+    );
+}
+
+#[test]
+fn a_member_a_connected_interface_lacks_is_reported_in_that_instance() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic x; logic y; endinterface ",
+        "module leaf(interface ib); assign ib.x = 1; assign ib.y = 1; endmodule ",
+        "module top; bus_a a(); bus_b b(); leaf u(.ib(a)); leaf v(.ib(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:1:142: error: `y` is not declared in interface `bus_a` (ib.y in the instance `top.u`)"],
+    );
+    assert_eq!(
+        resolved_in(&design, "ib.y"),
+        [
+            ("top.u".to_owned(), None),
+            (
+                "top.v".to_owned(),
+                Some(interface_member(&design, "bus_b", "y"))
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_expression_that_is_not_an_interface_cannot_be_connected_to_an_interface_port() {
+    let design = resolve(
+        "module leaf(interface ib); endmodule\nmodule top; wire w; leaf u(.ib(w)); endmodule",
+    );
+    one_error(
+        &design,
+        &["t.sv:2:32: error: `w` is a net; the port `ib` of `leaf` is an interface port (w)"],
+    );
+    let design = resolve("interface bus_a; logic x; endinterface module leaf(bus_a p); endmodule module top; wire w; leaf u(.p(w)); endmodule");
+    one_error(
+        &design,
+        &["`w` is a net; the port `p` of `leaf` is an interface port (w)"],
+    );
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib); endmodule ",
+        "module other; endmodule module top; other o(); leaf u(.ib(o)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`o` is an instance of module `other`; the port `ib` of `leaf` is an interface port (o)"],
+    );
+}
+
+#[test]
+fn a_typed_interface_port_takes_its_own_interface_only() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic x; endinterface ",
+        "module leaf(bus_a p); endmodule module top; bus_b b(); leaf u(.p(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`b` is an instance of interface `bus_b`; the port `p` of `leaf` is an instance of interface `bus_a` (b)"],
+    );
+    // An instance of the interface, a modport of it and an interface port of
+    // the instantiating module each give the port its interface.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; modport m (input x); endinterface ",
+        "module leaf(bus_a p, bus_a q); wire w = p.x, y = q.x; endmodule ",
+        "module mid(bus_a r); leaf u(.p(r), .q(r.m)); endmodule ",
+        "module top; bus_a a(); mid m1(.r(a)); leaf u(.p(a), .q(a.m)); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_generic_interface_port_takes_no_implicit_connection() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib); wire w = ib.x; endmodule ",
+        "module top; bus_a ib(); leaf u(.ib); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:1:123: error: an implicit connection cannot give the generic interface port `ib` of `leaf` an interface; connect it by name, `.ib(expr)` (.ib)"],
+    );
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib, input logic c); wire w = ib.x & c; endmodule ",
+        "module top; logic c; bus_a ib(); leaf u(.*); endmodule",
+    ));
+    one_error(&design, &["connect it by name, `.ib(expr)` (.*)"]);
+    let design = resolve(concat!(
+        "module leaf(interface ib); wire w = ib.x; endmodule ",
+        "module top; leaf u(.ib); endmodule",
+    ));
+    one_error(
+        &design,
+        &["an implicit connection cannot give the generic interface port `ib` of `leaf` an interface"],
+    );
+    // The other ports may still be connected implicitly (§25.3.3).
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib, input logic c); wire w = ib.x & c; endmodule ",
+        "module top; logic c; bus_a b(); leaf u(.*, .ib(b)); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_generic_interface_port_no_named_connection_gives_an_interface_is_reported_at_its_use() {
     let design = resolve("module top(interface ib); assign ib.x = 1; endmodule");
     one_error(
         &design,
-        &["`ib` is a port of an interface whose type is known only through its connection"],
+        &["t.sv:1:34: error: `ib` is a generic interface port, and no named connection gives it an interface (ib.x)"],
+    );
+    let design = resolve("module leaf(interface ib); assign ib.x = 1; endmodule\nmodule top; leaf u(.ib()); endmodule");
+    one_error(
+        &design,
+        &["no named connection gives it an interface (ib.x)"],
+    );
+    let design = resolve("interface bus_a; logic x; endinterface module leaf(interface ib); wire w = ib.x; endmodule module top; bus_a a(); leaf u(a); endmodule");
+    one_error(
+        &design,
+        &["`ib` is a generic interface port, and the interface of a port connected by position is not resolved yet (ib.x)"],
+    );
+    // Only one of two instances is left without a connection.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib); wire w = ib.x; endmodule ",
+        "module top; bus_a a(); leaf u(.ib(a)); leaf v(); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`ib` is a generic interface port, and no named connection gives it an interface in the instance `top.v` (ib.x)"],
+    );
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [
+            (
+                "top.u".to_owned(),
+                Some(interface_member(&design, "bus_a", "x"))
+            ),
+            ("top.v".to_owned(), None),
+        ]
+    );
+    // A port nothing reads needs no interface.
+    let design =
+        resolve("module leaf(interface ib); wire w; endmodule module top; leaf u(); endmodule");
+    clean(&design);
+}
+
+#[test]
+fn a_generic_interface_port_passes_its_interface_down_through_ports() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface ",
+        "module mid(interface ib); leaf u(.ib(ib)); endmodule ",
+        "module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module top; bus_a a(); mid m(.ib(a)); endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [(
+            "top.m.u".to_owned(),
+            Some(interface_member(&design, "bus_a", "x"))
+        )]
+    );
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic y; endinterface ",
+        "module mid(interface ib); leaf u(.ib(ib)); endmodule ",
+        "module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module top; bus_a a(); bus_b b(); mid m1(.ib(a)); mid m2(.ib(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`x` is not declared in interface `bus_b` (ib.x in the instance `top.m2.u`)"],
+    );
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [
+            (
+                "top.m1.u".to_owned(),
+                Some(interface_member(&design, "bus_a", "x"))
+            ),
+            ("top.m2.u".to_owned(), None),
+        ]
+    );
+}
+
+#[test]
+fn a_generic_interface_port_connected_on_to_an_open_port_is_reported_at_its_use() {
+    let design = resolve(concat!(
+        "module mid(interface bus); leaf u(.ib(bus)); endmodule ",
+        "module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module top; mid m(); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`ib` is connected to the generic interface port `bus` of the instance `top.m`, which has nothing connected to it (ib.x)"],
+    );
+}
+
+#[test]
+fn a_modport_a_generic_interface_port_names_is_read_in_the_connected_interface() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; modport m (input x); endinterface interface bus_b; logic x; endinterface ",
+        "module leaf(interface.m ib); assign ib.x = 1; endmodule ",
+        "module top; bus_a a(); bus_b b(); leaf u(.ib(a)); leaf v(.ib(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["interface `bus_b` has no modport `m`, which the port `ib` of `leaf` names (b)"],
+    );
+    let design = resolve(concat!(
+        "interface bus_a; logic x; logic y; modport m (input x); endinterface ",
+        "module leaf(interface.m ib); wire w = ib.x, z = ib.y; endmodule ",
+        "module top; bus_a a(); leaf u(.ib(a)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`y` is not declared in modport `m` of interface `bus_a`, the port `ib` names (ib.y)"],
+    );
+    assert!(matches!(target(&design, "ib.x"), Target::Symbol(_)));
+}
+
+#[test]
+fn a_modport_the_connection_names_restricts_a_generic_interface_port() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; logic y; modport m (input x); endinterface ",
+        "interface bus_b; logic x; logic y; endinterface ",
+        "module leaf(interface ib); wire w = ib.x, z = ib.y; endmodule ",
+        "module top; bus_a a(); bus_b b(); leaf u(.ib(a.m)); leaf v(.ib(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`y` is not declared in modport `m` of interface `bus_a`, the port `ib` names (ib.y in the instance `top.u`)"],
+    );
+}
+
+#[test]
+fn an_interface_instance_array_is_connected_to_an_interface_port_by_its_index() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module top; bus_a arr[2](); leaf u(.ib(arr[1])); endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [(
+            "top.u".to_owned(),
+            Some(interface_member(&design, "bus_a", "x"))
+        )]
+    );
+    let design = resolve("interface bus_a; logic x; endinterface\nmodule leaf(interface ib); wire w = ib.x; endmodule\nmodule top; bus_a arr[2](); leaf u(.ib(arr)); endmodule");
+    one_error(
+        &design,
+        &["t.sv:3:40: error: instance array `arr` requires an index (arr)"],
+    );
+    // An array of interface ports takes a whole instance array.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib[2]); wire w = ib[1].x; endmodule ",
+        "module top; bus_a arr[2](); leaf u(.ib(arr)); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn an_instance_in_a_generate_block_connects_a_generic_interface_port() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface module leaf(interface ib); assign ib.x = 1; endmodule ",
+        "module top; if (1) begin : g bus_a a(); leaf u(.ib(a)); end endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [(
+            "top.u".to_owned(),
+            Some(interface_member(&design, "bus_a", "x"))
+        )]
+    );
+}
+
+#[test]
+fn an_upward_name_reaches_a_generic_interface_port_of_an_enclosing_instance() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface ",
+        "module mid(interface ib); child c(); endmodule ",
+        "module child; wire z; assign z = ib.x; endmodule ",
+        "module top; bus_a a(); mid m(.ib(a)); endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        resolved_in(&design, "ib.x"),
+        [(
+            "top.m.c".to_owned(),
+            Some(interface_member(&design, "bus_a", "x"))
+        )]
+    );
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic y; endinterface ",
+        "module mid(interface ib); child c(); endmodule ",
+        "module child; wire z; assign z = ib.x; endmodule ",
+        "module top; bus_a a(); bus_b b(); mid m1(.ib(a)); mid m2(.ib(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`x` is not declared in interface `bus_b` (ib.x in the instance `top.m2.c`)"],
+    );
+}
+
+#[test]
+fn a_generic_port_connected_to_a_typed_port_is_checked_against_its_interface() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface interface bus_b; logic y; endinterface ",
+        "module mid(interface ib); leaf u(.q(ib)); endmodule ",
+        "module leaf(bus_a q); wire w = q.x; endmodule ",
+        "module top; bus_a a(); bus_b b(); mid m1(.ib(a)); mid m2(.ib(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`ib` is an interface port of interface `bus_b`; the port `q` of `leaf` is an instance of interface `bus_a` (ib in the instance `top.m2.u`)"],
     );
 }
 
