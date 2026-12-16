@@ -107,6 +107,36 @@ fn workflow() -> Vec<(String, String)> {
     fields(&read(".github/workflows/ci.yml"), ':')
 }
 
+const RELEASE: &str = ".github/workflows/release.yml";
+
+fn release_text() -> String {
+    read(RELEASE)
+}
+
+/// The lines of one job under `jobs:`, from its `  <name>:` key up to the
+/// next one.
+fn job(text: &str, name: &str) -> String {
+    let key = format!("  {name}:");
+    let mut lines = text.lines().skip_while(|line| *line != key);
+    let mut block = lines
+        .next()
+        .unwrap_or_else(|| panic!("no `{key}` job in the workflow"))
+        .to_owned();
+    for line in lines {
+        let indent = line.len() - line.trim_start().len();
+        if !line.trim().is_empty() && indent <= 2 {
+            break;
+        }
+        block.push('\n');
+        block.push_str(line);
+    }
+    block
+}
+
+fn job_fields(text: &str, name: &str) -> Vec<(String, String)> {
+    fields(&job(text, name), ':')
+}
+
 #[test]
 fn ci_runs_on_pull_requests_and_on_pushes_to_main() {
     if skipped() {
@@ -218,6 +248,136 @@ fn cargo_linters_exclude_the_vendored_trees() {
     }
     let cargo = fields(&read("Cargo.toml"), '=');
     assert_eq!(list(&cargo, "exclude"), VENDORED_TREES);
+}
+
+#[test]
+fn release_runs_on_version_tags_and_by_hand_only() {
+    if skipped() {
+        return;
+    }
+    let release = fields(&release_text(), ':');
+    assert_eq!(values(&release, "push"), [""]);
+    assert_eq!(list(&release, "tags"), ["v*"]);
+    assert!(
+        list(&release, "branches").is_empty(),
+        "a branch push must not release"
+    );
+    assert!(
+        values(&release, "pull_request").is_empty(),
+        "the release workflow must not run on pull requests"
+    );
+    assert_eq!(values(&release, "workflow_dispatch"), [""]);
+}
+
+#[test]
+fn release_runs_every_pull_request_gate() {
+    if skipped() {
+        return;
+    }
+    let release = fields(&release_text(), ':');
+    let runs = values(&release, "run");
+    for linter in LINTERS {
+        assert!(
+            runs.contains(&linter),
+            "`{linter}` is not run by the release workflow"
+        );
+    }
+    for gate in ["scripts/check-copyleft-notice.sh", "scripts/tests/run.sh"] {
+        assert!(
+            runs.contains(&gate),
+            "`{gate}` is not run by the release workflow"
+        );
+    }
+    assert!(
+        runs.iter()
+            .any(|run| run.starts_with("scripts/check-spec-route.sh")),
+        "the spec-route check is not run by the release workflow"
+    );
+    assert_eq!(
+        list(&release, "runner"),
+        ["ubuntu-24.04", "ubuntu-24.04-arm"],
+        "the gates must run on both CI runners"
+    );
+}
+
+#[test]
+fn release_pins_its_actions_as_the_licence_gate_does() {
+    if skipped() {
+        return;
+    }
+    let release = fields(&release_text(), ':');
+    let licence = fields(&read(".github/workflows/licence-gate.yml"), ':');
+    for prefix in ["actions/checkout@", "EmbarkStudios/"] {
+        let pinned: Vec<&str> = values(&licence, "uses")
+            .into_iter()
+            .filter(|value| value.starts_with(prefix))
+            .collect();
+        assert_eq!(pinned.len(), 1, "the licence gate pins one {prefix} action");
+        assert!(
+            values(&release, "uses").contains(&pinned[0]),
+            "the release workflow does not pin {prefix} as the licence gate does"
+        );
+    }
+    assert_eq!(
+        one(&release, "command-arguments"),
+        one(&licence, "command-arguments")
+    );
+}
+
+#[test]
+fn release_checks_the_version_after_the_gates_and_before_packaging() {
+    if skipped() {
+        return;
+    }
+    let text = release_text();
+    let artifacts = job(&text, "artifacts");
+    assert_eq!(
+        list(&job_fields(&text, "artifacts"), "needs"),
+        ["gates", "licence-gate"]
+    );
+    let check = artifacts
+        .find("scripts/check-release-version.sh")
+        .expect("the artifacts job runs the version check");
+    let package = artifacts
+        .find("cargo package")
+        .expect("the artifacts job packages the crates");
+    assert!(
+        check < package,
+        "the version must be checked before anything is packaged"
+    );
+}
+
+#[test]
+fn release_publishes_only_from_a_tag_push() {
+    if skipped() {
+        return;
+    }
+    let text = release_text();
+    let release = fields(&text, ':');
+    let publish = job(&text, "release");
+    assert_eq!(
+        one(&job_fields(&text, "release"), "if"),
+        "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}",
+        "the release job must run for a version tag push and nothing else"
+    );
+    assert_eq!(values(&release, "if").len(), 1);
+    assert!(
+        publish.contains("gh release create"),
+        "the release job publishes a GitHub release"
+    );
+    assert_eq!(list(&job_fields(&text, "release"), "needs"), ["artifacts"]);
+    // Least privilege: write access is the release job's alone.
+    assert_eq!(values(&release, "contents"), ["read", "write"]);
+    assert_eq!(one(&job_fields(&text, "release"), "contents"), "write");
+}
+
+#[test]
+fn release_never_cancels_a_started_run() {
+    if skipped() {
+        return;
+    }
+    let release = fields(&release_text(), ':');
+    assert_eq!(one(&release, "cancel-in-progress"), "false");
 }
 
 #[test]
