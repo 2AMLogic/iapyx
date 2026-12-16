@@ -12,6 +12,16 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-16
 
+- **PR #185**: fix(syntax): report once the token a statement or case arm stopped at
+- **PR #183**: feat(syntax): read checkers with their ports and items
+- **PR #177**: fix(syntax): report once the token a verification item stopped at
+- **PR #176**: test: pin the sequence requirement for implication antecedents
+- **PR #169**: test: check CONTRIBUTING's licence list against deny.toml
+- **Issue #182** (closed): The synthesizable half reports a token twice when a statement stopped at the token it reported
+- **Issue #174** (closed): An implication antecedent that is a property is rejected without a record or a test
+- **Issue #173** (closed): Read the checker of IEEE 1800 §17, the last unread construct of the verification half
+- **Issue #168** (closed): A verification-half construct stopped at the token it reported has that token reported twice
+- **Issue #167** (closed): Nothing checks that deny.toml's allow list and CONTRIBUTING.md's licence list stay identical
 - **PR #155**: feat(syntax): read the verification half of IEEE 1800
 - **PR #172**: fix: strip markdown emphasis before the pin-drift check matches
 - **PR #170**: docs: add --all-features to the documented cargo-deny command
