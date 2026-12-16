@@ -816,6 +816,40 @@ impl Elaborator<'_> {
         None
     }
 
+    /// Whether a bare name denotes a module scope in the instance hierarchy.
+    fn is_module_scope(&self, ctx: Ctx, name: &str) -> bool {
+        let ancestors =
+            std::iter::successors(Some(ctx.instance), |id| self.design().instance(*id).parent);
+        for id in ancestors {
+            let instance = self.design().instance(id);
+            if instance.name == name || self.design().def(instance.def).name == name {
+                return true;
+            }
+            // A child can be declared after the expression that names it.
+            // Read the declarations even if those instances are not built yet.
+            let Some(module) = &self.modules[instance.def.index()] else {
+                continue;
+            };
+            let child_matches = module
+                .items()
+                .filter_map(|item| match item {
+                    Item::Instantiation(inst) => Some(inst),
+                    _ => None,
+                })
+                .filter(|inst| {
+                    inst.target()
+                        .and_then(|target| self.defs.get(target))
+                        .is_some_and(|def| self.modules[def.index()].is_some())
+                })
+                .flat_map(|inst| inst.instances())
+                .any(|child| child.name() == Some(name));
+            if child_matches {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Resolves a name, or reports that nothing declares it.
     pub(crate) fn resolve(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
         self.lookup(ctx, name).or_else(|| {

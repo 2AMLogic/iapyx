@@ -33,8 +33,8 @@ const HERE_FILE: &str = "elaboration_coverage.rs";
 enum Shown {
     /// The whole probe elaborates without a diagnostic.
     Clean,
-    /// Something in the probe is reported under the section.
-    Reported,
+    /// The probe reports a gap under its own section or the given section.
+    Reported(Option<Section>),
 }
 
 /// A probe of one section: a text, read as one language.
@@ -57,12 +57,12 @@ const SV: fn(&'static str) -> Probe = |text| Probe {
 const UNREAD: fn(&'static str) -> Probe = |text| Probe {
     language: Language::Verilog2005,
     text,
-    shown: Shown::Reported,
+    shown: Shown::Reported(None),
 };
 const SV_UNREAD: fn(&'static str) -> Probe = |text| Probe {
     language: Language::SystemVerilog,
     text,
-    shown: Shown::Reported,
+    shown: Shown::Reported(None),
 };
 
 /// The probe of every section, by the key the table names it by.
@@ -104,20 +104,24 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "system_calls",
-            VERILOG(concat!(
-                "module top; reg [7:0] x;\n",
-                "  initial begin $display(\"a\"); $finish; $my_own_task(1); x = $my_own_function(2); end\n",
-                "endmodule\n",
-            )),
+            Probe {
+                shown: Shown::Reported(Some(Section::Names)),
+                ..UNREAD(concat!(
+                    "module top; reg [7:0] x;\n",
+                    "  initial begin $display(\"a\"); $finish; $my_own_task(1); x = $my_own_function(2); end\n",
+                    "  initial $dumpvars(0, top);\n",
+                    "endmodule\n",
+                ))
+            },
         ),
         (
             "nets",
-            VERILOG(concat!(
+            UNREAD(concat!(
                 "module top; wire clk;\n",
                 "  wire w; tri t; tri0 z0; tri1 z1; wand d; wor o; triand ta; trior to;\n",
                 "  supply0 gnd; supply1 vdd; trireg (small) c; uwire u;\n",
                 "  wire (strong0, weak1) s; wire #(1) d1; wire #(1, 2) d2; wire #(1, 2, 3) d3;\n",
-                "  wire wi = clk;\n",
+                "  wire wi = clk; wire vectored [3:0] v1; wire scalared [3:0] v2;\n",
                 "endmodule\n",
             )),
         ),
@@ -176,10 +180,7 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "ports",
-            Probe {
-                shown: Shown::Reported,
-                ..UNREAD("module m({a, b}); output a; output b; endmodule\n")
-            },
+            UNREAD("module m({a, b}); output a; output b; endmodule\n"),
         ),
         (
             "parameters",
@@ -199,10 +200,7 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "names",
-            Probe {
-                shown: Shown::Reported,
-                ..UNREAD("module top; wire y; sub u1 (); assign y = u1.x; endmodule\nmodule sub; wire x; endmodule\n")
-            },
+            UNREAD("module top; wire y; sub u1 (); assign y = u1.x; endmodule\nmodule sub; wire x; endmodule\n"),
         ),
         (
             "continuous_assign",
@@ -474,9 +472,6 @@ fn probe_section(id: &str, status: &str) {
         .iter()
         .filter(|diagnostic| diagnostic.severity == Severity::Error)
         .collect();
-    let reported = |diagnostic: &&iapyx::design::Diagnostic| {
-        diagnostic.code == Code::Unsupported && diagnostic.section == Some(section)
-    };
     match (status, probe.shown) {
         ("done", Shown::Clean) => {
             assert!(
@@ -486,10 +481,13 @@ fn probe_section(id: &str, status: &str) {
             );
             assert!(found.design.is_complete(), "`{id}` is read whole");
         }
-        ("not started" | "partial", Shown::Reported) => {
+        ("not started" | "partial", Shown::Reported(reported_under)) => {
+            let expected = reported_under.unwrap_or(section);
             assert!(
-                errors.iter().any(&reported),
-                "`{id}` is {status}, but nothing in its probe is reported under it:\n{}",
+                errors.iter().any(|diagnostic| {
+                    diagnostic.code == Code::Unsupported && diagnostic.section == Some(expected)
+                }),
+                "`{id}` is {status}, but its probe reports no gap under {expected:?}:\n{}",
                 found.render()
             );
             assert!(
@@ -498,9 +496,7 @@ fn probe_section(id: &str, status: &str) {
             );
             for diagnostic in &errors {
                 assert!(
-                    reported(diagnostic)
-                        || diagnostic.code == Code::Unsupported
-                        || diagnostic.code == Code::Undeclared,
+                    matches!(diagnostic.code, Code::Unsupported | Code::Undeclared),
                     "`{id}` is {status}, and its probe reports more than unread constructs:\n{}",
                     diagnostic.render(&found.design.sources)
                 );

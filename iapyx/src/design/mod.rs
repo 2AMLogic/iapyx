@@ -796,6 +796,14 @@ impl Design {
         out
     }
 
+    fn write_identifier(out: &mut String, name: &str) {
+        out.push_str(name);
+        // An escaped identifier ends at white space (IEEE 1364-2005 §2.7.1).
+        if name.starts_with('\\') {
+            out.push(' ');
+        }
+    }
+
     /// How tightly an expression binds, by the operator precedence of
     /// IEEE 1364-2005 §5.1 table; a higher number binds tighter.
     fn precedence(&self, id: ExprId) -> u8 {
@@ -843,15 +851,7 @@ impl Design {
         match &expr.kind {
             ExprKind::Unsupported => out.push_str("<unsupported>"),
             ExprKind::Const(value) => self.write_const(out, value),
-            ExprKind::Ref(object) => {
-                let name = &self.object(*object).name;
-                out.push_str(name);
-                // An escaped identifier ends at white space, so `\a.b [1]`
-                // keeps the space that ends it (IEEE 1364-2005 §2.7.1).
-                if name.starts_with('\\') {
-                    out.push(' ');
-                }
-            }
+            ExprKind::Ref(object) => Self::write_identifier(out, &self.object(*object).name),
             ExprKind::Unary { op, operand } => {
                 out.push_str(op.symbol());
                 let mut text = String::new();
@@ -1152,7 +1152,7 @@ impl Design {
             }
             StmtKind::Disable { name, .. } => {
                 out.push_str("disable ");
-                out.push_str(name);
+                Self::write_identifier(out, name);
                 out.push(';');
             }
             StmtKind::Trigger { event } => {

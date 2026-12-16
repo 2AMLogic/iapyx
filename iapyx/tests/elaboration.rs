@@ -2037,3 +2037,89 @@ fn an_escaped_reference_keeps_the_space_that_ends_it() {
     ));
     assert!(again.diagnostics.is_empty(), "{}", again.render());
 }
+
+#[test]
+fn scope_arguments_to_system_tasks_are_reported_as_unread_names() {
+    let found = plain(concat!(
+        "module child; reg s; endmodule\n",
+        "module top; reg s;\n",
+        "  initial begin\n",
+        "    $dumpvars(0, top);\n",
+        "    $dumpvars(1, u);\n",
+        "    $dumpvars(0, u.s);\n",
+        "    $dumpvars(0, s);\n",
+        "  end\n",
+        "  child u();\n",
+        "endmodule\n",
+    ));
+    assert!(!found.design.is_complete());
+    assert_eq!(found.diagnostics.len(), 3, "{}", found.render());
+    for (diagnostic, (name, position)) in found.diagnostics.iter().zip([
+        ("top", "top.v:4:18"),
+        ("u", "top.v:5:18"),
+        ("u.s", "top.v:6:18"),
+    ]) {
+        assert_eq!(diagnostic.code, Code::Unsupported);
+        assert_eq!(diagnostic.section, Some(Section::Names));
+        let loc = diagnostic.loc.unwrap();
+        assert!(found.design.unread().contains(&loc));
+        assert_eq!(found.design.sources().text(loc), Some(name));
+        assert_eq!(found.design.position(loc).unwrap().to_string(), position);
+    }
+    let (_, block) = procedural(&found, "top", 0);
+    let calls = stmt(&found, block).children();
+    assert_eq!(found.design.stmt_text(calls[3]), "$dumpvars(0, s);");
+
+    let unknown = plain("module top; initial $dumpvars(0, missing); endmodule");
+    assert_eq!(unknown.diagnostics.len(), 1, "{}", unknown.render());
+    assert_eq!(unknown.diagnostics[0].code, Code::Undeclared);
+}
+
+#[test]
+fn disable_of_an_escaped_block_name_round_trips() {
+    let source = r"reg \x.y ; initial begin : \b.k \x.y = 1; disable \b.k ; end";
+    let found = plain(&format!("module m; {source} endmodule"));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (_, body) = procedural(&found, "m", 0);
+    let text = found.design.stmt_text(body);
+    assert!(text.contains(r"disable \b.k ;"), "{text}");
+
+    let again = plain(&format!(r"module m; reg \x.y ; initial {text} endmodule"));
+    assert!(again.diagnostics.is_empty(), "{}", again.render());
+    let (_, body) = procedural(&again, "m", 0);
+    let statements = stmt(&again, body).children();
+    assert_eq!(
+        stmt(&again, statements[1]).kind,
+        StmtKind::Disable {
+            name: r"\b.k".to_owned(),
+            target: Some(body),
+        }
+    );
+}
+
+#[test]
+fn vectored_and_scalared_net_modifiers_are_reported() {
+    let found = plain(concat!(
+        "module m;\n",
+        "  wire vectored [3:0] v1;\n",
+        "  wire scalared [3:0] v2;\n",
+        "  wire [3:0] plain_net;\n",
+        "endmodule\n",
+    ));
+    assert!(!found.design.is_complete());
+    assert_eq!(found.diagnostics.len(), 2, "{}", found.render());
+    for (diagnostic, (keyword, position)) in found
+        .diagnostics
+        .iter()
+        .zip([("vectored", "top.v:2:8"), ("scalared", "top.v:3:8")])
+    {
+        assert_eq!(diagnostic.code, Code::Unsupported);
+        assert_eq!(diagnostic.section, Some(Section::Nets));
+        assert!(diagnostic.message.contains(keyword));
+        let loc = diagnostic.loc.unwrap();
+        assert!(found.design.unread().contains(&loc));
+        assert_eq!(found.design.sources().text(loc), Some(keyword));
+        assert_eq!(found.design.position(loc).unwrap().to_string(), position);
+    }
+    assert_eq!(names(&found, "m"), ["v1", "v2", "plain_net"]);
+}

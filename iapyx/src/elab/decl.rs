@@ -307,6 +307,14 @@ impl Elaborator<'_> {
         let Some(net) = decl.net_type().and_then(net_type) else {
             return;
         };
+        if let Some(kind) = node.child_node(VECTOR_KIND) {
+            let keyword = kind.first_token_text().unwrap_or_default();
+            self.unsupported(
+                Section::Nets,
+                self.loc(&kind),
+                &format!("a `{keyword}` net modifier"),
+            );
+        }
         let scan = self.scan(node);
         let view = self.view(node, &scan, Some(net));
         let props = self.net_props(ctx, node);

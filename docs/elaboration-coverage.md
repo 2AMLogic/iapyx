@@ -28,8 +28,8 @@ run.
 | Integer, real, string and time literals | IEEE 1364-2005 §2.5, §2.6; IEEE 1800 §5.7, §5.8, §5.9 | done | | `tests/elaboration_coverage.rs::literals`, `tests/elaboration.rs::integer_literals_take_the_size_the_base_and_the_digits_give`, `tests/elaboration.rs::real_string_and_time_literals_take_their_values`, `tests/elaboration.rs::literal_values_and_sizing_survive_a_diagnostic_round_trip` |
 | Operators, concatenation, replication, and bit- and part-selects | IEEE 1364-2005 §5.1, §5.2; IEEE 1800 clause 11 | done | | `tests/elaboration_coverage.rs::expressions`, `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree` |
 | Expression width, signedness and constant evaluation | IEEE 1364-2005 §5.4; IEEE 1800 clause 11 | not started | An expression records no width and no signedness; a constant expression is not evaluated, so a range bound has to be an integer literal. | `tests/elaboration_coverage.rs::typing` |
-| System tasks and functions | IEEE 1364-2005 clause 17; IEEE 1800 clause 20, clause 21 | done | | `tests/elaboration_coverage.rs::system_calls` |
-| Net types, strengths and delays | IEEE 1364-2005 clause 3, §7.10; IEEE 1800 clause 6 | done | | `tests/elaboration_coverage.rs::nets`, `tests/elaboration.rs::the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported` |
+| System tasks and functions | IEEE 1364-2005 clause 17; IEEE 1800 clause 20, clause 21 | partial | Module scopes and hierarchical references as arguments, for example `$dumpvars(0, top)`, are reported under `names`. | `tests/elaboration_coverage.rs::system_calls`, `tests/elaboration.rs::scope_arguments_to_system_tasks_are_reported_as_unread_names` |
+| Net types, strengths and delays | IEEE 1364-2005 clause 3, §7.10; IEEE 1800 clause 6 | partial | `vectored` and `scalared` net modifiers. | `tests/elaboration_coverage.rs::nets`, `tests/elaboration.rs::vectored_and_scalared_net_modifiers_are_reported`, `tests/elaboration.rs::the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported` |
 | Variable declarations and initialization | IEEE 1364-2005 clause 3; IEEE 1800 §6.3 | done | | `tests/elaboration_coverage.rs::variables`, `tests/elaboration.rs::the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported`, `tests/elaboration.rs::declaration_initialization_is_distinct_from_an_initial_block` |
 | Packed and unpacked array dimensions | IEEE 1364-2005 clause 3; IEEE 1800 §6.7 | done | | `tests/elaboration_coverage.rs::arrays`, `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree`, `tests/elaboration.rs::literal_bounds_keep_their_value_and_dimension_order` |
 | Dynamic arrays, queues and associative arrays | IEEE 1800 §6.7 | not started | `[]`, `[$]` and `[*]`. | `tests/elaboration_coverage.rs::dynamic_arrays` |
@@ -40,7 +40,7 @@ run.
 | Port declarations and connections | IEEE 1364-2005 §12.3; IEEE 1800 clause 23 | partial | A concatenated port expression `{a, b}` in a header, a bit or part select in a non-ANSI header port, an explicit non-ANSI alias `.EXT(int)`, the default of an input port, and alias binding for a SystemVerilog `ref` port ([#192](https://github.com/2AMLogic/iapyx/issues/192)). | `tests/elaboration_coverage.rs::ports`, `tests/elaboration.rs::ports_of_a_header_of_names_agree_with_their_declarations`, `tests/elaboration.rs::connections_bind_by_order_by_name_and_implicitly`, `tests/elaboration.rs::a_connection_the_definition_cannot_take_is_reported`, `tests/elaboration.rs::empty_connections_and_multiplication_keep_their_port_slots`, `tests/elaboration.rs::port_kind_uses_direction_and_explicit_kind` |
 | Parameters, localparams, overrides and defparam | IEEE 1364-2005 §12.2; IEEE 1800 §23.10 | not started | A parameter's value, a parameter override and `defparam`; the declaration and the default are in the design. | `tests/elaboration_coverage.rs::parameters`, `tests/elaboration.rs::parameters_are_declared_with_their_defaults_but_not_evaluated` |
 | Generate constructs and genvars | IEEE 1364-2005 §12.4; IEEE 1800 clause 27 | not started | `generate`, `if`, `case` and `for` generate constructs, and `genvar`. | `tests/elaboration_coverage.rs::generate` |
-| Hierarchical names and references | IEEE 1364-2005 §12.5; IEEE 1800 clause 23 | partial | A hierarchical reference in an expression or a `disable`; the path of an instance and of an object is built. | `tests/elaboration_coverage.rs::names`, `tests/elaboration.rs::a_design_holds_its_instances_their_objects_and_their_processes` |
+| Hierarchical names and references | IEEE 1364-2005 §12.5; IEEE 1800 clause 23 | partial | A reference to a module scope, a hierarchical reference in an expression or a `disable`. The design records the paths of instances and objects. | `tests/elaboration_coverage.rs::names`, `tests/elaboration.rs::scope_arguments_to_system_tasks_are_reported_as_unread_names`, `tests/elaboration.rs::a_design_holds_its_instances_their_objects_and_their_processes` |
 | Continuous assignments and net declaration assignments | IEEE 1364-2005 §6.1; IEEE 1800 clause 10 | done | | `tests/elaboration_coverage.rs::continuous_assign`, `tests/elaboration.rs::a_design_holds_its_instances_their_objects_and_their_processes` |
 | Blocking and nonblocking assignments, procedural continuous assignments | IEEE 1364-2005 §6.2, §6.3; IEEE 1800 clause 10 | done | | `tests/elaboration_coverage.rs::procedural_assign`, `tests/elaboration.rs::every_statement_of_verilog_2005_lowers_to_a_tree` |
 | Operator assignment and increment and decrement | IEEE 1800 clause 10, §11.4.1 | not started | `+=` and the other compound assignments, `++` and `--`. | `tests/elaboration_coverage.rs::sv_assignments`, `tests/elaboration.rs::every_construct_elaboration_does_not_read_is_reported_under_its_section` |
@@ -71,7 +71,7 @@ run.
 
 ## Totals
 
-43 rows: 14 done, 3 partial, 26 not started.
+43 rows: 12 done, 5 partial, 26 not started.
 
 ## How the table is kept true
 
@@ -81,10 +81,9 @@ run.
   one of the three, the cell of what is not elaborated is empty for a
   done row and no other, every row names a test that exists, and the
   totals agree with the rows.
-- A test named for a section elaborates a probe of it: a done row's probe
-  elaborates without a diagnostic into a complete design; a partial or a
-  not started row's probe is reported under the section and under no
-  other, besides a name the unread construct leaves undeclared.
+- A test named for a section elaborates a probe of it. A done row's probe
+  yields a complete design without diagnostics. A probe of a gap yields an
+  incomplete design and a diagnostic under the expected section.
 - A row that becomes done adds its probe to the test and empties its cell
   in the same change; a row that starts to be read moves out of the not
   started rows with what is still left in its cell.

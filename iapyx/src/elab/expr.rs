@@ -219,13 +219,18 @@ impl Elaborator<'_> {
             return self.unread_expr(loc);
         }
         let name = segments[0].as_str();
-        let mut id = match self.resolve(ctx, name, loc) {
-            Some(object) => self.builder.add_expr(Expr {
-                kind: ExprKind::Ref(object),
-                loc,
-            }),
-            None => return self.unread_expr(loc),
+        let Some(object) = self.lookup(ctx, name) else {
+            if self.is_module_scope(ctx, name) {
+                self.unsupported(Section::Names, loc, "a reference to a module scope");
+            } else {
+                self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
+            }
+            return self.unread_expr(loc);
         };
+        let mut id = self.builder.add_expr(Expr {
+            kind: ExprKind::Ref(object),
+            loc,
+        });
         for select in path.selects() {
             let select_loc = self.loc(&select);
             let kind = match self.select(ctx, &select, id) {
