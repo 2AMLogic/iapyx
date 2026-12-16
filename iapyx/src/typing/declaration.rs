@@ -512,6 +512,7 @@ impl Evaluator<'_> {
             return self.unsupported(node.text_range(), "a tagged union").ty;
         }
         let mut members = Vec::new();
+        let mut union_width = None;
         let mut offset = 0u32;
         for member in node.child_nodes(SyntaxKind::STRUCT_MEMBER) {
             let member_type = match self.type_in(&member) {
@@ -528,22 +529,27 @@ impl Evaluator<'_> {
             if member_type == DataType::Error {
                 return DataType::Error;
             }
-            if packed && member_type.bit_width().is_none() {
-                return self
-                    .error(
-                        member.text_range(),
-                        format!("a member of a packed struct or union shall be integral, and this is a {member_type}"),
-                    )
-                    .ty;
-            }
-            let width = member_type.bit_width().unwrap_or(0);
-            let mut names: Vec<SyntaxNode> = member.child_nodes(SyntaxKind::DECL_ITEM).collect();
-            for name in names.drain(..) {
+            for name in member.child_nodes(SyntaxKind::DECL_ITEM) {
                 let Some(text) = name_of(&name) else { continue };
                 let Some(item) = ast::DeclItem::cast(name.clone()) else {
                     continue;
                 };
                 let item_type = self.with_dimensions(&member_type, &item);
+                let width = item_type.bit_width().unwrap_or(0);
+                if packed && !item_type.is_integral() {
+                    return self.error(name.text_range(), format!(
+                        "a member of a packed struct or union shall be integral, and `{text}` is a {item_type}"
+                    )).ty;
+                }
+                if packed && union {
+                    let expected = *union_width.get_or_insert(width);
+                    if width != expected {
+                        let message = format!(
+                            "packed union member `{text}` has {width} bits, expected {expected} bits"
+                        );
+                        return self.error(name.text_range(), message).ty;
+                    }
+                }
                 // The first member is the most significant: its offset is the
                 // width of every member after it (§7.2.1).
                 members.push(Member {

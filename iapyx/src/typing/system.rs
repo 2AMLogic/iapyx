@@ -2,7 +2,7 @@
 //! `$signed` and `$unsigned` (IEEE 1364-2005 §5.5.2), the mathematical
 //! functions and `$clog2` (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8), the
 //! array query functions (IEEE 1800-2017 §7.6), `$bits` (IEEE 1800-2017
-//! clause 11), the conversion functions between reals and bits (IEEE
+//! §20.6.2), the conversion functions between reals and bits (IEEE
 //! 1364-2005 §17.4; IEEE 1800-2017 §20.4) and the bit query functions
 //! `$countones`, `$onehot`, `$onehot0` and `$isunknown` (IEEE 1800-2017
 //! clause 20). Any other system function is not a constant one and is
@@ -21,11 +21,6 @@ use crate::typing::value::Value;
 /// The type `$clog2`, `$bits` and the array query functions give: `int`.
 fn int(number: i128) -> Evaluated {
     Evaluated::new(DataType::int(), Some(Value::int(number, 32, Sign::Signed)))
-}
-
-/// A real result that is not known.
-fn unknown_real() -> Evaluated {
-    Evaluated::new(DataType::real(), Some(Value::Real(f64::NAN)))
 }
 
 /// The mathematical functions of two arguments.
@@ -80,7 +75,7 @@ const FUNCTIONS: [&str; 43] = [
 
 /// The bits a value of `ty` holds: an integral type's width, an array's
 /// elements all together, an unpacked struct's members all together (IEEE
-/// 1800-2017 clause 11, `$bits`). `None` when the size is not fixed or the
+/// 1800-2017 §20.6.2, `$bits`). `None` when the size is not fixed or the
 /// type has no bits.
 fn bits_of(ty: &DataType) -> Option<u32> {
     if let Some(width) = ty.bit_width() {
@@ -231,7 +226,7 @@ impl Evaluator<'_> {
             None => self.error(
                 arg.syntax().text_range(),
                 format!(
-                    "`$bits` needs an integral argument, and this is a {}",
+                    "`$bits` requires a fixed-size bit-stream type at elaboration, and this is a {}",
                     evaluated.ty
                 ),
             ),
@@ -519,30 +514,32 @@ impl Evaluator<'_> {
                     Some(Value::int(truncated as i128, 32, Sign::Signed)),
                 )
             }
-            "bitstoreal" => match self.integral_argument(name, &evaluated, range) {
-                Some(Some(bits)) if bits.is_two_state() => {
-                    let low = bits.resized(64, Sign::Unsigned).to_u128().unwrap_or(0);
-                    Evaluated::new(
-                        DataType::real(),
-                        Some(Value::Real(f64::from_bits(low as u64))),
-                    )
-                }
-                Some(Some(_)) => unknown_real(),
-                Some(None) => Evaluated::new(DataType::real(), None),
-                None => Evaluated::error(),
-            },
-            "bitstoshortreal" => match self.integral_argument(name, &evaluated, range) {
-                Some(Some(bits)) if bits.is_two_state() => {
-                    let low = bits.resized(32, Sign::Unsigned).to_u128().unwrap_or(0);
-                    Evaluated::new(
-                        DataType::real(),
-                        Some(Value::Real(f32::from_bits(low as u32) as f64)),
-                    )
-                }
-                Some(Some(_)) => unknown_real(),
-                Some(None) => Evaluated::new(DataType::real(), None),
-                None => Evaluated::error(),
-            },
+            "bitstoreal" | "bitstoshortreal" => {
+                let Some(bits) = self.integral_argument(name, &evaluated, range) else {
+                    return Evaluated::error();
+                };
+                let short = name == "bitstoshortreal";
+                let ty = if short {
+                    DataType::shortreal()
+                } else {
+                    DataType::real()
+                };
+                let value = bits.map(|bits| {
+                    if !bits.is_two_state() {
+                        return Value::Real(f64::NAN);
+                    }
+                    let width = if short { 32 } else { 64 };
+                    let real = bits.resized(width, Sign::Unsigned).to_u128().map(|raw| {
+                        if short {
+                            f64::from(f32::from_bits(raw as u32))
+                        } else {
+                            f64::from_bits(raw as u64)
+                        }
+                    });
+                    Value::Real(real.unwrap_or(f64::NAN))
+                });
+                Evaluated::new(ty, value)
+            }
             "realtobits" if numeric => Evaluated::new(
                 DataType::time(),
                 Some(match evaluated.value.as_ref().and_then(real_of) {

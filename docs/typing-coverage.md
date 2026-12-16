@@ -59,13 +59,13 @@ reported as unsupported where it is written.
 | 1800-2017 | §5.7.1 | The unbased unsized literals `'0`, `'1`, `'x`, `'z` | done | | `unbased` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context` |
 | 1800-2017 | §5.8 | Time literals, in the unit of the scope's scale of time and rounded to its precision | done | | `time_literal`, `in_unit` | `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope` |
 | 1800-2017 | §6.3 | The integer atom types `byte`, `shortint`, `int`, `longint`, with their widths and signedness; a two-state type turns `x` and `z` into `0` | done | | `type_in`, `convert_to` | `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::two_state_types_turn_x_and_z_into_zero` |
-| 1800-2017 | §6.3.3 | `shortreal`, and the type of an operation over reals | done | | `real_result` | `tests/typing_sv.rs::shortreals`, `tests/typing.rs::real_operands_make_a_real_result` |
+| 1800-2017 | §6.3.3 | `shortreal`, and the type of an operation over reals | done | | `real_result` | `tests/typing_sv.rs::shortreals`, `tests/typing_sv.rs::shortreal_conversions_keep_binary32_precision_and_type`, `tests/typing.rs::real_operands_make_a_real_result` |
 | 1800-2017 | §6.16 | A string parameter keeps its string; two strings compare with `==` and `!=` | partial | the methods of a string, as `len` | `comparison` | `tests/typing_sv.rs::string_parameters` |
 | 1800-2017 | §6.18 | Typedefs, with the dimensions after the name | done | | `typedef` | `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
 | 1800-2017 | §6.19 | Enums: the base type, the names and their values, a name as a constant | partial | the methods of an enum value, as `next`; a `range` on an enum name | `enumeration` | `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet` |
 | 1800-2017 | §6.24 | Casts: a size, a signing, a named type, `const'` | done | | `cast`, `cast_type` | `tests/typing_sv.rs::casts_convert_to_the_cast_type` |
 | 1800-2017 | §7.2 | Packed structs: the width, the members and their offsets, `packed signed` | done | | `record` | `tests/typing_sv.rs::packed_structs_sum_their_members` |
-| 1800-2017 | §7.3 | Packed unions: the widest member, every member at bit 0 | partial | `tagged` unions | `record` | `tests/typing_sv.rs::packed_unions_take_their_widest_member`, `tests/typing_sv.rs::unsupported_types_report_a_diagnostic_with_their_location` |
+| 1800-2017 | §7.3 | Packed unions: members of equal width, all at bit 0 | partial | `tagged` unions | `record` | `tests/typing_sv.rs::packed_unions_require_equal_member_widths`, `tests/typing_sv.rs::unsupported_types_report_a_diagnostic_with_their_location` |
 | 1800-2017 | §7.4 | Packed arrays of several dimensions | done | | `packed_dims` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions` |
 | 1800-2017 | §6.7 | An unpacked struct is an aggregate: its type and its members' types | partial | a constant of an unpacked struct type, an `assignment pattern` as its value | `record`, `member` | `tests/typing_sv.rs::unpacked_structs_are_aggregates` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Dynamic arrays, associative arrays and queues as declared types | done | | `array_dimension` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions` |
@@ -75,10 +75,10 @@ reported as unsupported where it is written.
 | 1800-2017 | §11.6.1 | Expression bit lengths (Table 11-21), including `'1`, a cast and a time literal (a realtime) | done | | `type_of` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`, `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.6 | The wildcard equality `==?` and `!=?` | done | | `wildcard_eq` | `tests/typing_sv.rs::wildcard_equality` |
 | 1800-2017 | §11.4.7 | The logical implication `->` and the equivalence `<->` | done | | `logical` | `tests/typing_sv.rs::implication_and_equivalence` |
-| 1800-2017 | §11.4.13 | `inside`, with ranges | done | | `inside` | `tests/typing_sv.rs::inside`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | §11.4.13 | `inside`, with ranges | done | | `inside` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1800-2017 | Clause 20 | `$bits` of an expression or of a type; `$countones`, `$onehot`, `$onehot0`, `$isunknown` | done | | `bits_function`, `bit_query` | `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions` |
-| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return` | partial | `foreach` | `call_function`, `frame` | `tests/typing_sv.rs::constant_functions_of_ieee_1800` |
+| 1800-2017 | §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type; `$countones`, `$onehot`, `$onehot0`, `$isunknown` | done | | `bits_function`, `bit_query` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions` |
+| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return` | partial | `foreach` | `call_function`, `frame` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits` |
 | 1800-2017 | §6.23 | `type ( expression )` as a data type | not started | `type ( expression )` | | |
 | 1800-2017 | §8, §25 | Classes, virtual classes and interfaces as types | not started | `class`, `virtual` interface | | |
 | 1800-2017 | §18 | Randomize and its constraints | not started | `randomize` | | |
@@ -93,10 +93,9 @@ reported as unsupported where it is written.
 The references are Icarus Verilog 13.0 and Verilator 5.054, the versions
 [`tools/oracle/pins.toml`](../tools/oracle/pins.toml) pins. Where they
 disagree, the standard decides and the disagreement is recorded here.
-`tests/typing_differential.rs` compares the crate with each reference, and
-the two references with each other, on 562 expressions with `x` and `z`
-and 1244 known ones; what follows is what that run and the probes beside
-it found, on 2026-12-16.
+`tests/typing_differential.rs` checks four-state expressions against
+Icarus Verilog and compares the two references on their shared known-value
+cases. The individual probes below name the versions they used.
 
 ### The width of an untyped parameter
 
@@ -141,6 +140,13 @@ Icarus Verilog agree on the value, and Verilator truncates. Neither is in
 the differential test; `tests/typing_differential.rs` records what each
 reference printed and fails when a pin moves and the answer moves with it.
 
+### The size of a real variable
+
+For `real r;`, Icarus Verilog 13.0 reports 1 for `$bits(r)` and Verilator
+5.050 reports 64. IEEE 1800-2017 §20.6.2 restricts the argument to the
+bit-stream types defined in §6.24.3. That list excludes real types, so
+iapyx diagnoses the call. `$realtobits(r)` gives its 64-bit encoding.
+
 ### The scale of time a scope declares
 
 `localparam time T = 10ns` in a module with no `timescale` and no
@@ -164,9 +170,9 @@ is zero-sized, signed or a compound expression (it aborts).
 - A construct a row lists as not done is written in backticks and has a
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
-- The differential record: Icarus Verilog 13.0 (stable) and Verilator
-  5.054, on 2026-12-16, 562 expressions with `x` and `z` and 1244 known
-  ones, no mismatch outside the disagreements above. The command is in
+- On 2026-12-16, Icarus Verilog 13.0 matched all 556 four-state expressions.
+  Across 655 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.050 made 1,268 comparisons with zero mismatches. The command is in
   [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table

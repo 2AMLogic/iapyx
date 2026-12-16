@@ -8,7 +8,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::DataType;
 use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, SELF};
-use crate::typing::expr::{integral_bits, wildcard_eq, Index};
+use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
 use crate::typing::scope::Binding;
 use crate::typing::value::Value;
 
@@ -141,88 +141,84 @@ impl Evaluator<'_> {
         )
     }
 
-    /// `expression inside { ... }`: one bit, from a self-determined operand
-    /// compared with every value and range of the list (IEEE 1800-2017
-    /// §11.4.13).
+    /// Integral set membership (IEEE 1800-2017 §11.4.13). Size the operands
+    /// before evaluating them, including expressions inside a range.
     pub(crate) fn inside(&mut self, inside: &ast::InsideExpr, want: bool) -> Evaluated {
-        let node = inside.syntax();
         let Some(operand) = inside.operand() else {
-            return self.error(node.text_range(), "`inside` has no operand");
+            return self.error(inside.syntax().text_range(), "`inside` has no operand");
         };
-        let evaluated = self.value_of_node(&operand, SELF, want);
-        if evaluated.ty == DataType::Error {
-            return Self::poison();
+        let mut items = Vec::new();
+        for item in inside.values() {
+            if let Some(range) = ast::ValueRange::cast(item.clone()) {
+                let mut bounds = range.bounds();
+                let (Some(low), Some(high)) = (bounds.next(), bounds.next()) else {
+                    return self.error(item.text_range(), "a range of `inside` is `[low:high]`");
+                };
+                items.push((low, Some(high)));
+            } else {
+                items.push((item, None));
+            }
         }
-        if !evaluated.ty.is_integral() {
-            return self.error(
-                operand.text_range(),
-                format!(
-                    "the operand of `inside` shall be integral, and this is a {}",
-                    evaluated.ty
-                ),
-            );
+        let mut width = 0;
+        let mut sign = Sign::Signed;
+        let members = items
+            .iter()
+            .flat_map(|(low, high)| std::iter::once(low).chain(high));
+        for node in std::iter::once(&operand).chain(members) {
+            let ty = self.value_of_node(node, SELF, false).ty;
+            let Some(bits) = ty.bit_width() else {
+                if ty == DataType::Error {
+                    return Self::poison();
+                }
+                return self.error(
+                    node.text_range(),
+                    format!("an operand of `inside` shall be integral, and this is a {ty}"),
+                );
+            };
+            width = width.max(bits);
+            sign = signs_together(sign, ty.sign().unwrap_or_default());
         }
-        let bits = evaluated
-            .value
-            .as_ref()
-            .filter(|_| want)
-            .and_then(integral_bits);
-        let sign = evaluated.ty.sign().unwrap_or_default();
+        if !want {
+            return flag(None);
+        }
+        if let Err(message) = checked_width(width, "the comparison") {
+            return self.error(inside.syntax().text_range(), message);
+        }
         let at = Context {
-            width: evaluated.ty.bit_width(),
+            width: Some(width),
             sign: Some(sign),
             zero_replication: false,
         };
+        let mut bits = |node: &SyntaxNode| {
+            self.value_of_node(node, at, true)
+                .value
+                .as_ref()
+                .and_then(integral_bits)
+                .map(|bits| bits.resized(width, sign))
+        };
+        let Some(value) = bits(&operand) else {
+            return Self::poison();
+        };
         let mut result = Bit::Zero;
-        for candidate in inside.values() {
-            let bit = if candidate.kind() == SyntaxKind::VALUE_RANGE {
-                let bounds: Vec<SyntaxNode> = ast::ValueRange::cast(candidate.clone())
-                    .map(|range| range.bounds().collect())
-                    .unwrap_or_default();
-                match bounds.as_slice() {
-                    [low, high] => {
-                        let low = self.value_of_node(low, at, want);
-                        let high = self.value_of_node(high, at, want);
-                        if low.ty == DataType::Error || high.ty == DataType::Error {
-                            return Self::poison();
-                        }
-                        let low = low.value.as_ref().and_then(integral_bits);
-                        let high = high.value.as_ref().and_then(integral_bits);
-                        match (&bits, low, high) {
-                            (Some(bits), Some(low), Some(high))
-                                if low.is_two_state() && high.is_two_state() =>
-                            {
-                                let low = bits.ge(&low, sign);
-                                let high = bits.le(&high, sign);
-                                match (low, high) {
-                                    (Bit::Zero, _) | (_, Bit::Zero) => Bit::Zero,
-                                    (Bit::One, Bit::One) => Bit::One,
-                                    _ => Bit::X,
-                                }
-                            }
-                            _ => Bit::X,
-                        }
-                    }
-                    _ => {
-                        return self.error(
-                            candidate.text_range(),
-                            "a range of `inside` is `[low:high]`",
-                        );
-                    }
-                }
-            } else {
-                let candidate = self.value_of_node(&candidate, SELF, want);
-                if candidate.ty == DataType::Error {
+        for (low, high) in items {
+            let Some(low) = bits(&low) else {
+                return Self::poison();
+            };
+            let matched = if let Some(high) = high {
+                let Some(high) = bits(&high) else {
                     return Self::poison();
-                }
-                match (&bits, candidate.value.as_ref().and_then(integral_bits)) {
-                    (Some(bits), Some(other)) => wildcard_eq(bits, &other),
+                };
+                match (value.ge(&low, sign), value.le(&high, sign)) {
+                    (Bit::Zero, _) | (_, Bit::Zero) => Bit::Zero,
+                    (Bit::One, Bit::One) => Bit::One,
                     _ => Bit::X,
                 }
+            } else {
+                wildcard_eq(&value, &low)
             };
-            result = bit_or(result, bit);
+            result = bit_or(result, matched);
         }
-        flag(bits.map(|_| result))
+        flag(Some(result))
     }
 
     /// A streaming concatenation `{<< [size] { ... }}` or `{>> [size] { ... }}`:

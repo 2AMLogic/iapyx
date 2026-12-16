@@ -288,6 +288,14 @@ fn systemverilog_cases() -> Vec<Case> {
         "{e1, e2}",
         "u8 inside {8'hA5, 8'h5A}",
         "u8 inside {8'h5A}",
+        "4'd1 inside {8'h11}",
+        "8'h11 inside {4'd1}",
+        "4'shf inside {[8'd1:8'hff]}",
+        "(4'd15 + 4'd1) inside {8'd16}",
+        "set_nested()",
+        "default_locals()",
+        "named_args(.b(8), .a(4))",
+        "named_args(.b(8))",
         "u4 inside {[4'd5:4'd12]}",
         "s8 inside {[-150:-50]}",
         "i inside {[1:2], [3:4], [99:101]}",
@@ -406,13 +414,9 @@ const MULTIDIMENSIONAL: &str = " localparam logic [1:0][3:0] M2 = 8'hA5;";
 /// The module a set of cases is written into.
 pub fn module(fixture: &Fixture, cases: &[Case]) -> String {
     let mut source = String::from("`timescale 1ns/1ps\nmodule top;\n");
-    if fixture.language.is_systemverilog() {
-        source.push_str(SV_DECLARATIONS);
-    } else {
-        source.push_str(VERILOG.declarations);
-        source.push('\n');
-        source.push_str(VERILOG.functions);
-    }
+    source.push_str(fixture.declarations);
+    source.push('\n');
+    source.push_str(fixture.functions);
     if cases.iter().any(|case| case.text.contains("M2")) {
         source.push_str(MULTIDIMENSIONAL);
     }
@@ -805,7 +809,10 @@ fn known_in(cases: &[Case], output: &str) -> Vec<Case> {
 const SV: Fixture = Fixture {
     language: Language::SystemVerilog,
     declarations: SV_DECLARATIONS,
-    functions: "",
+    functions: "function automatic logic [7:0] set_nested(); logic [1:0][3:0] v; \
+                v=0; v[1][2]=1'b1; return v; endfunction \
+                function automatic logic default_locals(); bit y; return y; endfunction \
+                function automatic int named_args(input int a=2, input int b=3); return 10*a+b; endfunction",
 };
 
 #[test]

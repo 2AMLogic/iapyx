@@ -289,13 +289,12 @@ fn bit_value(value: bool) -> iapyx::typing::Value {
     iapyx::typing::Value::bit(value)
 }
 
-/// A packed union is one vector as wide as its widest member, and every
-/// member starts at bit 0.
+/// An untagged packed union overlays equal-width members at bit zero.
 #[test]
-fn packed_unions_take_their_widest_member() {
+fn packed_unions_require_equal_member_widths() {
     let scope = scope_of_sv(
         "typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t; \
-         typedef union packed { logic [7:0] whole; pair_t parts; logic [1:0] low; } pu_t; \
+         typedef union packed { logic [7:0] whole; pair_t parts; } pu_t; \
          localparam pu_t U = 8'hAB;",
     );
     let ty = scope.get("U").unwrap().ty().unwrap();
@@ -304,11 +303,24 @@ fn packed_unions_take_their_widest_member() {
     assert_eq!(eval_sv(&scope, "U.whole").to_string(), "8'b10101011");
     assert_eq!(eval_sv(&scope, "U.parts.hi").to_u128(), Some(0xA));
     assert_eq!(eval_sv(&scope, "U.parts.lo").to_u128(), Some(0xB));
-    assert_eq!(eval_sv(&scope, "U.low").to_u128(), Some(3));
+    use iapyx_syntax::ast::{AstNode, ModuleDecl};
+    use iapyx_syntax::{Language, SyntaxKind};
+    let source = "module m; typedef union packed { logic [7:0] hi; logic [1:0] lo; } ut; endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok());
+    let module =
+        ModuleDecl::cast(parse.syntax().child_node(SyntaxKind::MODULE_DECL).unwrap()).unwrap();
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    scope.add_item(&module.items().next().unwrap(), &mut diagnostics);
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
     assert_eq!(
-        typed_sv(&scope, "U.low"),
-        DataType::vector(2, Sign::Unsigned)
+        &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+        "lo"
     );
+    assert!(errors[0].message.contains("8"), "{:?}", errors[0]);
+    assert!(errors[0].message.contains("2"), "{:?}", errors[0]);
 }
 
 /// A struct or union that is not packed is an aggregate: it has no bits, and
@@ -1241,4 +1253,140 @@ fn oversized_replication_counts_and_slice_sizes_are_reported() {
         assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
         assert!(diagnostics.has_errors(), "{expression}");
     }
+}
+
+#[test]
+fn inside_compares_the_full_width_and_signedness() {
+    let scope = MapScope::new();
+    for (expr, expected) in [
+        ("4'd1 inside {8'h11}", false),
+        ("8'h11 inside {4'd1}", false),
+        ("4'shf inside {[8'd1:8'hff]}", true),
+        ("4'shf inside {8'shff}", true),
+        ("4'shf inside {8'd15}", true),
+        ("(4'd15 + 4'd1) inside {4'd0, 8'd17}", false),
+        ("8'h11 inside {4'b???1}", false),
+        ("(4'd15 + 4'd1) inside {8'd16}", true),
+    ] {
+        assert_eq!(eval_sv(&scope, expr), Value::bit(expected), "{expr}");
+    }
+}
+
+#[test]
+fn nested_packed_assignments_update_only_the_selected_bits() {
+    let scope = scope_of_sv(
+        "function automatic logic [7:0] put(input integer i, j); logic [1:0][3:0] v; \
+         v = 0; v[i][j] = 1'b1; return v; endfunction \
+         function automatic logic [7:0] add(); logic [0:1][7:4] v; \
+         v = 8'h19; v[0][5:4] += 2; v[1][6]++; return v; endfunction",
+    );
+    for (call, value) in [
+        ("put(1,2)", 0x40),
+        ("put(0,4)", 0),
+        ("put(1,-1)", 0),
+        ("put(2,2)", 0),
+        ("put('x,2)", 0),
+        ("add()", 0x3d),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_u128(), Some(value), "{call}");
+    }
+}
+
+#[test]
+fn calls_bind_actuals_to_formals_in_both_typing_modes() {
+    let scope = scope_of_sv(
+        "localparam P = 6; int v; function automatic int from_default(input int P=2, input int b=P); return b; endfunction \
+         function automatic int pick(input int a=2, input int b=3); return 10*a+b; endfunction \
+         function automatic int need(input int a, input int b); return a+b; endfunction",
+    );
+    for (call, result) in [
+        ("pick(.b(8), .a(4))", 48),
+        ("pick(.b(8))", 28),
+        ("pick(4, .b(8))", 48),
+        ("pick(,8)", 28),
+        ("pick(.b())", 23),
+        ("from_default(7)", 6),
+    ] {
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(result), "{call}");
+    }
+    assert_eq!(typed_sv(&scope, "pick(.b(v))"), DataType::int());
+    for call in [
+        "need(3)",
+        "need(1,2,3)",
+        "need(.b(3))",
+        "pick(.q(3))",
+        "pick(1,.a(2))",
+        "pick(.a(1),3)",
+        "need(,2)",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, call, &mut diagnostics),
+            DataType::Error,
+            "{call}"
+        );
+        assert!(!diagnostics.errors().is_empty(), "{call}");
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, call, &mut diagnostics).is_none(),
+            "{call}"
+        );
+        assert!(!diagnostics.errors().is_empty(), "{call}");
+    }
+}
+
+#[test]
+fn function_defaults_follow_the_declared_type() {
+    let scope = scope_of_sv(
+        "function automatic logic b(); bit y; return y; endfunction \
+         function automatic real r(); real y; return y; endfunction \
+         function automatic int bare(); endfunction \
+         function automatic logic nested(); begin logic y; return y; end endfunction \
+         function automatic bit textval(); string s; return s == \"\"; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "b()").to_u128(), Some(0));
+    assert_eq!(eval_sv(&scope, "r()").as_real(), Some(0.0));
+    assert_eq!(eval_sv(&scope, "bare()").to_i128(), Some(0));
+    assert!(eval_sv(&scope, "nested()").is_unknown());
+    assert_eq!(eval_sv(&scope, "textval()").to_u128(), Some(1));
+}
+
+#[test]
+fn shortreal_conversions_keep_binary32_precision_and_type() {
+    let scope = scope_of_sv("logic [31:0] v;");
+    for expr in ["shortreal'(32'd16777217)", "shortreal'(16777217.0)"] {
+        assert_eq!(eval_sv(&scope, expr).as_real(), Some(16777216.0), "{expr}");
+    }
+    assert_eq!(
+        eval_sv(&scope, "shortreal'(-256'sd1)").as_real(),
+        Some(-1.0)
+    );
+    let just_above_midpoint = (1_u64 << 55) + (1_u64 << 31) + 1;
+    assert_eq!(
+        eval_sv(&scope, &format!("shortreal'(64'd{just_above_midpoint})")).as_real(),
+        Some(f64::from(just_above_midpoint as f32))
+    );
+    for arg in ["32'h3f800000", "32'bx", "v"] {
+        assert_eq!(
+            typed_sv(&scope, &format!("$bitstoshortreal({arg})")),
+            DataType::shortreal()
+        );
+    }
+    assert_eq!(
+        eval_sv(&scope, "$bitstoshortreal(32'h3f800000)").as_real(),
+        Some(1.0)
+    );
+    assert!(eval_sv(&scope, "$bitstoshortreal(32'bx)").is_unknown());
+}
+
+#[test]
+fn bits_requires_a_bit_stream_type() {
+    let scope = scope_of_sv("real r;");
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "$bits(r)", &mut diagnostics).is_none());
+    assert!(diagnostics
+        .messages()
+        .iter()
+        .any(|msg| msg.contains("bit-stream") && msg.contains("real")));
 }

@@ -223,13 +223,15 @@ impl Value {
                 }
             }
             DataType::Enum(enumeration) => self.convert_to(&enumeration.base),
-            DataType::Real(_) => match self {
-                Value::Real(real) => Value::Real(match target {
-                    DataType::Real(RealType::Shortreal) => *real as f32 as f64,
-                    _ => *real,
-                }),
-                value => Value::Real(value.as_real().unwrap_or(f64::NAN)),
-            },
+            DataType::Real(RealType::Shortreal) => {
+                let rounded = match self {
+                    Value::Int(bits, sign) => shortreal_of_bits(bits, *sign),
+                    Value::Real(real) => *real as f32,
+                    Value::Str(_) => f32::NAN,
+                };
+                Value::Real(f64::from(rounded))
+            }
+            DataType::Real(_) => Value::Real(self.as_real().unwrap_or(f64::NAN)),
             DataType::String => match self {
                 Value::Str(_) => self.clone(),
                 Value::Real(real) => Value::Str(real.to_string()),
@@ -254,6 +256,36 @@ impl Value {
             Value::Int(bits, _) => (0..bits.width()).all(|i| bits.bit(i) == bit),
             Value::Real(_) | Value::Str(_) => false,
         }
+    }
+}
+
+/// Round an integer directly to binary32. Rounding via binary64 can lose
+/// the bit that decides which side of a binary32 midpoint the integer is on.
+fn shortreal_of_bits(bits: &Vec4, sign: Sign) -> f32 {
+    if !bits.is_two_state() {
+        return f32::NAN;
+    }
+    let negative = sign.is_signed() && bits.width() > 0 && bits.bit(bits.width() - 1) == Bit::One;
+    let absolute;
+    let magnitude = if negative {
+        absolute = bits.neg(bits.width(), sign);
+        &absolute
+    } else {
+        bits
+    };
+    // Every finite binary32 magnitude fits in an unsigned 128-bit integer.
+    let value = if (128..magnitude.width()).any(|i| magnitude.bit(i) == Bit::One) {
+        f32::INFINITY
+    } else {
+        magnitude
+            .resized(magnitude.width().min(128), Sign::Unsigned)
+            .to_u128()
+            .unwrap_or(0) as f32
+    };
+    if negative {
+        -value
+    } else {
+        value
     }
 }
 

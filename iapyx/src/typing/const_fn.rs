@@ -16,8 +16,8 @@ use iapyx_syntax::{SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::DataType;
-use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
-use crate::typing::expr::{integral_bits, signs_together};
+use crate::typing::evaluator::{Context, Evaluated, Evaluator};
+use crate::typing::expr::{integral_bits, signs_together, Selection};
 use crate::typing::scope::{Binding, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
@@ -87,13 +87,17 @@ fn fail(evaluator: &mut Evaluator<'_>, range: TextRange, message: impl Into<Stri
     Err(())
 }
 
-/// The initial value of a variable of a type: `x` in an integral type, NaN
-/// in a real, nothing in an aggregate.
+/// Default initialization of the types represented by a constant value
+/// (IEEE 1800-2017 Table 6-7).
 fn initial(ty: &DataType) -> Option<Value> {
-    match ty.bit_width() {
-        Some(width) => Some(Value::unknown(width, ty.sign().unwrap_or_default())),
-        None if ty.is_real() => Some(Value::Real(f64::NAN)),
-        None => None,
+    if let Some(width) = ty.bit_width() {
+        let bit = if ty.is_two_state() { Bit::Zero } else { Bit::X };
+        return Some(Value::filled(bit, width, ty.sign().unwrap_or_default()));
+    }
+    match ty {
+        DataType::Real(_) => Some(Value::Real(0.0)),
+        DataType::String => Some(Value::Str(String::new())),
+        _ => None,
     }
 }
 
@@ -133,21 +137,17 @@ impl Evaluator<'_> {
         if return_type == DataType::Error {
             return Self::poison();
         }
-        let args = self.arguments(call);
-        if !want {
-            let mut valid = true;
-            for argument in args.iter().filter(|argument| argument.expr().is_some()) {
-                valid &= self.argument(argument, SELF, false).ty != DataType::Error;
-            }
-            return if valid {
-                Evaluated::new(return_type, None)
-            } else {
-                Self::poison()
-            };
-        }
-        let Some(name) = function.name().map(str::to_owned) else {
+        let Some(name) = function.name() else {
             return self.error(node.text_range(), "the function has no name");
         };
+        let args = self.arguments(call);
+        let Some(variables) = self.bind_arguments(function, name, &args, node.text_range(), want)
+        else {
+            return Self::poison();
+        };
+        if !want {
+            return Evaluated::new(return_type, None);
+        }
         if self.spendings.calls.get() >= self.options.max_call_depth {
             return self.error(
                 node.text_range(),
@@ -157,8 +157,7 @@ impl Evaluator<'_> {
                 ),
             );
         }
-        let Some(mut frame) = self.frame(function, &name, &args, node.text_range(), &return_type)
-        else {
+        let Some(mut frame) = self.frame(function, name, variables, &return_type) else {
             return Evaluated::new(return_type, None);
         };
         self.spendings.calls.set(self.spendings.calls.get() + 1);
@@ -167,18 +166,106 @@ impl Evaluator<'_> {
         Evaluated::new(return_type, result)
     }
 
-    /// The frame of a call: the arguments bound to the function's ports,
-    /// what the body declares and the function's name, each holding `x`
-    /// until its initial value is read.
-    fn frame(
+    /// Match positional and named actuals to their ports before reading any
+    /// values. Omitted arguments use their declaration-scope defaults (§13.5).
+    fn bind_arguments(
         &mut self,
         function: &ast::FunctionDecl,
         name: &str,
         args: &[ast::Arg],
         range: TextRange,
-        return_type: &DataType,
-    ) -> Option<Frame> {
+        want: bool,
+    ) -> Option<BTreeMap<String, Binding>> {
         let ports: Vec<ast::TfPort> = function.ports().collect();
+        let actuals = self.match_arguments(name, &ports, args, range)?;
+        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
+        let mut variables = BTreeMap::new();
+        // What the body declares, by name: a port with no type of its own
+        // has the type of its declaration in the body, as `input n;
+        // integer n;` makes `n` an integer (IEEE 1364-2005 §10.2.1).
+        let mut declared: BTreeMap<String, DataType> = BTreeMap::new();
+        for item in function.items() {
+            if let ast::Item::Var(decl) = ast::Item::from_node(item) {
+                for item in decl.names() {
+                    let Some(name) = item.name() else { continue };
+                    if ports.iter().any(|port| port.name() == Some(name)) {
+                        let mut signature = self.in_scope(declaring_scope);
+                        let ty = signature
+                            .type_in(decl.syntax())
+                            .unwrap_or_else(DataType::logic);
+                        declared.insert(name.to_owned(), signature.with_dimensions(&ty, &item));
+                    }
+                }
+            }
+        }
+        // A port with no type of its own has the type of the port before it,
+        // as `input int a, b` makes `b` an `int` too (IEEE 1800-2017 §13.3).
+        let mut previous = None;
+        for (port, actual) in ports.iter().zip(actuals) {
+            let Some(port_name) = port.name().map(str::to_owned) else {
+                continue;
+            };
+            let own = self.in_scope(declaring_scope).type_in(port.syntax());
+            let port_type = own
+                .clone()
+                .or_else(|| declared.get(&port_name).cloned())
+                .or_else(|| previous.clone())
+                .unwrap_or_else(DataType::logic);
+            if own.is_some() {
+                previous = own;
+            }
+            if port_type == DataType::Error {
+                return None;
+            }
+            let ctx = Context::of_target(&port_type);
+            let supplied = actual.filter(|argument| match argument.expr() {
+                None => false,
+                Some(ast::Expr::Node(ast::ExprKind::Paren(paren))) => paren.inner().is_some(),
+                Some(_) => true,
+            });
+            let evaluated = if let Some(argument) = supplied {
+                self.argument(argument, ctx, want)
+            } else if let Some(default) = port.default_value() {
+                self.in_scope(declaring_scope)
+                    .value_of_node(&default, ctx, want)
+            } else {
+                self.diags.error(
+                    range,
+                    format!("the argument `{port_name}` of `{name}` has no default value"),
+                );
+                return None;
+            };
+            if evaluated.ty == DataType::Error {
+                return None;
+            }
+            if want && evaluated.value.is_none() {
+                self.diags.error(
+                    range,
+                    format!("the argument `{port_name}` of `{name}` is not a constant"),
+                );
+                return None;
+            }
+            let value = evaluated.value.map(|v| v.convert_to(&port_type));
+            variables.insert(
+                port_name,
+                Binding::Value {
+                    ty: port_type,
+                    value,
+                },
+            );
+        }
+        Some(variables)
+    }
+
+    /// Place actual arguments in declaration order. An empty slot may
+    /// use the corresponding formal's default when the call is bound.
+    fn match_arguments<'a>(
+        &mut self,
+        name: &str,
+        ports: &[ast::TfPort],
+        args: &'a [ast::Arg],
+        range: TextRange,
+    ) -> Option<Vec<Option<&'a ast::Arg>>> {
         let required = ports
             .iter()
             .filter(|port| port.default_value().is_none())
@@ -209,85 +296,53 @@ impl Evaluator<'_> {
             );
             return None;
         }
-        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
-        let mut variables = BTreeMap::new();
-        let mut initializers: Vec<(String, DataType, SyntaxNode)> = Vec::new();
-        // What the body declares, by name: a port with no type of its own
-        // has the type of its declaration in the body, as `input n;
-        // integer n;` makes `n` an integer (IEEE 1364-2005 §10.2.1).
-        let mut declared: BTreeMap<String, DataType> = BTreeMap::new();
-        for item in function.items() {
-            if let ast::Item::Var(decl) = ast::Item::from_node(item.clone()) {
-                let mut signature = self.in_scope(declaring_scope);
-                let ty = signature
-                    .type_in(decl.syntax())
-                    .unwrap_or_else(DataType::logic);
-                for name in decl.names() {
-                    if let Some(text) = name.name() {
-                        declared.insert(text.to_owned(), signature.with_dimensions(&ty, &name));
-                    }
-                }
-            }
-        }
-        // A port with no type of its own has the type of the port before it,
-        // as `input int a, b` makes `b` an `int` too (IEEE 1800-2017 §13.3).
-        let mut previous = None;
-        for (index, port) in ports.iter().enumerate() {
-            let Some(port_name) = port.name().map(str::to_owned) else {
-                continue;
-            };
-            let own = self.in_scope(declaring_scope).type_in(port.syntax());
-            let port_type = own
-                .clone()
-                .or_else(|| declared.get(&port_name).cloned())
-                .or_else(|| previous.clone())
-                .unwrap_or_else(DataType::logic);
-            if own.is_some() {
-                previous = own;
-            }
-            if port_type == DataType::Error {
-                return None;
-            }
-            let value = match args.get(index).filter(|argument| argument.expr().is_some()) {
-                Some(argument) => self
-                    .argument(argument, Context::of_target(&port_type), true)
-                    .value
-                    .map(|value| value.convert_to(&port_type)),
-                provided => match port.default_value() {
-                    Some(default) => {
-                        initializers.push((port_name.clone(), port_type.clone(), default));
-                        initial(&port_type)
-                    }
-                    None if provided.is_some() => {
-                        self.diags.error(
-                            range,
-                            format!("the argument `{port_name}` of `{name}` is empty"),
-                        );
-                        return None;
-                    }
-                    None => {
-                        self.diags.error(
-                            range,
-                            format!(
-                                "`{name}` takes {} argument{}, not {}",
-                                ports.len(),
-                                if ports.len() == 1 { "" } else { "s" },
-                                args.len()
-                            ),
-                        );
-                        return None;
-                    }
-                },
-            };
-            let Some(value) = value else {
+        let mut actuals = vec![None; ports.len()];
+        let mut named = false;
+        for (index, argument) in args.iter().enumerate() {
+            let index = if let Some(port_name) = argument.name() {
+                named = true;
+                let Some(index) = ports.iter().position(|port| port.name() == Some(port_name))
+                else {
+                    self.diags.error(
+                        argument.syntax().text_range(),
+                        format!("`{name}` has no argument named `{port_name}`"),
+                    );
+                    return None;
+                };
+                index
+            } else if named {
                 self.diags.error(
-                    range,
-                    format!("the argument `{port_name}` of `{name}` is not a constant"),
+                    argument.syntax().text_range(),
+                    "a positional argument cannot follow a named argument",
                 );
                 return None;
+            } else {
+                index
             };
-            variables.insert(port_name, Binding::constant(port_type, value));
+            if actuals[index].replace(argument).is_some() {
+                self.diags.error(
+                    argument.syntax().text_range(),
+                    format!(
+                        "the argument `{}` of `{name}` is supplied twice",
+                        ports[index].name().unwrap_or_default()
+                    ),
+                );
+                return None;
+            }
         }
+        Some(actuals)
+    }
+
+    /// Initialize the locals and the implicit result after the arguments bind.
+    fn frame(
+        &mut self,
+        function: &ast::FunctionDecl,
+        name: &str,
+        mut variables: BTreeMap<String, Binding>,
+        return_type: &DataType,
+    ) -> Option<Frame> {
+        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
+        let mut initializers = Vec::new();
         for item in function.items() {
             if let ast::Item::Var(decl) = ast::Item::from_node(item.clone()) {
                 let mut signature = self.in_scope(declaring_scope);
@@ -308,12 +363,15 @@ impl Evaluator<'_> {
                         .get(&declared_name)
                         .and_then(|binding| binding.value().cloned())
                     {
-                        Some(value) => value.convert_to(&item_type),
-                        None => initial(&item_type).unwrap_or(Value::Real(f64::NAN)),
+                        Some(value) => Some(value.convert_to(&item_type)),
+                        None => initial(&item_type),
                     };
                     variables.insert(
                         declared_name.clone(),
-                        Binding::constant(item_type.clone(), start),
+                        Binding::Value {
+                            ty: item_type.clone(),
+                            value: start,
+                        },
                     );
                     if let Some(init) = declared.value() {
                         initializers.push((declared_name, item_type, init));
@@ -323,10 +381,10 @@ impl Evaluator<'_> {
         }
         variables.insert(
             name.to_owned(),
-            Binding::constant(
-                return_type.clone(),
-                initial(return_type).unwrap_or(Value::Real(f64::NAN)),
-            ),
+            Binding::Value {
+                ty: return_type.clone(),
+                value: initial(return_type),
+            },
         );
         let mut frame = Frame {
             name: name.to_owned(),
@@ -496,12 +554,16 @@ impl Frame {
             };
             let item_type = self.read(evaluator, |inner| inner.with_dimensions(&ty, &declared));
             let value = match declared.value() {
-                Some(init) => self.value_of(evaluator, &init, Some(&item_type)),
-                None => Ok(initial(&item_type).unwrap_or(Value::Real(f64::NAN))),
+                Some(init) => Some(self.value_of(evaluator, &init, Some(&item_type))?),
+                None => initial(&item_type),
             };
-            let previous = self
-                .variables
-                .insert(name.clone(), Binding::constant(item_type, value?));
+            let previous = self.variables.insert(
+                name.clone(),
+                Binding::Value {
+                    ty: item_type,
+                    value,
+                },
+            );
             self.shadowed
                 .last_mut()
                 .expect("an active scope")
@@ -941,102 +1003,61 @@ impl Frame {
             .filter_map(|element| element.into_token())
             .map(|token| token.kind())
             .find(|kind| is_compound_assignment(*kind));
-        let ty = self
-            .variables
-            .get(&name)
-            .and_then(|binding| binding.ty().cloned())
-            .unwrap_or(DataType::Error);
-        let current = self
-            .variables
-            .get(&name)
-            .and_then(|binding| binding.value().cloned());
+        let (ty, path) = self.selection_path(evaluator, &name, &selects)?;
         let right = self.value_of(evaluator, &value, Some(&ty))?;
         let new = if let Some(operator) = operator {
-            let Some(current) = current else {
-                return fail(
-                    evaluator,
-                    range,
-                    "the left-hand side of the assignment is not a value",
-                );
-            };
-            let selected = self.selected(&current, &selects, &ty, evaluator)?;
-            let (selected, selected_type) = selected;
-            let applied = apply(
-                operator,
-                &selected,
-                &right,
-                &selected_type,
-                evaluator,
-                range,
-            )?;
-            self.with_selection(&current, &selects, &ty, &applied, evaluator)?
+            let current = self.selected_value(evaluator, &name, &path, range)?;
+            apply(operator, &current, &right, &ty, evaluator, range)?
         } else {
-            match current {
-                Some(current) if !selects.is_empty() => {
-                    self.with_selection(&current, &selects, &ty, &right, evaluator)?
-                }
-                _ => right,
-            }
+            right
         };
-        self.store(&name, &selects, new)
+        self.store(&name, &path, new)
     }
 
-    /// What the selects name in `value`: the selected bits, and their type.
-    fn selected(
-        &mut self,
-        value: &Value,
-        selects: &[SyntaxNode],
-        ty: &DataType,
+    /// Resolve each select once, using the remaining packed dimensions to
+    /// interpret the next index.
+    fn selection_path(
+        &self,
         evaluator: &mut Evaluator<'_>,
-    ) -> Result<(Value, DataType), ()> {
-        let mut selected = value.clone();
-        let mut selected_type = ty.clone();
+        name: &str,
+        selects: &[SyntaxNode],
+    ) -> Result<(DataType, Vec<Selection>), ()> {
+        let mut ty = self
+            .variables
+            .get(name)
+            .and_then(Binding::ty)
+            .ok_or(())?
+            .clone();
+        let mut path = Vec::new();
         for select in selects {
             let (selection, width) = self
-                .read(evaluator, |inner| {
-                    inner.selection(&selected_type, select, true)
-                })
+                .read(evaluator, |inner| inner.selection(&ty, select, true))
                 .map_err(|_| ())?;
-            let Value::Int(bits, _) = &selected else {
-                return Err(());
-            };
-            selected = Value::Int(selection.of(bits), Sign::Unsigned);
-            selected_type = Evaluator::selected_type(&selected_type, width);
+            path.push(selection);
+            ty = Evaluator::selected_type(&ty, width);
         }
-        Ok((selected, selected_type))
+        Ok((ty, path))
     }
 
-    /// `value` with what the selects name replaced by `replacement`.
-    fn with_selection(
-        &mut self,
-        value: &Value,
-        selects: &[SyntaxNode],
-        ty: &DataType,
-        replacement: &Value,
+    fn selected_value(
+        &self,
         evaluator: &mut Evaluator<'_>,
+        name: &str,
+        path: &[Selection],
+        range: TextRange,
     ) -> Result<Value, ()> {
-        if selects.is_empty() {
-            return Ok(replacement.clone());
+        let Some(mut value) = self.variables.get(name).and_then(Binding::value).cloned() else {
+            return report(
+                evaluator,
+                range,
+                "the left-hand side of the assignment is not a value",
+            );
+        };
+        for selection in path {
+            let bits = value.bits().ok_or(())?;
+            value = Value::Int(selection.of(bits), Sign::Unsigned);
         }
-        let mut current = value.clone();
-        let mut current_type = ty.clone();
-        for select in selects {
-            let (selection, _) = self
-                .read(evaluator, |inner| {
-                    inner.selection(&current_type, select, true)
-                })
-                .map_err(|_| ())?;
-            let Value::Int(mut bits, sign) = current else {
-                return Err(());
-            };
-            let Some(replacement_bits) = integral_bits(replacement) else {
-                return Err(());
-            };
-            selection.store(&mut bits, &replacement_bits);
-            current_type = DataType::vector(bits.width(), sign);
-            current = Value::Int(bits, sign);
-        }
-        Ok(current)
+        Ok(value)
     }
 
     /// `++` or `--` as a statement: the left-hand side takes its value plus
@@ -1064,38 +1085,27 @@ impl Frame {
         range: TextRange,
     ) -> Ran {
         let (name, selects) = self.target(evaluator, lvalue)?;
-        let ty = self
-            .variables
-            .get(&name)
-            .and_then(|binding| binding.ty().cloned())
-            .unwrap_or(DataType::Error);
-        let Some(current) = self
-            .variables
-            .get(&name)
-            .and_then(|binding| binding.value().cloned())
-        else {
-            return fail(
-                evaluator,
-                range,
-                "the left-hand side of the increment is not a value",
-            );
-        };
-        let (selected, selected_type) = self.selected(&current, &selects, &ty, evaluator)?;
-        let one = Value::int(1, selected_type.bit_width().unwrap_or(32), Sign::Unsigned);
-        let applied = apply(kind, &selected, &one, &selected_type, evaluator, range)?;
-        let new = self.with_selection(&current, &selects, &ty, &applied, evaluator)?;
-        self.store(&name, &[], new)
+        let (ty, path) = self.selection_path(evaluator, &name, &selects)?;
+        let selected = self.selected_value(evaluator, &name, &path, range)?;
+        let one = Value::int(1, ty.bit_width().unwrap_or(32), Sign::Unsigned);
+        let new = apply(kind, &selected, &one, &ty, evaluator, range)?;
+        self.store(&name, &path, new)
     }
 
-    /// Stores a new value in a variable of the frame.
-    fn store(&mut self, name: &str, _selects: &[SyntaxNode], value: Value) -> Ran {
-        match self.variables.get_mut(name) {
-            Some(Binding::Value { ty, value: slot }) => {
-                *slot = Some(value.convert_to(ty));
-                Ok(Flow::Next)
-            }
-            _ => Err(()),
+    /// Stores a whole variable or only the destination bits of a packed select.
+    fn store(&mut self, name: &str, path: &[Selection], value: Value) -> Ran {
+        let Some(Binding::Value { ty, value: slot }) = self.variables.get_mut(name) else {
+            return Err(());
+        };
+        if path.is_empty() {
+            *slot = Some(value.convert_to(ty));
+        } else {
+            let Some(Value::Int(base, _)) = slot else {
+                return Err(());
+            };
+            Selection::store(path, base, value.bits().ok_or(())?, ty.is_two_state());
         }
+        Ok(Flow::Next)
     }
 }
 

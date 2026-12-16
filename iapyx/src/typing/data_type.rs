@@ -256,14 +256,14 @@ pub struct StructType {
 
 impl StructType {
     /// The bits of a packed struct, the sum of its members' widths, or of a
-    /// packed union, its widest member.
+    /// packed union, the common width of its members.
     pub fn width(&self) -> u32 {
-        let widths = self
+        let mut widths = self
             .members
             .iter()
             .filter_map(|member| member.ty.bit_width());
         if self.union {
-            widths.max().unwrap_or(0)
+            widths.next().unwrap_or(0)
         } else {
             widths.fold(0, |sum, width| sum.saturating_add(width))
         }
@@ -626,7 +626,7 @@ mod tests {
             true,
             true,
             vec![
-                ("a", DataType::vector(3, Sign::Unsigned)),
+                ("a", DataType::vector(5, Sign::Signed)),
                 ("b", DataType::vector(5, Sign::Unsigned)),
             ],
         );

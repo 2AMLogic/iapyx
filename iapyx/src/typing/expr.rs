@@ -95,7 +95,8 @@ pub(crate) fn truth_of(value: &Value) -> Option<bool> {
 pub(crate) fn wildcard_eq(a: &Vec4, b: &Vec4) -> Bit {
     let mut differs = false;
     let mut ambiguous = false;
-    for i in 0..a.width().min(b.width()) {
+    debug_assert_eq!(a.width(), b.width());
+    for i in 0..a.width() {
         let (left, right) = (a.bit(i), b.bit(i));
         if right.is_unknown() || left == right {
             continue;
@@ -130,26 +131,44 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
-    /// Maps each in-range result bit to its position in the base.
-    fn positions(&self, base_width: u32, width: u32) -> impl Iterator<Item = (u32, u32)> {
-        let lsb = self.lsb.unwrap_or(i128::MAX);
-        (0..self.width.min(width)).filter_map(move |bit| {
-            let index = u32::try_from(lsb.saturating_add(i128::from(bit))).ok()?;
-            (index < base_width).then_some((bit, index))
-        })
+    /// The position of a result bit in its immediate base. The caller checks
+    /// the base width, which may itself be the result of another selection.
+    fn position(&self, bit: u32) -> Option<u32> {
+        if bit >= self.width {
+            return None;
+        }
+        u32::try_from(self.lsb?.checked_add(i128::from(bit))?).ok()
     }
 
     pub(crate) fn of(&self, base: &Vec4) -> Vec4 {
         let mut selected = Vec4::unknown(self.width);
-        for (bit, index) in self.positions(base.width(), self.width) {
-            selected.set_bit(bit, base.bit(index));
+        for bit in 0..self.width {
+            if let Some(index) = self.position(bit).filter(|&i| i < base.width()) {
+                selected.set_bit(bit, base.bit(index));
+            }
         }
         selected
     }
 
-    pub(crate) fn store(&self, base: &mut Vec4, value: &Vec4) {
-        for (bit, index) in self.positions(base.width(), value.width()) {
-            base.set_bit(index, value.bit(bit));
+    /// Map a replacement bit back through every select to the original
+    /// variable. A bit outside any intermediate dimension has no destination.
+    pub(crate) fn store(path: &[Self], base: &mut Vec4, value: &Vec4, two_state: bool) {
+        for bit in 0..value.width() {
+            let index = path
+                .iter()
+                .rev()
+                .try_fold(bit, |i, select| select.position(i));
+            if let Some(index) = index.filter(|&i| i < base.width()) {
+                let result = value.bit(bit);
+                base.set_bit(
+                    index,
+                    if two_state && result.is_unknown() {
+                        Bit::Zero
+                    } else {
+                        result
+                    },
+                );
+            }
         }
     }
 }
