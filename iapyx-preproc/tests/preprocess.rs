@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use iapyx_preproc::diagnostic::Severity;
-use iapyx_preproc::{preprocess_with, Loader, Options, Preprocessed};
+use iapyx_preproc::{preprocess, preprocess_with, Loader, Options, Preprocessed};
 
 /// Sources held in memory, so a test needs no files on disk.
 #[derive(Default)]
@@ -62,6 +62,34 @@ fn squeezed(text: &str) -> String {
         .map(str::trim_start)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Sources in memory where the listed files are found but cannot be read, as
+/// one without permission to read it cannot.
+struct Locked<'a> {
+    readable: Memory,
+    unreadable: &'a [&'a str],
+}
+
+impl Loader for Locked<'_> {
+    fn load(&self, path: &Path) -> io::Result<Vec<u8>> {
+        if self.unreadable.contains(&path.to_string_lossy().as_ref()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "permission denied",
+            ));
+        }
+        self.readable.load(path)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.unreadable.contains(&path.to_string_lossy().as_ref()) || self.readable.exists(path)
+    }
+}
+
+fn run(loader: &dyn Loader, options: Options, files: &[&str]) -> Preprocessed {
+    let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+    preprocess_with(loader, &files, &options)
 }
 
 fn sources(sources: &[(&str, &str)], options: Options, files: &[&str]) -> Preprocessed {
@@ -387,6 +415,45 @@ fn includes_are_inlined_and_found_by_the_search_order() {
     assert!(missing.diagnostics[0]
         .message
         .contains("cannot find the include file"));
+}
+
+#[test]
+fn an_include_file_that_cannot_be_read_is_reported_at_the_include_directive() {
+    let locked = Locked {
+        readable: Memory::new(&[
+            ("top.v", "`include \"mid.vh\"\nmodule m;\nendmodule\n"),
+            ("mid.vh", "`include \"locked.vh\"\nwire mid;\n"),
+        ]),
+        unreadable: &["locked.vh"],
+    };
+    let out = run(&locked, Options::default(), &["top.v"]);
+    let rendered: Vec<String> = out.diagnostics.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        rendered,
+        ["mid.vh:1:1: error: cannot read locked.vh: permission denied"]
+    );
+    assert_eq!(out.diagnostics[0].primary.path, PathBuf::from("mid.vh"));
+    assert_eq!(squeezed(&out.text), "wire mid;\nmodule m;\nendmodule");
+    assert!(out.map.check().is_ok());
+
+    let locked = Locked {
+        readable: Memory::new(&[(
+            "top.v",
+            "`define DO_INC `include \"locked.vh\"\n`DO_INC\nmodule m;\nendmodule\n",
+        )]),
+        unreadable: &["locked.vh"],
+    };
+    let out = run(&locked, Options::default(), &["top.v"]);
+    let rendered: Vec<String> = out.diagnostics.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        rendered,
+        [concat!(
+            "top.v:1:16: error: cannot read locked.vh: permission denied\n",
+            "top.v:2:1: note: in this expansion of macro `DO_INC'\n",
+            "top.v:1:9: note: macro `DO_INC' defined here"
+        )]
+    );
+    assert_eq!(squeezed(&out.text), "module m;\nendmodule");
 }
 
 #[test]
@@ -755,6 +822,50 @@ fn files_on_the_command_line_share_one_macro_table() {
 }
 
 #[test]
+fn a_root_file_that_cannot_be_read_is_reported_by_name_and_the_other_roots_are_read() {
+    let locked = Locked {
+        readable: Memory::new(&[("top.v", "module m;\nendmodule\n")]),
+        unreadable: &["missing.v"],
+    };
+    for (files, text) in [
+        (vec!["missing.v"], ""),
+        (vec!["missing.v", "top.v"], "module m;\nendmodule"),
+        (vec!["top.v", "missing.v"], "module m;\nendmodule"),
+    ] {
+        let out = run(&locked, Options::default(), &files);
+        let rendered: Vec<String> = out.diagnostics.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            rendered,
+            ["missing.v: error: cannot read missing.v: permission denied"],
+            "{files:?}"
+        );
+        assert_eq!(out.diagnostics[0].primary.path, PathBuf::from("missing.v"));
+        assert!(out.diagnostics[0].primary.span.is_none(), "{files:?}");
+        assert_eq!(squeezed(&out.text), text, "{files:?}");
+        assert!(out.map.check().is_ok(), "{files:?}");
+    }
+}
+
+#[test]
+fn a_root_file_missing_from_disk_is_an_error_not_a_panic() {
+    let missing = std::env::temp_dir().join("iapyx-preproc-no-such-file.v");
+    assert!(!missing.exists());
+    let out = preprocess(std::slice::from_ref(&missing), &Options::default());
+    assert_eq!(out.text, "");
+    let rendered: Vec<String> = out.diagnostics.iter().map(ToString::to_string).collect();
+    assert_eq!(rendered.len(), 1, "{rendered:?}");
+    assert!(
+        rendered[0].starts_with(&format!(
+            "{}: error: cannot read {}: ",
+            missing.display(),
+            missing.display()
+        )),
+        "{rendered:?}"
+    );
+    assert_eq!(out.diagnostics[0].primary.path, missing);
+}
+
+#[test]
 fn every_output_byte_maps_to_a_file_position_through_the_expansion() {
     let text = concat!("`define PAIR(a,b) [a..b]\n", "wire `PAIR(3,\n4) x;\n",);
     let out = Memory::new(&[("top.v", text)]).one(text);
@@ -772,8 +883,8 @@ fn every_output_byte_maps_to_a_file_position_through_the_expansion() {
     let argument = out.map.position(three).unwrap();
     assert_eq!(argument.to_string(), "top.v:2:12");
     assert_eq!(
-        argument.span.start,
-        out.map.origin(three).unwrap().span.start
+        argument.span.map(|span| span.start),
+        Some(out.map.origin(three).unwrap().span.start)
     );
     let expansion = out.map.expansion(origin.expansion.unwrap());
     assert_eq!(expansion.name, "PAIR");
@@ -900,24 +1011,37 @@ fn comments_strings_and_unicode_pass_through_untouched() {
 }
 
 #[test]
-fn source_that_is_not_utf8_is_reported() {
+fn source_that_is_not_utf8_is_reported_by_name() {
     struct Bytes;
     impl Loader for Bytes {
         fn load(&self, path: &Path) -> io::Result<Vec<u8>> {
-            Ok(if path.ends_with("bad.v") {
-                vec![b'w', 0xff]
-            } else {
-                b"ok".to_vec()
+            Ok(match path.to_string_lossy().as_ref() {
+                "bad.v" => vec![b'w', 0xff],
+                "top.v" => b"`include \"bad.v\"\n".to_vec(),
+                _ => b"ok".to_vec(),
             })
         }
+
+        fn exists(&self, path: &Path) -> bool {
+            matches!(path.to_string_lossy().as_ref(), "bad.v" | "top.v")
+        }
     }
-    let files = vec![PathBuf::from("good.v"), PathBuf::from("bad.v")];
-    let out = preprocess_with(&Bytes, &files, &Options::default());
-    assert_eq!(out.text, "ok\n");
-    assert!(out
-        .diagnostics
-        .iter()
-        .any(|d| d.message.contains("not UTF-8")));
+    for (files, text) in [(vec!["bad.v"], ""), (vec!["good.v", "bad.v"], "ok\n")] {
+        let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+        let out = preprocess_with(&Bytes, &files, &Options::default());
+        assert_eq!(
+            out.diagnostics[0].to_string(),
+            "bad.v: error: bad.v is not UTF-8 text"
+        );
+        assert_eq!(out.diagnostics[0].primary.path, PathBuf::from("bad.v"));
+        assert!(out.diagnostics[0].primary.span.is_none());
+        assert_eq!(out.text, text);
+    }
+    let out = preprocess_with(&Bytes, &[PathBuf::from("top.v")], &Options::default());
+    assert_eq!(
+        out.diagnostics[0].to_string(),
+        "top.v:1:1: error: bad.v is not UTF-8 text"
+    );
 }
 
 #[test]
