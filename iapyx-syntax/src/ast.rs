@@ -986,6 +986,7 @@ pub enum GenerateKind {
     Case(GenerateCase),
     For(GenerateFor),
     Block(GenerateBlock),
+    CheckerItem(CheckerItem),
     Item(Item),
 }
 
@@ -1000,6 +1001,7 @@ impl GenerateItem {
             GENERATE_CASE => GenerateKind::Case(GenerateCase::from_syntax(inner)),
             GENERATE_FOR => GenerateKind::For(GenerateFor::from_syntax(inner)),
             GENERATE_BLOCK => GenerateKind::Block(GenerateBlock::from_syntax(inner)),
+            CHECKER_ITEM => GenerateKind::CheckerItem(CheckerItem::from_syntax(inner)),
             MODULE_ITEM => GenerateKind::Item(Item::from_node(inner)),
             _ => GenerateKind::Item(Item::Error(self.0.clone())),
         }
@@ -1370,10 +1372,7 @@ impl VarDecl {
     /// (IEEE 1800 §18.4): a property of a class or a variable of a checker
     /// (§17).
     pub fn is_rand(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| !matches!(token.kind(), DECL_ITEM | DATA_TYPE))
-            .any(|token| matches!(token.kind(), KW_rand | KW_randc))
+        direct_tokens(&self.0).any(|token| matches!(token.kind(), KW_rand | KW_randc))
     }
 
     /// The lifetime the declaration names: `automatic` or `static`.
@@ -1611,15 +1610,14 @@ impl TaskDecl {
 }
 
 impl TfPort {
-    /// The port's name. An attribute before the port names none of its
-    /// own: a name inside a declaration is the port's.
+    /// The name from the port's declarator, when present.
     pub fn name(&self) -> Option<&str> {
-        self.0
-            .child_node(DECL_ITEM)
-            .and_then(|item| item.child_node(NAME))
-            .map(|name| self.0.text_at(name.text_range()))
-            .or_else(|| name_of(&self.0))
-            .or_else(|| self.0.descendant_text(NAME))
+        if let Some(item) = self.0.child_node(DECL_ITEM) {
+            item.child_node(NAME)
+                .map(|name| self.0.text_at(name.text_range()))
+        } else {
+            name_of(&self.0)
+        }
     }
 
     /// The direction: `input`, `output`, `inout`, `ref` or none.
@@ -1649,7 +1647,7 @@ impl TfPort {
         self.0
             .child_node(DECL_ITEM)
             .and_then(DeclItem::cast)
-            .and_then(|item| item.value())
+            .and_then(|item| item.child(EVENT_EXPR).or_else(|| item.value()))
     }
 
     /// Whether the port is a `reg`.
@@ -4932,7 +4930,7 @@ impl CheckerDecl {
     }
 }
 
-/// A checker item, by what it declares (§A.1.5).
+/// A checker body or generate item (§A.1.8).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum CheckerItemKind {
     /// A data declaration, a random variable included.
@@ -4959,11 +4957,19 @@ pub enum CheckerItemKind {
     Genvar(SyntaxNode),
     /// A clocking block, `default clocking` or `global clocking`.
     Clocking(ClockingDecl),
-    /// `default disable iff ( expression ) ;` (§16.15).
+    /// `default disable iff expression_or_dist ;` (§16.15).
     DefaultDisable(DefaultDisableDecl),
     /// A concurrent assertion, or a deferred immediate assertion (§16.4),
     /// that stands in the body.
     Assertion(SyntaxNode),
+    /// An `initial`, `always` or `final` process.
+    Process(SyntaxNode),
+    /// A continuous assignment.
+    Assign(ContAssign),
+    /// A checker instance, an alternative of a concurrent assertion item.
+    Instantiation(Instantiation),
+    /// An empty checker item.
+    Empty,
     /// A generate construct that stands in the body: an `if`, a `case`, a
     /// `for` or a region.
     Generate(SyntaxNode),
@@ -4983,7 +4989,11 @@ impl CheckerItem {
     /// What the item declares.
     pub fn kind(&self) -> CheckerItemKind {
         let Some(inner) = self.inner() else {
-            return CheckerItemKind::Error(self.0.clone());
+            return if has_direct_token(&self.0, SEMI) {
+                CheckerItemKind::Empty
+            } else {
+                CheckerItemKind::Error(self.0.clone())
+            };
         };
         match inner.kind() {
             VAR_DECL => CheckerItemKind::Data(VarDecl::from_syntax(inner)),
@@ -5002,6 +5012,9 @@ impl CheckerItem {
                 CheckerItemKind::DefaultDisable(DefaultDisableDecl::from_syntax(inner))
             }
             CONCURRENT_ASSERTION | IMMEDIATE_ASSERTION => CheckerItemKind::Assertion(inner),
+            INITIAL | ALWAYS | FINAL => CheckerItemKind::Process(inner),
+            CONT_ASSIGN => CheckerItemKind::Assign(ContAssign::from_syntax(inner)),
+            INSTANTIATION => CheckerItemKind::Instantiation(Instantiation::from_syntax(inner)),
             GENERATE_IF | GENERATE_CASE | GENERATE_FOR | GENERATE_REGION => {
                 CheckerItemKind::Generate(inner)
             }

@@ -325,51 +325,38 @@ the file still parses.
   an empty concatenation `{}` is the empty queue or string (§5.11).
 - `(lvalue = expression)` and `(lvalue += expression)` are assignments
   within an expression, in parentheses (§11.3.6).
-- A checker (§17, §A.1.5) is a `CHECKER_DECL`: `checker name [ ( ports )
-  ] ; { item } endchecker [: name]`, a description of the compilation
-  unit or an item wherever a module's body takes one. A port is a
-  `TF_PORT` with its attributes, an optional `input` or `output`
+- A checker (§17, §A.1.5) is a `CHECKER_DECL` at compilation-unit scope or
+  in a module body. The form is
+  `checker name [ ( ports ) ] ; { item } endchecker [: name]`.
+  Each `TF_PORT` takes attributes, an optional `input` or `output`
   direction, a `property_formal_type` (`data_type_or_implicit`,
-  `sequence`, `property` or `untyped`) and an optional default read as a
-  `property_actual_arg` (§A.2.10), so a sequence or a property may be the
-  default. `CheckerDecl::ports` gives them as `ArgList::ports` does for a
-  property, with `TfPort::direction` and `TfPort::default_value`; a
-  default is the value of the port's `DECL_ITEM`, so an attribute before
-  the port is not taken for its name. Each item of the body is a
-  `CHECKER_ITEM`, and `CheckerItem::kind` says what it declares: a data
-  declaration, a `rand` variable included (`VarDecl::is_rand`), a
-  `typedef`, a package import, a `nettype`, a function, a nested checker,
-  a property, a sequence, a `let`, a covergroup, a `genvar`, a clocking
-  block, a `default disable iff`, an assertion that stands in the body, a
-  generate construct or an elaboration system task. `CheckerDecl::name`
-  and `CheckerDecl::end_label` give its names. A checker takes no
-  parameter port list: `checker c #(...)` is reported once, and the list
-  is kept.
-- What a module's body admits and a checker does not, a task, a process,
-  a parameter, a net or an instantiation, is reported once and then read
-  as the item it would be, so it is skipped whole and the body goes on
-  after it. An immediate assertion in a checker body is deferred (§16.4):
-  `assert (x);` is reported, and `assert #0 (x);` and `assert final (x);`
-  are read. Inside a checker's generate blocks the items are read as a
-  module's are. `overload_declaration`, which A.1.5 lists among the
-  checker items, is not read.
-- The references disagree on the checker, and Icarus Verilog 13.0 is no
-  oracle for it: `-g2012` reports a syntax error on every checker.
-  Verilator 5.054 (`--lint-only --timing -Wno-fatal`) reads the
-  declaration and every item above, and reports some of them unsupported
-  after the parse: a checker below the compilation-unit scope, a port of
-  `sequence` or `property` type, a port default, a `rand` variable, a
-  `nettype` declaration and a checker in a checker. It refuses for its
-  syntax what A.1.5 does not list, a task, a parameter, a net
-  declaration, an instantiation, a class and an `overload_declaration`
-  among them, and it refuses `randc` in a checker. It accepts `initial`
-  and `always` in a checker body, which the list of checker items does
-  not have: this parser reports them, as the standard decides. A checker
-  is instantiated where a module is: Verilator requires the instance's
-  name, `c u1(a);`, and refuses `c (a);`, and this parser reads both as
-  it reads a module instantiation. The probes are `CHECKER_PROBES` of
-  `tests/conformance.rs`, and a probe a reference parses is required to
-  parse.
+  `sequence`, `property` or `untyped`), and an optional event, sequence
+  or property default. Use
+  `CheckerDecl::ports` and `TfPort::default_value` to reach the defaults.
+  An event default is an `EVENT_EXPR`. The parser reports a trailing
+  comma and preserves a missing name on an attributed port.
+  `CheckerDecl::name` and `CheckerDecl::end_label` give the declaration
+  name and optional end label.
+- The body follows `checker_or_generate_item` (§A.1.8). Each item is a
+  `CHECKER_ITEM` with a `CheckerItem::kind`, including empty items,
+  declarations, `initial`, `always` and `final` processes, continuous
+  assignments, concurrent assertions and named checker instances. The
+  parser accepts `default disable iff rst;` and
+  `default disable iff (rst);`. Deferred immediate assertions can use
+  `#0` or `final`. A checker's generate regions, loops and branches use
+  the same grammar as its body, including `rand` declarations and
+  elaboration system tasks such as `$info`. The parser diagnoses a task
+  declaration, a parameter declaration, a net declaration, a `randc`
+  qualifier and a checker parameter port list, and recovers at the
+  following item.
+- Icarus Verilog 13.0 reports a syntax error on every checker probe.
+  Verilator 5.054 accepts the process, continuous assignment and
+  unparenthesized default-disable examples. It reports syntax errors
+  for an edge-event port default and for instantiating a checker within
+  another checker. Its unsupported-feature diagnostics include checker
+  declarations below compilation-unit scope, `sequence` and `property`
+  ports, other port defaults, `rand` declarations, `nettype`
+  declarations and nested checker declarations.
 - A class declaration can specify its lifetime before the name, as in
   `class automatic C` or `class static C`.
 - A method may be declared outside its class, `function void C::m()`, and
@@ -466,15 +453,13 @@ the construct it uses, and the test reports an entry whose file no
 longer needs it; at the pinned revision the list is empty. The numbers
 are in the crate's README.
 
-The suite holds no chapter for checkers (§17), so their forms are probed
-by hand. `CHECKER_PROBES` of `tests/conformance.rs` holds a checker for
-each form the A.1.5 rows claim, and the test runs both references on each
-of them the way the suite test does: every probe parses here, and a probe
-a reference parses is required to parse. Icarus Verilog 13.0 refuses every
-checker for its syntax. Verilator 5.054 reads all twenty-one: it reports
-seven unsupported after the parse, and accepts the other fourteen. The
-test prints each verdict, and the disagreements are under "Forms of IEEE
-1800 that look like gaps".
+The suite holds no chapter for checkers (§17). `CHECKER_PROBES` in
+`tests/conformance.rs` checks 26 fixtures directly against both versions
+in `tools/oracle/pins.toml`. All 26 parse here. Icarus Verilog 13.0
+reports syntax errors on all 26. Verilator 5.054 accepts 16, reports
+eight unsupported features after parsing, and rejects two for syntax.
+The test reports each verdict and fails if a required simulator cannot
+run or reports a version that differs from its pin.
 
 ## Growing into SystemVerilog
 

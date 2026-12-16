@@ -151,20 +151,22 @@ fn suite_dir() -> Option<PathBuf> {
 }
 
 fn iverilog() -> Option<PathBuf> {
-    select_iverilog(
+    select_oracle(
+        "iverilog",
         env::var_os("IAPYX_CONFORMANCE_IVERILOG"),
         env::var_os("PATH"),
         env::var_os("IAPYX_REQUIRE_ORACLES").is_some(),
     )
 }
 
-/// Resolve the override or find the first executable `iverilog` on `PATH`.
+/// Resolve the override or find the first executable for the oracle on `PATH`.
 /// Look up bare command names on `PATH` and resolve explicit relative paths
 /// from the caller's directory. Make the result absolute so the suite can
 /// run it from its own directory, preserving the filename the pinned
 /// launchers read to identify the simulator. In required mode, check the
 /// selected simulator against the version pin.
-fn select_iverilog(
+fn select_oracle(
+    tool: &str,
     named: Option<OsString>,
     path: Option<OsString>,
     required: bool,
@@ -188,11 +190,11 @@ fn select_iverilog(
             on_path(&name)?
         }
         Some(name) => PathBuf::from(name),
-        None => on_path(OsStr::new("iverilog"))?,
+        None => on_path(OsStr::new(tool))?,
     };
     let found = std::path::absolute(&found).unwrap_or(found);
     if required {
-        oracle_pin::check_pin("iverilog", found.as_os_str());
+        oracle_pin::check_pin(tool, found.as_os_str());
     }
     Some(found)
 }
@@ -485,14 +487,12 @@ const SV_SCOPE: [(&str, &str); 29] = [
 const SV_DEFERRED: [(&str, &str); 0] = [];
 
 fn verilator() -> Option<PathBuf> {
-    let named = env::var_os("IAPYX_CONFORMANCE_VERILATOR").map(PathBuf::from);
-    named.or_else(|| {
-        env::var_os("PATH").and_then(|paths| {
-            env::split_paths(&paths)
-                .map(|dir| dir.join("verilator"))
-                .find(|binary| binary.is_file())
-        })
-    })
+    select_oracle(
+        "verilator",
+        env::var_os("IAPYX_CONFORMANCE_VERILATOR"),
+        env::var_os("PATH"),
+        env::var_os("IAPYX_REQUIRE_ORACLES").is_some(),
+    )
 }
 
 /// Whether a file of the suite is in a directory of [`SV_SCOPE`].
@@ -614,9 +614,8 @@ fn sv_icarus(binary: &Path, tests: &Path, file: &Path) -> Outcome {
 /// What Verilator does with a file, and whether what it reports after
 /// parsing is a construct it does not support, its `%Error-UNSUPPORTED`.
 fn sv_verilator_detailed(binary: &Path, tests: &Path, file: &Path) -> (Outcome, bool) {
-    let Ok(source) = fs::read_to_string(file) else {
-        return (Outcome::SyntaxError, false);
-    };
+    let source =
+        fs::read_to_string(file).unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
     let mut command = Command::new(binary);
     command.args(["--lint-only", "--timing", "-Wno-fatal"]);
     command.arg(format!("-I{}", file.parent().unwrap_or(tests).display()));
@@ -627,23 +626,30 @@ fn sv_verilator_detailed(binary: &Path, tests: &Path, file: &Path) -> (Outcome, 
         .arg(file.strip_prefix(tests).unwrap_or(file))
         .current_dir(tests)
         .stderr(Stdio::piped());
-    match command.output() {
-        Ok(output) if output.status.success() => (Outcome::Parses, false),
-        Ok(output) => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let syntax = stderr
-                .lines()
-                .any(|line| line.contains("%Error") && line.contains("syntax error"));
-            let unsupported = stderr
-                .lines()
-                .any(|line| line.contains("%Error-UNSUPPORTED"));
-            if syntax {
-                (Outcome::SyntaxError, unsupported)
-            } else {
-                (Outcome::ElaborationFailure, unsupported)
-            }
-        }
-        Err(_) => (Outcome::SyntaxError, false),
+    let output = command
+        .output()
+        .unwrap_or_else(|error| panic!("run {} on {}: {error}", binary.display(), file.display()));
+    if output.status.success() {
+        return (Outcome::Parses, false);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.code() == Some(1) && stderr.contains("%Error"),
+        "{} failed to lint {} ({}): {stderr}",
+        binary.display(),
+        file.display(),
+        output.status
+    );
+    let syntax = stderr
+        .lines()
+        .any(|line| line.contains("%Error") && line.contains("syntax error"));
+    let unsupported = stderr
+        .lines()
+        .any(|line| line.contains("%Error-UNSUPPORTED"));
+    if syntax {
+        (Outcome::SyntaxError, unsupported)
+    } else {
+        (Outcome::ElaborationFailure, unsupported)
     }
 }
 
@@ -696,7 +702,7 @@ fn every_systemverilog_test_of_the_covered_directories_parses() {
                 let text = [output.stdout, output.stderr].concat();
                 String::from_utf8_lossy(&text).into_owned()
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|error| panic!("read the version of {}: {error}", binary.display()));
         let first = version
             .lines()
             .map(str::trim)
@@ -884,8 +890,8 @@ fn every_systemverilog_test_of_the_covered_directories_parses() {
 // succeeded, so the probe counts as parsed; the two are recorded apart
 // here, and in `docs/syntax.md`.
 
-/// Probes of the checker of §17 (§A.1.5), each with what it exercises.
-const CHECKER_PROBES: [(&str, &str); 21] = [
+/// Probes of the checker of §17 (§A.1.8), each with what it exercises.
+const CHECKER_PROBES: &[(&str, &str)] = &[
     (
         "a checker at the compilation-unit scope, its ports, an assertion and its end label",
         "checker check_valid(input bit clk, input bit valid);\n\
@@ -923,6 +929,42 @@ const CHECKER_PROBES: [(&str, &str); 21] = [
          module top(input logic a);\n\
          c u1(a);\n\
          endmodule\n",
+    ),
+    (
+        "an event-expression port default",
+        "checker c(input bit clk, input event ev = posedge clk);\n\
+         endchecker\n\
+         module top(input bit clk); c u(clk); endmodule\n",
+    ),
+    (
+        "initial, always_ff, final and continuous assignment in a checker",
+        "checker c(input bit clk, input bit a);\n\
+         bit x, y;\n\
+         initial x = 0;\n\
+         always_ff @(posedge clk) x <= a;\n\
+         final $display(\"done\");\n\
+         assign y = x;\n\
+         endchecker\n\
+         module top(input bit clk, a); c u(clk, a); endmodule\n",
+    ),
+    (
+        "a named checker instance in a checker",
+        "checker child(input bit a); endchecker\n\
+         checker c(input bit a); child u(a); endchecker\n\
+         module top(input bit a); c u(a); endmodule\n",
+    ),
+    (
+        "an empty checker item",
+        "checker c; ; endchecker\n\
+         module top; c u(); endmodule\n",
+    ),
+    (
+        "an elaboration system task and a rand declaration in checker generate blocks",
+        "checker c;\n\
+         if (1) begin : g1 $info(\"checking\"); end\n\
+         if (1) begin : g2 rand bit x; end\n\
+         endchecker\n\
+         module top; c u(); endmodule\n",
     ),
     (
         "a random variable",
@@ -1078,7 +1120,7 @@ const CHECKER_PROBES: [(&str, &str); 21] = [
          global one",
         "checker c (input logic clk, input logic rst);\n\
          int x;\n\
-         default disable iff (rst);\n\
+         default disable iff rst;\n\
          clocking cb @(posedge clk); input x; endclocking\n\
          default clocking db @(posedge clk); input x; endclocking\n\
          global clocking gb @(posedge clk); endclocking\n\
@@ -1196,7 +1238,7 @@ fn every_checker_probe_a_reference_parses_is_parsed() {
     // The forms the checker row of the coverage table claims are read,
     // references or not.
     let mut unread = Vec::new();
-    for (name, source) in CHECKER_PROBES {
+    for &(name, source) in CHECKER_PROBES {
         let parsed = iapyx_syntax::parse_systemverilog(source);
         if !parsed.is_ok() || parsed.syntax().text() != source {
             unread.push(format!("{name}:\n{}", parsed.render("probe.sv")));
@@ -1307,12 +1349,12 @@ fn first_diagnostic(source: &str) -> String {
 }
 
 /// The selection and the pin check of the test, through
-/// [`select_iverilog`] with the override and `PATH` given as arguments (the
+/// [`select_oracle`] with the override and `PATH` given as arguments (the
 /// process environment is shared by the parallel tests): both directions of
 /// `IAPYX_CONFORMANCE_IVERILOG`, and a relative override.
 #[cfg(unix)]
 mod selected_binary {
-    use super::{oracle_pin, select_iverilog};
+    use super::{oracle_pin, select_oracle};
     use std::env;
     use std::ffi::OsString;
     use std::fs;
@@ -1368,7 +1410,7 @@ mod selected_binary {
     ) -> std::thread::Result<Option<PathBuf>> {
         let named = named.map(|path| OsString::from(path.as_os_str()));
         let path = path_dir.map(|dir| OsString::from(dir.as_os_str()));
-        catch_unwind(|| select_iverilog(named, path, required))
+        catch_unwind(|| select_oracle("iverilog", named, path, required))
     }
 
     fn assert_pin_diagnostic<T: std::fmt::Debug>(result: std::thread::Result<T>, expected: &str) {
@@ -1388,6 +1430,29 @@ mod selected_binary {
                 other(),
                 pinned()
             ),
+        );
+    }
+
+    #[test]
+    fn required_verilator_must_launch_and_report_the_pin() {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let missing = dir.path().join("verilator");
+        let reported = catch_unwind(|| {
+            select_oracle(
+                "verilator",
+                Some(missing.clone().into_os_string()),
+                None,
+                true,
+            )
+        });
+        assert_pin_diagnostic(reported, &format!("run {} --version:", missing.display()));
+
+        let source = dir.path().join("probe.sv");
+        fs::write(&source, "checker c; endchecker").unwrap();
+        let lint = catch_unwind(|| super::checker_verilator(&missing, dir.path(), &source));
+        assert_pin_diagnostic(
+            lint,
+            &format!("run {} on {}", missing.display(), source.display()),
         );
     }
 
@@ -1492,7 +1557,7 @@ mod selected_binary {
     ) -> std::thread::Result<Option<PathBuf>> {
         let named = named.map(OsString::from);
         let path = path.cloned();
-        catch_unwind(|| select_iverilog(named, path, required))
+        catch_unwind(|| select_oracle("iverilog", named, path, required))
     }
 
     #[test]

@@ -15,7 +15,7 @@ use alloc::format;
 
 use crate::syntax_kind::SyntaxKind::{self, *};
 
-use super::{is_compound_assignment, ExprContext, Parser};
+use super::{is_compound_assignment, ExprContext, GenerateContext, Parser};
 
 /// What opens a description at the compilation-unit scope.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -789,7 +789,7 @@ impl<'s> Parser<'s> {
             self.name();
         }
         if self.at_paren_expr() {
-            self.port_connections(false);
+            self.port_connections(Self::expr);
         }
         while self.eat(COMMA) {
             self.bind_instantiation();
@@ -1151,15 +1151,10 @@ impl<'s> Parser<'s> {
             KW_type if self.nth(1) == LPAREN => self.sv_data_declaration(VAR_DECL),
             kind if kind.is_data_type_keyword() => self.var_decl(),
             KW_always_comb | KW_always_ff | KW_always_latch => self.process(),
-            KW_final => {
-                let mark = self.start(FINAL);
-                self.bump();
-                self.statement();
-                self.complete(mark);
-            }
-            KW_if => self.generate_if(),
-            kind if kind.is_case_keyword() => self.generate_case(),
-            KW_for => self.generate_for(),
+            KW_final => self.final_process(),
+            KW_if => self.generate_if(GenerateContext::Module),
+            kind if kind.is_case_keyword() => self.generate_case(GenerateContext::Module),
+            KW_for => self.generate_for(GenerateContext::Module),
             KW_class | KW_interface | KW_virtual if self.sv_at_class_decl() => self.class_decl(),
             KW_checker => self.checker_decl(),
             KW_clocking => self.clocking_decl(),

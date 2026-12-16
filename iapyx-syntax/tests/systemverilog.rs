@@ -5605,7 +5605,9 @@ fn checker_ports_keep_their_directions_types_and_defaults() {
         "checker c ((* keep *) input logic [3:0] a, output bit b, untyped u,\n",
         "            sequence s, property p, logic q = 1, input logic r = a,\n",
         "            input logic [1:0] v [2], input logic t = a |-> b,\n",
-        "            input logic w = a ##1 b);\n",
+        "            input logic w = a ##1 b, input event ev = posedge a iff b,\n",
+        "            untyped edges = a or (negedge b, posedge a),\n",
+        "            property clocked = @(posedge a) b, input bit last);\n",
         "endchecker\n",
     ));
     let checker = ast::CheckerDecl::cast(node(&parsed, CHECKER_DECL)).unwrap();
@@ -5616,7 +5618,7 @@ fn checker_ports_keep_their_directions_types_and_defaults() {
             .find(|port| port.name() == Some(name))
             .unwrap_or_else(|| panic!("no port {name}"))
     };
-    assert_eq!(ports.len(), 10);
+    assert_eq!(ports.len(), 14);
     assert_eq!(
         ports.iter().map(|p| p.name()).collect::<Vec<_>>(),
         [
@@ -5629,7 +5631,11 @@ fn checker_ports_keep_their_directions_types_and_defaults() {
             Some("r"),
             Some("v"),
             Some("t"),
-            Some("w")
+            Some("w"),
+            Some("ev"),
+            Some("edges"),
+            Some("clocked"),
+            Some("last"),
         ]
     );
     assert_eq!(port("a").direction(), Some("input"));
@@ -5667,6 +5673,18 @@ fn checker_ports_keep_their_directions_types_and_defaults() {
     let sequence = port("w").default_value().unwrap();
     assert_eq!(sequence.kind(), SEQUENCE_EXPR);
     assert_eq!(sequence.text(), "a ##1 b");
+    for (name, event) in [
+        ("ev", "posedge a iff b"),
+        ("edges", "a or (negedge b, posedge a)"),
+    ] {
+        let default = port(name).default_value().unwrap();
+        assert_eq!(default.kind(), EVENT_EXPR);
+        assert_eq!(default.text(), event);
+    }
+    let clocked = port("clocked").default_value().unwrap();
+    assert_ne!(clocked.kind(), EVENT_EXPR);
+    assert_eq!(clocked.text(), "@(posedge a) b");
+    assert!(port("last").default_value().is_none());
     // A checker takes no parameter port list (§17.2): one diagnostic.
     let header = "checker c #(parameter int N = 1) (input logic a);\nendchecker\n";
     let parsed = round_trip(header);
@@ -5713,6 +5731,10 @@ fn checker_item_words(items: &[ast::CheckerItem]) -> Vec<&'static str> {
             CheckerItemKind::Clocking(_) => "clocking",
             CheckerItemKind::DefaultDisable(_) => "default-disable",
             CheckerItemKind::Assertion(_) => "assertion",
+            CheckerItemKind::Process(_) => "process",
+            CheckerItemKind::Assign(_) => "assign",
+            CheckerItemKind::Instantiation(_) => "instantiation",
+            CheckerItemKind::Empty => "empty",
             CheckerItemKind::Generate(_) => "generate",
             CheckerItemKind::Task(_) => "task",
             CheckerItemKind::Error(_) => "error",
@@ -5722,7 +5744,7 @@ fn checker_item_words(items: &[ast::CheckerItem]) -> Vec<&'static str> {
 
 #[test]
 fn checker_items_are_read_by_their_kinds() {
-    // §A.1.5 `checker_item`: the declarations, the generate items and the
+    // §A.1.8 `checker_or_generate_item`: the declarations, the generate items and the
     // assertions a checker admits, each in a `CHECKER_ITEM` of its own.
     let parsed = ok(concat!(
         "package p; typedef int word_t; endpackage\n",
@@ -5881,6 +5903,135 @@ fn checker_items_are_read_by_their_kinds() {
     assert_eq!(task.name(), Some("$warning"));
 }
 
+#[test]
+fn checker_processes_instances_assignments_and_empty_items_are_typed() {
+    let parsed = ok(concat!(
+        "checker c(input bit clk, input bit rst, input bit v);\n",
+        "  bit x, y;\n",
+        "  initial x = 0;\n",
+        "  always_ff @(posedge clk) x <= v;\n",
+        "  final $display(\"done\");\n",
+        "  assign y = x;\n",
+        "  child u(v);\n",
+        "  pkg::child named[1:0][2:0](.a(v ##1 x), .ev(posedge clk));\n",
+        "  default disable iff (rst) || !v;\n",
+        "  (* keep *) ;\n",
+        "  struct { rand bit field; } plain;\n",
+        "  rand struct { bit field; } random;\n",
+        "endchecker\n",
+    ));
+    let checker = ast::CheckerDecl::cast(node(&parsed, CHECKER_DECL)).unwrap();
+    let items: Vec<_> = checker.items().collect();
+    assert_eq!(
+        checker_item_words(&items),
+        [
+            "data",
+            "process",
+            "process",
+            "process",
+            "assign",
+            "instantiation",
+            "instantiation",
+            "default-disable",
+            "empty",
+            "data",
+            "data",
+        ]
+    );
+    for (item, kind) in items[1..4].iter().zip([INITIAL, ALWAYS, FINAL]) {
+        assert!(matches!(item.kind(), CheckerItemKind::Process(process) if process.kind() == kind));
+    }
+    let CheckerItemKind::Instantiation(instantiation) = items[6].kind() else {
+        panic!("expected a checker instance");
+    };
+    assert_eq!(
+        instantiation
+            .syntax()
+            .descendant(SEQUENCE_EXPR)
+            .unwrap()
+            .text(),
+        "v ##1 x"
+    );
+    assert_eq!(
+        instantiation
+            .syntax()
+            .descendant(EVENT_EXPR)
+            .unwrap()
+            .text(),
+        "posedge clk"
+    );
+    let CheckerItemKind::DefaultDisable(disable) = items[7].kind() else {
+        panic!("expected a default disable condition");
+    };
+    assert_eq!(disable.condition().unwrap().text(), "(rst) || !v");
+    for (item, rand) in items[9..].iter().zip([false, true]) {
+        assert!(matches!(item.kind(), CheckerItemKind::Data(decl) if decl.is_rand() == rand));
+    }
+}
+
+#[test]
+fn checker_generate_constructs_keep_the_checker_item_grammar() {
+    let source = concat!(
+        "checker c;\n",
+        "  generate\n",
+        "    for (genvar i = 0; i < 2; i++) begin : loop_block\n",
+        "      case (i)\n",
+        "        0: if (1) yes_block: begin\n",
+        "          $info(\"checking\");\n",
+        "          rand bit x;\n",
+        "        end else rand bit y;\n",
+        "        1: rand bit z;\n",
+        "        default: ;\n",
+        "      endcase\n",
+        "    end\n",
+        "  endgenerate\n",
+        "  bit done;\n",
+        "endchecker\n",
+    );
+    let parsed = ok(source);
+    let leaf_items: Vec<_> = parsed
+        .syntax()
+        .descendants()
+        .filter_map(ast::GenerateItem::cast)
+        .filter_map(|item| match item.kind() {
+            ast::GenerateKind::CheckerItem(item) => Some(item),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        checker_item_words(&leaf_items),
+        ["task", "data", "data", "data", "empty"]
+    );
+    for item in &leaf_items[1..4] {
+        assert!(matches!(item.kind(), CheckerItemKind::Data(decl) if decl.is_rand()));
+    }
+
+    let invalid = source.replace("rand bit x;", "task f; endtask\n          rand bit x;");
+    let parsed = round_trip(&invalid);
+    assert_eq!(
+        parsed.diagnostics().len(),
+        1,
+        "{}",
+        parsed.render("test.sv")
+    );
+    assert!(parsed
+        .render("test.sv")
+        .contains("expected a checker item, found `task`"));
+    assert!(parsed.syntax().descendant(TASK_DECL).is_some());
+    assert!(parsed.syntax().descendants().filter_map(ast::CheckerItem::cast).any(|item| {
+        matches!(item.kind(), CheckerItemKind::Data(decl) if decl.is_rand() && decl.names()[0].name() == Some("x"))
+    }));
+    assert_eq!(
+        ast::CheckerDecl::cast(node(&parsed, CHECKER_DECL))
+            .unwrap()
+            .items()
+            .last()
+            .unwrap()
+            .text(),
+        "bit done;"
+    );
+}
+
 /// A parse that round-trips, diagnostics or not.
 fn round_trip(source: &str) -> iapyx_syntax::Parse {
     let parsed = parse_systemverilog(source);
@@ -5946,10 +6097,11 @@ fn a_malformed_checker_is_reported_once_and_the_rest_is_parsed() {
     assert_eq!(descriptions, 2);
 
     // A port without a name is reported once, and the list goes on.
-    let parsed = round_trip("checker c (input logic, output bit d = 1);\n  int x;\nendchecker\n");
+    let parsed =
+        round_trip("checker c ((* keep *) input logic, output bit d = 1);\n  int x;\nendchecker\n");
     let rendered = parsed.render("test.sv");
     assert_eq!(
-        rendered, "test.sv:1:23: error: expected a name\n",
+        rendered, "test.sv:1:34: error: expected a name\n",
         "{rendered}"
     );
     let checker = ast::CheckerDecl::cast(node(&parsed, CHECKER_DECL)).unwrap();
@@ -5964,6 +6116,20 @@ fn a_malformed_checker_is_reported_once_and_the_rest_is_parsed() {
             .collect::<Vec<_>>(),
         [None, Some("d".to_owned())]
     );
+
+    let parsed = round_trip("checker c(input bit a,); bit x; endchecker");
+    assert_eq!(
+        parsed.diagnostics().len(),
+        1,
+        "{}",
+        parsed.render("test.sv")
+    );
+    assert!(parsed
+        .render("test.sv")
+        .contains("expected a checker port after `,`"));
+    let checker = ast::CheckerDecl::cast(node(&parsed, CHECKER_DECL)).unwrap();
+    assert_eq!(checker.ports().unwrap().ports().count(), 1);
+    assert_eq!(checker.items().next().unwrap().text(), "bit x;");
 
     // Two names in a port end the list at the second, as a module's port
     // list does; the diagnostic names the token.
@@ -5983,12 +6149,14 @@ fn a_malformed_checker_is_reported_once_and_the_rest_is_parsed() {
             "found `task`",
             TASK_DECL,
         ),
-        ("initial x = 1;\n", "found `initial`", INITIAL),
-        ("always @(a) x <= a;\n", "found `always`", ALWAYS),
         ("parameter int P = 1;\n", "found `parameter`", PARAM_DECL),
         ("wire w;\n", "found `wire`", NET_DECL),
-        ("assign w = a;\n", "found `assign`", CONT_ASSIGN),
-        ("n u();\n", "found `n`", INSTANTIATION),
+        ("n #(1) u();\n", "found `n`", INSTANTIATION),
+        (
+            "randc bit r2;\n",
+            "`randc` is invalid in a checker data declaration",
+            VAR_DECL,
+        ),
         ("class k; endclass\n", "found `class`", CLASS_DECL),
         ("modport m(input a);\n", "found `modport`", MODPORT_DECL),
         ("$display(\"x\");\n", "found `$display`", TASK_ENABLE),

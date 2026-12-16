@@ -203,7 +203,7 @@ fn reads_forward_typedef(declaration: &str) -> Result<(), String> {
 }
 
 /// Whether `item`, one item of a checker's body, parses without a
-/// diagnostic into one `CHECKER_ITEM` that covers it whole (§A.1.5);
+/// diagnostic into one `CHECKER_ITEM` that covers it whole (§A.1.8);
 /// otherwise, what the parser reports or reads instead.
 fn reads_checker_item(item: &str) -> Result<(), String> {
     let source = format!(
@@ -229,7 +229,7 @@ fn reads_checker_item(item: &str) -> Result<(), String> {
 
 /// The rows with probes: the A.2 `typedef_declaration` row, whose
 /// alternatives are those of a forward `typedef` (§6.18), by name or by a
-/// keyword before the name; and the A.1.5 `checker_item` row, whose
+/// keyword before the name; and the A.1.8 `checker_or_generate_item` row, whose
 /// alternatives are what a checker's body admits, each written in a
 /// checker's body as the probe of it.
 const PROBED_ROWS: [ProbedRow; 2] = [
@@ -250,8 +250,8 @@ const PROBED_ROWS: [ProbedRow; 2] = [
         ],
     },
     ProbedRow {
-        section: "A.1.5",
-        production: "checker_item",
+        section: "A.1.8",
+        production: "checker_or_generate_item",
         reads: reads_checker_item,
         alternatives: &[
             ("data_declaration", "int x;"),
@@ -272,20 +272,26 @@ const PROBED_ROWS: [ProbedRow; 2] = [
                 "covergroup_declaration",
                 "covergroup cg @(posedge a);\n    cp: coverpoint a;\n  endgroup",
             ),
-            (
-                "overload_declaration",
-                "bind function + function bit [7:0] add(bit [7:0] a, bit [7:0] b);",
-            ),
             ("genvar_declaration", "genvar i;"),
             (
                 "clocking_declaration",
                 "clocking cb @(posedge a);\n    input a;\n  endclocking",
             ),
             (
-                "default disable iff statement ;",
-                "default disable iff (a);",
+                "default clocking clocking_identifier ;",
+                "default clocking cb;",
             ),
+            (
+                "default disable iff expression_or_dist ;",
+                "default disable iff a;",
+            ),
+            (";", ";"),
+            ("initial_construct", "initial a = 0;"),
+            ("always_construct", "always_ff @(posedge a) a <= 1;"),
+            ("final_construct", "final $display(\"done\");"),
+            ("continuous_assign", "assign a = 1;"),
             ("assertion_item", "a1: assert property (@(posedge a) a);"),
+            ("checker_instantiation", "child u(a);"),
             (
                 "loop_generate_construct",
                 "for (genvar i = 0; i < 2; i++) begin : g\n    int t;\n  end",
