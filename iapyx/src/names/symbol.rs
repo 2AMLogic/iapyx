@@ -117,7 +117,7 @@ pub struct Element {
 }
 
 /// What a scope belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ScopeKind {
     /// The compilation unit, `$unit` (IEEE 1800 §23.9).
     Unit,
