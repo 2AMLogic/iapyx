@@ -3037,3 +3037,129 @@ fn a_pathpulse_specparam_takes_a_reject_limit_and_an_error_limit() {
         assert!(!iapyx_syntax::parse(source).is_ok(), "{source}");
     }
 }
+
+#[test]
+fn task_and_function_ports_of_verilog_2005_take_a_type_keyword() {
+    // IEEE 1364-2005 A.2.7: `input task_port_type list_of_port_identifiers`,
+    // and the same with `output` and `inout`, where a `task_port_type` is
+    // `integer`, `real`, `realtime` or `time`. Icarus Verilog 13.0 (`-g2005`)
+    // and Verilator 5.050 compile each form below with exit 0.
+    let type_of = |port: &ast::TfPort| {
+        port.syntax()
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .find(|token| matches!(token.kind(), KW_integer | KW_real | KW_realtime | KW_time))
+            .map(|token| token.text().to_string())
+    };
+    for ty in ["integer", "real", "realtime", "time"] {
+        // In the bodies, as items before the statements: a function takes
+        // `input` ports (§10.2.1), a task all three directions (§10.1.1).
+        let source = format!(
+            "module m;\n  function integer f; input {ty} n; f = n; endfunction\n  \
+             task t; input {ty} a; output {ty} o; inout {ty} io; a = o; endtask\nendmodule\n"
+        );
+        let parsed = ok(&source);
+        let function =
+            ast::FunctionDecl::cast(parsed.syntax().descendant(FUNCTION_DECL).unwrap()).unwrap();
+        let ports: Vec<_> = function.ports().collect();
+        assert_eq!(ports.len(), 1, "{ty}");
+        assert_eq!(ports[0].text(), format!("input {ty} n"));
+        assert_eq!(ports[0].name(), Some("n"));
+        assert_eq!(ports[0].direction(), Some("input"));
+        assert_eq!(type_of(&ports[0]).as_deref(), Some(ty));
+        assert_eq!(function.items().count(), 1);
+        assert_eq!(function.statements().count(), 1);
+
+        let task = ast::TaskDecl::cast(parsed.syntax().descendant(TASK_DECL).unwrap()).unwrap();
+        let ports: Vec<_> = task.ports().collect();
+        let texts: Vec<_> = ports.iter().map(|port| port.text().to_string()).collect();
+        assert_eq!(
+            texts,
+            [
+                format!("input {ty} a"),
+                format!("output {ty} o"),
+                format!("inout {ty} io")
+            ]
+        );
+        for (port, direction) in ports.iter().zip(["input", "output", "inout"]) {
+            assert_eq!(port.direction(), Some(direction));
+            assert_eq!(type_of(port).as_deref(), Some(ty));
+        }
+        assert_eq!(task.items().count(), 3);
+        assert_eq!(task.statements().count(), 1);
+    }
+
+    // In the headers, each port with its own direction and type.
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  function integer f(input integer n, input real r);\n",
+        "    f = n + r;\n",
+        "  endfunction\n",
+        "  task automatic t(input time n, output integer o, inout realtime io);\n",
+        "    o = n;\n",
+        "  endtask\n",
+        "endmodule\n",
+    ));
+    let function =
+        ast::FunctionDecl::cast(parsed.syntax().descendant(FUNCTION_DECL).unwrap()).unwrap();
+    let ports: Vec<_> = function.ports().collect();
+    let texts: Vec<_> = ports.iter().map(|port| port.text().to_string()).collect();
+    assert_eq!(texts, ["input integer n", "input real r"]);
+    assert_eq!(
+        ports.iter().map(&type_of).collect::<Vec<_>>(),
+        [Some("integer".to_string()), Some("real".to_string())]
+    );
+    assert!(function.items().next().is_none());
+    assert_eq!(function.statements().count(), 1);
+    let task = ast::TaskDecl::cast(parsed.syntax().descendant(TASK_DECL).unwrap()).unwrap();
+    let ports: Vec<_> = task.ports().collect();
+    let texts: Vec<_> = ports.iter().map(|port| port.text().to_string()).collect();
+    assert_eq!(
+        texts,
+        ["input time n", "output integer o", "inout realtime io"]
+    );
+    assert_eq!(
+        ports
+            .iter()
+            .map(|port| (port.direction(), port.name()))
+            .collect::<Vec<_>>(),
+        [
+            (Some("input"), Some("n")),
+            (Some("output"), Some("o")),
+            (Some("inout"), Some("io"))
+        ]
+    );
+    assert!(task.items().next().is_none());
+    assert_eq!(task.statements().count(), 1);
+
+    // A declaration of several names (`list_of_port_identifiers`) in a body:
+    // each name after the first continues the direction and the type.
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  task t;\n",
+        "    input integer a, b;\n",
+        "    output real y, z;\n",
+        "    begin\n",
+        "    end\n",
+        "  endtask\n",
+        "endmodule\n",
+    ));
+    let task = ast::TaskDecl::cast(parsed.syntax().descendant(TASK_DECL).unwrap()).unwrap();
+    let ports: Vec<_> = task.ports().collect();
+    let texts: Vec<_> = ports.iter().map(|port| port.text().to_string()).collect();
+    assert_eq!(texts, ["input integer a", "b", "output real y", "z"]);
+    assert_eq!(
+        ports
+            .iter()
+            .map(|port| (port.direction(), port.name()))
+            .collect::<Vec<_>>(),
+        [
+            (Some("input"), Some("a")),
+            (None, Some("b")),
+            (Some("output"), Some("y")),
+            (None, Some("z"))
+        ]
+    );
+    assert_eq!(task.items().count(), 2);
+    assert_eq!(task.statements().count(), 1);
+}
