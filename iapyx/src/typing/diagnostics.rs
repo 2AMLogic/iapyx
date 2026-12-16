@@ -1,0 +1,130 @@
+//! The diagnostics of elaboration: what went wrong, where, and whether the
+//! language forbids it or iapyx does not read it yet.
+//!
+//! Both are errors to a user, and both carry the range of the text they are
+//! about, so the line and column are the syntax tree's. They are kept apart
+//! because they are worked off differently: an error of the language is a
+//! defect in the design, and an unsupported construct is a gap in iapyx,
+//! which `docs/typing-coverage.md` lists.
+
+use iapyx_syntax::diagnostics::render_all;
+use iapyx_syntax::text::{LineIndex, TextRange};
+use iapyx_syntax::Diagnostic;
+
+/// The diagnostics of one elaboration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Diagnostics {
+    errors: Vec<Diagnostic>,
+    unsupported: Vec<Diagnostic>,
+}
+
+impl Diagnostics {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reports that the design breaks a rule of the language.
+    pub fn error(&mut self, range: TextRange, message: impl Into<String>) {
+        self.errors.push(Diagnostic::error(range, message));
+    }
+
+    /// Reports a construct iapyx does not read yet, in the words a reader
+    /// finds it: ``unsupported(range, "a streaming concatenation")``.
+    pub fn unsupported(&mut self, range: TextRange, construct: impl Into<String>) {
+        self.unsupported.push(Diagnostic::error(
+            range,
+            format!("{} is not supported yet", construct.into()),
+        ));
+    }
+
+    pub fn has_errors(&self) -> bool {
+        !(self.errors.is_empty() && self.unsupported.is_empty())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.has_errors()
+    }
+
+    /// The errors of the language, in the order they were found.
+    pub fn errors(&self) -> &[Diagnostic] {
+        &self.errors
+    }
+
+    /// The constructs iapyx does not read yet, in the order they were found.
+    pub fn unsupported_constructs(&self) -> &[Diagnostic] {
+        &self.unsupported
+    }
+
+    /// Every diagnostic in source order.
+    pub fn all(&self) -> Vec<&Diagnostic> {
+        let mut every: Vec<&Diagnostic> = self.errors.iter().chain(&self.unsupported).collect();
+        every.sort_by_key(|diagnostic| (diagnostic.range.start, diagnostic.range.end));
+        every
+    }
+
+    /// The messages of every diagnostic, in source order.
+    pub fn messages(&self) -> Vec<String> {
+        self.all()
+            .iter()
+            .map(|diagnostic| diagnostic.message.clone())
+            .collect()
+    }
+
+    /// Every diagnostic rendered as `file:line:column: error: message`, one
+    /// per line, in source order.
+    pub fn render(&self, file: &str, source: &str, lines: &LineIndex) -> String {
+        let mut ordered: Vec<Diagnostic> = self
+            .errors
+            .iter()
+            .chain(&self.unsupported)
+            .cloned()
+            .collect();
+        ordered.sort_by_key(|diagnostic| (diagnostic.range.start, diagnostic.range.end));
+        render_all(&ordered, file, source, lines)
+    }
+
+    /// Adds every diagnostic of `other` to this list.
+    pub fn extend(&mut self, mut other: Diagnostics) {
+        self.errors.append(&mut other.errors);
+        self.unsupported.append(&mut other.unsupported);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iapyx_syntax::text::{LineIndex, TextRange};
+
+    use super::Diagnostics;
+
+    #[test]
+    fn errors_and_unsupported_are_kept_apart_and_rendered_in_order() {
+        let mut diagnostics = Diagnostics::new();
+        assert!(diagnostics.is_empty());
+        diagnostics.error(TextRange::at(8, 3), "a rule of the language");
+        diagnostics.unsupported(TextRange::at(2, 4), "a tagged union expression");
+        assert_eq!(diagnostics.errors().len(), 1);
+        assert_eq!(diagnostics.unsupported_constructs().len(), 1);
+        assert_eq!(
+            diagnostics.unsupported_constructs()[0].message,
+            "a tagged union expression is not supported yet"
+        );
+        assert_eq!(
+            diagnostics.messages(),
+            [
+                "a tagged union expression is not supported yet",
+                "a rule of the language"
+            ]
+        );
+        let source = "ab tagged cd efg";
+        let lines = LineIndex::new(source);
+        assert_eq!(
+            diagnostics.render("f.v", source, &lines),
+            "f.v:1:3: error: a tagged union expression is not supported yet\n\
+             f.v:1:9: error: a rule of the language\n"
+        );
+        let mut more = Diagnostics::new();
+        more.error(TextRange::at(0, 1), "first");
+        diagnostics.extend(more);
+        assert_eq!(diagnostics.all().len(), 3);
+    }
+}

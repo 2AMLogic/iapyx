@@ -9,10 +9,11 @@ rules, the kernel's four-state value layer (`iapyx-value`), the preprocessor
 (`iapyx-preproc`), the first parsing stage, `iapyx-syntax` (the
 Verilog-2005 lexer and parser with a lossless syntax tree, which also
 reads SystemVerilog, its synthesizable half and its verification
-half), and the elaborator in `iapyx`. Elaboration resolves instance
-hierarchies, parameters, `defparam` and generate constructs and lowers
-ports, objects and processes into the design tables. No performance
-claim is made until one is measured and committed with its method.
+half), and the elaborator in `iapyx`. The crate types expressions,
+evaluates constants, resolves instance hierarchies, parameters, `defparam`
+and generate constructs, and lowers ports, objects and processes into the
+design tables. No performance claim is made until one is measured and
+committed with its method.
 
 ## Why another simulator
 
@@ -93,6 +94,9 @@ keeps both references' baselines.
 - [`docs/grammar-coverage.md`](docs/grammar-coverage.md): which sections
   of the grammar of IEEE 1800 the parser reads, as done, partial or not
   started.
+- [`docs/typing.md`](docs/typing.md) covers the type system, expression
+  typing and constant evaluation. [`docs/typing-coverage.md`](docs/typing-coverage.md)
+  lists the rules implemented and where the reference simulators disagree.
 - [`docs/elaborated-design.md`](docs/elaborated-design.md): the design tables
   and source locations the kernel can read directly.
 - [`docs/elaboration-coverage.md`](docs/elaboration-coverage.md): which

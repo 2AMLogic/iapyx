@@ -1,0 +1,960 @@
+//! Differential test of expression typing and constant evaluation against
+//! Icarus Verilog and Verilator.
+//!
+//! Generated constant expressions are written into a module three times each:
+//! as an untyped `localparam` (which has the type of its expression), as a
+//! 12-bit unsigned `localparam` and as a 20-bit signed one. Each reference
+//! prints the width and the bits the expression has on its own, its
+//! signedness as `< 0`, and the bits it has in each assignment context; this
+//! crate evaluates the same expressions and must print the same.
+//!
+//! Icarus Verilog is four-state, so it checks a set with `x` and `z` in it;
+//! Verilator is two-state, so it runs a set whose operands and results are
+//! known. The IEEE 1800 constructs are a second pair of sets; the ones Icarus
+//! Verilog 13.0 does not read are checked against Verilator alone.
+//!
+//! Either simulator that is not on `PATH` is reported and skipped. The
+//! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
+//! missing simulator fail the test and requires the version `pins.toml`
+//! pins. The simulator versions are printed so a recorded run names them.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, Sign, Value};
+use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
+
+#[path = "../../tools/oracle/pin.rs"]
+mod oracle_pin;
+
+/// A deterministic generator so a failing run can be repeated.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len() as u64) as usize]
+    }
+}
+
+/// One constant expression to check.
+#[derive(Clone, Debug)]
+pub struct Case {
+    pub id: usize,
+    pub text: String,
+}
+
+/// The declarations a set of cases stands on.
+pub struct Fixture {
+    pub language: Language,
+    pub declarations: &'static str,
+    pub functions: &'static str,
+}
+
+const VERILOG: Fixture = Fixture {
+    language: Language::Verilog2005,
+    declarations: "localparam u1 = 1'b1, u3 = 3'd5, u4 = 4'd9, u8 = 8'hA5, u12 = 12'hC3A, u17 = 17'h1A2B3, u32 = 32'hDEADBEEF, u40 = 40'h123456789A; \
+                   localparam signed s4 = -4'sd3, s8 = -8'sd100, s16 = 16'shF123, s32 = -1; \
+                   localparam integer i = -7, j = 100000; \
+                   localparam x4 = 4'b1x01, x8 = 8'b1010_01x0, z8 = 8'bzz01_0000, xi = 'x;",
+    functions: "function [7:0] f1; input [3:0] a; input [3:0] b; integer i; reg [7:0] acc; \
+                begin acc = 8'h00; for (i = 0; i < 4; i = i + 1) begin \
+                if (a[i]) acc = acc + (b << i); if (acc[7]) acc = acc ^ 8'h5A; end f1 = acc; end endfunction \
+                function integer fact; input [3:0] n; integer k; \
+                begin fact = 1; for (k = 2; k <= n; k = k + 1) fact = fact * k; end endfunction \
+                function integer pick; input [1:0] s; input x; input y; integer x; integer y; \
+                begin case (s) 2'd0: pick = x; 2'd1: pick = y; 2'd2: pick = x + y; default: pick = x - y; endcase end endfunction \
+                function real half; input n; integer n; begin half = n / 2.0; end endfunction",
+};
+
+/// The leaves a generated expression is built from.
+const LEAVES: [&str; 24] = [
+    "u1", "u3", "u4", "u8", "u12", "u17", "u32", "u40", "s4", "s8", "s16", "s32", "i", "j", "x4",
+    "x8", "z8", "xi", "4'd10", "8'hA5", "12'o777", "'h1F", "5", "(-3)",
+];
+
+const KNOWN_LEAVES: [&str; 18] = [
+    "u1", "u3", "u4", "u8", "u12", "u17", "u32", "u40", "s4", "s8", "s16", "s32", "i", "j",
+    "4'd10", "8'hA5", "5", "(-3)",
+];
+
+/// The leaves a concatenation may hold: each has a width of its own.
+const SIZED_LEAVES: [&str; 14] = [
+    "u3", "u4", "u8", "u12", "u17", "u32", "s4", "s8", "s16", "i", "4'd10", "8'hA5", "12'o777",
+    "u1",
+];
+
+const BINARY: [&str; 22] = [
+    "+", "-", "*", "/", "%", "&", "|", "^", "~^", "<<", ">>", "<<<", ">>>", "**", "==", "!=",
+    "===", "!==", "<", "<=", ">", ">=",
+];
+
+/// The operators whose operands shall be integral.
+const INTEGRAL: [&str; 11] = [
+    "&", "|", "^", "~^", "<<", ">>", "<<<", ">>>", "**", "===", "!==",
+];
+
+const SHIFT_AMOUNTS: [&str; 7] = ["1", "2", "3", "u3", "s4", "i", "65"];
+
+/// The exponents a power is generated with.
+const POWER_EXPONENTS: [&str; 6] = ["3", "4'd3", "u3", "u4", "4'd2", "8'd15"];
+
+const UNARY: [&str; 9] = ["-", "~", "!", "&", "~&", "|", "~|", "^", "~^"];
+
+/// Generates `count` expressions of up to `depth` levels.
+pub fn generate(count: usize, depth: u32, known_only: bool, seed: u64) -> Vec<Case> {
+    let mut rng = Rng(seed);
+    let mut cases = Vec::new();
+    while cases.len() < count {
+        let text = expression(&mut rng, depth, known_only, false);
+        cases.push(Case { id: 0, text });
+    }
+    for (id, case) in cases.iter_mut().enumerate() {
+        case.id = id;
+    }
+    cases
+}
+
+/// One expression. With `integral`, nothing in it gives a real: the
+/// operands of the bitwise, shift, case-equality and power operators and of
+/// a concatenation are built so.
+fn expression(rng: &mut Rng, depth: u32, known_only: bool, integral: bool) -> String {
+    let leaves: &[&str] = if known_only { &KNOWN_LEAVES } else { &LEAVES };
+    if depth == 0 {
+        return rng.pick(leaves).to_owned();
+    }
+    let any = |rng: &mut Rng| expression(rng, depth - 1, known_only, false);
+    let integral_operand = |rng: &mut Rng| expression(rng, depth - 1, known_only, true);
+    match rng.below(if integral { 10 } else { 12 }) {
+        0..=3 => {
+            let operator = rng.pick(&BINARY);
+            let left = if INTEGRAL.contains(&operator) {
+                integral_operand(rng)
+            } else {
+                any(rng)
+            };
+            let right = if ["<<", ">>", "<<<", ">>>"].contains(&operator) {
+                rng.pick(&SHIFT_AMOUNTS).to_owned()
+            } else if operator == "**" {
+                // Icarus Verilog 13.0 aborts on a power whose exponent is a
+                // signed or a compound expression; the exponent is an
+                // unsigned leaf.
+                rng.pick(&POWER_EXPONENTS).to_owned()
+            } else if INTEGRAL.contains(&operator) {
+                integral_operand(rng)
+            } else {
+                any(rng)
+            };
+            format!("({left} {operator} {right})")
+        }
+        4 => {
+            let operator = rng.pick(&UNARY);
+            let operand = if operator == "!" {
+                any(rng)
+            } else {
+                integral_operand(rng)
+            };
+            format!("({operator}{operand})")
+        }
+        5 => format!("({} ? {} : {})", any(rng), any(rng), any(rng)),
+        6 => {
+            let count = 1 + rng.below(3);
+            let parts: Vec<String> = (0..count).map(|_| sized(rng)).collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        7 => format!("{{{}{{{}}}}}", 1 + rng.below(3), sized(rng)),
+        8 => {
+            let base = ["u8", "u12", "u17", "s8", "s16", "i", "u40", "x8"][rng.below(8) as usize];
+            match rng.below(4) {
+                0 => format!("{}[{}]", base, rng.below(8)),
+                1 => {
+                    let lsb = rng.below(6);
+                    format!("{}[{}:{}]", base, lsb + rng.below(6), lsb)
+                }
+                2 => format!("{}[{}+:{}]", base, rng.below(6), 1 + rng.below(6)),
+                _ => format!("{}[{}-:{}]", base, 3 + rng.below(8), 1 + rng.below(4)),
+            }
+        }
+        9 => match rng.below(4) {
+            0 => format!("$signed({})", integral_operand(rng)),
+            1 => format!("$unsigned({})", integral_operand(rng)),
+            2 => format!("$clog2({})", integral_operand(rng)),
+            _ => format!("$bits({})", integral_operand(rng)),
+        },
+        10 => match rng.below(5) {
+            0 => format!("f1({}, {})", integral_operand(rng), integral_operand(rng)),
+            1 => format!("fact({})", integral_operand(rng)),
+            2 => format!(
+                "pick({}, {}, {})",
+                integral_operand(rng),
+                integral_operand(rng),
+                integral_operand(rng)
+            ),
+            3 => format!("$pow({}, {})", any(rng), any(rng)),
+            _ => format!(
+                "${}({})",
+                rng.pick(&["ln", "sqrt", "floor", "ceil"]),
+                any(rng)
+            ),
+        },
+        _ => format!("({} {} {})", any(rng), rng.pick(&["&&", "||"]), any(rng)),
+    }
+}
+
+/// An operand of a concatenation: a sized leaf, or two of them under an
+/// operator that keeps the width known.
+fn sized(rng: &mut Rng) -> String {
+    match rng.below(3) {
+        0 => rng.pick(&SIZED_LEAVES).to_owned(),
+        1 => format!(
+            "({} {} {})",
+            rng.pick(&SIZED_LEAVES),
+            rng.pick(&["+", "-", "&", "|", "^", "~^"]),
+            rng.pick(&SIZED_LEAVES)
+        ),
+        _ => format!(
+            "({}{})",
+            rng.pick(&["-", "~", "&", "|", "^"]),
+            rng.pick(&SIZED_LEAVES)
+        ),
+    }
+}
+
+/// The IEEE 1800 expressions, written by hand: the constructs are few, and
+/// each is one rule.
+fn systemverilog_cases() -> Vec<Case> {
+    let texts = [
+        "int'(3.7)",
+        "int'(-3.7)",
+        "int'(u8)",
+        "int'(s8)",
+        "4'(8'hA5)",
+        "8'(8'hA5)",
+        "20'('hA5)",
+        "8'(u40)",
+        "12'(u40)",
+        "signed'(8'h80)",
+        "unsigned'(8'sh80)",
+        "byte'(300)",
+        "shortint'(70000)",
+        "longint'(-1)",
+        "byte_t'(u12)",
+        "nib_t'(u12)",
+        "const'(u8)",
+        "'1",
+        "'0",
+        "'x",
+        "'z",
+        "{8{'1}}",
+        "{3{'0}}",
+        "{2{'x}}",
+        "u8 & '1",
+        "u8 | '0",
+        "'1 + 8'h01",
+        "u12 ^ '1",
+        "8'd0 + '1",
+        "{4{u8[7]}} & '1",
+        "p.hi",
+        "p.lo",
+        "p.hi + p.lo",
+        "{p.hi, 4'h0}",
+        "p == 8'hF5",
+        "sp < 0",
+        "sp >>> 4",
+        "p >>> 4",
+        "$signed(sp) + 1",
+        "p + 4'd1",
+        "e0",
+        "e1",
+        "e2",
+        "e1 + 1",
+        "e2 == e2",
+        "e0 == 3'd0",
+        "state_t'(7)",
+        "{e1, e2}",
+        "u8 inside {8'hA5, 8'h5A}",
+        "u8 inside {8'h5A}",
+        "4'd1 inside {8'h11}",
+        "8'h11 inside {4'd1}",
+        "4'shf inside {[8'd1:8'hff]}",
+        "(4'd15 + 4'd1) inside {8'd16}",
+        "set_nested()",
+        "default_locals()",
+        "named_args(.b(8), .a(4))",
+        "named_args(.b(8))",
+        "u4 inside {[4'd5:4'd12]}",
+        "s8 inside {[-150:-50]}",
+        "i inside {[1:2], [3:4], [99:101]}",
+        "u8 inside {[8'h0:8'hA4], [8'hA6:8'hFF]}",
+        "{<<4{u12}}",
+        "{>>4{u12}}",
+        "{<<8{u8, u4}}",
+        "{>>8{u8, u4}}",
+        "{<<{u8}}",
+        "{>>{u8}}",
+        "{<<8{u12, 8'h0F}}",
+        "{<<6{u12, u4}}",
+        "u1 -> u1",
+        "u1 -> u3",
+        "u3 -> u1",
+        "u1 <-> u1",
+        "u1 <-> u3",
+        "u3 <-> u3",
+        "8'b1010_0101 ==? 8'hA?",
+        "8'b1010_0101 ==? 8'hB?",
+        "8'b1010_0101 ==? 8'hAx",
+        "8'b1010_0101 !=? 8'hA?",
+        "u8 ==? 8'hA?",
+        "u8 ==? 8'h?5",
+        "$countones(u12)",
+        "$countones(u8)",
+        "$onehot(u4)",
+        "$onehot(u3)",
+        "$onehot0(u4)",
+        "$onehot0(8'h80)",
+        "$isunknown(u8)",
+        "$clog2(u12)",
+        "$clog2(u40)",
+        "$bits(u40)",
+        // Cases the review of the first typing increment found wrong.
+        "A8[15]",
+        "B8[0:3]",
+        "$bits(M2[1])",
+        "M2[1]",
+        "M2[0]",
+        "{<<6{16'h3a04}}",
+        "{>>6{16'h3a04}}",
+        "$clog2(256'h1 << 200)",
+        "$clog2(u8 + u4)",
+        "$bits(p)",
+        "$bits(e1)",
+        "$bits(nib_t'(u12))",
+        "$size(s)",
+        "$dimensions(s)",
+        "$size(int)",
+        "$dimensions(int)",
+        "$size(pk)",
+        "$size(pk, 2)",
+        "$left(pk)",
+        "$right(pk)",
+        "$high(pk, 2)",
+        "$low(pk, 2)",
+        "$increment(pk)",
+        "$increment(pk, 2)",
+        "$dimensions(pk)",
+        "$ln(2.0) * 2",
+        "$pow(2, 10)",
+        "$sqrt(144.0)",
+        "$floor(u12 / 7.0)",
+        "$ceil(-2.5)",
+        "$rtoi(3.99) + $rtoi(-3.99)",
+        "$itor(s8) / 4",
+        "b8 + 1",
+        "sh + 1",
+        "lg * 2",
+        "iu + 1",
+        "bit8 + 1",
+        "$signed(bit8) - 1",
+    ];
+    texts
+        .iter()
+        .enumerate()
+        .map(|(id, text)| Case {
+            id,
+            text: text.to_string(),
+        })
+        .collect()
+}
+
+/// Cases checked against Verilator alone. Icarus Verilog 13.0 rejects
+/// `inside`, streaming concatenations, `<->`, `const'` and array queries
+/// on type keywords. In constant expressions it also rejects members of
+/// struct parameters and explicit dimensions on array variable queries.
+/// It aborts on the enum cast.
+fn verilator_only(case: &Case) -> bool {
+    case.text.contains("inside")
+        || case.text.contains("{<<")
+        || case.text.contains("{>>")
+        || case.text.contains("<->")
+        || case.text.contains("const'(")
+        || case.text.contains("p.hi")
+        || case.text.contains("p.lo")
+        || case.text.contains("state_t'(")
+        || matches!(case.text.as_str(), "$size(int)" | "$dimensions(int)")
+        || case.text.contains("(pk, ")
+        || case.text.contains("M2")
+}
+
+const SV_DECLARATIONS: &str = "typedef logic [7:0] byte_t; typedef logic [1:0][3:0] nib_t; \
+    typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t; \
+    typedef struct packed signed { logic [7:0] whole; } spair_t; \
+    typedef enum logic [2:0] { e0 = 3'd0, e1, e2 = 5 } state_t; \
+    logic [3:0][7:0] pk; int s; \
+    localparam logic [7:0] u1 = 8'd1, u3 = 8'd3, u4 = 8'd4, u8 = 8'hA5, u12 = 12'hC3A, u40 = 40'h123456789A; \
+    localparam signed [7:0] s8 = -8'sd100; localparam integer i = -7; \
+    localparam pair_t p = 8'hF5; localparam spair_t sp = 8'h85; \
+    localparam byte b8 = -5; localparam shortint sh = 300; localparam int unsigned iu = 7; \
+    localparam bit [7:0] bit8 = 8'h3C; localparam longint lg = 64'sh123456789; \
+    localparam logic [15:8] A8 = 8'h80; localparam logic [0:7] B8 = 8'h80;";
+
+/// A parameter of two packed dimensions, which Icarus Verilog 13.0 does not
+/// read (it reports "packed array parameters are not supported yet"): written
+/// into a module only when a case that Verilator alone checks names it.
+const MULTIDIMENSIONAL: &str = " localparam logic [1:0][3:0] M2 = 8'hA5;";
+
+/// The module a set of cases is written into.
+pub fn module(fixture: &Fixture, cases: &[Case]) -> String {
+    let mut source = String::from("`timescale 1ns/1ps\nmodule top;\n");
+    source.push_str(fixture.declarations);
+    source.push('\n');
+    source.push_str(fixture.functions);
+    if cases.iter().any(|case| case.text.contains("M2")) {
+        source.push_str(MULTIDIMENSIONAL);
+    }
+    source.push('\n');
+    for case in cases {
+        source.push_str(&format!(
+            "localparam R{} = ({}); localparam [11:0] C{} = ({}); localparam signed [19:0] S{} = ({});\n",
+            case.id, case.text, case.id, case.text, case.id, case.text
+        ));
+    }
+    source.push_str("initial begin\n");
+    for case in cases {
+        source.push_str(&format!(
+            "$display(\"%0d %0d %0d %b %0d %b %0d %b\", {id}, $bits(R{id}), R{id} < 0, R{id}, $bits(C{id}), C{id}, $bits(S{id}), S{id});\n",
+            id = case.id
+        ));
+    }
+    source.push_str("$finish;\nend\nendmodule\n");
+    source
+}
+
+/// What a reference printed, by case.
+fn parse_output(output: &str) -> BTreeMap<usize, String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let id = fields.next()?.parse::<usize>().ok()?;
+            Some((id, fields.collect::<Vec<_>>().join(" ")))
+        })
+        .collect()
+}
+
+/// What this crate prints for a case: the line after its id.
+fn expected(
+    evaluator: &mut Evaluator<'_>,
+    expressions: &BTreeMap<usize, SyntaxNode>,
+    case: &Case,
+) -> Option<String> {
+    let expression = expressions.get(&case.id)?;
+    let mut diagnostics = Diagnostics::new();
+    let ty = evaluator.type_of(expression);
+    let own = evaluator.evaluate(expression, None)?;
+    let narrow = evaluator.evaluate(expression, Some(&DataType::vector(12, Sign::Unsigned)))?;
+    let wide = evaluator.evaluate(expression, Some(&DataType::vector(20, Sign::Signed)))?;
+    let _ = &mut diagnostics;
+    let bits = |value: &Value| match value {
+        Value::Int(bits, _) => Some(bits.to_string()),
+        Value::Real(_) | Value::Str(_) => None,
+    };
+    // `< 0` on an unknown value is x, whatever the signedness.
+    let sign = match &own {
+        Value::Int(bits, own_sign) if bits.is_two_state() && *own_sign == Sign::Signed => {
+            u8::from(own.to_i128().is_some_and(|number| number < 0)).to_string()
+        }
+        Value::Int(bits, _) if bits.is_two_state() => "0".to_owned(),
+        Value::Int(_, _) => "x".to_owned(),
+        _ => return None,
+    };
+    Some(format!(
+        "{} {sign} {} 12 {} 20 {}",
+        ty.bit_width()?,
+        bits(&own)?,
+        bits(&narrow)?,
+        bits(&wide)?
+    ))
+}
+
+/// The `R<n>`, `C<n>` and `S<n>` parameters of the generated module, and an
+/// evaluator over the module's own constants.
+fn read_module(
+    source: &str,
+    language: Language,
+) -> (MapScope, BTreeMap<usize, SyntaxNode>, Vec<String>) {
+    let parse: Parse = language.parse(source);
+    assert!(
+        parse.is_ok(),
+        "the generated module does not parse:\n{}\n{}",
+        parse.render("top.v"),
+        source.lines().take(6).collect::<Vec<_>>().join("\n")
+    );
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    let module = ast::ModuleDecl::cast(
+        parse
+            .syntax()
+            .child_node(SyntaxKind::MODULE_DECL)
+            .expect("a module"),
+    )
+    .expect("a module declaration");
+    let mut expressions = BTreeMap::new();
+    let mut reported = Vec::new();
+    for item in module.items() {
+        if let ast::Item::Param(decl) = &item {
+            for assign in decl.assignments() {
+                let name = assign.name().unwrap_or_default().to_owned();
+                if let Some(rest) = name
+                    .strip_prefix('R')
+                    .and_then(|rest| rest.parse::<usize>().ok())
+                {
+                    if let Some(value) = assign.value() {
+                        expressions.insert(rest, value);
+                    }
+                }
+            }
+        }
+        scope.add_item(&item, &mut diagnostics);
+        reported.extend(diagnostics.messages());
+        diagnostics = Diagnostics::new();
+    }
+    (scope, expressions, reported)
+}
+
+/// Whether this is an expression with `$clog2` of a negative value: Icarus
+/// Verilog 13.0 gives it 32, and Verilator and this crate the bits its
+/// unsigned reading needs. The standard sets no value for a negative
+/// argument, so the references are not compared with each other on it, and
+/// nothing of the expression is compared with Icarus.
+fn clog2_of_negative(text: &str) -> bool {
+    [
+        "$clog2(s4)",
+        "$clog2(s8)",
+        "$clog2(s16)",
+        "$clog2(s32)",
+        "$clog2(i)",
+        "$clog2((-3))",
+    ]
+    .iter()
+    .any(|argument| text.contains(argument))
+}
+
+/// Whether this is an expression where Icarus Verilog 13.0 and the standard
+/// part ways on the value of an untyped parameter, which has the type of
+/// its expression. Icarus Verilog keeps what `+`, `-`, `*`, `**` and a
+/// shift carry past the width Table 5-22 gives them (`8'hFF + 8'h01` is
+/// nine bits, `0x100`; the standard and Verilator give eight, `0x00`). Such
+/// an expression is compared with Icarus in its two assignment contexts
+/// alone, where the two agree.
+fn icarus_diverges(text: &str) -> bool {
+    [" + ", " - ", " * ", " ** ", " << ", " <<< "]
+        .iter()
+        .any(|operator| text.contains(operator))
+        || clog2_of_negative(text)
+}
+
+/// The fields of a printed line that shall be compared: the three of the
+/// expression on its own, and the four of the assignment contexts.
+const OWN_FIELDS: usize = 3;
+
+/// Compares a reference's output with this crate's, returning the
+/// mismatches and the number of expressions compared. With `own_width`
+/// false, an expression where the reference diverges from the standard on
+/// an untyped parameter is compared in its assignment contexts alone.
+fn compare(
+    name: &str,
+    fixture: &Fixture,
+    cases: &[Case],
+    source: &str,
+    output: &str,
+    own_width: bool,
+) -> (Vec<String>, usize) {
+    let (scope, expressions, reported) = read_module(source, fixture.language);
+    let seen = parse_output(output);
+    let mut mismatches = Vec::new();
+    let mut checked = 0;
+    for case in cases {
+        // `$clog2` of a negative value is 32 in Icarus Verilog 13.0, and the
+        // bits of its unsigned reading in Verilator and here: nothing of such
+        // an expression can be compared with Icarus.
+        if !own_width && clog2_of_negative(&case.text) {
+            continue;
+        }
+        let mut case_diagnostics = Diagnostics::new();
+        let own = expected(
+            &mut Evaluator::new(&scope, &mut case_diagnostics),
+            &expressions,
+            case,
+        );
+        let reported_now = case_diagnostics.messages();
+        let Some(own) = own.filter(|_| reported_now.is_empty()) else {
+            // A case chosen for the references is one this crate shall read.
+            mismatches.push(format!(
+                "{name}: case {} `{}`: this crate gave no value, or reported {reported_now:?}",
+                case.id, case.text
+            ));
+            checked += 1;
+            continue;
+        };
+        let skip_own = !own_width && icarus_diverges(&case.text);
+        checked += 1;
+        let actual = seen.get(&case.id);
+        let differs = match actual {
+            None => true,
+            Some(actual) => {
+                let mine: Vec<&str> = own.split(' ').collect();
+                let theirs: Vec<&str> = actual.split(' ').collect();
+                mine.len() != theirs.len()
+                    || mine
+                        .iter()
+                        .zip(&theirs)
+                        .enumerate()
+                        .any(|(index, (mine, theirs))| {
+                            (!skip_own || index >= OWN_FIELDS) && mine != theirs
+                        })
+            }
+        };
+        if differs {
+            mismatches.push(format!(
+                "{name}: case {} `{}`: this crate {own}, {name} {}",
+                case.id,
+                case.text,
+                actual.map(String::as_str).unwrap_or("<nothing>")
+            ));
+        }
+    }
+    if !reported.is_empty() {
+        mismatches.push(format!(
+            "{name}: this crate reported diagnostics on the generated module: {reported:?}"
+        ));
+    }
+    (mismatches, checked)
+}
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(tag: &str) -> Scratch {
+        let dir = env::temp_dir().join(format!(
+            "iapyx-typing-differential-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create scratch directory");
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        // Set IAPYX_DIFF_KEEP=1 to leave the generated sources behind for inspection.
+        if env::var_os("IAPYX_DIFF_KEEP").is_none() {
+            let _ = fs::remove_dir_all(&self.0);
+        } else {
+            eprintln!("keeping {}", self.0.display());
+        }
+    }
+}
+
+fn find_tool(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+/// `true` when the reference simulator `name` is on `PATH`; otherwise the
+/// comparisons against it are dropped. With `IAPYX_REQUIRE_ORACLES` set the
+/// test panics instead, and the one found must report the pinned version.
+fn have_reference(name: &str, needs: &str) -> bool {
+    match find_tool(name) {
+        Some(_) => {
+            oracle_pin::require_pin(name);
+            true
+        }
+        None if env::var_os("IAPYX_REQUIRE_ORACLES").is_some() => {
+            panic!("{name} is not on PATH and IAPYX_REQUIRE_ORACLES is set; {needs}")
+        }
+        None => {
+            eprintln!("SKIP: {name} is not on PATH; {needs}");
+            false
+        }
+    }
+}
+
+fn version(binary: &str, arg: &str) -> String {
+    Command::new(binary)
+        .arg(arg)
+        .output()
+        .ok()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("unknown")
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn run_iverilog(dir: &Scratch, name: &str, source: &str) -> String {
+    let file = dir.0.join(format!("{name}.v"));
+    fs::write(&file, source).unwrap();
+    let out = Command::new("iverilog")
+        .args(["-g2012", "-o"])
+        .arg(dir.0.join(format!("{name}.vvp")))
+        .arg(&file)
+        .output()
+        .expect("run iverilog");
+    assert!(
+        out.status.success(),
+        "iverilog failed:\n{}\nsource:\n{}",
+        String::from_utf8_lossy(&out.stderr),
+        source.lines().take(400).collect::<Vec<_>>().join("\n")
+    );
+    let out = Command::new("vvp")
+        .arg("-n")
+        .arg(dir.0.join(format!("{name}.vvp")))
+        .output()
+        .expect("run vvp");
+    assert!(
+        out.status.success(),
+        "vvp failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn run_verilator(dir: &Scratch, name: &str, source: &str) -> String {
+    let file = dir.0.join(format!("{name}.sv"));
+    fs::write(&file, source).unwrap();
+    let exe = format!("{name}_sim");
+    let out = Command::new("verilator")
+        .args([
+            "--binary",
+            "-Wno-fatal",
+            "-Wno-lint",
+            "-Wno-style",
+            "--Mdir",
+        ])
+        .arg(dir.0.join(format!("{name}_obj")))
+        .arg("-o")
+        .arg(&exe)
+        .arg(&file)
+        .current_dir(&dir.0)
+        .output()
+        .expect("run verilator");
+    assert!(
+        out.status.success(),
+        "verilator failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = Command::new(dir.0.join(format!("{name}_obj")).join(exe))
+        .output()
+        .expect("run verilator model");
+    assert!(
+        out.status.success(),
+        "verilator model failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Whether the case has a real value, which the bits both references print
+/// do not describe. The mathematical functions and `$itor` give reals, and so
+/// does `half`; a case is chosen by its text alone, never by what this crate
+/// makes of it.
+fn real_valued(case: &Case) -> bool {
+    [
+        "$pow(", "$ln(", "$sqrt(", "$floor(", "$ceil(", "$itor(", "half(",
+    ]
+    .iter()
+    .any(|marker| case.text.contains(marker))
+}
+
+/// The cases whose bits can be compared: every one that has no real value.
+fn comparable(cases: &[Case]) -> Vec<Case> {
+    cases
+        .iter()
+        .filter(|case| !real_valued(case))
+        .cloned()
+        .collect()
+}
+
+/// The cases a four-state reference printed without an `x` or a `z`: the
+/// two-state reference is run on those, and which they are is the first
+/// reference's to say.
+fn known_in(cases: &[Case], output: &str) -> Vec<Case> {
+    let seen = parse_output(output);
+    cases
+        .iter()
+        .filter(|case| {
+            seen.get(&case.id)
+                .is_some_and(|line| !line.contains(['x', 'z']))
+        })
+        .cloned()
+        .collect()
+}
+
+const SV: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: SV_DECLARATIONS,
+    functions: "function automatic logic [7:0] set_nested(); logic [1:0][3:0] v; \
+                v=0; v[1][2]=1'b1; return v; endfunction \
+                function automatic logic default_locals(); bit y; return y; endfunction \
+                function automatic int named_args(input int a=2, input int b=3); return 10*a+b; endfunction",
+};
+
+#[test]
+fn constant_expressions_match_icarus_verilog() {
+    if !have_reference(
+        "iverilog",
+        "the four-state differential run needs Icarus Verilog",
+    ) {
+        return;
+    }
+    let cases = comparable(&generate(600, 2, false, 0x5eed_0001));
+    let dir = Scratch::new("iverilog");
+    let source = module(&VERILOG, &cases);
+    let output = run_iverilog(&dir, "four", &source);
+    let (mismatches, checked) = compare("iverilog", &VERILOG, &cases, &source, &output, false);
+    eprintln!("iverilog: {}", version("iverilog", "-V"));
+    eprintln!(
+        "{checked} four-state expressions checked against Icarus Verilog, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Icarus Verilog",
+        mismatches.len()
+    );
+}
+
+#[test]
+fn known_expressions_match_both_references() {
+    let needs_both =
+        "the two-state differential run compares each expression with both references, \
+                      and Icarus Verilog says which expressions have known values";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("known");
+    eprintln!("iverilog: {}", version("iverilog", "-V"));
+    eprintln!("verilator: {}", version("verilator", "--version"));
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    let mut distinct = 0;
+    // The cases are chosen from their text, and the known ones from what
+    // Icarus Verilog prints, before this crate evaluates anything.
+    let verilog_all = comparable(&generate(600, 2, true, 0x5eed_0002));
+    let verilog_icarus = run_iverilog(&dir, "known", &module(&VERILOG, &verilog_all));
+    let verilog = known_in(&verilog_all, &verilog_icarus);
+    let sv_all = comparable(&systemverilog_cases());
+    let (sv_only, sv_shared): (Vec<Case>, Vec<Case>) = sv_all.into_iter().partition(verilator_only);
+    let sv_icarus = run_iverilog(&dir, "knownsv", &module(&SV, &sv_shared));
+    let sv_shared = known_in(&sv_shared, &sv_icarus);
+    let verilog_source = module(&VERILOG, &verilog);
+    let sv_source = module(&SV, &sv_shared);
+    let sv_only_source = module(&SV, &sv_only);
+    distinct += verilog.len() + sv_shared.len() + sv_only.len();
+    let mut outputs = Vec::new();
+    for (name, fixture, cases, source, output) in [
+        (
+            "iverilog",
+            &VERILOG,
+            &verilog,
+            &verilog_source,
+            verilog_icarus,
+        ),
+        ("iverilog", &SV, &sv_shared, &sv_source, sv_icarus),
+    ] {
+        let (found, count) = compare(name, fixture, cases, source, &output, false);
+        mismatches.extend(found);
+        comparisons += count;
+        outputs.push((
+            format!("{name}-{}", fixture.language.is_systemverilog()),
+            output,
+        ));
+    }
+    let verilog_verilator = run_verilator(&dir, "known", &verilog_source);
+    let sv_verilator = run_verilator(&dir, "knownsv", &sv_source);
+    let only_verilator = run_verilator(&dir, "svonly", &sv_only_source);
+    for (fixture, cases, source, output) in [
+        (&VERILOG, &verilog, &verilog_source, &verilog_verilator),
+        (&SV, &sv_shared, &sv_source, &sv_verilator),
+        (&SV, &sv_only, &sv_only_source, &only_verilator),
+    ] {
+        let (found, count) = compare("verilator", fixture, cases, source, output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    // The references are compared with each other on the cases both ran: the
+    // Verilog set, and the IEEE 1800 set Icarus Verilog reads.
+    let mut disagreements = Vec::new();
+    for (cases, icarus, verilator) in [
+        (&verilog, &outputs[0].1, &verilog_verilator),
+        (&sv_shared, &outputs[1].1, &sv_verilator),
+    ] {
+        let (left, right) = (parse_output(icarus), parse_output(verilator));
+        for case in cases {
+            // Where Icarus Verilog parts ways with the standard on an untyped
+            // parameter is not a disagreement between the runs.
+            if clog2_of_negative(&case.text) || icarus_diverges(&case.text) {
+                continue;
+            }
+            if left.get(&case.id) != right.get(&case.id) {
+                disagreements.push(format!(
+                    "case {} `{}`: iverilog {:?}, verilator {:?}",
+                    case.id,
+                    case.text,
+                    left.get(&case.id),
+                    right.get(&case.id)
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "iverilog and verilator disagree on {} expressions",
+        disagreements.len()
+    );
+    for disagreement in disagreements.iter().take(10) {
+        eprintln!("{disagreement}");
+    }
+    assert!(
+        disagreements.is_empty(),
+        "the references disagree: {disagreements:?}"
+    );
+    eprintln!(
+        "{distinct} distinct known expressions, {comparisons} comparisons against the \
+         references, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the known-value references",
+        mismatches.len()
+    );
+}

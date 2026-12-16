@@ -1,0 +1,1015 @@
+//! Data types and bindings read from declarations: what a `data_type`, a
+//! parameter, a variable, a port, a typedef or a cast writes (IEEE 1364-2005
+//! §3.11, §3.12; IEEE 1800-2017 §6.18, §6.24, §7.2, §7.3, §6.19, §A.2.2.1).
+
+use std::collections::HashSet;
+
+use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::text::TextRange;
+use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
+use iapyx_value::{Bit, Sign, Vec4};
+
+use crate::typing::data_type::{
+    ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, Range, RealType,
+    StructType, VectorType,
+};
+use crate::typing::diagnostics::Diagnostics;
+use crate::typing::evaluator::{checked_width, Context, Evaluator};
+use crate::typing::expr::Index;
+use crate::typing::scope::{Binding, MapScope, Resolver};
+use crate::typing::time::TimeScale;
+use crate::typing::value::Value;
+
+/// The parts of a type as a declaration writes them, before the names.
+#[derive(Default)]
+struct TypeParts {
+    /// The one keyword of the type: `logic`, `int`, `real`, `string`.
+    element: Option<DataType>,
+    signing: Option<Sign>,
+    dims: Vec<Range>,
+    unpacked: Vec<ArrayDimension>,
+    /// The size of a cast, `8'(x)`.
+    width: Option<u32>,
+    void: bool,
+    /// A struct, a union or an enum written in place, or the type of a
+    /// `DATA_TYPE` node.
+    record: Option<DataType>,
+    /// A type named by a path.
+    named: Option<Vec<String>>,
+}
+
+impl TypeParts {
+    /// Whether nothing of a type was written: the declaration is implicit.
+    fn is_empty(&self) -> bool {
+        self.element.is_none()
+            && self.record.is_none()
+            && self.named.is_none()
+            && !self.void
+            && self.width.is_none()
+            && self.signing.is_none()
+            && self.dims.is_empty()
+    }
+}
+
+/// The keywords that open a declaration and are no part of its type.
+fn is_declaration_keyword(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::KW_parameter
+            | SyntaxKind::KW_localparam
+            | SyntaxKind::KW_specparam
+            | SyntaxKind::KW_input
+            | SyntaxKind::KW_output
+            | SyntaxKind::KW_inout
+            | SyntaxKind::KW_ref
+            | SyntaxKind::KW_function
+            | SyntaxKind::KW_typedef
+            | SyntaxKind::KW_type
+            | SyntaxKind::KW_local
+            | SyntaxKind::KW_automatic
+            | SyntaxKind::KW_static
+    )
+}
+
+/// The segments of a path a type is named by.
+fn path_of(path: &SyntaxNode) -> Vec<String> {
+    path.child_nodes(SyntaxKind::PATH_NAME)
+        .filter_map(|name| name.first_token_text().map(str::to_owned))
+        .collect()
+}
+
+/// The name a `PARAM_ASSIGN` or a `DECL_ITEM` declares.
+fn name_of(node: &SyntaxNode) -> Option<String> {
+    node.child_text(SyntaxKind::NAME).map(str::to_owned)
+}
+
+impl Evaluator<'_> {
+    /// The type that `node` writes before its names: the elements of the
+    /// node, up to the first one that is not part of a type, read as a
+    /// `data_type` (§A.2.2.1). `None` when the declaration writes no type,
+    /// as `parameter P = 1` and `input a` do; the caller decides what that
+    /// means. The keyword that opens the declaration is skipped.
+    pub(crate) fn type_in(&mut self, node: &SyntaxNode) -> Option<DataType> {
+        let (parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::APOSTROPHE);
+        if !started {
+            return None;
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        Some(self.type_of_parts(parts, node.text_range()))
+    }
+
+    /// The elements of `node` that are part of a type, up to the first that
+    /// is not, or to the element `end` names, as the apostrophe of a cast.
+    /// The keyword that opens the declaration is skipped.
+    fn scan_type(
+        &mut self,
+        node: &SyntaxNode,
+        end: impl Fn(SyntaxKind) -> bool,
+    ) -> (TypeParts, bool) {
+        let mut parts = TypeParts::default();
+        let mut started = false;
+        for element in node.children_with_tokens() {
+            if element.is_trivia() {
+                continue;
+            }
+            if end(element.kind()) {
+                break;
+            }
+            if !started && is_declaration_keyword(element.kind()) {
+                continue;
+            }
+            let more = match element {
+                SyntaxElement::Node(child) => self.type_node(&child, &mut parts),
+                SyntaxElement::Token(token) => self.type_token(&token, &mut parts),
+            };
+            match more {
+                TypeStep::More => started = true,
+                TypeStep::End => break,
+            }
+        }
+        (parts, started)
+    }
+
+    /// The type a cast casts to: what stands before its apostrophe (IEEE
+    /// 1800-2017 §6.24). A size alone is a vector of that many bits; a
+    /// signing alone is the operand's type with that signedness; `const'`
+    /// is the operand's own type.
+    pub(crate) fn cast_type(&mut self, node: &SyntaxNode, operand: &DataType) -> DataType {
+        let const_cast = node
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .any(|token| token.kind() == SyntaxKind::KW_const);
+        let (parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::APOSTROPHE);
+        if !started || const_cast {
+            return operand.clone();
+        }
+        if parts.signing.is_some()
+            && parts.element.is_none()
+            && parts.record.is_none()
+            && parts.named.is_none()
+            && parts.width.is_none()
+        {
+            let sign = parts.signing.unwrap_or_default();
+            return match operand {
+                DataType::Vector(vector) => DataType::Vector(VectorType {
+                    sign,
+                    ..vector.clone()
+                }),
+                DataType::Struct(record) if record.packed => DataType::Struct(StructType {
+                    sign,
+                    ..record.clone()
+                }),
+                _ => {
+                    self.error(
+                        node.text_range(),
+                        format!("`{operand}` has no bits to sign or to unsign"),
+                    )
+                    .ty
+                }
+            };
+        }
+        self.type_of_parts(parts, node.text_range())
+    }
+
+    fn type_node(&mut self, child: &SyntaxNode, parts: &mut TypeParts) -> TypeStep {
+        match child.kind() {
+            SyntaxKind::SIGNING => {
+                parts.signing = Some(if child.first_token_text() == Some("signed") {
+                    Sign::Signed
+                } else {
+                    Sign::Unsigned
+                });
+                TypeStep::More
+            }
+            SyntaxKind::DIMENSION => {
+                if let Some(range) = self.range_of(child) {
+                    parts.dims.push(range);
+                } else {
+                    parts.record = Some(DataType::Error);
+                }
+                TypeStep::More
+            }
+            SyntaxKind::UNPACKED_DIMENSION => {
+                match self.array_dimension(child) {
+                    Some(dimension) => parts.unpacked.push(dimension),
+                    None => parts.record = Some(DataType::Error),
+                }
+                TypeStep::More
+            }
+            SyntaxKind::DATA_TYPE => {
+                parts.record = self.type_in(child);
+                TypeStep::More
+            }
+            SyntaxKind::STRUCT_DECL | SyntaxKind::UNION_DECL => {
+                parts.record = Some(self.record(child));
+                TypeStep::More
+            }
+            SyntaxKind::ENUM_DECL => {
+                parts.record = Some(self.enumeration(child));
+                TypeStep::More
+            }
+            SyntaxKind::PATH_EXPR => {
+                parts.named = Some(path_of(child));
+                TypeStep::More
+            }
+            SyntaxKind::TYPE_EXPR => {
+                self.unsupported(child.text_range(), "`type ( expression )` as a type");
+                parts.record = Some(DataType::Error);
+                TypeStep::More
+            }
+            SyntaxKind::CLASS_TYPE => {
+                self.unsupported(child.text_range(), "a class type");
+                parts.record = Some(DataType::Error);
+                TypeStep::More
+            }
+            SyntaxKind::NUMBER => {
+                match ast::Number::cast(child.clone()).filter(|number| !number.is_based()) {
+                    Some(number) => match self.index(number.syntax()) {
+                        Index::Known { number: width, .. }
+                            if width > 0 && width <= crate::typing::literal::MAX_WIDTH as i128 =>
+                        {
+                            parts.width = Some(width as u32);
+                        }
+                        _ => self.diags.error(
+                            child.text_range(),
+                            "the size of a cast shall be a positive constant",
+                        ),
+                    },
+                    None => return TypeStep::End,
+                }
+                TypeStep::More
+            }
+            _ => TypeStep::End,
+        }
+    }
+
+    fn type_token(&mut self, token: &iapyx_syntax::SyntaxToken, parts: &mut TypeParts) -> TypeStep {
+        let keyword = token.kind();
+        let text = token.text();
+        if keyword.is_integer_vector_type() || keyword.is_integer_atom_type() {
+            parts.element = ElementType::from_keyword(text)
+                .map(|element| DataType::Vector(VectorType::scalar(element)));
+            return TypeStep::More;
+        }
+        if keyword.is_non_integer_type() {
+            parts.element = Some(DataType::Real(match keyword {
+                SyntaxKind::KW_shortreal => RealType::Shortreal,
+                SyntaxKind::KW_realtime => RealType::Realtime,
+                _ => RealType::Real,
+            }));
+            return TypeStep::More;
+        }
+        match keyword {
+            SyntaxKind::KW_string => parts.element = Some(DataType::String),
+            SyntaxKind::KW_chandle => parts.element = Some(DataType::Chandle),
+            SyntaxKind::KW_event => parts.element = Some(DataType::Event),
+            SyntaxKind::KW_signed => parts.signing = Some(Sign::Signed),
+            SyntaxKind::KW_unsigned => parts.signing = Some(Sign::Unsigned),
+            SyntaxKind::KW_void => parts.void = true,
+            SyntaxKind::KW_const
+            | SyntaxKind::KW_var
+            | SyntaxKind::KW_vectored
+            | SyntaxKind::KW_scalared => {}
+            _ if keyword.is_net_type() => {}
+            _ => return TypeStep::End,
+        }
+        TypeStep::More
+    }
+
+    /// The type of the parts of a declaration.
+    fn type_of_parts(&mut self, mut parts: TypeParts, range: TextRange) -> DataType {
+        let mut ty = if let Some(record) = parts.record {
+            self.resign(record, parts.signing, &parts.dims, range)
+        } else if let Some(path) = &parts.named {
+            let named = self.named_type(path, range);
+            self.resign(named, parts.signing, &parts.dims, range)
+        } else if parts.void {
+            DataType::Void
+        } else if let Some(element) = parts.element {
+            match element {
+                DataType::Vector(mut vector) => {
+                    vector.sign = parts.signing.unwrap_or(vector.sign);
+                    let mut dims = std::mem::take(&mut parts.dims);
+                    dims.extend(vector.dims);
+                    vector.dims = dims;
+                    DataType::Vector(vector)
+                }
+                other => other,
+            }
+        } else if let Some(width) = parts.width {
+            DataType::vector(width, parts.signing.unwrap_or_default())
+        } else {
+            // A range or a signing with no type keyword: an implicit vector
+            // of `logic` (IEEE 1364-2005 §3.2, §3.11).
+            DataType::Vector(VectorType {
+                element: ElementType::Logic,
+                sign: parts.signing.unwrap_or_default(),
+                dims: parts.dims,
+            })
+        };
+        if !parts.unpacked.is_empty() {
+            ty = DataType::Array(ArrayType {
+                element: Box::new(ty),
+                dims: parts.unpacked,
+            });
+        }
+        ty
+    }
+
+    /// A struct, a union, an enum or a named type with the signing and the
+    /// packed dimensions written outside it: `T [3:0]` is a vector of as
+    /// many of the type's bits as the dimensions hold.
+    fn resign(
+        &mut self,
+        ty: DataType,
+        signing: Option<Sign>,
+        dims: &[Range],
+        range: TextRange,
+    ) -> DataType {
+        if ty == DataType::Error {
+            return ty;
+        }
+        let Some(width) = ty.bit_width() else {
+            if signing.is_some() || !dims.is_empty() {
+                self.error(
+                    range,
+                    format!("`{ty}` has no bits to sign or to repeat in a dimension"),
+                );
+                return DataType::Error;
+            }
+            return ty;
+        };
+        let total = dims
+            .iter()
+            .fold(width, |bits, dim| bits.saturating_mul(dim.width()));
+        if total == width && dims.is_empty() {
+            return match (signing, ty) {
+                (Some(sign), DataType::Vector(vector)) => {
+                    DataType::Vector(VectorType { sign, ..vector })
+                }
+                (Some(sign), DataType::Struct(record)) => {
+                    DataType::Struct(StructType { sign, ..record })
+                }
+                (_, other) => other,
+            };
+        }
+        let Ok(total) = checked_width(total, "the type") else {
+            return self.error(range, "the type is too wide").ty;
+        };
+        DataType::vector(
+            total,
+            signing.unwrap_or_else(|| ty.sign().unwrap_or_default()),
+        )
+    }
+
+    /// A named type resolved through the scope; a name the scope does not
+    /// know is an error here.
+    fn named_type(&mut self, path: &[String], range: TextRange) -> DataType {
+        let names: Vec<&str> = path.iter().map(String::as_str).collect();
+        match self.scope.lookup(&names) {
+            Some(Binding::Type(ty)) => ty,
+            Some(_) => {
+                self.error(range, format!("`{}` is not a type", path.join("::")))
+                    .ty
+            }
+            None if path.len() > 1 => {
+                // A type in another scope, `pkg::T`: name resolution's.
+                self.unsupported(range, "a type in another scope").ty
+            }
+            None => {
+                self.error(
+                    range,
+                    format!("`{}` is not a type this scope knows", path[0]),
+                )
+                .ty
+            }
+        }
+    }
+
+    /// The range of a `[msb:lsb]` dimension, which shall be constant.
+    fn range_of(&mut self, dimension: &SyntaxNode) -> Option<Range> {
+        let exprs: Vec<SyntaxNode> = ast::exprs(dimension).collect();
+        match exprs.as_slice() {
+            [msb, lsb] => match (self.index(msb), self.index(lsb)) {
+                (Index::Known { number: msb, .. }, Index::Known { number: lsb, .. }) => {
+                    Some(Range::new(msb, lsb))
+                }
+                (Index::Broken, _) | (_, Index::Broken) => None,
+                _ => {
+                    self.diags.error(
+                        dimension.text_range(),
+                        "the bounds of a range shall be constant",
+                    );
+                    None
+                }
+            },
+            _ => {
+                self.diags
+                    .error(dimension.text_range(), "a range is `[msb:lsb]`");
+                None
+            }
+        }
+    }
+
+    /// One dimension after a declared name (§7.4.2, §7.5, §7.8, §7.10).
+    fn array_dimension(&mut self, dimension: &SyntaxNode) -> Option<ArrayDimension> {
+        let dimension = ast::UnpackedDimension::cast(dimension.clone())?;
+        if dimension.is_unbounded() {
+            return Some(ArrayDimension::Dynamic);
+        }
+        if dimension.is_wildcard() {
+            return Some(ArrayDimension::Any);
+        }
+        if dimension.is_queue() {
+            let bound = match dimension.queue_bound() {
+                Some(bound) => match self.index(&bound) {
+                    Index::Known { number, .. } => Some(number),
+                    _ => {
+                        self.diags.error(
+                            bound.text_range(),
+                            "the bound of a queue shall be a constant",
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            return Some(ArrayDimension::Queue { bound });
+        }
+        if dimension.is_associative() {
+            return Some(ArrayDimension::Associative(Box::new(
+                self.index_type(dimension.syntax()),
+            )));
+        }
+        if let Some(size) = dimension.size() {
+            if let Some(ty) = self.type_named_by(&size) {
+                return Some(ArrayDimension::Associative(Box::new(ty)));
+            }
+            return match self.index(&size) {
+                Index::Known { number, .. } if number > 0 => {
+                    Some(ArrayDimension::Fixed(Range::new(0, number - 1)))
+                }
+                Index::Broken => None,
+                _ => {
+                    self.diags.error(
+                        dimension.syntax().text_range(),
+                        "the size of an array shall be a positive constant",
+                    );
+                    None
+                }
+            };
+        }
+        self.range_of(dimension.syntax()).map(ArrayDimension::Fixed)
+    }
+
+    /// The index type of an associative array: the data type in brackets.
+    fn index_type(&mut self, dimension: &SyntaxNode) -> DataType {
+        let Some(token) = dimension.descendant_tokens().find(|token| {
+            !token.is_trivia() && !matches!(token.kind(), SyntaxKind::LBRACKET | SyntaxKind::STAR)
+        }) else {
+            return DataType::int();
+        };
+        match ElementType::from_keyword(token.text()) {
+            Some(element) => DataType::Vector(VectorType::scalar(element)),
+            None if token.kind() == SyntaxKind::KW_string => DataType::String,
+            None if matches!(token.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT) => {
+                self.named_type(&[token.text().to_owned()], dimension.text_range())
+            }
+            None => DataType::int(),
+        }
+    }
+
+    /// The type a single expression in brackets names, when it names a type.
+    fn type_named_by(&mut self, expr: &SyntaxNode) -> Option<DataType> {
+        let path = iapyx_syntax::ast::PathExpr::cast(expr.clone())?;
+        let segments: Vec<String> = path.segments().collect();
+        if path.selects().next().is_some() {
+            return None;
+        }
+        let names: Vec<&str> = segments.iter().map(String::as_str).collect();
+        match self.scope.lookup(&names) {
+            Some(Binding::Type(ty)) => Some(ty),
+            _ => None,
+        }
+    }
+
+    /// A `struct` or a `union`, packed or not (§7.2, §7.3).
+    fn record(&mut self, node: &SyntaxNode) -> DataType {
+        let union = node.kind() == SyntaxKind::UNION_DECL;
+        let keywords: Vec<SyntaxKind> = node
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .map(|token| token.kind())
+            .filter(|kind| !kind.is_trivia())
+            .collect();
+        let packed = keywords.contains(&SyntaxKind::KW_packed);
+        let signed = node.descendants().any(|child| {
+            child.kind() == SyntaxKind::SIGNING && child.first_token_text() == Some("signed")
+        }) || keywords.contains(&SyntaxKind::KW_signed);
+        let sign = if signed { Sign::Signed } else { Sign::Unsigned };
+        if keywords.contains(&SyntaxKind::KW_tagged) {
+            return self.unsupported(node.text_range(), "a tagged union").ty;
+        }
+        let mut members = Vec::new();
+        let mut union_width = None;
+        let mut offset = 0u32;
+        for member in node.child_nodes(SyntaxKind::STRUCT_MEMBER) {
+            let member_type = match self.type_in(&member) {
+                None => {
+                    return self
+                        .error(
+                            member.text_range(),
+                            "a member of a struct or a union shall have a type",
+                        )
+                        .ty;
+                }
+                Some(ty) => ty,
+            };
+            if member_type == DataType::Error {
+                return DataType::Error;
+            }
+            for name in member.child_nodes(SyntaxKind::DECL_ITEM) {
+                let Some(text) = name_of(&name) else { continue };
+                let Some(item) = ast::DeclItem::cast(name.clone()) else {
+                    continue;
+                };
+                let item_type = self.with_dimensions(&member_type, &item);
+                let width = item_type.bit_width().unwrap_or(0);
+                if packed && !item_type.is_integral() {
+                    return self.error(name.text_range(), format!(
+                        "a member of a packed struct or union shall be integral, and `{text}` is a {item_type}"
+                    )).ty;
+                }
+                if packed && union {
+                    let expected = *union_width.get_or_insert(width);
+                    if width != expected {
+                        let message = format!(
+                            "packed union member `{text}` has {width} bits, expected {expected} bits"
+                        );
+                        return self.error(name.text_range(), message).ty;
+                    }
+                }
+                // The first member is the most significant: its offset is the
+                // width of every member after it (§7.2.1).
+                members.push(Member {
+                    name: text,
+                    ty: item_type,
+                    offset: if packed && !union { offset } else { 0 },
+                });
+                offset = offset.saturating_add(width);
+            }
+        }
+        if packed && !union {
+            // Offsets were counted from the first member; they count from
+            // bit 0, which the last member holds.
+            let total = offset;
+            let mut after = total;
+            for member in &mut members {
+                after -= member.ty.bit_width().unwrap_or(0);
+                member.offset = after;
+            }
+        }
+        DataType::Struct(StructType {
+            packed,
+            union,
+            sign,
+            members,
+        })
+    }
+
+    /// An `enum`: its base type, `int` when none is written, and its names
+    /// in order, the first 0 and each one more than the one before (§6.19).
+    fn enumeration(&mut self, node: &SyntaxNode) -> DataType {
+        let Some(enumeration) = ast::EnumDecl::cast(node.clone()) else {
+            return DataType::Error;
+        };
+        let base = match enumeration.base_type() {
+            Some(base) => match self.type_in(base.syntax()) {
+                Some(ty) if ty.is_integral() => ty,
+                Some(ty) => {
+                    return self
+                        .error(
+                            node.text_range(),
+                            format!(
+                                "the base type of an enum shall be integral, and this is a {ty}"
+                            ),
+                        )
+                        .ty;
+                }
+                None => DataType::int(),
+            },
+            None => DataType::int(),
+        };
+        let Some(width) = base.bit_width().filter(|&width| width > 0) else {
+            return self
+                .error(
+                    node.text_range(),
+                    "an enum base type shall have a bit width",
+                )
+                .ty;
+        };
+        let sign = base.sign().unwrap_or_default();
+        let mut names: Vec<EnumName> = Vec::new();
+        let mut encodings = HashSet::new();
+        let mut scope = EnumScope {
+            outer: self.scope,
+            members: MapScope::new(),
+        };
+        for name in enumeration.names() {
+            let Some(text) = name.name() else { continue };
+            let range = name.syntax().text_range();
+            if name.range().is_some() {
+                return self.unsupported(range, "a range of an enum name").ty;
+            }
+            let bits = if let Some(value) = name.value() {
+                let evaluated =
+                    self.in_scope(&scope)
+                        .value_of_node(&value, Context::of_target(&base), true);
+                if evaluated.ty == DataType::Error {
+                    return DataType::Error;
+                }
+                let Some(Value::Int(bits, value_sign)) = evaluated.value else {
+                    return self
+                        .error(
+                            value.text_range(),
+                            "the value of an enum name shall be an integral constant",
+                        )
+                        .ty;
+                };
+                if base.is_two_state() && !bits.is_two_state() {
+                    return self
+                        .error(
+                            value.text_range(),
+                            "an enum with a two-state base cannot contain x or z",
+                        )
+                        .ty;
+                }
+                let encoding = bits.resized(width, value_sign);
+                if bits.width() > width {
+                    let source_negative =
+                        value_sign.is_signed() && bits.bit(bits.width() - 1) == Bit::One;
+                    let encoding_negative = sign.is_signed() && encoding.bit(width - 1) == Bit::One;
+                    if source_negative != encoding_negative
+                        || encoding.resized(bits.width(), sign) != bits
+                    {
+                        return self
+                            .error(
+                                value.text_range(),
+                                "the enum value is outside the range of its base type",
+                            )
+                            .ty;
+                    }
+                }
+                encoding
+            } else if let Some(previous) = names.last() {
+                if !previous.value.is_two_state() {
+                    return self
+                        .error(
+                            range,
+                            "cannot infer an enum value after a value with unknown bits",
+                        )
+                        .ty;
+                }
+                let high = if sign.is_signed() {
+                    Bit::Zero
+                } else {
+                    Bit::One
+                };
+                if previous.value.bit(width - 1) == high
+                    && (0..width - 1).all(|i| previous.value.bit(i) == Bit::One)
+                {
+                    return self
+                        .error(range, "the inferred enum value overflows its base type")
+                        .ty;
+                }
+                previous.value.add(&Vec4::from_u128(width, 1), width, sign)
+            } else {
+                Vec4::zero(width)
+            };
+            if !encodings.insert(bits.clone()) {
+                return self
+                    .error(range, format!("enum name `{text}` has a duplicate value"))
+                    .ty;
+            }
+            scope.members.insert(
+                text,
+                Binding::constant(base.clone(), Value::Int(bits.clone(), sign)),
+            );
+            names.push(EnumName {
+                name: text.to_owned(),
+                value: bits,
+            });
+        }
+        DataType::Enum(EnumType {
+            base: Box::new(base),
+            names,
+        })
+    }
+
+    /// A type with the unpacked dimensions a declared name adds, the first
+    /// written the outermost.
+    pub(crate) fn with_dimensions(&mut self, ty: &DataType, item: &ast::DeclItem) -> DataType {
+        let mut dims = Vec::new();
+        for dimension in item.dimensions() {
+            match self.array_dimension(dimension.syntax()) {
+                Some(dimension) => dims.push(dimension),
+                None => return DataType::Error,
+            }
+        }
+        if dims.is_empty() {
+            return ty.clone();
+        }
+        DataType::Array(ArrayType {
+            element: Box::new(ty.clone()),
+            dims,
+        })
+    }
+
+    /// The type a `DATA_TYPE` node writes.
+    pub fn data_type(&mut self, node: &SyntaxNode) -> DataType {
+        self.type_in(node).unwrap_or(DataType::logic())
+    }
+
+    /// The type a declaration declares for its names: a variable, a net, a
+    /// port or a parameter. The unpacked dimensions a name adds are not in
+    /// it.
+    pub fn type_of_declaration(&mut self, item: &ast::Item) -> DataType {
+        let node = match item {
+            ast::Item::Var(decl) => decl.syntax(),
+            ast::Item::Net(decl) => decl.syntax(),
+            ast::Item::Port(decl) => decl.syntax(),
+            ast::Item::Param(decl) => decl.syntax(),
+            _ => return DataType::Error,
+        };
+        self.type_in(node).unwrap_or(DataType::logic())
+    }
+
+    /// What one assignment of a parameter declaration declares: the name,
+    /// and the parameter's type and value (IEEE 1364-2005 §3.11). A parameter
+    /// with no written type has the type of its value; a type parameter
+    /// binds a type. `None` when the value is not a constant.
+    pub fn parameter(
+        &mut self,
+        assign: &ast::ParamAssign,
+        written: Option<&DataType>,
+        signing: Option<Sign>,
+    ) -> Option<(String, Binding)> {
+        let node = assign.syntax();
+        let name = name_of(node)?;
+        let Some(value) = assign.value() else {
+            return Some((name.clone(), Binding::variable(DataType::Named(vec![name]))));
+        };
+        if value.kind() == SyntaxKind::DATA_TYPE {
+            let ty = self.type_in(&value).unwrap_or(DataType::Error);
+            return Some((name, Binding::Type(ty)));
+        }
+        let (ty, value) = match written {
+            Some(ty) => (ty.clone(), self.evaluate(&value, Some(ty))),
+            None => {
+                // The type of the value, with the signedness the declaration
+                // writes when it writes one (§3.11: `parameter signed P`).
+                let ty = self.type_of(&value);
+                let ty = signing.map_or(ty.clone(), |sign| ty.with_sign(sign));
+                let value = self.evaluate(&value, Some(&ty));
+                (ty, value)
+            }
+        };
+        Some((name, Binding::constant(ty, value?)))
+    }
+
+    /// What one assignment of a `specparam` declaration declares: the name,
+    /// and the type and value of its constant expression (IEEE 1364-2005
+    /// §3.12). A `PATHPULSE$` specparam is not read yet. `None` when the
+    /// value is not a constant.
+    pub fn specparam(&mut self, assign: &ast::SpecparamAssign) -> Option<(String, Binding)> {
+        let node = assign.syntax();
+        let name = name_of(node)?;
+        if assign.pulse_control().is_some() {
+            self.unsupported(node.text_range(), "a `PATHPULSE$` specparam");
+            return Some((name, Binding::variable(DataType::Error)));
+        }
+        let value = assign.value()?;
+        let ty = self.type_of(&value);
+        let value = self.evaluate(&value, Some(&ty));
+        Some((name, Binding::constant(ty, value?)))
+    }
+
+    /// Whether a declaration writes a signing and nothing else of a type, as
+    /// `parameter signed P = 1` does: the parameter then has the type of its
+    /// value, signed.
+    pub(crate) fn signing_only(&mut self, node: &SyntaxNode) -> Option<Sign> {
+        let mut signing = None;
+        for element in node.children_with_tokens() {
+            if element.is_trivia() || is_declaration_keyword(element.kind()) {
+                continue;
+            }
+            match &element {
+                SyntaxElement::Node(child) => match child.kind() {
+                    SyntaxKind::SIGNING => {
+                        signing = Some(if child.first_token_text() == Some("signed") {
+                            Sign::Signed
+                        } else {
+                            Sign::Unsigned
+                        });
+                    }
+                    // The assignments and the type of another form end it.
+                    SyntaxKind::PARAM_ASSIGN | SyntaxKind::NAME => break,
+                    _ => return None,
+                },
+                SyntaxElement::Token(token) => match token.kind() {
+                    SyntaxKind::KW_signed => signing = Some(Sign::Signed),
+                    SyntaxKind::KW_unsigned => signing = Some(Sign::Unsigned),
+                    kind if is_declaration_keyword(kind) => {}
+                    SyntaxKind::NAME | SyntaxKind::EQ => break,
+                    _ => return None,
+                },
+            }
+        }
+        signing
+    }
+
+    /// A function's return type: what `function` writes before the name, or
+    /// one bit of `logic` (IEEE 1364-2005 §10.2.1; IEEE 1800-2017 §13.4).
+    pub fn function_return_type(&mut self, function: &ast::FunctionDecl) -> DataType {
+        match self.type_in(function.syntax()) {
+            None => DataType::logic(),
+            Some(ty) if ty.is_integral() || ty.is_real() || ty == DataType::Void => ty,
+            Some(ty) => {
+                self.error(
+                    function.syntax().text_range(),
+                    format!("a function returns an integral or a real value or `void`, not a {ty}"),
+                )
+                .ty
+            }
+        }
+    }
+}
+
+/// Whether an element of a declaration is part of its type.
+enum TypeStep {
+    More,
+    End,
+}
+
+impl MapScope {
+    /// Binds what an item of a module body declares in this scope: the
+    /// parameters with their values, a typedef and the names of its enum, a
+    /// function, the genvars, the events, and the variables and nets with
+    /// their types. The items of a scope are added in order, as a parameter
+    /// may use the ones before it.
+    pub fn add_item(&mut self, item: &ast::Item, diags: &mut Diagnostics) {
+        if let ast::Item::Timeunit(declaration) = item {
+            let current = self.declared_time_scale().unwrap_or(TimeScale::DEFAULT);
+            if let Some(scale) = current.after(declaration) {
+                self.set_time_scale(scale);
+            }
+            return;
+        }
+        match item {
+            ast::Item::Param(decl) => {
+                let mut evaluator = Evaluator::new(self, diags);
+                let signing = evaluator.signing_only(decl.syntax());
+                let written = if signing.is_some() {
+                    None
+                } else {
+                    evaluator.type_in(decl.syntax())
+                };
+                for assign in decl.assignments() {
+                    let mut evaluator = Evaluator::new(self, diags);
+                    if let Some((name, binding)) =
+                        evaluator.parameter(&assign, written.as_ref(), signing)
+                    {
+                        self.insert(&name, binding);
+                    }
+                }
+            }
+            ast::Item::Specparam(decl) => {
+                for assign in decl.assignments() {
+                    if let Some((name, binding)) = Evaluator::new(self, diags).specparam(&assign) {
+                        self.insert(&name, binding);
+                    }
+                }
+            }
+            ast::Item::Typedef(decl) if !decl.is_forward() => {
+                if let Some((name, ty)) = Evaluator::new(self, diags).typedef(decl) {
+                    if let DataType::Enum(enumeration) = &ty {
+                        for member in &enumeration.names {
+                            let value = Value::Int(member.value.clone(), enumeration.sign());
+                            self.insert(&member.name, Binding::constant(ty.clone(), value));
+                        }
+                    }
+                    self.insert(&name, Binding::Type(ty));
+                }
+            }
+            ast::Item::Function(function) => {
+                if let Some(name) = function.name() {
+                    self.insert(name, Binding::Function(function.clone()));
+                }
+            }
+            ast::Item::Class(class) => {
+                // Bind the class type so its use does not also report an unknown name.
+                diags.unsupported(class.syntax().text_range(), "a class declaration");
+                if let Some(name) = class.name() {
+                    self.insert(name, Binding::Type(DataType::Named(vec![name.to_owned()])));
+                }
+            }
+            ast::Item::Genvar(node) | ast::Item::Event(node) => {
+                let ty = if matches!(item, ast::Item::Genvar(_)) {
+                    DataType::integer()
+                } else {
+                    DataType::Event
+                };
+                for name in node.child_nodes(SyntaxKind::DECL_ITEM) {
+                    if let Some(text) = name_of(&name) {
+                        self.insert(&text, Binding::variable(ty.clone()));
+                    }
+                }
+            }
+            ast::Item::Var(decl) => self.add_variables(decl.names(), decl.syntax(), diags),
+            ast::Item::Net(decl) => self.add_variables(decl.names(), decl.syntax(), diags),
+            _ => {}
+        }
+    }
+
+    fn add_variables(
+        &mut self,
+        names: impl IntoIterator<Item = ast::DeclItem>,
+        node: &SyntaxNode,
+        diags: &mut Diagnostics,
+    ) {
+        let ty = Evaluator::new(self, diags)
+            .type_in(node)
+            .unwrap_or_else(DataType::logic);
+        if ty == DataType::Error {
+            return;
+        }
+        for item in names {
+            let mut evaluator = Evaluator::new(self, diags);
+            let item_type = evaluator.with_dimensions(&ty, &item);
+            if let Some(value) = item.value() {
+                evaluator.check_assignment(&value, &item_type);
+            }
+            if let Some(text) = name_of(item.syntax()) {
+                self.insert(&text, Binding::variable(item_type));
+            }
+        }
+    }
+}
+
+/// Enum member initializers can read members declared before them.
+struct EnumScope<'a> {
+    outer: &'a dyn Resolver,
+    members: MapScope,
+}
+
+impl Resolver for EnumScope<'_> {
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        self.members
+            .lookup(path)
+            .or_else(|| self.outer.lookup(path))
+    }
+
+    fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
+        self.outer.function(path)
+    }
+
+    fn time_scale(&self) -> TimeScale {
+        self.outer.time_scale()
+    }
+
+    fn is_constant_function(&self) -> bool {
+        self.outer.is_constant_function()
+    }
+
+    fn declaring_scope(&self) -> Option<&dyn Resolver> {
+        Some(self.outer.declaring_scope().unwrap_or(self.outer))
+    }
+}
+
+impl Evaluator<'_> {
+    /// A typedef: the name it gives its type (IEEE 1800-2017 §6.18). The
+    /// dimensions after the name are the type's unpacked dimensions.
+    fn typedef(&mut self, decl: &ast::TypedefDecl) -> Option<(String, DataType)> {
+        let node = decl.syntax();
+        let name = name_of(node)?;
+        let Some(mut ty) = self.type_in(node) else {
+            return Some((name, DataType::Error));
+        };
+        let mut dims = Vec::new();
+        for dimension in decl.dimensions() {
+            match self.array_dimension(dimension.syntax()) {
+                Some(dimension) => dims.push(dimension),
+                None => return Some((name, DataType::Error)),
+            }
+        }
+        if !dims.is_empty() {
+            ty = DataType::Array(ArrayType {
+                element: Box::new(ty),
+                dims,
+            });
+        }
+        Some((name, ty))
+    }
+}

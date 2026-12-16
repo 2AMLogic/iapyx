@@ -1,0 +1,224 @@
+//! What expression typing and constant evaluation need from name resolution.
+//!
+//! They resolve nothing themselves. A [`Resolver`] answers, for a path of
+//! names, what the path names here: a type, a value and its type (a
+//! parameter's value is a constant; a variable's is not), or a function. The
+//! scope tree that answers for a design is the work of name resolution; a
+//! [`MapScope`] answers from a table of names, which the tests use and which
+//! a flat scope, a constant function's locals or a package's items, is.
+
+use std::collections::BTreeMap;
+
+use iapyx_syntax::ast::FunctionDecl;
+
+use crate::typing::data_type::DataType;
+use crate::typing::time::TimeScale;
+use crate::typing::value::Value;
+
+/// What a path names.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Binding {
+    /// A type: a typedef, or a type parameter after its substitution.
+    Type(DataType),
+    /// A value and its type: a parameter, a localparam, a specparam, a
+    /// genvar or an enum member has a constant value; a variable, a net or
+    /// a port has none here.
+    Value { ty: DataType, value: Option<Value> },
+    /// A function or a task.
+    Function(FunctionDecl),
+}
+
+impl Binding {
+    /// A constant of a type.
+    pub fn constant(ty: DataType, value: Value) -> Binding {
+        Binding::Value {
+            ty,
+            value: Some(value),
+        }
+    }
+
+    /// A variable of a type, whose value is not a constant.
+    pub fn variable(ty: DataType) -> Binding {
+        Binding::Value { ty, value: None }
+    }
+
+    /// The type of the value, when the path names one.
+    pub fn ty(&self) -> Option<&DataType> {
+        match self {
+            Binding::Type(_) | Binding::Function(_) => None,
+            Binding::Value { ty, .. } => Some(ty),
+        }
+    }
+
+    /// The constant value, when the path names a constant.
+    pub fn value(&self) -> Option<&Value> {
+        match self {
+            Binding::Type(_) | Binding::Function(_) => None,
+            Binding::Value { value, .. } => value.as_ref(),
+        }
+    }
+
+    /// The function, when the path names one.
+    pub fn function(&self) -> Option<&FunctionDecl> {
+        match self {
+            Binding::Function(function) => Some(function),
+            Binding::Type(_) | Binding::Value { .. } => None,
+        }
+    }
+}
+
+/// What a path names in a scope.
+pub trait Resolver {
+    /// What `path` names, its segments outermost first: `top.u1.P` is
+    /// `["top", "u1", "P"]` and `pkg::T` is `["pkg", "T"]`. `None` when the
+    /// scope does not know the path.
+    fn lookup(&self, path: &[&str]) -> Option<Binding>;
+
+    /// The function `path` names. A scope where a value shadows a function's
+    /// name, as a constant function's own name does inside its body,
+    /// answers with the function rather than the value.
+    fn function(&self, path: &[&str]) -> Option<FunctionDecl> {
+        self.lookup(path)
+            .and_then(|binding| binding.function().cloned())
+    }
+
+    /// Whether this is the scope of a constant function's body, where a
+    /// name in another scope is not allowed (IEEE 1364-2005 §10.3.5).
+    fn is_constant_function(&self) -> bool {
+        false
+    }
+
+    /// The scale of time of the scope: what a time literal is measured in.
+    fn time_scale(&self) -> TimeScale {
+        TimeScale::DEFAULT
+    }
+
+    /// The scope a function called from here was declared in, when this is
+    /// the body of a constant function: a callee reads its free names there,
+    /// never among the caller's locals (IEEE 1800-2017 §13.4.1). `None` for a
+    /// scope that is itself a declaring scope.
+    fn declaring_scope(&self) -> Option<&dyn Resolver> {
+        None
+    }
+}
+
+impl Resolver for &dyn Resolver {
+    fn is_constant_function(&self) -> bool {
+        (**self).is_constant_function()
+    }
+
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        (**self).lookup(path)
+    }
+
+    fn function(&self, path: &[&str]) -> Option<FunctionDecl> {
+        (**self).function(path)
+    }
+
+    fn declaring_scope(&self) -> Option<&dyn Resolver> {
+        (**self).declaring_scope()
+    }
+
+    fn time_scale(&self) -> TimeScale {
+        (**self).time_scale()
+    }
+}
+
+/// A scope that answers from a table of single names.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MapScope {
+    names: BTreeMap<String, Binding>,
+    time_scale: Option<TimeScale>,
+}
+
+impl MapScope {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Binds a name, and returns what it named before.
+    pub fn insert(&mut self, name: &str, binding: Binding) -> Option<Binding> {
+        self.names.insert(name.to_owned(), binding)
+    }
+
+    /// What a single name names.
+    pub fn get(&self, name: &str) -> Option<&Binding> {
+        self.names.get(name)
+    }
+
+    /// Every binding, by name.
+    pub fn bindings(&self) -> impl Iterator<Item = (&String, &Binding)> {
+        self.names.iter()
+    }
+
+    /// Sets the scale of time of the scope.
+    pub fn set_time_scale(&mut self, scale: TimeScale) {
+        self.time_scale = Some(scale);
+    }
+
+    /// The scale of time the scope declares, when it declares one.
+    pub fn declared_time_scale(&self) -> Option<TimeScale> {
+        self.time_scale
+    }
+}
+
+impl Resolver for MapScope {
+    /// A flat scope resolves one name; a path of several names names
+    /// something in another scope.
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        let [name] = path else {
+            return None;
+        };
+        self.names.get(*name).cloned()
+    }
+
+    fn time_scale(&self) -> TimeScale {
+        self.time_scale.unwrap_or(TimeScale::DEFAULT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iapyx_value::Sign;
+
+    use super::{Binding, MapScope, Resolver};
+    use crate::typing::data_type::DataType;
+    use crate::typing::time::{Measure, TimeScale, TimeUnit};
+    use crate::typing::value::Value;
+
+    #[test]
+    fn a_table_of_names_resolves_single_names() {
+        let mut scope = MapScope::new();
+        assert!(scope.lookup(&["x"]).is_none());
+        scope.insert(
+            "W",
+            Binding::constant(DataType::integer(), Value::int(8, 32, Sign::Signed)),
+        );
+        scope.insert("r", Binding::variable(DataType::real()));
+        let found = scope.lookup(&["W"]).expect("W");
+        assert_eq!(found.ty(), Some(&DataType::integer()));
+        assert_eq!(found.value().map(|v| v.to_i128()), Some(Some(8)));
+        assert!(found.function().is_none());
+        let variable = scope.lookup(&["r"]).expect("r");
+        assert_eq!(variable.ty(), Some(&DataType::real()));
+        assert_eq!(variable.value(), None);
+        assert!(scope.lookup(&["W", "x"]).is_none());
+        assert_eq!(scope.bindings().count(), 2);
+        assert_eq!(scope.time_scale(), TimeScale::DEFAULT);
+        scope.set_time_scale(TimeScale::parse("10ns/1ns").unwrap());
+        assert_eq!(scope.time_scale().precision.unit, TimeUnit::NANOSECOND);
+        assert_eq!(scope.time_scale().unit.magnitude, 10);
+        assert_eq!(
+            TimeScale::DEFAULT.unit,
+            Measure {
+                magnitude: 1,
+                unit: TimeUnit::NANOSECOND
+            }
+        );
+        assert!(Binding::Type(DataType::logic()).value().is_none());
+        assert!(Binding::Type(DataType::logic()).function().is_none());
+        assert!(Binding::Type(DataType::logic()).ty().is_none());
+        let dynamic: &dyn Resolver = &scope;
+        assert!(dynamic.lookup(&["W"]).is_some());
+    }
+}
