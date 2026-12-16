@@ -123,6 +123,24 @@ struct Declaration {
     array: bool,
 }
 
+impl Tables<'_> {
+    /// A member of a class, its base classes included.
+    fn class_member(&self, element: ElementId, name: &str) -> Option<SymbolId> {
+        let mut element = Some(element);
+        let mut seen = BTreeSet::new();
+        while let Some(current) = element {
+            if !seen.insert(current) {
+                return None;
+            }
+            if let Some(&symbol) = self.scopes[self.elements[current].scope].symbols.get(name) {
+                return Some(symbol);
+            }
+            element = self.elements[current].base;
+        }
+        None
+    }
+}
+
 /// Finds the simple name `name` as seen from `start`: each scope up to
 /// `$unit`, its declarations, then its wildcard imports (§23.8).
 fn lookup(t: &Tables, start: ScopeId, name: &str) -> Result<(ScopeId, SymbolId), Miss> {
@@ -130,6 +148,14 @@ fn lookup(t: &Tables, start: ScopeId, name: &str) -> Result<(ScopeId, SymbolId),
     while let Some(id) = scope {
         if let Some(&symbol) = t.scopes[id].symbols.get(name) {
             return Ok((id, symbol));
+        }
+        if let Some(base) = t.scopes[id]
+            .element
+            .and_then(|element| t.elements[element].base)
+        {
+            if let Some(member) = t.class_member(base, name) {
+                return Ok((id, member));
+            }
         }
         let mut found: Vec<(ElementId, SymbolId)> = Vec::new();
         for import in &t.scopes[id].wildcard_imports {
@@ -240,8 +266,10 @@ impl Builder {
             }
             for &scope in &scopes {
                 self.resolve_imports(scope);
-                self.resolve_types(scope);
                 self.resolve_base(scope);
+            }
+            for &scope in &scopes {
+                self.resolve_types(scope);
             }
             self.resolve_type_members();
             for scope in scopes {
@@ -251,15 +279,15 @@ impl Builder {
         }
         for &scope in &other {
             self.resolve_imports(scope);
+            self.resolve_base(scope);
+        }
+        for &scope in &other {
             self.resolve_types(scope);
         }
         self.resolve_type_members();
         self.resolve_targets();
         self.check_recursion();
         self.build_instances();
-        for &scope in &other {
-            self.resolve_base(scope);
-        }
         for scope in other {
             self.resolve_names(scope);
         }
@@ -722,55 +750,81 @@ impl Builder {
     /// An element that contains itself, through the instantiations of the
     /// elements it instantiates, is reported where the cycle closes.
     fn check_recursion(&mut self) {
+        let mut unconditional = vec![Vec::new(); self.elements.len()];
+        let mut guarded = vec![Vec::new(); self.elements.len()];
+        let mut parents = vec![Vec::new(); self.elements.len()];
+        for (id, symbol) in self.symbols.iter().enumerate() {
+            let SymbolKind::Instance {
+                target: Some(child),
+                gate: false,
+            } = symbol.kind
+            else {
+                continue;
+            };
+            let Some(parent) = self.element_of(symbol.scope) else {
+                continue;
+            };
+            parents[child].push(parent);
+            let conditional =
+                std::iter::successors(Some(symbol.scope), |&scope| self.scopes[scope].parent)
+                    .take_while(|&scope| self.scopes[scope].element.is_none())
+                    .any(|scope| self.guarded_scopes.contains(&scope));
+            if conditional {
+                guarded[parent].push((id, child));
+            } else {
+                unconditional[parent].push((id, child));
+            }
+        }
+
         let mut done = BTreeSet::new();
-        for element in 0..self.elements.len() {
-            if done.contains(&element) {
+        let mut active = BTreeSet::new();
+        for (element, branches) in guarded.iter().enumerate() {
+            self.visit(element, &unconditional, &mut active, &mut done);
+            if branches.is_empty() {
                 continue;
             }
-            let mut path = Vec::new();
-            self.visit(element, &mut path, &mut done);
+            // A guarded edge can participate in recursion only if its target
+            // has a path back to this element (possibly through other guards).
+            let mut ancestors = BTreeSet::new();
+            let mut pending = vec![element];
+            while let Some(id) = pending.pop() {
+                if ancestors.insert(id) {
+                    pending.extend(&parents[id]);
+                }
+            }
+            for &(symbol, target) in branches {
+                if ancestors.contains(&target) {
+                    let decl = &self.symbols[symbol];
+                    self.error(decl.file, decl.node.text_range(), format!(
+                        "determining whether `{}` recursively instantiates `{}` requires generate elaboration",
+                        decl.name, self.elements[target].name));
+                }
+            }
         }
     }
 
     fn visit(
         &mut self,
         element: ElementId,
-        path: &mut Vec<ElementId>,
+        edges: &[Vec<(SymbolId, ElementId)>],
+        active: &mut BTreeSet<ElementId>,
         done: &mut BTreeSet<ElementId>,
     ) {
-        if path.contains(&element) || done.contains(&element) {
+        if done.contains(&element) {
             return;
         }
-        path.push(element);
-        let scopes = self.elements[element].scopes.clone();
-        for scope in scopes {
-            let symbols: Vec<SymbolId> = self.scopes[scope].symbols.values().copied().collect();
-            for symbol in symbols {
-                let SymbolKind::Instance {
-                    target: Some(child),
-                    gate: false,
-                } = self.symbols[symbol].kind.clone()
-                else {
-                    continue;
-                };
-                if path.contains(&child) {
-                    let file = self.symbols[symbol].file;
-                    let node = self.symbols[symbol].node.clone();
-                    let name = self.symbols[symbol].name.clone();
-                    let module = self.elements[child].name.clone();
-                    self.error(
-                        file,
-                        node.text_range(),
-                        format!(
-                            "`{name}` instantiates `{module}`, which is being instantiated above it: an element cannot contain itself"
-                        ),
-                    );
-                    continue;
-                }
-                self.visit(child, path, done);
+        active.insert(element);
+        for &(symbol, child) in &edges[element] {
+            if active.contains(&child) {
+                let decl = &self.symbols[symbol];
+                self.error(decl.file, decl.node.text_range(), format!(
+                    "`{}` instantiates `{}`, which is being instantiated above it: an element cannot contain itself",
+                    decl.name, self.elements[child].name));
+            } else {
+                self.visit(child, edges, active, done);
             }
         }
-        path.pop();
+        active.remove(&element);
         done.insert(element);
     }
 
@@ -959,6 +1013,14 @@ impl Builder {
                         }
                     }
                 }
+                GENERATE_ITEM if matches!(node.kind(), GENERATE_IF | CASE_ITEM | CASE_DEFAULT) => {
+                    for conditional in child
+                        .children()
+                        .filter(|node| matches!(node.kind(), GENERATE_IF | GENERATE_CASE))
+                    {
+                        self.walk(scope, file, &conditional);
+                    }
+                }
                 GENERATE_FOR => {
                     if let Some(inner) = self.loop_scope(&child) {
                         self.walk(inner, file, &child);
@@ -1105,9 +1167,8 @@ impl Builder {
             };
             let segment = &parsed.segments[index];
             let previous = &parsed.segments[index - 1];
-            if let Some(problem) = self.indexed(&current, previous, &text) {
-                let node = previous.selects.first().unwrap_or(&previous.node);
-                self.error(file, node.text_range(), problem);
+            if let Some((range, problem)) = self.indexed(&current, previous, &text) {
+                self.error(file, range, problem);
                 return (None, last_instance);
             }
             if let Cursor::Instance(id) = current {
@@ -1146,58 +1207,76 @@ impl Builder {
     }
 
     /// The diagnostic for an invalid or missing index before descending.
-    fn indexed(&self, cursor: &Cursor, previous: &Segment, text: &str) -> Option<String> {
-        if previous.selects.is_empty() {
-            let kind = match cursor {
-                Cursor::Instance(id) if self.instances[*id].array => "instance array",
-                Cursor::Scope(scope, _) if self.scopes[*scope].kind == ScopeKind::GenerateLoop => {
-                    "loop generate block"
-                }
-                Cursor::Interface { port, .. } if self.symbols[*port].array => {
-                    "interface port array"
-                }
-                _ => return None,
+    fn indexed(
+        &self,
+        cursor: &Cursor,
+        previous: &Segment,
+        text: &str,
+    ) -> Option<(super::TextRange, String)> {
+        let name = &previous.text;
+        let selects = &previous.selects;
+        let (kind, rank) = match cursor {
+            Cursor::Instance(id) => (
+                "instance array",
+                self.instances[*id]
+                    .symbol
+                    .map_or(0, |id| self.hierarchy_rank(id)),
+            ),
+            Cursor::Scope(scope, _) if self.scopes[*scope].kind == ScopeKind::GenerateLoop => {
+                ("loop generate block", 1)
+            }
+            Cursor::Scope(_, _) => {
+                return Some((
+                    selects.first()?.text_range(),
+                    format!("`{name}` is not a loop generate block and cannot be indexed ({text})"),
+                ))
+            }
+            Cursor::Interface { port, .. } => ("interface port array", self.hierarchy_rank(*port)),
+            Cursor::Symbol(id) if matches!(self.symbols[*id].kind, SymbolKind::Instance { .. }) => {
+                ("instance array", self.hierarchy_rank(*id))
+            }
+            Cursor::Package(_) => {
+                return Some((
+                    selects.first()?.text_range(),
+                    format!("a package cannot be indexed ({text})"),
+                ))
+            }
+            _ => return None,
+        };
+        if selects.len() != rank {
+            let message = if rank == 0 {
+                format!("`{name}` is not an array and cannot be indexed ({text})")
+            } else if rank == 1 && selects.is_empty() {
+                format!("{kind} `{name}` requires an index ({text})")
+            } else {
+                let unit = if rank == 1 { "index" } else { "indices" };
+                format!(
+                    "{kind} `{name}` requires {rank} {unit}, found {} ({text})",
+                    selects.len()
+                )
             };
-            return Some(format!(
-                "{kind} `{}` requires an index ({text})",
-                previous.text
+            return Some((
+                selects.get(rank).unwrap_or(&previous.node).text_range(),
+                message,
             ));
         }
-        match cursor {
-            Cursor::Instance(id) => {
-                let instance = &self.instances[*id];
-                if instance.array {
-                    None
-                } else {
-                    Some(format!(
-                        "`{}` is not an array and cannot be indexed ({text})",
-                        previous.text
-                    ))
-                }
-            }
-            Cursor::Scope(scope, _) => {
-                if self.scopes[*scope].kind == ScopeKind::GenerateLoop {
-                    None
-                } else {
-                    Some(format!(
-                        "`{}` is not a loop generate block and cannot be indexed ({text})",
-                        previous.text
-                    ))
-                }
-            }
-            Cursor::Interface { port, .. } => {
-                if self.symbols[*port].array {
-                    None
-                } else {
-                    Some(format!(
-                        "`{}` is not an array and cannot be indexed ({text})",
-                        previous.text
-                    ))
-                }
-            }
-            Cursor::Package(_) => Some(format!("a package cannot be indexed ({text})")),
-            Cursor::Symbol(_) | Cursor::Member(_) | Cursor::Builtin => None,
-        }
+        let range = selects.iter().find(|select| {
+            select
+                .children_with_tokens()
+                .any(|child| matches!(child.kind(), COLON | PLUS_COLON | DASH_COLON))
+        })?;
+        Some((
+            range.text_range(),
+            format!("a range select cannot select one element of {kind} `{name}` ({text})"),
+        ))
+    }
+
+    fn hierarchy_rank(&self, symbol: SymbolId) -> usize {
+        let decl = &self.symbols[symbol].node;
+        // Instantiations and interface-typed declarators use different syntax nodes.
+        decl.children()
+            .filter(|child| matches!(child.kind(), DIMENSION | UNPACKED_DIMENSION))
+            .count()
     }
 
     fn describe_scope(&self, scope: ScopeId) -> String {
@@ -1393,7 +1472,7 @@ impl Builder {
                         (self.scopes[scope].kind == ScopeKind::Class)
                             .then(|| self.scopes[scope].element)
                             .flatten()
-                            .and_then(|element| self.class_member(element, &segment.text))
+                            .and_then(|element| self.tables().class_member(element, &segment.text))
                     });
                 match found {
                     Some(symbol) => {
@@ -1485,7 +1564,7 @@ impl Builder {
                         (self.scopes[scope].kind == ScopeKind::Class)
                             .then(|| self.scopes[scope].element)
                             .flatten()
-                            .and_then(|element| self.class_member(element, &segment.text))
+                            .and_then(|element| self.tables().class_member(element, &segment.text))
                     });
                 match found {
                     Some(symbol) => self.cursor_of(symbol, instance),
@@ -1703,7 +1782,7 @@ impl Builder {
             if self.scopes[members].kind == ScopeKind::Class {
                 self.scopes[members]
                     .element
-                    .and_then(|element| self.class_member(element, &segment.text))
+                    .and_then(|element| self.tables().class_member(element, &segment.text))
             } else {
                 self.scopes[members].symbols.get(&segment.text).copied()
             }
@@ -1828,22 +1907,6 @@ impl Builder {
                 None
             }
         }
-    }
-
-    /// A member of a class, its base classes included.
-    fn class_member(&self, element: ElementId, name: &str) -> Option<SymbolId> {
-        let mut element = Some(element);
-        let mut seen = BTreeSet::new();
-        while let Some(current) = element {
-            if !seen.insert(current) {
-                return None;
-            }
-            if let Some(&symbol) = self.scopes[self.elements[current].scope].symbols.get(name) {
-                return Some(symbol);
-            }
-            element = self.elements[current].base;
-        }
-        None
     }
 }
 

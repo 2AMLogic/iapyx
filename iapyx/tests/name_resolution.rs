@@ -491,13 +491,46 @@ fn a_name_inside_a_generate_block_is_reached_through_the_block() {
 }
 
 #[test]
-fn an_item_of_a_generate_construct_without_a_block_belongs_to_the_enclosing_scope() {
-    let design =
-        resolve("module top; parameter P = 1; if (P) wire t; else wire v; assign t = v; endmodule");
-    clean(&design);
-    let top = element(&design, "top");
-    assert_eq!(declared(&design, top, "t"), SymbolKind::Net);
-    assert_eq!(declared(&design, top, "v"), SymbolKind::Net);
+fn single_item_conditional_branches_have_distinct_scopes() {
+    for branches in [
+        "if (P) wire s=P; else wire s=P;",
+        "case (P) 0: wire s=P; default: wire s=P; endcase",
+    ] {
+        let design = resolve(&format!(
+            "module top; parameter P=1; {branches}\nwire x=s; endmodule"
+        ));
+        one_error(&design, &["t.sv:2:8:", "`s` is not declared"]);
+        let top = body(&design, "top");
+        assert_eq!(design.lookup(top, "s"), None);
+        let branches: Vec<_> = design
+            .scopes()
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.parent == Some(top) && s.kind == ScopeKind::GenerateBlock)
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(branches.len(), 2);
+        for branch in branches {
+            assert_eq!(design.symbol(design.symbols_of(branch)["s"]).scope, branch);
+            assert_eq!(
+                design
+                    .references()
+                    .iter()
+                    .filter(|r| r.scope == branch
+                        && r.target == Some(Target::Symbol(design.symbols_of(top)["P"])))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(
+            design
+                .references()
+                .iter()
+                .filter(|r| r.scope == top && r.node.text() == "P")
+                .count(),
+            1
+        );
+    }
 }
 
 #[test]
@@ -1377,4 +1410,151 @@ fn an_enum_range_reports_that_it_requires_constant_evaluation() {
         ],
     );
     assert!(design.lookup(body(&design, "top"), "BUSY").is_none());
+}
+
+#[test]
+fn nets_arguments_and_parameters_keep_their_declared_aggregate_type() {
+    let design = resolve(concat!(
+        "package pkg; typedef struct packed { logic flag; } rec_t; endpackage\n",
+        "module top #(parameter pkg::rec_t H=1, J=1, parameter int N=1);\n",
+        "import pkg::*; wire rec_t w, v; localparam rec_t R=1, S=1;\n",
+        "function logic f(input rec_t a, b); return a.flag | b.flag; endfunction\n",
+        "task t(input pkg::rec_t c); $display(c.flag); endtask\n",
+        "wire y=w.flag | v.flag | R.flag | S.flag | H.flag | J.flag; endmodule",
+    ));
+    clean(&design);
+    let ty = design.symbols_of(body(&design, "pkg"))["rec_t"];
+    let flag = design.symbols_of(design.symbol(ty).members.unwrap())["flag"];
+    for value in ["w", "v", "R", "S", "H", "J", "a", "b", "c"] {
+        assert_eq!(
+            target(&design, &format!("{value}.flag")),
+            Target::Member(flag)
+        );
+    }
+    assert!(design
+        .symbol(design.symbols_of(body(&design, "top"))["N"])
+        .members
+        .is_none());
+}
+
+#[test]
+fn lexical_class_lookup_checks_base_classes_before_enclosing_scopes() {
+    let design = resolve(concat!(
+        "module top; int a; class base; int a, b, c; endclass\n",
+        "class mid extends base; endclass class derived extends mid;\n",
+        "int c; function int f(); return a + b + c; endfunction endclass endmodule",
+    ));
+    clean(&design);
+    let top = design.symbols_of(body(&design, "top"));
+    let members = |name: &str| design.symbols_of(design.symbol(top[name]).members.unwrap());
+    for field in ["a", "b", "c"] {
+        let symbol = if field == "c" {
+            members("derived")[field]
+        } else {
+            members("base")[field]
+        };
+        let reference = reference(&design, field);
+        assert_eq!(reference.target, Some(Target::Symbol(symbol)));
+        assert_eq!(design.lookup(reference.scope, field), Some(symbol));
+    }
+}
+
+#[test]
+fn hierarchical_descent_requires_one_single_index_per_dimension() {
+    let design = resolve(concat!(
+        "module leaf; wire s; endmodule interface bus; logic s; endinterface\n",
+        "module reader(bus p[2][3], q[2]); initial $display(p[0][1].s, p[0].s, p[0][0+:1].s, q[1:0].s, q[0][1].s, q[1].s); endmodule\n",
+        "module top; leaf u[1:0](); for(genvar i=0;i<1;i++) begin : g wire s; end\n",
+        "initial $display(u[1:0].s, u[0][0].s, u[0].s, g[1-:1].s, g[0][0].s, g[0].s); endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 8, "{}", design.render());
+    for (path, error) in [
+        ("u[1:0].s", "range select"),
+        ("u[0][0].s", "requires 1"),
+        ("g[1-:1].s", "range select"),
+        ("g[0][0].s", "requires 1"),
+        ("p[0].s", "requires 2"),
+        ("q[1:0].s", "range select"),
+        ("q[0][1].s", "requires 1"),
+        ("p[0][0+:1].s", "range select"),
+    ] {
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains(error) && message.ends_with(&format!("({path})"))),
+            "{path}: {messages:?}"
+        );
+        assert_eq!(reference(&design, path).target, None);
+    }
+    for path in ["p[0][1].s", "q[1].s"] {
+        assert_eq!(
+            target(&design, path),
+            Target::Symbol(design.symbols_of(body(&design, "bus"))["s"])
+        );
+    }
+    assert_eq!(
+        target(&design, "u[0].s"),
+        Target::Symbol(design.symbols_of(body(&design, "leaf"))["s"])
+    );
+    assert!(matches!(target(&design, "g[0].s"), Target::Symbol(_)));
+}
+
+#[test]
+fn modport_items_bind_to_the_interface_declarations() {
+    let design = resolve(concat!(
+        "interface bus; modport m(input a, import t, clocking cb);\n",
+        "logic a; task t(); endtask clocking cb @(posedge a); endclocking endinterface",
+    ));
+    clean(&design);
+    let interface = design.symbols_of(body(&design, "bus"));
+    for name in ["a", "t", "cb"] {
+        assert_eq!(target(&design, name), Target::Symbol(interface[name]));
+    }
+}
+
+#[test]
+fn modport_diagnoses_duplicate_and_unresolved_items_at_the_name() {
+    for (member, column, message) in [
+        ("input a, output a", 27, "duplicate member `a`"),
+        ("input .v(a), output v", 31, "duplicate member `v`"),
+        ("input missing", 17, "`missing`, which is not a signal"),
+        (
+            "import missing",
+            18,
+            "`missing`, which is not a task or function",
+        ),
+        (
+            "clocking missing",
+            20,
+            "`missing`, which is not a clocking block",
+        ),
+        ("import a", 18, "`a`, which is not a task or function"),
+    ] {
+        let design = resolve(&format!(
+            "int missing; interface bus; logic a;\nmodport m({member}); endinterface"
+        ));
+        one_error(&design, &[&format!("t.sv:2:{column}:"), message]);
+    }
+}
+
+#[test]
+fn generate_dependent_recursion_reports_the_elaboration_limit() {
+    for text in [
+        "module top; if (0) begin : g top u(); end endmodule",
+        "module top #(parameter N=2); if (N>0) top #(.N(N-1)) u(); endmodule",
+        "module a; b v(); endmodule module b; if (0) a u(); endmodule",
+        "module b; if (0) a u(); endmodule module a; b v(); endmodule",
+        "module top; for(genvar i=0;i<0;i++) begin : g top u(); end endmodule",
+    ] {
+        let design = resolve(text);
+        one_error(&design, &["`u`", "requires generate elaboration"]);
+        let start = design.diagnostics()[0].range.start.as_usize();
+        assert!(text[start..].starts_with("u()"));
+    }
+    let design = resolve("module top; if (0) top maybe(); top always_here(); endmodule");
+    let errors = rendered(&design);
+    assert_eq!(errors.len(), 2);
+    assert!(errors[0].contains("requires generate elaboration"));
+    assert!(errors[1].contains("an element cannot contain itself"));
 }

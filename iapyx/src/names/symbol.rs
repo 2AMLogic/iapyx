@@ -132,7 +132,7 @@ pub enum ScopeKind {
     Task,
     /// A sequential or parallel block, or the header of a `for`.
     Block,
-    /// A named or unnamed `begin ... end` of a conditional or case generate.
+    /// A named or unnamed generate block, including a single conditional branch item.
     GenerateBlock,
     /// The body of a loop generate; each iteration is a scope of its own
     /// (IEEE 1800 clause 27).
