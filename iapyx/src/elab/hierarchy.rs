@@ -794,6 +794,11 @@ impl Builder {
                     file,
                     "not supported yet: a specify block and its specparams".to_owned(),
                 ),
+                GenerateKind::Item(Item::Specparam(decl)) => self.report(
+                    decl.syntax(),
+                    file,
+                    "not supported yet: a specparam declaration".to_owned(),
+                ),
                 GenerateKind::Item(_) => {}
                 nested => self.generate_kind(
                     design,

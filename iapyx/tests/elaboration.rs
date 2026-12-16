@@ -829,6 +829,23 @@ fn bind_clocking_and_config_report_where_they_stand() {
 }
 
 #[test]
+fn a_specparam_declaration_is_reported_where_it_stands() {
+    let design = design(concat!(
+        "module top;\n",
+        "  specparam delay = 50, rise = 10;\n",
+        "  parameter p = 3;\n",
+        "endmodule\n",
+    ));
+    let rendered = design.render_diagnostics();
+    assert!(
+        rendered.contains("top.sv:2:3: error: not supported yet: a specparam declaration"),
+        "{rendered}"
+    );
+    assert_eq!(rendered.lines().count(), 1, "{rendered}");
+    assert_eq!(decimal(&design, "top", "p"), "3");
+}
+
+#[test]
 fn declared_signing_two_state_types_and_unsized_literals_set_parameter_values() {
     let design = design(concat!(
         "module top;\n",
