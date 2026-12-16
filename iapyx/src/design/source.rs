@@ -163,8 +163,9 @@ impl SourceUnit {
     /// expansion around it.
     fn place_in(&self, map: &SourceMap, offset: usize) -> Option<Place> {
         let location = map.locate(offset)?;
-        let file = map.file(location.position.span.file);
-        let physical = file.line_of(location.position.span.start as usize);
+        let span = location.position.span?;
+        let file = map.file(span.file);
+        let physical = file.line_of(span.start as usize);
         Some(Place {
             position: Position {
                 file: location.position.name.clone(),
