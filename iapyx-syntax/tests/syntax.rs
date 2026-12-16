@@ -4,7 +4,7 @@ use iapyx_syntax::ast::{self, AstNode, Expr, Item, Stmt, StmtKind};
 use iapyx_syntax::{
     dump,
     green::TreeBuilder,
-    lex, parse, GreenElement, GreenNode,
+    lex, parse, GreenElement, GreenNode, Language,
     SyntaxKind::{self, *},
     SyntaxNode, TextRange, TextSize,
 };
@@ -1462,6 +1462,70 @@ fn a_stray_token_the_lexer_reported_is_reported_once() {
             "{rendered}"
         );
         assert_eq!(parse.syntax().text(), source);
+    }
+}
+
+#[test]
+fn a_token_no_item_reads_is_reported_once_after_a_good_item_of_a_module_body() {
+    // Each pair differs only in the white space before the offending
+    // token, which the recovery's error node emits before it skips.
+    for token in ["+", "#", "?", ")", ","] {
+        for source in [
+            format!("module m;\n  wire w;\n  {token}\nendmodule\n"),
+            format!("module m;\n  wire w;{token}\nendmodule\n"),
+        ] {
+            let parse = parse(&source);
+            let (line, column) = position(&source, token);
+            assert_eq!(
+                parse.render("t.v"),
+                format!("t.v:{line}:{column}: error: expected a module item, found `{token}`\n"),
+                "{source}"
+            );
+            assert_eq!(parse.syntax().text(), source);
+            // The item before the token and the closer after it are whole,
+            // and the token is kept in an error node between them.
+            let module =
+                ast::ModuleDecl::cast(parse.syntax().child_node(MODULE_DECL).unwrap()).unwrap();
+            let items: Vec<Item> = module.items().collect();
+            assert!(
+                matches!(items.as_slice(), [Item::Net(net)] if net.names()[0].name() == Some("w")),
+                "{source}"
+            );
+            let error = module.syntax().child_node(ERROR).unwrap();
+            assert_eq!(error.text(), token, "{source}\n{}", dump(&parse.syntax()));
+            assert!(
+                module
+                    .syntax()
+                    .children_with_tokens()
+                    .any(|element| element.kind() == KW_endmodule),
+                "{source}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_skipped_body_token_keeps_its_lexical_diagnostic() {
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let apostrophe_message = match language {
+            Language::Verilog2005 => "expected a number base after `'`",
+            Language::SystemVerilog => "expected a module item, found `'`",
+        };
+        for (token, message) in [
+            ("§", "a character no token starts with"),
+            ("\"unfinished", "unterminated string literal"),
+            ("'", apostrophe_message),
+        ] {
+            let prefix = "module m; wire w; ";
+            let source = format!("{prefix}{token}\nendmodule");
+            let parsed = language.parse(&source);
+            let [diagnostic] = parsed.diagnostics() else {
+                panic!("{language:?}: {source}\n{}", parsed.render("test.v"));
+            };
+            assert_eq!(diagnostic.message, message);
+            assert_eq!(diagnostic.range, TextRange::at(prefix.len(), token.len()));
+            assert_eq!(parsed.syntax().text(), source);
+        }
     }
 }
 
