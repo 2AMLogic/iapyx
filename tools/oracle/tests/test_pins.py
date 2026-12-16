@@ -29,11 +29,17 @@ NAMED_VERSION = re.compile(
     r"v?(\d+(?:[._]\d+)+)",
     re.IGNORECASE,
 )
-# Markdown emphasis, removed before the match above so that a document
-# cannot keep a naming out of it with `Verilator **5.050**` or
-# `_Verilator_ 5.050`. A `_` inside a word is not emphasis, so the one in
-# `iverilog v13_0` stays.
-EMPHASIS = re.compile(r"\*|(?<!\w)_+|_+(?!\w)")
+# Match code spans as a unit, and unwrap the innermost emphasis pairs in
+# prose. [^\W_] is a word character other than an underscore delimiter.
+INLINE_MARKDOWN = re.compile(
+    r"(?<![\\`])(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)"
+    r"|(?<![^\W_])(?<!\\)(?P<mark>\*+|_+)(?!\s)"
+    r"(?P<text>(?:[^`*_]|(?<=[^\W_])_(?=[^\W_])"
+    r"|(?<![\\`])(?P<inner_ticks>`+)(?!`).*?(?<!`)(?P=inner_ticks)(?!`))"
+    r"+?(?<![\s\\]))"
+    r"(?P=mark)(?![^\W_])"
+)
+CODE_FENCE = re.compile(r"^ {0,3}(`{3,}(?!`)(?=[^`]*$)|~{3,})(.*)")
 PIN_OF = {
     "verilator": "verilator",
     "icarus verilog": "iverilog",
@@ -145,6 +151,17 @@ def register_without_revisions(text):
     return "\n".join(lines) if found else None
 
 
+def without_emphasis(line):
+    # Each pass can expose an inner pair, as in **_Verilator_**.
+    while True:
+        unwrapped = INLINE_MARKDOWN.sub(
+            lambda match: match["text"] or match[0], line
+        )
+        if unwrapped == line:
+            return line
+        line = unwrapped
+
+
 def version_problems(relative, text, pins):
     """Where a document names a run of a simulator at a version other than
     its pin, one `path:line: ...` string per naming."""
@@ -153,8 +170,18 @@ def version_problems(relative, text, pins):
         if text is None:
             return [f"{relative}: no table with the header {list(REGISTER_HEADER)}"]
     problems = []
+    fence = ""
     for number, line in enumerate(text.split("\n"), 1):
-        for name, version in NAMED_VERSION.findall(EMPHASIS.sub("", line)):
+        marker = CODE_FENCE.match(line)
+        if marker:
+            run, info = marker.groups()
+            if not fence:
+                fence = run
+            elif run.startswith(fence) and not info.strip():
+                fence = ""
+        elif not fence:
+            line = without_emphasis(line)
+        for name, version in NAMED_VERSION.findall(line):
             tool = PIN_OF[name.lower()]
             if version.replace("_", ".") != pins[tool]["version"]:
                 problems.append(
@@ -344,6 +371,10 @@ class RecordedVersionTest(unittest.TestCase):
             "Verilator __5.050__\n",
             "**Verilator** 5.050\n",
             "_Verilator_ 5.050\n",
+            "**_Verilator_** _**5.050**_\n",
+            "`Verilator` **5.050**\n",
+            "**`Verilator`** 5.050\n",
+            "`Verilator 5.050`\n",
         ):
             with self.subTest(text=text):
                 self.assertEqual(
@@ -355,6 +386,19 @@ class RecordedVersionTest(unittest.TestCase):
                         " pins.toml pins verilator 5.054"
                     ],
                 )
+        self.assertEqual(
+            version_problems(
+                "README.md",
+                "```text\nVerilator 5.050\n```\nIcarus **Verilog** 12.0\n",
+                self.PINS,
+            ),
+            [
+                "README.md:2: names a run of Verilator 5.050;"
+                " pins.toml pins verilator 5.054",
+                "README.md:4: names a run of Icarus Verilog 12.0;"
+                " pins.toml pins iverilog 13.0",
+            ],
+        )
         for text in ("iverilog v12_0\n", "iverilog **v12_0**\n"):
             with self.subTest(text=text):
                 self.assertEqual(
@@ -372,6 +416,13 @@ class RecordedVersionTest(unittest.TestCase):
             "iverilog -g2012 -o p.vvp p.v && vvp -n p.vvp\n",
             "https://github.com/verilator/verilator/archive/refs/tags/v5.056.tar.gz\n",
             "IEEE 1364-2005 and cocotb 2.1 Python API\n",
+            "Find cached archives with `ls verilator*5.050*.tar.gz`.\n",
+            "verilator*5.050*.tar.gz\n",
+            "_verilator 5.050\n",
+            "Run _verilator 5.050 with _cached archives_.\n",
+            "Run `_verilator 5.050` or `_verilator_ 5.050`.\n",
+            "**Run `ls *verilator* 5.050`.**\n",
+            "```sh\nls *verilator* 5.050\n```\n",
         ):
             with self.subTest(text=text):
                 self.assertEqual(version_problems("README.md", text, self.PINS), [])
