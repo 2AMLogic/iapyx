@@ -579,23 +579,27 @@ impl Evaluator<'_> {
             return DataType::Error;
         };
         let base = match enumeration.base_type() {
-            Some(base) => {
-                match self.type_in(base.syntax()) {
-                    Some(ty) if ty.is_integral() => ty,
-                    Some(ty) => {
-                        return self
+            Some(base) => match self.type_in(base.syntax()) {
+                Some(ty) if ty.is_integral() => ty,
+                Some(ty) => {
+                    return self
                         .error(
                             node.text_range(),
-                            format!("the base type of an enum shall be integral, and this is a {ty}"),
+                            format!(
+                                "the base type of an enum shall be integral, and this is a {ty}"
+                            ),
                         )
                         .ty;
-                    }
-                    None => DataType::int(),
                 }
-            }
+                None => DataType::int(),
+            },
             None => DataType::int(),
         };
         let mut names = Vec::new();
+        let mut scope = EnumScope {
+            outer: self.scope,
+            members: MapScope::new(),
+        };
         let mut next = 0i128;
         for name in enumeration.names() {
             let Some(text) = name.name() else { continue };
@@ -606,7 +610,9 @@ impl Evaluator<'_> {
             }
             let value = match name.value() {
                 Some(value) => {
-                    let evaluated = self.eval(&value, Context::of_target(&base), true);
+                    let evaluated =
+                        self.in_scope(&scope)
+                            .eval(&value, Context::of_target(&base), true);
                     match evaluated
                         .value
                         .filter(|value| !value.is_unknown())
@@ -627,6 +633,12 @@ impl Evaluator<'_> {
                 None => next,
             };
             next = value.wrapping_add(1);
+            let sign = base.sign().unwrap_or_default();
+            let bits = Vec4::from_u128(base.bit_width().unwrap_or(0), value as u128);
+            scope.members.insert(
+                text,
+                Binding::constant(base.clone(), Value::Int(bits, sign)),
+            );
             names.push(EnumName {
                 name: text.to_owned(),
                 value: Some(value),
@@ -797,136 +809,130 @@ impl MapScope {
             }
             return;
         }
-        for (name, binding) in bindings_of(self, item, diags) {
-            self.insert(&name, binding);
-        }
-    }
-}
-
-/// What an item of a module body binds.
-fn bindings_of(
-    scope: &dyn Resolver,
-    item: &ast::Item,
-    diags: &mut Diagnostics,
-) -> Vec<(String, Binding)> {
-    let mut evaluator = Evaluator::new(scope, diags);
-    let mut bindings = Vec::new();
-    match item {
-        ast::Item::Param(decl) => {
-            let signing = evaluator.signing_only(decl.syntax());
-            let written = if signing.is_some() {
-                None
-            } else {
-                evaluator.type_in(decl.syntax())
-            };
-            for assign in decl.assignments() {
-                if let Some(binding) = evaluator.parameter(&assign, written.as_ref(), signing) {
-                    bindings.push(binding);
-                }
-            }
-        }
-        ast::Item::Specparam(decl) => {
-            for assign in decl.assignments() {
-                if let Some(binding) = evaluator.specparam(&assign) {
-                    bindings.push(binding);
-                }
-            }
-        }
-        ast::Item::Typedef(decl) => {
-            if decl.is_forward() {
-                return bindings;
-            }
-            if let Some((name, ty)) = evaluator.typedef(decl) {
-                if let DataType::Enum(enumeration) = &ty {
-                    for member in &enumeration.names {
-                        if let Some(number) = member.value {
-                            let value = Value::Int(
-                                Vec4::from_u128(enumeration.width(), number as u128),
-                                enumeration.sign(),
-                            );
-                            bindings
-                                .push((member.name.clone(), Binding::constant(ty.clone(), value)));
-                        }
+        match item {
+            ast::Item::Param(decl) => {
+                let mut evaluator = Evaluator::new(self, diags);
+                let signing = evaluator.signing_only(decl.syntax());
+                let written = if signing.is_some() {
+                    None
+                } else {
+                    evaluator.type_in(decl.syntax())
+                };
+                for assign in decl.assignments() {
+                    let mut evaluator = Evaluator::new(self, diags);
+                    if let Some((name, binding)) =
+                        evaluator.parameter(&assign, written.as_ref(), signing)
+                    {
+                        self.insert(&name, binding);
                     }
                 }
-                bindings.push((name, Binding::Type(ty)));
             }
-        }
-        ast::Item::Function(function) => {
-            if let Some(name) = function.name() {
-                bindings.push((name.to_owned(), Binding::Function(function.clone())));
-            }
-        }
-        ast::Item::Class(class) => {
-            // A class is not read yet; its name still names its type, so a
-            // declaration of it does not also report an unknown name.
-            evaluator
-                .diags
-                .unsupported(class.syntax().text_range(), "a class declaration");
-            if let Some(name) = class.name() {
-                bindings.push((
-                    name.to_owned(),
-                    Binding::Type(DataType::Named(vec![name.to_owned()])),
-                ));
-            }
-        }
-        ast::Item::Genvar(node) | ast::Item::Event(node) => {
-            let ty = if matches!(item, ast::Item::Genvar(_)) {
-                DataType::integer()
-            } else {
-                DataType::Event
-            };
-            for name in node.child_nodes(SyntaxKind::DECL_ITEM) {
-                if let Some(text) = name_of(&name) {
-                    bindings.push((text, Binding::variable(ty.clone())));
+            ast::Item::Specparam(decl) => {
+                for assign in decl.assignments() {
+                    if let Some((name, binding)) = Evaluator::new(self, diags).specparam(&assign) {
+                        self.insert(&name, binding);
+                    }
                 }
             }
-        }
-        ast::Item::Var(decl) => {
-            let ty = evaluator
-                .type_in(decl.syntax())
-                .unwrap_or(DataType::logic());
-            for item in decl.names() {
-                if ty == DataType::Error {
-                    continue;
-                }
-                let item_type = evaluator.with_dimensions(&ty, &item);
-                if let Some(value) = item.value() {
-                    evaluator.check_assignment(&value, &item_type);
-                }
-                if let Some(text) = name_of(item.syntax()) {
-                    bindings.push((text, Binding::variable(item_type)));
+            ast::Item::Typedef(decl) if !decl.is_forward() => {
+                if let Some((name, ty)) = Evaluator::new(self, diags).typedef(decl) {
+                    if let DataType::Enum(enumeration) = &ty {
+                        for member in &enumeration.names {
+                            if let Some(number) = member.value {
+                                let value = Value::Int(
+                                    Vec4::from_u128(enumeration.width(), number as u128),
+                                    enumeration.sign(),
+                                );
+                                self.insert(&member.name, Binding::constant(ty.clone(), value));
+                            }
+                        }
+                    }
+                    self.insert(&name, Binding::Type(ty));
                 }
             }
+            ast::Item::Function(function) => {
+                if let Some(name) = function.name() {
+                    self.insert(name, Binding::Function(function.clone()));
+                }
+            }
+            ast::Item::Class(class) => {
+                // Bind the class type so its use does not also report an unknown name.
+                diags.unsupported(class.syntax().text_range(), "a class declaration");
+                if let Some(name) = class.name() {
+                    self.insert(name, Binding::Type(DataType::Named(vec![name.to_owned()])));
+                }
+            }
+            ast::Item::Genvar(node) | ast::Item::Event(node) => {
+                let ty = if matches!(item, ast::Item::Genvar(_)) {
+                    DataType::integer()
+                } else {
+                    DataType::Event
+                };
+                for name in node.child_nodes(SyntaxKind::DECL_ITEM) {
+                    if let Some(text) = name_of(&name) {
+                        self.insert(&text, Binding::variable(ty.clone()));
+                    }
+                }
+            }
+            ast::Item::Var(decl) => self.add_variables(decl.names(), decl.syntax(), diags),
+            ast::Item::Net(decl) => self.add_variables(decl.names(), decl.syntax(), diags),
+            _ => {}
         }
-        ast::Item::Net(decl) => bindings.extend(variable_bindings(
-            &mut evaluator,
-            decl.names(),
-            decl.syntax(),
-        )),
-        _ => {}
     }
-    bindings
+
+    fn add_variables(
+        &mut self,
+        names: impl IntoIterator<Item = ast::DeclItem>,
+        node: &SyntaxNode,
+        diags: &mut Diagnostics,
+    ) {
+        let ty = Evaluator::new(self, diags)
+            .type_in(node)
+            .unwrap_or_else(DataType::logic);
+        if ty == DataType::Error {
+            return;
+        }
+        for item in names {
+            let mut evaluator = Evaluator::new(self, diags);
+            let item_type = evaluator.with_dimensions(&ty, &item);
+            if let Some(value) = item.value() {
+                evaluator.check_assignment(&value, &item_type);
+            }
+            if let Some(text) = name_of(item.syntax()) {
+                self.insert(&text, Binding::variable(item_type));
+            }
+        }
+    }
 }
 
-/// What the names of a net declaration bind.
-fn variable_bindings(
-    evaluator: &mut Evaluator<'_>,
-    names: Vec<ast::DeclItem>,
-    node: &SyntaxNode,
-) -> Vec<(String, Binding)> {
-    let ty = evaluator.type_in(node).unwrap_or(DataType::logic());
-    let mut bindings = Vec::new();
-    for item in names {
-        let item_type = evaluator.with_dimensions(&ty, &item);
-        if let Some(value) = item.value() {
-            evaluator.check_assignment(&value, &item_type);
-        }
-        if let Some(text) = name_of(item.syntax()) {
-            bindings.push((text, Binding::variable(item_type)));
-        }
+/// Enum member initializers can read members declared before them.
+struct EnumScope<'a> {
+    outer: &'a dyn Resolver,
+    members: MapScope,
+}
+
+impl Resolver for EnumScope<'_> {
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        self.members
+            .lookup(path)
+            .or_else(|| self.outer.lookup(path))
     }
-    bindings
+
+    fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
+        self.outer.function(path)
+    }
+
+    fn time_scale(&self) -> TimeScale {
+        self.outer.time_scale()
+    }
+
+    fn is_constant_function(&self) -> bool {
+        self.outer.is_constant_function()
+    }
+
+    fn declaring_scope(&self) -> Option<&dyn Resolver> {
+        Some(self.outer.declaring_scope().unwrap_or(self.outer))
+    }
 }
 
 impl Evaluator<'_> {

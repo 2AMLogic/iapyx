@@ -16,8 +16,8 @@ use iapyx_syntax::{SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::DataType;
-use crate::typing::evaluator::{Context, Evaluated, Evaluator};
-use crate::typing::expr::integral_bits;
+use crate::typing::evaluator::{Context, Evaluated, Evaluator, SELF};
+use crate::typing::expr::{integral_bits, signs_together};
 use crate::typing::scope::{Binding, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
@@ -36,10 +36,11 @@ struct Frame {
     /// The function's name, which holds its result.
     name: String,
     variables: BTreeMap<String, Binding>,
+    shadowed: Vec<Vec<(String, Option<Binding>)>>,
 }
 
-/// The scope of a call: the frame's variables, above the scope the function
-/// was called in. One name is read in the frame; a path of several names is
+/// The scope of a call: the frame's variables, above the scope where the
+/// function was declared. One name is read in the frame; a path of several names is
 /// not read at all (§10.3.5: no hierarchical reference).
 struct Locals<'a> {
     parent: &'a dyn Resolver,
@@ -105,7 +106,7 @@ fn readable_as_truth(ty: &DataType) -> bool {
 /// `casez` a `z` on either side matches any bit; for `casex` an `x` does
 /// too (IEEE 1364-2005 §9.5.1).
 fn case_match(selector: &Vec4, candidate: &Vec4, x_wildcard: bool, z_wildcard: bool) -> bool {
-    for i in 0..selector.width().max(candidate.width()) {
+    for i in 0..selector.width() {
         let (left, right) = (selector.bit(i), candidate.bit(i));
         let dont_care = |bit: Bit| bit == Bit::Z && z_wildcard || bit == Bit::X && x_wildcard;
         if left != right && !dont_care(left) && !dont_care(right) {
@@ -125,12 +126,24 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let node = call.syntax();
-        let return_type = self.function_return_type(function);
+        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
+        let return_type = self
+            .in_scope(declaring_scope)
+            .function_return_type(function);
         if return_type == DataType::Error {
             return Self::poison();
         }
+        let args = self.arguments(call);
         if !want {
-            return Evaluated::new(return_type, None);
+            let mut valid = true;
+            for argument in args.iter().filter(|argument| argument.expr().is_some()) {
+                valid &= self.argument(argument, SELF, false).ty != DataType::Error;
+            }
+            return if valid {
+                Evaluated::new(return_type, None)
+            } else {
+                Self::poison()
+            };
         }
         let Some(name) = function.name().map(str::to_owned) else {
             return self.error(node.text_range(), "the function has no name");
@@ -144,7 +157,6 @@ impl Evaluator<'_> {
                 ),
             );
         }
-        let args = self.arguments(call);
         let Some(mut frame) = self.frame(function, &name, &args, node.text_range(), &return_type)
         else {
             return Evaluated::new(return_type, None);
@@ -197,6 +209,7 @@ impl Evaluator<'_> {
             );
             return None;
         }
+        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
         let mut variables = BTreeMap::new();
         let mut initializers: Vec<(String, DataType, SyntaxNode)> = Vec::new();
         // What the body declares, by name: a port with no type of its own
@@ -205,10 +218,13 @@ impl Evaluator<'_> {
         let mut declared: BTreeMap<String, DataType> = BTreeMap::new();
         for item in function.items() {
             if let ast::Item::Var(decl) = ast::Item::from_node(item.clone()) {
-                let ty = self.type_in(decl.syntax()).unwrap_or_else(DataType::logic);
+                let mut signature = self.in_scope(declaring_scope);
+                let ty = signature
+                    .type_in(decl.syntax())
+                    .unwrap_or_else(DataType::logic);
                 for name in decl.names() {
                     if let Some(text) = name.name() {
-                        declared.insert(text.to_owned(), self.with_dimensions(&ty, &name));
+                        declared.insert(text.to_owned(), signature.with_dimensions(&ty, &name));
                     }
                 }
             }
@@ -220,7 +236,7 @@ impl Evaluator<'_> {
             let Some(port_name) = port.name().map(str::to_owned) else {
                 continue;
             };
-            let own = self.type_in(port.syntax());
+            let own = self.in_scope(declaring_scope).type_in(port.syntax());
             let port_type = own
                 .clone()
                 .or_else(|| declared.get(&port_name).cloned())
@@ -274,7 +290,10 @@ impl Evaluator<'_> {
         }
         for item in function.items() {
             if let ast::Item::Var(decl) = ast::Item::from_node(item.clone()) {
-                let ty = self.type_in(decl.syntax()).unwrap_or_else(DataType::logic);
+                let mut signature = self.in_scope(declaring_scope);
+                let ty = signature
+                    .type_in(decl.syntax())
+                    .unwrap_or_else(DataType::logic);
                 if ty == DataType::Error {
                     return None;
                 }
@@ -282,7 +301,7 @@ impl Evaluator<'_> {
                     let Some(declared_name) = declared.name().map(str::to_owned) else {
                         continue;
                     };
-                    let item_type = self.with_dimensions(&ty, &declared);
+                    let item_type = signature.with_dimensions(&ty, &declared);
                     // A port declared again in the body, as `input n;
                     // integer n;`, keeps the value of its argument.
                     let start = match variables
@@ -312,6 +331,7 @@ impl Evaluator<'_> {
         let mut frame = Frame {
             name: name.to_owned(),
             variables,
+            shadowed: Vec::new(),
         };
         if frame.initialize(self, initializers).is_err() {
             return None;
@@ -426,6 +446,29 @@ impl Frame {
         self.result()
     }
 
+    /// Ends the lifetime of block or loop declarations on every exit path.
+    fn scoped(&mut self, body: impl FnOnce(&mut Self) -> Ran) -> Ran {
+        self.shadowed.push(Vec::new());
+        let result = body(self);
+        for (name, previous) in self
+            .shadowed
+            .pop()
+            .expect("an active scope")
+            .into_iter()
+            .rev()
+        {
+            match previous {
+                Some(binding) => {
+                    self.variables.insert(name, binding);
+                }
+                None => {
+                    self.variables.remove(&name);
+                }
+            }
+        }
+        result
+    }
+
     /// Declares what a block item of the body declares, and reads its
     /// initial value.
     fn declare(&mut self, evaluator: &mut Evaluator<'_>, item: &SyntaxNode) -> Ran {
@@ -441,8 +484,8 @@ impl Frame {
                 "this block item is not a declaration of a variable",
             );
         };
-        let ty = evaluator
-            .type_in(decl.syntax())
+        let ty = self
+            .read(evaluator, |inner| inner.type_in(decl.syntax()))
             .unwrap_or_else(DataType::logic);
         if ty == DataType::Error {
             return Err(());
@@ -451,17 +494,18 @@ impl Frame {
             let Some(name) = declared.name().map(str::to_owned) else {
                 continue;
             };
-            let item_type = evaluator.with_dimensions(&ty, &declared);
+            let item_type = self.read(evaluator, |inner| inner.with_dimensions(&ty, &declared));
             let value = match declared.value() {
                 Some(init) => self.value_of(evaluator, &init, Some(&item_type)),
                 None => Ok(initial(&item_type).unwrap_or(Value::Real(f64::NAN))),
             };
-            let value = match value {
-                Ok(value) => value,
-                Err(()) => return Err(()),
-            };
-            self.variables
-                .insert(name, Binding::constant(item_type, value));
+            let previous = self
+                .variables
+                .insert(name.clone(), Binding::constant(item_type, value?));
+            self.shadowed
+                .last_mut()
+                .expect("an active scope")
+                .push((name, previous));
         }
         Ok(Flow::Next)
     }
@@ -471,18 +515,18 @@ impl Frame {
         self.step(evaluator, range)?;
         match statement.kind() {
             ast::StmtKind::Null => Ok(Flow::Next),
-            ast::StmtKind::Seq(block) => {
+            ast::StmtKind::Seq(block) => self.scoped(|frame| {
                 for item in block.items() {
-                    self.declare(evaluator, &item)?;
+                    frame.declare(evaluator, &item)?;
                 }
                 for inner in block.statements() {
-                    match self.execute(evaluator, &inner)? {
+                    match frame.execute(evaluator, &inner)? {
                         Flow::Next => {}
                         other => return Ok(other),
                     }
                 }
                 Ok(Flow::Next)
-            }
+            }),
             ast::StmtKind::If(statement) => {
                 let Some(condition) = statement.condition() else {
                     return fail(evaluator, range, "`if` has no condition");
@@ -499,7 +543,9 @@ impl Frame {
                 }
             }
             ast::StmtKind::Case(statement) => self.case(evaluator, statement, range),
-            ast::StmtKind::For(statement) => self.for_loop(evaluator, statement, range),
+            ast::StmtKind::For(statement) => {
+                self.scoped(|frame| frame.for_loop(evaluator, statement, range))
+            }
             ast::StmtKind::While(statement) => {
                 let Some(condition) = statement.condition() else {
                     return fail(evaluator, range, "`while` has no condition");
@@ -747,49 +793,76 @@ impl Frame {
             "casez" => (false, true),
             _ => (false, false),
         };
-        let (ty, value) = self.read(evaluator, |inner| {
-            (inner.type_of(&selector), inner.evaluate(&selector, None))
-        });
-        if ty == DataType::Error {
-            return Err(());
-        }
-        if !ty.is_integral() {
+        let ty = self.read(evaluator, |inner| inner.type_of(&selector));
+        let Some(mut width) = ty.bit_width() else {
+            if ty == DataType::Error {
+                return Err(());
+            }
             return fail(
                 evaluator,
                 selector.text_range(),
                 format!("the selector of a `case` shall be integral, and this is a {ty}"),
             );
-        }
-        let Some(selector) = value.and_then(|value| integral_bits(&value)) else {
-            return fail(
-                evaluator,
-                selector.text_range(),
-                "the selector of a `case` is not a constant",
-            );
         };
+        let mut sign = ty.sign().unwrap_or_default();
         let mut default = None;
+        let mut items = Vec::new();
         for arm in statement.arms() {
             if arm.kind() == SyntaxKind::CASE_DEFAULT {
                 default = Some(arm);
-                continue;
-            }
-            let Some(item) = ast::CaseItem::cast(arm.clone()) else {
-                continue;
-            };
-            for pattern in item.patterns() {
-                let candidate = self.value_of(evaluator, &pattern, None)?;
-                let Some(candidate) = integral_bits(&candidate) else {
-                    return fail(
-                        evaluator,
-                        pattern.text_range(),
-                        "an arm of a `case` shall be integral",
-                    );
-                };
-                if case_match(&selector, &candidate, x_wildcard, z_wildcard) {
-                    return match item.statement() {
-                        Some(statement) => self.execute(evaluator, &statement),
-                        None => Ok(Flow::Next),
+            } else if let Some(item) = ast::CaseItem::cast(arm) {
+                for pattern in item.patterns() {
+                    let ty = self.read(evaluator, |inner| inner.type_of(&pattern));
+                    let Some(bits) = ty.bit_width() else {
+                        if ty == DataType::Error {
+                            return Err(());
+                        }
+                        return fail(
+                            evaluator,
+                            pattern.text_range(),
+                            "an arm of a `case` shall be integral",
+                        );
                     };
+                    width = width.max(bits);
+                    sign = signs_together(sign, ty.sign().unwrap_or_default());
+                }
+                items.push(item);
+            }
+        }
+        let at = Context {
+            width: Some(width),
+            sign: Some(sign),
+            zero_replication: false,
+        };
+        let selector_range = selector.text_range();
+        let selector = self
+            .read(evaluator, |inner| inner.eval(&selector, at, true))
+            .value
+            .as_ref()
+            .and_then(integral_bits);
+        let Some(selector) = selector else {
+            return fail(
+                evaluator,
+                selector_range,
+                "the selector of a `case` is not a constant",
+            );
+        };
+        let selector = selector.resized(width, sign);
+        for item in items {
+            for pattern in item.patterns() {
+                let candidate = self
+                    .read(evaluator, |inner| inner.eval(&pattern, at, true))
+                    .value
+                    .as_ref()
+                    .and_then(integral_bits)
+                    .ok_or(())?;
+                if case_match(
+                    &selector,
+                    &candidate.resized(width, sign),
+                    x_wildcard,
+                    z_wildcard,
+                ) {
+                    return self.body(evaluator, item.statement());
                 }
             }
         }
@@ -834,7 +907,9 @@ impl Frame {
             return report(
                 evaluator,
                 expression.text_range(),
-                format!("a constant function shall only assign its own variables, its arguments and its name, and `{name}` is none of them"),
+                format!(
+                    "a constant function shall only assign its own variables, its arguments and its name, and `{name}` is none of them"
+                ),
             );
         }
         Ok((name.clone(), path.selects().collect()))

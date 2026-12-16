@@ -162,26 +162,17 @@ impl Evaluator<'_> {
                 ),
             );
         }
-        let Some(value) = &evaluated.value else {
-            if !want {
-                // Typed only: the list is read for its own diagnostics.
-                for candidate in inside.values() {
-                    if candidate.kind() != SyntaxKind::VALUE_RANGE
-                        && self.value_of_node(&candidate, SELF, false).ty == DataType::Error
-                    {
-                        return Self::poison();
-                    }
-                }
-            }
-            return flag(None);
-        };
-        let Some(bits) = integral_bits(value) else {
-            return self.error(
-                operand.text_range(),
-                "the operand of `inside` is not integral",
-            );
-        };
+        let bits = evaluated
+            .value
+            .as_ref()
+            .filter(|_| want)
+            .and_then(integral_bits);
         let sign = evaluated.ty.sign().unwrap_or_default();
+        let at = Context {
+            width: evaluated.ty.bit_width(),
+            sign: Some(sign),
+            zero_replication: false,
+        };
         let mut result = Bit::Zero;
         for candidate in inside.values() {
             let bit = if candidate.kind() == SyntaxKind::VALUE_RANGE {
@@ -190,21 +181,15 @@ impl Evaluator<'_> {
                     .unwrap_or_default();
                 match bounds.as_slice() {
                     [low, high] => {
-                        let at = Context {
-                            width: Some(bits.width()),
-                            sign: Some(sign),
-                            zero_replication: false,
-                        };
-                        let low = self
-                            .eval(low, at, true)
-                            .value
-                            .and_then(|value| integral_bits(&value));
-                        let high = self
-                            .eval(high, at, true)
-                            .value
-                            .and_then(|value| integral_bits(&value));
-                        match (low, high) {
-                            (Some(low), Some(high))
+                        let low = self.value_of_node(low, at, want);
+                        let high = self.value_of_node(high, at, want);
+                        if low.ty == DataType::Error || high.ty == DataType::Error {
+                            return Self::poison();
+                        }
+                        let low = low.value.as_ref().and_then(integral_bits);
+                        let high = high.value.as_ref().and_then(integral_bits);
+                        match (&bits, low, high) {
+                            (Some(bits), Some(low), Some(high))
                                 if low.is_two_state() && high.is_two_state() =>
                             {
                                 let low = bits.ge(&low, sign);
@@ -222,22 +207,22 @@ impl Evaluator<'_> {
                         return self.error(
                             candidate.text_range(),
                             "a range of `inside` is `[low:high]`",
-                        )
+                        );
                     }
                 }
             } else {
-                let candidate = self.value_of_node(&candidate, SELF, true);
+                let candidate = self.value_of_node(&candidate, SELF, want);
                 if candidate.ty == DataType::Error {
                     return Self::poison();
                 }
-                match candidate.value.as_ref().and_then(integral_bits) {
-                    Some(other) => wildcard_eq(&bits, &other),
-                    None => Bit::X,
+                match (&bits, candidate.value.as_ref().and_then(integral_bits)) {
+                    (Some(bits), Some(other)) => wildcard_eq(bits, &other),
+                    _ => Bit::X,
                 }
             };
             result = bit_or(result, bit);
         }
-        flag(Some(result))
+        flag(bits.map(|_| result))
     }
 
     /// A streaming concatenation `{<< [size] { ... }}` or `{>> [size] { ... }}`:
@@ -263,7 +248,7 @@ impl Evaluator<'_> {
                         return self.unsupported(
                             size.text_range(),
                             "a type as the slice size of a streaming concatenation",
-                        )
+                        );
                     }
                 }
             }

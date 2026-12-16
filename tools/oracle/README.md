@@ -118,23 +118,24 @@ pinned one.
 Locally, without the variable, the same tests print `SKIP` for each
 simulator that is not installed and pass, whatever version they find.
 
-A third step runs under the same variable: once the pinned conformance suite
+The conformance step runs under the same variable: once the pinned conformance suite
 is fetched, `cargo test -p iapyx-syntax --test conformance -- --nocapture`,
 the syntax parser's differential parse of that suite against `iverilog` in
 its Verilog-2005 mode ([`tools/conformance`](../conformance/README.md)). It
 requires `iverilog` and the fetched suite, so a missing one fails the step,
-and, as in the three tests above, an `iverilog` that reports another version
+and an `iverilog` that reports another version
 than the pinned one fails it too; the test prints the version it finds, so
 a recorded run names it. `IAPYX_CONFORMANCE_IVERILOG` overrides the lookup
 of the binary that is measured, and the version check reads that same
 binary. Without
 the variable a missing `iverilog` or suite prints `skipped: ...` and the
-test passes. To run the value, preprocessor and typing tests against the
+test passes. To run the value, preprocessor, elaboration and typing tests against the
 pinned builds:
 
 ```sh
 PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx-value --test differential -- --nocapture
 PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx-preproc --test differential -- --nocapture
+PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx --test elaboration_differential -- --nocapture
 PATH="$PWD/tools/oracle:$PATH" cargo test -p iapyx --test typing_differential -- --nocapture
 ```
 

@@ -1082,3 +1082,123 @@ fn constant_functions_follow_the_flow_of_control() {
     assert_eq!(eval_sv(&scope, "fact(3)").to_i128(), Some(6));
     assert_eq!(eval_sv(&scope, "caller(3)").to_i128(), Some(9));
 }
+
+#[test]
+fn earlier_declarators_are_visible_in_the_same_declaration() {
+    let scope = scope_of_sv(
+        "localparam int A = 3, B = A + 1; specparam S = 3, T = S + 1; \
+         wire a = 1, b = a; int x = 1, y = x; \
+         typedef enum int { First = 3, Second = First + 1 } choice;",
+    );
+    assert_eq!(eval_sv(&scope, "B").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "T").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "Second").to_i128(), Some(4));
+    assert_eq!(typed_sv(&scope, "b"), DataType::logic());
+    assert_eq!(typed_sv(&scope, "y"), DataType::int());
+}
+
+#[test]
+fn runtime_operands_are_checked_even_without_values() {
+    let scope = scope_of_sv(
+        "bit [7:0] v; int idx; function automatic int get_w(input int a); return a; endfunction",
+    );
+    assert_eq!(typed_sv(&scope, "8'd1 inside {v}"), DataType::logic());
+    assert_eq!(typed_sv(&scope, "8'd1 inside {[idx:v]}"), DataType::logic());
+    assert_eq!(typed_sv(&scope, "get_w(idx)"), DataType::int());
+    for expression in [
+        "v inside {[missing:7]}",
+        "v inside {[0:missing]}",
+        "v[missing +: 4]",
+        "get_w(missing)",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            common::typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}",
+        );
+        assert!(
+            diagnostics.errors()[0].message.contains("missing"),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn packed_selects_preserve_bits_inside_the_declared_bounds() {
+    let scope = scope_of_sv(
+        "localparam logic [15:8] A = 8'h80; localparam logic [0:7] B = 8'h81; \
+         localparam logic [1:0][3:0] M = 8'hA5; \
+         function automatic logic [15:8] write_window(input logic [3:0] value); \
+           logic [15:8] result; result = '0; result[9 -: 4] = value; return result; endfunction",
+    );
+    for (expression, expected) in [
+        ("A[16:13]", "4'bx100"),
+        ("A[14 +: 4]", "4'bxx10"),
+        ("B[-1:2]", "4'bx100"),
+        ("B[6 +: 4]", "4'b01xx"),
+        ("M[2:1]", "8'bxxxx1010"),
+        ("write_window(4'b1100)", "8'b00000011"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn a_constant_function_reads_declaration_types_in_its_own_scope() {
+    let scope = scope_of_sv(
+        "localparam int W = 8; \
+         function automatic logic [W-1:0] get_w(input logic [W-1:0] a); \
+           logic [W-1:0] copy; copy = a; return copy; endfunction \
+         function automatic int call_w(input int W); return get_w(W + 8'd125); endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "get_w(8'h80)").to_i128(), Some(128));
+    assert_eq!(eval_sv(&scope, "call_w(3)").to_i128(), Some(128));
+}
+
+#[test]
+fn constant_function_blocks_and_for_loops_restore_shadowed_locals() {
+    let scope = scope_of_sv(
+        "function automatic int shadow(input int x); int sum; sum = 0; \
+           begin : nested int x; x = 2; sum = x; end \
+           for (int x = 0; x < 2; x++) sum = sum + x; \
+           return x + sum; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "shadow(9)").to_i128(), Some(12));
+}
+
+#[test]
+fn constant_function_cases_compare_at_the_common_width_and_sign() {
+    let scope = scope_of_sv(
+        "function automatic int plain(input logic [3:0] n); \
+           case (n) 1: return 9; default: return 3; endcase endfunction \
+         function automatic int signed_case(input logic signed [3:0] n); \
+           case (n) -8'sd1: return 9; default: return 3; endcase endfunction \
+         function automatic int mixed(input logic signed [3:0] n); \
+           case (n) 8'h0f: return 9; default: return 3; endcase endfunction \
+         function automatic int mixed_arms(input logic signed [3:0] n); \
+           case (n) -8'sd1: return 3; 8'h0f: return 9; default: return 3; endcase endfunction \
+         function automatic int wild_z(input logic [3:0] n); \
+           casez (n) 8'b0000_00z1: return 9; default: return 3; endcase endfunction \
+         function automatic int wild_x(input logic [3:0] n); \
+           casex (n) 8'b0000_00x1: return 9; default: return 3; endcase endfunction",
+    );
+    for expression in [
+        "plain(4'd1)",
+        "signed_case(4'hf)",
+        "mixed(4'hf)",
+        "mixed_arms(4'hf)",
+        "wild_z(4'd3)",
+        "wild_x(4'd3)",
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(9),
+            "{expression}"
+        );
+    }
+}

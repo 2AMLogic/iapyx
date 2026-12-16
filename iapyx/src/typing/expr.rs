@@ -118,61 +118,38 @@ pub(crate) fn wildcard_eq(a: &Vec4, b: &Vec4) -> Bit {
 /// An index a select reads: known, unknown, or not a constant.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Index {
-    Known {
-        number: i128,
-        bits: Vec4,
-        sign: Sign,
-    },
+    Known { number: i128 },
     Unknown,
     Broken,
 }
 
-/// What a select takes from its base, once its bounds are read.
-pub(crate) enum Selection {
-    /// `[index]`: one bit, the index when it is known.
-    Bit(Option<u32>),
-    /// `[msb:lsb]`.
-    Part { msb: u32, lsb: u32 },
-    /// `[base+:len]` or `[base-:len]`: the base's bits when they are known.
-    Indexed {
-        base: Option<Vec4>,
-        sign: Sign,
-        ascending: bool,
-        len: u32,
-    },
+/// A selection's least significant storage position and its width in bits.
+pub(crate) struct Selection {
+    lsb: Option<i128>,
+    width: u32,
 }
 
 impl Selection {
-    /// The bits the select has.
-    fn width(&self) -> u32 {
-        match self {
-            Selection::Bit(_) => 1,
-            Selection::Part { msb, lsb } => msb - lsb + 1,
-            Selection::Indexed { len, .. } => *len,
-        }
+    /// Maps each in-range result bit to its position in the base.
+    fn positions(&self, base_width: u32, width: u32) -> impl Iterator<Item = (u32, u32)> {
+        let lsb = self.lsb.unwrap_or(i128::MAX);
+        (0..self.width.min(width)).filter_map(move |bit| {
+            let index = u32::try_from(lsb.saturating_add(i128::from(bit))).ok()?;
+            (index < base_width).then_some((bit, index))
+        })
     }
 
-    /// The bits selected from `base`.
     pub(crate) fn of(&self, base: &Vec4) -> Vec4 {
-        let unknown = Vec4::unknown(self.width());
-        match self {
-            Selection::Bit(None) => Vec4::unknown(1),
-            Selection::Bit(Some(index)) => Vec4::filled(
-                1,
-                if *index < base.width() {
-                    base.bit(*index)
-                } else {
-                    Bit::X
-                },
-            ),
-            Selection::Part { msb, lsb } => base.part_select(*msb, *lsb).unwrap_or(unknown),
-            Selection::Indexed {
-                base: Some(index),
-                sign,
-                ascending,
-                len,
-            } => base.part_select_indexed(index, *sign, *len, *ascending),
-            Selection::Indexed { .. } => unknown,
+        let mut selected = Vec4::unknown(self.width);
+        for (bit, index) in self.positions(base.width(), self.width) {
+            selected.set_bit(bit, base.bit(index));
+        }
+        selected
+    }
+
+    pub(crate) fn store(&self, base: &mut Vec4, value: &Vec4) {
+        for (bit, index) in self.positions(base.width(), value.width()) {
+            base.set_bit(index, value.bit(bit));
         }
     }
 }
@@ -363,15 +340,13 @@ impl Evaluator<'_> {
                     Sign::Signed => {
                         let width = bits.width();
                         if width < 128 && number >> (width - 1) & 1 == 1 {
-                            number as i128 - (1i128 << width)
+                            (number | (u128::MAX << width)) as i128
                         } else {
                             number as i128
                         }
                     }
-                    Sign::Unsigned => number as i128,
+                    Sign::Unsigned => i128::try_from(number).unwrap_or(i128::MAX),
                 },
-                bits,
-                sign,
             },
             None => {
                 self.diags
@@ -439,7 +414,7 @@ impl Evaluator<'_> {
                 Some('d') => 10,
                 Some('h') => 16,
                 _ => {
-                    return self.error(node.text_range(), format!("`{base}` is not a number base"))
+                    return self.error(node.text_range(), format!("`{base}` is not a number base"));
                 }
             };
             let size = match number.size() {
@@ -738,7 +713,9 @@ impl Evaluator<'_> {
                     "an element of an array is selected by one index",
                 ));
             }
-            self.index_for(&exprs[0], want);
+            if self.index_for(&exprs[0], want) == Index::Broken {
+                return Err(Self::poison());
+            }
             if want {
                 self.unsupported(select.text_range(), "an element of an array constant");
             }
@@ -748,21 +725,10 @@ impl Evaluator<'_> {
             return Err(self.error(select.text_range(), format!("`{ty}` has no bits to select")));
         }
         let layout = PackedLayout::of(ty);
-        let total = ty.bit_width().unwrap_or(0);
-        // A select of an element past the end reads `x`: a window of the
-        // element's width that no stored bit reaches.
-        let past_end = |bits: u32| Selection::Part {
-            msb: total.saturating_add(bits - 1),
-            lsb: total,
-        };
-        let selection = match (exprs.as_slice(), operator) {
+        let (lsb, elements) = match (exprs.as_slice(), operator) {
             ([index], None) => match self.index_for(index, want) {
-                Index::Known { number, .. } if layout.is_plain() => {
-                    Selection::Bit(u32::try_from(number).ok())
-                }
-                Index::Known { number, .. } => layout.window(number, number, total),
-                Index::Unknown if layout.is_plain() => Selection::Bit(None),
-                Index::Unknown => past_end(layout.element_width),
+                Index::Known { number } => (Some(layout.offset(number)), 1),
+                Index::Unknown => (None, 1),
                 Index::Broken => return Err(Self::poison()),
             },
             ([msb, lsb], None) => match (self.index(msb), self.index(lsb)) {
@@ -779,23 +745,13 @@ impl Evaluator<'_> {
                             "the left bound of a part-select is on the wrong side of its right bound for the declared direction",
                         ));
                     }
-                    if msb.abs() > i64::MAX as i128 || lsb.abs() > i64::MAX as i128 {
-                        return Err(self.error(
-                            select.text_range(),
-                            "the bound of a part-select is too large",
-                        ));
-                    }
-                    if layout.is_plain() {
-                        Selection::Part {
-                            msb: msb as u32,
-                            lsb: lsb as u32,
-                        }
-                    } else {
-                        layout.window(msb, lsb, total)
-                    }
+                    (
+                        Some(layout.offset(lsb)),
+                        msb.abs_diff(lsb).saturating_add(1),
+                    )
                 }
                 (first, second) if first == Index::Broken || second == Index::Broken => {
-                    return Err(Self::poison())
+                    return Err(Self::poison());
                 }
                 _ => {
                     return Err(self.error(
@@ -806,7 +762,7 @@ impl Evaluator<'_> {
             },
             ([base, len], Some(kind)) => {
                 let width = match self.index(len) {
-                    Index::Known { number, .. } if number > 0 => number as u32,
+                    Index::Known { number } if number > 0 => number as u128,
                     Index::Known { .. } => {
                         return Err(self.error(
                             select.text_range(),
@@ -821,34 +777,21 @@ impl Evaluator<'_> {
                     }
                     Index::Broken => return Err(Self::poison()),
                 };
-                let ascending = kind == SyntaxKind::PLUS_COLON;
-                let known = if !want {
-                    None
-                } else {
-                    match self.index(base) {
-                        Index::Known {
-                            bits, sign, number, ..
-                        } => Some((bits, sign, Some(number))),
-                        Index::Unknown => Some((Vec4::unknown(32), Sign::Unsigned, None)),
-                        Index::Broken => return Err(Self::poison()),
+                let span = width as i128 - 1;
+                let lsb = match self.index_for(base, want) {
+                    Index::Known { number } => {
+                        let plus = kind == SyntaxKind::PLUS_COLON;
+                        let right = match (plus, layout.range.is_ascending()) {
+                            (true, true) => number.saturating_add(span),
+                            (false, false) => number.saturating_sub(span),
+                            _ => number,
+                        };
+                        Some(layout.offset(right))
                     }
+                    Index::Unknown => None,
+                    Index::Broken => return Err(Self::poison()),
                 };
-                if layout.is_plain() {
-                    Selection::Indexed {
-                        base: known.as_ref().map(|(bits, _, _)| bits.clone()),
-                        sign: known.map_or(Sign::Unsigned, |(_, sign, _)| sign),
-                        ascending,
-                        len: width,
-                    }
-                } else {
-                    // The elements are `len` of them from the base, up or down.
-                    let elements = i128::from(width);
-                    match known.and_then(|(_, _, number)| number) {
-                        Some(base) if ascending => layout.window(base, base + elements - 1, total),
-                        Some(base) => layout.window(base, base - elements + 1, total),
-                        None => past_end(width.saturating_mul(layout.element_width)),
-                    }
-                }
+                (lsb, width)
             }
             _ => {
                 return Err(self.error(
@@ -857,14 +800,12 @@ impl Evaluator<'_> {
                 ));
             }
         };
-        let elements = match &selection {
-            Selection::Indexed { len, .. } => *len,
-            other => other.width(),
-        };
-        let Ok(width) = checked_width(elements, "the select") else {
+        let bits = elements.saturating_mul(u128::from(layout.element_width));
+        let width = u32::try_from(bits).unwrap_or(u32::MAX);
+        if checked_width(width, "the select").is_err() {
             return Err(self.error(select.text_range(), "the select is too wide"));
-        };
-        Ok((selection, width))
+        }
+        Ok((Selection { lsb, width }, width))
     }
 
     /// The type of `width` bits selected from a value of type `ty`: whole
@@ -921,100 +862,14 @@ impl PackedLayout {
         }
     }
 
-    /// Whether an index is the bit position: `[n-1:0]` of single bits.
-    fn is_plain(&self) -> bool {
-        self.element_width == 1 && self.range.right == 0 && !self.range.is_ascending()
-    }
-
-    /// The window of bits that the elements indexed `first` to `last` take,
-    /// in the declared range: the position of an index is its distance from
-    /// the right bound, counted from the least significant end of a
-    /// descending range and from the most significant end of an ascending
-    /// one. A window outside the value reads `x`.
-    fn window(&self, first: i128, last: i128, total: u32) -> Selection {
-        let slot = |index: i128| {
-            let position = if self.range.is_ascending() {
-                self.range.right - index
-            } else {
-                index - self.range.right
-            };
-            (0..i128::from(self.range.width()))
-                .contains(&position)
-                .then_some(position)
+    /// Storage position of the least significant bit of an element.
+    fn offset(&self, index: i128) -> i128 {
+        let position = if self.range.is_ascending() {
+            self.range.right.saturating_sub(index)
+        } else {
+            index.saturating_sub(self.range.right)
         };
-        let bits = (first.abs_diff(last) as u32 + 1).saturating_mul(self.element_width);
-        let width = i128::from(self.element_width);
-        match (slot(first), slot(last)) {
-            (Some(a), Some(b)) => {
-                let (low, high) = (a.min(b), a.max(b));
-                Selection::Part {
-                    msb: ((high + 1) * width - 1) as u32,
-                    lsb: (low * width) as u32,
-                }
-            }
-            _ => Selection::Part {
-                msb: total.saturating_add(bits - 1),
-                lsb: total,
-            },
-        }
-    }
-}
-
-impl Selection {
-    /// Stores `value` in what the selection takes of `base`: the bits the
-    /// selection names take the value's, bit for bit, least significant
-    /// first; a position outside the base is lost (§5.2.1, §4.2.? of IEEE
-    /// 1364-2005 on part-select assignment).
-    pub(crate) fn store(&self, base: &mut Vec4, value: &Vec4) {
-        let (lsb, len) = match self {
-            Selection::Bit(Some(index)) => (*index, 1),
-            Selection::Bit(None) => return,
-            Selection::Part { msb, lsb } => (*lsb, msb - lsb + 1),
-            Selection::Indexed {
-                base: Some(index),
-                sign,
-                ascending,
-                len,
-            } => {
-                if !index.is_two_state() {
-                    return;
-                }
-                let negative = *sign == Sign::Signed
-                    && index.width() > 0
-                    && index.bit(index.width() - 1) == Bit::One;
-                let magnitude = if negative {
-                    index.neg(index.width(), Sign::Unsigned)
-                } else {
-                    index.clone()
-                };
-                let Ok(offset) = magnitude.to_u128().ok_or(()) else {
-                    return;
-                };
-                let lsb = if negative {
-                    if !*ascending || offset >= *len as u128 {
-                        return;
-                    }
-                    0
-                } else if *ascending {
-                    offset
-                } else {
-                    match offset
-                        .checked_add(1)
-                        .and_then(|top| top.checked_sub(*len as u128))
-                    {
-                        Some(lsb) => lsb,
-                        None => return,
-                    }
-                };
-                (u32::try_from(lsb).unwrap_or(u32::MAX), *len)
-            }
-            Selection::Indexed { .. } => return,
-        };
-        for bit in 0..len.min(value.width()) {
-            if lsb.saturating_add(bit) < base.width() {
-                base.set_bit(lsb + bit, value.bit(bit));
-            }
-        }
+        position.saturating_mul(i128::from(self.element_width))
     }
 }
 
