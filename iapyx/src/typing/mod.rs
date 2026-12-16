@@ -1,0 +1,69 @@
+//! The type system, the typing of expressions and the evaluation of constant
+//! expressions: the first part of the elaboration stage, and the part the
+//! rest of it stands on.
+//!
+//! What is here, by module:
+//!
+//! * [`data_type`]: the data types of IEEE 1364-2005 clause 3 and IEEE 1800
+//!   clause 6 and 7, with their bit widths and signedness.
+//! * [`Evaluator`]: one walk over an expression that gives its type (IEEE
+//!   1364-2005 §5.4.1, §5.5.1; IEEE 1800-2017 §11.6) and, when it is
+//!   constant, its value. The methods it reads declarations with are in
+//!   `declaration`; `const_fn` runs a constant function and `system` the
+//!   constant system functions.
+//! * [`scope`]: what typing needs from name resolution: a [`Resolver`] the
+//!   scope tree of a design answers and a [`MapScope`] a flat table answers.
+//!
+//! Names are resolved by a [`Resolver`], never here: the scope tree, the
+//! hierarchy and the packages are name resolution's work, and they answer
+//! through it. What iapyx does not read yet is reported as unsupported, with
+//! its source range, and listed in `docs/typing-coverage.md`. The design is
+//! in `docs/typing.md`.
+//!
+//! ```
+//! use iapyx_syntax::{parse, SyntaxKind};
+//! use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, Value};
+//! use iapyx_value::Sign;
+//!
+//! // The expression `8'hFF + 1`, read from a module.
+//! let tree = parse("module m; wire [8:0] w = 8'hFF + 1; endmodule");
+//! let expression = tree
+//!     .syntax()
+//!     .descendants()
+//!     .find(|node| node.kind() == SyntaxKind::BINARY_EXPR)
+//!     .unwrap();
+//! let scope = MapScope::new();
+//! let mut diagnostics = Diagnostics::new();
+//! let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+//! assert_eq!(evaluator.type_of(&expression), DataType::vector(8, Sign::Unsigned));
+//! let wide = DataType::vector(9, Sign::Unsigned);
+//! assert_eq!(
+//!     evaluator.evaluate(&expression, Some(&wide)),
+//!     Some(Value::int(256, 9, Sign::Unsigned))
+//! );
+//! ```
+
+mod const_fn;
+mod constructs;
+pub mod data_type;
+mod declaration;
+pub mod diagnostics;
+mod evaluator;
+mod expr;
+mod literal;
+mod operators;
+pub mod scope;
+mod system;
+pub mod time;
+pub mod value;
+
+pub use data_type::{
+    ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, Range, RealType,
+    StructType, VectorType,
+};
+pub use diagnostics::Diagnostics;
+pub use evaluator::{Evaluator, Options};
+pub use iapyx_value::Sign;
+pub use scope::{Binding, MapScope, Resolver};
+pub use time::{Measure, TimeScale, TimeUnit};
+pub use value::Value;

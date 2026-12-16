@@ -1,0 +1,872 @@
+//! The operators of an expression: unary, binary, conditional,
+//! concatenation and replication.
+
+use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::{SyntaxKind, SyntaxNode};
+use iapyx_value::{Bit, Sign, Vec4};
+
+use crate::typing::constructs::flag;
+use crate::typing::data_type::{DataType, RealType, VectorType};
+use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, SELF};
+use crate::typing::expr::{
+    class_of, integral_bits, real_of, signs_together, truth_of, wildcard_eq, Class, Index,
+};
+use crate::typing::value::Value;
+
+/// Whether a type takes part in arithmetic: an integral or a real.
+fn numeric(ty: &DataType) -> bool {
+    ty.is_integral() || ty.is_real()
+}
+
+/// The real type of an expression over reals: `shortreal` when both
+/// operands are, `real` otherwise (IEEE 1800-2017 §6.3.3).
+fn real_result(first: &DataType, second: &DataType) -> DataType {
+    if *first == DataType::Real(RealType::Shortreal)
+        && *second == DataType::Real(RealType::Shortreal)
+    {
+        DataType::shortreal()
+    } else {
+        DataType::real()
+    }
+}
+
+/// The bits of an evaluated operand of an integral operator.
+fn bits_of(value: &Option<Value>) -> Option<Vec4> {
+    value.as_ref().and_then(integral_bits)
+}
+
+/// The real of an evaluated operand of an operator over reals: NaN when
+/// an unknown bit is in it.
+fn real_number(value: &Option<Value>) -> Option<f64> {
+    value
+        .as_ref()
+        .map(|value| real_of(value).unwrap_or(f64::NAN))
+}
+
+impl Evaluator<'_> {
+    // ---- unary (IEEE 1364-2005 §5.1.1, §5.1.6, §5.1.7; IEEE 1800-2017 §11.4.2, §11.4.6, §11.4.8) ----
+
+    pub(crate) fn unary(&mut self, unary: &ast::UnaryExpr, ctx: Context, want: bool) -> Evaluated {
+        let node = unary.syntax();
+        let (Some(operator), Some(operand)) = (unary.op(), unary.operand()) else {
+            return self.error(node.text_range(), "the unary operator has no operand");
+        };
+        match operator {
+            "+" | "-" | "~" => self.sign_operator(operator, &operand, ctx, want),
+            "&" | "~&" | "|" | "~|" | "^" | "~^" | "^~" => self.reduction(operator, &operand, want),
+            "!" => self.logical_not(&operand, want),
+            other => self.error(
+                node.text_range(),
+                format!("`{other}` is not a unary operator"),
+            ),
+        }
+    }
+
+    /// `+`, `-` and `~`: the operand's type is the expression's type, so the
+    /// context passes through (Table 5-22: `L(i)`).
+    fn sign_operator(
+        &mut self,
+        operator: &str,
+        operand: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let evaluated = self.value_of_node(operand, ctx, want);
+        if evaluated.ty == DataType::Error {
+            return Self::poison();
+        }
+        if evaluated.ty.is_real() {
+            if operator == "~" {
+                return self.error(
+                    operand.text_range(),
+                    format!(
+                        "`~` needs an integral operand, and this is a {}",
+                        evaluated.ty
+                    ),
+                );
+            }
+            let value = evaluated.value.map(|value| {
+                Value::Real(match (operator, value.as_real()) {
+                    ("-", Some(real)) => -real,
+                    (_, Some(real)) => real,
+                    (_, None) => f64::NAN,
+                })
+            });
+            return Evaluated::new(evaluated.ty, value);
+        }
+        if !evaluated.ty.is_integral() {
+            return self.error(
+                operand.text_range(),
+                format!(
+                    "`{operator}` needs an integral or a real operand, and this is a {}",
+                    evaluated.ty
+                ),
+            );
+        }
+        let value = match bits_of(&evaluated.value) {
+            Some(bits) => {
+                let width = bits.width();
+                let sign = evaluated
+                    .value
+                    .as_ref()
+                    .and_then(|value| value.sign())
+                    .unwrap_or(Sign::Unsigned);
+                let bits = match operator {
+                    "-" => bits.neg(width, sign),
+                    "~" => bits.not(width, sign),
+                    _ => bits,
+                };
+                Some(Value::Int(bits, sign))
+            }
+            None => None,
+        };
+        Evaluated::new(evaluated.ty, value)
+    }
+
+    /// A reduction gives one bit from a self-determined operand.
+    fn reduction(&mut self, operator: &str, operand: &SyntaxNode, want: bool) -> Evaluated {
+        let evaluated = self.value_of_node(operand, SELF, want);
+        if evaluated.ty == DataType::Error {
+            return Self::poison();
+        }
+        if !evaluated.ty.is_integral() {
+            return self.error(
+                operand.text_range(),
+                format!(
+                    "`{operator}` needs an integral operand, and this is a {}",
+                    evaluated.ty
+                ),
+            );
+        }
+        let bit = bits_of(&evaluated.value).map(|bits| match operator {
+            "&" => bits.reduce_and(),
+            "~&" => bits.reduce_nand(),
+            "|" => bits.reduce_or(),
+            "~|" => bits.reduce_nor(),
+            "^" => bits.reduce_xor(),
+            _ => bits.reduce_xnor(),
+        });
+        flag(bit)
+    }
+
+    /// `!` reads the truth of any operand a condition may read.
+    pub(crate) fn logical_not(&mut self, operand: &SyntaxNode, want: bool) -> Evaluated {
+        let evaluated = self.value_of_node(operand, SELF, want);
+        if evaluated.ty == DataType::Error {
+            return Self::poison();
+        }
+        if !truthful(&evaluated.ty) {
+            return self.error(
+                operand.text_range(),
+                format!(
+                    "`!` needs an integral, a real or a string operand, and this is a {}",
+                    evaluated.ty
+                ),
+            );
+        }
+        let truth = evaluated.value.as_ref().and_then(truth_of);
+        flag(truth.map(|truth| Bit::from_bool(!truth)))
+    }
+
+    // ---- binary (§5.1.1 to §5.1.5, §5.1.8; §11.4.2 to §11.4.7, §11.4.9, §11.4.10) ----
+
+    pub(crate) fn binary(
+        &mut self,
+        binary: &ast::BinaryExpr,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let node = binary.syntax();
+        let (Some(lhs), Some(rhs), Some(operator)) =
+            (binary.lhs(), binary.rhs(), binary.op_token())
+        else {
+            return self.error(node.text_range(), "the binary operator has no operands");
+        };
+        let kind = operator.kind();
+        match class_of(kind) {
+            Some(Class::Arithmetic | Class::Bitwise) => {
+                self.arithmetic(kind, &lhs, &rhs, ctx, want)
+            }
+            Some(Class::Power) => self.power(&lhs, &rhs, ctx, want),
+            Some(Class::Shift) => self.shift(kind, &lhs, &rhs, ctx, want),
+            Some(Class::Comparison | Class::Equality) => self.comparison(kind, &lhs, &rhs, want),
+            Some(Class::Logical) => self.logical(kind, &lhs, &rhs, want),
+            None => self.error(
+                node.text_range(),
+                "this token is not a binary operator here",
+            ),
+        }
+    }
+
+    /// `+ - * / % & | ^ ~^ ^~`: the operands are evaluated at the width of
+    /// the context and the widest operand, with the signedness of both
+    /// (Table 5-22: `max(L(i), L(j))`).
+    fn arithmetic(
+        &mut self,
+        kind: SyntaxKind,
+        lhs: &SyntaxNode,
+        rhs: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let first = self.operand_type(lhs);
+        let second = self.operand_type(rhs);
+        if first == DataType::Error || second == DataType::Error {
+            return Self::poison();
+        }
+        if !numeric(&first) || !numeric(&second) {
+            return self.error(
+                lhs.text_range().cover(rhs.text_range()),
+                format!(
+                    "`{}` needs integral or real operands, not `{first}` and `{second}`",
+                    operator_name(kind)
+                ),
+            );
+        }
+        if first.is_real() || second.is_real() {
+            if matches!(class_of(kind), Some(Class::Bitwise)) {
+                return self.error(
+                    lhs.text_range().cover(rhs.text_range()),
+                    format!(
+                        "`{}` needs integral operands, and one is real",
+                        operator_name(kind)
+                    ),
+                );
+            }
+            let left = self.eval(lhs, SELF, want);
+            let right = self.eval(rhs, SELF, want);
+            if left.ty == DataType::Error || right.ty == DataType::Error {
+                return Self::poison();
+            }
+            let value = match (real_number(&left.value), real_number(&right.value)) {
+                (Some(left), Some(right)) => Some(Value::Real(match kind {
+                    SyntaxKind::PLUS => left + right,
+                    SyntaxKind::DASH => left - right,
+                    SyntaxKind::STAR => left * right,
+                    SyntaxKind::SLASH => left / right,
+                    _ => left % right,
+                })),
+                _ => None,
+            };
+            return Evaluated::new(real_result(&first, &second), value);
+        }
+        let (Some(first_width), Some(second_width)) = (first.bit_width(), second.bit_width())
+        else {
+            return self.error(lhs.text_range(), format!("`{first}` has no bits"));
+        };
+        let Ok(width) = checked_width(first_width.max(second_width), "the expression") else {
+            return self.error(
+                lhs.text_range().cover(rhs.text_range()),
+                "the expression is too wide",
+            );
+        };
+        let sign = signs_together(
+            first.sign().unwrap_or_default(),
+            second.sign().unwrap_or_default(),
+        );
+        let at = Context {
+            width: Some(ctx.width.map_or(width, |context| context.max(width))),
+            sign: Some(sign),
+            zero_replication: false,
+        };
+        let left = self.eval(lhs, at, want);
+        let right = self.eval(rhs, at, want);
+        if left.ty == DataType::Error || right.ty == DataType::Error {
+            return Self::poison();
+        }
+        let value = match (bits_of(&left.value), bits_of(&right.value)) {
+            (Some(left), Some(right)) => {
+                let width = left.width();
+                Some(Value::Int(
+                    match kind {
+                        SyntaxKind::PLUS => left.add(&right, width, sign),
+                        SyntaxKind::DASH => left.sub(&right, width, sign),
+                        SyntaxKind::STAR => left.mul(&right, width, sign),
+                        SyntaxKind::SLASH => left.div(&right, width, sign),
+                        SyntaxKind::PERCENT => left.rem(&right, width, sign),
+                        SyntaxKind::AMP => left.and(&right, width, sign),
+                        SyntaxKind::PIPE => left.or(&right, width, sign),
+                        SyntaxKind::CARET => left.xor(&right, width, sign),
+                        _ => left.xnor(&right, width, sign),
+                    },
+                    sign,
+                ))
+            }
+            _ => None,
+        };
+        Evaluated::new(DataType::Vector(VectorType::of_width(width, sign)), value)
+    }
+
+    /// `i ** j`: the base is context-determined and the exponent is
+    /// self-determined (Table 5-22: `L(i)`).
+    fn power(&mut self, lhs: &SyntaxNode, rhs: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
+        let first = self.operand_type(lhs);
+        let second = self.operand_type(rhs);
+        if first == DataType::Error || second == DataType::Error {
+            return Self::poison();
+        }
+        if !numeric(&first) || !numeric(&second) {
+            return self.error(
+                lhs.text_range().cover(rhs.text_range()),
+                format!("`**` needs integral or real operands, not `{first}` and `{second}`"),
+            );
+        }
+        if first.is_real() || second.is_real() {
+            let left = self.eval(lhs, SELF, want);
+            let right = self.eval(rhs, SELF, want);
+            let value = match (real_number(&left.value), real_number(&right.value)) {
+                (Some(left), Some(right)) => Some(Value::Real(left.powf(right))),
+                _ => None,
+            };
+            return Evaluated::new(real_result(&first, &second), value);
+        }
+        let Some(width) = first.bit_width() else {
+            return self.error(lhs.text_range(), format!("`{first}` has no bits"));
+        };
+        let sign = first.sign().unwrap_or_default();
+        let exponent_sign = second.sign().unwrap_or_default();
+        let at = Context {
+            width: Some(ctx.width.map_or(width, |context| context.max(width))),
+            sign: Some(sign),
+            zero_replication: false,
+        };
+        let left = self.eval(lhs, at, want);
+        let right = self.eval(rhs, SELF, want);
+        if left.ty == DataType::Error || right.ty == DataType::Error {
+            return Self::poison();
+        }
+        let value = match (bits_of(&left.value), bits_of(&right.value)) {
+            (Some(left), Some(right)) => Some(Value::Int(
+                left.pow(&right, left.width(), sign, exponent_sign),
+                sign,
+            )),
+            _ => None,
+        };
+        Evaluated::new(DataType::Vector(VectorType::of_width(width, sign)), value)
+    }
+
+    /// `i << j`, `i >> j`, `i <<< j` and `i >>> j`: the value is
+    /// context-determined and the amount self-determined (Table 5-22: `L(i)`).
+    fn shift(
+        &mut self,
+        kind: SyntaxKind,
+        lhs: &SyntaxNode,
+        rhs: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let first = self.operand_type(lhs);
+        let second = self.operand_type(rhs);
+        if first == DataType::Error || second == DataType::Error {
+            return Self::poison();
+        }
+        if !first.is_integral() || !second.is_integral() {
+            return self.error(
+                lhs.text_range().cover(rhs.text_range()),
+                format!(
+                    "`{}` needs integral operands, not `{first}` and `{second}`",
+                    operator_name(kind)
+                ),
+            );
+        }
+        let Some(width) = first.bit_width() else {
+            return self.error(lhs.text_range(), format!("`{first}` has no bits"));
+        };
+        let sign = first.sign().unwrap_or_default();
+        let at = Context {
+            width: Some(ctx.width.map_or(width, |context| context.max(width))),
+            sign: Some(sign),
+            zero_replication: false,
+        };
+        let left = self.eval(lhs, at, want);
+        let right = self.eval(rhs, SELF, want);
+        if left.ty == DataType::Error || right.ty == DataType::Error {
+            return Self::poison();
+        }
+        let value = match (bits_of(&left.value), bits_of(&right.value)) {
+            (Some(left), Some(right)) => {
+                let width = left.width();
+                Some(Value::Int(
+                    match kind {
+                        SyntaxKind::SHL | SyntaxKind::ASHL => left.shl(&right, width, sign),
+                        SyntaxKind::SHR => left.shr(&right, width, sign),
+                        _ => left.shr_arithmetic(&right, width, sign),
+                    },
+                    sign,
+                ))
+            }
+            _ => None,
+        };
+        Evaluated::new(DataType::Vector(VectorType::of_width(width, sign)), value)
+    }
+
+    /// `< <= > >= == != === !== ==? !=?`: one bit, from operands evaluated
+    /// at the width of the wider one, outside the context (Table 5-22: one
+    /// bit).
+    fn comparison(
+        &mut self,
+        kind: SyntaxKind,
+        lhs: &SyntaxNode,
+        rhs: &SyntaxNode,
+        want: bool,
+    ) -> Evaluated {
+        let first = self.operand_type(lhs);
+        let second = self.operand_type(rhs);
+        if first == DataType::Error || second == DataType::Error {
+            return Self::poison();
+        }
+        if !numeric(&first) || !numeric(&second) {
+            return self.error(
+                lhs.text_range().cover(rhs.text_range()),
+                format!(
+                    "`{}` needs integral or real operands, not `{first}` and `{second}`",
+                    operator_name(kind)
+                ),
+            );
+        }
+        if first.is_real() || second.is_real() {
+            if !matches!(
+                kind,
+                SyntaxKind::LT
+                    | SyntaxKind::LE
+                    | SyntaxKind::GT
+                    | SyntaxKind::GE
+                    | SyntaxKind::EQ2
+                    | SyntaxKind::NE
+            ) {
+                return self.error(
+                    lhs.text_range().cover(rhs.text_range()),
+                    format!(
+                        "`{}` needs integral operands, and one is real",
+                        operator_name(kind)
+                    ),
+                );
+            }
+            let left = self.eval(lhs, SELF, want);
+            let right = self.eval(rhs, SELF, want);
+            let value = match (real_number(&left.value), real_number(&right.value)) {
+                (Some(left), Some(right)) if !left.is_nan() && !right.is_nan() => {
+                    Some(Bit::from_bool(match kind {
+                        SyntaxKind::LT => left < right,
+                        SyntaxKind::LE => left <= right,
+                        SyntaxKind::GT => left > right,
+                        SyntaxKind::GE => left >= right,
+                        SyntaxKind::EQ2 => left == right,
+                        _ => left != right,
+                    }))
+                }
+                _ => Some(Bit::X),
+            };
+            return flag(value);
+        }
+        let (Some(first_width), Some(second_width)) = (first.bit_width(), second.bit_width())
+        else {
+            return self.error(lhs.text_range(), format!("`{first}` has no bits"));
+        };
+        let Ok(width) = checked_width(first_width.max(second_width), "the comparison") else {
+            return self.error(
+                lhs.text_range().cover(rhs.text_range()),
+                "the comparison is too wide",
+            );
+        };
+        let sign = signs_together(
+            first.sign().unwrap_or_default(),
+            second.sign().unwrap_or_default(),
+        );
+        let at = Context {
+            width: Some(width),
+            sign: Some(sign),
+            zero_replication: false,
+        };
+        let left = self.eval(lhs, at, want);
+        let right = self.eval(rhs, at, want);
+        if left.ty == DataType::Error || right.ty == DataType::Error {
+            return Self::poison();
+        }
+        let bit = match (bits_of(&left.value), bits_of(&right.value)) {
+            (Some(left), Some(right)) => Some(match kind {
+                SyntaxKind::LT => left.lt(&right, sign),
+                SyntaxKind::LE => left.le(&right, sign),
+                SyntaxKind::GT => left.gt(&right, sign),
+                SyntaxKind::GE => left.ge(&right, sign),
+                SyntaxKind::EQ2 => left.eq(&right, sign),
+                SyntaxKind::NE => left.ne(&right, sign),
+                SyntaxKind::EQ3 => left.case_eq(&right, sign),
+                SyntaxKind::NE3 => left.case_ne(&right, sign),
+                SyntaxKind::EQ_QUESTION => wildcard_eq(&left, &right),
+                _ => match wildcard_eq(&left, &right) {
+                    Bit::Zero => Bit::One,
+                    Bit::One => Bit::Zero,
+                    Bit::X => Bit::X,
+                    Bit::Z => Bit::X,
+                },
+            }),
+            _ => None,
+        };
+        flag(bit)
+    }
+
+    /// `&& || -> <->`: one bit, from the truth of self-determined operands.
+    fn logical(
+        &mut self,
+        kind: SyntaxKind,
+        lhs: &SyntaxNode,
+        rhs: &SyntaxNode,
+        want: bool,
+    ) -> Evaluated {
+        let first = self.operand_type(lhs);
+        let second = self.operand_type(rhs);
+        if first == DataType::Error || second == DataType::Error {
+            return Self::poison();
+        }
+        if !truthful(&first) || !truthful(&second) {
+            return self.error(
+                lhs.text_range().cover(rhs.text_range()),
+                format!(
+                    "`{}` needs integral, real or string operands, not `{first}` and `{second}`",
+                    operator_name(kind)
+                ),
+            );
+        }
+        let left = self.eval(lhs, SELF, want);
+        let right = self.eval(rhs, SELF, want);
+        if left.ty == DataType::Error || right.ty == DataType::Error {
+            return Self::poison();
+        }
+        let (left, right) = (
+            left.value.as_ref().and_then(truth_of),
+            right.value.as_ref().and_then(truth_of),
+        );
+        let value = match kind {
+            SyntaxKind::AND2 => match (left, right) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            },
+            SyntaxKind::OR2 => match (left, right) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+            SyntaxKind::ARROW => match (left, right) {
+                (Some(false), _) | (_, Some(true)) => Some(true),
+                (Some(true), Some(false)) => Some(false),
+                _ => None,
+            },
+            _ => match (left, right) {
+                (Some(left), Some(right)) => Some(left == right),
+                _ => None,
+            },
+        };
+        flag(value.map(Bit::from_bool))
+    }
+
+    // ---- conditional (IEEE 1364-2005 §5.1.8; IEEE 1800-2017 §11.4.11) ----
+
+    /// `i ? j : k`: the condition is self-determined; the branches take the
+    /// width of the wider one and the context (Table 5-22: `max(L(j), L(k))`).
+    pub(crate) fn conditional(
+        &mut self,
+        conditional: &ast::ConditionalExpr,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let node = conditional.syntax();
+        let (Some(condition), Some(if_true), Some(if_false)) = (
+            conditional.condition(),
+            conditional.then_expr(),
+            conditional.else_expr(),
+        ) else {
+            return self.error(
+                node.text_range(),
+                "the conditional operator needs a condition and two branches",
+            );
+        };
+        let condition_type = self.operand_type(&condition);
+        let true_type = self.operand_type(&if_true);
+        let false_type = self.operand_type(&if_false);
+        if [
+            condition_type.clone(),
+            true_type.clone(),
+            false_type.clone(),
+        ]
+        .iter()
+        .any(|ty| *ty == DataType::Error)
+        {
+            return Self::poison();
+        }
+        if !truthful(&condition_type) {
+            return self.error(
+                condition.text_range(),
+                format!("the condition of `?:` shall be integral, real or a string, not `{condition_type}`"),
+            );
+        }
+        let condition = self.eval(&condition, SELF, want);
+        let truth = condition.value.as_ref().and_then(truth_of);
+        if true_type.is_real() || false_type.is_real() {
+            if !numeric(&true_type) || !numeric(&false_type) {
+                return self.error(
+                    node.text_range(),
+                    format!("the branches of `?:` are `{true_type}` and `{false_type}`"),
+                );
+            }
+            let left = self.eval(&if_true, SELF, want);
+            let right = self.eval(&if_false, SELF, want);
+            let value = match (real_number(&left.value), real_number(&right.value)) {
+                (Some(left), Some(right)) => Some(Value::Real(match truth {
+                    Some(true) => left,
+                    Some(false) => right,
+                    None => f64::NAN,
+                })),
+                _ => None,
+            };
+            return Evaluated::new(real_result(&true_type, &false_type), value);
+        }
+        if true_type == DataType::String && false_type == DataType::String {
+            let left = self.eval(&if_true, SELF, want);
+            let right = self.eval(&if_false, SELF, want);
+            let value = match (left.value, right.value) {
+                (Some(left), Some(right)) => Some(match truth {
+                    Some(true) => left,
+                    Some(false) => right,
+                    None => Value::Str(String::new()),
+                }),
+                _ => None,
+            };
+            return Evaluated::new(DataType::String, value);
+        }
+        let (Some(true_width), Some(false_width)) = (true_type.bit_width(), false_type.bit_width())
+        else {
+            return self.error(
+                node.text_range(),
+                format!("the branches of `?:` are `{true_type}` and `{false_type}`"),
+            );
+        };
+        let Ok(width) = checked_width(true_width.max(false_width), "the conditional") else {
+            return self.error(node.text_range(), "the conditional is too wide");
+        };
+        let sign = signs_together(
+            true_type.sign().unwrap_or_default(),
+            false_type.sign().unwrap_or_default(),
+        );
+        let at = Context {
+            width: Some(ctx.width.map_or(width, |context| context.max(width))),
+            sign: Some(sign),
+            zero_replication: false,
+        };
+        let left = self.eval(&if_true, at, want);
+        let right = self.eval(&if_false, at, want);
+        if left.ty == DataType::Error || right.ty == DataType::Error {
+            return Self::poison();
+        }
+        let value = match (
+            bits_of(&condition.value),
+            bits_of(&left.value),
+            bits_of(&right.value),
+        ) {
+            (Some(condition), Some(left), Some(right)) => {
+                let at = left.width();
+                Some(Value::Int(
+                    Vec4::select(&condition, &left, &right, at, sign),
+                    sign,
+                ))
+            }
+            _ => None,
+        };
+        Evaluated::new(DataType::Vector(VectorType::of_width(width, sign)), value)
+    }
+
+    // ---- concatenation and replication (§5.1.9, §5.1.10; §11.4.12) ----
+
+    /// `{i, ..., j}`: every operand is self-determined and sized; the width
+    /// is their sum and the result unsigned (Table 5-22).
+    pub(crate) fn concat(&mut self, concat: &ast::Concat, zero_replication: bool) -> Evaluated {
+        let node = concat.syntax();
+        let operands: Vec<SyntaxNode> = concat.operands().collect();
+        let at = Context {
+            zero_replication,
+            ..SELF
+        };
+        let mut width = 0u32;
+        let mut parts = Vec::with_capacity(operands.len());
+        let mut known = true;
+        for operand in &operands {
+            if is_unsized_literal(operand) {
+                return self.error(
+                    operand.text_range(),
+                    "an operand of a concatenation shall be sized",
+                );
+            }
+            let evaluated = self.value_of_node(operand, at, true);
+            if evaluated.ty == DataType::Error {
+                return Self::poison();
+            }
+            let Some(part) = evaluated.ty.bit_width() else {
+                return self.error(
+                    operand.text_range(),
+                    format!(
+                        "an operand of a concatenation shall be integral, and this is a {}",
+                        evaluated.ty
+                    ),
+                );
+            };
+            let Ok(sum) = checked_width(width.saturating_add(part), "the concatenation") else {
+                return self.error(node.text_range(), "the concatenation is too wide");
+            };
+            width = sum;
+            match bits_of(&evaluated.value) {
+                Some(bits) => parts.push(bits),
+                None => known = false,
+            }
+        }
+        let value = known.then(|| {
+            Value::Int(
+                Vec4::concat(&parts.iter().collect::<Vec<_>>()),
+                Sign::Unsigned,
+            )
+        });
+        Evaluated::new(
+            DataType::Vector(VectorType::of_width(width, Sign::Unsigned)),
+            value,
+        )
+    }
+
+    /// `{i {j, ..., k}}`: the count and the operands are self-determined; the
+    /// width is the count times the concatenation's (Table 5-22).
+    pub(crate) fn replication(
+        &mut self,
+        replication: &ast::Replication,
+        zero_replication: bool,
+    ) -> Evaluated {
+        let node = replication.syntax();
+        let Some(count) = replication.count() else {
+            return self.error(node.text_range(), "the replication has no count");
+        };
+        let Some(inner) = replication.operand() else {
+            return self.error(node.text_range(), "the replication has no concatenation");
+        };
+        let count = match self.index(&count) {
+            Index::Known { number, .. } if number >= 0 => number as u32,
+            Index::Known { .. } => {
+                return self.error(
+                    count.text_range(),
+                    "a replication count shall not be negative",
+                );
+            }
+            Index::Unknown => {
+                return self.error(count.text_range(), "a replication count shall be constant");
+            }
+            Index::Broken => return Self::poison(),
+        };
+        if count == 0 && !zero_replication {
+            return self.error(node.text_range(), "a replication count shall be positive");
+        }
+        let inner = self.concat(&inner, true);
+        if inner.ty == DataType::Error {
+            return Self::poison();
+        }
+        let width = inner.ty.bit_width().unwrap_or(0);
+        let Ok(width) = checked_width(width * count, "the replication") else {
+            return self.error(node.text_range(), "the replication is too wide");
+        };
+        let value = inner
+            .value
+            .and_then(|value| integral_bits(&value))
+            .map(|bits| Value::Int(bits.replicate(count), Sign::Unsigned));
+        Evaluated::new(
+            DataType::Vector(VectorType::of_width(width, Sign::Unsigned)),
+            value,
+        )
+    }
+
+    /// `min:typ:max`: the typical value, at the width of the widest.
+    pub(crate) fn min_typ_max(
+        &mut self,
+        min_typ_max: &ast::MinTypMax,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        let node = min_typ_max.syntax();
+        let values: Vec<SyntaxNode> = min_typ_max.values().collect();
+        if values.is_empty() {
+            return self.error(node.text_range(), "`min:typ:max` has no values");
+        }
+        let mut widest = ctx.width;
+        for value in &values {
+            let ty = self.operand_type(value);
+            if ty == DataType::Error {
+                return Self::poison();
+            }
+            if let (Some(bits), Some(context)) = (ty.bit_width(), widest) {
+                widest = Some(bits.max(context));
+            } else {
+                widest = widest.or(ty.bit_width());
+            }
+        }
+        let at = Context {
+            width: widest,
+            sign: None,
+            zero_replication: false,
+        };
+        let typical = values.get(1).unwrap_or(&values[0]);
+        self.eval(typical, at, want)
+    }
+}
+
+/// Whether an operand shall be sized to stand in a concatenation: a decimal
+/// number, an unsized based number and an unbased literal are not (IEEE
+/// 1364-2005 §5.1.10; IEEE 1800-2017 §11.4.12).
+fn is_unsized_literal(node: &SyntaxNode) -> bool {
+    let inner = if node.kind() == SyntaxKind::EXPR {
+        node.children().next()
+    } else {
+        Some(node.clone())
+    };
+    match inner.map(|inner| (inner.kind(), ast::Number::cast(inner))) {
+        Some((SyntaxKind::UNBASED, _)) | Some((SyntaxKind::NUMBER, None)) => true,
+        Some((_, Some(number))) => {
+            number.is_based() && !number.is_real() && number.size().is_none()
+        }
+        _ => false,
+    }
+}
+
+/// Whether `!`, `&&`, `||` or the condition of `?:` may read the truth of
+/// the type.
+fn truthful(ty: &DataType) -> bool {
+    numeric(ty) || *ty == DataType::String
+}
+
+/// The operator a token spells, for a diagnostic.
+fn operator_name(kind: SyntaxKind) -> &'static str {
+    match kind {
+        SyntaxKind::PLUS => "+",
+        SyntaxKind::DASH => "-",
+        SyntaxKind::STAR => "*",
+        SyntaxKind::SLASH => "/",
+        SyntaxKind::PERCENT => "%",
+        SyntaxKind::AMP => "&",
+        SyntaxKind::PIPE => "|",
+        SyntaxKind::CARET => "^",
+        SyntaxKind::CARET_TILDE | SyntaxKind::TILDE_CARET => "~^",
+        SyntaxKind::POW => "**",
+        SyntaxKind::SHL => "<<",
+        SyntaxKind::SHR => ">>",
+        SyntaxKind::ASHL => "<<<",
+        SyntaxKind::ASHR => ">>>",
+        SyntaxKind::LT => "<",
+        SyntaxKind::LE => "<=",
+        SyntaxKind::GT => ">",
+        SyntaxKind::GE => ">=",
+        SyntaxKind::EQ2 => "==",
+        SyntaxKind::NE => "!=",
+        SyntaxKind::EQ3 => "===",
+        SyntaxKind::NE3 => "!==",
+        SyntaxKind::EQ_QUESTION => "==?",
+        SyntaxKind::NE_QUESTION => "!=?",
+        SyntaxKind::AND2 => "&&",
+        SyntaxKind::OR2 => "||",
+        SyntaxKind::ARROW => "->",
+        _ => "<->",
+    }
+}

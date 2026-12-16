@@ -1,0 +1,285 @@
+//! The constructs of IEEE 1800 that are not operators: calls, casts, the
+//! `inside` operator and the streaming concatenation, and how each reports
+//! what iapyx does not read yet.
+
+use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::{SyntaxKind, SyntaxNode};
+use iapyx_value::{Bit, Sign, Vec4};
+
+use crate::typing::data_type::DataType;
+use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, SELF};
+use crate::typing::expr::{integral_bits, wildcard_eq, Index};
+use crate::typing::scope::Binding;
+use crate::typing::value::Value;
+
+/// A one-bit result: the type of a comparison, a reduction or a logical
+/// operator, unsigned and four-state.
+pub(crate) fn flag(value: Option<Bit>) -> Evaluated {
+    Evaluated::new(DataType::logic(), value.map(Value::from_bit))
+}
+
+/// The logical `or` of two bits, `x` when the first does not settle it.
+pub(crate) fn bit_or(first: Bit, second: Bit) -> Bit {
+    match (first, second) {
+        (Bit::One, _) | (_, Bit::One) => Bit::One,
+        (Bit::Zero, Bit::Zero) => Bit::Zero,
+        _ => Bit::X,
+    }
+}
+
+impl Evaluator<'_> {
+    /// A call: of a system function, or of a function the scope knows.
+    pub(crate) fn call(&mut self, call: &ast::Call, want: bool) -> Evaluated {
+        let node = call.syntax();
+        let Some(callee) = call.callee() else {
+            return self.error(node.text_range(), "the call names nothing");
+        };
+        if callee.is_system() {
+            return self.system_function(call, want);
+        }
+        let segments: Vec<String> = callee.segments().collect();
+        let names: Vec<&str> = segments.iter().map(String::as_str).collect();
+        match self.scope.lookup(&names) {
+            Some(Binding::Function(function)) => self.call_function(call, &function, want),
+            Some(Binding::Value { ty, .. }) => self.error(
+                node.text_range(),
+                format!(
+                    "`{}` is a value of type `{ty}`, not a function",
+                    segments.join(".")
+                ),
+            ),
+            Some(Binding::Type(ty)) => self.error(
+                node.text_range(),
+                format!("`{ty}` is a type: a cast is written `{ty}'(expression)`"),
+            ),
+            None => self.error(
+                node.text_range(),
+                format!(
+                    "`{}` is not a function this scope knows",
+                    segments.join(".")
+                ),
+            ),
+        }
+    }
+
+    /// The arguments of a call, as written.
+    pub(crate) fn arguments(&mut self, call: &ast::Call) -> Vec<ast::Arg> {
+        call.args()
+            .map(|args| args.args().collect())
+            .unwrap_or_default()
+    }
+
+    /// Reads one argument of a call in a context.
+    pub(crate) fn argument(&mut self, argument: &ast::Arg, ctx: Context, want: bool) -> Evaluated {
+        match argument.expr() {
+            Some(ast::Expr::Node(kind)) => self.eval(kind.syntax(), ctx, want),
+            Some(ast::Expr::Str(token)) => self.string_literal(&token, ctx),
+            Some(ast::Expr::Token(token)) => self.token(&token, ctx),
+            None => self.unsupported(argument.syntax().text_range(), "an empty argument"),
+        }
+    }
+
+    /// A cast `type'(expression)`: the operand is self-determined and its
+    /// value is converted to the type (IEEE 1800-2017 §6.24; Table 11-21:
+    /// `L(casting_type)`).
+    pub(crate) fn cast(&mut self, cast: &ast::CastExpr) -> Evaluated {
+        let node = cast.syntax();
+        let Some(expression) = cast.expression() else {
+            return self.error(node.text_range(), "the cast has no operand");
+        };
+        let inner = ast::ParenExpr::cast(expression.clone())
+            .and_then(|paren| paren.inner())
+            .unwrap_or(expression);
+        let evaluated = self.value_of_node(&inner, SELF, true);
+        if evaluated.ty == DataType::Error {
+            return Self::poison();
+        }
+        let cast_type = self.cast_type(node, &evaluated.ty);
+        if cast_type == DataType::Error {
+            return Self::poison();
+        }
+        if !cast_type.is_integral() && !cast_type.is_real() && cast_type != DataType::String {
+            return self.error(
+                node.text_range(),
+                format!("a value cannot be cast to `{cast_type}`"),
+            );
+        }
+        Evaluated::new(
+            cast_type.clone(),
+            evaluated.value.map(|value| value.convert_to(&cast_type)),
+        )
+    }
+
+    /// `expression inside { ... }`: one bit, from a self-determined operand
+    /// compared with every value and range of the list (IEEE 1800-2017
+    /// §11.4.13).
+    pub(crate) fn inside(&mut self, inside: &ast::InsideExpr) -> Evaluated {
+        let node = inside.syntax();
+        let Some(operand) = inside.operand() else {
+            return self.error(node.text_range(), "`inside` has no operand");
+        };
+        let evaluated = self.value_of_node(&operand, SELF, true);
+        if evaluated.ty == DataType::Error {
+            return Self::poison();
+        }
+        if !evaluated.ty.is_integral() {
+            return self.error(
+                operand.text_range(),
+                format!(
+                    "the operand of `inside` shall be integral, and this is a {}",
+                    evaluated.ty
+                ),
+            );
+        }
+        let Some(value) = &evaluated.value else {
+            return flag(None);
+        };
+        let Some(bits) = integral_bits(value) else {
+            return self.error(
+                operand.text_range(),
+                "the operand of `inside` is not integral",
+            );
+        };
+        let sign = evaluated.ty.sign().unwrap_or_default();
+        let mut result = Bit::Zero;
+        for candidate in inside.values() {
+            let bit = if candidate.kind() == SyntaxKind::VALUE_RANGE {
+                let bounds: Vec<SyntaxNode> = ast::ValueRange::cast(candidate.clone())
+                    .map(|range| range.bounds().collect())
+                    .unwrap_or_default();
+                match bounds.as_slice() {
+                    [low, high] => {
+                        let at = Context {
+                            width: Some(bits.width()),
+                            sign: Some(sign),
+                            zero_replication: false,
+                        };
+                        let low = self
+                            .eval(low, at, true)
+                            .value
+                            .and_then(|value| integral_bits(&value));
+                        let high = self
+                            .eval(high, at, true)
+                            .value
+                            .and_then(|value| integral_bits(&value));
+                        match (low, high) {
+                            (Some(low), Some(high))
+                                if low.is_two_state() && high.is_two_state() =>
+                            {
+                                let low = bits.ge(&low, sign);
+                                let high = bits.le(&high, sign);
+                                match (low, high) {
+                                    (Bit::Zero, _) | (_, Bit::Zero) => Bit::Zero,
+                                    (Bit::One, Bit::One) => Bit::One,
+                                    _ => Bit::X,
+                                }
+                            }
+                            _ => Bit::X,
+                        }
+                    }
+                    _ => {
+                        return self.error(
+                            candidate.text_range(),
+                            "a range of `inside` is `[low:high]`",
+                        )
+                    }
+                }
+            } else {
+                let candidate = self.value_of_node(&candidate, SELF, true);
+                if candidate.ty == DataType::Error {
+                    return Self::poison();
+                }
+                match candidate.value.as_ref().and_then(integral_bits) {
+                    Some(other) => wildcard_eq(&bits, &other),
+                    None => Bit::X,
+                }
+            };
+            result = bit_or(result, bit);
+        }
+        flag(Some(result))
+    }
+
+    /// A streaming concatenation `{<< [size] { ... }}` or `{>> [size] { ... }}`:
+    /// every operand is self-determined and the width is their sum; `<<`
+    /// reverses the order of the slices and `>>` keeps it (IEEE 1800-2017
+    /// §11.4.14).
+    pub(crate) fn streaming(&mut self, streaming: &ast::StreamConcat) -> Evaluated {
+        let node = streaming.syntax();
+        let slice = match streaming.slice_size() {
+            Some(size) => {
+                let exprs: Vec<SyntaxNode> = ast::exprs(&size).collect();
+                match exprs.first() {
+                    Some(width) => match self.index(width) {
+                        Index::Known { number, .. } if number > 0 => number as u32,
+                        _ => {
+                            return self.error(
+                                size.text_range(),
+                                "the slice size of a streaming concatenation shall be a positive constant",
+                            );
+                        }
+                    },
+                    None => {
+                        return self.unsupported(
+                            size.text_range(),
+                            "a type as the slice size of a streaming concatenation",
+                        )
+                    }
+                }
+            }
+            None => 1,
+        };
+        let mut stream = Vec4::zero(0);
+        for expression in streaming.expressions() {
+            if expression.kind() == SyntaxKind::WITH_CLAUSE {
+                return self.unsupported(
+                    expression.text_range(),
+                    "a `with` clause of a streaming concatenation",
+                );
+            }
+            let evaluated = self.value_of_node(&expression, SELF, true);
+            if evaluated.ty == DataType::Error {
+                return Self::poison();
+            }
+            let Some(width) = evaluated.ty.bit_width() else {
+                return self.error(
+                    expression.text_range(),
+                    format!(
+                        "an operand of a streaming concatenation shall be integral, and this is a {}",
+                        evaluated.ty
+                    ),
+                );
+            };
+            let part = integral_bits(
+                &evaluated
+                    .value
+                    .unwrap_or(Value::unknown(width, Sign::Unsigned)),
+            )
+            .unwrap_or_else(|| Vec4::unknown(width));
+            stream = Vec4::concat(&[&stream, &part]);
+        }
+        let total = stream.width();
+        if total % slice != 0 {
+            return self.error(
+                node.text_range(),
+                format!("the width of a streaming concatenation shall be a multiple of its slice size: {total} is not of {slice}"),
+            );
+        }
+        let Ok(_) = checked_width(total, "the streaming concatenation") else {
+            return self.error(node.text_range(), "the streaming concatenation is too wide");
+        };
+        let mut slices: Vec<Vec4> = (0..total / slice)
+            .map(|index| {
+                let lsb = index * slice;
+                stream
+                    .part_select(lsb + slice - 1, lsb)
+                    .expect("inside the stream")
+            })
+            .collect();
+        if streaming.operator() == Some("<<") {
+            slices.reverse();
+        }
+        let references: Vec<&Vec4> = slices.iter().collect();
+        let value = Value::Int(Vec4::concat(&references), Sign::Unsigned);
+        Evaluated::new(DataType::vector(total, Sign::Unsigned), Some(value))
+    }
+}
