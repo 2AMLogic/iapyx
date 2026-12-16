@@ -33,10 +33,13 @@ impl Plan {
                         continue;
                     };
                     let mut arguments = args.exprs();
+                    let mut cx = Probe {
+                        design: self,
+                        scope,
+                        errors: Vec::new(),
+                    };
                     let Some(format) = arguments.next().and_then(|argument| {
-                        argument
-                            .string()
-                            .map(|token| iapyx_syntax::string::unescape(token.text()).bytes)
+                        argument.string().map(|token| cx.string(token.text()))
                     }) else {
                         continue;
                     };
@@ -46,11 +49,6 @@ impl Plan {
                     if !format.contains("%m") {
                         continue;
                     }
-                    let mut cx = Probe {
-                        design: self,
-                        scope,
-                        errors: Vec::new(),
-                    };
                     let line = expand(&mut cx, &format, arguments);
                     if let Some(error) = cx.errors.into_iter().next() {
                         return Err(error);
@@ -131,11 +129,16 @@ impl Probe<'_> {
         )
     }
 
+    fn string(&mut self, literal: &str) -> Vec<u8> {
+        let read = iapyx_syntax::string::unescape(literal);
+        self.errors
+            .extend(read.undefined.iter().map(|escape| escape.message()));
+        read.bytes
+    }
+
     fn value(&mut self, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
         if let Some(token) = argument.string() {
-            return Some(Value::Str(
-                iapyx_syntax::string::unescape(token.text()).bytes,
-            ));
+            return Some(Value::Str(self.string(token.text())));
         }
         let node = argument.node()?;
         let value = eval::eval(self, node);

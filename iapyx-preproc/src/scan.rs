@@ -96,7 +96,7 @@ pub fn string_len(text: &str) -> (usize, bool) {
     while index < bytes.len() {
         match bytes[index] {
             b'\n' => return (index, false),
-            b'\\' => index += 2,
+            b'\\' => index += continuation_len(&text[index..]).unwrap_or(2),
             b'"' => return (index + 1, true),
             _ => index += 1,
         }

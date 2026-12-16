@@ -1000,6 +1000,7 @@ fn an_undefined_escape_is_reported_once_and_what_each_reference_holds_is_pinned(
                         "accepted the program; `Unknown escape sequence: {escape}` recorded: {output:?}"
                     )),
                 },
+                Err(error) if *simulator == "iverilog" => Some(error),
                 // Verilator stops at the program's first undefined escape.
                 Err(error) => match verilator {
                     Verilator::Refuses(escape)

@@ -398,6 +398,22 @@ fn a_string_in_an_elsif_condition_reads_the_escape_sequences_of_the_language() {
 }
 
 #[test]
+fn a_continued_string_in_an_elsif_compares_equal_to_its_joined_bytes() {
+    let program = concat!(
+        "`define ID(x) x\n",
+        "`ifdef MISSING\n",
+        "`elsif \"a\\\nb\" == \"ab\" && `ID(`ID(\"c\\\nd\")) == \"cd\"\n",
+        "wire taken;\n",
+        "`else\nwire dropped;\n`endif\n",
+    );
+    for newline in ["\n", "\r\n"] {
+        let out = Memory::default().one(&program.replace('\n', newline));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert_eq!(squeezed(&out.text), "wire taken;");
+    }
+}
+
+#[test]
 fn includes_are_inlined_and_found_by_the_search_order() {
     let text = concat!(
         "`include \"sub/a.vh\"\n",

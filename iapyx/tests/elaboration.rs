@@ -723,6 +723,42 @@ fn an_escape_sequence_the_standard_does_not_define_is_reported() {
 }
 
 #[test]
+fn display_probes_report_undefined_escapes_in_formats_and_arguments() {
+    for arguments in [r#""%m\q""#, r#""%m %0d", "\q""#, r#""%m %0d", ("\q")"#] {
+        let program = format!("module top; initial $display({arguments}); endmodule");
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&program),
+        )];
+        assert_eq!(
+            iapyx::elab::probe::lines(files, Some("top")).unwrap_err(),
+            "unknown escape sequence `\\q`",
+            "{arguments}"
+        );
+    }
+}
+
+#[test]
+fn display_probes_report_each_parameter_escape_once_across_instances() {
+    let program = concat!(
+        "module leaf; localparam S = \"\\q\\q\"; endmodule\n",
+        "module top; leaf a(); leaf b(); endmodule\n",
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    let errors = iapyx::elab::probe::lines(files, Some("top")).unwrap_err();
+    assert_eq!(
+        errors.lines().collect::<Vec<_>>(),
+        [
+            "top.sv:1:30: error: unknown escape sequence `\\q`",
+            "top.sv:1:32: error: unknown escape sequence `\\q`",
+        ]
+    );
+}
+
+#[test]
 fn an_undefined_escape_is_reported_once_per_occurrence_in_an_expression() {
     // `\d` and `\x` with no digit are in neither table (IEEE 1364-2005
     // §2.6.1; IEEE 1800-2017 §5.9.2): one report per occurrence, at its

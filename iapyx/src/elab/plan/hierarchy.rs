@@ -259,7 +259,14 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         })
         .collect();
     design.roots = builder.roots;
-    design.diagnostics.extend(builder.diagnostics);
+    // Instances can evaluate the same literal. After the final defparam pass,
+    // report each undefined escape once at its source location.
+    let mut reported_escapes = HashSet::new();
+    design
+        .diagnostics
+        .extend(builder.diagnostics.into_iter().filter(|diagnostic| {
+            diagnostic.code != Code::Literal || reported_escapes.insert(diagnostic.loc)
+        }));
 }
 
 /// Whether a child of a node is an operand.
