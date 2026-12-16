@@ -200,6 +200,16 @@ the file still parses.
   union, an enum, a type named by an identifier or `type ( expression )`,
   is a `DATA_TYPE` node with its packed dimensions, and the view looks
   through it: `VarDecl::range` finds a range in either layout.
+- `event` is a data type (§A.2.2.1 lists it among the alternatives of
+  `data_type`), the keyword alone, with no signing and no packed dimension
+  (§15.5): `typedef event ev_t;` is a `TYPEDEF_DECL` whose type is the
+  keyword and not a forward declaration, and a port takes it as its type,
+  `input event ev`. A declaration of an event keeps its own node,
+  `EVENT_DECL`. The references disagree: Verilator 5.054 accepts
+  `typedef event ev_t;` (`--lint-only --timing -Wno-fatal`) and Icarus
+  Verilog 13.0 refuses it (`-g2012`, "Syntax error in typedef clause").
+  This parser reads it, as the standard does, and records the
+  disagreement here.
 - The dimensions after a declared name are `UNPACKED_DIMENSION` nodes,
   `[3:0]`, `[4]`, the `[]` of a dynamic array, the `[$]` and `[$:n]` of a
   queue and the `[*]` or `[type]` of an associative array, where
@@ -214,6 +224,17 @@ the file still parses.
   interface ports (§A.1.3). In `input logic a, b [2], c = 1`, the
   three ports share a direction and type. Each port keeps its own
   dimensions and default in its declaration.
+- A modport port may name a clocking block: `modport m (clocking cb)`
+  (§A.2.9 `modport_clocking_declaration ::= clocking clocking_identifier`).
+  The `MODPORT_PORT` keeps the keyword and the name of the block, and
+  `ModportPort::is_clocking` tells it from the other ports; the block
+  itself is not read yet (§14). Verilator 5.054 accepts the modport
+  (`--lint-only --timing -Wno-fatal`) and Icarus Verilog 13.0 does not
+  support it (`-g2012`: "modport clocking declaration is not yet
+  supported"), so Verilator is the oracle for this form. A port that is a
+  bare name, `modport m (cb)`, is not in the grammar; Verilator 5.054
+  takes it and Icarus Verilog 13.0 refuses it, and this parser reads it
+  as Verilator does.
 - `inside` and `matches` bind with the relational operators (Table 11-5),
   and what follows `matches` is a pattern, which binds as one operand:
   `a matches b ? x : y` is `(a matches b) ? x : y`. A pattern that is a

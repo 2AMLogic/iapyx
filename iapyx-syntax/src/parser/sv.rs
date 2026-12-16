@@ -118,14 +118,7 @@ impl<'s> Parser<'s> {
     /// An item of the compilation-unit scope: a declaration, read like an
     /// item of a body (§3.8.1).
     fn unit_item(&mut self) {
-        let before = self.pos;
-        self.module_item();
-        self.recover_items();
-        if self.pos == before {
-            let error = self.start(ERROR);
-            self.bump();
-            self.complete(error);
-        }
+        self.body_item();
     }
 
     /// Reports a description of the verification half of IEEE 1800 that is
@@ -218,14 +211,7 @@ impl<'s> Parser<'s> {
         self.expect(SEMI);
         self.opt_timeunit_decls();
         while !self.at_any(&[KW_endpackage, EOF]) {
-            let before = self.pos;
-            self.module_item();
-            self.recover_items();
-            if self.pos == before {
-                let error = self.start(ERROR);
-                self.bump();
-                self.complete(error);
-            }
+            self.body_item();
         }
         self.expect(KW_endpackage);
         self.end_label();
@@ -356,7 +342,8 @@ impl<'s> Parser<'s> {
 
     /// A data type (§A.2.2.1). A type that is one keyword is laid out as
     /// Verilog-2005 lays out `reg`: the keyword, its signing and its packed
-    /// dimensions directly in the declaration. Every other type is a
+    /// dimensions directly in the declaration. `event` is a data type too,
+    /// with neither signing nor dimension (§15.5). Every other type is a
     /// [`DATA_TYPE`] node: a struct, a union, an enum, a type named by an
     /// identifier or `type ( expression )`, with its packed dimensions.
     pub(super) fn sv_data_type(&mut self) {
@@ -366,6 +353,7 @@ impl<'s> Parser<'s> {
                 self.opt_signing();
                 self.packed_dimensions();
             }
+            KW_event => self.bump(),
             KW_struct | KW_union | KW_enum => {
                 let mark = self.start(DATA_TYPE);
                 self.struct_union_or_enum();
@@ -399,6 +387,7 @@ impl<'s> Parser<'s> {
                 self.opt_signing();
                 self.packed_dimensions();
             }
+            KW_event => self.bump(),
             KW_struct | KW_union | KW_enum => {
                 let mark = self.start(DATA_TYPE);
                 self.struct_union_or_enum();
@@ -429,6 +418,7 @@ impl<'s> Parser<'s> {
     pub(super) fn sv_at_data_type(&self) -> bool {
         match self.kind() {
             kind if kind.is_data_type_keyword() => true,
+            KW_event => true,
             KW_struct | KW_union | KW_enum => true,
             KW_type => self.nth(1) == LPAREN,
             IDENT | ESCAPED_IDENT => self.sv_at_type_name(),
@@ -887,7 +877,8 @@ impl<'s> Parser<'s> {
 
     /// `modport name ( ports ) {, name ( ports )}` (§A.1.2, §25.7). Each
     /// port is one `direction name {, name}` or `.name([expr])` group, an
-    /// imported or exported task or function, or a clocking block's name.
+    /// imported or exported task or function, or a clocking block's name
+    /// after its keyword (§A.2.9 `modport_clocking_declaration`).
     fn modport_decl(&mut self) {
         let mark = self.start(MODPORT_DECL);
         self.bump();
@@ -936,6 +927,12 @@ impl<'s> Parser<'s> {
                     self.tf_header_ports();
                 }
             }
+        } else if self.at(KW_clocking) {
+            // `clocking name`: the clocking block the modport uses (§A.2.9
+            // `modport_clocking_declaration ::= clocking clocking_identifier`).
+            // The block itself is not read (§14); its name is kept.
+            self.bump();
+            self.name();
         } else if self.kind().is_port_direction() {
             self.bump();
             if self.kind().is_net_type() || self.at(KW_var) || self.sv_at_data_type() {
@@ -959,8 +956,9 @@ impl<'s> Parser<'s> {
                 self.bump();
             }
         } else {
-            // The name of a clocking block (§14), which this parser does
-            // not read; the name alone is kept.
+            // A name alone, which the productions of §A.2.9 write only
+            // after a direction; Verilator takes it as a port, so it is
+            // read rather than reported.
             self.name();
         }
         self.complete(mark);

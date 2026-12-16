@@ -849,6 +849,7 @@ fn typedef_declarations_distinguish_forward_declarations_from_definitions() {
         ("typedef realtime x;", false),
         ("typedef string x;", false),
         ("typedef chandle x;", false),
+        ("typedef event x;", false),
         ("typedef int unsigned x;", false),
         ("typedef logic [3:0] x;", false),
         ("typedef int x [3];", false),
@@ -857,6 +858,84 @@ fn typedef_declarations_distinguish_forward_declarations_from_definitions() {
         let typedef = ast::TypedefDecl::cast(node(&parsed, TYPEDEF_DECL)).unwrap();
         assert_eq!(typedef.is_forward(), is_forward, "{declaration}");
     }
+}
+
+#[test]
+fn event_is_a_data_type() {
+    // §A.2.2.1 lists `event` among the alternatives of `data_type`, so a
+    // typedef names the event type (§15.5), and a port takes it as its type
+    // (§A.1.3). A declaration of an event keeps its own node.
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  typedef event ev_t;\n",
+        "  ev_t done [2];\n",
+        "  event plain;\n",
+        "endmodule\n",
+        "module top(input event ev, ev_t other, event third); endmodule\n",
+    ));
+    let typedef = ast::TypedefDecl::cast(node(&parsed, TYPEDEF_DECL)).unwrap();
+    assert_eq!(typedef.text(), "typedef event ev_t;");
+    assert_eq!(typedef.name(), Some("ev_t"));
+    assert!(!typedef.is_forward());
+    assert!(typedef.data_type().is_none());
+    assert_eq!(typedef.dimensions().count(), 0);
+    let declarations: Vec<ast::VarDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == VAR_DECL)
+        .filter_map(ast::VarDecl::cast)
+        .collect();
+    assert_eq!(declarations.len(), 1);
+    let done = &declarations[0];
+    assert_eq!(done.names()[0].name(), Some("done"));
+    assert_eq!(
+        done.data_type().unwrap().type_name().unwrap().name(),
+        Some("ev_t")
+    );
+    assert_eq!(done.names()[0].dimensions().count(), 1);
+    let module = ast::ModuleDecl::cast(node(&parsed, MODULE_DECL)).unwrap();
+    assert_eq!(
+        module.items().map(|item| item.kind()).collect::<Vec<_>>(),
+        [TYPEDEF_DECL, VAR_DECL, EVENT_DECL]
+    );
+    assert_eq!(node(&parsed, EVENT_DECL).text(), "event plain;");
+    let top = parsed
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == MODULE_DECL)
+        .filter_map(ast::ModuleDecl::cast)
+        .find(|module| module.name() == Some("top"))
+        .unwrap();
+    let ports: Vec<_> = top
+        .header()
+        .unwrap()
+        .ports()
+        .unwrap()
+        .ports()
+        .map(|port| ast::PortDecl::cast(port).unwrap())
+        .collect();
+    assert_eq!(
+        ports.iter().map(|port| port.text()).collect::<Vec<_>>(),
+        ["input event ev", "ev_t other", "event third"]
+    );
+    assert_eq!(
+        ports
+            .iter()
+            .map(ast::PortDecl::direction)
+            .collect::<Vec<_>>(),
+        [Some("input"), None, None]
+    );
+    // `event` is a keyword type: it is a token of the port, not a node.
+    assert!(ports[0].data_type().is_none() && ports[2].data_type().is_none());
+    assert_eq!(ports[1].data_type().unwrap().text(), "ev_t");
+    let names: Vec<_> = ports.iter().flat_map(ast::PortDecl::names).collect();
+    assert_eq!(
+        names
+            .iter()
+            .map(|name| name.name().unwrap())
+            .collect::<Vec<_>>(),
+        ["ev", "other", "third"]
+    );
 }
 
 #[test]
@@ -1730,6 +1809,29 @@ fn recovery_in_systemverilog_reports_once_with_line_and_column() {
     assert_eq!(truncated.diagnostics().len(), 1);
 }
 
+#[test]
+fn an_unread_item_is_reported_once() {
+    // The type of a forward typedef of a class is not read (§6.18), which
+    // leaves `interface` at the start of the next item: no item reads it
+    // there, so it is reported once and skipped, in a module and in a
+    // package alike.
+    for source in [
+        "module m;\n  typedef interface class ic;\nendmodule\n",
+        "package p;\n  typedef interface class ic;\nendpackage\n",
+    ] {
+        let parsed = parse_systemverilog(source);
+        let rendered = parsed.render("test.sv");
+        assert_eq!(
+            rendered
+                .matches("expected a module item, found `interface`")
+                .count(),
+            1,
+            "{rendered}"
+        );
+        assert_eq!(parsed.syntax().text(), source);
+    }
+}
+
 /// The depth of the tree: the deepest nesting of its nodes.
 fn tree_depth(root: &SyntaxNode) -> usize {
     let mut stack = vec![root.children()];
@@ -1835,6 +1937,53 @@ fn a_modport_method_prototype_with_its_return_type() {
     assert!(ports[1].is_import());
     assert_eq!(ports[2].direction(), None);
     assert!(ports[2].is_export());
+}
+
+#[test]
+fn a_modport_port_names_a_clocking_block() {
+    // §A.2.9 `modport_clocking_declaration ::= clocking clocking_identifier`.
+    let parsed = ok(concat!(
+        "interface bus;\n",
+        "  logic clk;\n",
+        "  modport m (clocking cb, input logic a, output b, clocking other_cb);\n",
+        "endinterface\n",
+    ));
+    let modport = ast::ModportItem::cast(node(&parsed, MODPORT_ITEM)).unwrap();
+    let ports: Vec<_> = modport.ports().collect();
+    assert_eq!(ports.len(), 4);
+    assert!(ports[0].is_clocking());
+    assert_eq!(ports[0].text(), "clocking cb");
+    assert_eq!(ports[0].name(), Some("cb"));
+    assert_eq!(ports[0].direction(), None);
+    assert!(ports[0].names().is_empty());
+    assert!(!ports[0].is_import() && !ports[0].is_export());
+    assert_eq!(ports[1].direction(), Some("input"));
+    assert!(!ports[1].is_clocking());
+    assert_eq!(ports[2].direction(), Some("output"));
+    assert!(!ports[2].is_clocking());
+    assert!(ports[3].is_clocking());
+    assert_eq!(ports[3].name(), Some("other_cb"));
+    // The block itself is not read: it is reported once by name, and the
+    // modport that uses it is read.
+    let parsed = parse_systemverilog(concat!(
+        "interface bus;\n",
+        "  logic c;\n",
+        "  clocking cb @(posedge c);\n",
+        "  endclocking\n",
+        "  modport m (clocking cb);\n",
+        "endinterface\n",
+    ));
+    let rendered = parsed.render("test.sv");
+    assert_eq!(parsed.diagnostics().len(), 1, "{rendered}");
+    assert!(
+        rendered
+            .contains("`clocking` is a SystemVerilog declaration this parser does not read yet"),
+        "{rendered}"
+    );
+    let port = ast::ModportPort::cast(node(&parsed, MODPORT_PORT)).unwrap();
+    assert!(port.is_clocking());
+    assert_eq!(port.name(), Some("cb"));
+    assert_eq!(parsed.syntax().text(), parsed.source());
 }
 
 #[test]
