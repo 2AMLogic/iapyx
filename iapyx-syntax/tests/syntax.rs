@@ -1303,6 +1303,169 @@ fn the_item_before_a_closer_is_reported_once_and_the_closer_closes_its_construct
 }
 
 #[test]
+fn a_stray_token_after_a_statement_is_reported_once_and_the_statements_around_it_are_whole() {
+    // A token that cannot start a statement and that no statement reads,
+    // after a good statement: it is reported once, at the token, in every
+    // loop that reads statements, and the statements and the closer around
+    // it are whole. Each pair differs only in the white space before the
+    // offending token.
+    let cases: [(&str, &str, &str, SyntaxKind, SyntaxKind); 6] = [
+        (
+            "module m;\n  initial begin\n    x = 1;\n    +\n    y = 2;\n  end\nendmodule\n",
+            "module m;\n  initial begin\n    x = 1;+\n    y = 2;\n  end\nendmodule\n",
+            "+",
+            SEQ_BLOCK,
+            KW_end,
+        ),
+        (
+            "module m;\n  initial fork\n    x = 1;\n    )\n    y = 2;\n  join\nendmodule\n",
+            "module m;\n  initial fork\n    x = 1;)\n    y = 2;\n  join\nendmodule\n",
+            ")",
+            PAR_BLOCK,
+            KW_join,
+        ),
+        (
+            "module m;\n  function f;\n    x = 1;\n    )\n    y = 2;\n  endfunction\nendmodule\n",
+            "module m;\n  function f;\n    x = 1;)\n    y = 2;\n  endfunction\nendmodule\n",
+            ")",
+            FUNCTION_DECL,
+            KW_endfunction,
+        ),
+        (
+            "module m;\n  function f;\n    begin\n      x = 1;\n      +\n      y = 2;\n    end\n  endfunction\nendmodule\n",
+            "module m;\n  function f;\n    begin\n      x = 1;+\n      y = 2;\n    end\n  endfunction\nendmodule\n",
+            "+",
+            SEQ_BLOCK,
+            KW_end,
+        ),
+        (
+            "module m;\n  task t;\n    x = 1;\n    +\n    y = 2;\n  endtask\nendmodule\n",
+            "module m;\n  task t;\n    x = 1;+\n    y = 2;\n  endtask\nendmodule\n",
+            "+",
+            TASK_DECL,
+            KW_endtask,
+        ),
+        (
+            "module m;\n  task t;\n    begin\n      x = 1;\n      )\n      y = 2;\n    end\n  endtask\nendmodule\n",
+            "module m;\n  task t;\n    begin\n      x = 1;)\n      y = 2;\n    end\n  endtask\nendmodule\n",
+            ")",
+            SEQ_BLOCK,
+            KW_end,
+        ),
+    ];
+    for (spaced, tight, stray, construct, closer) in cases {
+        for source in [spaced, tight] {
+            let parse = parse(source);
+            let rendered = parse.render("t.v");
+            let diagnostics = parse.diagnostics();
+            assert_eq!(diagnostics.len(), 1, "{source}\n{rendered}");
+            assert_eq!(
+                diagnostics[0].message,
+                format!("expected a statement, found `{stray}`"),
+                "{source}"
+            );
+            let span = parse.line_index().span(source, diagnostics[0].range.start);
+            assert_eq!(
+                (span.line, span.column),
+                position(source, stray),
+                "{source}\n{rendered}"
+            );
+            let root = parse.syntax();
+            let node = root.descendant(construct).unwrap();
+            assert!(closes_with(&node, closer), "{source}\n{}", dump(&root));
+            // The statements before and after are whole, and the recovery
+            // holds the stray token alone.
+            let read: Vec<(SyntaxKind, String)> = node
+                .children()
+                .filter(|child| matches!(child.kind(), STMT | ERROR))
+                .map(|child| (child.kind(), child.text().to_string()))
+                .collect();
+            assert_eq!(
+                read,
+                [
+                    (STMT, "x = 1;".to_string()),
+                    (ERROR, stray.to_string()),
+                    (STMT, "y = 2;".to_string())
+                ],
+                "{source}\n{}",
+                dump(&root)
+            );
+            // A function, a task or a module around it closes with its
+            // keyword.
+            for (enclosing, keyword) in [
+                (FUNCTION_DECL, KW_endfunction),
+                (TASK_DECL, KW_endtask),
+                (MODULE_DECL, KW_endmodule),
+            ] {
+                if let Some(outer) = root.descendant(enclosing) {
+                    assert!(closes_with(&outer, keyword), "{source}\n{}", dump(&root));
+                }
+            }
+            assert_eq!(root.text(), source);
+        }
+    }
+    // After a statement that was reported, the token adds no diagnostic:
+    // the statement keeps its one, at its own mistake.
+    let source = "module m;\n  initial begin\n    x = ;\n    +\n    y = 2;\n  end\nendmodule\n";
+    let parse = parse(source);
+    let rendered = parse.render("t.v");
+    let diagnostics = parse.diagnostics();
+    assert_eq!(diagnostics.len(), 1, "{rendered}");
+    let (line, column) = position(source, "= ;");
+    let span = parse.line_index().span(source, diagnostics[0].range.start);
+    assert_eq!((span.line, span.column), (line, column + 2), "{rendered}");
+    assert_eq!(parse.syntax().text(), source);
+}
+
+#[test]
+fn a_stray_token_before_a_missing_closer_leaves_both_reported() {
+    // The report of the skipped token does not hide a closer that is missing
+    // on its own: both are reported, the token first.
+    for source in [
+        "module m; initial begin x = 1; +\n",
+        "module m; function f; x = 1; +\n",
+        "module m; task t; x = 1; +\n",
+    ] {
+        let parse = parse(source);
+        let rendered = parse.render("t.v");
+        let diagnostics = parse.diagnostics();
+        assert_eq!(diagnostics.len(), 2, "{source}\n{rendered}");
+        assert_eq!(
+            diagnostics[0].message, "expected a statement, found `+`",
+            "{rendered}"
+        );
+        let plus = parse.line_index().span(source, diagnostics[0].range.start);
+        assert_eq!(
+            (plus.line, plus.column),
+            position(source, "+"),
+            "{rendered}"
+        );
+        let closer = parse.line_index().span(source, diagnostics[1].range.start);
+        assert_eq!((closer.line, closer.column), (2, 1), "{rendered}");
+        assert_eq!(parse.syntax().text(), source);
+    }
+}
+
+#[test]
+fn a_stray_token_the_lexer_reported_is_reported_once() {
+    // The lexer reports these before parsing; the recovery adds nothing.
+    for source in [
+        "module m;\n  initial begin\n    x = 1;\n    \u{a7}\n    y = 2;\n  end\nendmodule\n",
+        "module m;\n  initial begin\n    x = 1;\n    \"open\n    y = 2;\n  end\nendmodule\n",
+    ] {
+        let parse = parse(source);
+        let rendered = parse.render("t.v");
+        let diagnostics = parse.diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{source}\n{rendered}");
+        assert!(
+            !diagnostics[0].message.starts_with("expected a statement"),
+            "{rendered}"
+        );
+        assert_eq!(parse.syntax().text(), source);
+    }
+}
+
+#[test]
 fn a_token_no_item_reads_is_reported_once_after_a_good_item_of_a_module_body() {
     // Each pair differs only in the white space before the offending
     // token, which the recovery's error node emits before it skips.
