@@ -93,8 +93,7 @@ const BUILTIN_METHODS: &[&str] = &[
 /// Where a hierarchical name has got to.
 #[derive(Clone, Debug)]
 enum Cursor {
-    /// A name that is not looked inside: a net, a variable, a parameter, a
-    /// function.
+    /// A declaration, including an instance with no node in the tree.
     Symbol(SymbolId),
     /// A member of a value: a struct member, an enum name or a class member.
     Member(SymbolId),
@@ -540,7 +539,10 @@ impl Builder {
                             for &declared in &pending.symbols {
                                 let current = self.symbols[declared].kind.clone();
                                 match &current {
-                                    SymbolKind::Var => {
+                                    SymbolKind::Var
+                                        if self.scopes[self.symbols[declared].scope].kind
+                                            != ScopeKind::Struct =>
+                                    {
                                         self.symbols[declared].kind = SymbolKind::Instance {
                                             target: Some(element),
                                             gate: false,
@@ -809,27 +811,16 @@ impl Builder {
         parent: Option<InstanceId>,
         path: &mut Vec<ElementId>,
     ) {
+        // The declaration graph reports cycles once, even without a top.
+        if path.contains(&element) {
+            return;
+        }
         let Declaration {
             symbol,
             scope,
             name,
             array,
         } = declaration;
-        if path.contains(&element) {
-            if let Some(symbol) = symbol {
-                let file = self.symbols[symbol].file;
-                let node = self.symbols[symbol].node.clone();
-                let module = self.elements[element].name.clone();
-                self.error(
-                    file,
-                    node.text_range(),
-                    format!(
-                        "`{name}` instantiates `{module}`, which is being instantiated above it: an element cannot contain itself"
-                    ),
-                );
-            }
-            return;
-        }
         let id = self.instances.len();
         self.instances.push(Instance::new(
             name,
@@ -1525,14 +1516,9 @@ impl Builder {
             },
             Cursor::Instance(id) => {
                 let instance = self.instances[id].name.clone();
-                let Some(element) = self.instances[id].element else {
-                    self.error(
-                        file,
-                        segment.node.text_range(),
-                        format!("`{instance}` is a gate or an instance of an unknown module, and cannot be looked inside ({text})"),
-                    );
-                    return None;
-                };
+                let element = self.instances[id]
+                    .element
+                    .expect("only the root instance has no element");
                 let body = self.elements[element].scope;
                 match self.scopes[body].symbols.get(&segment.text) {
                     Some(&symbol) => self.cursor_of(symbol, Some(id)),
@@ -1628,6 +1614,28 @@ impl Builder {
                     file,
                     segment.node.text_range(),
                     format!("`{name}` is a package; its names are read with `::` ({text})"),
+                );
+                None
+            }
+            Cursor::Symbol(symbol)
+                if matches!(self.symbols[symbol].kind, SymbolKind::Instance { .. }) =>
+            {
+                let declaration = &self.symbols[symbol];
+                let name = &declaration.name;
+                let category = match declaration.kind {
+                    SymbolKind::Instance { gate: true, .. } => "a gate instance",
+                    SymbolKind::Instance { target: None, .. } => {
+                        "an instance without a resolved module type"
+                    }
+                    _ => "an instance unavailable in the static instance tree",
+                };
+                self.error(
+                    file,
+                    segment.node.text_range(),
+                    format!(
+                        "`{name}` is {category} and has no accessible member `{}` ({text})",
+                        segment.text
+                    ),
                 );
                 None
             }
@@ -1744,13 +1752,15 @@ impl Builder {
     /// Where a symbol lets a hierarchical name go.
     fn cursor_of(&self, symbol: SymbolId, instance: Option<InstanceId>) -> Option<Cursor> {
         match &self.symbols[symbol].kind {
-            SymbolKind::Instance { .. } => instance
-                .and_then(|instance| {
-                    self.instances.iter().position(|child| {
-                        child.parent == Some(instance) && child.symbol == Some(symbol)
+            SymbolKind::Instance { .. } => Some(
+                instance
+                    .and_then(|instance| {
+                        self.instances.iter().position(|child| {
+                            child.parent == Some(instance) && child.symbol == Some(symbol)
+                        })
                     })
-                })
-                .map(Cursor::Instance),
+                    .map_or(Cursor::Symbol(symbol), Cursor::Instance),
+            ),
             SymbolKind::InterfacePort {
                 interface, modport, ..
             } => Some(Cursor::Interface {

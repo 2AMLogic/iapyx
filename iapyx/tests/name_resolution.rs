@@ -527,6 +527,57 @@ fn a_recursive_instantiation_is_reported() {
 }
 
 #[test]
+fn a_member_of_a_gate_instance_is_diagnosed_at_the_reference() {
+    let design = resolve(concat!(
+        "module top; wire a, b; and g1(a, b, 1'b0);\n",
+        "wire x = g1.q; wire good; wire y = good; endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:2:13: error:", "`g1` is a gate instance", "g1.q"],
+    );
+    assert_eq!(reference(&design, "g1.q").target, None);
+    assert_eq!(
+        target(&design, "good"),
+        Target::Symbol(design.symbols_of(body(&design, "top"))["good"])
+    );
+}
+
+#[test]
+fn a_member_of_an_instance_with_an_unknown_type_is_diagnosed() {
+    let design = resolve(concat!(
+        "module leaf; missing u(); endmodule\n",
+        "module top; leaf v(); wire x = v.u.q; endmodule",
+    ));
+    let diagnostics = rendered(&design);
+    assert_eq!(diagnostics.len(), 2, "{}", design.render());
+    assert!(diagnostics[0].contains("t.sv:1:14: error: unknown module type `missing`"));
+    assert!(
+        diagnostics[1].contains("t.sv:2:36: error:"),
+        "{}",
+        design.render()
+    );
+    assert!(diagnostics[1].contains("`u` is an instance without a resolved module type"));
+    assert_eq!(reference(&design, "v.u.q").target, None);
+}
+
+#[test]
+fn a_recursive_instantiation_reachable_from_a_top_is_reported_once() {
+    let design = resolve(concat!(
+        "module top; a u(), another(); endmodule\n",
+        "module a; b v(); endmodule\n",
+        "module b; a w(); endmodule",
+    ));
+    one_error(
+        &design,
+        &[
+            "t.sv:3:13: error:",
+            "`w` instantiates `a`, which is being instantiated above it",
+        ],
+    );
+}
+
+#[test]
 fn every_element_nothing_instantiates_is_a_top_level_instance() {
     let design = resolve(
         "module top; m u(); m v[3:0](); endmodule module m; wire w; endmodule module other; endmodule",
@@ -576,6 +627,36 @@ fn a_member_of_a_value_is_read_through_the_type_its_declaration_names() {
         target(&design, "color_t::GREEN"),
         Target::Member(_)
     ));
+}
+
+#[test]
+fn nested_aggregate_members_keep_their_declared_types() {
+    let design = resolve(concat!(
+        "package p; typedef struct packed { logic [3:0] hi; } inner_t; endpackage\n",
+        "module top;\n",
+        "typedef p::inner_t alias_t;\n",
+        "typedef struct packed { alias_t a; logic f; } outer_t;\n",
+        "outer_t w; wire [3:0] x = w.a.hi;\n",
+        "struct packed { struct packed { logic g; } n, m; } s;\n",
+        "wire y = s.n.g, y2 = s.m.g;\n",
+        "typedef union packed { logic [7:0] b; struct packed { logic [3:0] h, l; } n; } u_t;\n",
+        "u_t u; wire q = u.n.h[0]; endmodule",
+    ));
+    clean(&design);
+    let original = design.symbols_of(body(&design, "p"))["inner_t"];
+    let members = design.symbol(original).members.unwrap();
+    assert_eq!(
+        target(&design, "w.a.hi"),
+        Target::Member(design.symbols_of(members)["hi"])
+    );
+    for (path, member) in [("s.n.g", "g"), ("s.m.g", "g"), ("u.n.h[0]", "h")] {
+        let Target::Member(symbol) = target(&design, path) else {
+            panic!("{path} must resolve to a member");
+        };
+        assert_eq!(design.symbol(symbol).name, member);
+        assert_eq!(design.symbol(symbol).node.text().trim(), member);
+    }
+    assert_eq!(target(&design, "s.n.g"), target(&design, "s.m.g"));
 }
 
 #[test]

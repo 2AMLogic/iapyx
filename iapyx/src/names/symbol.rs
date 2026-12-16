@@ -366,8 +366,7 @@ pub struct Instance {
     pub name: String,
     /// The symbol that declares the instance; `None` for `$root`.
     pub symbol: Option<SymbolId>,
-    /// The element instantiated; `None` for `$root`, a gate and an
-    /// instance whose module is not found.
+    /// The element instantiated; `None` for `$root`.
     pub element: Option<ElementId>,
     pub parent: Option<InstanceId>,
     /// The scope the instance is declared in.

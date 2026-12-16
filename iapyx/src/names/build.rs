@@ -535,18 +535,10 @@ impl Builder {
         data_type: &DataType,
     ) -> Option<ScopeId> {
         if let Some(structure) = data_type.struct_decl() {
-            let names = structure
-                .members()
-                .flat_map(|member| self.member_names(&member))
-                .collect::<Vec<_>>();
-            return Some(self.member_scope(ScopeKind::Struct, scope, file, owner, names));
+            return Some(self.member_scope(scope, file, owner, structure.members()));
         }
         if let Some(union) = data_type.union_decl() {
-            let names = union
-                .members()
-                .flat_map(|member| self.member_names(&member))
-                .collect::<Vec<_>>();
-            return Some(self.member_scope(ScopeKind::Struct, scope, file, owner, names));
+            return Some(self.member_scope(scope, file, owner, union.members()));
         }
         if let Some(enumeration) = data_type.enum_decl() {
             let members = self.new_scope(ScopeKind::Enum, None, Some(scope), None, file);
@@ -576,27 +568,42 @@ impl Builder {
         None
     }
 
-    fn member_names(&self, member: &StructMember) -> Vec<String> {
-        member
-            .names()
-            .iter()
-            .filter_map(|item| item.name().map(str::to_owned))
-            .collect()
-    }
-
     fn member_scope(
         &mut self,
-        kind: ScopeKind,
         parent: ScopeId,
         file: FileId,
         owner: SymbolId,
-        names: Vec<String>,
+        members: impl Iterator<Item = StructMember>,
     ) -> ScopeId {
-        let scope = self.new_scope(kind, None, Some(parent), None, file);
+        let scope = self.new_scope(ScopeKind::Struct, None, Some(parent), None, file);
         self.scopes[scope].owner = Some(owner);
-        let node = self.symbols[owner].node.clone();
-        for name in names {
-            self.declare(scope, &name, SymbolKind::Var, node.clone(), file);
+        for member in members {
+            let mut symbols = Vec::new();
+            for item in member.names() {
+                let name = item.name().unwrap_or_default();
+                if let Some(symbol) =
+                    self.declare(scope, name, SymbolKind::Var, item.syntax().clone(), file)
+                {
+                    self.symbols[symbol].array = item.dimensions().next().is_some();
+                    symbols.push(symbol);
+                }
+            }
+            let (Some(&first), Some(data_type)) = (symbols.first(), member.data_type()) else {
+                continue;
+            };
+            // Member names are selected through the aggregate. Their types
+            // are looked up in the lexical scope of the aggregate declaration.
+            if let Some(named) = data_type.type_name() {
+                self.types[parent].push(PendingType {
+                    node: named.syntax().clone(),
+                    symbols,
+                    interface_candidate: false,
+                });
+            } else if let Some(nested) = self.inline_members(parent, file, first, &data_type) {
+                for symbol in symbols {
+                    self.symbols[symbol].members = Some(nested);
+                }
+            }
         }
         scope
     }
