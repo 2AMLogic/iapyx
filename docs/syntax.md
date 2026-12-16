@@ -350,16 +350,12 @@ the file still parses.
 - A clocking drive can place a cycle delay before the statement or after
   `<=` (§A.6.2, §14.13). In `cb.b <= ##n (a ^ b);`,
   `NonblockingAssign::control` contains the `CYCLE_DELAY` for `##n` and
-  `NonblockingAssign::value` gives `(a ^ b)`. Verilator 5.050 accepts both
-  delay positions. Icarus Verilog 13.0 rejects the clocking declaration.
+  `NonblockingAssign::value` gives `(a ^ b)`.
 - Property and sequence ports can carry attributes and `local`.
   IEEE 1800 §A.2.10 allows `input` after `local` on a property port and
   `input`, `inout` or `output` on a sequence port. `ArgList::ports` gives
   these declarations as `TfPort` nodes with `is_local` and `direction`
-  accessors. Verilator 5.050 parses `local` and `local input` and reports
-  them as unsupported. It rejects `local inout` and `local output` on
-  sequence ports at parse time. Icarus Verilog 13.0 rejects the property
-  and sequence declarations.
+  accessors.
 - A module's `default disable iff (rst);` is an `Item::DefaultDisable`.
   `DefaultDisableDecl::condition` returns its condition (§16.15).
 - The header of a `for` may declare several variables, each with its own
