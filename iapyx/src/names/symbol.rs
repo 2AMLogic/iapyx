@@ -103,6 +103,9 @@ pub struct Element {
     pub file: FileId,
     /// Every scope nested in the body, the body's own scope first.
     pub scopes: Vec<ScopeId>,
+    /// Named ports as seen by an instantiation. An explicit external name
+    /// belongs to this namespace even when the body uses a different name.
+    pub ports: BTreeMap<String, SymbolId>,
     /// The modports, for an interface.
     pub modports: BTreeMap<String, Modport>,
     /// Imported declarations this package makes visible through an export.
@@ -240,7 +243,12 @@ pub enum SymbolKind {
     Port {
         direction: Direction,
     },
+    /// An explicit external port name, with its backing expression in `node`.
+    PortAlias,
     Param {
+        local: bool,
+    },
+    TypeParam {
         local: bool,
     },
     Specparam,
@@ -311,6 +319,8 @@ impl SymbolKind {
                 Direction::Inout => "an inout port",
                 Direction::Ref => "a ref port",
             },
+            Self::PortAlias => "an external port",
+            Self::TypeParam { .. } => "a type parameter",
             Self::Param { local: true } => "a local parameter",
             Self::Param { local: false } => "a parameter",
             Self::Specparam => "a specparam",

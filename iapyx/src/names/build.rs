@@ -217,6 +217,11 @@ impl Builder {
             if self.elements[id].kind.is_instantiated() || self.elements[id].kind == ElementKind::Primitive);
         let names = if definition {
             &mut self.definitions
+        } else if kind == SymbolKind::PortAlias {
+            let element = self.scopes[scope]
+                .element
+                .expect("a port belongs to an element");
+            &mut self.elements[element].ports
         } else {
             &mut self.scopes[scope].symbols
         };
@@ -298,6 +303,7 @@ impl Builder {
             node: node.clone(),
             file,
             scopes: Vec::new(),
+            ports: BTreeMap::new(),
             modports: BTreeMap::new(),
             reexports: BTreeMap::new(),
             exports: Vec::new(),
@@ -363,25 +369,17 @@ impl Builder {
             )
         };
         match kind {
-            ElementKind::Module | ElementKind::Macromodule => {
-                let module = ast::ModuleDecl::from_syntax(node);
-                self.declare_header(scope, file, module.header());
-                for item in module.items().collect::<Vec<_>>() {
+            kind if kind.is_instantiated() => {
+                let header = node
+                    .child_node(MODULE_HEADER)
+                    .and_then(ast::ModuleHeader::cast);
+                let ports = header.as_ref().and_then(ast::ModuleHeader::ports);
+                self.declare_header(scope, file, header);
+                for item in node.child_nodes(MODULE_ITEM).map(Item::from_node) {
                     self.declare_item(scope, file, item);
                 }
-            }
-            ElementKind::Interface => {
-                let interface = ast::InterfaceDecl::from_syntax(node);
-                self.declare_header(scope, file, interface.header());
-                for item in interface.items().collect::<Vec<_>>() {
-                    self.declare_item(scope, file, item);
-                }
-            }
-            ElementKind::Program => {
-                let program = ast::ProgramDecl::from_syntax(node);
-                self.declare_header(scope, file, program.header());
-                for item in program.items().collect::<Vec<_>>() {
-                    self.declare_item(scope, file, item);
+                if let Some(ports) = ports {
+                    self.index_ports(element, scope, file, &ports);
                 }
             }
             ElementKind::Package => {
@@ -403,7 +401,7 @@ impl Builder {
             self.declare_import(scope, file, &import);
         }
         if let Some(params) = header.params() {
-            self.declare_params(scope, file, &params);
+            self.declare_params(scope, file, &params, false);
         }
         if let Some(ports) = header.ports() {
             let mut ports = ports.ports().filter_map(ast::PortDecl::cast).peekable();
@@ -411,6 +409,10 @@ impl Builder {
             while let Some(header) = ports.next() {
                 if let Some(written) = header.direction().and_then(Direction::parse) {
                     direction = written;
+                }
+                if header.syntax().child_node(ARG_LIST).is_some() {
+                    // An explicit .external(expression) has no type for the next port to inherit.
+                    continue;
                 }
                 let mut items = header.names();
                 // With no header of its own a declarator inherits the preceding
@@ -428,12 +430,51 @@ impl Builder {
         }
     }
 
-    fn declare_params(&mut self, scope: ScopeId, file: FileId, params: &ParamDecl) {
+    /// Index the names available for named connections after non-ANSI body
+    /// declarations are known. An unnamed select or concatenation is positional.
+    fn index_ports(
+        &mut self,
+        element: ElementId,
+        scope: ScopeId,
+        file: FileId,
+        ports: &ast::PortList,
+    ) {
+        for port in ports.ports() {
+            if port.child_node(ARG_LIST).is_some() {
+                if let Some(name) = port.child_text(NAME) {
+                    self.declare(scope, name, SymbolKind::PortAlias, port.clone(), file);
+                }
+                continue;
+            }
+            let plain = port.child_node(PATH_EXPR).and_then(|path| {
+                let mut children = path.children();
+                let first = children.next()?;
+                (first.kind() == PATH_NAME && children.next().is_none()).then_some(first)
+            });
+            for item in port.child_nodes(DECL_ITEM).chain(plain) {
+                let Some(name) = path::identifier(&item) else {
+                    continue;
+                };
+                if let Some(&symbol) = self.scopes[scope].symbols.get(&name) {
+                    self.elements[element].ports.insert(name, symbol);
+                }
+            }
+        }
+    }
+
+    fn declare_params(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        params: &ParamDecl,
+        body_local: bool,
+    ) {
         // Header entries have individual PARAM_DECL wrappers. In a body their
         // types and assignments are siblings in a single declaration.
         let mut entries = params.syntax().child_nodes(PARAM_DECL).peekable();
         let body = entries.peek().is_none().then(|| params.syntax().clone());
-        let mut local = false;
+        let mut local = body_local;
+        let mut type_parameter = false;
         let mut ty = None;
         let mut symbols = Vec::new();
         for entry in entries.chain(body) {
@@ -442,10 +483,15 @@ impl Builder {
                     SyntaxElement::Node(node) if node.kind() == PARAM_ASSIGN => {
                         let assign = ParamAssign::from_syntax(node);
                         if let Some(name) = assign.name() {
+                            let kind = if type_parameter {
+                                SymbolKind::TypeParam { local }
+                            } else {
+                                SymbolKind::Param { local }
+                            };
                             symbols.extend(self.declare(
                                 scope,
                                 name,
-                                SymbolKind::Param { local },
+                                kind,
                                 assign.syntax().clone(),
                                 file,
                             ));
@@ -459,8 +505,7 @@ impl Builder {
                                 | KW_localparam
                                 | KW_type
                                 | KW_event
-                                | KW_signed
-                                | KW_unsigned
+                                | SIGNING
                                 | DIMENSION
                         ) || child.kind().is_data_type_keyword() =>
                     {
@@ -470,12 +515,13 @@ impl Builder {
                             ty.take(),
                             std::mem::take(&mut symbols),
                         );
+                        type_parameter = child.kind() == KW_type;
                         match child {
                             SyntaxElement::Node(node) => ty = DataType::cast(node),
                             SyntaxElement::Token(token)
                                 if matches!(token.kind(), KW_parameter | KW_localparam) =>
                             {
-                                local = token.kind() == KW_localparam;
+                                local = body_local || token.kind() == KW_localparam;
                             }
                             _ => {}
                         }
@@ -650,7 +696,15 @@ impl Builder {
                     .unwrap_or(Direction::Inout);
                 self.declare_port(scope, file, &port, direction, port.names(), true);
             }
-            Item::Param(param) => self.declare_params(scope, file, &param),
+            Item::Param(param) => {
+                // Even an empty parameter port list makes body parameters local (§6.20.4).
+                let body_local = self.scopes[scope]
+                    .node
+                    .as_ref()
+                    .and_then(|node| node.child_node(MODULE_HEADER))
+                    .is_some_and(|header| header.child_node(PARAM_DECL).is_some());
+                self.declare_params(scope, file, &param, body_local);
+            }
             Item::Net(net) => {
                 let mut symbols = Vec::new();
                 for item in net.names() {
@@ -1142,7 +1196,7 @@ impl Builder {
         let file = self.scopes[scope].file;
 
         if let Some(params) = class.parameters() {
-            self.declare_params(scope, file, &params);
+            self.declare_params(scope, file, &params, false);
         }
         for item in class.items().collect::<Vec<_>>() {
             match item.kind() {
@@ -1168,7 +1222,7 @@ impl Builder {
                         file,
                     );
                 }
-                ast::ClassItemKind::Param(param) => self.declare_params(scope, file, &param),
+                ast::ClassItemKind::Param(param) => self.declare_params(scope, file, &param, false),
                 ast::ClassItemKind::Typedef(typedef) => self.declare_typedef(scope, file, &typedef),
                 ast::ClassItemKind::Import(import) => self.declare_import(scope, file, &import),
                 ast::ClassItemKind::Class(_) => {

@@ -1653,3 +1653,127 @@ fn a_module_definition_is_not_a_value() {
         design.render()
     );
 }
+
+#[test]
+fn renamed_ports_expose_the_header_name_and_bind_the_backing_expression() {
+    let child = "module child(.ext(inner), plain); input inner, plain; endmodule\n";
+    let design = resolve(&format!(
+        "{child}module top; wire w, ext, plain; child u(.ext(w), .plain()), v(.*); endmodule"
+    ));
+    clean(&design);
+    let child_scope = body(&design, "child");
+    let top_scope = body(&design, "top");
+    let Target::Symbol(alias) = target(&design, "ext") else {
+        panic!("expected the external port declaration");
+    };
+    assert_eq!(design.symbol(alias).scope, child_scope);
+    assert_eq!(design.symbol(alias).name, "ext");
+    assert_eq!(
+        target(&design, "inner"),
+        Target::Symbol(design.symbols_of(child_scope)["inner"])
+    );
+    assert!(design.lookup(child_scope, "ext").is_none());
+    for name in ["ext", "plain"] {
+        let actual = design.symbols_of(top_scope)[name];
+        assert!(design.references().iter().any(|reference| {
+            reference.node.text() == ".*" && reference.target == Some(Target::Symbol(actual))
+        }));
+    }
+
+    let design = resolve(&format!(
+        "{child}module top; wire w; child u(.inner(w)); endmodule"
+    ));
+    one_error(&design, &["port `inner` is not declared by `child`"]);
+
+    // An explicit ANSI port name is independent of the following port's type.
+    let design = resolve(concat!(
+        "module child(input .ext(inner), x); wire inner; endmodule\n",
+        "module top; wire ext, x; child u(.*); endmodule",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn named_connections_bind_formals_and_actuals_in_their_respective_scopes() {
+    let design = resolve(concat!(
+        "module child #(parameter P=1) (input x); endmodule\n",
+        "module top; localparam P=0; wire x, w; child #(.P(3)) u(.x(w)), v(.x); endmodule",
+    ));
+    clean(&design);
+    let formals = design.symbols_of(body(&design, "child"));
+    let actuals = design.symbols_of(body(&design, "top"));
+    assert_eq!(target(&design, "P"), Target::Symbol(formals["P"]));
+    assert_eq!(target(&design, "w"), Target::Symbol(actuals["w"]));
+    let targets: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "x")
+        .map(|reference| reference.target)
+        .collect();
+    assert_eq!(targets.len(), 3);
+    assert_eq!(
+        targets
+            .iter()
+            .filter(|t| **t == Some(Target::Symbol(formals["x"])))
+            .count(),
+        2
+    );
+    assert!(targets.contains(&Some(Target::Symbol(actuals["x"]))));
+}
+
+#[test]
+fn type_parameters_are_types_and_can_be_overridden_by_name() {
+    let design = resolve(concat!(
+        "module child #(parameter type T=logic, U=int, parameter P=2) (); T x; U y; endmodule\n",
+        "module top; child #(.T(int)) u(); endmodule",
+    ));
+    clean(&design);
+    let child = body(&design, "child");
+    for name in ["T", "U"] {
+        let symbol = design.symbols_of(child)[name];
+        assert!(design.references().iter().any(|reference| {
+            reference.scope == child
+                && reference.node.text() == name
+                && reference.target == Some(Target::Symbol(symbol))
+        }));
+    }
+    let top = body(&design, "top");
+    assert!(design.references().iter().any(|reference| {
+        reference.scope == top
+            && reference.node.text() == "T"
+            && reference.target == Some(Target::Symbol(design.symbols_of(child)["T"]))
+    }));
+    let design = resolve("module m #(parameter type T=int, parameter P=2) (); P x; endmodule");
+    one_error(&design, &["`P` is a parameter", "not a type"]);
+}
+
+#[test]
+fn body_parameter_overrides_depend_on_the_presence_of_a_parameter_port_list() {
+    for header in ["#(parameter P=1)", "#()"] {
+        let design = resolve(&format!(
+            "module child {header} (); parameter Q=2; endmodule\nmodule top; child #(.Q(3)) u(); endmodule"
+        ));
+        one_error(&design, &["t.sv:2:22:", "local parameter `Q`"]);
+    }
+    let design = resolve(concat!(
+        "module child (); parameter Q=2; localparam L=1; endmodule\n",
+        "module top; child #(.Q(3), .L(3)) u(); endmodule",
+    ));
+    one_error(&design, &["local parameter `L`"]);
+    assert_eq!(
+        target(&design, "Q"),
+        Target::Symbol(design.symbols_of(body(&design, "child"))["Q"])
+    );
+}
+
+#[test]
+fn a_repeated_port_connection_is_reported_at_the_second_name_in_each_instance() {
+    let design = resolve(concat!(
+        "module child(input x); endmodule\n",
+        "module top; wire a,b; child u(.x(a), .x(b)), v(.x(b)); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:2:39:", "port `x` is connected more than once"],
+    );
+}

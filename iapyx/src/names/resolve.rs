@@ -539,7 +539,7 @@ impl Builder {
                     lexical
                         .as_ref()
                         .is_ok_and(|&symbol| match self.symbols[symbol].kind {
-                            SymbolKind::Typedef { .. } => true,
+                            SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => true,
                             SymbolKind::Element(element) => {
                                 self.elements[element].kind == ElementKind::Class
                             }
@@ -618,7 +618,7 @@ impl Builder {
                                 self.type_bindings.insert(declared, symbol);
                             }
                         }
-                        SymbolKind::Typedef { .. } => {
+                        SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => {
                             for &declared in &pending.symbols {
                                 self.type_bindings.insert(declared, symbol);
                             }
@@ -1099,53 +1099,48 @@ impl Builder {
         let SymbolKind::Element(element) = self.symbols[definition].kind else {
             return;
         };
-        if !matches!(
-            self.elements[element].kind,
-            ElementKind::Module
-                | ElementKind::Macromodule
-                | ElementKind::Interface
-                | ElementKind::Program
-        ) {
+        if !self.elements[element].kind.is_instantiated() {
             return;
         }
         let body = self.elements[element].scope;
-        let declared = |this: &Self, name: &str, param: bool| {
-            this.scopes[body]
-                .symbols
-                .get(name)
-                .is_some_and(|&id| match this.symbols[id].kind {
-                    SymbolKind::Param { local } => param && !local,
-                    SymbolKind::Port { .. } | SymbolKind::InterfacePort { .. } => !param,
-                    _ => false,
-                })
-        };
-        for value in inst
-            .descendants()
-            .filter(|node| node.kind() == PARAM_VALUE)
-            .collect::<Vec<_>>()
+        if let Some(params) = inst
+            .child_node(PARAM_VALUE_ASSIGNMENT)
+            .and_then(|params| params.child_node(PARAM_VALUE_LIST))
         {
-            let Some(name) = value.child_node(NAME) else {
-                continue;
-            };
-            let Some(text) = path::identifier(&name) else {
-                continue;
-            };
-            if !declared(self, &text, true) {
-                self.error(
-                    file,
-                    name.text_range(),
-                    format!("parameter `{text}` is not declared by `{type_name}`"),
-                );
+            for value in params.child_nodes(PARAM_VALUE) {
+                let Some(name) = value.child_node(NAME) else {
+                    continue;
+                };
+                let Some(text) = path::identifier(&name) else {
+                    continue;
+                };
+                let declared = self.scopes[body].symbols.get(&text).copied();
+                let symbol = match declared.map(|id| &self.symbols[id].kind) {
+                    Some(SymbolKind::Param { local } | SymbolKind::TypeParam { local }) => {
+                        if *local {
+                            self.error(file, name.text_range(), format!("local parameter `{text}` of `{type_name}` cannot be overridden"));
+                        }
+                        declared
+                    }
+                    _ => {
+                        self.error(
+                            file,
+                            name.text_range(),
+                            format!("parameter `{text}` is not declared by `{type_name}`"),
+                        );
+                        None
+                    }
+                };
+                self.connection_reference(scope, file, name, symbol);
             }
         }
-        for instance in inst.child_nodes(INSTANCE).collect::<Vec<_>>() {
-            let connections: Vec<SyntaxNode> = instance
-                .descendants()
-                .filter(|node| node.kind() == PORT_CONNECTION)
-                .collect();
+        for instance in inst.child_nodes(INSTANCE) {
+            let Some(connections) = instance.child_node(PORT_CONNECTIONS) else {
+                continue;
+            };
             let mut named = BTreeSet::new();
             let mut wildcard = None;
-            for connection in &connections {
+            for connection in connections.child_nodes(PORT_CONNECTION) {
                 let dot = connection
                     .children_with_tokens()
                     .any(|element| element.kind() == DOT);
@@ -1157,36 +1152,38 @@ impl Builder {
                         let Some(text) = path::identifier(&name) else {
                             continue;
                         };
-                        if !declared(self, &text, false) {
+                        let symbol = self.elements[element].ports.get(&text).copied();
+                        if symbol.is_none() {
                             self.error(
                                 file,
                                 name.text_range(),
                                 format!("port `{text}` is not declared by `{type_name}`"),
                             );
                         }
-                        named.insert(text);
+                        if !named.insert(text.clone()) {
+                            self.error(
+                                file,
+                                name.text_range(),
+                                format!("port `{text}` is connected more than once"),
+                            );
+                        }
+                        self.connection_reference(scope, file, name, symbol);
                     }
-                    None => wildcard = Some(connection.clone()),
+                    None => wildcard = Some(connection),
                 }
             }
             let Some(wildcard) = wildcard else {
                 continue;
             };
-            let ports: Vec<String> = self.scopes[body]
-                .symbols
-                .iter()
-                .filter(|(_, &id)| {
-                    matches!(
-                        self.symbols[id].kind,
-                        SymbolKind::Port { .. } | SymbolKind::InterfacePort { .. }
-                    )
-                })
-                .map(|(name, _)| name.clone())
-                .filter(|name| !named.contains(name))
+            let ports: Vec<_> = self.elements[element]
+                .ports
+                .keys()
+                .filter(|name| !named.contains(*name))
+                .cloned()
                 .collect();
             for port in ports {
                 let target = match self.lookup(scope, &port) {
-                    Ok(symbol) => Some(Target::Symbol(symbol)),
+                    Ok(symbol) => Some(symbol),
                     Err(_) => {
                         self.error(
                             file,
@@ -1198,13 +1195,7 @@ impl Builder {
                         None
                     }
                 };
-                self.references.push(Reference {
-                    node: wildcard.clone(),
-                    scope,
-                    file,
-                    target,
-                    instance: None,
-                });
+                self.connection_reference(scope, file, wildcard.clone(), target);
             }
         }
     }
@@ -1224,17 +1215,27 @@ impl Builder {
             return;
         };
         let target = match self.lookup(scope, &text) {
-            Ok(symbol) => Some(Target::Symbol(symbol)),
+            Ok(symbol) => Some(symbol),
             Err(miss) => {
                 self.miss(file, &name, &text, miss);
                 None
             }
         };
+        self.connection_reference(scope, file, name, target);
+    }
+
+    fn connection_reference(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: SyntaxNode,
+        symbol: Option<SymbolId>,
+    ) {
         self.references.push(Reference {
-            node: name,
+            node,
             scope,
             file,
-            target,
+            target: symbol.map(Target::Symbol),
             instance: None,
         });
     }
