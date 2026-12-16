@@ -418,20 +418,24 @@ mod selected_binary {
     use std::env;
     use std::ffi::OsString;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use std::panic::catch_unwind;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use tempfile::TempDir;
 
     /// A directory holding an `iverilog` that reports `version` the way
     /// `iverilog -V` does.
-    fn stub(tag: &str, version: &str) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("pin-{tag}"));
-        fs::create_dir_all(&dir).unwrap();
-        let script = format!("#!/bin/sh\necho 'Icarus Verilog version {version} (stable)'\n");
-        let path = dir.join("iverilog");
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    fn stub(version: &str) -> TempDir {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        // A concurrent spawn can inherit a writable descriptor to a freshly
+        // written script and cause ETXTBSY. Only write the banner data here.
+        fs::write(dir.path().join("version"), format!("{version}\n")).unwrap();
+        symlink(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/iverilog-version.sh"),
+            dir.path().join("iverilog"),
+        )
+        .unwrap();
         dir
     }
 
@@ -469,45 +473,70 @@ mod selected_binary {
         catch_unwind(|| select_iverilog(named, path, required))
     }
 
+    fn assert_pin_diagnostic<T: std::fmt::Debug>(result: std::thread::Result<T>, expected: &str) {
+        let panic = result.expect_err("expected the pin check to fail");
+        let message = panic.downcast_ref::<String>().expect("pin diagnostic");
+        assert!(
+            message.contains(expected),
+            "unexpected diagnostic: {message}"
+        );
+    }
+
+    fn assert_version_mismatch(result: std::thread::Result<Option<PathBuf>>) {
+        assert_pin_diagnostic(
+            result,
+            &format!(
+                "reports {}; tools/oracle/pins.toml pins {}",
+                other(),
+                pinned()
+            ),
+        );
+    }
+
     #[test]
     fn the_override_at_the_pin_passes_with_another_version_first_on_path() {
-        let good = stub("good", &pinned()).join("iverilog");
-        let bad = stub("bad-path", &other());
-        let selected = run(Some(&good), Some(&bad), true).unwrap();
-        assert_eq!(selected, Some(good));
+        let good = stub(&pinned());
+        let bad = stub(&other());
+        let binary = good.path().join("iverilog");
+        let selected = run(Some(&binary), Some(bad.path()), true).unwrap();
+        assert_eq!(selected, Some(binary));
     }
 
     #[test]
     fn the_override_at_another_version_fails_with_the_pin_first_on_path() {
-        let bad = stub("bad-override", &other()).join("iverilog");
-        let good = stub("good-path", &pinned());
-        assert!(run(Some(&bad), Some(&good), true).is_err());
+        let bad = stub(&other());
+        let good = stub(&pinned());
+        assert_version_mismatch(run(
+            Some(&bad.path().join("iverilog")),
+            Some(good.path()),
+            true,
+        ));
     }
 
     #[test]
     fn the_first_iverilog_on_path_is_checked_without_an_override() {
-        let bad = stub("bad-only", &other());
-        let good = stub("good-only", &pinned());
-        assert!(run(None, Some(&bad), true).is_err());
+        let bad = stub(&other());
+        let good = stub(&pinned());
+        assert_version_mismatch(run(None, Some(bad.path()), true));
         assert_eq!(
-            run(None, Some(&good), true).unwrap(),
-            Some(good.join("iverilog"))
+            run(None, Some(good.path()), true).unwrap(),
+            Some(good.path().join("iverilog"))
         );
     }
 
     #[test]
     fn another_version_is_only_reported_when_oracles_are_not_required() {
-        let bad = stub("bad-optional", &other());
+        let bad = stub(&other());
         assert_eq!(
-            run(None, Some(&bad), false).unwrap(),
-            Some(bad.join("iverilog"))
+            run(None, Some(bad.path()), false).unwrap(),
+            Some(bad.path().join("iverilog"))
         );
     }
 
     #[test]
     fn a_relative_override_is_made_absolute_and_runs_from_another_directory() {
-        let dir = stub("relative", &pinned());
-        let given = relative(&dir.join("iverilog"));
+        let dir = stub(&pinned());
+        let given = relative(&dir.path().join("iverilog"));
         assert!(given.is_relative());
         let selected = run(Some(&given), None, true).unwrap().unwrap();
         assert!(selected.is_absolute());
@@ -519,32 +548,35 @@ mod selected_binary {
             .unwrap();
         assert!(String::from_utf8_lossy(&output.stdout).contains(&pinned()));
         // A relative override at another version is rejected too.
-        let bad = relative(&stub("relative-bad", &other()).join("iverilog"));
-        assert!(run(Some(&bad), None, true).is_err());
+        let bad = stub(&other());
+        let given = relative(&bad.path().join("iverilog"));
+        assert_version_mismatch(run(Some(&given), None, true));
     }
 
     #[test]
     fn a_bare_override_name_is_looked_up_on_path() {
-        let good = stub("bare-good", &pinned());
-        let bad = stub("bare-bad", &other());
+        let good = stub(&pinned());
+        let bad = stub(&other());
         // `iverilog` names a command, not a file next to the test: it is the
         // first one on `PATH`, as before the override was made absolute.
-        let both = env::join_paths([&good, &bad]).unwrap();
+        let both = env::join_paths([good.path(), bad.path()]).unwrap();
         let selected = run_with(Some("iverilog"), Some(&both), true).unwrap();
-        assert_eq!(selected, Some(good.join("iverilog")));
+        assert_eq!(selected, Some(good.path().join("iverilog")));
         // Both lookups skip a file that cannot be executed.
-        let nonexec = stub("bare-nonexec", &other());
-        fs::set_permissions(nonexec.join("iverilog"), fs::Permissions::from_mode(0o644)).unwrap();
-        let fallback = env::join_paths([&nonexec, &good]).unwrap();
+        let nonexec = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let shadow = nonexec.path().join("iverilog");
+        fs::write(&shadow, "").unwrap();
+        fs::set_permissions(shadow, fs::Permissions::from_mode(0o644)).unwrap();
+        let fallback = env::join_paths([nonexec.path(), good.path()]).unwrap();
         for name in [Some("iverilog"), None] {
             let selected = run_with(name, Some(&fallback), true).unwrap();
-            assert_eq!(selected, Some(good.join("iverilog")));
+            assert_eq!(selected, Some(good.path().join("iverilog")));
         }
         // The command found on `PATH` is the one checked.
-        let both = env::join_paths([&bad, &good]).unwrap();
-        assert!(run_with(Some("iverilog"), Some(&both), true).is_err());
+        let both = env::join_paths([bad.path(), good.path()]).unwrap();
+        assert_version_mismatch(run_with(Some("iverilog"), Some(&both), true));
         // Not on `PATH` at all: nothing is selected.
-        let empty = env::join_paths([bad.join("missing")]).unwrap();
+        let empty = env::join_paths([bad.path().join("missing")]).unwrap();
         assert_eq!(
             run_with(Some("iverilog"), Some(&empty), true).unwrap(),
             None
@@ -568,6 +600,6 @@ mod selected_binary {
     #[test]
     fn a_binary_that_prints_no_banner_fails() {
         let result = catch_unwind(|| oracle_pin::check_pin("iverilog", "/bin/true".as_ref()));
-        assert!(result.is_err(), "a binary without a banner passed");
+        assert_pin_diagnostic(result, "/bin/true -V prints no version banner");
     }
 }

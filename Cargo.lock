@@ -160,6 +160,7 @@ name = "iapyx-syntax"
 version = "0.0.0"
 dependencies = [
  "rustix",
+ "tempfile",
 ]
 
 [[package]]
