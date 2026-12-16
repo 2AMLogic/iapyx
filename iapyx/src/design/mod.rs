@@ -846,7 +846,13 @@ impl Design {
             ExprKind::Ref(object) => out.push_str(&self.object(*object).name),
             ExprKind::Unary { op, operand } => {
                 out.push_str(op.symbol());
-                self.write_expr(out, *operand, 13);
+                let mut text = String::new();
+                self.write_expr(&mut text, *operand, 13);
+                // `-` then `-2` must not read as the one token `--`.
+                if text.starts_with(|c| "+-&|^~!<>=*/%".contains(c)) {
+                    out.push(' ');
+                }
+                out.push_str(&text);
             }
             ExprKind::Binary { op, lhs, rhs } => {
                 let level = self.precedence(id);
@@ -977,7 +983,14 @@ impl Design {
                 out.push('\'');
                 out.push(bit.as_char());
             }
-            Const::Real(value) => out.push_str(&value.to_string()),
+            Const::Real(value) => {
+                // A real keeps its decimal point, or `1.0` reads as an integer.
+                let text = value.to_string();
+                out.push_str(&text);
+                if text.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                    out.push_str(".0");
+                }
+            }
             Const::Str(bytes) => {
                 out.push('"');
                 for &byte in bytes {

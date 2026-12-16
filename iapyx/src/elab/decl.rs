@@ -144,6 +144,9 @@ impl Elaborator<'_> {
                 let object = self.port_object(ctx, name, loc, direction, Some(&view), None);
                 self.declare(object);
             }
+            // An initializer in the header, `output reg q = 1`, runs like
+            // one in the body (IEEE 1364-2005 §12.3.3).
+            self.declaration_assignments(ctx, &node, view.net.is_none());
         }
     }
 

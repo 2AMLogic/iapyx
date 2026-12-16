@@ -475,7 +475,7 @@ fn integer_literals_take_the_size_the_base_and_the_digits_give() {
             (9, bits(9, 3), true),
             (4, bits(4, 15), true),
             (32, bits(32, 1 << 31), true),
-            (32, bits(32, 0), true),
+            (35, bits(35, 1 << 33), true),
             (3, bits(3, 1), false),
             (4, "xxxx".to_owned(), false),
             (32, bits(32, 1), false),
@@ -1879,4 +1879,82 @@ fn port_kind_uses_direction_and_explicit_kind() {
     );
     let port = found.design.object(object(&found, "r.a"));
     assert_eq!(port.port, Some(Direction::Ref));
+}
+
+#[test]
+fn an_ansi_output_initializer_lowers_to_a_variable_initialization() {
+    let found = plain("module m(output reg q = 1); endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (kind, body) = procedural(&found, "m", 0);
+    assert_eq!(kind, Construct::VariableInit);
+    assert_eq!(found.design.stmt_text(body), "q = 1;");
+}
+
+#[test]
+fn a_single_pull_strength_is_kept() {
+    let found = plain("module m(inout a, inout b); pullup (strong1) u(a); pullup v(b); endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let drives: Vec<_> = design
+        .processes_of(instance(&found, "m"))
+        .filter_map(|process| match &design.process(process).kind {
+            ProcessKind::Gate { drive, .. } => Some(drive.map(|d| (d.strength0, d.strength1))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        drives,
+        [
+            Some((
+                iapyx::design::Strength::HighZ,
+                iapyx::design::Strength::Strong
+            )),
+            None
+        ]
+    );
+}
+
+#[test]
+fn a_non_ansi_port_alias_is_reported_and_the_design_is_incomplete() {
+    let found = plain("module c(.MY(a)); input a; endmodule");
+    assert!(!found.design.is_complete());
+    assert!(found.render().contains("MY"), "{}", found.render());
+}
+
+#[test]
+fn expression_text_reparses_to_the_same_expression() {
+    let found = plain("module m; real r; initial begin r = 1.0 / 2; r = -(-2); end endmodule");
+    let (_, body) = procedural(&found, "m", 0);
+    let text = found.design.stmt_text(body);
+    assert!(text.contains("1.0 / 2"), "{text}");
+    assert!(!text.contains("--"), "{text}");
+    let again = plain(&format!("module m; real r; initial {text} endmodule"));
+    assert!(again.diagnostics.is_empty(), "{}", again.render());
+}
+
+#[test]
+fn a_comment_after_a_timescale_directive_is_not_part_of_it() {
+    let found = preprocessed(
+        &[(
+            "top.v",
+            "`timescale 1ns/1ps // timescale\nmodule top; endmodule\n",
+        )],
+        &["top.v"],
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+#[test]
+fn a_wide_plain_decimal_keeps_its_magnitude() {
+    let found = plain("module m; wire [63:0] y = 4294967296; endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let value = found
+        .design
+        .processes_of(instance(&found, "m"))
+        .find_map(|process| match &found.design.process(process).kind {
+            ProcessKind::Continuous { assigns, .. } => Some(integer(&found, assigns[0].rhs)),
+            _ => None,
+        })
+        .expect("a continuous assignment");
+    assert_eq!(value, (34, bits(34, 1 << 32), true));
 }

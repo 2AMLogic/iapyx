@@ -545,9 +545,15 @@ impl Elaborator<'_> {
                 _ => {}
             }
         }
-        let strength0 = strength0?;
-        let strength1 = strength1?;
-        Some(Drive::new(strength0, strength1))
+        // A `pullup` or `pulldown` names one level (IEEE 1364-2005 §7.8);
+        // the side it does not drive stays high impedance.
+        if strength0.is_none() && strength1.is_none() {
+            return None;
+        }
+        Some(Drive::new(
+            strength0.unwrap_or(Strength::HighZ),
+            strength1.unwrap_or(Strength::HighZ),
+        ))
     }
 }
 

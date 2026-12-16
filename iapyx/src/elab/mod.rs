@@ -257,7 +257,9 @@ impl Elaborator<'_> {
             if token.kind() != DIRECTIVE {
                 continue;
             }
-            let words: Vec<&str> = token.text().split_whitespace().collect();
+            // A comment after the operands is not part of the directive.
+            let text = strip_comments(token.text());
+            let words: Vec<&str> = text.split_whitespace().collect();
             let loc = self.token_loc(&token);
             match words.first().copied() {
                 Some("`resetall") => state = Directives::default(),
@@ -425,7 +427,7 @@ impl Elaborator<'_> {
     /// The ports a module's header lists, in order. A port of a list of
     /// port declarations has its direction there; a port of a list of
     /// names has the direction its declaration in the body gives it.
-    fn header_ports(&self, module: &ModuleDecl) -> Vec<Port> {
+    fn header_ports(&mut self, module: &ModuleDecl) -> Vec<Port> {
         let mut ports: Vec<Port> = Vec::new();
         let Some(list) = module.header().and_then(|header| header.ports()) else {
             return ports;
@@ -469,6 +471,27 @@ impl Elaborator<'_> {
                     ports.push(Port {
                         name,
                         direction,
+                        loc,
+                    });
+                }
+                PORT if node.children_with_tokens().any(|part| part.kind() == DOT) => {
+                    // `.external(internal)` names the port apart from the
+                    // object it binds; the binding is not kept, so the
+                    // design is incomplete (IEEE 1364-2005 §12.3.2).
+                    let loc = self.loc(&node);
+                    let name = node
+                        .descendant_tokens()
+                        .find(|token| matches!(token.kind(), IDENT | ESCAPED_IDENT))
+                        .map(|token| token.text().to_owned())
+                        .unwrap_or_default();
+                    self.unsupported(
+                        Section::Ports,
+                        loc,
+                        &format!("the port `.{name}( ... )` with a name apart from its object"),
+                    );
+                    ports.push(Port {
+                        name,
+                        direction: None,
                         loc,
                     });
                 }
@@ -1032,6 +1055,29 @@ pub(crate) fn element_of(kind: SyntaxKind) -> Option<Element> {
         KW_string => Element::String,
         _ => return None,
     })
+}
+
+/// The directive text without its `//` and `/* */` comments, each of which
+/// reads as a space (IEEE 1364-2005 §3.2).
+fn strip_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('/') {
+        let after = &rest[at + 1..];
+        if after.starts_with('/') {
+            out.push_str(&rest[..at]);
+            rest = after.find('\n').map_or("", |end| &after[end..]);
+        } else if let Some(body) = after.strip_prefix('*') {
+            out.push_str(&rest[..at]);
+            out.push(' ');
+            rest = body.find("*/").map_or("", |end| &body[end + 2..]);
+        } else {
+            out.push_str(&rest[..=at]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The scales a `` `timescale `` directive names: the unit, and the

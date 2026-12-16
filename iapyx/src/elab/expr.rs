@@ -524,9 +524,14 @@ impl Elaborator<'_> {
             .iter()
             .find(|token| token.kind() == INT_NUMBER)
             .map_or("0", |token| token.text());
-        let bits = self.decimal_bits(digits, 32, loc);
+        // An unsized decimal is at least 32 bits and keeps its magnitude;
+        // one past 32 bits gains a sign bit so it stays positive (IEEE
+        // 1364-2005 §2.5.1; the reference's default expression width).
+        let bits = self.decimal_bits(digits, MAX_LITERAL_BITS, loc);
+        let needed = bits.len() as u32;
+        let width = if needed <= 32 { 32 } else { needed + 1 };
         Const::Int {
-            value: Vec4::from_bits(&bits).resized(32, iapyx_value::Sign::Unsigned),
+            value: Vec4::from_bits(&bits).resized(width, iapyx_value::Sign::Unsigned),
             signed: true,
         }
     }
