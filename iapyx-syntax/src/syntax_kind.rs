@@ -799,7 +799,7 @@ pub enum SyntaxKind {
     DIST_ITEM,
     /// `randcase expression : statement ... endcase` (§A.6.15, §18.16).
     RANDCASE_STMT,
-    /// `randsequence [ ( name ) ] production ... endsequence` (§18.17).
+    /// `randsequence ( [ name ] ) production ... endsequence` (§18.17).
     RANDSEQUENCE_STMT,
     /// One `[ type ] name : item ;` of a `randsequence` (§18.17 `production`).
     PRODUCTION,

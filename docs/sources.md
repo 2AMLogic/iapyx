@@ -43,7 +43,8 @@ and the new row names the revision read and the specification it produced.
 | IEEE 1800 | The SystemVerilog language reference manual | n/a | open to all | 2026-12-14 | — | — |
 | IEEE 1497 | The delay and power calculation standard, which specifies Standard Delay Format (SDF) | n/a | open to all | 2026-12-14 | — | — |
 | Papers, textbooks and tool manuals | Published methods and vendor documentation | n/a | open to all | 2026-12-14 | — | — |
-| [slang](https://github.com/MikePopoloski/slang) | A SystemVerilog compiler and language services | MIT | open to all | 2026-12-15 | — | — |
+| [slang](https://github.com/MikePopoloski/slang) | A SystemVerilog compiler and language services | MIT | open to all | 2026-12-16 | — | — |
+| [Verible](https://github.com/chipsalliance/verible) | Verilog and SystemVerilog developer tools; its grammar transcribes Annex A | Apache-2.0 | open to all | 2026-12-16 | — | — |
 | [cocotb](https://github.com/cocotb/cocotb) | A Python library for verifying RTL designs through a simulator's VPI | BSD-3-Clause | open to all | 2026-12-15 | — | — |
 | [Yosys](https://github.com/YosysHQ/yosys) | An open synthesis suite for Verilog | ISC | open to all | 2026-12-15 | — | — |
 | [sv-tests](https://github.com/chipsalliance/sv-tests) | A test suite that checks compliance with the SystemVerilog standard | ISC | open to all | 2026-12-15 | — | — |
@@ -60,9 +61,12 @@ The rows dated 2026-12-14 carry the day their facts were first written
 down in `CONTRIBUTING.md`: the four with no licence to read, and Verilator,
 whose dual licence comes from its own notice. The rows dated 2026-12-15 were
 checked that day against GitHub's licence detection for the repository
-linked. The two rows with a revision record the day their source's licence
-notice was read for the scheduling specification; Icarus Verilog's notice
-offers version 2 of the GNU General Public License or, at the option, any
+linked. The rows dated 2026-12-16 carry the day their licence file was read,
+for the reading of the grammar of `randsequence` in both that
+[`syntax.md`](syntax.md) records. The two rows with a revision record the
+day their source's licence notice was read for the scheduling
+specification; Icarus Verilog's notice offers version 2 of the GNU General
+Public License or, at the option, any
 later version, so its row carries the identifier with that option. The
 oracle binaries are the ones [`tools/oracle/pins.toml`](../tools/oracle/pins.toml)
 pins, which on 2026-12-15 reported `Icarus Verilog version 13.0 (stable)

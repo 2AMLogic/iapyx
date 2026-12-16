@@ -140,6 +140,14 @@ enum AssertionContext {
     Sequence,
 }
 
+/// The declaration inherited by the next Verilog-2005 header port (§12.3.3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerilogPorts {
+    NonAnsi,
+    Net,
+    OutputVariable,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GenerateContext {
     Module,
@@ -906,8 +914,8 @@ impl<'s> Parser<'s> {
 
     /// A type named by an identifier in a parameter declaration
     /// (`localparam logic [7:0] x = 1`), which Icarus Verilog reads in its
-    /// Verilog-2005 mode.
-    fn opt_type_name(&mut self) {
+    /// Verilog-2005 mode. Returns whether it consumed a type name.
+    fn opt_type_name(&mut self) -> bool {
         if self.at_any(&[IDENT, ESCAPED_IDENT])
             && matches!(self.nth(1), LBRACKET | KW_signed | IDENT | ESCAPED_IDENT)
         {
@@ -916,7 +924,9 @@ impl<'s> Parser<'s> {
             self.bump();
             self.complete(part);
             self.complete(path);
+            return true;
         }
+        false
     }
 
     /// The optional `signed` or `unsigned` of a declaration.
@@ -968,14 +978,15 @@ impl<'s> Parser<'s> {
     fn port_list(&mut self) {
         let mark = self.start(PORT_LIST);
         self.expect(LPAREN);
-        let mut ansi = false;
+        let mut sv_ansi = false;
+        let mut verilog_ports = VerilogPorts::NonAnsi;
         while !self.at_any(&[RPAREN, EOF]) {
             let before = self.raw();
             self.reset_suppress();
             if self.is_sv() {
-                self.sv_port_or_decl(&mut ansi);
+                self.sv_port_or_decl(&mut sv_ansi);
             } else {
-                self.port_or_decl();
+                self.port_or_decl(&mut verilog_ports);
             }
             if !self.eat(COMMA) || self.raw() == before {
                 break;
@@ -985,25 +996,30 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    fn port_or_decl(&mut self) {
+    /// One Verilog-2005 header port (§A.1.3). An ANSI continuation has its
+    /// own declarator and inherits the preceding direction and port kind.
+    fn port_or_decl(&mut self, ports: &mut VerilogPorts) {
         self.attributes();
-        if self.at_any(&[KW_input, KW_output, KW_inout]) {
+        let has_direction = self.at_any(&[KW_input, KW_output, KW_inout]);
+        if has_direction
+            || (*ports != VerilogPorts::NonAnsi && self.at_any(&[IDENT, ESCAPED_IDENT]))
+        {
             let mark = self.start(PORT_DECL);
-            self.bump();
-            if self.at(KW_reg) || self.kind().is_net_type() {
-                let net = self.start(NET_TYPE);
-                self.bump();
-                self.complete(net);
+            if has_direction {
+                *ports = self.verilog_port_header();
             }
-            self.opt_type_name();
-            self.opt_signing();
-            self.opt_dimension();
             let item = self.start(DECL_ITEM);
             self.name();
             if self.at(LBRACKET) {
                 self.select();
             }
-            if self.eat(EQ) {
+            if self.at(EQ) {
+                if *ports != VerilogPorts::OutputVariable {
+                    self.error(
+                        "only an output variable may have a port initializer in Verilog-2005",
+                    );
+                }
+                self.bump();
                 self.expr();
             }
             self.complete(item);
@@ -1024,6 +1040,31 @@ impl<'s> Parser<'s> {
         } else {
             self.error(format!("expected a port, found {}", self.found()));
             self.recover_until_comma_or_close();
+        }
+    }
+
+    /// The direction and type before a Verilog-2005 ANSI declarator
+    /// (§A.2.1.2). Only a variable output takes an initializer.
+    fn verilog_port_header(&mut self) -> VerilogPorts {
+        let output = self.at(KW_output);
+        self.bump();
+        if output && self.at_any(&[KW_integer, KW_time]) {
+            self.bump();
+            return VerilogPorts::OutputVariable;
+        }
+        let kind = self.kind();
+        if kind == KW_reg || kind.is_net_type() {
+            let net = self.start(NET_TYPE);
+            self.bump();
+            self.complete(net);
+        }
+        let named_type = self.opt_type_name();
+        self.opt_signing();
+        self.opt_dimension();
+        if output && (kind == KW_reg || (named_type && !kind.is_net_type())) {
+            VerilogPorts::OutputVariable
+        } else {
+            VerilogPorts::Net
         }
     }
 

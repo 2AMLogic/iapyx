@@ -222,6 +222,21 @@ the file still parses.
 - Every directive is trivia but one that changes the language:
   `` `begin_keywords `` and `` `end_keywords `` are read by the lexer for
   the keyword set they open and close, and stay in the tree as trivia.
+- A module header's ANSI list declares several ports with one direction
+  in Verilog-2005 as well (§12.3.3, A.1.3 `list_of_port_declarations`):
+  `module m(input a, b, output y);` gives `a`, `b` and `y` each a
+  `PORT_DECL` with a `DECL_ITEM`, the shape IEEE 1800 gives them. The
+  names after the first carry no direction of their own:
+  `PortDecl::direction` reports the keyword written, and the declaration
+  before supplies the rest. Only an output variable may have an initializer,
+  including on a later name in `output reg a, b = 1`. A non-ANSI header
+  such as `module m(a, b, y);` keeps its `PORT` nodes. Icarus Verilog 13.0
+  (`-g2005`) and Verilator 5.054 (`--lint-only --language 1364-2005`)
+  accept the inherited `output reg` initializer and refuse an `inout`
+  initializer. Verilator also accepts initializers on inputs and output
+  nets in this mode. Icarus rejects them. The parser retains the named-type
+  extension accepted by Icarus, including `output logic a, b = 1`.
+  Verilator requires a declared type for `logic` in Verilog-2005 mode.
 
 ## Forms of IEEE 1800 that look like gaps
 
@@ -256,6 +271,27 @@ the file still parses.
   interface ports (§A.1.3). In `input logic a, b [2], c = 1`, the
   three ports share a direction and type. Each port keeps its own
   dimensions and default in its declaration.
+- `var` may stand without a data type (§A.2.1.1 `var_data_type`): `var v;`
+  declares `v` with the implicit type, a `VAR_DECL` whose `data_type` and
+  `range` are none, and `var T w;` keeps `T` as the type of `w`. Without
+  `var` a declaration names its type, and the header of a `for` names one
+  after `var` (§12.7.1): `const c = 1;` and `for (var i = 0; ...)` are
+  reported. Both references read it so: Icarus Verilog 13.0 (`-g2012`) and
+  Verilator 5.054 (`--lint-only --timing -Wno-fatal`) accept `var v;` and
+  `var w = 1;`, and refuse the other two.
+- `randsequence` writes its parentheses even where it names no production:
+  `randsequence ( [ production_identifier ] ) production { production } endsequence`
+  (§18.17). Three transcriptions of Annex A were read for this, the grammar
+  of Verible at `33ddf69` and the parser of slang at `f4450d0`
+  ([`sources.md`](sources.md)), and Verilator 5.054, which refuses
+  `randsequence main : ...` ("expecting '('") and accepts the empty selector
+  in `randsequence() main : {}; endsequence`.
+  This parser reports the missing parentheses once, at the name of the
+  first production, and still reads the productions. An empty body is
+  reported at `endsequence`. Statements in a production stand in braces.
+  The parser reports a bare `begin ... end` block once and resumes at the
+  next production. Verilator also refuses the bare block.
+  Icarus Verilog 13.0 reads no `randsequence` at all.
 - A modport port may name a clocking block: `modport m (clocking cb)`
   (§A.2.9 `modport_clocking_declaration ::= clocking clocking_identifier`).
   The `MODPORT_PORT` keeps the keyword and the name of the block, and
