@@ -20,8 +20,8 @@ impl Dim {
     }
 
     /// How many indices the dimension has; never zero.
-    pub fn size(&self) -> u64 {
-        (self.left - self.right).unsigned_abs() + 1
+    pub fn size(&self) -> u128 {
+        u128::from(self.left.abs_diff(self.right)) + 1
     }
 
     /// The bounds from the smaller to the larger.
@@ -189,17 +189,17 @@ impl Type {
     /// times every packed dimension.
     pub fn width(&self) -> Option<u64> {
         let bits = self.element.bits()? as u64;
-        self.packed
-            .iter()
-            .try_fold(bits, |width, dim| width.checked_mul(dim.size()))
+        self.packed.iter().try_fold(bits, |width, dim| {
+            width.checked_mul(u64::try_from(dim.size()).ok()?)
+        })
     }
 
     /// How many elements the unpacked dimensions hold, `None` when an
     /// array is not of a fixed size.
     pub fn elements(&self) -> Option<u64> {
-        self.unpacked
-            .iter()
-            .try_fold(1u64, |count, dim| count.checked_mul(dim.size()))
+        self.unpacked.iter().try_fold(1u64, |count, dim| {
+            count.checked_mul(u64::try_from(dim.size()).ok()?)
+        })
     }
 
     /// The type as a diagnostic prints it.
@@ -233,6 +233,7 @@ pub enum Direction {
     Input,
     Output,
     Inout,
+    Ref,
 }
 
 impl Direction {
@@ -241,6 +242,7 @@ impl Direction {
             Direction::Input => "input",
             Direction::Output => "output",
             Direction::Inout => "inout",
+            Direction::Ref => "ref",
         }
     }
 

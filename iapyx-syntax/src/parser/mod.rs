@@ -1849,41 +1849,37 @@ impl<'s> Parser<'s> {
     fn port_connections(&mut self, actual: fn(&mut Self)) {
         let mark = self.start(PORT_CONNECTIONS);
         self.expect(LPAREN);
-        while !self.at_any(&[RPAREN, EOF]) {
-            let connection = self.start(PORT_CONNECTION);
-            if self.at(COMMA) {
-                self.complete(connection);
-                self.bump();
-                continue;
-            }
-            if self.at(DOT) && self.nth(1) == STAR {
-                // `.*` connects every port of the instance by name (IEEE
-                // 1800), which Icarus Verilog reads in its Verilog-2005 mode.
-                self.bump();
-                self.bump();
-            } else {
-                self.attributes();
-                if self.at(DOT) {
+        if !self.at_any(&[RPAREN, EOF]) {
+            loop {
+                // Keep an empty slot even when the comma is followed by the closing parenthesis.
+                let connection = self.start(PORT_CONNECTION);
+                if self.at(DOT) && self.nth(1) == STAR {
                     self.bump();
-                    self.name();
-                    if self.at_paren_expr() {
-                        let args = self.start(ARG_LIST);
+                    self.bump();
+                } else if !self.at_any(&[COMMA, RPAREN]) {
+                    self.attributes();
+                    if self.at(DOT) {
                         self.bump();
-                        if !self.at(RPAREN) {
-                            let arg = self.start(ARG);
-                            actual(self);
-                            self.complete(arg);
+                        self.name();
+                        if self.at_paren_expr() {
+                            let args = self.start(ARG_LIST);
+                            self.bump();
+                            if !self.at(RPAREN) {
+                                let arg = self.start(ARG);
+                                actual(self);
+                                self.complete(arg);
+                            }
+                            self.expect(RPAREN);
+                            self.complete(args);
                         }
-                        self.expect(RPAREN);
-                        self.complete(args);
+                    } else {
+                        actual(self);
                     }
-                } else {
-                    actual(self);
                 }
-            }
-            self.complete(connection);
-            if !self.eat(COMMA) {
-                break;
+                self.complete(connection);
+                if !self.eat(COMMA) || self.at(EOF) {
+                    break;
+                }
             }
         }
         self.expect(RPAREN);

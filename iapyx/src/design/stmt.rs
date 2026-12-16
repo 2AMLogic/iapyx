@@ -49,8 +49,18 @@ pub struct Sensitivity {
 /// and `@(*)`, every expression the statement it controls reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EventControl {
+    /// The number of occurrences to wait for in `repeat (count) @event`.
+    pub repeat: Option<ExprId>,
     pub items: Box<[Sensitivity]>,
     pub implicit: bool,
+}
+
+impl EventControl {
+    fn exprs(&self) -> impl Iterator<Item = ExprId> + '_ {
+        self.repeat
+            .into_iter()
+            .chain(self.items.iter().map(|item| item.expr))
+    }
 }
 
 /// A delay: one value, or the rise, fall and turn-off values (Annex A
@@ -249,7 +259,7 @@ impl Stmt {
             StmtKind::While { cond, .. } => vec![*cond],
             StmtKind::Repeat { count, .. } => vec![*count],
             StmtKind::Delay { delay, .. } => delay.values.to_vec(),
-            StmtKind::Event { control, .. } => control.items.iter().map(|item| item.expr).collect(),
+            StmtKind::Event { control, .. } => control.exprs().collect(),
             StmtKind::Wait { cond, .. } => vec![*cond],
             StmtKind::Trigger { event } => vec![*event],
             StmtKind::ProceduralAssign { lhs, rhs, .. } => {
@@ -264,9 +274,7 @@ impl Stmt {
                 if let Some(control) = control {
                     match control {
                         TimingControl::Delay(delay) => exprs.extend_from_slice(&delay.values),
-                        TimingControl::Event(event) => {
-                            exprs.extend(event.items.iter().map(|item| item.expr))
-                        }
+                        TimingControl::Event(event) => exprs.extend(event.exprs()),
                     }
                 }
                 exprs

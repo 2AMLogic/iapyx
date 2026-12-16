@@ -529,11 +529,18 @@ impl Elaborator<'_> {
     /// An event control: what it is sensitive to, or `@*`, which is
     /// sensitive to everything the statement reads (IEEE 1364-2005 §9.7).
     pub(crate) fn event_control(&mut self, ctx: Ctx, node: &SyntaxNode) -> EventControl {
-        let implicit = node
-            .descendant_tokens()
-            .any(|token| token.kind() == STAR && !token.is_trivia());
+        // The parser wraps the count and the actual @ control in an outer
+        // EVENT_CONTROL for an intra-assignment repeat (IEEE 1364-2005 §9.7).
+        if let Some(inner) = node.child_node(EVENT_CONTROL) {
+            let count = self.condition(ctx, node);
+            let mut control = self.event_control(ctx, &inner);
+            control.repeat = Some(count);
+            return control;
+        }
+        let implicit = ast::EventControl::from_syntax(node.clone()).is_implicit();
         if implicit {
             return EventControl {
+                repeat: None,
                 items: Box::from([]),
                 implicit: true,
             };
@@ -551,6 +558,7 @@ impl Elaborator<'_> {
                     "an `iff` qualifier or an `edge` keyword",
                 );
                 return EventControl {
+                    repeat: None,
                     items: items.into_boxed_slice(),
                     implicit: false,
                 };
@@ -570,6 +578,7 @@ impl Elaborator<'_> {
             }
         }
         EventControl {
+            repeat: None,
             items: items.into_boxed_slice(),
             implicit: false,
         }

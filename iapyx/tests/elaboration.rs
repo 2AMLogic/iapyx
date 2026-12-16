@@ -1633,3 +1633,250 @@ endmodule
         assert_eq!(shape("m.e"), (last, Some(1), Some(Direction::Output)));
     }
 }
+
+#[test]
+fn empty_connections_and_multiplication_keep_their_port_slots() {
+    let found = systemverilog(concat!(
+        "module child(input a, b, c); endmodule\n",
+        "module top; wire x, y, z, a, b, c;\n",
+        "  child ordered(x, , z); child named(.a(x*y), .b(), .*); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let connections = |path| &found.design.instance(instance(&found, path)).connections;
+    let ordered = connections("top.ordered");
+    assert_eq!(ordered.len(), 3);
+    assert_eq!(refers(&found, ordered[0].expr.unwrap()), "x");
+    assert_eq!(ordered[1].expr, None);
+    assert_eq!(refers(&found, ordered[2].expr.unwrap()), "z");
+    let named = connections("top.named");
+    let Binary {
+        op: BinaryOp::Mul,
+        lhs,
+        rhs,
+    } = expr(&found, named[0].expr.unwrap()).kind
+    else {
+        panic!("the named input must receive the product");
+    };
+    assert_eq!(
+        (refers(&found, lhs), refers(&found, rhs)),
+        ("x".into(), "y".into())
+    );
+    assert_eq!(named[1].expr, None);
+    assert_eq!(refers(&found, named[2].expr.unwrap()), "c");
+    let excess = plain("module s(input a); endmodule module m; s u(,); endmodule");
+    assert!(has(&problems(&excess, Severity::Error), "more connections"));
+}
+
+#[test]
+fn literal_values_and_sizing_survive_a_diagnostic_round_trip() {
+    let literals = [
+        "'1",
+        "1'b1",
+        "'0",
+        "'x",
+        "'z",
+        "8'O10",
+        "8'B10",
+        "129'd340282366920938463463374607431768211456",
+        "8'shff",
+        "64'sh8000000000000000",
+        "32'hffffffff",
+        "64'hffffffffffffffff",
+    ];
+    let read = |tokens: &[&str]| {
+        systemverilog(&format!(
+            "module m; wire [128:0] y; {} endmodule",
+            tokens
+                .iter()
+                .map(|text| format!("assign y = {text}; "))
+                .collect::<String>()
+        ))
+    };
+    let found = read(&literals);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let values: Vec<_> = assigns(&found, "m")
+        .into_iter()
+        .map(|(_, rhs)| rhs)
+        .collect();
+    assert_eq!(
+        expr(&found, values[0]).kind,
+        Const(Const::Fill(iapyx_value::Bit::One))
+    );
+    assert_eq!(integer(&found, values[1]), (1, "1".to_owned(), false));
+    assert_eq!(integer(&found, values[5]), (8, bits(8, 8), false));
+    assert_eq!(integer(&found, values[6]), (8, bits(8, 2), false));
+    assert_eq!(
+        integer(&found, values[7]),
+        (129, format!("1{}", "0".repeat(128)), false)
+    );
+    let texts: Vec<_> = values
+        .iter()
+        .map(|id| found.design.expr_text(*id))
+        .collect();
+    assert_eq!(
+        [&texts[0], &texts[2], &texts[3], &texts[4]],
+        ["'1", "'0", "'x", "'z"]
+    );
+    let again = read(&texts.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(again.diagnostics.is_empty(), "{}", again.render());
+    for (before, (_, after)) in values.into_iter().zip(assigns(&again, "m")) {
+        assert_eq!(expr(&found, before).kind, expr(&again, after).kind);
+    }
+}
+
+#[test]
+fn literal_bounds_keep_their_value_and_dimension_order() {
+    use iapyx::design::Dim;
+    let found = systemverilog(concat!(
+        "module m; logic [4'd7:0] bus; int arr[4]; ",
+        "logic [4'shf:-4'd2] neg; logic ['1:0] fill; ",
+        "logic [64'sh7fff_ffff_ffff_ffff:64'sh8000_0000_0000_0000] full; endmodule",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let ty = |path| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+    };
+    assert_eq!(ty("m.bus").width(), Some(8));
+    assert_eq!(ty("m.bus").packed, [Dim::new(7, 0)]);
+    assert_eq!(ty("m.arr").unpacked, [Dim::new(0, 3)]);
+    assert_eq!(ty("m.neg").packed, [Dim::new(-1, 14)]);
+    assert_eq!(ty("m.fill").packed, [Dim::new(1, 0)]);
+    assert_eq!(ty("m.full").packed[0].size(), 1u128 << 64);
+    assert_eq!(ty("m.full").width(), None);
+}
+
+#[test]
+fn event_operands_repeat_counts_and_nested_selects_remain_distinct() {
+    let found = plain(concat!(
+        "module m; reg a, b, clk, x, y; reg [7:0] bus, idx;\n",
+        "always @(a * b) y <= repeat (3) @(posedge clk) x;\n",
+        "wire w = bus[idx[0+:2]:0]; endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (_, body) = procedural(&found, "m", 0);
+    let StmtKind::Event {
+        control,
+        body: Some(assign),
+    } = &stmt(&found, body).kind
+    else {
+        panic!("event control")
+    };
+    assert!(!control.implicit);
+    assert_eq!(control.items.len(), 1);
+    assert_eq!(found.design.expr_text(control.items[0].expr), "a * b");
+    let StmtKind::Assign {
+        control: Some(iapyx::design::TimingControl::Event(event)),
+        ..
+    } = &stmt(&found, *assign).kind
+    else {
+        panic!("intra-assignment event")
+    };
+    let count = event.repeat.unwrap();
+    assert_eq!(integer(&found, count), (32, bits(32, 3), true));
+    assert_eq!(event.items.len(), 1);
+    assert_eq!(event.items[0].edge, Some(Edge::Posedge));
+    assert_eq!(refers(&found, event.items[0].expr), "clk");
+    assert!(stmt(&found, *assign).exprs().contains(&count));
+    assert_eq!(
+        found.design.stmt_text(*assign),
+        "y <= repeat (3) @(posedge clk) x;"
+    );
+    let rhs = assigns(&found, "m")[0].1;
+    let ExprKind::Select {
+        select: Select::Part { left, .. },
+        ..
+    } = expr(&found, rhs).kind
+    else {
+        panic!("outer part select")
+    };
+    assert!(matches!(
+        expr(&found, left).kind,
+        ExprKind::Select {
+            select: Select::Up { .. },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn declaration_initialization_is_distinct_from_an_initial_block() {
+    let found = systemverilog("module m; int n = 7; initial n = 7; endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let (init_kind, init) = procedural(&found, "m", 0);
+    let (user_kind, user) = procedural(&found, "m", 1);
+    assert_eq!(init_kind, Construct::VariableInit);
+    assert_eq!(user_kind, Construct::Initial);
+    assert_eq!(found.design.stmt_text(init), "n = 7;");
+    assert_eq!(found.design.stmt_text(user), "n = 7;");
+}
+
+#[test]
+fn combined_time_declarations_and_resetall_restore_the_right_defaults() {
+    let found = systemverilog(concat!(
+        "timeunit 1ns/1ps;\n",
+        "module unit_scope; endmodule\n",
+        "`timescale 1ms/1us\n",
+        "`default_nettype none\n",
+        "module local_scope; timeunit 10ns/1ps; endmodule\n",
+        "`resetall\n",
+        "module restored; assign w = 1; endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let scale = |path| {
+        found
+            .design
+            .instance(instance(&found, path))
+            .time_scale
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(scale("unit_scope"), "1ns/1ps");
+    assert_eq!(scale("local_scope"), "10ns/1ps");
+    assert_eq!(scale("restored"), "1ns/1ps");
+    assert_eq!(
+        found.design.object(object(&found, "restored.w")).kind,
+        ObjKind::Net(NetType::Wire)
+    );
+}
+
+#[test]
+fn port_kind_uses_direction_and_explicit_kind() {
+    let found = systemverilog(concat!(
+        "`default_nettype tri\n",
+        "module m(input logic a, inout logic b, output logic c, input var logic d, ",
+        "output [3:0] e, output wire logic f, bit g, h); endmodule",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, kind, dir) in [
+        ("m.a", ObjKind::Net(NetType::Tri), Direction::Input),
+        ("m.b", ObjKind::Net(NetType::Tri), Direction::Inout),
+        ("m.c", ObjKind::Var, Direction::Output),
+        ("m.d", ObjKind::Var, Direction::Input),
+        ("m.e", ObjKind::Net(NetType::Tri), Direction::Output),
+        ("m.f", ObjKind::Net(NetType::Wire), Direction::Output),
+        ("m.g", ObjKind::Var, Direction::Output),
+        ("m.h", ObjKind::Var, Direction::Output),
+    ] {
+        let port = found.design.object(object(&found, name));
+        assert_eq!((&port.kind, port.port), (&kind, Some(dir)), "{name}");
+    }
+    let found = systemverilog("module r(input logic first, ref logic a); endmodule");
+    assert!(!found.design.is_complete());
+    let diagnostic = found
+        .diagnostics
+        .iter()
+        .find(|d| d.section == Some(Section::Ports))
+        .unwrap();
+    assert_eq!(
+        found
+            .design
+            .position(diagnostic.loc.unwrap())
+            .unwrap()
+            .to_string(),
+        "top.sv:1:29"
+    );
+    let port = found.design.object(object(&found, "r.a"));
+    assert_eq!(port.port, Some(Direction::Ref));
+}

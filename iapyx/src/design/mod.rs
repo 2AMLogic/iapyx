@@ -376,6 +376,8 @@ pub struct Object {
 /// Which construct a procedural process comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Construct {
+    /// A static variable's declaration assignment, applied before processes start.
+    VariableInit,
     Initial,
     Always,
     AlwaysComb,
@@ -395,7 +397,7 @@ pub struct Assign {
 /// What a process runs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProcessKind {
-    /// An `initial`, an `always` or a `final` construct with its
+    /// A variable initializer, an `initial`, an `always` or a `final` construct with its
     /// statement.
     Procedural { construct: Construct, body: StmtId },
     /// A continuous assignment, or a net declaration assignment.
@@ -948,13 +950,9 @@ impl Design {
                 let width = value.width();
                 match value.to_u64() {
                     Some(bits) => {
-                        let sign = 1u64 << (width - 1);
-                        let number = if *signed && bits & sign != 0 {
-                            bits as i64 - 2 * sign as i64
-                        } else {
-                            bits as i64
-                        };
-                        if width != 32 {
+                        // A sized decimal carries the unsigned magnitude of its
+                        // bit pattern; signedness is encoded by 's in the base.
+                        if width != 32 || !signed || bits > i32::MAX as u64 {
                             out.push_str(&width.to_string());
                             out.push('\'');
                             if *signed {
@@ -962,7 +960,7 @@ impl Design {
                             }
                             out.push('d');
                         }
-                        out.push_str(&number.to_string());
+                        out.push_str(&bits.to_string());
                     }
                     None => {
                         out.push_str(&width.to_string());
@@ -974,6 +972,10 @@ impl Design {
                         out.push_str(&value.to_string());
                     }
                 }
+            }
+            Const::Fill(bit) => {
+                out.push('\'');
+                out.push(bit.as_char());
             }
             Const::Real(value) => out.push_str(&value.to_string()),
             Const::Str(bytes) => {
@@ -1198,6 +1200,11 @@ impl Design {
     }
 
     fn write_event(&self, out: &mut String, control: &EventControl) {
+        if let Some(count) = control.repeat {
+            out.push_str("repeat (");
+            self.write_expr(out, count, 0);
+            out.push_str(") ");
+        }
         out.push('@');
         if control.implicit {
             out.push('*');

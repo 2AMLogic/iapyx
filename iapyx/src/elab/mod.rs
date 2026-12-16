@@ -260,6 +260,7 @@ impl Elaborator<'_> {
             let words: Vec<&str> = token.text().split_whitespace().collect();
             let loc = self.token_loc(&token);
             match words.first().copied() {
+                Some("`resetall") => state = Directives::default(),
                 Some("`default_nettype") => match words.get(1).copied() {
                     Some("none") => state.default_nettype = None,
                     Some(name) => match net_type(name) {
@@ -435,16 +436,14 @@ impl Elaborator<'_> {
         // gives the second a node of its own, which takes the direction of
         // the declaration before it.
         let ansi = nodes.iter().any(|node| node.kind() == PORT_DECL);
-        let mut direction: Option<Direction> = None;
+        let mut direction = Some(Direction::Inout);
         for node in nodes {
             match node.kind() {
                 PORT_DECL => {
                     let decl = ast::PortDecl::from_syntax(node.clone());
                     // An interface port has no direction; elaboration
                     // reports it (IEEE 1800 clause 25).
-                    let interface = decl.direction().is_none()
-                        && node.children().any(|child| child.kind() != DECL_ITEM);
-                    if interface {
+                    if interface_port(&decl) {
                         continue;
                     }
                     direction = decl.direction().and_then(direction_of).or(direction);
@@ -536,33 +535,49 @@ impl Elaborator<'_> {
     fn unit_item(&mut self, item: Item) {
         let loc = self.loc(item.syntax());
         match item {
-            Item::Timeunit(decl) => self.unit_timeunit(&decl),
+            Item::Timeunit(decl) => {
+                self.unit_time_scale = self.apply_time_decl(self.unit_time_scale, &decl)
+            }
             Item::Error(_) => {}
             _ => self.unread_item(item, loc),
         }
     }
 
-    fn unit_timeunit(&mut self, decl: &TimeunitDecl) {
-        let Some(found) = scale_of(decl) else {
-            let loc = self.loc(decl.syntax());
-            self.error(
-                Code::TimeScale,
-                loc,
-                format!(
-                    "`{}` does not read as a time unit",
-                    decl.syntax().text().trim()
-                ),
-            );
-            return;
+    fn apply_time_decl(
+        &mut self,
+        fallback: Option<TimeScale>,
+        decl: &TimeunitDecl,
+    ) -> Option<TimeScale> {
+        let mut read = |text: &str| {
+            let scale = Scale::parse(text);
+            if scale.is_none() {
+                self.error(
+                    Code::TimeScale,
+                    self.word_loc(decl.syntax()),
+                    format!("`{text}` does not read as a time unit"),
+                );
+            }
+            scale
         };
-        let scale = self.unit_time_scale.get_or_insert(TimeScale {
-            unit: found,
-            precision: found,
+        let Some(first) = read(decl.unit().unwrap_or_default()) else {
+            return fallback;
+        };
+        let mut scale = fallback.unwrap_or(TimeScale {
+            unit: first,
+            precision: first,
         });
-        match decl.keyword() {
-            Some("timeunit") => scale.unit = found,
-            _ => scale.precision = found,
+        if decl.keyword() == Some("timeunit") {
+            scale.unit = first;
+            if let Some(text) = decl.precision() {
+                let Some(precision) = read(text) else {
+                    return fallback;
+                };
+                scale.precision = precision;
+            }
+        } else {
+            scale.precision = first;
         }
+        Some(scale)
     }
 
     // ---- the instance tree ----------------------------------------------
@@ -706,8 +721,8 @@ impl Elaborator<'_> {
             loc,
         });
         self.builder.set_scope(instance, scope);
-        self.builder
-            .set_time_scale(instance, self.time_scale_of(&module));
+        let scale = self.time_scale_of(&module);
+        self.builder.set_time_scale(instance, scale);
         let ctx = Ctx { instance, scope };
         self.declare_header(ctx, &module);
         for item in module.items() {
@@ -728,31 +743,14 @@ impl Elaborator<'_> {
     /// and the compilation unit give, with the module's own `timeunit`
     /// and `timeprecision` over them (IEEE 1364-2005 clause 19; IEEE 1800
     /// §3.14.2).
-    fn time_scale_of(&self, module: &ModuleDecl) -> Option<TimeScale> {
+    fn time_scale_of(&mut self, module: &ModuleDecl) -> Option<TimeScale> {
         let start = module.syntax().text_range().start.as_u32();
         let mut scale = self
             .directives_at(start)
             .time_scale
             .or(self.unit_time_scale);
         for decl in module.timeunits() {
-            let found = scale_of(&decl);
-            let unit = decl.keyword() == Some("timeunit");
-            scale = Some(match (scale, found) {
-                (Some(fallback), Some(found)) if unit => TimeScale {
-                    unit: found,
-                    precision: fallback.precision,
-                },
-                (Some(fallback), Some(found)) => TimeScale {
-                    unit: fallback.unit,
-                    precision: found,
-                },
-                (Some(fallback), None) => fallback,
-                (None, Some(found)) => TimeScale {
-                    unit: found,
-                    precision: found,
-                },
-                (None, None) => continue,
-            });
+            scale = self.apply_time_decl(scale, &decl);
         }
         scale.map(|scale| {
             if scale.precision.femtoseconds() > scale.unit.femtoseconds() {
@@ -975,12 +973,24 @@ const GATES: [GateKind; 26] = [
     GateKind::Pulldown,
 ];
 
+/// Interface ports name an interface or modport before the declaration item.
+fn interface_port(decl: &ast::PortDecl) -> bool {
+    let node = decl.syntax();
+    decl.direction().is_none()
+        && (node.first_token_text() == Some("interface")
+            || node.child_node(NAME).is_some()
+            || node
+                .child_node(DATA_TYPE)
+                .is_some_and(|ty| ty.child_node(PATH_EXPR).is_some()))
+}
+
 /// A direction keyword.
 pub(crate) fn direction_of(word: &str) -> Option<Direction> {
     match word {
         "input" => Some(Direction::Input),
         "output" => Some(Direction::Output),
         "inout" => Some(Direction::Inout),
+        "ref" => Some(Direction::Ref),
         _ => None,
     }
 }
@@ -1022,11 +1032,6 @@ pub(crate) fn element_of(kind: SyntaxKind) -> Option<Element> {
         KW_string => Element::String,
         _ => return None,
     })
-}
-
-/// The scale a `timeunit` or `timeprecision` declaration names.
-pub(crate) fn scale_of(decl: &TimeunitDecl) -> Option<Scale> {
-    decl.unit().and_then(Scale::parse)
 }
 
 /// The scales a `` `timescale `` directive names: the unit, and the

@@ -254,8 +254,8 @@ impl Elaborator<'_> {
             [index] => Some(Select::Bit(*index)),
             [first, second] => {
                 let token = node
-                    .descendant_tokens()
-                    .find(|token| matches!(token.kind(), PLUS_COLON | DASH_COLON))
+                    .children_with_tokens()
+                    .find(|element| matches!(element.kind(), PLUS_COLON | DASH_COLON))
                     .map(|token| token.kind());
                 Some(match token {
                     Some(PLUS_COLON) => Select::Up {
@@ -425,7 +425,7 @@ impl Elaborator<'_> {
 
     /// The value of a number literal (IEEE 1364-2005 §2.5). A literal
     /// that cannot be read as written is reported and reads as zero.
-    fn number(&mut self, node: &SyntaxNode) -> Const {
+    pub(super) fn number(&mut self, node: &SyntaxNode) -> Const {
         let loc = self.loc(node);
         let tokens: Vec<SyntaxToken> = node
             .descendant_tokens()
@@ -480,10 +480,7 @@ impl Elaborator<'_> {
                 "z" => Bit::Z,
                 _ => Bit::Zero,
             };
-            return Const::Int {
-                value: Vec4::from_bits(&[bit]),
-                signed: false,
-            };
+            return Const::Fill(bit);
         }
         let Some(base) = base else {
             return self.decimal(&tokens, loc);
@@ -494,10 +491,11 @@ impl Elaborator<'_> {
             .chars()
             .rev()
             .find(char::is_ascii_alphabetic)
-            .unwrap_or('d');
+            .unwrap_or('d')
+            .to_ascii_lowercase();
         let size = node.child_node(NUMBER_SIZE).and_then(|size| {
             size.first_token_text()
-                .and_then(|size| size.replace('_', "").parse::<u32>().ok())
+                .map(|size| size.replace('_', "").parse::<u32>().unwrap_or(u32::MAX))
         });
         let digits = node
             .child_node(NUMBER_VALUE)
@@ -522,16 +520,13 @@ impl Elaborator<'_> {
 
     /// A simple decimal number: 32 bits, signed, truncated to them.
     fn decimal(&mut self, tokens: &[SyntaxToken], loc: Loc) -> Const {
-        let text = tokens
+        let digits = tokens
             .iter()
             .find(|token| token.kind() == INT_NUMBER)
-            .map_or_else(|| "0".to_owned(), |token| token.text().replace('_', ""));
-        let value = text.parse::<u128>().unwrap_or_else(|_| {
-            self.error(Code::Literal, loc, format!("`{text}` is not an integer"));
-            0
-        });
+            .map_or("0", |token| token.text());
+        let bits = self.decimal_bits(digits, 32, loc);
         Const::Int {
-            value: Vec4::from_u128(32, value),
+            value: Vec4::from_bits(&bits).resized(32, iapyx_value::Sign::Unsigned),
             signed: true,
         }
     }
@@ -548,7 +543,15 @@ impl Elaborator<'_> {
         signed: bool,
         loc: Loc,
     ) -> Const {
-        let bits = self.digit_bits(digits, radix, loc);
+        let bits = if radix == 'd' {
+            self.decimal_bits(
+                digits,
+                size.unwrap_or(MAX_LITERAL_BITS).min(MAX_LITERAL_BITS),
+                loc,
+            )
+        } else {
+            self.digit_bits(digits, radix, loc)
+        };
         let needed = bits.len() as u32;
         let width = size.unwrap_or(needed.max(32)).min(MAX_LITERAL_BITS);
         if size.is_some_and(|size| size < needed) {
@@ -576,11 +579,55 @@ impl Elaborator<'_> {
         }
     }
 
+    /// Multiply the accumulated magnitude by ten and add each digit, carrying
+    /// in base 2^32. Keep the low words and one overflow bit for the size warning.
+    fn decimal_bits(&mut self, digits: &str, width: u32, loc: Loc) -> Vec<Bit> {
+        let max_words = width.div_ceil(32) as usize;
+        let mut words: Vec<u32> = Vec::new();
+        let mut overflow = false;
+        for ch in digits.chars().filter(|&ch| ch != '_') {
+            if let Some(bit @ (Bit::X | Bit::Z)) = Bit::from_char(ch) {
+                return vec![bit];
+            }
+            let Some(digit) = ch.to_digit(10) else {
+                self.error(Code::Literal, loc, format!("`{ch}` is not a decimal digit"));
+                continue;
+            };
+            let mut carry = u64::from(digit);
+            for word in &mut words {
+                let product = 10 * u64::from(*word) + carry;
+                *word = product as u32;
+                carry = product >> 32;
+            }
+            if carry != 0 {
+                if words.len() < max_words {
+                    words.push(carry as u32);
+                } else {
+                    overflow = true;
+                }
+            }
+        }
+        let mut bits = Vec::new();
+        if overflow {
+            bits.push(Bit::One);
+        }
+        for word in words.into_iter().rev() {
+            for shift in (0..32).rev() {
+                let set = word >> shift & 1 != 0;
+                if set || !bits.is_empty() {
+                    bits.push(if set { Bit::One } else { Bit::Zero });
+                }
+            }
+        }
+        if bits.is_empty() {
+            bits.push(Bit::Zero);
+        }
+        bits
+    }
+
     /// The bits a based number's digits give, most significant first.
     fn digit_bits(&mut self, digits: &str, radix: char, loc: Loc) -> Vec<Bit> {
         let mut bits = Vec::new();
-        let mut value: u128 = 0;
-        let mut unknown: Option<Bit> = None;
         for character in digits.chars().filter(|character| *character != '_') {
             let unknown_digit = match character {
                 'x' | 'X' => Some(Bit::X),
@@ -589,10 +636,6 @@ impl Elaborator<'_> {
             };
             let Some(digit) = character.to_digit(16) else {
                 if unknown_digit.is_some() {
-                    if radix == 'd' {
-                        unknown = unknown_digit;
-                        continue;
-                    }
                     let width = match radix {
                         'b' => 1,
                         'o' => 3,
@@ -611,7 +654,6 @@ impl Elaborator<'_> {
             let (per_digit, limit) = match radix {
                 'b' => (1, 2u32),
                 'o' => (3, 8),
-                'd' => (0, 10),
                 _ => (4, 16),
             };
             if digit >= limit {
@@ -622,28 +664,8 @@ impl Elaborator<'_> {
                 );
                 continue;
             }
-            if radix == 'd' {
-                value = value
-                    .wrapping_mul(u128::from(limit))
-                    .wrapping_add(u128::from(digit));
-            } else {
-                for shift in (0..per_digit).rev() {
-                    bits.push(if digit >> shift & 1 == 1 {
-                        Bit::One
-                    } else {
-                        Bit::Zero
-                    });
-                }
-            }
-        }
-        if radix == 'd' {
-            if let Some(unknown) = unknown {
-                return vec![unknown; 32];
-            }
-            // The value's bits, without leading zeros.
-            let width = (128 - value.leading_zeros()).max(1) as usize;
-            for shift in (0..width).rev() {
-                bits.push(if value >> shift & 1 == 1 {
+            for shift in (0..per_digit).rev() {
+                bits.push(if digit >> shift & 1 == 1 {
                     Bit::One
                 } else {
                     Bit::Zero

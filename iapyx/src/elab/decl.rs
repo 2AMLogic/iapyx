@@ -12,10 +12,10 @@ use iapyx_syntax::SyntaxElement::{Node, Token};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
-use super::{direction_of, element_of, net_type, Ctx, DefId, Elaborator};
+use super::{direction_of, element_of, interface_port, net_type, Ctx, DefId, Elaborator};
 use crate::design::{
-    Code, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind, Object, Port,
-    Section, Type, TypeId,
+    Code, Const, Diagnostic, Dim, Direction, Element, Loc, NetProps, NetType, ObjKind, Object,
+    Port, Section, Type, TypeId,
 };
 
 /// What one declaration says about the object it names.
@@ -41,7 +41,7 @@ pub(crate) struct View {
 #[derive(Debug, Default)]
 struct Scan {
     element: Option<Element>,
-    /// `reg` or `var`.
+    /// An explicit variable kind, or a Verilog-2005 `reg` port.
     variable: bool,
     reg: bool,
     net: Option<NetType>,
@@ -81,7 +81,7 @@ impl Elaborator<'_> {
         // declaration. Read as Verilog-2005, the parser gives the second
         // name a node of its own.
         let ansi = nodes.iter().any(|node| node.kind() == PORT_DECL);
-        let mut direction: Option<Direction> = None;
+        let mut direction = Some(Direction::Inout);
         let mut inherited: Option<View> = None;
         for node in nodes {
             match node.kind() {
@@ -118,22 +118,23 @@ impl Elaborator<'_> {
             let decl = ast::PortDecl::from_syntax(node.clone());
             // An interface port names the interface before its own name
             // (IEEE 1800 clause 25); elaboration reports it.
-            let interface = decl.direction().is_none()
-                && node.children().any(|child| child.kind() != DECL_ITEM);
-            if interface {
+            if interface_port(&decl) {
                 let loc = self.loc(&node);
                 self.unsupported(Section::Interfaces, loc, "an interface port");
                 continue;
             }
-            let view = match decl.direction() {
-                Some(_) => {
-                    let view = self.port_view(&node);
-                    inherited = Some(view.clone());
-                    view
-                }
-                None => inherited.clone().unwrap_or_else(|| self.port_view(&node)),
-            };
             direction = decl.direction().and_then(direction_of).or(direction);
+            let bare = node
+                .children_with_tokens()
+                .all(|part| part.is_trivia() || part.kind() == DECL_ITEM);
+            let view = if bare {
+                inherited
+                    .clone()
+                    .unwrap_or_else(|| self.port_view(&node, direction))
+            } else {
+                self.port_view(&node, direction)
+            };
+            inherited = Some(view.clone());
             for item in decl.names() {
                 let Some(name) = item.name() else {
                     continue;
@@ -388,7 +389,7 @@ impl Elaborator<'_> {
     /// body says about its ports.
     pub(crate) fn record_port(&mut self, ctx: Ctx, def: DefId, node: &SyntaxNode) {
         let decl = ast::PortDecl::from_syntax(node.clone());
-        let view = self.port_view(node);
+        let view = self.port_view(node, decl.direction().and_then(direction_of));
         for item in decl.names() {
             let Some(name) = item.name() else {
                 continue;
@@ -480,6 +481,7 @@ impl Elaborator<'_> {
         let reg = view
             .map(|view| view.reg)
             .or_else(|| data.as_ref().map(|data| data.reg));
+        let had_net_declaration = data.as_ref().is_some_and(|data| data.net.is_some());
         let (net, ty, props) = match (view, data) {
             (None, Some(data)) => (data.net, data.ty, data.props),
             (Some(view), None) => (view.net, view.ty, view.props.clone()),
@@ -490,6 +492,25 @@ impl Elaborator<'_> {
             }
             (None, None) => (Some(NetType::Wire), self.scalar(Element::Logic), None),
         };
+        if net.is_some()
+            && !had_net_declaration
+            && view.is_some_and(|view| {
+                !view.net_named && self.directives_at(view.loc.start).default_nettype.is_none()
+            })
+        {
+            self.error(
+                Code::Port,
+                loc,
+                format!("the port `{name}` requires a net type under `default_nettype none`"),
+            );
+        }
+        if net.is_none() && direction == Some(Direction::Inout) {
+            self.error(
+                Code::Port,
+                loc,
+                format!("the inout port `{name}` must be a net"),
+            );
+        }
         if reg == Some(true) && direction == Some(Direction::Input) {
             self.error(
                 Code::Port,
@@ -598,14 +619,26 @@ impl Elaborator<'_> {
         }
     }
 
-    /// The view of an `input`, `output` or `inout` declaration. One that
-    /// names a variable or a data type declares a variable; one that names
-    /// neither a net type nor those declares a net of the default type
-    /// (IEEE 1364-2005 §12.3.3; IEEE 1800 clause 23).
-    fn port_view(&mut self, node: &SyntaxNode) -> View {
+    /// Apply the port-kind defaults of IEEE 1800 §23.2.2.3. An explicit
+    /// data type implies a variable only for an output port.
+    fn port_view(&mut self, node: &SyntaxNode, direction: Option<Direction>) -> View {
         let scan = self.scan(node);
-        let variable = scan.variable || scan.element.is_some() || scan.complex;
-        let net = scan.net.or_else(|| (!variable).then_some(NetType::Wire));
+        if direction == Some(Direction::Ref) {
+            self.unsupported(
+                Section::Ports,
+                self.word_loc(node),
+                "a reference port binding",
+            );
+        }
+        let variable = scan.variable
+            || direction == Some(Direction::Ref)
+            || (direction == Some(Direction::Output) && (scan.element.is_some() || scan.complex));
+        let default_net = self
+            .directives_at(self.word_loc(node).start)
+            .default_nettype;
+        let net = scan
+            .net
+            .or((!variable).then_some(default_net.unwrap_or(NetType::Wire)));
         let mut view = self.view(node, &scan, net);
         view.reg = scan.reg;
         view.loc = self.name_loc(node);
@@ -710,10 +743,7 @@ impl Elaborator<'_> {
                         _ => {}
                     },
                     Token(token) => match token.kind() {
-                        KW_reg => {
-                            scan.variable = true;
-                            scan.reg = true;
-                        }
+                        KW_reg => scan.element = Some(Element::Logic),
                         KW_var => scan.variable = true,
                         KW_signed => scan.signing = Some(true),
                         KW_unsigned => scan.signing = Some(false),
@@ -797,7 +827,18 @@ impl Elaborator<'_> {
             }
             let bounds: Vec<SyntaxNode> = dim.range().collect();
             let found = match bounds.as_slice() {
-                [size] => self.bound(size).map(|size| Dim::new(size - 1, 0)),
+                [size] => self.bound(size).and_then(|size| {
+                    if size > 0 {
+                        Some(Dim::new(0, size - 1))
+                    } else {
+                        self.error(
+                            Code::Range,
+                            loc,
+                            "an unpacked array size must be positive".to_owned(),
+                        );
+                        None
+                    }
+                }),
                 [left, right] => match (self.bound(left), self.bound(right)) {
                     (Some(left), Some(right)) => Some(Dim::new(left, right)),
                     _ => None,
@@ -822,19 +863,14 @@ impl Elaborator<'_> {
             return expr.children().next().and_then(|inner| self.bound(&inner));
         }
         let loc = self.loc(expr);
-        let literal = |number: &SyntaxNode| -> Option<i64> {
-            let token = number.first_token()?;
-            (number.kind() == NUMBER && token.kind() == INT_NUMBER)
-                .then(|| token.text().replace('_', "").parse().ok())
-                .flatten()
-        };
         let value = match expr.kind() {
-            NUMBER => literal(expr),
+            NUMBER => self.literal_bound(expr, false),
             UNARY_EXPR => {
                 let unary = ast::UnaryExpr::from_syntax(expr.clone());
                 match (unary.op(), unary.operand()) {
-                    (Some("-"), Some(operand)) => literal(&operand).map(|value| -value),
-                    (Some("+"), Some(operand)) => literal(&operand),
+                    (Some(op @ ("+" | "-")), Some(operand)) => {
+                        self.literal_bound(&operand, op == "-")
+                    }
                     _ => None,
                 }
             }
@@ -844,10 +880,43 @@ impl Elaborator<'_> {
             self.unsupported(
                 Section::Typing,
                 loc,
-                "a range bound that is not an integer literal",
+                "a range bound that is not a known integer literal representable in 64 bits",
             );
         }
         value
+    }
+
+    fn literal_bound(&mut self, number: &SyntaxNode, negate: bool) -> Option<i64> {
+        use iapyx_value::Sign;
+        if number.kind() != NUMBER {
+            return None;
+        }
+        // A plain decimal bound may use the full range of the design's indices.
+        if number.first_token()?.kind() == INT_NUMBER && number.first_token() == number.last_token()
+        {
+            let value: i128 = number.first_token_text()?.replace('_', "").parse().ok()?;
+            return i64::try_from(if negate { -value } else { value }).ok();
+        }
+        let (mut value, signed) = match self.number(number) {
+            Const::Int { value, signed } => (value, signed),
+            // A range bound supplies no context width to a fill literal.
+            Const::Fill(bit) => (iapyx_value::Vec4::from_bits(&[bit]), false),
+            _ => return None,
+        };
+        let sign = if signed { Sign::Signed } else { Sign::Unsigned };
+        if negate {
+            value = value.neg(value.width(), sign);
+        }
+        let narrowed = value.resized(64, sign);
+        if value.width() > 64 && narrowed.resized(value.width(), sign) != value {
+            return None;
+        }
+        let bits = narrowed.to_u64()?;
+        if signed {
+            Some(bits as i64)
+        } else {
+            i64::try_from(bits).ok()
+        }
     }
 
     /// A type from an element, its signing and its packed dimensions. An

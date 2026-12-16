@@ -25,7 +25,7 @@ syntax, so running one never looks at the text it came from.
 | scopes | An instance's own scope, and one per named block | name; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
 | objects | A net, a variable, a parameter, a localparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge and delay; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
-| processes | What the kernel schedules | the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance it runs in |
+| processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance it runs in |
 | expressions and statements | Trees of indices | see below |
 
 The names in a scope resolve to an object of the instance whatever the
@@ -36,7 +36,7 @@ object (`Design::find`), and every instance and object has one
 instantiated without a name, as `buf (y, a);`, has none and no path.
 
 An expression is one of these: a constant, with its value (an integer as
-a four-state vector of the literal's width, a real, a string's bytes with
+a four-state vector of the literal's width or a context-sized fill bit, a real, a string's bytes with
 its escape sequences decoded, or a time literal); a reference to an
 object; a unary, binary or conditional operator over its operands; a
 concatenation or a replication; a select of a name (a bit, a part, or the
@@ -52,8 +52,9 @@ the sequential and parallel blocks, and a call; or an unread statement.
 A continuous assignment is one process per statement, holding each of its
 `lvalue = expression` pairs with the drive strength and the delay; a
 declaration assignment (`wire w = a;`, `reg r = 0;`) is a continuous
-assignment for a net and an `initial` for a variable (IEEE 1364-2005
-§6.1). A gate instantiation is one instance of the gate's built-in
+assignment for a net (IEEE 1364-2005 §6.1). A variable declaration
+uses `Construct::VariableInit` so the kernel can apply its assignment
+before starting procedural blocks (see [scheduling §S4](specs/scheduling.md#s4-initial-values-before-any-process--standard)). A gate instantiation is one instance of the gate's built-in
 definition and one process per instance, with the gate's drive strength
 and delay on the process and its terminals, in order, on the instance.
 
@@ -112,10 +113,14 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `input`, `output` or `inout` declaration of the body, and the net or
   variable declaration of the body has to agree with it: one range in
   both or in neither, the same net type, the same signing (IEEE 1364-2005
-  §12.3.3). An `output` port declared without a net type may be a
-  variable; an `input` or `inout` port is a net, not a `reg`.
-  Verilator accepts the last for a non-ANSI header and Icarus Verilog
-  rejects it; the standard forbids it, and so does iapyx. A port of the
+  §12.3.3). For a Verilog-2005 non-ANSI input with a separate `reg`
+  declaration, Verilator accepts the variable and Icarus Verilog and
+  iapyx report an error. In SystemVerilog, input and inout ports default
+  to the current net type, even with an explicit data type. An output
+  with an explicit data type defaults to a variable. An explicit net
+  kind or `var` selects the kind directly (IEEE 1800 §23.2.2.3).
+  A `ref` port keeps its direction and reports the unsupported alias
+  binding until [#192](https://github.com/2AMLogic/iapyx/issues/192) is implemented. A port of the
   header that nothing declares is reported. A concatenated port
   expression is reported as unread.
 - **Connections.** Connections bind by order or by name; `.name` stands
@@ -132,7 +137,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   from its size, base and digits (IEEE 1364-2005 §2.5): a sized literal is
   extended with zeros, or with `x` or `z` when its leftmost digit is one
   of them, and truncated to its size; an unsized one is at least 32 bits;
-  `?` is `z`. A string's escape sequences are decoded (§2.6.1; IEEE 1800
+  `?` is `z`. An unbased unsized literal keeps its fill bit for
+  context-dependent extension (IEEE 1800 §5.7.1). A string's escape sequences are decoded (§2.6.1; IEEE 1800
   adds `\v`, `\f`, `\a` and `\xhh`). An escape sequence the standard does
   not define is reported: Verilator rejects it, and Icarus Verilog drops
   the backslash and prints the character, which is what the design holds

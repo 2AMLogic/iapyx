@@ -57,8 +57,8 @@ impl Elaborator<'_> {
     }
 
     /// The assignment a net or variable declaration carries, `wire w = a`
-    /// or `reg r = 0`: a continuous assignment for a net, an `initial`
-    /// for a variable (IEEE 1364-2005 §6.1, clause 3).
+    /// or `reg r = 0`. A variable initializer runs before processes start
+    /// (docs/specs/scheduling.md §S4).
     pub(crate) fn declaration_assignments(&mut self, ctx: Ctx, node: &SyntaxNode, variable: bool) {
         for item in node.child_nodes(DECL_ITEM) {
             let Some(value) = expression_children(&item).first().cloned() else {
@@ -90,7 +90,7 @@ impl Elaborator<'_> {
                     loc,
                 });
                 ProcessKind::Procedural {
-                    construct: Construct::Initial,
+                    construct: Construct::VariableInit,
                     body,
                 }
             } else {
@@ -301,14 +301,8 @@ impl Elaborator<'_> {
         for connection in list.connections() {
             let node = connection.syntax();
             let loc = self.loc(node);
-            if connection.is_empty() {
-                continue;
-            }
             let index = if connection.is_named() {
-                if node
-                    .descendant_tokens()
-                    .any(|token| token.kind() == STAR && !token.is_trivia())
-                {
+                if connection.is_wildcard() {
                     star = Some(loc);
                     continue;
                 }

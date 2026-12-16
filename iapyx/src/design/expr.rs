@@ -1,7 +1,7 @@
 //! The expressions of an elaborated design: trees of operators, literals
 //! and references to objects, by index into the design.
 
-use iapyx_value::Vec4;
+use iapyx_value::{Bit, Vec4};
 
 use super::source::Loc;
 use super::types::TimeUnit;
@@ -116,6 +116,8 @@ pub enum Const {
     /// 1364-2005 §2.5). The vector's width is the literal's size, 32 for
     /// an unsized one.
     Int { value: Vec4, signed: bool },
+    /// An unbased, unsized literal: the bit fills its context width (IEEE 1800 §5.7.1).
+    Fill(Bit),
     /// A real literal's value.
     Real(f64),
     /// A string literal's characters, its escape sequences decoded (IEEE
@@ -138,14 +140,14 @@ impl Const {
     pub fn bits(&self) -> Option<&Vec4> {
         match self {
             Const::Int { value, .. } => Some(value),
-            Const::Real(_) | Const::Str(_) | Const::Time { .. } => None,
+            Const::Fill(_) | Const::Real(_) | Const::Str(_) | Const::Time { .. } => None,
         }
     }
 
     /// What kind of constant it is, for a diagnostic.
     pub fn kind(&self) -> &'static str {
         match self {
-            Const::Int { .. } => "an integer",
+            Const::Int { .. } | Const::Fill(_) => "an integer",
             Const::Real(_) => "a real",
             Const::Str(_) => "a string",
             Const::Time { .. } => "a time",

@@ -1479,6 +1479,11 @@ impl PortConnection {
             .is_some_and(|token| token.kind() == DOT)
     }
 
+    /// Whether this is the wildcard connection `.*`.
+    pub fn is_wildcard(&self) -> bool {
+        self.is_named() && has_direct_token(&self.0, STAR)
+    }
+
     /// Whether the connection is empty.
     pub fn is_empty(&self) -> bool {
         self.0.first_token().is_none()
@@ -2504,9 +2509,7 @@ impl EventControl {
 
     /// Whether the control is `@*` or `@(*)`, the implicit sensitivity.
     pub fn is_implicit(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .any(|token| token.kind() == STAR && !token.is_trivia())
+        has_direct_token(&self.0, STAR)
     }
 }
 
