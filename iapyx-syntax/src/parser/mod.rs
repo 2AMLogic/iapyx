@@ -975,7 +975,7 @@ impl<'s> Parser<'s> {
             if self.is_sv() {
                 self.sv_port_or_decl(&mut ansi);
             } else {
-                self.port_or_decl();
+                self.port_or_decl(&mut ansi);
             }
             if !self.eat(COMMA) || self.raw() == before {
                 break;
@@ -985,9 +985,17 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    fn port_or_decl(&mut self) {
+    /// One element of a Verilog-2005 header's port list (§A.1.3
+    /// `list_of_port_declarations`): a non-ANSI port, or a declaration
+    /// `input [reg | net_type] [signed] [range] name [select] [= expr]`.
+    /// One direction declares several names, `input a, b`; a bare name
+    /// after a declaration is another declarator of it, laid out as
+    /// IEEE 1800 lays it out, with the direction left to the declaration
+    /// before.
+    fn port_or_decl(&mut self, ansi: &mut bool) {
         self.attributes();
         if self.at_any(&[KW_input, KW_output, KW_inout]) {
+            *ansi = true;
             let mark = self.start(PORT_DECL);
             self.bump();
             if self.at(KW_reg) || self.kind().is_net_type() {
@@ -1016,6 +1024,18 @@ impl<'s> Parser<'s> {
         } else if self.at(LBRACE) {
             let mark = self.start(PORT);
             self.concat();
+            self.complete(mark);
+        } else if *ansi && self.at_any(&[IDENT, ESCAPED_IDENT]) {
+            let mark = self.start(PORT_DECL);
+            let item = self.start(DECL_ITEM);
+            self.name();
+            if self.at(LBRACKET) {
+                self.select();
+            }
+            if self.eat(EQ) {
+                self.expr();
+            }
+            self.complete(item);
             self.complete(mark);
         } else if self.at_any(&[IDENT, ESCAPED_IDENT]) {
             let mark = self.start(PORT);

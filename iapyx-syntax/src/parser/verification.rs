@@ -208,7 +208,7 @@ impl<'s> Parser<'s> {
                     // A property with its qualifiers: `local int a;`,
                     // `static rand int b;`. The node is the declaration's.
                     self.retype(qualifiers, VAR_DECL);
-                    self.sv_data_declaration_body();
+                    self.sv_data_declaration_body(true);
                     self.expect(SEMI);
                     self.complete(qualifiers);
                 }
@@ -520,14 +520,21 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `randsequence [ ( name ) ] { production } endsequence` (§18.17).
+    /// `randsequence ( [ name ] ) { production } endsequence` (§18.17).
+    /// The parentheses are written even where no production is named, as
+    /// every reference reads them; without them the statement is reported
+    /// once and its productions are still read.
     pub(super) fn randsequence_stmt(&mut self) {
         let mark = self.start(RANDSEQUENCE_STMT);
         self.bump();
         if self.at_paren_expr() {
             self.bump();
-            self.name();
+            if !self.at(RPAREN) {
+                self.name();
+            }
             self.expect(RPAREN);
+        } else {
+            self.expect(LPAREN);
         }
         self.production += 1;
         while !self.at_any(&[KW_endsequence, EOF]) {
@@ -609,11 +616,49 @@ impl<'s> Parser<'s> {
     fn production_sequence(&mut self) {
         while !self.at_any(&[SEMI, RBRACE, KW_else, EOF]) && !self.at_end_of_description() {
             let before = self.raw();
+            if self.kind().is_block_start() {
+                // The statements of a production stand in braces (§18.17
+                // `rs_code_block`). A block in their place is reported
+                // once and skipped whole, so the productions after it are
+                // read.
+                self.error(format!(
+                    "expected a production item, found {}",
+                    self.found()
+                ));
+                self.skip_statement_block();
+                break;
+            }
             self.production_alternative();
             if self.raw() == before {
                 break;
             }
         }
+    }
+
+    /// Skips a block of statements, `begin ... end` or `fork ... join ...`
+    /// and the blocks inside it, inside an `ERROR` node: up to the keyword
+    /// that closes it and the name after that keyword, or up to the
+    /// `endsequence` that closes the statement.
+    fn skip_statement_block(&mut self) {
+        let mark = self.start(ERROR);
+        let mut depth = 0usize;
+        while !self.at_any(&[EOF, KW_endsequence]) {
+            let kind = self.kind();
+            self.bump();
+            if kind.is_block_start() {
+                depth += 1;
+            } else if kind.is_block_end() {
+                if depth <= 1 {
+                    break;
+                }
+                depth -= 1;
+            }
+        }
+        if self.at(COLON) && matches!(self.nth(1), IDENT | ESCAPED_IDENT) {
+            self.bump();
+            self.bump();
+        }
+        self.complete(mark);
     }
 
     fn production_alternative(&mut self) {
@@ -2120,7 +2165,7 @@ impl<'s> Parser<'s> {
     fn rand_decl(&mut self) {
         let mark = self.start(VAR_DECL);
         self.bump();
-        self.sv_data_declaration_body();
+        self.sv_data_declaration_body(true);
         self.expect(SEMI);
         self.complete(mark);
     }
