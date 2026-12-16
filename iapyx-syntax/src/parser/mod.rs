@@ -695,6 +695,13 @@ impl<'s> Parser<'s> {
     /// description, so an attribute before `module` stays inside the
     /// module's node (§12.1.1).
     fn kind_after_attributes(&self) -> SyntaxKind {
+        self.tokens[self.index_after_attributes()].kind
+    }
+
+    /// The index of the first token after any attribute instances that
+    /// open at the current token; the `EOF` sentinel when one is
+    /// unterminated.
+    fn index_after_attributes(&self) -> usize {
         // The last token is the `EOF` sentinel; no scan may step past it.
         let last = self.tokens.len() - 1;
         let mut index = self.raw();
@@ -710,14 +717,14 @@ impl<'s> Parser<'s> {
                 }
                 if index >= last {
                     // An unterminated attribute instance runs to the end.
-                    return self.tokens[last].kind;
+                    return last;
                 }
                 index += 2;
                 while index < last && self.tokens[index].kind.is_trivia() {
                     index += 1;
                 }
             } else {
-                return self.tokens[index].kind;
+                return index;
             }
         }
     }

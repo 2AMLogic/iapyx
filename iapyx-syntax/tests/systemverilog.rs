@@ -5100,3 +5100,132 @@ fn classes_accept_explicit_lifetimes() {
         assert_eq!(handle.names()[0].name(), Some("c"));
     }
 }
+
+#[test]
+fn an_immediate_cover_leaves_the_else_to_the_enclosing_if() {
+    // §16.3: `cover` takes a statement and no `else`, so the `else` is the
+    // `if`'s own.
+    for cover in ["cover (x)", "cover #0 (x)", "cover final (x)"] {
+        let parsed = ok(&format!(
+            "module m; logic x, en; int y;\n\
+             always_comb if (en) {cover} y = 2; else y = 1;\n\
+             endmodule"
+        ));
+        let assertion = node(&parsed, IMMEDIATE_ASSERTION);
+        assert!(
+            !assertion.descendant_tokens().any(|t| t.kind() == KW_else),
+            "{cover}: the else is inside the cover"
+        );
+        let conditional = node(&parsed, IF_STMT);
+        assert!(
+            conditional
+                .children_with_tokens()
+                .any(|child| child.kind() == KW_else),
+            "{cover}: the if has no else"
+        );
+    }
+    // The assert and assume forms keep their action block's `else`.
+    let parsed = ok("module m; logic x; initial assert (x) $display(); else $error(); endmodule");
+    assert!(node(&parsed, IMMEDIATE_ASSERTION)
+        .descendant_tokens()
+        .any(|t| t.kind() == KW_else));
+}
+
+#[test]
+fn attributes_lead_any_compilation_unit_declaration() {
+    for declaration in [
+        "class C; endclass",
+        "virtual class C; endclass",
+        "interface class C; endclass",
+        "program p; endprogram",
+        "property p; 1; endproperty",
+        "sequence s; 1; endsequence",
+        "covergroup g; endgroup",
+        "import \"DPI-C\" function void f();",
+        "package p; endpackage",
+        "interface i; endinterface",
+    ] {
+        let parsed = ok(&format!("(* flag *) {declaration}\nmodule m; endmodule\n"));
+        let first = parsed.syntax().children().next().unwrap();
+        assert!(
+            first.child_node(ATTRIBUTE).is_some() || first.descendant(ATTRIBUTE).is_some(),
+            "{declaration}: the attribute is not kept with the declaration:\n{}",
+            dump(&parsed.syntax())
+        );
+    }
+}
+
+#[test]
+fn qualified_constraints_keep_their_qualifiers() {
+    let parsed = ok(concat!(
+        "class C;\n",
+        "  rand int a;\n",
+        "  extern static constraint c;\n",
+        "  static constraint d { a < 3; }\n",
+        "endclass\n",
+        "static constraint C::c { a < 2; }\n",
+        "virtual class V;\n",
+        "  rand int a;\n",
+        "  pure static constraint p;\n",
+        "endclass\n",
+    ));
+    let constraints: Vec<ast::ConstraintDecl> = parsed
+        .syntax()
+        .descendants()
+        .filter(|inner| inner.kind() == CONSTRAINT_DECL)
+        .map(ast::ConstraintDecl::from_syntax)
+        .collect();
+    let [prototype, defined, outside, pure] = constraints.as_slice() else {
+        panic!("unexpected constraints: {}", constraints.len());
+    };
+    assert!(prototype.is_extern() && prototype.is_static());
+    assert!(defined.is_static() && defined.block().is_some());
+    assert!(outside.is_static() && outside.block().is_some());
+    assert_eq!(outside.qualified_name().unwrap().text(), "C::c");
+    assert!(pure.is_pure() && pure.is_static());
+}
+
+#[test]
+fn constraints_read_unique_values_and_the_implication_operators() {
+    ok(concat!(
+        "class C;\n",
+        "  rand int a, b;\n",
+        "  constraint c {\n",
+        "    unique {a, 0};\n",
+        "    unique {a, [0:3]};\n",
+        "    unique {a+1, b};\n",
+        "    if (a -> b) a;\n",
+        "    if (a <-> b) a;\n",
+        "    a <-> b;\n",
+        "    a -> { b; }\n",
+        "    a -> b;\n",
+        "  }\n",
+        "endclass\n",
+    ));
+    // `a -> { b; }` stays the implication into a constraint set.
+    let parsed = ok("class C; rand int a, b; constraint c { a -> { b; } } endclass");
+    let item = node(&parsed, CONSTRAINT_ITEM);
+    assert!(ast::ConstraintItem::from_syntax(item).set().is_some());
+}
+
+#[test]
+fn malformed_dpi_declarations_are_rejected() {
+    for source in [
+        "import \"DPI-C\" xyz foo();",
+        "import \"DPI-C\" pure context function int f();",
+        "import \"DPI-C\" pure task t();",
+        "export \"DPI-C\" context task t;",
+        "export \"DPI-C\" function int f(input int a);",
+    ] {
+        let wrapped = format!("module m; {source} endmodule");
+        assert!(!parse_systemverilog(&wrapped).is_ok(), "{source}");
+    }
+    for source in [
+        "import \"DPI-C\" context task t();",
+        "import \"DPI-C\" pure function int f(int a);",
+        "export \"DPI-C\" c_name = function sv_f;",
+        "export \"DPI-C\" task sv_t;",
+    ] {
+        ok(&format!("module m; {source} endmodule"));
+    }
+}

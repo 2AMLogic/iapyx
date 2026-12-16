@@ -16,6 +16,17 @@ use crate::syntax_kind::SyntaxKind::{self, *};
 
 use super::{is_compound_assignment, ExprContext, Parser};
 
+/// What opens a description at the compilation-unit scope.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DescriptionStart {
+    Class,
+    Interface,
+    Package,
+    Program,
+    Unsupported,
+    Item,
+}
+
 impl<'s> Parser<'s> {
     // ---- what starts a construct only IEEE 1800 has ---------------------------
 
@@ -79,62 +90,54 @@ impl<'s> Parser<'s> {
     /// item of the compilation-unit scope (§A.1.1, §3.8.1). Returns whether
     /// the current token opens one.
     pub(super) fn sv_description(&mut self) -> bool {
-        match self.kind() {
-            _ if self.sv_at_class_decl() => {
-                self.reset_suppress();
-                self.class_decl();
-                true
-            }
-            SEMI => {
-                self.reset_suppress();
-                self.unit_item();
-                true
-            }
-            KW_interface => {
-                self.reset_suppress();
-                self.description(INTERFACE_DECL, KW_endinterface);
-                true
-            }
-            KW_package => {
-                self.reset_suppress();
-                self.package_decl();
-                true
-            }
-            KW_program => {
-                self.reset_suppress();
-                self.program_decl();
-                true
-            }
-            kind if kind.is_unsupported_description() => {
-                self.reset_suppress();
-                self.unsupported_description();
-                true
-            }
+        // Attribute instances belong to the declaration they precede
+        // (§A.1.1), so the declaration is recognised after them; the
+        // declaration's own parser reads them.
+        let saved = self.pos;
+        let attributed = self.at_attribute();
+        if attributed {
+            self.pos = self.index_after_attributes();
+        }
+        let start = self.sv_description_start();
+        self.pos = saved;
+        let Some(start) = start else {
+            return false;
+        };
+        if attributed && start == DescriptionStart::Unsupported {
+            return false;
+        }
+        self.reset_suppress();
+        match start {
+            DescriptionStart::Class => self.class_decl(),
+            DescriptionStart::Interface => self.description(INTERFACE_DECL, KW_endinterface),
+            DescriptionStart::Package => self.package_decl(),
+            DescriptionStart::Program => self.program_decl(),
+            DescriptionStart::Unsupported => self.unsupported_description(),
+            DescriptionStart::Item => self.unit_item(),
+        }
+        true
+    }
+
+    /// What the current token opens at the compilation-unit scope, if
+    /// anything.
+    fn sv_description_start(&self) -> Option<DescriptionStart> {
+        use DescriptionStart::*;
+        Some(match self.kind() {
+            _ if self.sv_at_class_decl() => Class,
+            SEMI => Item,
+            KW_interface => Interface,
+            KW_package => Package,
+            KW_program => Program,
+            kind if kind.is_unsupported_description() => Unsupported,
             KW_clocking | KW_property | KW_sequence | KW_covergroup | KW_constraint
-            | KW_virtual | KW_extern | KW_pure => {
-                self.reset_suppress();
-                self.unit_item();
-                true
-            }
+            | KW_virtual | KW_extern | KW_pure => Item,
             KW_timeunit | KW_timeprecision | KW_typedef | KW_import | KW_export | KW_parameter
             | KW_localparam | KW_genvar | KW_function | KW_task | KW_var | KW_const | KW_let
-            | KW_bind | KW_struct | KW_union | KW_enum | KW_event | KW_nettype => {
-                self.reset_suppress();
-                self.unit_item();
-                true
-            }
-            kind if kind.is_net_type() || kind.is_data_type_keyword() || kind.is_lifetime() => {
-                self.reset_suppress();
-                self.unit_item();
-                true
-            }
-            IDENT | ESCAPED_IDENT if self.sv_at_declaration() => {
-                self.reset_suppress();
-                self.unit_item();
-                true
-            }
-            _ => false,
-        }
+            | KW_bind | KW_struct | KW_union | KW_enum | KW_event | KW_nettype => Item,
+            kind if kind.is_net_type() || kind.is_data_type_keyword() || kind.is_lifetime() => Item,
+            IDENT | ESCAPED_IDENT if self.sv_at_declaration() => Item,
+            _ => return None,
+        })
     }
 
     /// An item of the compilation-unit scope: a declaration, read like an
@@ -1200,6 +1203,8 @@ impl<'s> Parser<'s> {
     /// the current token opens one.
     pub(super) fn sv_item(&mut self) -> bool {
         match self.kind() {
+            // Before the data declaration `static`: `static constraint C::c`.
+            _ if self.at_constraint_decl() => self.constraint_decl(),
             SEMI => self.bump(),
             KW_typedef => self.typedef_decl(),
             // `import "DPI-C"` and `export "DPI-C"` name the direct
@@ -1236,8 +1241,6 @@ impl<'s> Parser<'s> {
             KW_property => self.property_decl(),
             KW_sequence => self.sequence_decl(),
             KW_covergroup => self.covergroup_decl(),
-            KW_constraint => self.constraint_decl(),
-            KW_extern | KW_pure if self.nth(1) == KW_constraint => self.constraint_decl(),
             // A `virtual` class type or a `virtual interface` as the type
             // of a declaration (§8.21, §25.9).
             KW_virtual => self.sv_data_declaration(VAR_DECL),

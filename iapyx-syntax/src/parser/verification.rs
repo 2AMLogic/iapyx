@@ -149,10 +149,7 @@ impl<'s> Parser<'s> {
                 self.method_decl(false);
                 self.complete(method);
             }
-            KW_constraint | KW_static if self.nth(1) == KW_constraint || self.at(KW_constraint) => {
-                self.constraint_decl()
-            }
-            KW_extern if self.nth(1) == KW_constraint => self.constraint_decl(),
+            _ if self.at_constraint_decl() => self.constraint_decl(),
             KW_class => self.class_decl(),
             KW_interface if self.nth(1) == KW_class => self.class_decl(),
             KW_virtual
@@ -161,7 +158,6 @@ impl<'s> Parser<'s> {
             {
                 self.class_decl()
             }
-            KW_pure if self.nth(1) == KW_constraint => self.constraint_decl(),
             KW_extern | KW_pure | KW_static | KW_protected | KW_local | KW_virtual | KW_rand
             | KW_randc => {
                 let qualifiers = self.start(CLASS_METHOD);
@@ -180,11 +176,7 @@ impl<'s> Parser<'s> {
                     prototype |= self.at_any(&[KW_extern, KW_pure]);
                     self.bump();
                 }
-                if self.at(KW_constraint) {
-                    // `static constraint c { ... }` (§18.5.11).
-                    self.events.remove(qualifiers);
-                    self.constraint_decl();
-                } else if self.at_any(&[KW_function, KW_task]) {
+                if self.at_any(&[KW_function, KW_task]) {
                     self.method_decl(prototype);
                     self.complete(qualifiers);
                 } else {
@@ -222,6 +214,17 @@ impl<'s> Parser<'s> {
     }
 
     // ---- constraints and randomization -----------------------------------------
+
+    /// Whether a constraint declaration or prototype opens here: any of
+    /// `static`, `pure` and `extern`, then `constraint` (§18.5.1,
+    /// §18.5.2, §18.5.11). The qualifiers belong to its node.
+    pub(super) fn at_constraint_decl(&self) -> bool {
+        let mut n = 0;
+        while matches!(self.nth(n), KW_static | KW_pure | KW_extern) {
+            n += 1;
+        }
+        self.nth(n) == KW_constraint
+    }
 
     /// `constraint_declaration` (§A.1.2, §18.5.1): `[static] constraint
     /// [class_scope ::] name { ... }`, or the prototypes `[pure] [static]
@@ -292,8 +295,10 @@ impl<'s> Parser<'s> {
                 self.bump();
                 if self.at(LBRACE) {
                     self.bump();
+                    // `uniqueness_constraint ::= unique { range_list }`
+                    // (§18.5.5): values and ranges, not only names.
                     loop {
-                        self.lvalue();
+                        self.value_range_or_expr();
                         if !self.eat(COMMA) {
                             break;
                         }
@@ -329,7 +334,8 @@ impl<'s> Parser<'s> {
             }
             _ => {
                 self.eat(KW_soft);
-                self.constraint_head();
+                // `->` here introduces a constraint set, not an operand.
+                self.constraint_head_in(false);
                 if self.eat(ARROW) {
                     self.constraint_set();
                 } else {
@@ -375,16 +381,32 @@ impl<'s> Parser<'s> {
     /// the header is malformed.
     fn constraint_condition(&mut self) -> bool {
         self.expect(LPAREN);
-        self.constraint_head();
+        // Inside the parentheses `->` is the logical implication
+        // operator (§11.4.7).
+        self.constraint_head_in(true);
         self.expect(RPAREN)
     }
 
     /// `expression_or_dist` below the implication `->` (§A.2.5): a
     /// conditional expression, with an optional `dist` list.
     fn constraint_head(&mut self) {
+        self.constraint_head_in(false);
+    }
+
+    /// `expression_or_dist` (§A.2.5). The equivalence `<->` is an operator
+    /// of the expression (§11.4.7); `->` is one only when `implication` is
+    /// set, since after a constraint's head it introduces a constraint set
+    /// (§18.5.6).
+    fn constraint_head_in(&mut self, implication: bool) {
         self.flush_trivia();
         let start = self.events.len();
         self.cond_expr(ExprContext::Normal);
+        if self.is_sv() && (self.at(EQUIV) || (implication && self.at(ARROW))) {
+            self.open_before(start, BINARY_EXPR);
+            self.bump();
+            self.boolean_expr();
+            self.complete(start);
+        }
         self.dist_from(start);
     }
 
@@ -1444,6 +1466,7 @@ impl<'s> Parser<'s> {
     pub(super) fn immediate_assertion(&mut self) {
         let mark = self.start(IMMEDIATE_ASSERTION);
         self.opt_statement_label();
+        let cover = self.at(KW_cover);
         self.bump();
         if self.at(HASH) {
             self.delay_control();
@@ -1451,7 +1474,14 @@ impl<'s> Parser<'s> {
             self.eat(KW_final);
         }
         if self.paren_expr() {
-            self.action_block();
+            if cover {
+                // `cover ( expression ) statement_or_null` has no
+                // `else` (§16.3): a following `else` belongs to the
+                // enclosing `if`.
+                self.statement_or_null();
+            } else {
+                self.action_block();
+            }
         }
         self.complete(mark);
     }
@@ -2078,35 +2108,60 @@ impl<'s> Parser<'s> {
     // ---- the direct programming interface ----------------------------------------
 
     /// `import "DPI-C" [context|pure] [c_name = ] function|task ... ;`
-    /// (§A.2.3 `dpi_import_export`, §35.5), a prototype without a body.
+    /// (§A.2.3 `dpi_import_export`, §35.5), a prototype without a body. At
+    /// most one property is given, and `pure` is a property of a function
+    /// only.
     pub(super) fn dpi_import_decl(&mut self) {
         let mark = self.start(DPI_IMPORT_DECL);
         self.bump();
         self.expect(STRING);
-        while self.at(KW_context) || self.at(KW_pure) {
+        let pure = self.at(KW_pure);
+        if self.at(KW_context) || pure {
             self.bump();
         }
         self.dpi_c_name();
-        self.method_decl(true);
+        if !self.at_any(&[KW_function, KW_task]) {
+            self.error(format!(
+                "expected `function` or `task`, found {}",
+                self.found()
+            ));
+            self.recover_items();
+        } else {
+            if pure && self.at(KW_task) {
+                self.error("a `pure` DPI import is a function, not a task");
+            }
+            self.method_decl(true);
+        }
         self.complete(mark);
     }
 
-    /// `export "DPI-C" [context] [c_name = ] function|task name [ ( ports )
-    /// ] ;` (§A.2.3, §35.5).
+    /// `export "DPI-C" [c_name = ] function|task name ;` (§A.2.3, §35.5):
+    /// the name of the exported subroutine, with no property, ports or
+    /// return type.
     pub(super) fn dpi_export_decl(&mut self) {
         let mark = self.start(DPI_EXPORT_DECL);
         self.bump();
         self.expect(STRING);
-        self.eat(KW_context);
         self.dpi_c_name();
         if !self.at_any(&[KW_function, KW_task]) {
-            self.error("expected `function` or `task`");
+            self.error(format!(
+                "expected `function` or `task`, found {}",
+                self.found()
+            ));
             self.recover_items();
             self.complete(mark);
             return;
         }
         let method = self.start(CLASS_METHOD);
-        self.method_decl(true);
+        let decl = self.start(if self.at(KW_function) {
+            FUNCTION_DECL
+        } else {
+            TASK_DECL
+        });
+        self.bump();
+        self.method_name();
+        self.expect(SEMI);
+        self.complete(decl);
         self.complete(method);
         self.complete(mark);
     }
