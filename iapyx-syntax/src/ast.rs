@@ -4437,6 +4437,11 @@ impl PropertyExpr {
                 _ => None,
             },
             kind if kind.is_keyword() => Some(self.0.text_at(first.text_range())),
+            // `strong` and `weak` are spelled as identifiers (§16.12.2).
+            IDENT => match self.0.text_at(first.text_range()) {
+                text @ ("strong" | "weak") => Some(text),
+                _ => None,
+            },
             _ => None,
         }
     }

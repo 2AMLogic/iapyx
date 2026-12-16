@@ -841,7 +841,10 @@ impl<'s> Parser<'s> {
             self.name();
             self.unpacked_dimensions();
             if self.eat(EQ) {
-                self.expr();
+                // The default is read in the grammar of the declaration
+                // it belongs to: `v = a |-> b` in a property, `v = a ##1 b`
+                // in a sequence (§A.2.10 `property_actual_arg`).
+                self.assertion_expr(context);
             }
             self.complete(port);
             if !self.eat(COMMA) || self.raw() == before {
@@ -867,9 +870,10 @@ impl<'s> Parser<'s> {
     /// The `var data_type names ;` declarations at the start of a property
     /// or a sequence (§A.1.5 `assertion_variable_declaration`).
     fn assertion_variables(&mut self) {
-        while self.at(KW_var)
-            || (self.sv_at_data_type() && matches!(self.nth(1), IDENT | ESCAPED_IDENT))
-        {
+        // A data type opens a local variable declaration; the type may span
+        // several tokens (`logic [3:0]`, `int unsigned`, `pkg::t`). A cast
+        // `int'(x)` opens an expression instead.
+        while self.at(KW_var) || (self.sv_at_data_type() && self.nth(1) != APOSTROPHE) {
             let item = self.start(BLOCK_ITEM);
             if self.at(KW_var) {
                 self.sv_data_declaration(VAR_DECL);
@@ -1071,6 +1075,25 @@ impl<'s> Parser<'s> {
         self.events.push(Event::Finish);
     }
 
+    /// Whether `strong (` or `weak (` stands here: the strength operators
+    /// of a property (§16.12.2). They are spelled as identifiers by the
+    /// lexer.
+    fn at_property_strength(&self) -> bool {
+        self.at(IDENT) && matches!(self.text(), "strong" | "weak") && self.nth(1) == LPAREN
+    }
+
+    /// `strong ( sequence_expr )` and `weak ( sequence_expr )` (§16.12.2).
+    /// The operand is a sequence, so a property operator inside it is an
+    /// error.
+    fn property_strength(&mut self) {
+        let mark = self.start(PROPERTY_EXPR);
+        self.bump();
+        self.expect(LPAREN);
+        self.sequence_expr();
+        self.expect(RPAREN);
+        self.complete(mark);
+    }
+
     /// `sequence_expr or sequence_expr`, to the left. `and` binds tighter
     /// than `or` (§16.12, Table 16-1).
     fn sequence_and_or(&mut self) {
@@ -1106,6 +1129,10 @@ impl<'s> Parser<'s> {
         }
         if self.assertion_context == Some(AssertionContext::Property) && self.at_property_prefix() {
             self.property_prefix();
+        } else if self.assertion_context == Some(AssertionContext::Property)
+            && self.at_property_strength()
+        {
+            self.property_strength();
         } else {
             self.sequence_within();
         }

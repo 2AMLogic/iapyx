@@ -4828,3 +4828,106 @@ fn default_disable_and_assertion_are_sibling_module_items() {
     assert_eq!(disable.condition().unwrap().text(), "rst");
     assert_eq!(assertion.text(), "assert property (a |=> b);");
 }
+
+#[test]
+fn assertion_locals_read_the_whole_type() {
+    for ty in [
+        "logic [3:0]",
+        "int unsigned",
+        "pkg::word_t",
+        "var logic [3:0]",
+    ] {
+        for (keyword, end, body) in [
+            (
+                "property",
+                "endproperty",
+                "(a, saved = data) |=> (data == saved)",
+            ),
+            (
+                "sequence",
+                "endsequence",
+                "(a, saved = data) ##1 (data == saved)",
+            ),
+        ] {
+            let source = format!(
+                "module m(input clk, a, input [3:0] data);\n  {keyword} p; {ty} saved; {body}; {end}\n  wire after;\nendmodule\n"
+            );
+            let parsed = ok(&source);
+            let items = items(&parsed);
+            let [first, Item::Net(_)] = items.as_slice() else {
+                panic!("the next item is not a sibling in {source}: {items:?}");
+            };
+            match first {
+                Item::Property(p) => {
+                    assert_eq!(p.variables().count(), 1, "{source}");
+                    assert_eq!(p.variables().next().unwrap().text(), format!("{ty} saved;"));
+                    assert_eq!(p.spec().unwrap().expression().unwrap().text(), body);
+                }
+                Item::Sequence(s) => {
+                    assert_eq!(s.variables().count(), 1, "{source}");
+                    assert_eq!(s.variables().next().unwrap().text(), format!("{ty} saved;"));
+                    assert_eq!(s.spec().unwrap().expression().unwrap().text(), body);
+                }
+                other => panic!("unexpected item {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn assertion_port_defaults_use_the_assertion_grammar() {
+    for (source, default) in [
+        ("property chk(v = a |-> b); v; endproperty", "v = a |-> b"),
+        ("sequence chk(v = a ##1 b); v; endsequence", "v = a ##1 b"),
+        (
+            "property chk(x, v = a |=> b, y); v; endproperty",
+            "v = a |=> b",
+        ),
+    ] {
+        let source = format!("module m(input a, b);\n  {source}\n  wire after;\nendmodule\n");
+        let parsed = ok(&source);
+        let items = items(&parsed);
+        let [first, Item::Net(_)] = items.as_slice() else {
+            panic!("the next item is not a sibling in {source}: {items:?}");
+        };
+        let ports = match first {
+            Item::Property(p) => p.ports(),
+            Item::Sequence(s) => s.ports(),
+            other => panic!("unexpected item {other:?}"),
+        }
+        .unwrap();
+        let texts: Vec<String> = ports
+            .syntax()
+            .children()
+            .map(|port| port.text().to_string())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == default),
+            "{texts:?} lacks {default}"
+        );
+    }
+}
+
+#[test]
+fn strength_operators_take_a_sequence_operand() {
+    for operator in ["strong", "weak"] {
+        for operand in ["a ##1 b", "a", "a [*2]"] {
+            let source = format!("property p; {operator}({operand}); endproperty");
+            let expr = assertion_expr(&source, PROPERTY_DECL);
+            let Expr::Node(ExprKind::Property(property)) = expr else {
+                panic!("not a property operator in {source}");
+            };
+            assert_eq!(property.operator(), Some(operator), "{source}");
+            assert!(property.is_prefix());
+            let operands = property.operands();
+            assert_eq!(operands.len(), 1, "{source}");
+            assert_eq!(operands[0].text(), operand);
+        }
+        for operand in ["a |-> b", "a |=> b", "not a"] {
+            let source = format!("property p; {operator}({operand}); endproperty");
+            let parsed = parse_systemverilog(&source);
+            assert_eq!(parsed.syntax().text(), source);
+            assert!(!parsed.is_ok(), "accepted a property operand in {source}");
+        }
+    }
+}
