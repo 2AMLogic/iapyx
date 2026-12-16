@@ -419,8 +419,27 @@ impl Elaborator {
                 if expected.equivalent(supplied) {
                     return self.design().variable_storage(id);
                 }
+                let formal_dims = expected.unpacked.len();
+                let actual_dims = supplied.unpacked.len();
+                let detail = if formal_dims != actual_dims {
+                    format!(
+                        ". The unpacked dimension count is {formal_dims} for the port and {actual_dims} for the variable"
+                    )
+                } else if expected.is_vector()
+                    && supplied.is_vector()
+                    && expected.signed != supplied.signed
+                {
+                    let (formal_sign, actual_sign) = if expected.signed {
+                        ("signed", "unsigned")
+                    } else {
+                        ("unsigned", "signed")
+                    };
+                    format!(". The port is {formal_sign} and the variable is {actual_sign}")
+                } else {
+                    String::new()
+                };
                 let message = format!(
-                    "ref port `{name}` requires a type equivalent to `{expected}` (variable `{}` has type `{supplied}`)",
+                    "ref port `{name}` requires a type equivalent to `{expected}` (variable `{}` has type `{supplied}`){detail}",
                     actual.name
                 );
                 self.error(Code::Connection, loc, message);
