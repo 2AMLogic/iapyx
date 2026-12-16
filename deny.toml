@@ -2,8 +2,9 @@
 #
 # iapyx is MIT-licensed and written from scratch, so every dependency must be
 # permissively licensed and come from crates.io (CONTRIBUTING.md, "Everything
-# else"). CI runs `cargo deny check licenses sources` on every pull request;
-# run the same command locally from the repository root.
+# else"). CI runs `cargo deny --all-features check licenses sources` on every
+# pull request; run the same command locally from the repository root.
+# Without `--all-features`, a package behind an optional feature is not checked.
 
 [sources]
 # crates.io is the only source: no git dependency, no other registry.
