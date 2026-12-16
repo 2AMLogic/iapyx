@@ -1,0 +1,173 @@
+//! The `$display` probes of a design's processes, as the reference simulators
+//! print them: what the differential test compares the hierarchy against.
+//!
+//! A probe is a `$display` whose format holds `%m` (IEEE 1364-2005 §17.1.1.2),
+//! text, and `%0d` for the arguments that follow. Elaboration evaluates each
+//! argument in the scope the process stands in, so a probe prints the path of
+//! its scope and the parameters it names, `top.u0 P=7`.
+
+use iapyx_syntax::ast::AstNode;
+use iapyx_syntax::SyntaxKind::CALL;
+use iapyx_syntax::SyntaxNode;
+
+use super::eval::{self, unescape, Constants};
+use super::value::Value;
+use super::{render_path, Design, ScopeId, ScopeKind};
+
+impl Design {
+    /// Every probe of the design, one line each, in the order of the scopes.
+    /// `Err` names the first probe elaboration cannot print.
+    pub fn probe_lines(&self) -> Result<Vec<String>, String> {
+        let mut lines = Vec::new();
+        for scope in self.scopes() {
+            for process in &self.scopes[scope].processes {
+                for call in process.descendants().filter(|node| node.kind() == CALL) {
+                    let call = iapyx_syntax::ast::Call::from_syntax(call.clone());
+                    let Some(callee) = call.callee() else {
+                        continue;
+                    };
+                    if !callee.is_system() || callee.name() != Some("$display") {
+                        continue;
+                    }
+                    let Some(args) = call.args() else {
+                        continue;
+                    };
+                    let mut arguments = args.exprs();
+                    let Some(format) = arguments
+                        .next()
+                        .and_then(|argument| argument.string().map(|token| unescape(token.text())))
+                    else {
+                        continue;
+                    };
+                    if !format.contains("%m") {
+                        continue;
+                    }
+                    let mut cx = Probe {
+                        design: self,
+                        scope,
+                        errors: Vec::new(),
+                    };
+                    let line = expand(&mut cx, &format, arguments);
+                    if let Some(error) = cx.errors.into_iter().next() {
+                        return Err(error);
+                    }
+                    if let Some(line) = line {
+                        lines.push(line);
+                    }
+                }
+            }
+        }
+        Ok(lines)
+    }
+}
+
+/// Reads a format of `%m`, `%0d`, `%%` and text.
+fn expand(
+    cx: &mut Probe<'_>,
+    format: &str,
+    mut arguments: impl Iterator<Item = iapyx_syntax::ast::Expr>,
+) -> Option<String> {
+    let mut out = String::new();
+    let mut characters = format.chars();
+    while let Some(character) = characters.next() {
+        if character != '%' {
+            out.push(character);
+            continue;
+        }
+        match characters.next() {
+            Some('m') => out.push_str(&cx.display_path()),
+            Some('0') if characters.next() == Some('d') => match arguments.next() {
+                Some(argument) => out.push_str(&cx.value(argument)?.format_decimal()),
+                None => {
+                    cx.errors
+                        .push("a probe format with more `%0d` than arguments".to_owned());
+                    return None;
+                }
+            },
+            Some('%') => out.push('%'),
+            Some(other) => {
+                cx.errors.push(format!(
+                    "a probe format with the unsupported specifier `%{other}`"
+                ));
+                return None;
+            }
+            None => {
+                cx.errors.push("a probe format that ends in `%`".to_owned());
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+struct Probe<'a> {
+    design: &'a Design,
+    scope: ScopeId,
+    errors: Vec<String>,
+}
+
+impl Probe<'_> {
+    fn display_path(&self) -> String {
+        // The simulators omit the escape markers when printing %m.
+        render_path(
+            self.design
+                .scope_path(self.scope)
+                .into_iter()
+                .rev()
+                .map(|segment| {
+                    let name = segment
+                        .identifier
+                        .strip_prefix('\\')
+                        .unwrap_or(&segment.identifier);
+                    match segment.index {
+                        Some(index) => format!("{name}[{index}]"),
+                        None => name.to_owned(),
+                    }
+                }),
+        )
+    }
+
+    fn value(&mut self, argument: iapyx_syntax::ast::Expr) -> Option<Value> {
+        if let Some(token) = argument.string() {
+            return Some(Value::Str(unescape(token.text())));
+        }
+        let node = argument.node()?;
+        let value = eval::eval(self, node);
+        if matches!(value, Value::Error) {
+            None
+        } else {
+            Some(value)
+        }
+    }
+}
+
+impl Constants for Probe<'_> {
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+        let mut current = Some(self.scope);
+        while let Some(id) = current {
+            let scope = &self.design.scopes[id];
+            if let Some(value) = scope.loop_index(name) {
+                return Some((Value::integer(value), None));
+            }
+            if let Some(parameter) = scope.params.iter().find(|p| p.name == name) {
+                return Some((parameter.value.clone(), parameter.packed_range));
+            }
+            if !matches!(scope.kind, ScopeKind::Generate { .. }) {
+                break;
+            }
+            current = scope.parent;
+        }
+        self.report(
+            at,
+            format!(
+                "`{name}` does not name a parameter of `{}`",
+                self.design.path(self.scope)
+            ),
+        );
+        None
+    }
+
+    fn report(&mut self, _node: &SyntaxNode, message: String) {
+        self.errors.push(message);
+    }
+}

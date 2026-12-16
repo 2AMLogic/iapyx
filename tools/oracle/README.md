@@ -107,14 +107,15 @@ commands and `smoke`.
 
 The `pinned-oracles` job then puts this directory on `PATH`, so `iverilog`,
 `vvp` and `verilator` resolve to the wrappers, sets `IAPYX_REQUIRE_ORACLES=1`
-and runs `cargo test -p iapyx-value --test differential -- --nocapture` and
-`cargo test -p iapyx-preproc --test differential -- --nocapture`: the value
-library's and the preprocessor's differential tests against the pinned pair.
-With that variable set, a simulator missing from `PATH` fails these two
-tests, because in that job a missing wrapper is a defect and not a machine
+and runs `cargo test -p iapyx-value --test differential -- --nocapture`,
+`cargo test -p iapyx-preproc --test differential -- --nocapture` and
+`cargo test -p iapyx --test elaboration_differential -- --nocapture`: the
+value library's, the preprocessor's and elaboration's differential tests
+against the pinned pair. With that variable set, a simulator missing from
+`PATH` fails these tests, because in that job a missing wrapper is a defect and not a machine
 without the simulator, and a simulator that reports another version than the
 pinned one fails them too, so a required run never measures another build.
-Locally, without the variable, the same two tests print `SKIP` for each
+Locally, without the variable, the same three tests print `SKIP` for each
 simulator that is not installed and pass, whatever version they find.
 
 A third step runs under the same variable: once the pinned conformance suite
@@ -122,7 +123,7 @@ is fetched, `cargo test -p iapyx-syntax --test conformance -- --nocapture`,
 the syntax parser's differential parse of that suite against `iverilog` in
 its Verilog-2005 mode ([`tools/conformance`](../conformance/README.md)). It
 requires `iverilog` and the fetched suite, so a missing one fails the step,
-and, as in the two tests above, an `iverilog` that reports another version
+and, as in the three tests above, an `iverilog` that reports another version
 than the pinned one fails it too; the test prints the version it finds, so
 a recorded run names it. `IAPYX_CONFORMANCE_IVERILOG` overrides the lookup
 of the binary that is measured, and the version check reads that same
