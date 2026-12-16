@@ -92,13 +92,16 @@ impl Value {
         }
     }
 
-    /// Whether an integral value is true: `x` when an unknown bit makes the
-    /// answer ambiguous (IEEE 1364-2005 §5.1.9).
+    /// Whether a value is true: `x` when an unknown bit makes the answer
+    /// ambiguous (IEEE 1364-2005 §5.1.9). A string is an unsigned vector in
+    /// an expression, eight bits a character, so it is true when a byte is
+    /// not zero (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9).
     pub fn truth(&self) -> Option<bool> {
         match self {
             Value::Int(bits, _) => bits.truth(),
             Value::Real(real) => Some(*real != 0.0),
-            Value::Str(_) | Value::Error => None,
+            Value::Str(text) => Some(text.bytes().any(|byte| byte != 0)),
+            Value::Error => None,
         }
     }
 

@@ -118,6 +118,15 @@ const ACCEPTED: &[(&str, &str)] = &[
         ),
     ),
     (
+        "string_generate_condition",
+        concat!(
+            "module top; wire w;\n",
+            "  if (\"abc\") begin : g wire y; end\n",
+            "  assign w = g.y;\n",
+            "endmodule\n",
+        ),
+    ),
+    (
         "declared_before_the_use",
         "module top; wire a = 1; wire y = a; initial $display(y); endmodule\n",
     ),
