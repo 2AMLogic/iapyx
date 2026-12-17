@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-17T05:28:35Z (snapshot; compare against live labels)_
+_Generated: 2026-12-17T08:43:23Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -53,15 +53,15 @@ Issues currently being built (`loom:building`).
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#256**: Share the Icarus compile-and-run sequence between value and typing tests
-- **#258**: Packed struct arrays return flat bit indices and bounds in constant expressions
+- **#271**: Share the by-path Python module loader across the command-line tools
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#244**: feat(elab): run constant function calls in constant expressions
-- **#251**: feat(typing): read type-keyed assignment patterns of struct constants
+- **#272**: refactor: share one by-path module loader across the tools
+- **#273**: feat(typing): read type keys of fixed-size array patterns
+- **#274**: fix(names): compare interface port array dimensions with its actual
 
 ## Approved (Awaiting Merge)
 
@@ -71,7 +71,6 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11 *(held: champion critical-file hold)*
 - **#232**: fix: read a string literal's escapes with one decoder in every stage — closes #226 *(held: champion critical-file hold)*
 - **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249 *(held: champion critical-file hold)*
-- **#259**: test: share the Icarus compile-and-run sequence between suites — closes #256
 
 ## Proposed
 
@@ -81,7 +80,6 @@ Issues carrying `loom:curated`.
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes *(curated)*
-- **#258**: Packed struct arrays return flat bit indices and bounds in constant expressions *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -104,11 +102,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 10 |
+| In Progress (`loom:building`) | 9 |
 | Held, no other bucket | 0 |
-| PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 5 |
-| Curated | 5 |
+| PRs awaiting review | 3 |
+| Approved PRs awaiting merge | 4 |
+| Curated | 4 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
