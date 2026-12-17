@@ -446,7 +446,9 @@ impl Evaluator<'_> {
     /// constant, known index inside the range; an index shall be named once
     /// and a `default` written once. An entry that breaks a rule is an error
     /// at the entry, and elements that no entry and no `default` give a
-    /// value are an error at the pattern.
+    /// value are an error at the pattern. The entries are read by the scan
+    /// a struct's pattern shares, each key resolved to the element it
+    /// names.
     fn keyed_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -466,94 +468,56 @@ impl Evaluator<'_> {
         let Some(count) = count else {
             return self.error(node.text_range(), "the array has too many elements");
         };
-        // A value of another form is reported before an entry is read.
-        if let Some(reported) = self.unread_value(items) {
-            return reported;
-        }
-        let declared_bits = target.value_bits();
-        let mut bits = declared_bits.unwrap_or(0);
-        if let Err(message) = checked_total(bits, "the constant") {
-            return self.error(node.text_range(), message);
-        }
-        // The declared width already reserves one byte for each string.
-        let included_bytes = usize::from(declared_bits.is_some());
-        // Only a value asks for the elements to be held.
-        let mut elements: Vec<Option<Value>> = if want { vec![None; count] } else { Vec::new() };
-        let mut named = vec![false; count];
-        let mut default = None;
-        for item in items {
-            match key_of(item) {
-                Key::Default => {
-                    if default.replace(item).is_some() {
-                        return self.error(
-                            item.syntax().text_range(),
-                            "the assignment pattern has a `default` entry already",
-                        );
-                    }
+        let keyed = match self.keyed_entries(pattern, target, items, count, want, |this, key, named| {
+            let number = match this.pattern_key(key) {
+                Index::Known { number } => number,
+                Index::Unknown => {
+                    return Err(this.error(
+                        key.text_range(),
+                        format!(
+                            "the index `{}` of an entry of an assignment pattern has an `x` or a `z`",
+                            key.text()
+                        ),
+                    ));
                 }
-                Key::Expression(key) => {
-                    let number = match self.pattern_key(&key) {
-                        Index::Known { number } => number,
-                        Index::Unknown => {
-                            return self.error(
-                                key.text_range(),
-                                format!(
-                                    "the index `{}` of an entry of an assignment pattern has an `x` or a `z`",
-                                    key.text()
-                                ),
-                            )
-                        }
-                        Index::Broken => return Self::poison(),
-                    };
-                    let Some(position) = range.position(number) else {
-                        return self.error(
-                            key.text_range(),
-                            format!(
-                                "the index `{number}` is outside `{range}`, the declared range of `{target}`"
-                            ),
-                        );
-                    };
-                    if named[position] {
-                        return self.error(
-                            key.text_range(),
-                            format!(
-                                "two entries of the assignment pattern give a value to element `{number}` of `{target}`"
-                            ),
-                        );
-                    }
-                    let evaluated = self.pattern_value(item, element, want);
-                    if evaluated.ty == DataType::Error {
-                        return evaluated;
-                    }
-                    named[position] = true;
-                    if let Some(value) = evaluated.value {
-                        bits += value.additional_string_bits(included_bytes);
-                        if let Err(message) = checked_total(bits, "the constant") {
-                            return self.error(node.text_range(), message);
-                        }
-                        elements[position] = Some(value);
-                    }
-                }
-                Key::Positional | Key::Type => unreachable!("the form of the pattern was read"),
+                Index::Broken => return Err(Self::poison()),
+            };
+            let Some(position) = range.position(number) else {
+                return Err(this.error(
+                    key.text_range(),
+                    format!(
+                        "the index `{number}` is outside `{range}`, the declared range of `{target}`"
+                    ),
+                ));
+            };
+            if named[position] {
+                return Err(this.error(
+                    key.text_range(),
+                    format!(
+                        "two entries of the assignment pattern give a value to element `{number}` of `{target}`"
+                    ),
+                ));
             }
-        }
-        let missing: Vec<usize> = named
-            .iter()
-            .enumerate()
-            .filter_map(|(position, named)| (!*named).then_some(position))
-            .collect();
-        if let Some(item) = default {
+            Ok((position, element))
+        }) {
+            Ok(keyed) => keyed,
+            Err(reported) => return reported,
+        };
+        let missing = keyed.missing();
+        let mut values = keyed.values;
+        let mut bits = keyed.bits;
+        if let Some(item) = keyed.default {
             let evaluated = self.pattern_value(item, element, want && !missing.is_empty());
             if evaluated.ty == DataType::Error {
                 return evaluated;
             }
             if let Some(value) = evaluated.value {
-                bits += value.additional_string_bits(included_bytes) * missing.len() as u128;
+                bits += value.additional_string_bits(keyed.included_bytes) * missing.len() as u128;
                 if let Err(message) = checked_total(bits, "the constant") {
                     return self.error(node.text_range(), message);
                 }
                 for position in missing {
-                    elements[position] = Some(value.clone());
+                    values[position] = Some(value.clone());
                 }
             }
         } else if !missing.is_empty() {
@@ -561,7 +525,7 @@ impl Evaluator<'_> {
         }
         let values = want.then(|| {
             Value::Array(
-                elements
+                values
                     .into_iter()
                     .map(|element| element.expect("every element has a value"))
                     .collect(),
@@ -579,7 +543,9 @@ impl Evaluator<'_> {
     /// shall be the name of a member of the struct; a member shall be named
     /// once and a `default` written once. An entry that breaks a rule is an
     /// error at the entry, at its key, and members that no entry and no
-    /// `default` give a value are an error at the pattern.
+    /// `default` give a value are an error at the pattern. The entries are
+    /// read by the scan an array's pattern shares, each key resolved to the
+    /// member it names.
     fn member_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -589,70 +555,31 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let node = pattern.syntax();
-        // A value of another form is reported before an entry is read.
-        if let Some(reported) = self.unread_value(items) {
-            return reported;
-        }
-        let declared_bits = target.value_bits();
-        let mut bits = declared_bits.unwrap_or(0);
-        if let Err(message) = checked_total(bits, "the constant") {
-            return self.error(node.text_range(), message);
-        }
-        // The declared width already reserves one byte for each string.
-        let included_bytes = usize::from(declared_bits.is_some());
-        // Only a value asks for the members to be held.
-        let count = record.members.len();
-        let mut members: Vec<Option<Value>> = if want { vec![None; count] } else { Vec::new() };
-        let mut named = vec![false; count];
-        let mut default = None;
-        for item in items {
-            match key_of(item) {
-                Key::Default => {
-                    if default.replace(item).is_some() {
-                        return self.error(
-                            item.syntax().text_range(),
-                            "the assignment pattern has a `default` entry already",
-                        );
-                    }
-                }
-                Key::Expression(key) => {
-                    let Some(index) = member_index(record, &key) else {
-                        return self.error(
-                            key.text_range(),
-                            format!("`{}` does not name a member of `{target}`", key.text()),
-                        );
-                    };
-                    if named[index] {
-                        return self.error(
-                            key.text_range(),
-                            format!(
-                                "two entries of the assignment pattern give a value to member `{}` of `{target}`",
-                                record.members[index].name
-                            ),
-                        );
-                    }
-                    let evaluated = self.pattern_value(item, &record.members[index].ty, want);
-                    if evaluated.ty == DataType::Error {
-                        return evaluated;
-                    }
-                    named[index] = true;
-                    if let Some(value) = evaluated.value {
-                        bits += value.additional_string_bits(included_bytes);
-                        if let Err(message) = checked_total(bits, "the constant") {
-                            return self.error(node.text_range(), message);
-                        }
-                        members[index] = Some(value);
-                    }
-                }
-                Key::Positional | Key::Type => unreachable!("the form of the pattern was read"),
+        let keyed = match self.keyed_entries(pattern, target, items, record.members.len(), want, |this, key, named| {
+            let Some(index) = member_index(record, key) else {
+                return Err(this.error(
+                    key.text_range(),
+                    format!("`{}` does not name a member of `{target}`", key.text()),
+                ));
+            };
+            if named[index] {
+                return Err(this.error(
+                    key.text_range(),
+                    format!(
+                        "two entries of the assignment pattern give a value to member `{}` of `{target}`",
+                        record.members[index].name
+                    ),
+                ));
             }
-        }
-        let missing: Vec<usize> = named
-            .iter()
-            .enumerate()
-            .filter_map(|(index, named)| (!*named).then_some(index))
-            .collect();
-        if let Some(item) = default {
+            Ok((index, &record.members[index].ty))
+        }) {
+            Ok(keyed) => keyed,
+            Err(reported) => return reported,
+        };
+        let missing = keyed.missing();
+        let mut members = keyed.values;
+        let mut bits = keyed.bits;
+        if let Some(item) = keyed.default {
             // Members of one type read the default once, and each of them
             // takes its value; the bytes of every string are counted before
             // any is copied.
@@ -671,7 +598,8 @@ impl Evaluator<'_> {
                     return evaluated;
                 }
                 if let Some(value) = evaluated.value {
-                    bits += value.additional_string_bits(included_bytes) * indices.len() as u128;
+                    bits +=
+                        value.additional_string_bits(keyed.included_bytes) * indices.len() as u128;
                     given.push((indices, value));
                 }
             }
@@ -695,6 +623,81 @@ impl Evaluator<'_> {
             )
         });
         Evaluated::new(target.clone(), values)
+    }
+
+    /// Reads the entries of a keyed assignment pattern, `'{ ... }` at
+    /// `pattern`, for a value of `target` with `count` slots, in the order
+    /// they are written (IEEE 1800-2017 §10.9), and leaves its `default`
+    /// to the path that reads it. `resolve` gives the slot a key names and
+    /// the type of the value written for it; it reads `named` to refuse a
+    /// slot an earlier entry names, and its `Err` is what it reported at
+    /// the key. A `default` is written once. Each explicit value is read in
+    /// the type of its slot, as a positional pattern reads it, and the
+    /// bytes of its strings are charged to the constant, whose declared
+    /// width is checked before the first entry. `Err` is what was reported,
+    /// at an entry or at the pattern. A slot is known to be named whether
+    /// or not a value is asked for.
+    fn keyed_entries<'i, 't>(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        target: &DataType,
+        items: &'i [ast::PatternItem],
+        count: usize,
+        want: bool,
+        mut resolve: impl FnMut(
+            &mut Self,
+            &SyntaxNode,
+            &[bool],
+        ) -> Result<(usize, &'t DataType), Evaluated>,
+    ) -> Result<Keyed<'i>, Evaluated> {
+        let node = pattern.syntax();
+        // A value of another form is reported before an entry is read.
+        if let Some(reported) = self.unread_value(items) {
+            return Err(reported);
+        }
+        let declared_bits = target.value_bits();
+        let bits = declared_bits.unwrap_or(0);
+        if let Err(message) = checked_total(bits, "the constant") {
+            return Err(self.error(node.text_range(), message));
+        }
+        let mut keyed = Keyed {
+            named: vec![false; count],
+            // Only a value asks for the slots to be held.
+            values: if want { vec![None; count] } else { Vec::new() },
+            default: None,
+            bits,
+            // The declared width already reserves one byte for each string.
+            included_bytes: usize::from(declared_bits.is_some()),
+        };
+        for item in items {
+            match key_of(item) {
+                Key::Default => {
+                    if keyed.default.replace(item).is_some() {
+                        return Err(self.error(
+                            item.syntax().text_range(),
+                            "the assignment pattern has a `default` entry already",
+                        ));
+                    }
+                }
+                Key::Expression(key) => {
+                    let (slot, ty) = resolve(self, &key, &keyed.named)?;
+                    let evaluated = self.pattern_value(item, ty, want);
+                    if evaluated.ty == DataType::Error {
+                        return Err(evaluated);
+                    }
+                    keyed.named[slot] = true;
+                    if let Some(value) = evaluated.value {
+                        keyed.bits += value.additional_string_bits(keyed.included_bytes);
+                        if let Err(message) = checked_total(keyed.bits, "the constant") {
+                            return Err(self.error(node.text_range(), message));
+                        }
+                        keyed.values[slot] = Some(value);
+                    }
+                }
+                Key::Positional | Key::Type => unreachable!("the form of the pattern was read"),
+            }
+        }
+        Ok(keyed)
     }
 
     fn positional_pattern<'a>(
@@ -838,6 +841,34 @@ enum Key {
     Expression(SyntaxNode),
     /// A data type before a `:`, as `int:`.
     Type,
+}
+
+/// What a scan of the entries of a keyed assignment pattern found, before
+/// the pattern's `default` is read.
+struct Keyed<'a> {
+    /// Whether each slot is named by an entry, whether or not a value is
+    /// asked for.
+    named: Vec<bool>,
+    /// The value each named slot takes, when a value is asked for.
+    values: Vec<Option<Value>>,
+    /// The `default` entry, when the pattern writes one.
+    default: Option<&'a ast::PatternItem>,
+    /// The bits of the constant so far: its declared width and the bytes of
+    /// the strings beyond one that each explicit entry gives.
+    bits: u128,
+    /// The bytes of each string its declared width already counts.
+    included_bytes: usize,
+}
+
+impl Keyed<'_> {
+    /// The slots no entry names, in order.
+    fn missing(&self) -> Vec<usize> {
+        self.named
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, named)| (!*named).then_some(slot))
+            .collect()
+    }
 }
 
 fn key_of(item: &ast::PatternItem) -> Key {
