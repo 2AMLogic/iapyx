@@ -17,10 +17,11 @@ use iapyx_syntax::syntax::SyntaxNode;
 use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
 
-use super::build::Builder;
+use super::build::{Builder, PendingType};
 use super::path::{Link, Path, Segment};
 use super::symbol::{
-    Element as DesignElement, ElementKind, Export, Instance, Scope, ScopeKind, Symbol, SymbolKind,
+    Direction, Element as DesignElement, ElementKind, Export, Instance, Scope, ScopeKind, Symbol,
+    SymbolKind, WildcardImport,
 };
 use super::{
     opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, Site, SymbolId,
@@ -39,7 +40,7 @@ pub(crate) enum Miss {
 }
 
 /// Where a name is used: its file and where it starts.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Use {
     pub file: FileId,
     pub start: TextSize,
@@ -52,6 +53,22 @@ impl Use {
             start: node.text_range().start,
         }
     }
+
+    fn follows(self, file: FileId, declaration: &SyntaxNode) -> bool {
+        Self::at(file, declaration) < self
+    }
+}
+
+/// Operations whose lexical bindings depend on earlier source locations.
+pub(super) enum OrderedUse {
+    Name(ScopeId, String),
+    Base(ElementId, ast::PathExpr),
+    Export {
+        element: ElementId,
+        package: ElementId,
+        member: String,
+        item: SyntaxNode,
+    },
 }
 
 /// The methods every value of a built-in type has, the array methods of
@@ -382,6 +399,14 @@ enum ProblemKind {
     /// The port names a modport the interface it is connected to does not
     /// declare.
     NoModport(ElementId),
+    /// The connection names a modport other than the one the port names; the
+    /// two shall be identical (§25.5): the interface, the modport the port
+    /// names and the modport the connection names.
+    OtherModport {
+        interface: ElementId,
+        declared: String,
+        named: String,
+    },
     /// The expression is a hierarchical reference that resolves through
     /// what the string names: an arrayed instance or a generate block,
     /// which the actual of an interface port shall not (§25.3).
@@ -678,7 +703,10 @@ fn declared_before(t: &Tables, scope: ScopeId, symbol: SymbolId, used: Option<Us
         return true;
     };
     let declaration = &t.symbols[symbol];
-    if declaration.scope != scope {
+    if let Some((file, node)) = t.scopes[scope].explicit_import_sites.get(&declaration.name) {
+        return used.follows(*file, node);
+    }
+    if declaration.scope != scope || used.follows(declaration.file, &declaration.node) {
         return true;
     }
     let global = |element: ElementId| {
@@ -691,12 +719,62 @@ fn declared_before(t: &Tables, scope: ScopeId, symbol: SymbolId, used: Option<Us
     let ordered = match &declaration.kind {
         SymbolKind::Net | SymbolKind::Var | SymbolKind::Port { .. } => true,
         SymbolKind::Function | SymbolKind::Task => false,
-        SymbolKind::Element(element) => {
-            t.scopes[scope].kind == ScopeKind::Unit && !global(*element)
+        SymbolKind::Element(element) if t.scopes[scope].kind == ScopeKind::Unit => {
+            !global(*element)
         }
-        _ => t.scopes[scope].kind == ScopeKind::Unit,
+        // A class declared in a module or package hides a wildcard name like
+        // a typedef does (§26.3, §8.2).
+        SymbolKind::Element(element) if t.elements[*element].kind == ElementKind::Class => {
+            t.scopes[scope].wildcard_imports.iter().any(|import| {
+                wildcard_candidate(t, import, &declaration.name, Some(used)).is_some()
+            })
+        }
+        _ if t.scopes[scope].kind == ScopeKind::Unit => true,
+        // §26.3 searches for a locally visible declaration at the reference.
+        // A later parameter or type cannot hide an available wildcard name.
+        // In the absence of a matching import, retain ordinary forward lookup.
+        SymbolKind::Param { .. }
+        | SymbolKind::TypeParam { .. }
+        | SymbolKind::Typedef { .. }
+        | SymbolKind::EnumLiteral
+        | SymbolKind::Event
+        | SymbolKind::Specparam
+        | SymbolKind::Nettype
+        | SymbolKind::Genvar => t.scopes[scope]
+            .wildcard_imports
+            .iter()
+            .any(|import| wildcard_candidate(t, import, &declaration.name, Some(used)).is_some()),
+        _ => false,
     };
-    !ordered || (declaration.file, declaration.node.text_range().start) < (used.file, used.start)
+    !ordered
+}
+
+fn wildcard_candidate(
+    t: &Tables,
+    import: &WildcardImport,
+    name: &str,
+    used: Option<Use>,
+) -> Option<(ElementId, SymbolId)> {
+    if used.is_some_and(|used| !used.follows(import.file, &import.node)) {
+        return None;
+    }
+    let package = import.package?;
+    Some((package, exported(t, package, name)?))
+}
+
+/// The immediate packages through which this scope imported the same symbol.
+struct WildcardBinding {
+    scope: ScopeId,
+    packages: Vec<ElementId>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ActiveWildcard {
+    symbol: SymbolId,
+    package: ElementId,
+    reference: Use,
+    /// A named export can appear before the import that makes it visible.
+    visible_from: Use,
 }
 
 /// Finds the simple name `name` as seen from `start`: each scope up to
@@ -709,41 +787,56 @@ fn lookup(
     start: ScopeId,
     name: &str,
     used: Option<Use>,
-) -> Result<(ScopeId, SymbolId), Miss> {
+) -> Result<(SymbolId, Option<WildcardBinding>), Miss> {
     let mut scope = Some(start);
     let mut later = None;
     while let Some(id) = scope {
-        if let Some(&symbol) = t.scopes[id].symbols.get(name) {
-            if declared_before(t, id, symbol, used) {
-                return Ok((id, symbol));
+        let current = &t.scopes[id];
+        let active = current
+            .active_wildcards
+            .get(name)
+            .filter(|active| used.is_none_or(|used| used >= active.visible_from));
+        if let Some(&symbol) = current.symbols.get(name) {
+            let explicit = current.explicit_import_sites.contains_key(name);
+            if declared_before(t, id, symbol, used) && !(explicit && active.is_some()) {
+                return Ok((symbol, None));
             }
-            later = later.or(Some(symbol));
+            if !explicit {
+                later = later.or(Some(symbol));
+            }
         }
         if let Some(base) = t.scopes[id]
             .element
             .and_then(|element| t.elements[element].base)
         {
             if let Some(member) = t.class_member(base, name) {
-                return Ok((id, member));
+                return Ok((member, None));
             }
         }
+        if let Some(active) = active {
+            return Ok((active.symbol, None));
+        }
         let mut found: Vec<(ElementId, SymbolId)> = Vec::new();
-        for import in &t.scopes[id].wildcard_imports {
-            if let Some(package) = import.package {
-                if let Some(symbol) = exported(t, package, name) {
-                    if !found.iter().any(|&(_, other)| other == symbol) {
-                        found.push((package, symbol));
-                    }
+        for import in &current.wildcard_imports {
+            if let Some(candidate) = wildcard_candidate(t, import, name, used) {
+                if !found.contains(&candidate) {
+                    found.push(candidate);
                 }
             }
         }
-        if found.len() == 1 {
-            return Ok((id, found[0].1));
-        }
-        if found.len() > 1 {
-            return Err(Miss::Ambiguous(
-                found.iter().map(|&found| found.0).collect(),
-            ));
+        if let Some(&(_, symbol)) = found.first() {
+            let unambiguous = found.iter().all(|&(_, candidate)| candidate == symbol);
+            let packages = found.into_iter().map(|(package, _)| package).collect();
+            if unambiguous {
+                return Ok((
+                    symbol,
+                    Some(WildcardBinding {
+                        scope: id,
+                        packages,
+                    }),
+                ));
+            }
+            return Err(Miss::Ambiguous(packages));
         }
         scope = t.scopes[id].parent;
     }
@@ -756,6 +849,11 @@ fn lookup(
 /// The original declaration published by a package (§26.6).
 fn exported(t: &Tables, package: ElementId, name: &str) -> Option<SymbolId> {
     let package = &t.elements[package];
+    // A successfully re-exported name keeps its origin even if a later,
+    // conflicting local declaration is present during error recovery.
+    if let Some(&symbol) = package.reexports.get(name) {
+        return Some(symbol);
+    }
     t.scopes[package.scope]
         .symbols
         .get(name)
@@ -764,7 +862,6 @@ fn exported(t: &Tables, package: ElementId, name: &str) -> Option<SymbolId> {
             t.symbols[id].scope == package.scope
                 && !matches!(t.symbols[id].kind, SymbolKind::Imported { .. })
         })
-        .or_else(|| package.reexports.get(name).copied())
 }
 
 fn join(names: &[&str]) -> String {
@@ -808,6 +905,94 @@ fn import_parts(item: &SyntaxNode) -> (Option<String>, Option<String>, bool) {
     (package, rest, wildcard)
 }
 
+struct MethodArgument {
+    name: String,
+    direction: &'static str,
+    default: Option<SyntaxNode>,
+}
+
+fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
+    let mut arguments = Vec::new();
+    let mut direction = "input";
+    for list in node
+        .children()
+        .filter(|n| matches!(n.kind(), ARG_LIST | BLOCK_ITEM))
+    {
+        for port in list.child_nodes(TF_PORT).map(ast::TfPort::from_syntax) {
+            if let Some(explicit) = port.direction().and_then(Direction::parse) {
+                direction = if port.is_const() {
+                    "const ref"
+                } else {
+                    explicit.as_str()
+                };
+            }
+            if let Some(name) = port.name() {
+                arguments.push(MethodArgument {
+                    name: path::identifier_text(name).to_owned(),
+                    direction,
+                    default: port.default_value(),
+                });
+            }
+        }
+    }
+    arguments
+}
+
+/// IEEE 1800 §8.24 permits omitting a prototype default. A default repeated
+/// in the definition must be syntactically identical.
+fn method_argument_mismatch(
+    method: &str,
+    prototype: &SyntaxNode,
+    definition: &SyntaxNode,
+) -> Option<String> {
+    fn tokens(node: &SyntaxNode) -> impl Iterator<Item = (iapyx_syntax::SyntaxKind, &str)> {
+        node.descendant_tokens()
+            .filter(|token| !token.is_trivia())
+            .map(|token| {
+                let text = node.text_at(token.text_range());
+                match token.kind() {
+                    ESCAPED_IDENT => (IDENT, path::identifier_text(text)),
+                    kind => (kind, text),
+                }
+            })
+    }
+
+    let declared = method_arguments(prototype);
+    let given = method_arguments(definition);
+    if given.len() != declared.len() {
+        return Some(format!(
+            "declares {} arguments where the prototype of `{method}` declares {}",
+            given.len(),
+            declared.len()
+        ));
+    }
+    for (given, declared) in given.iter().zip(declared) {
+        let name = &given.name;
+        if *name != declared.name {
+            return Some(format!(
+                "declares the argument `{name}` where the prototype of `{method}` declares `{}`",
+                declared.name
+            ));
+        }
+        if given.direction != declared.direction {
+            return Some(format!(
+                "declares argument `{name}` with direction `{}` where the prototype declares `{}`",
+                given.direction, declared.direction
+            ));
+        }
+        if let Some(default) = &given.default {
+            if !declared
+                .default
+                .as_ref()
+                .is_some_and(|other| tokens(default).eq(tokens(other)))
+            {
+                return Some(format!("specifies a default for argument `{name}` without an identical default in the prototype"));
+            }
+        }
+    }
+    None
+}
+
 impl Builder {
     fn tables(&self) -> Tables<'_> {
         Tables {
@@ -848,8 +1033,9 @@ impl Builder {
             }
             for &scope in &scopes {
                 self.resolve_imports(scope);
-                self.resolve_base(scope);
             }
+            let exports = self.collect_exports(element);
+            self.resolve_bases_and_wildcards(&scopes, exports);
             for &scope in &scopes {
                 self.resolve_types(scope);
             }
@@ -861,14 +1047,15 @@ impl Builder {
         }
         for &scope in &other {
             self.resolve_imports(scope);
-            self.resolve_base(scope);
         }
+        self.resolve_bases_and_wildcards(&other, Vec::new());
         for &scope in &other {
             self.resolve_types(scope);
             if let Some(element) = self.scopes[scope].element {
                 self.finalize_ports(element);
             }
         }
+        self.check_port_dimensions();
         self.resolve_type_members();
         self.resolve_targets();
         self.check_recursion();
@@ -876,30 +1063,434 @@ impl Builder {
         for scope in other {
             self.resolve_names(scope);
         }
+        self.check_wildcard_conflicts();
+    }
+
+    /// An interface port declares unpacked dimensions (IEEE 1800 A.1.3),
+    /// each a constant range or a constant expression (A.2.5), so that each
+    /// dimension of the port has a size to compare with the dimension of the
+    /// array connected to it (§23.3.3.5). Variable dimensions are reported
+    /// where they are written.
+    fn check_port_dimensions(&mut self) {
+        // Classifying a dimension resolves its name as the walk does; what
+        // that activates is the walk's to record, so it is put back.
+        let active: Vec<_> = self
+            .scopes
+            .iter()
+            .map(|scope| scope.active_wildcards.clone())
+            .collect();
+        self.check_port_dimensions_in();
+        for (scope, active) in self.scopes.iter_mut().zip(active) {
+            scope.active_wildcards = active;
+        }
+    }
+
+    fn check_port_dimensions_in(&mut self) {
+        for symbol in 0..self.symbols.len() {
+            let declaration = &self.symbols[symbol];
+            if !matches!(declaration.kind, SymbolKind::InterfacePort { .. }) {
+                continue;
+            }
+            let file = declaration.file;
+            let declaration_scope = declaration.scope;
+            let port = declaration.name.clone();
+            let owner = self
+                .element_of(declaration.scope)
+                .map_or(String::new(), |element| self.elements[element].name.clone());
+            for dimension in self.dimensions_of(symbol) {
+                let Some(dimension) = ast::UnpackedDimension::cast(dimension) else {
+                    continue;
+                };
+                let kind = if dimension.is_unbounded() {
+                    "an unsized"
+                } else if dimension.is_associative() {
+                    "an associative array"
+                } else if dimension.is_queue() {
+                    "a queue"
+                } else if self.names_type(declaration_scope, file, &dimension) {
+                    "an associative array"
+                } else {
+                    continue;
+                };
+                let node = dimension.syntax();
+                let text = node.text();
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "the interface port `{port}` of `{owner}` declares {kind} dimension `{text}`: each dimension of an array of interface ports shall have a size"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Whether the one expression of a dimension is the name of a type, the
+    /// index type of an associative array (§7.8): `[index_t]` after
+    /// `typedef int index_t;`, `[pk::index_t]` or a type parameter, while a
+    /// parameter in brackets is a size. The full path is resolved where it
+    /// is written, so an import or declaration that follows it is not seen.
+    fn names_type(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        dimension: &ast::UnpackedDimension,
+    ) -> bool {
+        let Some(size) = dimension.size() else {
+            return false;
+        };
+        let path = if size.kind() == PATH_EXPR {
+            Some(size)
+        } else {
+            let mut inner = size.children();
+            inner
+                .next()
+                .filter(|first| first.kind() == PATH_EXPR && inner.next().is_none())
+        };
+        let Some(path) = path else {
+            return false;
+        };
+        let parsed = path::parse(&path);
+        let reported = self.diagnostics.len();
+        let resolved = self.resolve_path(scope, file, &path, &parsed, PathUse::Value, None);
+        // The walk reports what does not resolve; only the kind is wanted.
+        self.diagnostics.truncate(reported);
+        resolved
+            .target
+            .is_some_and(|target| self.require_type(target).is_ok())
+    }
+
+    /// The declarations of methods outside their class, `function C::m` (IEEE
+    /// 1800 §8.24): the class declares the prototype, `extern function int
+    /// m(...)`, and the declaration outside gives the method its body, whose
+    /// names are read in the class, then in the scopes that enclose it. The
+    /// declaration shall follow the class and be in the scope of the class,
+    /// shall match the prototype, and shall be the only one for the method.
+    /// Each it is not is reported at the declaration.
+    pub(super) fn resolve_out_of_block(&mut self) {
+        for (scope, file, node, kind) in std::mem::take(&mut self.out_of_block) {
+            let Some(name) = node.child_node(NAME) else {
+                continue;
+            };
+            let Some(path) = name.child_node(PATH_EXPR) else {
+                continue;
+            };
+            let parsed = path::parse(&path);
+            if parsed.links.first() != Some(&path::Link::Scope) {
+                continue;
+            }
+            if parsed.segments.len() > 2 {
+                // The class of a nested method is found through its outer
+                // class; resolving that is deferred (#180), so say so.
+                let written = parsed.text();
+                self.error(
+                    file,
+                    path.text_range(),
+                    format!("the declaration of `{written}` outside a nested class is not resolved by name resolution yet"),
+                );
+                continue;
+            }
+            if parsed.segments.len() != 2 {
+                continue;
+            }
+            let written = parsed.text();
+            let at = path.text_range();
+            let class = &parsed.segments[0].text;
+            let method = &parsed.segments[1].text;
+            let declared = self.scopes[scope].symbols.get(class).copied();
+            let class_element = declared.and_then(|symbol| match self.symbols[symbol].kind {
+                SymbolKind::Element(element) => Some(element),
+                _ => None,
+            });
+            let Some(element) =
+                class_element.filter(|&element| self.elements[element].kind == ElementKind::Class)
+            else {
+                let elsewhere = self
+                    .elements
+                    .iter()
+                    .any(|element| element.kind == ElementKind::Class && &element.name == class);
+                let rule = if elsewhere {
+                    "a declaration outside the class shall be in the scope of the class"
+                } else {
+                    "a declaration outside the class names the class that declares the method"
+                };
+                let what = if elsewhere {
+                    format!("is declared in another scope than the class `{class}`")
+                } else {
+                    format!("names `{class}`, which the scope does not declare as a class")
+                };
+                self.error(file, at, format!("`{written}` {what}: {rule} ({written})"));
+                continue;
+            };
+            let class_file = self.elements[element].file;
+            let class_end = self.elements[element].node.text_range().end;
+            if (class_file, class_end) > (file, node.text_range().start) {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` is declared before the class `{class}`: a declaration outside the class shall follow the class declaration ({written})"
+                    ),
+                );
+                continue;
+            }
+            let class_scope = self.elements[element].scope;
+            let prototype = self.scopes[class_scope].symbols.get(method).copied();
+            let (symbol, prototype_kind) = match prototype
+                .map(|symbol| (symbol, &self.symbols[symbol].kind))
+            {
+                Some((symbol, SymbolKind::Function)) => (symbol, ScopeKind::Function),
+                Some((symbol, SymbolKind::Task)) => (symbol, ScopeKind::Task),
+                _ => {
+                    self.error(
+                        file,
+                        at,
+                        format!(
+                            "`{class}` declares no method `{method}` for the declaration outside the class to give a body ({written})"
+                        ),
+                    );
+                    continue;
+                }
+            };
+            let in_class = self.symbols[symbol].node.clone();
+            if !self.extern_methods.contains(&symbol) {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "the method `{method}` of `{class}` has its body in the class, and `{written}` declares it again ({written})"
+                    ),
+                );
+                continue;
+            }
+            if kind != prototype_kind {
+                let (prototype, written_as) = match kind {
+                    ScopeKind::Task => ("function", "a task"),
+                    _ => ("task", "a function"),
+                };
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "the prototype of `{method}` in `{class}` is a {prototype} and `{written}` {written_as}; the declaration outside the class shall match the prototype ({written})"
+                    ),
+                );
+                continue;
+            }
+            let Some(inner) = self.symbols[symbol].members else {
+                continue;
+            };
+            if let Some((first, first_file)) = self.out_of_block_bodies.get(&inner) {
+                let mut where_ = self.position(*first_file, first.text_range());
+                if *first_file != file {
+                    where_ = format!("{}:{where_}", self.files[*first_file].name);
+                }
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` is declared outside the class again: the first declaration is at {where_} ({written})"
+                    ),
+                );
+                continue;
+            }
+            if let Some(difference) = method_argument_mismatch(method, &in_class, &node) {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` {difference}; the declaration outside the class shall match the prototype ({written})"
+                    ),
+                );
+                continue;
+            }
+            // The body is the body of the prototype: its locals belong to
+            // the scope of the method, whose parent is the class.
+            self.out_of_block_bodies.insert(inner, (node.clone(), file));
+            for item in node.child_nodes(BLOCK_ITEM) {
+                self.declare_item(inner, file, ast::Item::from_node(item));
+            }
+            self.walk_statements(inner, file, &node);
+            // The name of the class is a reference to the class.
+            self.references.push(Reference {
+                node: path.clone(),
+                scope,
+                file,
+                target: declared.map(Target::Symbol),
+                instance: None,
+                sites: Vec::new(),
+            });
+        }
     }
 
     /// The simple name `name` as seen from `scope`; `used` is where, so
     /// that a declaration which follows the use is not found.
     fn lookup(&mut self, scope: ScopeId, name: &str, used: Option<Use>) -> Result<SymbolId, Miss> {
-        let (source, symbol) = lookup(&self.tables(), scope, name, used)?;
-        if self.scopes[source].kind == ScopeKind::Package
-            && !self.scopes[source].symbols.contains_key(name)
-        {
-            let packages: Vec<_> = self.scopes[source]
-                .wildcard_imports
-                .iter()
-                .filter_map(|i| i.package)
-                .filter(|&p| exported(&self.tables(), p, name) == Some(symbol))
-                .collect();
-            for package in packages {
-                self.scopes[source]
+        let (symbol, wildcard) = lookup(&self.tables(), scope, name, used)?;
+        if let Some(binding) = wildcard {
+            self.record_wildcard(name, used.map(|at| (at, at)), symbol, binding);
+        }
+        Ok(symbol)
+    }
+
+    fn record_wildcard(
+        &mut self,
+        name: &str,
+        positions: Option<(Use, Use)>,
+        symbol: SymbolId,
+        binding: WildcardBinding,
+    ) {
+        if let Some((reference, visible_from)) = positions {
+            self.scopes[binding.scope].active_wildcards.insert(
+                name.to_owned(),
+                ActiveWildcard {
+                    symbol,
+                    package: binding.packages[0],
+                    reference,
+                    visible_from,
+                },
+            );
+        }
+        if self.scopes[binding.scope].kind == ScopeKind::Package {
+            for package in binding.packages {
+                self.scopes[binding.scope]
                     .imported
                     .entry(package)
                     .or_default()
                     .insert(name.to_owned(), symbol);
             }
         }
-        Ok(symbol)
+    }
+
+    /// The first reference makes a wildcard candidate locally visible
+    /// (§26.3). Collect lexical uses in source order because type and name
+    /// resolution visit different kinds of references in separate passes,
+    /// and a nested scope can use a name before a later use in its parent.
+    fn resolve_bases_and_wildcards(&mut self, scopes: &[ScopeId], exports: Vec<(Use, OrderedUse)>) {
+        let has_wildcards = !self.scopes[self.unit].wildcard_imports.is_empty()
+            || scopes
+                .iter()
+                .any(|&scope| !self.scopes[scope].wildcard_imports.is_empty());
+        let mut simple_types = BTreeMap::new();
+        self.wildcard_uses = Some(exports);
+        for &scope in scopes {
+            if let Some((element, path)) = self.base_path(scope) {
+                let used = Use::at(self.elements[element].file, path.syntax());
+                self.wildcard_uses
+                    .as_mut()
+                    .unwrap()
+                    .push((used, OrderedUse::Base(element, path)));
+            }
+            if !has_wildcards {
+                continue;
+            }
+            self.resolve_names(scope);
+            for (index, pending) in self.types[scope].iter().enumerate() {
+                let Some(&symbol) = pending.symbols.first() else {
+                    continue;
+                };
+                let file = self.symbols[symbol].file;
+                let (name, simple) = if pending.node.kind() == PATH_EXPR {
+                    let parsed = path::parse(&pending.node);
+                    (
+                        Self::lexical_path_use(self.unit, scope, file, &parsed),
+                        parsed.segments.len() == 1,
+                    )
+                } else {
+                    (
+                        path::identifier(&pending.node).map(|name| {
+                            (Use::at(file, &pending.node), OrderedUse::Name(scope, name))
+                        }),
+                        true,
+                    )
+                };
+                // The walk can collect this same type as a path expression.
+                // Both entries must use type lookup rather than value lookup.
+                if let Some((used, _)) = &name {
+                    if simple {
+                        simple_types.insert((scope, *used), index);
+                    }
+                }
+                self.wildcard_uses.as_mut().unwrap().extend(name);
+            }
+        }
+        let mut ordered = self.wildcard_uses.take().unwrap();
+        // At an extends clause, earlier references have selected any wildcard
+        // base. Subsequent uses in the class can now find its inherited members.
+        ordered.sort_by_key(|(used, _)| *used);
+        for (used, action) in ordered {
+            match action {
+                OrderedUse::Name(scope, name) => {
+                    let found = match simple_types.get(&(scope, used)) {
+                        Some(&index) => self.lookup_simple_type(
+                            scope,
+                            &self.types[scope][index],
+                            &name,
+                            Some(used),
+                        ),
+                        None => lookup(&self.tables(), scope, &name, Some(used)),
+                    };
+                    if let Ok((symbol, Some(binding))) = found {
+                        self.record_wildcard(&name, Some((used, used)), symbol, binding);
+                    }
+                }
+                OrderedUse::Base(element, path) => self.resolve_base(element, &path),
+                OrderedUse::Export {
+                    element,
+                    package,
+                    member,
+                    item,
+                } => {
+                    self.resolve_named_export(element, package, member, &item, used);
+                }
+            }
+        }
+    }
+
+    /// A locally visible wildcard name conflicts with a subsequent local
+    /// declaration or an explicit import of a different symbol (§26.3).
+    fn check_wildcard_conflicts(&mut self) {
+        let mut conflicts = Vec::new();
+        for scope in &self.scopes {
+            for (name, active) in &scope.active_wildcards {
+                let Some(&symbol) = scope.symbols.get(name) else {
+                    continue;
+                };
+                let definition = &self.symbols[symbol];
+                let explicit = scope.explicit_import_sites.get(name);
+                let (file, node) = match explicit {
+                    Some((file, node)) if symbol != active.symbol => (*file, node),
+                    Some(_) => continue,
+                    None => (definition.file, &definition.node),
+                };
+                if active.visible_from.follows(file, node) {
+                    continue;
+                }
+                let package = &self.elements[active.package].name;
+                let range = node.text_range();
+                let used = active.reference;
+                let reference =
+                    self.position(used.file, super::TextRange::new(used.start, used.start));
+                let reference = if used.file == file {
+                    reference
+                } else {
+                    format!("{}:{reference}", self.files[used.file].name)
+                };
+                let message = if explicit.is_some() {
+                    format!(
+                        "explicit import of `{name}` conflicts with the wildcard import from package `{package}` made locally visible by the reference at {reference}"
+                    )
+                } else {
+                    format!(
+                        "`{name}` is declared after a reference made it locally visible from package `{package}` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at {reference})"
+                    )
+                };
+                conflicts.push((file, range, message));
+            }
+        }
+        for (file, range, message) in conflicts {
+            self.error(file, range, message);
+        }
     }
 
     /// Where the name `node` is used, for the order of declarations; `None`
@@ -994,6 +1585,10 @@ impl Builder {
                 );
             } else {
                 self.scopes[scope].symbols.insert(name.clone(), original);
+                self.scopes[scope]
+                    .explicit_import_sites
+                    .entry(name.clone())
+                    .or_insert((file, node));
                 if self.scopes[scope].kind == ScopeKind::Package {
                     self.scopes[scope]
                         .imported
@@ -1052,15 +1647,14 @@ impl Builder {
         }
     }
 
-    fn resolve_exports(&mut self, element: ElementId) {
+    /// Collect named exports alongside other lexical uses. An export may
+    /// precede its import (§26.6), in which case it binds as the import enters
+    /// scope. A local declaration after both cannot supply that binding.
+    fn collect_exports(&mut self, element: ElementId) -> Vec<(Use, OrderedUse)> {
         let scope = self.elements[element].scope;
         let file = self.elements[element].file;
-        let mut reexports = BTreeMap::new();
-        let mut wildcard = Vec::new();
+        let mut uses = Vec::new();
         for declaration in self.scopes[scope].exports.clone() {
-            if declaration.child_node(IMPORT_ITEM).is_none() {
-                wildcard.push(None); // export *::*;
-            }
             for item in declaration.child_nodes(IMPORT_ITEM) {
                 let (Some(name), member, _) = import_parts(&item) else {
                     continue;
@@ -1073,35 +1667,148 @@ impl Builder {
                     member.clone(),
                     item.clone(),
                 ));
-                if let Some(member) = member {
-                    // A named export is itself a use of a wildcard candidate.
-                    let binding = self.lookup(scope, &member, None).ok();
-                    let actual = self.scopes[scope]
-                        .imported
-                        .get(&package)
-                        .and_then(|imports| imports.get(&member))
-                        .copied();
-                    match actual {
-                        Some(id) if binding == Some(id) => {
-                            reexports.insert(member, id);
-                        }
-                        _ => self.error(
-                            file,
-                            item.text_range(),
-                            format!("cannot export `{name}::{member}`: it is not imported from that package"),
-                        ),
-                    }
+                let Some(member) = member else { continue };
+                let current = &self.scopes[scope];
+                let explicit = current
+                    .explicit_import_sites
+                    .get(&member)
+                    .filter(|_| {
+                        current
+                            .imported
+                            .get(&package)
+                            .is_some_and(|imports| imports.contains_key(&member))
+                    })
+                    .map(|(file, node)| (*file, node));
+                let import = current
+                    .wildcard_imports
+                    .iter()
+                    .filter(|import| import.package == Some(package))
+                    .map(|import| (import.file, &import.node))
+                    .chain(explicit)
+                    .map(|(file, node)| Use {
+                        file,
+                        start: node.text_range().end,
+                    })
+                    .min();
+                if let Some(import) = import {
+                    let used = Use::at(file, &item).max(import);
+                    uses.push((
+                        used,
+                        OrderedUse::Export {
+                            element,
+                            package,
+                            member,
+                            item,
+                        },
+                    ));
                 } else {
-                    wildcard.push(Some(package));
+                    self.error(file, item.text_range(), format!("cannot export `{name}::{member}`: it is not imported from that package"));
                 }
             }
         }
-        for (package, imports) in &self.scopes[scope].imported {
-            if wildcard.contains(&None) || wildcard.contains(&Some(*package)) {
-                reexports.extend(imports.clone());
+        uses
+    }
+
+    fn resolve_named_export(
+        &mut self,
+        element: ElementId,
+        package: ElementId,
+        member: String,
+        item: &SyntaxNode,
+        used: Use,
+    ) {
+        let scope = self.elements[element].scope;
+        let tables = self.tables();
+        let binding = lookup(&tables, scope, &member, Some(used))
+            .ok()
+            .filter(|(symbol, _)| Some(*symbol) == exported(&tables, package, &member));
+        if let Some((symbol, wildcard)) = binding {
+            if let Some(binding) = wildcard {
+                let reference = Use::at(self.elements[element].file, item);
+                self.record_wildcard(&member, Some((reference, used)), symbol, binding);
+            }
+            self.elements[element].reexports.insert(member, symbol);
+        } else {
+            let name = &self.elements[package].name;
+            self.error(
+                self.elements[element].file,
+                item.text_range(),
+                format!("cannot export `{name}::{member}`: it is not imported from that package"),
+            );
+        }
+    }
+
+    /// A wildcard export publishes only names actually imported by the
+    /// finished package, including uses in its last method body (§26.6).
+    fn resolve_exports(&mut self, element: ElementId) {
+        let package = &mut self.elements[element];
+        let scope = &self.scopes[package.scope];
+        let all = scope
+            .exports
+            .iter()
+            .any(|decl| decl.child_node(IMPORT_ITEM).is_none());
+        for (source, imports) in &scope.imported {
+            if all
+                || package
+                    .exports
+                    .iter()
+                    .any(|export| export.package == *source && export.item.is_none())
+            {
+                for (name, &symbol) in imports {
+                    // A later, conflicting explicit import cannot replace the
+                    // wildcard binding that was already made locally visible.
+                    if scope
+                        .active_wildcards
+                        .get(name)
+                        .is_none_or(|active| active.symbol == symbol)
+                    {
+                        package.reexports.insert(name.clone(), symbol);
+                    }
+                }
             }
         }
-        self.elements[element].reexports = reexports;
+    }
+
+    /// Chooses the binding of a simple type name before activating any
+    /// wildcard import. Interface declarations have their own namespace.
+    fn lookup_simple_type(
+        &self,
+        scope: ScopeId,
+        pending: &PendingType,
+        name: &str,
+        used: Option<Use>,
+    ) -> Result<(SymbolId, Option<WildcardBinding>), Miss> {
+        let lexical = lookup(&self.tables(), scope, name, used);
+        let Some(interface) = self.definitions.get(name).copied().filter(|&symbol| {
+            matches!(self.symbols[symbol].kind, SymbolKind::Element(element)
+                if self.elements[element].kind == ElementKind::Interface)
+        }) else {
+            return lexical;
+        };
+        let is_port = pending
+            .symbols
+            .iter()
+            .any(|&symbol| matches!(self.symbols[symbol].kind, SymbolKind::InterfacePort { .. }));
+        let data_type =
+            lexical
+                .as_ref()
+                .is_ok_and(|&(symbol, _)| match self.symbols[symbol].kind {
+                    SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => true,
+                    SymbolKind::Element(element) => {
+                        self.elements[element].kind == ElementKind::Class
+                    }
+                    _ => false,
+                });
+        if is_port
+            || (pending.interface_candidate
+                && !data_type
+                && !matches!(lexical, Err(Miss::Ambiguous(_))))
+            || matches!(lexical, Err(Miss::NotFound))
+        {
+            Ok((interface, None))
+        } else {
+            lexical
+        }
     }
 
     /// Decides what a declaration with a named type declares: an instance
@@ -1152,35 +1859,14 @@ impl Builder {
                     }
                 }
             } else {
-                let interface = self.definitions.get(&name).copied().filter(|&symbol| {
-                    matches!(self.symbols[symbol].kind, SymbolKind::Element(element)
-                        if self.elements[element].kind == ElementKind::Interface)
-                });
-                let lexical = self.lookup(scope, &name, self.used(file, &pending.node));
-                let data_type =
-                    lexical
-                        .as_ref()
-                        .is_ok_and(|&symbol| match self.symbols[symbol].kind {
-                            SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => true,
-                            SymbolKind::Element(element) => {
-                                self.elements[element].kind == ElementKind::Class
-                            }
-                            _ => false,
-                        });
-                match interface {
-                    Some(symbol)
-                        if is_port
-                            || (pending.interface_candidate
-                                && !data_type
-                                && !matches!(lexical, Err(Miss::Ambiguous(_)))) =>
-                    {
-                        Ok(symbol)
-                    }
-                    // An interface is a type where a data type is written,
-                    // though the lexical scopes do not hold it.
-                    Some(symbol) if lexical == Err(Miss::NotFound) => Ok(symbol),
-                    _ => lexical,
-                }
+                let used = self.used(file, &pending.node);
+                self.lookup_simple_type(scope, &pending, &name, used)
+                    .map(|(symbol, wildcard)| {
+                        if let Some(wildcard) = wildcard {
+                            self.record_wildcard(&name, used.map(|at| (at, at)), symbol, wildcard);
+                        }
+                        symbol
+                    })
             };
             match binding {
                 Ok(symbol) => {
@@ -1504,21 +2190,13 @@ impl Builder {
         done.insert(element);
     }
 
-    /// The base class of each class with an `extends` clause.
-    fn resolve_base(&mut self, scope: ScopeId) {
-        let Some(element) = self.scopes[scope].element else {
-            return;
-        };
-        if self.elements[element].kind != ElementKind::Class {
-            return;
-        }
-        let node = self.elements[element].node.clone();
-        let Some(base) = ClassDecl::from_syntax(node).extends().next() else {
-            return;
-        };
-        let Some(path) = base.path() else {
-            return;
-        };
+    fn base_path(&self, scope: ScopeId) -> Option<(ElementId, ast::PathExpr)> {
+        let element = self.scopes[scope].element?;
+        let class = ClassDecl::cast(self.elements[element].node.clone())?;
+        Some((element, class.extends().next()?.path()?))
+    }
+
+    fn resolve_base(&mut self, element: ElementId, path: &ast::PathExpr) {
         let scope = self.scopes[self.elements[element].scope]
             .parent
             .unwrap_or(self.unit);
@@ -1584,7 +2262,7 @@ impl Builder {
                 let root = self.files[file].parse.syntax();
                 for item in root.children().collect::<Vec<_>>() {
                     match item.kind() {
-                        CONFIG_DECL => self.error(
+                        CONFIG_DECL if self.wildcard_uses.is_none() => self.error(
                             file,
                             item.text_range(),
                             "a configuration is not resolved by name resolution yet".to_owned(),
@@ -1602,11 +2280,13 @@ impl Builder {
         if let Some(element) = self.scopes[scope].element {
             let kind = self.elements[element].kind;
             if kind == ElementKind::Checker {
-                self.error(
-                    file,
-                    self.elements[element].node.text_range(),
-                    "a checker is not resolved by name resolution yet".to_owned(),
-                );
+                if self.wildcard_uses.is_none() {
+                    self.error(
+                        file,
+                        self.elements[element].node.text_range(),
+                        "a checker is not resolved by name resolution yet".to_owned(),
+                    );
+                }
                 return;
             }
             if !kind.is_instantiated() && kind != ElementKind::Package && kind != ElementKind::Class
@@ -1617,7 +2297,109 @@ impl Builder {
         let Some(node) = self.scopes[scope].node.clone() else {
             return;
         };
+        let prototype_start = self.references.len();
         self.walk(scope, file, &node);
+        if let Some((body, body_file)) = self.out_of_block_bodies.get(&scope).cloned() {
+            let definition_start = self.references.len();
+            self.walk(scope, body_file, &body);
+            if self.wildcard_uses.is_none() {
+                self.check_external_defaults(
+                    scope,
+                    &body,
+                    body_file,
+                    prototype_start,
+                    definition_start,
+                );
+            }
+        }
+    }
+
+    /// Repeated defaults already match syntactically. Compare their bindings
+    /// after the ordinary walk has resolved each header at its own location (§8.24).
+    fn check_external_defaults(
+        &mut self,
+        scope: ScopeId,
+        definition: &SyntaxNode,
+        file: FileId,
+        prototype_start: usize,
+        definition_start: usize,
+    ) {
+        fn references_in<'a>(
+            default: &SyntaxNode,
+            references: &'a [Reference],
+        ) -> impl Iterator<Item = &'a Reference> + use<'a> {
+            let range = default.text_range();
+            references
+                .iter()
+                .filter(move |reference| range.contains(reference.node.text_range().start))
+        }
+
+        let prototype = self.scopes[scope].node.as_ref().unwrap();
+        let Some(path) = definition
+            .child_node(NAME)
+            .and_then(|name| name.child_node(PATH_EXPR))
+        else {
+            return;
+        };
+        let declared_refs = &self.references[prototype_start..definition_start];
+        let defined_refs = &self.references[definition_start..];
+        for (declared, defined) in method_arguments(prototype)
+            .into_iter()
+            .zip(method_arguments(definition))
+        {
+            let (Some(declared_default), Some(defined_default)) =
+                (declared.default, defined.default)
+            else {
+                continue;
+            };
+            let mismatch = references_in(&declared_default, declared_refs)
+                .zip(references_in(&defined_default, defined_refs))
+                .find(|(declared, defined)| self.default_bindings_differ(declared, defined));
+            if let Some((_, reference)) = mismatch {
+                let method = path.text();
+                let name = defined.name;
+                let expression = reference.node.text();
+                self.error(
+                    file,
+                    path.text_range(),
+                    format!(
+                        "`{method}` specifies a default for argument `{name}` in which `{expression}` resolves to a different declaration than in the prototype ({method})"
+                    ),
+                );
+                return;
+            }
+        }
+    }
+
+    fn default_bindings_differ(&self, declared: &Reference, defined: &Reference) -> bool {
+        let (Some(declared_target), Some(defined_target)) = (declared.target, defined.target)
+        else {
+            // The name walk reports an unresolved name at its use.
+            return false;
+        };
+        if declared_target != defined_target {
+            return true;
+        }
+        // Two paths can select the same member declaration through different
+        // variables of the same type.
+        let lexical_head = |reference: &Reference| {
+            let path = path::parse(&reference.node);
+            let [first, _, ..] = path.segments.as_slice() else {
+                return None;
+            };
+            if first.system || first.keyword.is_some() {
+                return None;
+            }
+            lookup(
+                &self.tables(),
+                reference.scope,
+                &first.text,
+                self.used(reference.file, &first.node),
+            )
+            .ok()
+            .map(|(symbol, _)| symbol)
+        };
+        matches!((lexical_head(declared), lexical_head(defined)), (Some(a), Some(b)) if a != b)
     }
 
     /// Resolves every name under `node` as written in `scope`, and does not
@@ -1638,7 +2420,7 @@ impl Builder {
                                 .map(callees_of)
                                 .unwrap_or_default();
                         } else {
-                            if inner.kind() == ARG_LIST {
+                            if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
                                 self.named_arguments(scope, file, &inner, &callees);
                             }
                             self.walk(scope, file, &inner);
@@ -1659,22 +2441,36 @@ impl Builder {
                     }
                 }
                 MODULE_HEADER => self.walk_header(scope, file, &child),
-                NET_ASSIGN => self.walk_net_assignment(scope, file, &child),
+                NET_ASSIGN if self.wildcard_uses.is_none() => {
+                    self.walk_net_assignment(scope, file, &child);
+                }
                 INSTANTIATION => {
                     self.check_connections(scope, file, &child);
-                    self.walk(scope, file, &child);
+                    if self.wildcard_uses.is_some() {
+                        // The instantiated module name is in the definition
+                        // namespace. Its parameters and connections are lexical.
+                        for item in child.children().filter(|item| item.kind() != PATH_EXPR) {
+                            self.walk(scope, file, &item);
+                        }
+                    } else {
+                        self.walk(scope, file, &child);
+                    }
                 }
                 PORT_CONNECTION => self.implicit_connection(scope, file, &child),
-                BIND_DECL => self.error(
-                    file,
-                    child.text_range(),
-                    "a `bind` directive is not resolved by name resolution yet".to_owned(),
-                ),
-                COVERGROUP_DECL => self.error(
-                    file,
-                    child.text_range(),
-                    "a covergroup is not resolved by name resolution yet".to_owned(),
-                ),
+                BIND_DECL | COVERGROUP_DECL => {
+                    if self.wildcard_uses.is_none() {
+                        let construct = if child.kind() == BIND_DECL {
+                            "a `bind` directive"
+                        } else {
+                            "a covergroup"
+                        };
+                        self.error(
+                            file,
+                            child.text_range(),
+                            format!("{construct} is not resolved by name resolution yet"),
+                        );
+                    }
+                }
                 kind if opens_scope(kind) => {}
                 IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
                 _ => self.walk(scope, file, &child),
@@ -1740,6 +2536,36 @@ impl Builder {
             return;
         };
         if !self.elements[element].kind.is_instantiated() {
+            return;
+        }
+        if let Some(uses) = &mut self.wildcard_uses {
+            for instance in inst.child_nodes(INSTANCE) {
+                let Some(connections) = ast::Instance::from_syntax(instance).connections() else {
+                    continue;
+                };
+                let mut named = BTreeSet::new();
+                let mut wildcard = None;
+                for connection in connections.connections() {
+                    if connection.is_wildcard() {
+                        wildcard = Some(Use::at(file, connection.syntax()));
+                    } else if let Some(name) = connection
+                        .syntax()
+                        .child_node(NAME)
+                        .and_then(|name| path::identifier(&name))
+                    {
+                        named.insert(name);
+                    }
+                }
+                if let Some(used) = wildcard {
+                    uses.extend(
+                        self.elements[element]
+                            .ports
+                            .keys()
+                            .filter(|name| !named.contains(*name))
+                            .map(|name| (used, OrderedUse::Name(scope, name.clone()))),
+                    );
+                }
+            }
             return;
         }
         let body = self.elements[element].scope;
@@ -2013,6 +2839,25 @@ impl Builder {
         }
     }
 
+    /// A class name may resolve to its declaration or to its qualified scope.
+    fn require_type(&self, target: Target) -> Result<(), &'static str> {
+        match target {
+            Target::Symbol(id) | Target::Member(id) => match &self.symbols[id].kind {
+                SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => Ok(()),
+                SymbolKind::Element(element)
+                    if self.elements[*element].kind == ElementKind::Class =>
+                {
+                    Ok(())
+                }
+                kind => Err(kind.as_str()),
+            },
+            Target::Scope(id) if self.scopes[id].kind == ScopeKind::Class => Ok(()),
+            Target::Scope(_) => Err("a scope"),
+            Target::Instance(_) => Err("an instance"),
+            Target::Builtin => Err("a built-in name"),
+        }
+    }
+
     /// Checks the outer type of an override (§6.20.3). The ordinary walk
     /// resolves dimensions and other nested expressions in the caller.
     fn check_type_actual(&mut self, scope: ScopeId, file: FileId, value: &SyntaxNode) {
@@ -2058,22 +2903,7 @@ impl Builder {
             mut sites,
             ..
         } = self.resolve_path(scope, file, &actual, &parsed, PathUse::Value, None);
-        let wrong_kind = match target {
-            Some(Target::Symbol(id) | Target::Member(id)) => match &self.symbols[id].kind {
-                SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => None,
-                SymbolKind::Element(element)
-                    if self.elements[*element].kind == ElementKind::Class =>
-                {
-                    None
-                }
-                kind => Some(kind.as_str()),
-            },
-            Some(Target::Scope(id)) if self.scopes[id].kind == ScopeKind::Class => None,
-            Some(Target::Scope(_)) => Some("a scope"),
-            Some(Target::Instance(_)) => Some("an instance"),
-            Some(Target::Builtin) => Some("a built-in name"),
-            None => None,
-        };
+        let wrong_kind = target.and_then(|target| self.require_type(target).err());
         if let Some(kind) = wrong_kind {
             let name = parsed.text();
             let range = parsed
@@ -2112,6 +2942,10 @@ impl Builder {
         let Some(text) = path::identifier(&name) else {
             return;
         };
+        if let Some(uses) = &mut self.wildcard_uses {
+            uses.push((Use::at(file, &name), OrderedUse::Name(scope, text)));
+            return;
+        }
         let target = match self.lookup(scope, &text, self.used(file, &name)) {
             Ok(symbol) => Some(symbol),
             Err(miss) => {
@@ -2191,6 +3025,13 @@ impl Builder {
         if self.typed.contains(&node) || node.children().any(|child| self.typed.contains(&child)) {
             return;
         }
+        let parsed = path::parse(&node);
+        if let Some(uses) = &mut self.wildcard_uses {
+            if !self.binding_ports {
+                uses.extend(Self::lexical_path_use(self.unit, scope, file, &parsed));
+            }
+            return;
+        }
         let usage = if is_call {
             PathUse::Call
         } else if let Some(usage) = self.actual_uses.get(&(file, node.text_range())) {
@@ -2198,7 +3039,6 @@ impl Builder {
         } else {
             PathUse::Value
         };
-        let parsed = path::parse(&node);
         let Resolved {
             target,
             instance,
@@ -2213,6 +3053,27 @@ impl Builder {
             instance,
             sites,
         });
+    }
+
+    fn lexical_path_use(
+        unit: ScopeId,
+        scope: ScopeId,
+        file: FileId,
+        path: &Path,
+    ) -> Option<(Use, OrderedUse)> {
+        let first = path.segments.first()?;
+        let (scope, segment) =
+            if first.system && first.text == "$unit" && path.links.first() == Some(&Link::Scope) {
+                (unit, path.segments.get(1)?)
+            } else if first.system || first.keyword.is_some() {
+                return None;
+            } else {
+                (scope, first)
+            };
+        Some((
+            Use::at(file, &segment.node),
+            OrderedUse::Name(scope, segment.text.clone()),
+        ))
     }
 
     fn resolve_path(
@@ -3874,6 +4735,20 @@ impl Builder {
                 }
             }
         }
+        // A connection that names a modport names the one the port names
+        // (§25.5).
+        if let (Some(declared), Some(named)) = (modport, denoted.binding.modport.as_deref()) {
+            if named != declared {
+                return wrong(
+                    last.node.text_range(),
+                    ProblemKind::OtherModport {
+                        interface: denoted.binding.interface,
+                        declared: declared.clone(),
+                        named: named.to_owned(),
+                    },
+                );
+            }
+        }
         if modport.is_some() {
             denoted.binding.modport.clone_from(modport);
         }
@@ -4137,6 +5012,15 @@ impl Builder {
             }
             ProblemKind::NoModport(interface) => format!(
                 "interface `{}` has no modport `{modport}`, which the port `{name}` of `{owner}` names ({written})",
+                self.elements[*interface].name
+            ),
+            ProblemKind::OtherModport {
+                interface,
+                declared,
+                named,
+            } => format!(
+                "`{}` specifies modport `{named}` of interface `{}`; the port `{name}` of `{owner}` specifies modport `{declared}`, and the two shall be identical ({written})",
+                problem.written,
                 self.elements[*interface].name
             ),
             ProblemKind::Through(what) => format!(
@@ -4837,7 +5721,7 @@ pub(crate) fn lookup_lexical(
     scope: ScopeId,
     name: &str,
 ) -> Result<SymbolId, Miss> {
-    lookup(&design.tables(), scope, name, None).map(|(_, symbol)| symbol)
+    lookup(&design.tables(), scope, name, None).map(|(symbol, _)| symbol)
 }
 
 /// The design element named `name` at the compilation unit.

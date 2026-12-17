@@ -645,6 +645,479 @@ fn the_same_explicit_import_twice_is_one() {
     clean(&design);
 }
 
+// "If a wildcard imported symbol is made locally visible in a scope, any
+// later locally visible declaration of the same name in that scope shall be
+// illegal" (IEEE 1800 §26.3).
+
+/// What the `index`-th reference written as `text` resolved to, in the
+/// order of the source.
+fn nth_reference(design: &Design, text: &str, index: usize) -> Option<Target> {
+    let mut found: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == text)
+        .collect();
+    found.sort_by_key(|reference| reference.node.text_range().start);
+    found.get(index).and_then(|reference| reference.target)
+}
+
+#[test]
+fn a_declaration_after_a_wildcard_import_was_made_visible_is_reported() {
+    // A reference before a declaration of the same name binds the wildcard
+    // import, and the declaration that follows it is reported where it is
+    // written, naming the reference. A task of the compilation unit makes
+    // the reference, as its body is a scope of the unit. A typedef is
+    // reported at its declaration, the others at their name.
+    for (later, kind, column) in [
+        ("int v;", "variable", 5),
+        ("parameter v = 2;", "parameter", 11),
+        ("typedef logic v;", "type", 1),
+        ("event v;", "event", 7),
+    ] {
+        let program = format!(
+            "package p; int v = 1; endpackage\nimport p::*;\ntask t; int w; w = v; endtask\n{later}\nmodule top; int q = v; endmodule\n"
+        );
+        let design = resolve(&program);
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:4:{column}: error: `v` is declared after a reference made it locally visible from package `p` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at 3:20)"
+            )],
+        );
+        // The reference binds the import, and a later one the declaration.
+        let imported = design.symbols_of(body(&design, "p"))["v"];
+        assert_eq!(
+            nth_reference(&design, "v", 0),
+            Some(Target::Symbol(imported)),
+            "{kind}"
+        );
+        assert_eq!(
+            nth_reference(&design, "v", 1),
+            Some(Target::Symbol(design.symbols_of(design.unit())["v"]))
+        );
+    }
+    // In a module, a net as a variable, and once for several references.
+    for (later, kind) in [("wire v = 1;", "net"), ("int v;", "variable")] {
+        let line =
+            format!("module m; import p::*; wire a = v, b = v; {later} wire c = v; endmodule");
+        let column = if kind == "net" { 48 } else { 47 };
+        let design = resolve(&format!("package p; int v = 1; endpackage\n{line}\n"));
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:2:{column}: error: `v` is declared after a reference made it locally visible from package `p` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at 2:33)"
+            )],
+        );
+        // Both references before the declaration bind the import, and the
+        // one after it the declaration.
+        let imported = design.symbols_of(body(&design, "p"))["v"];
+        let local = design.symbols_of(body(&design, "m"))["v"];
+        for index in [0, 1] {
+            assert_eq!(
+                nth_reference(&design, "v", index),
+                Some(Target::Symbol(imported)),
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            nth_reference(&design, "v", 2),
+            Some(Target::Symbol(local)),
+            "{kind}"
+        );
+    }
+    // A call finds a task or a function declared later in the scope, so no
+    // import is made visible (§26.3); a declaration before the reference
+    // hides the import; a declaration in a nested scope is another scope's.
+    clean(&resolve(concat!(
+        "package p; task v(); endtask endpackage\n",
+        "module m; import p::*; initial v(); task v(); endtask endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "package p; int v = 1; endpackage\n",
+        "module m; import p::*; int v; wire w = v; endmodule\n",
+        "module n; import p::*; initial begin int w = v; int v; int y = v; end endmodule\n",
+    )));
+    // Another file: the reference names its file.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog(
+            "a.sv",
+            "package p; int v = 1; endpackage import p::*; task t; int w; w = v; endtask\n",
+        ),
+        SourceFile::systemverilog("b.sv", "int v;\n"),
+    ]);
+    one_error(&design, &["b.sv:1:5: error: `v` is declared after a reference made it locally visible from package `p` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at a.sv:1:66)"]);
+}
+
+#[test]
+fn a_wildcard_import_only_participates_after_its_declaration() {
+    let design = resolve(concat!(
+        "int v = 1; package p; int v = 2; endpackage\n",
+        "module top; int w = v; import p::*; int v = 3; endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "v"),
+        Target::Symbol(design.symbols_of(design.unit())["v"])
+    );
+
+    // Only the first import is in scope at the reference, even across files.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog(
+            "a.sv",
+            concat!(
+                "package a; int v; endpackage package b; int v; endpackage\n",
+                "import a::*; int w = v;"
+            ),
+        ),
+        SourceFile::systemverilog("b.sv", "import b::*;"),
+    ]);
+    clean(&design);
+    assert_eq!(
+        target(&design, "v"),
+        Target::Symbol(design.symbols_of(body(&design, "a"))["v"])
+    );
+
+    // A named export may precede its matching import (§26.6).
+    let design = resolve(concat!(
+        "package p; parameter V = 1; endpackage\n",
+        "package q; export p::V; import p::*; endpackage\n",
+        "module top; localparam int R = q::V; endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "q::V"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["V"])
+    );
+}
+
+#[test]
+fn a_wildcard_name_stays_visible_after_a_second_wildcard_import() {
+    let packages =
+        "package a; parameter V = 1; endpackage\npackage b; parameter V = 2; endpackage\n";
+    for first_use in ["localparam W = V;", "initial begin $display(V); end"] {
+        let design = resolve(&format!(
+            "{packages}module top; import a::*; {first_use} import b::*; localparam X = V; endmodule"
+        ));
+        clean(&design);
+        let imported = Target::Symbol(design.symbols_of(body(&design, "a"))["V"]);
+        assert_eq!(nth_reference(&design, "V", 0), Some(imported));
+        assert_eq!(nth_reference(&design, "V", 1), Some(imported));
+        assert_eq!(
+            design.lookup(body(&design, "top"), "V"),
+            Some(design.symbols_of(body(&design, "a"))["V"])
+        );
+    }
+    let design = resolve(&format!(
+        "{packages}module V; endmodule\n\
+         module top; import a::*; V u(); import b::*; localparam X = V; endmodule"
+    ));
+    one_error(
+        &design,
+        &["`V` is ambiguous: it is exported by `a` and `b`"],
+    );
+
+    let design = resolve(&format!(
+        "{packages}module sink(input wire V); endmodule\n\
+         module top; import a::*; if (1) begin : g sink u(.*); end\n\
+         import b::*; localparam X = V; endmodule"
+    ));
+    clean(&design);
+    let imported = Target::Symbol(design.symbols_of(body(&design, "a"))["V"]);
+    assert_eq!(target(&design, ".*"), imported);
+    assert_eq!(target(&design, "V"), imported);
+}
+
+#[test]
+fn a_later_explicit_import_conflicts_with_an_activated_wildcard() {
+    let packages =
+        "package a; parameter V = 1; endpackage\npackage b; parameter V = 2; endpackage\n";
+    let design = resolve(&format!(
+        "{packages}module top; import a::*; localparam W = V;\n  import b::V;\n  localparam X = V; endmodule"
+    ));
+    one_error(
+        &design,
+        &["t.sv:4:10: error:", "explicit import", "`V`", "package `a`"],
+    );
+    let from_a = Target::Symbol(design.symbols_of(body(&design, "a"))["V"]);
+    assert_eq!(nth_reference(&design, "V", 0), Some(from_a));
+    assert_eq!(nth_reference(&design, "V", 1), Some(from_a));
+
+    let design = resolve(&format!(
+        "{packages}module top; import a::*; import b::V; localparam W = V; endmodule"
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "V"),
+        Target::Symbol(design.symbols_of(body(&design, "b"))["V"])
+    );
+    let design = resolve(&format!(
+        "{packages}module top; import a::*; localparam W = V; import a::V; localparam X = V; endmodule"
+    ));
+    clean(&design);
+    let from_a = Target::Symbol(design.symbols_of(body(&design, "a"))["V"]);
+    assert_eq!(nth_reference(&design, "V", 0), Some(from_a));
+    assert_eq!(nth_reference(&design, "V", 1), Some(from_a));
+}
+
+#[test]
+fn an_interface_port_type_does_not_activate_an_unrelated_wildcard_import() {
+    for header in [
+        "module leaf import pk::*; (bus.m p);",
+        "module leaf(p); import pk::*; bus.m p;",
+        "module leaf import pk::*; (bus p);",
+    ] {
+        let design = resolve(&format!(
+            "interface bus; wire x; modport m(input x); endinterface\n\
+             package pk; int bus; endpackage\n\
+             {header}\n\
+             int bus; wire w = p.x; endmodule\n\
+             module top; bus a(); leaf u(a); endmodule"
+        ));
+        clean(&design);
+        assert_eq!(
+            target(&design, "p.x"),
+            Target::Symbol(design.symbols_of(body(&design, "bus"))["x"])
+        );
+    }
+
+    let design = resolve(concat!(
+        "interface bus; endinterface\n",
+        "package pk; typedef logic bus; endpackage\n",
+        "module leaf import pk::*; (bus p);\n",
+        "typedef bit bus; endmodule",
+    ));
+    one_error(&design, &["t.sv:4:1:", "locally visible from package `pk`"]);
+    assert_eq!(
+        target(&design, "bus"),
+        Target::Symbol(design.symbols_of(body(&design, "pk"))["bus"])
+    );
+}
+
+#[test]
+fn a_later_module_parameter_conflicts_with_a_wildcard_use() {
+    let design = resolve(concat!(
+        "package p; parameter int V = 1; endpackage\n",
+        "module top; import p::*; localparam int R = V;\n",
+        "localparam int V = 2; endmodule",
+    ));
+    one_error(
+        &design,
+        &[
+            "t.sv:3:16:",
+            "locally visible from package `p`",
+            "the reference is at 2:45",
+        ],
+    );
+    assert_eq!(
+        target(&design, "V"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["V"])
+    );
+}
+
+#[test]
+fn an_inherited_member_does_not_activate_a_wildcard_import() {
+    let design = resolve(concat!(
+        "class Base; int v; endclass\n",
+        "class Derived extends Base; function int f(); return v; endfunction int v; endclass",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "v"),
+        Target::Symbol(design.symbols_of(body(&design, "Base"))["v"])
+    );
+}
+
+#[test]
+fn an_unrelated_module_does_not_change_the_wildcard_use_of_a_derived_class() {
+    let element = concat!(
+        "package a; int v; endpackage\n",
+        "package b; int unrelated; endpackage\n",
+        "module top;\n",
+        "  import a::*;\n",
+        "  class Base; int v; endclass\n",
+        "  class D extends Base; function int f(); return v; endfunction endclass\n",
+        "  int v;\n",
+        "endmodule\n",
+    );
+    let alone = resolve(element);
+    clean(&alone);
+    let with = resolve(&format!(
+        "{element}module unrelated; import a::*; import b::*; endmodule"
+    ));
+    clean(&with);
+    for design in [&alone, &with] {
+        let base = design
+            .elements()
+            .iter()
+            .find(|element| element.name == "Base")
+            .unwrap()
+            .scope;
+        assert_eq!(
+            target(design, "v"),
+            Target::Symbol(design.symbols_of(base)["v"])
+        );
+    }
+}
+
+#[test]
+fn a_base_selected_by_an_earlier_import_hides_the_enclosing_wildcard() {
+    for (kind, end) in [("module", "endmodule"), ("package", "endpackage")] {
+        let design = resolve(&format!(
+            "package a; class C; int x; endclass int x; endpackage\n\
+             package b; class C; int y; endclass endpackage\n\
+             {kind} p; import a::*; C first; import b::*;\n\
+             class D extends C; function int get(); return x; endfunction endclass\n\
+             int x; D d; int result = d.x; {end}"
+        ));
+        clean(&design);
+        let class = design.symbols_of(body(&design, "a"))["C"];
+        let members = design.symbol(class).members.unwrap();
+        let inherited = design.symbols_of(members)["x"];
+        assert_eq!(target(&design, "x"), Target::Symbol(inherited));
+        assert_eq!(target(&design, "d.x"), Target::Member(inherited));
+    }
+}
+
+#[test]
+fn a_named_export_keeps_its_binding_across_a_later_declaration() {
+    for (imports, export_site) in [
+        ("import a::*; export a::V;", "the reference is at 2:32"),
+        ("export a::V; import a::*;", "the reference is at 2:19"),
+    ] {
+        let design = resolve(&format!(
+            "package a; parameter V=1; endpackage\n\
+             package p; {imports}\n\
+             parameter V=2; endpackage\n\
+             module top; localparam R=p::V; endmodule"
+        ));
+        one_error(
+            &design,
+            &[
+                "t.sv:3:11:",
+                "`V` is declared after a reference",
+                "package `a`",
+                export_site,
+            ],
+        );
+        let imported = design.symbols_of(body(&design, "a"))["V"];
+        assert_eq!(target(&design, "p::V"), Target::Symbol(imported));
+    }
+    // A wildcard export in the same package must publish the same binding,
+    // even if a later explicit import of a different symbol is diagnosed.
+    let design = resolve(concat!(
+        "package a; parameter V=1; endpackage\n",
+        "package b; parameter V=2; endpackage\n",
+        "package p; import a::*; export a::V; import b::V; export *::*; endpackage\n",
+        "module top; localparam R=p::V; endmodule",
+    ));
+    one_error(&design, &["explicit import of `V` conflicts"]);
+    assert_eq!(
+        target(&design, "p::V"),
+        Target::Symbol(design.symbols_of(body(&design, "a"))["V"])
+    );
+
+    // A local declaration already in scope prevents the export from importing V.
+    let design = resolve(concat!(
+        "package a; parameter V=1; endpackage\n",
+        "package p; import a::*; parameter V=2; export a::V; endpackage\n",
+        "module top; localparam R=p::V; endmodule",
+    ));
+    one_error(&design, &["cannot export `a::V`"]);
+    assert_eq!(
+        target(&design, "p::V"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["V"])
+    );
+}
+
+#[test]
+fn a_later_class_declaration_conflicts_with_an_activated_wildcard_class() {
+    let module = concat!(
+        "package a; class C; int x; endclass endpackage\n",
+        "module top;\n",
+        "  import a::*;\n",
+        "  C obj;\n",
+        "  class C; int y; endclass\n",
+        "  int z = obj.x;\n",
+        "endmodule",
+    );
+    one_error(
+        &resolve(module),
+        &[
+            "t.sv:5:3:",
+            "locally visible from package `a`",
+            "the reference is at 4:3",
+        ],
+    );
+    let package = concat!(
+        "package a; class C; int x; endclass endpackage\n",
+        "package p;\n",
+        "  import a::*;\n",
+        "  C obj;\n",
+        "  class C; int y; endclass\n",
+        "endpackage",
+    );
+    one_error(
+        &resolve(package),
+        &[
+            "t.sv:5:3:",
+            "locally visible from package `a`",
+            "the reference is at 4:3",
+        ],
+    );
+}
+
+#[test]
+fn an_interface_port_dimension_is_classified_by_the_name_it_resolves_to() {
+    let program = |declarations: &str, header: &str, body: &str| {
+        format!(
+            "interface bus; endinterface\n\
+             {declarations}\n\
+             module leaf{header}; {body} endmodule\n\
+             module top; bus q[3](); leaf u(.p(q)); endmodule"
+        )
+    };
+    // A typedef of a package and a type parameter are index types.
+    one_error_at(
+        &program(
+            "package pk; typedef int index_t; endpackage",
+            "(bus p[pk::index_t])",
+            "",
+        ),
+        3,
+        "[pk::index_t]",
+        &["associative array dimension `[pk::index_t]`".to_owned()],
+    );
+    one_error_at(
+        &program("", " #(parameter type T = int) (bus p[T])", ""),
+        3,
+        "[T]",
+        &["associative array dimension `[T]`".to_owned()],
+    );
+    // A class can resolve to either its symbol or its package-qualified scope.
+    for (declaration, index) in [
+        ("class key_t; endclass", "key_t"),
+        ("package pk; class key_t; endclass endpackage", "pk::key_t"),
+    ] {
+        let dimension = format!("[{index}]");
+        one_error_at(
+            &program(declaration, &format!("(bus p{dimension})"), ""),
+            3,
+            &dimension,
+            &[format!("associative array dimension `{dimension}`")],
+        );
+    }
+    // A parameter of a package, or a unit parameter that a later import of
+    // a typedef of the same name does not hide, is a size.
+    let unit = "package pk; typedef int N; endpackage\nparameter N = 3;";
+    clean(&resolve(&program(unit, "(bus p[N])", "import pk::*;")));
+    clean(&resolve(&program(unit, "(bus p[N])", "import pk::N;")));
+    clean(&resolve(&program(
+        "package pk; parameter M = 3; endpackage",
+        "(bus p[pk::M])",
+        "",
+    )));
+}
+
 // ---- hierarchical names (§25.3, §25.4)
 
 #[test]
@@ -1942,16 +2415,115 @@ fn an_index_of_an_array_of_interface_ports_the_plan_cannot_read_is_not_compared(
     ] {
         clean(&resolve(&format!(
             "interface bus; wire x; endinterface\n{prefix}\
-             module leaf(interface p[N]); {imported}wire w = p[I].x; endmodule\n{top}"
+             module leaf {imported}(interface p[N]); wire w = p[I].x; endmodule\n{top}"
         )));
     }
-    // A dimension the header leaves unbounded has no bounds to read: its
-    // size is that of the actual, which is compared at the connection.
-    clean(&resolve(concat!(
+}
+
+// An interface port declares `{ unpacked_dimension }` (IEEE 1800 A.1.3), and
+// an unpacked dimension is a constant range or a constant expression (A.2.5);
+// the unsized dimension `[]` is that of a variable. "Each dimension of the
+// port shall have the same size as the corresponding dimension of the array
+// being connected" (§23.3.3.5), which a dimension without a size cannot.
+
+#[test]
+fn an_interface_port_array_declares_the_size_of_each_dimension() {
+    // A generic port array, one that names a modport, and one declared in
+    // the body of a non-ANSI header.
+    for (formal, declared) in [("interface p[]", ""), ("bus.m p[]", ""), ("p", "bus p[]; ")] {
+        one_error_at(
+            &format!(
+                "interface bus; wire x; modport m(input x); endinterface\n\
+                 module leaf({formal}); {declared}wire w = p[0].x; endmodule\n\
+                 module top; bus a[2](); leaf u(.p(a)); endmodule"
+            ),
+            2,
+            "[]",
+            &["error: the interface port `p` of `leaf` declares an unsized dimension `[]`: each dimension of an array of interface ports shall have a size".to_owned()],
+        );
+    }
+    // Of several dimensions, each one without a size is reported.
+    let design = resolve(concat!(
         "interface bus; wire x; endinterface\n",
-        "module leaf(interface p[]); wire w = p[2].x; endmodule\n",
-        "module top; bus a[2](); leaf u(.p(a)); endmodule",
-    )));
+        "module leaf(interface p[2][][2][]); endmodule\n",
+        "module top; bus a[2][2][2][2](); leaf u(.p(a)); endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 2, "{}", design.render());
+    assert!(
+        messages
+            .iter()
+            .all(|message| message.contains("declares an unsized dimension `[]`")),
+        "{messages:?}"
+    );
+}
+
+#[test]
+fn an_interface_port_array_rejects_associative_and_queue_dimensions() {
+    let program = |dimension| {
+        format!(
+            "interface bus; endinterface\n\
+             module leaf(bus p{dimension}); endmodule\n\
+             module top; bus q[3](); leaf u(.p(q)); endmodule"
+        )
+    };
+    for (dimension, kind) in [
+        ("[int]", "associative array"),
+        ("[*]", "associative array"),
+        ("[$]", "queue"),
+        ("[$:2]", "queue"),
+    ] {
+        one_error_at(
+            &program(dimension),
+            2,
+            dimension,
+            &[format!("{kind} dimension `{dimension}`")],
+        );
+    }
+    clean(&resolve(&program("[3]")));
+    clean(&resolve(&program("[2:0]")));
+}
+
+#[test]
+fn an_interface_port_dimension_is_a_cast_a_parameter_or_a_named_index_type() {
+    let program = |declarations: &str, dimension: &str| {
+        format!(
+            "interface bus; endinterface\n\
+             {declarations}\n\
+             module leaf(bus p{dimension}); endmodule\n\
+             module top; bus q[3](); leaf u(.p(q)); endmodule"
+        )
+    };
+    clean(&resolve(&program("", "[int'(3)]")));
+    clean(&resolve(&program("parameter count = 3;", "[count]")));
+    one_error_at(
+        &program("typedef int index_t;", "[index_t]"),
+        3,
+        "[index_t]",
+        &["associative array dimension `[index_t]`".to_owned()],
+    );
+}
+
+#[test]
+fn a_base_class_binds_the_wildcard_name_a_earlier_use_made_visible() {
+    let design = resolve(concat!(
+        "package a; class C; int x; endclass endpackage\n",
+        "package b; class C; int y; endclass endpackage\n",
+        "module top; import a::*; C obj; import b::*;\n",
+        "class D extends C; function int f(); return x; endfunction endclass\n",
+        "endmodule"
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_named_export_is_a_use_that_makes_a_wildcard_name_visible() {
+    let design = resolve(concat!(
+        "package a; parameter V = 1; endpackage\n",
+        "package b; parameter V = 2; endpackage\n",
+        "package p; import a::*; export a::V; import b::*; localparam X = V; endpackage"
+    ));
+    clean(&design);
 }
 
 #[test]
@@ -3621,6 +4193,85 @@ fn a_modport_the_connection_names_restricts_a_generic_interface_port() {
     );
 }
 
+// "If a port connection specifies a modport list name in both the module
+// instance and module header declaration, then the two modport list names
+// shall be identical" (IEEE 1800 §25.5).
+
+#[test]
+fn a_connection_names_the_modport_the_port_names() {
+    let bus = "interface bus; logic x, y; modport m(input x); modport n(input y); endinterface\n";
+    for (formal, connection) in [
+        ("bus.m p", ".p(a.n)"),
+        ("bus.m p", "a.n"),
+        ("interface.m p", ".p(a.n)"),
+    ] {
+        one_error(
+            &resolve(&format!(
+                "{bus}module leaf({formal}); wire w = p.x; endmodule\n\
+                 module top; bus a(); leaf u({connection}); endmodule"
+            )),
+            &["`a.n` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`, and the two shall be identical (a.n)"],
+        );
+    }
+    // The same modport at the connection and in the header, and a connection
+    // that names none, leave the port the modport it declares.
+    for (formal, connection) in [
+        ("bus.m p", ".p(a.m)"),
+        ("bus.m p", "a.m"),
+        ("bus.m p", "a"),
+        ("interface.m p", ".p(a.m)"),
+    ] {
+        let design = resolve(&format!(
+            "{bus}module leaf({formal}); wire w = p.x, z = p.y; endmodule\n\
+             module top; bus a(); leaf u({connection}); endmodule"
+        ));
+        one_error(
+            &design,
+            &["`y` is not declared in modport `m` of interface `bus`, the port `p` names (p.y)"],
+        );
+        assert!(matches!(target(&design, "p.x"), Target::Symbol(_)));
+    }
+    // A port forwarded through a port carries its modport to the connection.
+    for (forwarded, error) in [
+        (
+            "bus.n q",
+            Some("`q` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`, and the two shall be identical (q)"),
+        ),
+        ("bus.m q", None),
+    ] {
+        let design = resolve(&format!(
+            "{bus}module leaf(bus.m p); endmodule\n\
+             module mid({forwarded}); leaf u(.p(q)); endmodule\n\
+             module top; bus a(); mid m(a); endmodule"
+        ));
+        match error {
+            Some(error) => one_error(&design, &[error]),
+            None => clean(&design),
+        }
+    }
+    // A generic port takes the modport of each connection: the instance that
+    // names another than the port's is reported, and the other is not.
+    one_error_at(
+        &format!(
+            "{bus}module leaf(interface.m p); endmodule\n\
+             module top; bus a(); bus b(); leaf u(.p(a.m)); leaf v(.p(b.n)); endmodule"
+        ),
+        3,
+        "n",
+        &["error: `b.n` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`, and the two shall be identical (b.n)".to_owned()],
+    );
+    // The report is at the modport the connection names.
+    one_error_at(
+        &format!(
+            "{bus}module leaf(bus.m p); endmodule\n\
+             module top; bus a(); leaf u(.p(a.n)); endmodule"
+        ),
+        3,
+        "n",
+        &["error: `a.n` specifies modport `n` of interface `bus`".to_owned()],
+    );
+}
+
 #[test]
 fn an_interface_instance_array_is_connected_to_an_interface_port_by_its_index() {
     let design = resolve(concat!(
@@ -5100,6 +5751,306 @@ fn lexical_class_lookup_checks_base_classes_before_enclosing_scopes() {
         assert_eq!(reference.target, Some(Target::Symbol(symbol)));
         assert_eq!(design.lookup(reference.scope, field), Some(symbol));
     }
+}
+
+// A method of a class is a task or a function, which may be referenced
+// before its declaration (IEEE 1800 §13.7, §23.8.1), in the class body.
+
+#[test]
+fn a_class_method_is_found_before_its_declaration_in_the_class_body() {
+    let design = resolve(concat!(
+        "class C; int w;\n",
+        "  function void a(); b(); this.b(); endfunction\n",
+        "  function void c(int p = q()); endfunction\n",
+        "  function void b(); endfunction function int q(); return 1; endfunction\n",
+        "endclass\n",
+        "module top; C c; initial c.a(); endmodule",
+    ));
+    clean(&design);
+    let class = design.symbols_of(body(&design, "C"));
+    for (name, method) in [("b", "b"), ("this.b", "b"), ("q", "q")] {
+        assert_eq!(
+            target(&design, name),
+            Target::Symbol(class[method]),
+            "{name}"
+        );
+    }
+}
+
+// "An out-of-block method declaration shall be able to access all
+// declarations of the class in which the corresponding prototype is
+// declared"; it "shall be declared in the same scope as the class
+// declaration and shall follow the class declaration", shall match the
+// prototype, and "It shall be an error if more than one out-of-block
+// declaration is provided for a particular extern method" (IEEE 1800
+// §8.24).
+
+#[test]
+fn a_method_declared_outside_its_class_is_read_in_the_class() {
+    let design = resolve(concat!(
+        "parameter W = 4;\n",
+        "class C;\n",
+        "  local int q = W;\n",
+        "  extern function int m(int i, int j = 2);\n",
+        "  int later;\n",
+        "endclass\n",
+        "function int C::m(int i, int j = 2);\n",
+        "  int k = 1;\n",
+        "  return i + j + k + q + later + W;\n",
+        "endfunction\n",
+        "module top; C c; int z = c.m(1); endmodule",
+    ));
+    clean(&design);
+    let class = design.symbols_of(body(&design, "C"));
+    let scope = design.symbol(class["m"]).members.unwrap();
+    let body = design.symbols_of(scope);
+    for (name, declared) in [
+        ("q", class["q"]),
+        ("later", class["later"]),
+        ("i", body["i"]),
+        ("j", body["j"]),
+        ("k", body["k"]),
+    ] {
+        assert_eq!(target(&design, name), Target::Symbol(declared), "{name}");
+    }
+    assert_eq!(
+        nth_reference(&design, "W", 1),
+        Some(Target::Symbol(design.symbols_of(design.unit())["W"]))
+    );
+    // The name of the class is a reference to the class.
+    assert_eq!(
+        reference(&design, "C::m").target,
+        Some(Target::Symbol(design.lookup(design.unit(), "C").unwrap()))
+    );
+    // A task, a method of a nested scope of the body, and a static method
+    // called through its class.
+    let design = resolve(concat!(
+        "class C; extern task t(int i); extern static function int f(int p); endclass\n",
+        "task C::t(int i); begin : b int q = i; end endtask\n",
+        "function int C::f(int p); return p * 2; endfunction\n",
+        "module top; initial begin C c = new; c.t(1); $display(C::f(3)); end endmodule",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "c.t"), Target::Member(_)));
+}
+
+#[test]
+fn an_external_method_resolves_locals_and_reports_errors_in_its_definition_file() {
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog(
+            "class.sv",
+            "class C; extern function int f(int arg); endclass",
+        ),
+        SourceFile::systemverilog(
+            "body.sv",
+            concat!(
+                "function int C::f(int arg);\n",
+                "  int value = arg;\n",
+                "  return value + missing;\n",
+                "endfunction"
+            ),
+        ),
+    ]);
+    one_error(&design, &["body.sv:3:18:", "`missing` is not declared"]);
+    let method = design.symbols_of(body(&design, "C"))["f"];
+    let locals = design.symbols_of(design.symbol(method).members.unwrap());
+    for name in ["arg", "value"] {
+        let reference = reference(&design, name);
+        assert_eq!(reference.file, 1);
+        assert_eq!(reference.target, Some(Target::Symbol(locals[name])));
+    }
+}
+
+#[test]
+fn a_nested_external_method_is_reported_as_not_resolved_at_its_declaration() {
+    one_error_at(
+        concat!(
+            "class C; class D; extern function int m(); endclass endclass\n",
+            "function int C::D::m(); return no_such; endfunction"
+        ),
+        2,
+        "C::D::m",
+        &[
+            "`C::D::m`".to_owned(),
+            "not resolved by name resolution yet".to_owned(),
+        ],
+    );
+}
+
+#[test]
+fn the_class_lists_blocks_declared_in_its_external_methods() {
+    let design = resolve(concat!(
+        "class C; extern task t(); endclass\n",
+        "task C::t(); begin : b int x; end endtask",
+    ));
+    clean(&design);
+    let class = design.element("C").unwrap();
+    let method = design
+        .symbol(design.symbols_of(class.scope)["t"])
+        .members
+        .unwrap();
+    let block = design
+        .scopes()
+        .iter()
+        .position(|s| s.name.as_deref() == Some("b"))
+        .unwrap();
+    assert_eq!(design.scopes()[block].parent, Some(method));
+    assert_eq!(class.scopes, [class.scope, method, block]);
+}
+
+#[test]
+fn external_methods_match_argument_directions_and_written_defaults() {
+    for (prototype, definition, message) in [
+        ("input int x", "output int x", "direction"),
+        ("output int x, y", "output int x, input int y", "direction"),
+        ("const ref int x", "ref int x", "direction"),
+        ("int x = 1", "int x = 2", "default"),
+        ("int x", "int x = 1", "default"),
+        ("int x = 1 + 1", "int x = 2", "default"),
+    ] {
+        let design = resolve(&format!(
+            "class C; extern task t({prototype}); endclass\ntask C::t({definition}); endtask"
+        ));
+        one_error(&design, &["t.sv:2:6:", "C::t", message]);
+    }
+
+    for (prototype, definition) in [
+        ("int x = 2", "input int x"),
+        ("input int x = const'(1)", "int x"),
+        ("int x = 1 + 1", "int x = 1/*same expression*/+1"),
+        ("output int x, y", "output int x, output int y"),
+        ("input int x", "int x"),
+    ] {
+        clean(&resolve(&format!(
+            "class C; extern task t({prototype}); endclass\ntask C::t({definition}); endtask"
+        )));
+    }
+}
+
+#[test]
+fn external_methods_match_plain_and_escaped_formal_names() {
+    let design = resolve(concat!(
+        "class C; extern function int f(input int x); extern task t(input int \\x ); endclass\n",
+        "function int C::f(input int \\x ); return x; endfunction\n",
+        "task C::t(input int x); $display(x); endtask",
+    ));
+    clean(&design);
+    let class = design.symbols_of(body(&design, "C"));
+    for (index, method) in ["f", "t"].into_iter().enumerate() {
+        let scope = design.symbol(class[method]).members.unwrap();
+        assert_eq!(
+            nth_reference(&design, "x", index),
+            Some(Target::Symbol(design.symbols_of(scope)["x"]))
+        );
+    }
+}
+
+#[test]
+fn repeated_external_method_defaults_resolve_to_the_same_declarations() {
+    for (prototype, definition) in [
+        (
+            "extern function int f(int x = V);",
+            "function int C::f(int x = V); return x; endfunction",
+        ),
+        ("extern task f(int x = V);", "task C::f(int x = V); endtask"),
+    ] {
+        let source = format!(
+            "parameter int V = 1;\nmodule top;\nclass C; {prototype} endclass\n\
+             int V = 2;\n{definition}\nendmodule"
+        );
+        one_error_at(
+            &source,
+            5,
+            "C::f",
+            &[
+                "default for argument `x`".to_owned(),
+                "different declaration".to_owned(),
+            ],
+        );
+        let same_binding = source.replace("int V = 2;", "");
+        clean(&resolve(&same_binding));
+        clean(&resolve(&same_binding.replacen("= V", "= \\V ", 1)));
+    }
+
+    let source = concat!(
+        "class Box; int value; endclass\n",
+        "Box holder;\n",
+        "module top;\n",
+        "class C; extern function int f(int x = holder.value); endclass\n",
+        "Box holder;\n",
+        "function int C::f(int x = holder.value); return x; endfunction\n",
+        "endmodule",
+    );
+    one_error_at(
+        source,
+        6,
+        "C::f",
+        &["`holder.value` resolves to a different declaration".to_owned()],
+    );
+}
+
+#[test]
+fn a_method_declared_outside_its_class_is_checked_against_its_prototype() {
+    for (prototype, outside, message) in [
+        (
+            "extern function int m();",
+            "function int C::none(); return 1; endfunction",
+            "`C` declares no method `none` for the declaration outside the class to give a body (C::none)",
+        ),
+        (
+            "function int m(); return 1; endfunction",
+            "function int C::m(); return 2; endfunction",
+            "the method `m` of `C` has its body in the class, and `C::m` declares it again (C::m)",
+        ),
+        (
+            "extern function int m();",
+            "task C::m(); endtask",
+            "the prototype of `m` in `C` is a function and `C::m` a task; the declaration outside the class shall match the prototype (C::m)",
+        ),
+        (
+            "extern function int m(int i, int j);",
+            "function int C::m(int i, int n); return n; endfunction",
+            "`C::m` declares the argument `n` where the prototype of `m` declares `j`; the declaration outside the class shall match the prototype (C::m)",
+        ),
+        (
+            "extern function int m(int i);",
+            "function int C::m(int i, int j); return j; endfunction",
+            "`C::m` declares 2 arguments where the prototype of `m` declares 1; the declaration outside the class shall match the prototype (C::m)",
+        ),
+        (
+            "extern function int m();",
+            "function int C::m(); return 1; endfunction function int C::m(); return 2; endfunction",
+            "`C::m` is declared outside the class again: the first declaration is at 2:1 (C::m)",
+        ),
+    ] {
+        one_error(
+            &resolve(&format!("class C; {prototype} endclass\n{outside}")),
+            &[&format!("t.sv:2:{}: error: {message}", outside.rfind("C::").unwrap() + 1)],
+        );
+    }
+    // The declaration follows the class, in the scope of the class.
+    one_error(
+        &resolve(concat!(
+            "function int C::m(); return 1; endfunction\n",
+            "class C; extern function int m(); endclass\n",
+        )),
+        &["t.sv:1:14: error: `C::m` is declared before the class `C`: a declaration outside the class shall follow the class declaration (C::m)"],
+    );
+    one_error(
+        &resolve(concat!(
+            "module mod; class C; extern function int m(); endclass endmodule\n",
+            "function int C::m(); return 1; endfunction\n",
+        )),
+        &["t.sv:2:14: error: `C::m` is declared in another scope than the class `C`: a declaration outside the class shall be in the scope of the class (C::m)"],
+    );
+    // The same compilation unit in two files: the body may follow the class
+    // in a later file, and a second one names the file of the first.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "class C; extern function int m(); endclass\n"),
+        SourceFile::systemverilog("b.sv", "function int C::m(); return 1; endfunction\n"),
+        SourceFile::systemverilog("c.sv", "function int C::m(); return 2; endfunction\n"),
+    ]);
+    one_error(&design, &["c.sv:1:14: error: `C::m` is declared outside the class again: the first declaration is at b.sv:1:1 (C::m)"]);
 }
 
 #[test]
