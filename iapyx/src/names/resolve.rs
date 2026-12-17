@@ -10,14 +10,14 @@
 //! use is not visible to it (§6.5, §3.12.1): the search passes over it, and
 //! a miss names it when nothing else is found.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl};
 use iapyx_syntax::syntax::SyntaxNode;
 use iapyx_syntax::text::TextSize;
 use iapyx_syntax::SyntaxKind::*;
 
-use super::build::Builder;
+use super::build::{Builder, PendingType};
 use super::path::{Link, Path, Segment};
 use super::symbol::{
     Direction, Element as DesignElement, ElementKind, Export, Instance, Scope, ScopeKind, Symbol,
@@ -928,7 +928,7 @@ fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
             }
             if let Some(name) = port.name() {
                 arguments.push(MethodArgument {
-                    name: name.to_owned(),
+                    name: path::identifier_text(name).to_owned(),
                     direction,
                     default: port.default_value(),
                 });
@@ -945,10 +945,16 @@ fn method_argument_mismatch(
     prototype: &SyntaxNode,
     definition: &SyntaxNode,
 ) -> Option<String> {
-    fn tokens(node: &SyntaxNode) -> impl Iterator<Item = &str> {
+    fn tokens(node: &SyntaxNode) -> impl Iterator<Item = (iapyx_syntax::SyntaxKind, &str)> {
         node.descendant_tokens()
             .filter(|token| !token.is_trivia())
-            .map(|token| node.text_at(token.text_range()))
+            .map(|token| {
+                let text = node.text_at(token.text_range());
+                match token.kind() {
+                    ESCAPED_IDENT => (IDENT, path::identifier_text(text)),
+                    kind => (kind, text),
+                }
+            })
     }
 
     let declared = method_arguments(prototype);
@@ -1365,6 +1371,7 @@ impl Builder {
             || scopes
                 .iter()
                 .any(|&scope| !self.scopes[scope].wildcard_imports.is_empty());
+        let mut simple_types = BTreeMap::new();
         self.wildcard_uses = Some(exports);
         for &scope in scopes {
             if let Some((element, path)) = self.base_path(scope) {
@@ -1378,18 +1385,32 @@ impl Builder {
                 continue;
             }
             self.resolve_names(scope);
-            for pending in &self.types[scope] {
+            for (index, pending) in self.types[scope].iter().enumerate() {
                 let Some(&symbol) = pending.symbols.first() else {
                     continue;
                 };
                 let file = self.symbols[symbol].file;
-                let name = if pending.node.kind() == PATH_EXPR {
+                let (name, simple) = if pending.node.kind() == PATH_EXPR {
                     let parsed = path::parse(&pending.node);
-                    Self::lexical_path_use(self.unit, scope, file, &parsed)
+                    (
+                        Self::lexical_path_use(self.unit, scope, file, &parsed),
+                        parsed.segments.len() == 1,
+                    )
                 } else {
-                    path::identifier(&pending.node)
-                        .map(|name| (Use::at(file, &pending.node), OrderedUse::Name(scope, name)))
+                    (
+                        path::identifier(&pending.node).map(|name| {
+                            (Use::at(file, &pending.node), OrderedUse::Name(scope, name))
+                        }),
+                        true,
+                    )
                 };
+                // The walk can collect this same type as a path expression.
+                // Both entries must use type lookup rather than value lookup.
+                if let Some((used, _)) = &name {
+                    if simple {
+                        simple_types.insert((scope, *used), index);
+                    }
+                }
                 self.wildcard_uses.as_mut().unwrap().extend(name);
             }
         }
@@ -1400,7 +1421,18 @@ impl Builder {
         for (used, action) in ordered {
             match action {
                 OrderedUse::Name(scope, name) => {
-                    let _ = self.lookup(scope, &name, Some(used));
+                    let found = match simple_types.get(&(scope, used)) {
+                        Some(&index) => self.lookup_simple_type(
+                            scope,
+                            &self.types[scope][index],
+                            &name,
+                            Some(used),
+                        ),
+                        None => lookup(&self.tables(), scope, &name, Some(used)),
+                    };
+                    if let Ok((symbol, Some(binding))) = found {
+                        self.record_wildcard(&name, Some((used, used)), symbol, binding);
+                    }
                 }
                 OrderedUse::Base(element, path) => self.resolve_base(element, &path),
                 OrderedUse::Export {
@@ -1737,6 +1769,48 @@ impl Builder {
         }
     }
 
+    /// Chooses the binding of a simple type name before activating any
+    /// wildcard import. Interface declarations have their own namespace.
+    fn lookup_simple_type(
+        &self,
+        scope: ScopeId,
+        pending: &PendingType,
+        name: &str,
+        used: Option<Use>,
+    ) -> Result<(SymbolId, Option<WildcardBinding>), Miss> {
+        let lexical = lookup(&self.tables(), scope, name, used);
+        let Some(interface) = self.definitions.get(name).copied().filter(|&symbol| {
+            matches!(self.symbols[symbol].kind, SymbolKind::Element(element)
+                if self.elements[element].kind == ElementKind::Interface)
+        }) else {
+            return lexical;
+        };
+        let is_port = pending
+            .symbols
+            .iter()
+            .any(|&symbol| matches!(self.symbols[symbol].kind, SymbolKind::InterfacePort { .. }));
+        let data_type =
+            lexical
+                .as_ref()
+                .is_ok_and(|&(symbol, _)| match self.symbols[symbol].kind {
+                    SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => true,
+                    SymbolKind::Element(element) => {
+                        self.elements[element].kind == ElementKind::Class
+                    }
+                    _ => false,
+                });
+        if is_port
+            || (pending.interface_candidate
+                && !data_type
+                && !matches!(lexical, Err(Miss::Ambiguous(_))))
+            || matches!(lexical, Err(Miss::NotFound))
+        {
+            Ok((interface, None))
+        } else {
+            lexical
+        }
+    }
+
     /// Decides what a declaration with a named type declares: an instance
     /// when the type is an interface, a value with members when the type is
     /// a typedef or a class.
@@ -1785,35 +1859,14 @@ impl Builder {
                     }
                 }
             } else {
-                let interface = self.definitions.get(&name).copied().filter(|&symbol| {
-                    matches!(self.symbols[symbol].kind, SymbolKind::Element(element)
-                        if self.elements[element].kind == ElementKind::Interface)
-                });
-                let lexical = self.lookup(scope, &name, self.used(file, &pending.node));
-                let data_type =
-                    lexical
-                        .as_ref()
-                        .is_ok_and(|&symbol| match self.symbols[symbol].kind {
-                            SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => true,
-                            SymbolKind::Element(element) => {
-                                self.elements[element].kind == ElementKind::Class
-                            }
-                            _ => false,
-                        });
-                match interface {
-                    Some(symbol)
-                        if is_port
-                            || (pending.interface_candidate
-                                && !data_type
-                                && !matches!(lexical, Err(Miss::Ambiguous(_)))) =>
-                    {
-                        Ok(symbol)
-                    }
-                    // An interface is a type where a data type is written,
-                    // though the lexical scopes do not hold it.
-                    Some(symbol) if lexical == Err(Miss::NotFound) => Ok(symbol),
-                    _ => lexical,
-                }
+                let used = self.used(file, &pending.node);
+                self.lookup_simple_type(scope, &pending, &name, used)
+                    .map(|(symbol, wildcard)| {
+                        if let Some(wildcard) = wildcard {
+                            self.record_wildcard(&name, used.map(|at| (at, at)), symbol, wildcard);
+                        }
+                        symbol
+                    })
             };
             match binding {
                 Ok(symbol) => {
@@ -2244,11 +2297,109 @@ impl Builder {
         let Some(node) = self.scopes[scope].node.clone() else {
             return;
         };
+        let prototype_start = self.references.len();
         self.walk(scope, file, &node);
-        // The body of a method written outside its class (§8.24).
         if let Some((body, body_file)) = self.out_of_block_bodies.get(&scope).cloned() {
+            let definition_start = self.references.len();
             self.walk(scope, body_file, &body);
+            if self.wildcard_uses.is_none() {
+                self.check_external_defaults(
+                    scope,
+                    &body,
+                    body_file,
+                    prototype_start,
+                    definition_start,
+                );
+            }
         }
+    }
+
+    /// Repeated defaults already match syntactically. Compare their bindings
+    /// after the ordinary walk has resolved each header at its own location (§8.24).
+    fn check_external_defaults(
+        &mut self,
+        scope: ScopeId,
+        definition: &SyntaxNode,
+        file: FileId,
+        prototype_start: usize,
+        definition_start: usize,
+    ) {
+        fn references_in<'a>(
+            default: &SyntaxNode,
+            references: &'a [Reference],
+        ) -> impl Iterator<Item = &'a Reference> + use<'a> {
+            let range = default.text_range();
+            references
+                .iter()
+                .filter(move |reference| range.contains(reference.node.text_range().start))
+        }
+
+        let prototype = self.scopes[scope].node.as_ref().unwrap();
+        let Some(path) = definition
+            .child_node(NAME)
+            .and_then(|name| name.child_node(PATH_EXPR))
+        else {
+            return;
+        };
+        let declared_refs = &self.references[prototype_start..definition_start];
+        let defined_refs = &self.references[definition_start..];
+        for (declared, defined) in method_arguments(prototype)
+            .into_iter()
+            .zip(method_arguments(definition))
+        {
+            let (Some(declared_default), Some(defined_default)) =
+                (declared.default, defined.default)
+            else {
+                continue;
+            };
+            let mismatch = references_in(&declared_default, declared_refs)
+                .zip(references_in(&defined_default, defined_refs))
+                .find(|(declared, defined)| self.default_bindings_differ(declared, defined));
+            if let Some((_, reference)) = mismatch {
+                let method = path.text();
+                let name = defined.name;
+                let expression = reference.node.text();
+                self.error(
+                    file,
+                    path.text_range(),
+                    format!(
+                        "`{method}` specifies a default for argument `{name}` in which `{expression}` resolves to a different declaration than in the prototype ({method})"
+                    ),
+                );
+                return;
+            }
+        }
+    }
+
+    fn default_bindings_differ(&self, declared: &Reference, defined: &Reference) -> bool {
+        let (Some(declared_target), Some(defined_target)) = (declared.target, defined.target)
+        else {
+            // The name walk reports an unresolved name at its use.
+            return false;
+        };
+        if declared_target != defined_target {
+            return true;
+        }
+        // Two paths can select the same member declaration through different
+        // variables of the same type.
+        let lexical_head = |reference: &Reference| {
+            let path = path::parse(&reference.node);
+            let [first, _, ..] = path.segments.as_slice() else {
+                return None;
+            };
+            if first.system || first.keyword.is_some() {
+                return None;
+            }
+            lookup(
+                &self.tables(),
+                reference.scope,
+                &first.text,
+                self.used(reference.file, &first.node),
+            )
+            .ok()
+            .map(|(symbol, _)| symbol)
+        };
+        matches!((lexical_head(declared), lexical_head(defined)), (Some(a), Some(b)) if a != b)
     }
 
     /// Resolves every name under `node` as written in `scope`, and does not

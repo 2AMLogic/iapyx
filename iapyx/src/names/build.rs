@@ -301,7 +301,7 @@ impl Builder {
         node: SyntaxNode,
         file: FileId,
     ) -> Option<SymbolId> {
-        let name = name.strip_prefix('\\').unwrap_or(name);
+        let name = path::identifier_text(name);
         if name.is_empty() {
             return None;
         }

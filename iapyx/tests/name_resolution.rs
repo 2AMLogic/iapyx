@@ -860,6 +860,43 @@ fn a_later_explicit_import_conflicts_with_an_activated_wildcard() {
 }
 
 #[test]
+fn an_interface_port_type_does_not_activate_an_unrelated_wildcard_import() {
+    for header in [
+        "module leaf import pk::*; (bus.m p);",
+        "module leaf(p); import pk::*; bus.m p;",
+        "module leaf import pk::*; (bus p);",
+    ] {
+        let design = resolve(&format!(
+            "interface bus; wire x; modport m(input x); endinterface\n\
+             package pk; int bus; endpackage\n\
+             {header}\n\
+             int bus; wire w = p.x; endmodule\n\
+             module top; bus a(); leaf u(a); endmodule"
+        ));
+        clean(&design);
+        assert_eq!(
+            target(&design, "p.x"),
+            Target::Symbol(design.symbols_of(body(&design, "bus"))["x"])
+        );
+    }
+
+    let design = resolve(concat!(
+        "interface bus; endinterface\n",
+        "package pk; typedef logic bus; endpackage\n",
+        "module leaf import pk::*; (bus p);\n",
+        "typedef bit bus; endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:4:13:", "locally visible from package `pk`"],
+    );
+    assert_eq!(
+        target(&design, "bus"),
+        Target::Symbol(design.symbols_of(body(&design, "pk"))["bus"])
+    );
+}
+
+#[test]
 fn a_later_module_parameter_conflicts_with_a_wildcard_use() {
     let design = resolve(concat!(
         "package p; parameter int V = 1; endpackage\n",
@@ -5891,6 +5928,68 @@ fn external_methods_match_argument_directions_and_written_defaults() {
             "class C; extern task t({prototype}); endclass\ntask C::t({definition}); endtask"
         )));
     }
+}
+
+#[test]
+fn external_methods_match_plain_and_escaped_formal_names() {
+    let design = resolve(concat!(
+        "class C; extern function int f(input int x); extern task t(input int \\x ); endclass\n",
+        "function int C::f(input int \\x ); return x; endfunction\n",
+        "task C::t(input int x); $display(x); endtask",
+    ));
+    clean(&design);
+    let class = design.symbols_of(body(&design, "C"));
+    for (index, method) in ["f", "t"].into_iter().enumerate() {
+        let scope = design.symbol(class[method]).members.unwrap();
+        assert_eq!(
+            nth_reference(&design, "x", index),
+            Some(Target::Symbol(design.symbols_of(scope)["x"]))
+        );
+    }
+}
+
+#[test]
+fn repeated_external_method_defaults_resolve_to_the_same_declarations() {
+    for (prototype, definition) in [
+        (
+            "extern function int f(int x = V);",
+            "function int C::f(int x = V); return x; endfunction",
+        ),
+        ("extern task f(int x = V);", "task C::f(int x = V); endtask"),
+    ] {
+        let source = format!(
+            "parameter int V = 1;\nmodule top;\nclass C; {prototype} endclass\n\
+             int V = 2;\n{definition}\nendmodule"
+        );
+        one_error_at(
+            &source,
+            5,
+            "C::f",
+            &[
+                "default for argument `x`".to_owned(),
+                "different declaration".to_owned(),
+            ],
+        );
+        let same_binding = source.replace("int V = 2;", "");
+        clean(&resolve(&same_binding));
+        clean(&resolve(&same_binding.replacen("= V", "= \\V ", 1)));
+    }
+
+    let source = concat!(
+        "class Box; int value; endclass\n",
+        "Box holder;\n",
+        "module top;\n",
+        "class C; extern function int f(int x = holder.value); endclass\n",
+        "Box holder;\n",
+        "function int C::f(int x = holder.value); return x; endfunction\n",
+        "endmodule",
+    );
+    one_error_at(
+        source,
+        6,
+        "C::f",
+        &["`holder.value` resolves to a different declaration".to_owned()],
+    );
 }
 
 #[test]
