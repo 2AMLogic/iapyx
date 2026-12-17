@@ -220,6 +220,100 @@ fn an_unknown_bit_propagates_through_a_constant_expression() {
 }
 
 #[test]
+fn a_based_literal_keeps_its_size_its_sign_and_the_bits_of_its_digits() {
+    use iapyx_value::Sign;
+
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam SIZED = 12'hA5C;\n",
+        "  localparam SIGNED = 8'shFF;\n",
+        "  localparam UNSIGNED = 8'hFF;\n",
+        "  localparam UNSIZED = 'hA5;\n",
+        "  localparam OCTAL = 8'o17;\n",
+        "  localparam BINARY = 8'b10_10;\n",
+        "  localparam TRUNCATED = 8'h1FF;\n",
+        "  localparam UNKNOWN_DIGIT = 8'hx1;\n",
+        "  localparam XLED = 12'hx1;\n",
+        "  localparam ZLED = 12'hz1;\n",
+        "  localparam QUESTION = 12'b?1?0;\n",
+        "  localparam ZEROED = 8'b1;\n",
+        "  localparam DECIMAL = 16'd300;\n",
+        "  localparam DECIMAL_TRUNCATED = 4'd300;\n",
+        "  localparam DECIMAL_X = 8'dx;\n",
+        "  localparam DECIMAL_Z = 6'd?;\n",
+        "  localparam UNSIZED_X = 'dx;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    let scope = design.find("top").unwrap();
+    // The width, the bits as `%b` writes them, and whether they are signed.
+    let literal = |name: &str| match &design.parameter(scope, name).unwrap().value {
+        Value::Int(bits, sign) => (bits.width(), bits.to_string(), *sign),
+        other => panic!("{name}: {other:?}"),
+    };
+    for (name, width, bits, sign) in [
+        ("SIZED", 12, "101001011100", Sign::Unsigned),
+        ("SIGNED", 8, "11111111", Sign::Signed),
+        ("UNSIGNED", 8, "11111111", Sign::Unsigned),
+        (
+            "UNSIZED",
+            32,
+            "00000000000000000000000010100101",
+            Sign::Unsigned,
+        ),
+        ("OCTAL", 8, "00001111", Sign::Unsigned),
+        ("BINARY", 8, "00001010", Sign::Unsigned),
+        ("TRUNCATED", 8, "11111111", Sign::Unsigned),
+        ("UNKNOWN_DIGIT", 8, "xxxx0001", Sign::Unsigned),
+        ("XLED", 12, "xxxxxxxx0001", Sign::Unsigned),
+        ("ZLED", 12, "zzzzzzzz0001", Sign::Unsigned),
+        ("QUESTION", 12, "zzzzzzzzz1z0", Sign::Unsigned),
+        ("ZEROED", 8, "00000001", Sign::Unsigned),
+        ("DECIMAL", 16, "0000000100101100", Sign::Unsigned),
+        ("DECIMAL_TRUNCATED", 4, "1100", Sign::Unsigned),
+        ("DECIMAL_X", 8, "xxxxxxxx", Sign::Unsigned),
+        ("DECIMAL_Z", 6, "zzzzzz", Sign::Unsigned),
+        (
+            "UNSIZED_X",
+            32,
+            "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            Sign::Unsigned,
+        ),
+    ] {
+        assert_eq!(literal(name), (width, bits.to_owned(), sign), "{name}");
+    }
+}
+
+#[test]
+fn a_based_number_with_a_digit_not_of_its_base_is_reported() {
+    // The lexer ends the digits of `8'hg` before the `g`, so the evaluator
+    // reads a based number without digits.
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam P = 8'hg;\n",
+        "endmodule\n",
+    ));
+    let rendered = design.render_diagnostics();
+    assert!(
+        rendered.lines().any(|line| line.starts_with(
+            "top.sv:2:18: error: not supported yet in a constant expression: a based number without digits"
+        )),
+        "{rendered}"
+    );
+    assert_eq!(
+        design
+            .parameter(design.find("top").unwrap(), "P")
+            .unwrap()
+            .value,
+        Value::Error
+    );
+}
+
+#[test]
 fn generate_blocks_are_named_as_the_references_name_them() {
     let design = design(concat!(
         "module top;\n",
