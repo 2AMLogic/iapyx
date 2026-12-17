@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{code_tables, read, Table};
+use common::{code_tables, coverage_table, read};
 use iapyx::design::{Code, ProcessKind, Section, Severity, SourceUnit};
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::Language;
@@ -418,14 +418,6 @@ fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// The coverage table of the document, its cells as they are written.
-fn coverage_table(document: &str) -> Table {
-    code_tables(document)
-        .into_iter()
-        .find(|candidate| candidate.has_header(&COLUMNS))
-        .expect("the table has its columns")
-}
-
 /// Whether a file of the crate's tests defines a function of a name.
 fn test_defined(file: &str, name: &str) -> bool {
     fs::read_to_string(crate_dir().join(file))
@@ -508,7 +500,7 @@ macro_rules! section_test {
         $(
             #[test]
             fn $id() {
-                let table = coverage_table(&read(DOC));
+                let table = coverage_table(&read(DOC), &COLUMNS, code_tables);
                 let id = stringify!($id);
                 let row = row_of(&table.rows, id);
                 probe_section(id, &row[2]);
@@ -573,7 +565,7 @@ section_test!(
 
 #[test]
 fn every_row_is_a_section_with_its_label_its_clauses_and_a_status() {
-    let table = coverage_table(&read(DOC));
+    let table = coverage_table(&read(DOC), &COLUMNS, code_tables);
     assert_eq!(table.rows.len(), Section::ALL.len());
     let mut seen = Vec::new();
     for row in &table.rows {
@@ -616,7 +608,7 @@ fn every_row_is_a_section_with_its_label_its_clauses_and_a_status() {
 
 #[test]
 fn every_row_names_tests_that_exist() {
-    let table = coverage_table(&read(DOC));
+    let table = coverage_table(&read(DOC), &COLUMNS, code_tables);
     for row in &table.rows {
         let mut here = false;
         for test in row[4].replace('`', "").split(',').map(str::trim) {
@@ -639,7 +631,7 @@ fn every_row_names_tests_that_exist() {
 #[test]
 fn the_totals_agree_with_the_table() {
     let document = read(DOC);
-    let table = coverage_table(&document);
+    let table = coverage_table(&document, &COLUMNS, code_tables);
     let mut counts = BTreeMap::new();
     for row in &table.rows {
         *counts.entry(row[2].as_str()).or_insert(0) += 1;

@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{code_tables, read, tables, Table};
+use common::{code_tables, coverage_table, read, tables};
 use iapyx::typing::{Diagnostics, MapScope};
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, SyntaxKind};
@@ -32,14 +32,6 @@ const STANDARDS: [&str; 2] = ["1364-2005", "1800-2017"];
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-/// The coverage table of the document, as `parsed` reads its cells.
-fn coverage_table(document: &str, parsed: fn(&str) -> Vec<Table>) -> Table {
-    parsed(document)
-        .into_iter()
-        .find(|candidate| candidate.has_header(&COLUMNS))
-        .expect("the table has its columns")
 }
 
 fn code_spans(cell: &str) -> Vec<&str> {
@@ -233,7 +225,7 @@ const PROBES: [Probe; 24] = [
 #[test]
 fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it() {
     let document = read(DOC);
-    let table = coverage_table(&document, tables);
+    let table = coverage_table(&document, &COLUMNS, tables);
     let rows = &table.rows;
     assert!(rows.len() >= 40, "{} rows under the table", rows.len());
     let mut counts: BTreeMap<&str, usize> = STATUSES.iter().map(|status| (*status, 0)).collect();
@@ -320,7 +312,7 @@ fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it(
 #[test]
 fn every_construct_a_row_lists_as_not_done_is_reported_where_it_is_written() {
     let document = read(DOC);
-    let table = coverage_table(&document, code_tables);
+    let table = coverage_table(&document, &COLUMNS, code_tables);
     let mut problems = Vec::new();
     let mut probed = Vec::new();
     for row in &table.rows {

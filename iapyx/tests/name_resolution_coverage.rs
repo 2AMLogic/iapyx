@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::{read, tables, Table};
+use common::{coverage_table, read, tables};
 use std::fs;
 use std::path::PathBuf;
 
@@ -26,14 +26,6 @@ const TEST_FILE: &str = "tests/name_resolution.rs";
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-/// The coverage table of the document, without the backticks of its cells.
-fn coverage_table(document: &str) -> Table {
-    tables(document)
-        .into_iter()
-        .find(|candidate| candidate.has_header(&COLUMNS))
-        .expect("the table has its columns")
 }
 
 /// Whether a function of this name is defined in the files of a directory.
@@ -68,9 +60,16 @@ fn names(cell: &str) -> Vec<&str> {
 }
 
 #[test]
+#[should_panic(expected = "no matching coverage table under `## The table`")]
+fn a_table_moved_to_the_archive_is_rejected() {
+    let document = "## The table\n\n## Archive\n\n| Section |\n| --- |\n| Names |\n";
+    coverage_table(document, &["Section"], tables);
+}
+
+#[test]
 fn every_row_names_a_status_a_test_and_its_reader() {
     let document = read(DOC);
-    let table = coverage_table(&document);
+    let table = coverage_table(&document, &COLUMNS, tables);
 
     let mut problems = Vec::new();
     let mut counts = [0usize; 3];
