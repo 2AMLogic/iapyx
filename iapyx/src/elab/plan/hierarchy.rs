@@ -1399,11 +1399,18 @@ impl Builder {
                             in_specparam: false,
                         };
                         // The arms compare with the case equality (IEEE 1364-2005 §12.4.3).
-                        let matches = match (&selector, eval::eval(&mut cx, &pattern)) {
+                        let item = eval::eval(&mut cx, &pattern);
+                        let matches = match (&selector, &item) {
                             (Value::Int(a, a_sign), Value::Int(b, b_sign)) => {
-                                a.case_eq(&b, expression_sign([*a_sign, b_sign])) == Bit::One
+                                a.case_eq(b, expression_sign([*a_sign, *b_sign])) == Bit::One
                             }
-                            (Value::Str(a), Value::Str(b)) => *a == b,
+                            (Value::Str(a), Value::Str(b)) => a == b,
+                            // A packed character constant compares by its string
+                            // value (IEEE 1800 §6.16). An x or z prevents a match.
+                            (string @ Value::Str(_), Value::Int(bits, _))
+                            | (Value::Int(bits, _), string @ Value::Str(_)) => {
+                                Value::string_from_bits(bits).as_ref() == Some(string)
+                            }
                             (_, Value::Error) => return Err(pattern.text_range()),
                             _ => {
                                 self.unsupported(&pattern, file, Section::Generate, "not supported yet: comparing different types in a generate case");

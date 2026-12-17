@@ -1883,6 +1883,90 @@ fn a_select_of_a_two_state_constant_past_its_range_reads_zero() {
     );
 }
 
+/// An indexed part select of a constant, `[base+:width]` and `[base-:width]`,
+/// gives the `width` bits from `base` upward or downward (IEEE 1364-2005
+/// §5.2.1): in a parameter, with the default of the type outside the
+/// declared range (IEEE 1800-2017 §11.5.1), in a declaration range, in a
+/// generate condition and as an override. The width shall be a positive
+/// constant integer; one that is not is an error where the width is written,
+/// and a base that is not an integer an error at the base.
+#[test]
+fn an_indexed_part_select_of_a_constant_is_read_from_its_base() {
+    let top = concat!(
+        "module inner #(parameter V = 0); endmodule\n",
+        "module top;\n",
+        "  localparam [15:0] P = 16'hABCD;\n",
+        "  localparam logic [7:0] L = 8'hA5;\n",
+        "  localparam UP = P[9+:6], DOWN = P[9-:6];\n",
+        "  localparam BEYOND = L[6+:4];\n",
+        "  wire [P[1+:3]:0] w;\n",
+        "  inner #(P[9-:8]) u();\n",
+        "  if (P[2+:2] == 3) begin : taken end else begin : skipped end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let bits = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param {
+            value: Some(Const::Int { value, .. }),
+            ..
+        } => value.clone(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    for (path, expected) in [
+        ("top.UP", "010101"),
+        ("top.DOWN", "111100"),
+        ("top.BEYOND", "xx10"),
+        ("top.u.V", "11110011"),
+    ] {
+        assert_eq!(bits(path), Vec4::parse(expected).unwrap(), "{path}");
+    }
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(6, 0)]
+    );
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+
+    for (select, column, message) in [
+        (
+            "P[2+:0]",
+            23,
+            "the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)",
+        ),
+        (
+            "P[2-:(3-4)]",
+            23,
+            "the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)",
+        ),
+        (
+            "P[2+:2'bx]",
+            23,
+            "the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)",
+        ),
+        (
+            "P[2.0+:2]",
+            20,
+            "the base of an indexed part select shall be a constant integer (IEEE 1800 §11.5.1)",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  localparam [15:0] P = 16'hABCD;\n  localparam X = {select};\nendmodule\n"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {message}")],
+            "{select}"
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Parameter, "{select}");
+        assert_eq!(found.diagnostics.len(), 1, "{select}");
+    }
+}
+
 #[test]
 fn the_top_modules_are_the_modules_nothing_instantiates() {
     let text = concat!(
