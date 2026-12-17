@@ -307,7 +307,7 @@ fn eval_leaf(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         PATH_EXPR => path(cx, node),
         CONCAT => concat(cx, node),
         REPLICATION => match replication(cx, node) {
-            Ok(Some(bits)) => Value::Int(bits, Sign::Unsigned),
+            Ok(Some((bits, _))) => Value::Int(bits, Sign::Unsigned),
             Ok(None) => unsupported(
                 cx,
                 node,
@@ -1209,20 +1209,72 @@ fn string_arm(cx: &mut impl Constants, node: &SyntaxNode, arm: Prepared) -> Prep
     }
 }
 
+/// An expression that is one identifier with no select, alone or in its
+/// parentheses: its `PATH_EXPR`, where a lookup of the name reports an
+/// error, and the identifier as its token writes it. A system name is left
+/// to [`path`].
+fn lone_name(node: &SyntaxNode) -> Option<(SyntaxNode, String)> {
+    // The parser may wrap an expression in more than one `EXPR` node.
+    let mut node = node.clone();
+    while matches!(node.kind(), EXPR | PAREN_EXPR) {
+        node = node.children().next()?;
+    }
+    if node.kind() != PATH_EXPR
+        || node
+            .first_token()
+            .is_some_and(|token| token.kind() == SYSTEM_IDENT)
+        || node.child_nodes(SELECT).next().is_some()
+    {
+        return None;
+    }
+    let names: Vec<SyntaxNode> = node.child_nodes(PATH_NAME).collect();
+    let [name] = names.as_slice() else {
+        return None;
+    };
+    Some((node, name.first_token_text()?.to_owned()))
+}
+
+/// An operand of a concatenation or of a replication: its value, and
+/// whether a two-state type gives it. The type is known where the operand
+/// is one name of a constant, alone or in its parentheses, which the lookup
+/// of the name gives with the value. The type of any other operand, a
+/// literal, a computed expression, a selected name or a nested
+/// concatenation, is not read here, and such an operand counts as
+/// four-state.
+fn read_operand(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
+    let Some((at, name)) = lone_name(node) else {
+        return (eval(cx, node), false);
+    };
+    match cx.constant(&name, &at) {
+        Some(Constant {
+            value, two_state, ..
+        }) => (value, two_state),
+        None => (Value::Error, false),
+    }
+}
+
+/// IEEE 1800-2017 §11.4.12 joins the bits and §11.8.1 makes the vector
+/// unsigned. §11.3.4 describes result values. iapyx interprets the vector
+/// as two-state when every operand has a two-state type, so even a known
+/// value from a four-state operand makes the vector four-state.
 fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let mut parts: Vec<Vec4> = Vec::new();
+    let mut two_state = true;
     for operand in iapyx_syntax::ast::exprs(node) {
         if operand.kind() == REPLICATION {
             match replication(cx, &operand) {
-                Ok(Some(bits)) => {
+                Ok(Some((bits, replicated))) => {
                     parts.push(bits);
+                    two_state &= replicated;
                     continue;
                 }
                 Ok(None) => continue,
                 Err(value) => return value,
             }
         }
-        match eval(cx, &operand) {
+        let (value, operand_two_state) = read_operand(cx, &operand);
+        two_state &= operand_two_state;
+        match value {
             Value::Int(bits, _) => parts.push(bits),
             Value::Real(_) | Value::Str(_) => {
                 return unsupported(
@@ -1248,23 +1300,28 @@ fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         return unsupported(cx, node, "a concatenation wider than 2^22 bits");
     }
     let references: Vec<&Vec4> = parts.iter().collect();
-    match selected(cx, Vec4::concat(&references), node) {
+    match selected(cx, Vec4::concat(&references), two_state, node) {
         Ok(bits) => Value::Int(bits, Sign::Unsigned),
         Err(value) => value,
     }
 }
 
-/// The one select a concatenation and a replication take, `{a, b}[i]` and
-/// `{n{a}}[i]` (IEEE 1800-2017 Annex A.8.1, A.8.4): the operands give an
-/// unsigned vector (§11.4.12), which the select reads as it reads a
-/// four-state constant of a name (§11.5.1). A second select is in no
-/// production and is reported where it stands.
-fn selected(cx: &mut impl Constants, bits: Vec4, node: &SyntaxNode) -> Result<Vec4, Value> {
+/// Apply the single select allowed after a concatenation or replication
+/// (IEEE 1800-2017 Annex A.8.1, A.8.4). §11.5.1 specifies `0` or `x` for
+/// an invalid bit-select according to the vector's type. For a part-select,
+/// iapyx represents the specified out-of-range `x` as `0` in a two-state
+/// result (§6.11.2).
+fn selected(
+    cx: &mut impl Constants,
+    bits: Vec4,
+    two_state: bool,
+    node: &SyntaxNode,
+) -> Result<Vec4, Value> {
     let mut selects = node.child_nodes(SELECT);
     let Some(select) = selects.next() else {
         return Ok(bits);
     };
-    let selected = match part_select(cx, &bits, None, false, &select) {
+    let selected = match part_select(cx, &bits, None, two_state, &select) {
         Value::Int(selected, _) => selected,
         value => return Err(value),
     };
@@ -1279,8 +1336,9 @@ fn selected(cx: &mut impl Constants, bits: Vec4, node: &SyntaxNode) -> Result<Ve
 }
 
 /// `{n{...}}`: `Ok(None)` for a count of zero, which is legal inside a
-/// concatenation only.
-fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<Vec4>, Value> {
+/// concatenation only. The bits come with whether every operand is of a
+/// two-state type, as a concatenation gives them.
+fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<(Vec4, bool)>, Value> {
     let count = node
         .children()
         .next()
@@ -1321,8 +1379,11 @@ fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<Vec4
         return Err(Value::Error);
     };
     let mut parts: Vec<Vec4> = Vec::new();
+    let mut two_state = true;
     for operand in iapyx_syntax::ast::exprs(&inner) {
-        match eval(cx, &operand) {
+        let (value, operand_two_state) = read_operand(cx, &operand);
+        two_state &= operand_two_state;
+        match value {
             Value::Int(bits, _) => parts.push(bits),
             Value::Real(_) | Value::Str(_) => {
                 return Err(unsupported(
@@ -1346,7 +1407,13 @@ fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<Vec4
     match total {
         Some(total) if total <= 1 << 22 => {
             let references: Vec<&Vec4> = parts.iter().collect();
-            selected(cx, Vec4::concat(&references).replicate(count), node).map(Some)
+            selected(
+                cx,
+                Vec4::concat(&references).replicate(count),
+                two_state,
+                node,
+            )
+            .map(|bits| Some((bits, two_state)))
         }
         Some(_) => Err(unsupported(cx, node, "a replication wider than 2^22 bits")),
         None => Err(unsupported(cx, node, "a replication whose width overflows")),
