@@ -341,9 +341,10 @@ impl Evaluator<'_> {
     /// value` entry at the member it names, of the last matching type key
     /// at each member without a name key, and of a `default`
     /// entry at every other member; each value is converted to the type the
-    /// declaration gives it. A pattern for a value of another type, and the
-    /// other forms of pattern, are reported as unsupported where they are
-    /// written.
+    /// declaration gives it. A type key and a `default` that match no
+    /// element or member as a whole reach into it part by part, at every
+    /// depth. A pattern for a value of another type, and the other forms of
+    /// pattern, are reported as unsupported where they are written.
     pub(crate) fn assign_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -521,35 +522,47 @@ impl Evaluator<'_> {
         if let Err(reported) = self.type_keyed_slots(node, &mut keyed, want, |_| element) {
             return reported;
         }
-        let missing = keyed.missing();
         // A default can initialize a whole element by assignment conversion,
-        // including a packed value or an unpacked row with different bounds.
-        let accepts_default = |target: &DataType, source: &DataType| {
-            if target.is_integral() {
-                source.is_integral() || source.is_real() || *source == DataType::String
-            } else {
-                target.accepts_aggregate_assignment(source)
-            }
-        };
-        // Every missing array element has the same type.
-        let missing_type = (!missing.is_empty()).then_some(element);
-        if let Err(reported) = self.recursive_matching(
+        // including a packed value or an unpacked row with different bounds;
+        // one that does not, and a type key that matches no element as a
+        // whole, reach into the element part by part.
+        let at = &element;
+        let (missing, reached) = match self.fill_from_keys(
             node,
-            &keyed,
-            missing_type,
-            accepts_default,
-            DataType::matches_type,
+            &mut keyed,
+            move |slot| {
+                (
+                    at,
+                    format!(
+                        "[{}]",
+                        range.index_at(slot).expect("a position of the range")
+                    ),
+                )
+            },
+            accepts_array_default,
+            |plain| missing_message(plain, range, target),
+            want,
         ) {
-            return reported;
-        }
+            Ok((missing, reached)) => (missing, reached),
+            Err(reported) => return reported,
+        };
         let mut values = keyed.values;
         let mut bits = keyed.bits;
         if let Some(item) = keyed.default {
-            let evaluated = self.pattern_value(item, element, want && !missing.is_empty());
-            if evaluated.ty == DataType::Error {
-                return evaluated;
-            }
-            if let Some(value) = evaluated.value {
+            // A default that reached into the elements was typed as it was
+            // applied; nothing else is read for it when no element is left.
+            let value = if reached && missing.is_empty() {
+                None
+            } else {
+                match keyed
+                    .cache
+                    .read(self, item, element, want && !missing.is_empty())
+                {
+                    Ok(value) => value,
+                    Err(reported) => return reported,
+                }
+            };
+            if let Some(value) = value {
                 bits += value.additional_string_bits(keyed.included_bytes) * missing.len() as u128;
                 if let Err(message) = checked_total(bits, "the constant") {
                     return self.error(node.text_range(), message);
@@ -613,17 +626,20 @@ impl Evaluator<'_> {
         if let Err(reported) = self.type_keyed_slots(node, &mut keyed, want, member_type) {
             return reported;
         }
-        let missing = keyed.missing();
-        let missing_types = missing.iter().map(|&index| member_type(index));
-        if let Err(reported) = self.recursive_matching(
+        // A `default` gives a member of aggregate type a value as a whole
+        // only when it is of that member's type; otherwise it, and a type
+        // key that matches no member as a whole, reach into the member.
+        let missing = match self.fill_from_keys(
             node,
-            &keyed,
-            missing_types,
+            &mut keyed,
+            |slot| (&record.members[slot].ty, record.members[slot].name.clone()),
             DataType::matches_type,
-            DataType::matches_type,
+            |plain| missing_members(plain, record, target),
+            want,
         ) {
-            return reported;
-        }
+            Ok((missing, _)) => missing,
+            Err(reported) => return reported,
+        };
         let mut members = keyed.values;
         let mut bits = keyed.bits;
         if let Some(item) = keyed.default {
@@ -631,23 +647,23 @@ impl Evaluator<'_> {
             // takes its value; the bytes of every string are counted before
             // any is copied.
             let mut groups: Vec<(&DataType, Vec<usize>)> = Vec::new();
-            for index in missing {
-                let ty = &record.members[index].ty;
+            for index in &missing {
+                let ty = &record.members[*index].ty;
                 match groups.iter_mut().find(|(seen, _)| seen.matches_type(ty)) {
-                    Some((_, indices)) => indices.push(index),
-                    None => groups.push((ty, vec![index])),
+                    Some((_, indices)) => indices.push(*index),
+                    None => groups.push((ty, vec![*index])),
                 }
             }
             let mut given = Vec::new();
             for (ty, indices) in &groups {
-                let evaluated = self.pattern_value(item, ty, want);
-                if evaluated.ty == DataType::Error {
-                    return evaluated;
-                }
-                if let Some(value) = evaluated.value {
-                    bits +=
-                        value.additional_string_bits(keyed.included_bytes) * indices.len() as u128;
-                    given.push((indices, value));
+                match keyed.cache.read(self, item, ty, want) {
+                    Ok(Some(value)) => {
+                        bits += value.additional_string_bits(keyed.included_bytes)
+                            * indices.len() as u128;
+                        given.push((indices, value.clone()));
+                    }
+                    Ok(None) => {}
+                    Err(reported) => return reported,
                 }
             }
             if let Err(message) = checked_total(bits, "the constant") {
@@ -704,6 +720,8 @@ impl Evaluator<'_> {
             values: if want { vec![None; count] } else { Vec::new() },
             default: None,
             typed: Vec::new(),
+            cache: EntryCache::default(),
+            target: target.clone(),
             bits,
             // The declared width already reserves one byte for each string.
             included_bytes: usize::from(declared_bits.is_some()),
@@ -774,14 +792,11 @@ impl Evaluator<'_> {
             if of_type.is_empty() {
                 continue;
             }
-            let evaluated = self.pattern_value(item, ty, want);
-            if evaluated.ty == DataType::Error {
-                return Err(evaluated);
-            }
+            let value = keyed.cache.read(self, item, ty, want)?;
             for &slot in &of_type {
                 keyed.named[slot] = true;
             }
-            if let Some(value) = evaluated.value {
+            if let Some(value) = value {
                 keyed.bits +=
                     value.additional_string_bits(keyed.included_bytes) * of_type.len() as u128;
                 if let Err(message) = checked_total(keyed.bits, "the constant") {
@@ -795,53 +810,281 @@ impl Evaluator<'_> {
         Ok(())
     }
 
-    /// Reports the pattern when its type keys or its `default` would have
-    /// to reach into a slot of one of the missing types (IEEE 1800-2017
-    /// §10.9.2). A default of exactly the slot's type (`exact`) initializes
-    /// the whole slot even when a type key matches a subpart of it, and so
-    /// does a `default` that is a pattern of its own: it is typed by each
-    /// slot it fills. A default that `accepts_default` only by assignment
-    /// conversion does so only if no type key matches a subpart. `Err` is
-    /// what was reported.
-    fn recursive_matching<'t>(
+    /// Gives each slot no entry names, whose type has pattern subparts and
+    /// which the `default` does not take as a whole, a value from the type
+    /// keys and the `default` of the pattern, applied part by part (IEEE
+    /// 1800-2017 §10.9.2). `of_slot` gives the type of a slot and its path
+    /// in the value of the target. The slots returned are those left for
+    /// the `default` to fill as a whole or, without one, to be reported: a
+    /// slot of a type without subparts, and one the `default` takes as a
+    /// whole. The flag says whether a slot was filled from the keys, so
+    /// that the `default` was typed as it was applied. `Err` is what was
+    /// reported.
+    fn fill_from_keys<'t>(
         &mut self,
         node: &SyntaxNode,
-        keyed: &Keyed<'_>,
-        missing_types: impl IntoIterator<Item = &'t DataType>,
-        accepts_default: impl Fn(&DataType, &DataType) -> bool,
-        exact: impl Fn(&DataType, &DataType) -> bool,
-    ) -> Result<(), Evaluated> {
-        let mut aggregates = missing_types
-            .into_iter()
-            .filter(|ty| ty.has_pattern_subparts())
-            .peekable();
-        if aggregates.peek().is_none() || (keyed.default.is_none() && keyed.typed.is_empty()) {
-            return Ok(());
+        keyed: &mut Keyed<'_>,
+        of_slot: impl Fn(usize) -> (&'t DataType, String),
+        accepts_default: fn(&DataType, &DataType) -> bool,
+        plain_missing: impl FnOnce(&[usize]) -> String,
+        want: bool,
+    ) -> Result<(Vec<usize>, bool), Evaluated> {
+        let missing = keyed.missing();
+        let reaches = missing
+            .iter()
+            .any(|&slot| of_slot(slot).0.has_pattern_subparts());
+        if !reaches || (keyed.default.is_none() && keyed.typed.is_empty()) {
+            return Ok((missing, false));
         }
-        let default_type = match keyed.default.and_then(|item| item.value()) {
-            Some(value) if is_pattern(&value) => return Ok(()),
-            Some(expr) => Some(self.pattern_expr(&expr, SELF, false).ty),
-            None => None,
+        let default = match keyed.default {
+            None => Fallback::None,
+            Some(item) => match item.value() {
+                Some(value) if is_pattern(&value) => Fallback::Pattern(item),
+                Some(expr) => {
+                    let ty = self.pattern_expr(&expr, SELF, false).ty;
+                    if ty == DataType::Error {
+                        return Err(Self::poison());
+                    }
+                    Fallback::Typed(item, ty)
+                }
+                None => {
+                    return Err(self.error(
+                        item.syntax().text_range(),
+                        "an element of an assignment pattern has no value",
+                    ));
+                }
+            },
         };
-        if default_type == Some(DataType::Error) {
-            return Err(Self::poison());
+        let mut keys = Keys {
+            typed: &keyed.typed,
+            default,
+            bits: keyed.bits,
+            included_bytes: keyed.included_bytes,
+            cache: &mut keyed.cache,
+        };
+        let mut rest = Vec::new();
+        let mut filled = Vec::new();
+        for &slot in &missing {
+            let (ty, path) = of_slot(slot);
+            // A slot without subparts takes the `default` as a whole.
+            if !ty.has_pattern_subparts() || keys.takes_whole(ty, accepts_default) {
+                rest.push(slot);
+                continue;
+            }
+            match self.filled_from_keys(node, ty, &mut keys, accepts_default, want) {
+                Err(reported) => return Err(reported),
+                Ok(Filled::Missing) => {
+                    return Err(self.missing_part(
+                        node,
+                        ty,
+                        &keyed.target,
+                        path,
+                        slot,
+                        &missing,
+                        keys.typed,
+                        &of_slot,
+                        plain_missing,
+                    ));
+                }
+                Ok(Filled::Given(value)) => filled.push((slot, value)),
+            }
         }
-        if aggregates.any(|ty| {
-            !default_type
-                .as_ref()
-                .is_some_and(|dt| accepts_default(ty, dt))
-                || (!default_type.as_ref().is_some_and(|dt| exact(ty, dt))
-                    && keyed
-                        .typed
-                        .iter()
-                        .any(|(key, _)| ty.pattern_subpart_matches(key)))
-        }) {
-            return Err(self.unsupported(
-                node.text_range(),
-                "recursive type and default matching in an assignment pattern",
-            ));
+        keyed.bits = keys.bits;
+        let reached = !filled.is_empty();
+        if want {
+            for (slot, value) in filled {
+                keyed.values[slot] = value;
+            }
         }
-        Ok(())
+        Ok((rest, reached))
+    }
+
+    /// The value of a slot of type `ty` that no entry names, from the type
+    /// keys and the `default` of the pattern (IEEE 1800-2017 §10.9.2): of
+    /// the type keys, the last whose type matches `ty` as a whole; else the
+    /// `default` where it takes `ty` as a whole; else the value of each
+    /// part of `ty`, read the same way. `Ok(Filled::Missing)` is a part
+    /// that no type key and no `default` gives a value to. `Err` is what
+    /// was reported.
+    fn filled_from_keys(
+        &mut self,
+        node: &SyntaxNode,
+        ty: &DataType,
+        keys: &mut Keys<'_, '_>,
+        accepts_default: fn(&DataType, &DataType) -> bool,
+        want: bool,
+    ) -> Result<Filled, Evaluated> {
+        if let Some((key, item)) = keys
+            .typed
+            .iter()
+            .rev()
+            .find(|(key, _)| ty.matches_type(key))
+        {
+            return Ok(Filled::Given(self.read_entry(node, item, key, keys, want)?));
+        }
+        if ty.has_pattern_subparts() && !keys.takes_whole(ty, accepts_default) {
+            return self.fill_parts(node, ty, keys, want);
+        }
+        match keys.default {
+            Fallback::Pattern(item) | Fallback::Typed(item, _) => {
+                Ok(Filled::Given(self.read_entry(node, item, ty, keys, want)?))
+            }
+            Fallback::None => Ok(Filled::Missing),
+        }
+    }
+
+    /// The value of a type with pattern subparts, part by part, each part
+    /// read as a slot no entry names (IEEE 1800-2017 §10.9.2): the members
+    /// of a struct, the elements of a fixed-size unpacked array, or the
+    /// elements of a packed array or of a vector of several ranges, which
+    /// are assembled into one packed value.
+    fn fill_parts(
+        &mut self,
+        node: &SyntaxNode,
+        ty: &DataType,
+        keys: &mut Keys<'_, '_>,
+        want: bool,
+    ) -> Result<Filled, Evaluated> {
+        let mut parts = Vec::new();
+        if let DataType::Struct(record) = ty {
+            for member in record.members.iter() {
+                match self.filled_from_keys(node, &member.ty, keys, DataType::matches_type, want)? {
+                    Filled::Given(value) => parts.push(value),
+                    Filled::Missing => return Ok(Filled::Missing),
+                }
+            }
+            let value = if record.packed {
+                want.then(|| packed_parts(parts, record.sign, record.width()))
+            } else {
+                want.then(|| Value::Struct(parts.into_iter().flatten().collect()))
+            };
+            return Ok(Filled::Given(value));
+        }
+        let (part, count) = match ty {
+            DataType::Array(array) => match array.dims.first() {
+                Some(ArrayDimension::Fixed(range)) => {
+                    // Every element is held, so the count is bounded as the
+                    // bits of a constant are.
+                    let Some(count) = range
+                        .checked_len()
+                        .and_then(|count| usize::try_from(count).ok())
+                        .filter(|count| *count <= MAX_WIDTH as usize)
+                    else {
+                        return Err(
+                            self.error(node.text_range(), "the array has too many elements")
+                        );
+                    };
+                    (array.element_type(), count)
+                }
+                Some(ArrayDimension::Dynamic) => {
+                    return Err(self.unsupported(
+                        node.text_range(),
+                        "an assignment pattern for a dynamic array",
+                    ));
+                }
+                Some(ArrayDimension::Queue { .. }) => {
+                    return Err(
+                        self.unsupported(node.text_range(), "an assignment pattern for a queue")
+                    );
+                }
+                Some(ArrayDimension::Any | ArrayDimension::Associative(_)) | None => {
+                    return Err(self.unsupported(
+                        node.text_range(),
+                        "an assignment pattern for an associative array",
+                    ));
+                }
+            },
+            DataType::Vector(vector) => (vector.row(), vector.dims[0].width() as usize),
+            DataType::PackedArray(array) if !array.dims.is_empty() => {
+                (array.row(), array.dims[0].width() as usize)
+            }
+            _ => return Ok(Filled::Missing),
+        };
+        for _ in 0..count {
+            match self.filled_from_keys(node, &part, keys, accepts_array_default, want)? {
+                Filled::Given(value) => parts.push(value),
+                Filled::Missing => return Ok(Filled::Missing),
+            }
+        }
+        let value = match ty {
+            DataType::Array(_) => want.then(|| Value::Array(parts.into_iter().flatten().collect())),
+            DataType::Vector(vector) => {
+                let (sign, width) = (vector.sign, vector.width());
+                want.then(|| packed_parts(parts, sign, width))
+            }
+            DataType::PackedArray(array) => {
+                let (sign, width) = (array.sign, array.width());
+                want.then(|| packed_parts(parts, sign, width))
+            }
+            _ => return Ok(Filled::Missing),
+        };
+        Ok(Filled::Given(value))
+    }
+
+    /// An entry read for a destination of type `ty`: once for that
+    /// destination, and each copy of its value is charged. `Err` is what
+    /// was reported.
+    fn read_entry<'i>(
+        &mut self,
+        node: &SyntaxNode,
+        item: &'i ast::PatternItem,
+        ty: &DataType,
+        keys: &mut Keys<'_, 'i>,
+        want: bool,
+    ) -> Result<Option<Value>, Evaluated> {
+        let value = keys.cache.read(self, item, ty, want)?;
+        if let Some(value) = value {
+            keys.bits += value.additional_string_bits(keys.included_bytes);
+            if let Err(message) = checked_total(keys.bits, "the constant") {
+                return Err(self.error(node.text_range(), message));
+            }
+        }
+        Ok(value.cloned())
+    }
+
+    /// The error of a pattern without a `default` for the slot `slot`, of
+    /// type `ty` at `prefix` in a value of `target`, of which a part takes
+    /// no type key: when a slot without subparts that has no value comes
+    /// before it, one error that names every such slot, as `plain_missing`
+    /// writes it; else the first part of this slot that no type key gives a
+    /// value to, by its path from the value.
+    #[allow(clippy::too_many_arguments)]
+    fn missing_part<'t>(
+        &mut self,
+        node: &SyntaxNode,
+        ty: &DataType,
+        target: &DataType,
+        prefix: String,
+        slot: usize,
+        missing: &[usize],
+        typed: &[(DataType, &ast::PatternItem)],
+        of_slot: &impl Fn(usize) -> (&'t DataType, String),
+        plain_missing: impl FnOnce(&[usize]) -> String,
+    ) -> Evaluated {
+        let plain: Vec<usize> = missing
+            .iter()
+            .copied()
+            .filter(|&slot| !of_slot(slot).0.has_pattern_subparts())
+            .collect();
+        if plain.iter().any(|&before| before < slot) {
+            return self.error(node.text_range(), plain_missing(&plain));
+        }
+        let part = first_untaken(ty, typed).unwrap_or_default();
+        let path = match part.as_bytes().first() {
+            Some(b'[') => format!("{prefix}{part}"),
+            Some(_) => format!("{prefix}.{part}"),
+            None => prefix,
+        };
+        let what = match path.rsplit('.').next() {
+            Some(last) if last.starts_with('[') => "element",
+            _ => "member",
+        };
+        self.error(
+            node.text_range(),
+            format!(
+                "the assignment pattern gives no value to {what} `{path}` of `{target}` and has no `default`"
+            ),
+        )
     }
 
     fn positional_pattern<'a>(
@@ -1022,6 +1265,39 @@ enum ResolvedKey<'a> {
     Type(DataType),
 }
 
+/// Converted values of winning entries, shared by all slots of one pattern.
+#[derive(Default)]
+struct EntryCache<'i> {
+    entries: Vec<(&'i ast::PatternItem, Evaluated)>,
+}
+
+impl<'i> EntryCache<'i> {
+    fn read(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        item: &'i ast::PatternItem,
+        ty: &DataType,
+        want: bool,
+    ) -> Result<Option<&Value>, Evaluated> {
+        let index = self.entries.iter().position(|(entry, evaluated)| {
+            std::ptr::eq(*entry, item) && evaluated.ty.matches_type(ty)
+        });
+        let index = match index {
+            Some(index) => index,
+            None => {
+                let evaluated = evaluator.pattern_value(item, ty, want);
+                if evaluated.ty == DataType::Error {
+                    return Err(evaluated);
+                }
+                let index = self.entries.len();
+                self.entries.push((item, evaluated));
+                index
+            }
+        };
+        Ok(self.entries[index].1.value.as_ref())
+    }
+}
+
 /// The slots read during the entry scan and the entries to apply afterward.
 struct Keyed<'a> {
     /// Whether each slot is named by an entry, whether or not a value is
@@ -1033,6 +1309,9 @@ struct Keyed<'a> {
     default: Option<&'a ast::PatternItem>,
     /// Type keys in source order.
     typed: Vec<(DataType, &'a ast::PatternItem)>,
+    cache: EntryCache<'a>,
+    /// The type the pattern gives a value to.
+    target: DataType,
     /// The bits of the constant so far: its declared width and the bytes of
     /// the strings beyond one that each explicit entry gives.
     bits: u128,
@@ -1132,6 +1411,132 @@ pub(super) fn member_key(key: &SyntaxNode) -> Option<&str> {
         return None;
     }
     Some(key.text_at(name.first_token()?.text_range()))
+}
+
+/// Whether the value of a `default` of type `source` gives an element of
+/// type `target` of an array pattern a value as an assignment does (IEEE
+/// 1800-2017 §10.8, §10.9): an integral value, a real or a string takes an
+/// integral element, and an aggregate takes an element of an equivalent
+/// type.
+fn accepts_array_default(target: &DataType, source: &DataType) -> bool {
+    if target.is_integral() {
+        source.is_integral() || source.is_real() || *source == DataType::String
+    } else {
+        target.accepts_aggregate_assignment(source)
+    }
+}
+
+/// What the type keys and the `default` of a pattern give a slot no entry
+/// names.
+enum Filled {
+    /// No type key and no `default` gives a value to a part of the slot.
+    Missing,
+    /// The value of the slot, when one is asked for.
+    Given(Option<Value>),
+}
+
+/// The `default` entry of a pattern, for the slots it fills.
+enum Fallback<'a> {
+    /// The pattern writes no `default`.
+    None,
+    /// A `default` whose value is a pattern of its own: it has the type of
+    /// each slot it fills and gives it a value as a whole.
+    Pattern(&'a ast::PatternItem),
+    /// A `default` whose value is an expression, and the type of that
+    /// expression.
+    Typed(&'a ast::PatternItem, DataType),
+}
+
+/// The entries of a keyed pattern that give a value to the slots no index
+/// or member name names, and what reading them has charged.
+struct Keys<'k, 'i> {
+    /// Type keys in source order.
+    typed: &'k [(DataType, &'i ast::PatternItem)],
+    default: Fallback<'i>,
+    /// The bits of the constant so far: its declared width and the bytes of
+    /// the strings beyond one that each value read gives.
+    bits: u128,
+    /// The bytes of each string its declared width already counts.
+    included_bytes: usize,
+    cache: &'k mut EntryCache<'i>,
+}
+
+impl Keys<'_, '_> {
+    /// Whether the `default` gives a slot of type `ty` a value as a whole
+    /// (IEEE 1800-2017 §10.9.2): a pattern does; an expression does when it
+    /// is of the slot's type, or takes it by assignment conversion and no
+    /// type key matches a part of the slot.
+    fn takes_whole(
+        &self,
+        ty: &DataType,
+        accepts_default: fn(&DataType, &DataType) -> bool,
+    ) -> bool {
+        match &self.default {
+            Fallback::None => false,
+            Fallback::Pattern(_) => true,
+            Fallback::Typed(_, at) => {
+                ty.matches_type(at)
+                    || (accepts_default(ty, at)
+                        && !self
+                            .typed
+                            .iter()
+                            .any(|(key, _)| ty.pattern_subpart_matches(key)))
+            }
+        }
+    }
+}
+
+/// The packed value of the parts of a packed struct, array or vector of
+/// `width` bits and signedness `sign`, the first part the most significant
+/// (IEEE 1800-2017 §7.2.1, §7.4.3); a part that holds no bits leaves the
+/// value unknown.
+fn packed_parts(parts: Vec<Option<Value>>, sign: Sign, width: u32) -> Value {
+    let bits: Option<Vec<&Vec4>> = parts.iter().map(|part| part.as_ref()?.bits()).collect();
+    match bits {
+        Some(bits) => Value::from_bits(Vec4::concat(&bits), sign),
+        None => Value::unknown(width, sign),
+    }
+}
+
+/// The first part of a value of type `ty` that no type key of `typed`
+/// gives a value to, as a path from the value: `a.y`, `c[1]` or `[0][1]`.
+/// The empty path is the value itself. `None` when every part takes a type
+/// key.
+fn first_untaken(ty: &DataType, typed: &[(DataType, &ast::PatternItem)]) -> Option<String> {
+    // A type key that takes the part as a whole gives every subpart a value.
+    if typed.iter().any(|(key, _)| ty.matches_type(key)) {
+        return None;
+    }
+    if !ty.has_pattern_subparts() {
+        return Some(String::new());
+    }
+    let path = |prefix: &str, part: String| match part.as_bytes().first() {
+        Some(b'[') => format!("{prefix}{part}"),
+        Some(_) => format!("{prefix}.{part}"),
+        None => prefix.to_owned(),
+    };
+    // The first element is the one at the declared left bound.
+    let first = |range: Option<Range>| format!("[{}]", range.map_or(0, |range| range.left));
+    let (prefix, part) = match ty {
+        DataType::Struct(record) => {
+            return record.members.iter().find_map(|member| {
+                first_untaken(&member.ty, typed).map(|part| path(&member.name, part))
+            });
+        }
+        DataType::Array(array) => (
+            first(match array.dims.first() {
+                Some(ArrayDimension::Fixed(range)) => Some(*range),
+                _ => None,
+            }),
+            array.element_type(),
+        ),
+        DataType::Vector(vector) => (first(vector.dims.first().copied()), vector.row()),
+        DataType::PackedArray(array) if !array.dims.is_empty() => {
+            (first(array.dims.first().copied()), array.row())
+        }
+        _ => return None,
+    };
+    Some(path(&prefix, first_untaken(&part, typed)?))
 }
 
 /// The error of a keyed assignment pattern that gives no value to the
