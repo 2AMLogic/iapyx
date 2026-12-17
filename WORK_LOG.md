@@ -12,6 +12,18 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-17
 
+- **PR #288**: fix(elab): reject a specparam declared in an interface or a program
+- **PR #289**: fix(elab): read two-state constants as zero past their range
+- **PR #286**: refactor: unify the non-ANSI port deferral rule in one helper
+- **PR #273**: feat(typing): read type keys of fixed-size array patterns
+- **PR #284**: fix(elab): reject a specparam declared inside a generate block
+- **PR #282**: fix: fill a select of a two-state constant past its range with zero
+- **PR #283**: feat(names): compare interface port array dimensions by size
+- **PR #279**: fix(typing): keep the element of a packed array of any packed type
+- **Issue #280** (closed): Elaboration plan reads x for a select of a two-state constant past its range
+- **Issue #285** (closed): Consolidate the non-ANSI port deferral rule for nets, variables and events
+- **Issue #275** (closed): Out-of-range selects of two-state packed vectors fill with x instead of 0
+- **Issue #265** (closed): Packed arrays of enums, named vector types and packed unions report flat bounds and bit indices
 - **PR #278**: docs: record the loop generate block shadowing a constant function
 - **PR #274**: fix(names): compare interface port array dimensions with its actual
 - **PR #272**: refactor: share one by-path module loader across the tools

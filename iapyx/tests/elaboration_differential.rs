@@ -22,7 +22,11 @@
 //! own: a parameter that reads a specparam, which Verilator rejects and
 //! Icarus Verilog compiles with a warning, and which elaboration rejects.
 //! A fifth pins a specparam inside a generate block, which both references
-//! refuse and elaboration rejects at the declaration.
+//! refuse and elaboration rejects at the declaration. A sixth pins a
+//! specparam in an interface and in a program: Verilator refuses each and
+//! elaboration rejects it at the assignment; Icarus Verilog refuses it in
+//! an interface and reads it in a program, where the standard is with
+//! Verilator.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -1258,6 +1262,173 @@ fn a_specparam_inside_a_generate_block_is_rejected_as_the_references_reject_it()
                     "generate-block specparam case {index}: {simulator} {version} reads the program \
                      otherwise than docs/elaboration-coverage.md records, which expects `{expected}`; \
                      make the record again: {printed}"
+                ));
+            }
+        }
+    }
+    fs::remove_dir_all(&work).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A specparam is declared in the body of a module or in a specify block
+/// (IEEE 1800 §6.20.5 and its Table 6-11), and no item of an interface or
+/// of a program is one (IEEE 1800 A.1.6 and A.1.7). Verilator 5.054 refuses
+/// a specparam in an interface and in a program with a syntax error, and
+/// elaboration refuses it at the assignment: in the body, directly in a
+/// generate region, and in an interface or a program no instance reaches.
+/// Icarus Verilog 13.0 refuses it in an interface with a rule of its own
+/// and reads it in a program; there elaboration follows the standard, with
+/// Verilator 5.054.
+#[test]
+fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it() {
+    const RULE: &str = "a specparam may not be declared in";
+    let references = references();
+    let work = scratch_directory("specparam-interface-program");
+    let mut failures = Vec::new();
+    // Each program with `@` marking the name of its specparam, the kind of
+    // definition the specparam is declared in, and what Icarus Verilog
+    // 13.0 reports for it: `None` when Icarus Verilog reads the program.
+    let programs = [
+        (
+            concat!(
+                "interface itf;\n",
+                "  specparam @d = 5;\n",
+                "endinterface\n",
+                "module top;\n",
+                "  itf i();\n",
+                "endmodule\n",
+            ),
+            "an interface",
+            Some("specparam declarations are not allowed in interfaces."),
+        ),
+        (
+            concat!(
+                "interface itf;\n",
+                "  generate\n",
+                "    specparam @d = 5;\n",
+                "  endgenerate\n",
+                "endinterface\n",
+                "module top;\n",
+                "  itf i();\n",
+                "endmodule\n",
+            ),
+            "an interface",
+            Some("specparam declarations are not allowed in interfaces."),
+        ),
+        (
+            concat!(
+                "interface itf;\n",
+                "  specparam @d = 5;\n",
+                "endinterface\n",
+                "module top;\n",
+                "  wire w;\n",
+                "endmodule\n",
+            ),
+            "an interface",
+            Some("specparam declarations are not allowed in interfaces."),
+        ),
+        (
+            concat!(
+                "program pg;\n",
+                "  specparam @d = 5;\n",
+                "endprogram\n",
+                "module top;\n",
+                "  pg p();\n",
+                "endmodule\n",
+            ),
+            "a program",
+            None,
+        ),
+        (
+            concat!(
+                "program pg;\n",
+                "  generate\n",
+                "    specparam @d = 5;\n",
+                "  endgenerate\n",
+                "endprogram\n",
+                "module top;\n",
+                "  pg p();\n",
+                "endmodule\n",
+            ),
+            "a program",
+            None,
+        ),
+        (
+            concat!(
+                "program pg;\n",
+                "  specparam @d = 5;\n",
+                "endprogram\n",
+                "module top;\n",
+                "  wire w;\n",
+                "endmodule\n",
+            ),
+            "a program",
+            None,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  program p; specparam @d = 1; endprogram\n",
+                "endmodule\n",
+            ),
+            "a program",
+            None,
+        ),
+    ];
+    for (index, (marked, kind, icarus)) in programs.into_iter().enumerate() {
+        // The line and the column of the specparam's name, which `@` marks.
+        let at = marked.find('@').unwrap();
+        let line = marked[..at].matches('\n').count() + 1;
+        let column = at - marked[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        let program = marked.replace('@', "");
+        let source = work.join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        match ours(&program, Language::SystemVerilog, false) {
+            Err(error) if error.contains(&format!("top.sv:{line}:{column}: error: {RULE} {kind}:")) => {}
+            Err(error) => failures.push(format!(
+                "interface or program specparam case {index}: iapyx reports otherwise than the placement rule: {error}"
+            )),
+            Ok(lines) => failures.push(format!(
+                "interface or program specparam case {index}: iapyx accepted the program: {lines:?}"
+            )),
+        }
+        for (simulator, _path, version) in &references {
+            // What each reference prints for the program, so that a moved pin
+            // which changes either reading makes the record be written again:
+            // `None` when the reference reads it.
+            let (flags, expected): (&[&str], Option<&str>) = match *simulator {
+                "iverilog" => (["-g2012", "-s", "top"].as_slice(), icarus),
+                _ => (
+                    [
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ]
+                    .as_slice(),
+                    Some("syntax error, unexpected specparam"),
+                ),
+            };
+            let mut command = Command::new(*simulator);
+            command.args(flags);
+            if *simulator == "iverilog" {
+                command.arg("-o").arg(work.join(format!("case{index}.vvp")));
+            }
+            let ran = command
+                .arg(&source)
+                .output()
+                .map_err(|error| format!("{simulator}: {error}"))
+                .expect("run the reference");
+            let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+            if ran.status.success() == expected.is_some()
+                || !printed.contains(expected.unwrap_or(""))
+            {
+                failures.push(format!(
+                    "interface or program specparam case {index}: {simulator} {version} reads the program \
+                     otherwise than docs/elaboration-coverage.md records, which expects `{}`; \
+                     make the record again: {printed}",
+                    expected.unwrap_or("the program to be read")
                 ));
             }
         }

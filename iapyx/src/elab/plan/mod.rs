@@ -47,9 +47,10 @@ pub struct Definition {
     /// inside a generate block belongs to the block's scopes instead.
     pub params: Vec<Declared>,
     /// The specparams of the body of a module, in the order they are
-    /// declared (IEEE 1364-2005 §3.12). No instantiation overrides them.
-    /// A specparam anywhere else is not read, and is reported where it
-    /// stands.
+    /// declared (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). No instantiation
+    /// overrides them. A specparam anywhere else is an error of the design,
+    /// which the definitions report: a generate block, an interface and a
+    /// program are no place to declare one.
     pub specparams: Vec<Declared>,
     has_parameter_ports: bool,
     port_names: Vec<String>,
@@ -404,9 +405,9 @@ impl Plan {
                             }
                         }
                         // A specparam is read in the body of a module (IEEE
-                        // 1364-2005 §3.12). Elsewhere, in an interface, a
-                        // program or a generate block, it is not read, and
-                        // the lowering reports it where it stands.
+                        // 1364-2005 §3.12; IEEE 1800 §6.20.5). In an
+                        // interface or a program it is an error of the
+                        // design, which the definitions report.
                         ast::GenerateKind::Item(Item::Specparam(decl))
                             if kind == DefinitionKind::Module =>
                         {

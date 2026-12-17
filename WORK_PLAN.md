@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-17T08:43:23Z (snapshot; compare against live labels)_
+_Generated: 2026-12-17T11:42:34Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -28,6 +28,7 @@ _None._
 `loom:important`; taken before unlabelled work.
 
 - **#11**: [Epic #7] Pass-rate report published on every merge
+- **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 
 ## Ready
 
@@ -53,15 +54,16 @@ Issues currently being built (`loom:building`).
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#271**: Share the by-path Python module loader across the command-line tools
+- **#277**: Interface connections are not distributed over an array of module instances (§25.3)
+- **#291**: Share ordinary scope member lookup between dot and double-colon paths
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#272**: refactor: share one by-path module loader across the tools
-- **#273**: feat(typing): read type keys of fixed-size array patterns
-- **#274**: fix(names): compare interface port array dimensions with its actual
+- **#287**: fix(names): distribute interface arrays over arrays of instances *(held)*
+- **#290**: feat(typing): read nested assignment patterns of aggregate elements
+- **#292**: feat(names): report an instance select out of range
 
 ## Approved (Awaiting Merge)
 
@@ -80,6 +82,7 @@ Issues carrying `loom:curated`.
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes *(curated)*
+- **#277**: Interface connections are not distributed over an array of module instances (§25.3) *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -100,13 +103,13 @@ Issues carrying `loom:curated`.
 |------|-------|
 | Operator merge-risk holds | 4 |
 | Very important | 0 |
-| Important | 1 |
+| Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 9 |
+| In Progress (`loom:building`) | 10 |
 | Held, no other bucket | 0 |
 | PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 4 |
-| Curated | 4 |
+| Curated | 5 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
