@@ -13,9 +13,9 @@
 //! the tree may hold, a hierarchical name or a construct of a later stage,
 //! is reported where it stands and gives [`Value::Error`].
 
-use iapyx_syntax::ast::{AstNode, BinaryExpr, ConditionalExpr, UnaryExpr};
+use iapyx_syntax::ast::{AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::{Language, SyntaxElement, SyntaxKind, SyntaxNode, TextRange};
+use iapyx_syntax::{Language, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
 use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
@@ -1208,6 +1208,45 @@ pub fn round_real(real: f64) -> i128 {
     }
 }
 
+/// The token of the string literal an argument is, alone or in its
+/// parentheses; `None` for any other argument, a parameter of the string
+/// type among them.
+fn string_literal(argument: &Expr) -> Option<SyntaxToken> {
+    fn alone(node: &SyntaxNode) -> Option<SyntaxToken> {
+        match node.kind() {
+            PAREN_EXPR => alone(&node.children().next()?),
+            EXPR => match node
+                .children_with_tokens()
+                .find(|element| !element.is_trivia() && element.kind() != ATTRIBUTE)
+            {
+                Some(SyntaxElement::Token(token)) if token.kind() == STRING => Some(token),
+                Some(SyntaxElement::Node(inner)) => alone(&inner),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    match argument {
+        Expr::Str(token) => Some(token.clone()),
+        Expr::Node(kind) => alone(kind.syntax()),
+        Expr::Token(_) => None,
+    }
+}
+
+/// The unsigned constant a string literal stands for where `$bits` or
+/// `$clog2` reads it: eight bits a character, and the one NUL character
+/// for a literal of zero characters (IEEE 1364-2005 §2.6.1; IEEE 1800-2017
+/// §5.9). The bytes are read by `crate::typing::integral_bits`, the
+/// conversion the typing layer reads a string operand with.
+fn string_constant(mut bytes: Vec<u8>) -> Value {
+    if bytes.is_empty() {
+        bytes.push(0);
+    }
+    let bits = crate::typing::integral_bits(&crate::typing::Value::Str(bytes))
+        .expect("the bits of a string");
+    Value::Int(bits, Sign::Unsigned)
+}
+
 fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let call = iapyx_syntax::ast::Call::from_syntax(node.clone());
     let Some(callee) = call.callee() else {
@@ -1238,11 +1277,9 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         );
     };
     // The argument's node, where an error in its value is reported, and its
-    // value. A string literal is a lone token, read as the unsigned
-    // constant of eight bits a character it stands for (IEEE 1364-2005
-    // §2.6.1; IEEE 1800-2017 §5.9); that constant is always integral, so
-    // nothing is reported at it and the call stands for it. Any other lone
-    // token is reported.
+    // value. A node is evaluated as before. A string literal is a lone
+    // token, the string it writes; any other lone token is reported.
+    let literal = string_literal(argument);
     let (argument, value) = match argument.node() {
         Some(argument) => {
             if name == "$bits" {
@@ -1258,18 +1295,21 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
             }
             (argument, eval(cx, argument))
         }
-        None => {
-            let Some(token) = argument.string() else {
-                return unsupported(cx, node, "a lone token in a constant expression");
-            };
-            (
-                node,
-                Value::Int(
-                    crate::typing::Value::byte_string_bits(&unescape(token.text())),
-                    Sign::Unsigned,
-                ),
-            )
+        None => match &literal {
+            Some(token) => (node, Value::Str(unescape(token.text()))),
+            None => return unsupported(cx, node, "a lone token in a constant expression"),
+        },
+    };
+    // `$bits` and `$clog2` read a string literal as the unsigned constant
+    // it stands for (see `string_constant`); that constant is always
+    // integral, so nothing is reported at it and the call stands for it. A
+    // parameter of the string type is not a literal and is reported below,
+    // as before.
+    let value = match value {
+        Value::Str(bytes) if literal.is_some() && matches!(name, "$bits" | "$clog2") => {
+            string_constant(bytes)
         }
+        value => value,
     };
     match value {
         Value::Error => Value::Error,

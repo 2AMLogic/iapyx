@@ -457,9 +457,12 @@ endmodule"#,
         "a string literal given to $bits and $clog2",
         r#"module top;
   localparam W = $bits("A"), C = $clog2("A"), WIDE = $bits("AB"), LOG = $clog2("AB");
-  if (W == 8 && C == 7 && WIDE == 16 && LOG == 15) begin : expected initial $display("%m"); end
+  localparam EMPTY = $bits(""), EMPTY_LOG = $clog2(""), PAREN = $bits(("A")), PAREN_LOG = $clog2(("A"));
+  localparam PAREN_EMPTY = $bits(("")), PAREN_EMPTY_LOG = $clog2((""));
+  if (W == 8 && C == 7 && WIDE == 16 && LOG == 15 && EMPTY == 8 && EMPTY_LOG == 0 && PAREN == 8 && PAREN_LOG == 7 && PAREN_EMPTY == 8 && PAREN_EMPTY_LOG == 0) begin : expected initial $display("%m"); end
   else begin : unexpected initial $display("%m"); end
   initial $display("%m %0d %0d %0d %0d", W, C, WIDE, LOG);
+  initial $display("%m %0d %0d %0d %0d %0d %0d", EMPTY, EMPTY_LOG, PAREN, PAREN_LOG, PAREN_EMPTY, PAREN_EMPTY_LOG);
 endmodule"#,
         Language::SystemVerilog,
     ),
