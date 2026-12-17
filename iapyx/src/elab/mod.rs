@@ -487,11 +487,13 @@ impl Elaborator<'_> {
         }
         let ports = self.header_ports(&module);
         let params = self.header_params(&module);
-        let kind = match node.kind() {
-            INTERFACE_DECL => DefKind::Interface,
-            PROGRAM_DECL => DefKind::Program,
-            _ if module.keyword() == Some("macromodule") => DefKind::Macromodule,
-            _ => DefKind::Module,
+        // A specparam is declared in the body of a module or in a specify
+        // block, and no item of an interface or of a program is one.
+        let (kind, outside) = match node.kind() {
+            INTERFACE_DECL => (DefKind::Interface, Some("an interface")),
+            PROGRAM_DECL => (DefKind::Program, Some("a program")),
+            _ if module.keyword() == Some("macromodule") => (DefKind::Macromodule, None),
+            _ => (DefKind::Module, None),
         };
         let def = self.builder.add_def(Def {
             name: name.to_owned(),
@@ -502,7 +504,11 @@ impl Elaborator<'_> {
         });
         self.defs.insert(name.to_owned(), def);
         self.modules.push(Some(module));
-        self.specparams_in_generate_blocks(&ModuleDecl::from_syntax(node));
+        let definition = ModuleDecl::from_syntax(node);
+        self.specparams_in_generate_blocks(&definition);
+        if let Some(outside) = outside {
+            self.specparams_in_interface_or_program(&definition, outside);
+        }
     }
 
     /// A specparam is declared in the body of a module or in a specify
@@ -536,6 +542,55 @@ impl Elaborator<'_> {
             Diagnostic::error(Code::Parameter, loc, SPECPARAM_IN_GENERATE_BLOCK.to_owned())
                 .in_section(Section::Specify),
         );
+    }
+
+    /// The specparams an interface or a program declares in its body, or
+    /// directly in a generate region of it, whose items are the body's own.
+    /// Only a module is a root, so a definition no instance reaches is never
+    /// lowered: its specparams are reported with the definition instead, at
+    /// each assignment, once. One inside a generate block is
+    /// [`Self::specparams_in_generate_blocks`]'s.
+    fn specparams_in_interface_or_program(&mut self, definition: &ModuleDecl, outside: &str) {
+        let items = definition.items().flat_map(|item| match item {
+            Item::Generate(region) => region.items().map(|item| item.kind()).collect(),
+            item => vec![ast::GenerateKind::Item(item)],
+        });
+        for item in items {
+            if let ast::GenerateKind::Item(Item::Specparam(decl)) = item {
+                for assign in decl.assignments() {
+                    self.specparam_in_interface_or_program(self.loc(assign.syntax()), outside);
+                }
+            }
+        }
+    }
+
+    /// A specparam declared in an interface or in a program, where its
+    /// assignment stands.
+    fn specparam_in_interface_or_program(&mut self, loc: Loc, outside: &str) {
+        self.report(
+            Diagnostic::error(
+                Code::Parameter,
+                loc,
+                specparam_outside_a_module_message(outside),
+            )
+            .in_section(Section::Specify),
+        );
+    }
+
+    /// Whether the scope an instance's items are lowered in is that of an
+    /// interface or of a program: what a specparam may not be declared in.
+    fn specparam_outside_module(&self, ctx: Ctx) -> Option<&'static str> {
+        let scope = &self.hierarchy.scopes[ctx.plan_scope];
+        let definition = match &scope.kind {
+            plan::ScopeKind::Instance { definition } => *definition,
+            plan::ScopeKind::Top => self.hierarchy.definition(&scope.name)?,
+            _ => return None,
+        };
+        match self.hierarchy.definitions[definition].kind {
+            plan::DefinitionKind::Interface => Some("an interface"),
+            plan::DefinitionKind::Program => Some("a program"),
+            _ => None,
+        }
     }
 
     /// A user-defined primitive: a definition to instantiate, whose body
@@ -1351,13 +1406,13 @@ impl Elaborator<'_> {
 
     /// A specparam declaration. An assignment the hierarchy pass read is
     /// declared with its value before the body is lowered. One it did not
-    /// read is reported where it stands. Inside a generate block it is an
-    /// error, not a gap: a specparam is declared in the body of a module or
-    /// in a specify block, and both references refuse it there; the
-    /// definition reported it already, and one diagnostic is kept. The
-    /// pulse limits of a `PATHPULSE$` specparam, and a specparam in an
-    /// interface or a program, are not read yet (IEEE 1364-2005 §3.12;
-    /// IEEE 1800 §6.20.5).
+    /// read is reported where it stands: inside a generate block, or in an
+    /// interface or a program, it is an error of the design, not a gap. A
+    /// specparam is declared in the body of a module or in a specify block,
+    /// and both references refuse the other placements. The definition
+    /// reported each already, so the same report here leaves one
+    /// diagnostic. The pulse limits of a `PATHPULSE$` specparam are not read
+    /// yet (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5).
     fn specparam_declaration(&mut self, ctx: Ctx, decl: &ast::SpecparamDecl) {
         let scope = &self.hierarchy.scopes[ctx.plan_scope];
         let unread: Vec<(SyntaxNode, bool)> = decl
@@ -1371,18 +1426,19 @@ impl Elaborator<'_> {
             .map(|assign| (assign.syntax().clone(), assign.pulse_control().is_some()))
             .collect();
         let in_generate = matches!(scope.kind, plan::ScopeKind::Generate { .. });
+        let outside = if in_generate {
+            None
+        } else {
+            self.specparam_outside_module(ctx)
+        };
         for (assign, pulse) in unread {
             let loc = self.loc(&assign);
             if in_generate {
                 self.specparam_in_generate_block(loc);
+            } else if let Some(outside) = outside {
+                self.specparam_in_interface_or_program(loc, outside);
             } else if pulse {
                 self.unsupported(Section::Specify, loc, "a `PATHPULSE$` specparam");
-            } else {
-                self.unsupported(
-                    Section::Specify,
-                    loc,
-                    "a specparam declaration in an interface or a program",
-                );
             }
         }
     }
@@ -1434,6 +1490,17 @@ const SPECPARAM_IN_GENERATE_BLOCK: &str =
     "a specparam may not be declared inside a generate block: \
                                            a specparam is declared in the body of a module or in a \
                                            specify block (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5)";
+
+/// The rule a specparam declared in an interface or in a program breaks:
+/// IEEE 1800 §6.20.5 and its Table 6-11 declare a specparam in the body of
+/// a module or in a specify block, and Annex A.1.6 and A.1.7 give no item of
+/// an interface or of a program a specparam declaration.
+fn specparam_outside_a_module_message(outside: &str) -> String {
+    format!(
+        "a specparam may not be declared in {outside}: a specparam is declared in the body of \
+         a module or in a specify block (IEEE 1800 §6.20.5)"
+    )
+}
 
 /// The specparam declarations inside the generate blocks a node holds:
 /// each branch of a conditional, each arm of a case, the body of a loop and
