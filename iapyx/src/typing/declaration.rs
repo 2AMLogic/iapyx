@@ -175,6 +175,22 @@ impl Evaluator<'_> {
         self.type_of_parts(parts, node.text_range())
     }
 
+    /// The data type a key of an entry of an assignment pattern writes (IEEE
+    /// 1800-2017 §10.9): the elements of the entry up to its `:`, read as a
+    /// `data_type`. A key that is no data type is an error at `range`.
+    pub(crate) fn type_key(&mut self, node: &SyntaxNode, range: TextRange) -> DataType {
+        let (parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::COLON);
+        if !started || parts.is_empty() {
+            return self
+                .error(
+                    range,
+                    "the key of an entry of an assignment pattern is not a data type",
+                )
+                .ty;
+        }
+        self.type_of_parts(parts, range)
+    }
+
     fn type_node(&mut self, child: &SyntaxNode, parts: &mut TypeParts) -> TypeStep {
         match child.kind() {
             SyntaxKind::NET_TYPE | SyntaxKind::VECTOR_KIND => match child.first_token() {

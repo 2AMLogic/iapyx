@@ -71,7 +71,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §6.7 | An unpacked struct is an aggregate: its type, its members' types, a constant of it and a member of the constant | done | | `record`, `member` | `tests/typing_sv.rs::unpacked_structs_are_aggregates`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Dynamic arrays, associative arrays and queues as declared types | done | | `array_dimension` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Values of dynamic arrays, associative arrays and queues | not started | `new` with a size, and a constant of such a type | | |
-| 1800-2017 | §10.9 | Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member; a keyed pattern gives a fixed-size unpacked array the value of each `index: value` entry to the element its index names in the declared range and the value of a `default` entry to every other element, or an unpacked struct the value of each `member: value` entry to the member it names and of a `default` entry to every other member, each in the member's declared type; each value is converted to its declared type; a count, an index, a member name, a repeated entry or an element left without a value is an error at the pattern or at the entry | partial | a pattern with `type keys`, one that is `mixed`, a `replication`, a `nested` pattern, a pattern for a `dynamic array`, a `queue`, an `associative array`, a `value of another type`, and a pattern with `no type from its context` | `assign_pattern`, `pattern_value`, `keyed_pattern`, `member_pattern`, `pattern_key` | `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::assignment_pattern_elements_convert_to_their_declared_types`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_keyed_pattern`, `tests/typing_sv.rs::keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_require_constant_indices_inside_functions`, `tests/typing_sv.rs::keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_keyed_pattern`, `tests/typing_sv.rs::keyed_assignment_pattern_reads_a_struct_default_only_if_needed`, `tests/typing_sv.rs::keyed_assignment_pattern_charges_for_the_strings_of_a_struct`, `tests/typing_sv.rs::keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::the_forms_of_an_assignment_pattern_are_reported_before_its_entries`, `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`, `tests/typing_sv.rs::assignment_patterns_type_the_initializers_of_variables`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | §10.9 | Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member; a keyed pattern gives a fixed-size unpacked array the value of each `index: value` entry to the element its index names in the declared range and the value of a `default` entry to every other element, or an unpacked struct the value of each `member: value` entry to the member it names, of each `type: value` entry to every member of that type no name key names, and of a `default` entry to every other member, each in the member's declared type; each value is converted to its declared type; a count, an index, a member name, a type written twice as a key, a repeated entry or an element left without a value is an error at the pattern or at the entry | partial | a pattern with a `type key for an array`, one that is `mixed`, a `replication`, a `nested` pattern, a pattern for a `dynamic array`, a `queue`, an `associative array`, a `value of another type`, and a pattern with `no type from its context` | `assign_pattern`, `pattern_value`, `keyed_pattern`, `member_pattern`, `pattern_key`, `type_key` | `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::assignment_pattern_elements_convert_to_their_declared_types`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_keyed_pattern`, `tests/typing_sv.rs::keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_require_constant_indices_inside_functions`, `tests/typing_sv.rs::keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_keyed_pattern`, `tests/typing_sv.rs::type_keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_type_keyed_pattern`, `tests/typing_sv.rs::type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern`, `tests/typing_sv.rs::a_type_key_no_member_takes_is_not_read`, `tests/typing_sv.rs::keyed_assignment_pattern_reads_a_struct_default_only_if_needed`, `tests/typing_sv.rs::keyed_assignment_pattern_charges_for_the_strings_of_a_struct`, `tests/typing_sv.rs::keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::the_forms_of_an_assignment_pattern_are_reported_before_its_entries`, `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`, `tests/typing_sv.rs::assignment_patterns_type_the_initializers_of_variables`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §20.7 | `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` | done | | `array_query` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.5.1 | Selects of a packed array and of a packed struct's members | done | | `selection`, `path` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
 | 1800-2017 | §11.6.1 | Expression bit lengths (Table 11-21), including `'1`, a cast and a time literal (a realtime) | done | | `type_of` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`, `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_differential.rs::known_expressions_match_both_references` |
@@ -234,15 +234,59 @@ aborts, `Assignment pattern key 'z' not found as member` at the key of
 the second key of `'{a: 1, a: 2, default: 0}`, `Multiple '{ default: }
 clauses` at the pattern of `'{default: 1, default: 2}`, and for a key that is
 not a name, `'{1 + 1: 2, a: 1, default: 0}`, `Assignment pattern key not
-supported/understood: ADD` at the key. It also reads a data type as the key
-of a member of that type: `'{int: 1, byte: 2, default: 3}` gives `a` 1, `b`
-2 and `c` 3, and `'{int: 1, byte: 2}` reports only the member `c` left
-without a value. Type keys are the `type keys` this crate does not read. A
-`default` no member takes is not checked: `'{a: 1, b: 2, c: 3,
-default: 1.5}` builds. This crate reports a key that names no member at the
-key, a member named twice at the second key, a second `default` at the
-entry, and members that no entry and no `default` give a value in one error
-at the pattern that names them, in the order of the declaration.
+supported/understood: ADD` at the key. A `default` no member takes is not
+checked: `'{a: 1, b: 2, c: 3, default: 1.5}` builds. This crate reports a
+key that names no member at the key, a member named twice at the second
+key, a second `default` at the entry, and members that no entry and no
+`default` give a value in one error at the pattern that names them, in the
+order of the declaration. A data type as the key is the next section.
+
+### A data type as the key of a struct pattern
+
+IEEE 1800-2017 §10.9 lets the key of an entry be a data type, and the value
+then goes to every member of that type. This crate reads such an entry as
+it reads one keyed by a name: the value goes to every member of the type
+that no name key names, whatever the order of the entries, and `default`
+gives a value to the members left. A type written twice as a key, as itself
+or through a typedef, is an error at the second key, a member left without
+a value is an error at the pattern, and a value that cannot take the type
+is an error at the value. An entry keyed by a type no member has gives no
+value and is not read.
+
+Verilator 5.054 reads a type key only when it is one type keyword: `bit`,
+`logic`, `reg`, `byte`, `shortint`, `int`, `longint`, `integer`, `time`,
+`real`, `shortreal` and `realtime`. For `string: "x"`, `chandle: null`, a
+signing (`int unsigned: 1`) and a packed range (`logic [7:0]: 3`) it reports
+a syntax error, and for the name of a typedef, an enum or a struct,
+`Assignment pattern key 'T' not found as member`. This crate reads each of
+them as the data type it writes. Where both read the pattern they agree:
+`'{int: 1, byte: 2, default: 3}` gives `a` 1, `b` 2 and `c` 3, `'{int: 1,
+byte: 2}` leaves only the member `c` without a value, a member a name key
+names takes that entry's value whichever entry is written first
+(`'{int: 5, a: 1, default: 0}` and `'{a: 1, int: 5, default: 0}` both give
+`a` 1 and `b` 0), and a type no member has gives no value (`'{bit: 1, int:
+2, byte: 3, default: 0}` gives 2, 3, 0).
+
+They part on three points, each recorded with the rule of §10.9 this crate
+follows. For a type written twice as a key, `'{int: 1, int: 2, default: 0}`,
+Verilator 5.054 builds and the member takes the last value, 2; this crate
+reports an error at the second key, as it does for a member named twice.
+Verilator 5.054 reads the value of an entry no member takes, for the names
+it uses: `'{bit: nosuch, int: 2, default: 3}` fails with `Can't find
+definition of variable: 'nosuch'`, as an unused `default` does; this crate
+reads neither. And `shortreal` and `realtime` are one type to Verilator
+5.054, which warns `SHORTREAL` and promotes: `'{time: 5, shortreal: 1.5,
+realtime: 2.5}` gives both real members 2.5, where this crate gives the
+`shortreal` member 1.5 and the `realtime` member 2.5. After it reports a
+member left without a value while a type key of another type stands in the
+pattern, `'{int: 1, byte: 2, logic: 3}` for a `logic [7:0]` member,
+Verilator 5.054 aborts with `Internal Error: ../V3Ast.h:320:Cannot delete
+nullptr node`.
+
+For an array, Verilator 5.054 reports `Unsupported: Data-type key in array
+assignment pattern` for `localparam int A[2] = '{int: 1, default: 0};`.
+This crate reports a type key of an array as unsupported as well: it is the
+`type key for an array` the table lists.
 
 ### An array assigned to an array of other bounds
 
@@ -311,8 +355,8 @@ values are compared with Verilator alone as well.
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-17, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 737 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,352 comparisons with zero mismatches. The command is in
+  Across 749 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.054 made 1,364 comparisons with zero mismatches. The command is in
   [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table

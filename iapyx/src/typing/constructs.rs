@@ -335,8 +335,9 @@ impl Evaluator<'_> {
     /// fixed-size unpacked array the value of each `index: value` entry at
     /// the element the index names and the value of a `default` entry
     /// everywhere else, or an unpacked struct the value of each `member:
-    /// value` entry at the member it names and of a `default` entry at
-    /// every other member; each value is converted to the type the
+    /// value` entry at the member it names, of each `type: value` entry at
+    /// every member of the type no name key names, and of a `default`
+    /// entry at every other member; each value is converted to the type the
     /// declaration gives it. A pattern for a value of another type, and the
     /// other forms of pattern, are reported as unsupported where they are
     /// written.
@@ -360,7 +361,7 @@ impl Evaluator<'_> {
                         return self.error(node.text_range(), "the array has too many elements");
                     };
                     let element = array.element_type();
-                    match self.keyed_form(&items) {
+                    match self.keyed_form(&items, false) {
                         Err(reported) => reported,
                         Ok(true) => {
                             self.keyed_pattern(pattern, target, *range, &element, &items, want)
@@ -391,7 +392,7 @@ impl Evaluator<'_> {
             DataType::Struct(record) if record.union => {
                 self.unsupported(node.text_range(), "an assignment pattern for a union")
             }
-            DataType::Struct(record) if !record.packed => match self.keyed_form(&items) {
+            DataType::Struct(record) if !record.packed => match self.keyed_form(&items, true) {
                 Err(reported) => reported,
                 Ok(true) => self.member_pattern(pattern, target, record, &items, want),
                 Ok(false) => self.positional_pattern(
@@ -412,18 +413,21 @@ impl Evaluator<'_> {
 
     /// Whether the pattern of `items` is keyed throughout (`Ok(true)`),
     /// positional throughout (`Ok(false)`), or of a form that is not read
-    /// (IEEE 1800-2017 §10.9): a pattern takes one form or the other, and a
-    /// data type as a key is not read. `Err` is what was reported.
-    fn keyed_form(&mut self, items: &[ast::PatternItem]) -> Result<bool, Evaluated> {
+    /// (IEEE 1800-2017 §10.9): a pattern takes one form or the other. A
+    /// data type as a key is a keyed entry where `types` is set, as for an
+    /// unpacked struct, and is a form that is not read elsewhere. `Err` is
+    /// what was reported.
+    fn keyed_form(&mut self, items: &[ast::PatternItem], types: bool) -> Result<bool, Evaluated> {
         let keyed = items
             .first()
             .is_some_and(|item| !matches!(key_of(item), Key::Positional));
         for item in items {
             let construct = match key_of(item) {
-                Key::Type => "a type as the key of an assignment pattern",
+                Key::Type if !types => "a type as the key of an assignment pattern",
                 Key::Positional if keyed => MIXED,
-                Key::Default | Key::Expression(_) if !keyed => MIXED,
-                Key::Positional | Key::Default | Key::Expression(_) => continue,
+                Key::Default | Key::Expression(_) | Key::Type if !keyed => MIXED,
+                Key::Default | Key::Expression(_) | Key::Type => continue,
+                Key::Positional => continue,
             };
             return Err(self.unsupported(item.syntax().text_range(), construct));
         }
@@ -572,14 +576,18 @@ impl Evaluator<'_> {
 
     /// A keyed assignment pattern for an unpacked struct (IEEE 1800-2017
     /// §10.9): a `member: value` entry gives its value to the member its
-    /// key names, and a `default: value` entry to every member no entry
-    /// names. Each value is read in the type of its member, as a positional
-    /// pattern reads it; members of one type take the `default` from one
-    /// reading of it, and a `default` no member takes is not read. A key
-    /// shall be the name of a member of the struct; a member shall be named
-    /// once and a `default` written once. An entry that breaks a rule is an
-    /// error at the entry, at its key, and members that no entry and no
-    /// `default` give a value are an error at the pattern.
+    /// key names, a `type: value` entry to every member of the type that no
+    /// name key names, and a `default: value` entry to every member no
+    /// other entry gives a value. Each value is read in the type of the
+    /// member it is written for, as a positional pattern reads it; the
+    /// members one entry gives a value to read it from one reading of it,
+    /// and an entry no member takes a value from is not read. A name key
+    /// shall be the name of a member, or else the name of a type the scope
+    /// knows, which keys the members of that type; a member shall be named
+    /// once, a type written once as a key and a `default` written once. An
+    /// entry that breaks a rule is an error at the entry, at its key or at
+    /// its value, and members that no entry and no `default` give a value
+    /// are an error at the pattern.
     fn member_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -605,6 +613,10 @@ impl Evaluator<'_> {
         let mut members: Vec<Option<Value>> = if want { vec![None; count] } else { Vec::new() };
         let mut named = vec![false; count];
         let mut default = None;
+        // The entries keyed by a data type, in the order they are written.
+        // Each gives its value to the members of its type that no name key
+        // names, so each is read once every name key has been read.
+        let mut typed: Vec<(DataType, &ast::PatternItem)> = Vec::new();
         for item in items {
             match key_of(item) {
                 Key::Default => {
@@ -615,42 +627,97 @@ impl Evaluator<'_> {
                         );
                     }
                 }
-                Key::Expression(key) => {
-                    let Some(index) = member_index(record, &key) else {
-                        return self.error(
-                            key.text_range(),
-                            format!("`{}` does not name a member of `{target}`", key.text()),
-                        );
-                    };
-                    if named[index] {
-                        return self.error(
-                            key.text_range(),
-                            format!(
-                                "two entries of the assignment pattern give a value to member `{}` of `{target}`",
-                                record.members[index].name
-                            ),
-                        );
+                Key::Type => {
+                    let range = type_key_range(item);
+                    let ty = self.type_key(item.syntax(), range);
+                    if ty == DataType::Error {
+                        return Self::poison();
                     }
-                    let evaluated = self.pattern_value(item, &record.members[index].ty, want);
-                    if evaluated.ty == DataType::Error {
-                        return evaluated;
-                    }
-                    named[index] = true;
-                    if let Some(value) = evaluated.value {
-                        bits += value.additional_string_bits(included_bytes);
-                        if let Err(message) = checked_total(bits, "the constant") {
-                            return self.error(node.text_range(), message);
-                        }
-                        members[index] = Some(value);
+                    if let Err(reported) = self.type_entry(item, ty, range, &mut typed) {
+                        return reported;
                     }
                 }
-                Key::Positional | Key::Type => unreachable!("the form of the pattern was read"),
+                Key::Expression(key) => {
+                    if let Some(index) = member_index(record, &key) {
+                        if named[index] {
+                            return self.error(
+                                key.text_range(),
+                                format!(
+                                    "two entries of the assignment pattern give a value to member `{}` of `{target}`",
+                                    record.members[index].name
+                                ),
+                            );
+                        }
+                        let evaluated = self.pattern_value(item, &record.members[index].ty, want);
+                        if evaluated.ty == DataType::Error {
+                            return evaluated;
+                        }
+                        named[index] = true;
+                        if let Some(value) = evaluated.value {
+                            bits += value.additional_string_bits(included_bytes);
+                            if let Err(message) = checked_total(bits, "the constant") {
+                                return self.error(node.text_range(), message);
+                            }
+                            members[index] = Some(value);
+                        }
+                        continue;
+                    }
+                    // A name that is no member's keys a type when the scope
+                    // binds one of it; any other key names no member.
+                    let ty = match bare_name(&key)
+                        .as_deref()
+                        .and_then(|name| self.scope.lookup(&[name]))
+                    {
+                        Some(Binding::Type(ty)) => ty,
+                        _ => {
+                            return self.error(
+                                key.text_range(),
+                                format!("`{}` does not name a member of `{target}`", key.text()),
+                            );
+                        }
+                    };
+                    if let Err(reported) =
+                        self.type_entry(item, ty.clone(), key.text_range(), &mut typed)
+                    {
+                        return reported;
+                    }
+                }
+                Key::Positional => unreachable!("the form of the pattern was read"),
             }
         }
-        let missing: Vec<usize> = named
+        // The members of a type that no name key names take the value of
+        // the entry keyed by it, from one reading of it in that type; an
+        // entry no member takes a value from is not read. The bytes of
+        // every string are counted before any is copied.
+        let mut given = named.clone();
+        for (ty, item) in &typed {
+            let of_type: Vec<usize> = (0..count)
+                .filter(|&index| !named[index] && record.members[index].ty == *ty)
+                .collect();
+            if of_type.is_empty() {
+                continue;
+            }
+            let evaluated = self.pattern_value(item, ty, want);
+            if evaluated.ty == DataType::Error {
+                return evaluated;
+            }
+            for &index in &of_type {
+                given[index] = true;
+            }
+            if let Some(value) = evaluated.value {
+                bits += value.additional_string_bits(included_bytes) * of_type.len() as u128;
+                if let Err(message) = checked_total(bits, "the constant") {
+                    return self.error(node.text_range(), message);
+                }
+                for index in of_type {
+                    members[index] = Some(value.clone());
+                }
+            }
+        }
+        let missing: Vec<usize> = given
             .iter()
             .enumerate()
-            .filter_map(|(index, named)| (!*named).then_some(index))
+            .filter_map(|(index, given)| (!*given).then_some(index))
             .collect();
         if let Some(item) = default {
             // Members of one type read the default once, and each of them
@@ -695,6 +762,27 @@ impl Evaluator<'_> {
             )
         });
         Evaluated::new(target.clone(), values)
+    }
+
+    /// Collects the entry `item` of an assignment pattern, keyed by the
+    /// data type `ty` (IEEE 1800-2017 §10.9). A type is written as a key
+    /// once, whatever way it is written, as itself or through a typedef; a
+    /// second entry keyed by it is an error at `range`, its key.
+    fn type_entry<'a>(
+        &mut self,
+        item: &'a ast::PatternItem,
+        ty: DataType,
+        range: TextRange,
+        typed: &mut Vec<(DataType, &'a ast::PatternItem)>,
+    ) -> Result<(), Evaluated> {
+        if typed.iter().any(|(seen, _)| *seen == ty) {
+            return Err(self.error(
+                range,
+                format!("the assignment pattern has a key of type `{ty}` already"),
+            ));
+        }
+        typed.push((ty, item));
+        Ok(())
     }
 
     fn positional_pattern<'a>(
@@ -840,6 +928,20 @@ enum Key {
     Type,
 }
 
+/// The range of the key of the entry `item` of an assignment pattern when a
+/// data type of one keyword writes it: what stands before its `:`, without
+/// the value.
+fn type_key_range(item: &ast::PatternItem) -> TextRange {
+    let node = item.syntax();
+    let end = node
+        .children_with_tokens()
+        .take_while(|element| element.kind() != SyntaxKind::COLON)
+        .filter(|element| !element.is_trivia())
+        .last()
+        .map_or(node.text_range().end, |element| element.text_range().end);
+    TextRange::new(node.text_range().start, end)
+}
+
 fn key_of(item: &ast::PatternItem) -> Key {
     if item.is_default() {
         return Key::Default;
@@ -880,11 +982,10 @@ fn value_form(item: &ast::PatternItem) -> Option<(&'static str, TextRange)> {
     }
 }
 
-/// The member a key of an unpacked struct's pattern names: its index in the
-/// declaration, when the key is one name and the struct declares a member
-/// of it (IEEE 1800-2017 §10.9.1). A key that is another expression, a
-/// qualified name or a select names none.
-fn member_index(record: &StructType, key: &SyntaxNode) -> Option<usize> {
+/// The one name a key of an entry of an assignment pattern is written as,
+/// when it is a plain name: not a qualified name, a select or another
+/// expression (IEEE 1800-2017 §10.9.1).
+fn bare_name(key: &SyntaxNode) -> Option<String> {
     let Unwrapped::Node(inner) = Evaluator::unwrap(key) else {
         return None;
     };
@@ -897,7 +998,19 @@ fn member_index(record: &StructType, key: &SyntaxNode) -> Option<usize> {
     if names.next().is_some() || path.selects().next().is_some() {
         return None;
     }
-    let name = path.syntax().text_at(name.first_token()?.text_range());
+    Some(
+        path.syntax()
+            .text_at(name.first_token()?.text_range())
+            .to_owned(),
+    )
+}
+
+/// The member a key of an unpacked struct's pattern names: its index in the
+/// declaration, when the key is one name and the struct declares a member
+/// of it (IEEE 1800-2017 §10.9.1). A key that is another expression, a
+/// qualified name or a select names none.
+fn member_index(record: &StructType, key: &SyntaxNode) -> Option<usize> {
+    let name = bare_name(key)?;
     record.members.iter().position(|member| member.name == name)
 }
 

@@ -456,6 +456,21 @@ fn systemverilog_cases() -> Vec<Case> {
         "$bits(AGXS)",
         "AGXK(0)",
         "AGXK(1)",
+        // Members of struct constants that a type-keyed assignment pattern
+        // gives their values, and a constant function that initializes a
+        // local struct with one.
+        "AGXT.a",
+        "AGXT.b",
+        "AGXT.c",
+        "AGXT.a * 100 + AGXT.b * 10 + AGXT.c",
+        "AGXU.a",
+        "AGXU.b",
+        "AGXU.c",
+        "AGXV.a",
+        "AGXV.b",
+        "AGXV.c",
+        "AGXTK(3)",
+        "AGXTK(0)",
     ];
     texts
         .iter()
@@ -517,6 +532,10 @@ const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t
     localparam agg_t AGXS = '{c: 8'h12, a: 5, default: 7}; \
     localparam agg_t AGXD = '{default: 300}; localparam agg_t AGXC = '{a: 300, default: -1}; \
     function automatic int AGXK(input int i); agg_t L = '{b: i + 9, c: i, default: 4}; \
+    return L.a * 100 + L.b * 10 + L.c; endfunction \
+    localparam agg_t AGXT = '{int: 5, byte: 6, default: 7}; \
+    localparam agg_t AGXU = '{int: 1, a: 5, default: 0}; localparam agg_t AGXV = '{default: 0, int: 5, byte: 2}; \
+    function automatic int AGXTK(input int i); agg_t L = '{int: i, byte: i + 1, default: i + 2}; \
     return L.a * 100 + L.b * 10 + L.c; endfunction \
     function automatic int AGG(input int i); int L[3] = '{7, 8, 9}; return L[i]; endfunction \
     function automatic int AGH(input int i); return AGA[i] * 10 + AGB[i]; endfunction \
