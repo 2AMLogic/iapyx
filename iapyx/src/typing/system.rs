@@ -112,6 +112,25 @@ fn bits_of(ty: &DataType) -> Option<u32> {
     }
 }
 
+/// `$clog2` of an integral value, read as unsigned over its whole width
+/// (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8). The position of the
+/// highest set bit is the result for a power of two, and any lower set bit
+/// rounds the logarithm up by one: 0 for 0 and for 1. `None` when a bit is
+/// `x` or `z`.
+pub(crate) fn clog2_of(bits: &Vec4) -> Option<i128> {
+    if !bits.is_two_state() {
+        return None;
+    }
+    let lanes = bits.one_plane();
+    let Some(index) = lanes.iter().rposition(|&lane| lane != 0) else {
+        return Some(0);
+    };
+    let lane = lanes[index];
+    let high_bit = index as i128 * 64 + i128::from(lane.ilog2());
+    let round_up = !lane.is_power_of_two() || lanes[..index].iter().any(|&lower| lower != 0);
+    Some(high_bit + i128::from(round_up))
+}
+
 /// A dimension of a type, for the array query functions.
 #[derive(Clone, Copy, Debug)]
 enum Dimension {
@@ -333,25 +352,10 @@ impl Evaluator<'_> {
         let Some(bits) = bits else {
             return Evaluated::new(DataType::int(), None);
         };
-        if !bits.is_two_state() {
-            return Evaluated::new(DataType::int(), Some(Value::unknown(32, Sign::Signed)));
+        match clog2_of(&bits) {
+            Some(logarithm) => int(logarithm),
+            None => Evaluated::new(DataType::int(), Some(Value::unknown(32, Sign::Signed))),
         }
-        // The argument is read as unsigned, over its whole width: the ceiling
-        // of the logarithm is the position of the highest one bit, plus one
-        // when any lower bit is set.
-        let mut highest = None;
-        let mut lower_set = false;
-        for i in (0..bits.width()).rev() {
-            if bits.bit(i) == Bit::One {
-                if highest.is_none() {
-                    highest = Some(i);
-                } else {
-                    lower_set = true;
-                    break;
-                }
-            }
-        }
-        int(highest.map_or(0, |top| i128::from(top) + i128::from(lower_set)))
     }
 
     /// The bits of an integral argument: `None` after a diagnostic, and
