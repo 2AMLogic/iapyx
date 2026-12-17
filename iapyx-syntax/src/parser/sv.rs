@@ -1842,6 +1842,7 @@ impl<'s> Parser<'s> {
     /// `a[0]` or `f(n)`.
     fn pattern_key(&mut self) {
         match self.kind() {
+            kind if self.sv_at_expr_start(kind) => self.expr(),
             kind if kind.is_data_type_keyword() || matches!(kind, KW_signed | KW_unsigned) => {
                 self.sv_data_type()
             }

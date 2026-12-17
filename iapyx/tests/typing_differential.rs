@@ -491,7 +491,7 @@ const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t
     localparam int AGL[2] = '{3, 9}; \
     localparam int AGN[2] = 1'b1 ? AGL : AGA; \
     localparam int AGO[2] = 1'b0 ? AGL : AGA; \
-    localparam int AGK[4] = '{1: 21, default: 7}; \
+    localparam int AGK[4] = '{int'(1): 21, default: 7}; \
     localparam int AGQ[4:7] = '{5: 50, default: 7}; localparam int AGR[7:4] = '{5: 50, default: 7}; \
     localparam byte AGJ[4] = '{1: 300, default: -1}; \
     localparam int AGW[4] = '{3: 30, 0: 10, default: 7}; localparam int AGV[2] = '{default: 5}; \
@@ -500,7 +500,8 @@ const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t
     function automatic int AGG(input int i); int L[3] = '{7, 8, 9}; return L[i]; endfunction \
     function automatic int AGH(input int i); return AGA[i] * 10 + AGB[i]; endfunction \
     function automatic int AGP(input logic [3:0] a[3:0], input int k); return a[k]; endfunction \
-    function automatic int AGF(input int i); int L[3] = '{0: 5, default: 1}; return L[i]; endfunction";
+    localparam int AG_INDEX = 1; \
+    function automatic int AGF(input int i); int L[3] = '{AG_INDEX: i + 5, default: 1}; return L[i]; endfunction";
 
 const SV_DECLARATIONS: &str = "typedef logic [7:0] byte_t; typedef logic [1:0][3:0] nib_t; \
     typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t; \

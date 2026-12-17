@@ -1339,6 +1339,7 @@ fn keyed_assignment_patterns_of_array_constants() {
          localparam int O[4:7] = '{6: 60, default: 7}; \
          localparam int P[7:4] = '{5: 50, 4: 40, default: 7}; \
          localparam int E[4] = '{3: 30, 0: 10, 2: 20, 1: 11, default: 99}; \
+         localparam int K[2] = '{int'(1): 9, default: 0}; \
          localparam int D[2] = '{default: 5}; \
          localparam int X[3] = '{N + 1: 9, N: 8, 0: 7}; \
          localparam int M[-2:-1] = '{-1: 50, default: 7}; \
@@ -1366,6 +1367,8 @@ fn keyed_assignment_patterns_of_array_constants() {
         ("E[1]", 11),
         ("E[2]", 20),
         ("E[3]", 30),
+        ("K[1]", 9),
+        ("K[0]", 0),
         ("D[0]", 5),
         ("D[1]", 5),
         ("X[0]", 7),
@@ -1434,8 +1437,8 @@ fn keyed_assignment_patterns_of_array_constants() {
 
 /// A constant function gives a local array the same initializer semantics:
 /// a keyed pattern in the initializer of a declaration and in an assignment
-/// of the whole array, with keys and a `default` that read the function's
-/// own constants and its arguments (IEEE 1800-2017 §10.9, §13.4).
+/// of the whole array. A constant selects the element, and an argument
+/// can supply its value (IEEE 1800-2017 §10.9, §13.4).
 #[test]
 fn a_constant_function_initializes_a_local_array_with_a_keyed_pattern() {
     let scope = scope_of_sv(
@@ -1443,8 +1446,10 @@ fn a_constant_function_initializes_a_local_array_with_a_keyed_pattern() {
          function automatic int init(input int i); int L[3] = '{0: 5, default: 1}; return L[i]; endfunction \
          function automatic int whole(); int L[3]; L = '{2: 7, 1: 6, default: 1}; \
          return L[0] + 10 * L[1] + 100 * L[2]; endfunction \
+         function automatic int width_key(input byte n); int L[8:8] = '{$bits(n): n}; return L[8]; endfunction \
+         function automatic int step(input int x); return x + 1; endfunction \
          function automatic int by_argument(input int n, input int i); \
-         int L[4] = '{n: 5, n + 1: 6, default: 0}; return L[i]; endfunction \
+         int L[4] = '{N: n, step(N): n + 1, default: 0}; return L[i]; endfunction \
          function automatic int bounds(input int i); int L[3:2] = '{2: 5, default: 7}; return L[i]; endfunction \
          function automatic int outer(); int L[2] = '{N: 9, default: N}; return 10 * L[0] + L[1]; endfunction \
          function automatic int conv(); byte L[2] = '{0: 300, default: -1}; return L[1] * 10 + L[0]; endfunction",
@@ -1455,9 +1460,10 @@ fn a_constant_function_initializes_a_local_array_with_a_keyed_pattern() {
         ("init(2)", 1),
         ("init(7)", 0),
         ("whole()", 761),
-        ("by_argument(2, 2)", 5),
-        ("by_argument(2, 3)", 6),
-        ("by_argument(2, 0)", 0),
+        ("width_key(7)", 7),
+        ("by_argument(5, 1)", 5),
+        ("by_argument(5, 2)", 6),
+        ("by_argument(5, 0)", 0),
         ("bounds(3)", 7),
         ("bounds(2)", 5),
         ("outer()", 19),
@@ -1671,6 +1677,32 @@ fn keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern() {
             diagnostics.errors()[0].message
         );
         assert!(diagnostics.unsupported_constructs().is_empty());
+    }
+}
+
+/// A formal or a local keeps its variable binding in a pattern key, even
+/// when the call supplies a known value and a parameter has the same name.
+#[test]
+fn keyed_assignment_patterns_require_constant_indices_inside_functions() {
+    for key in ["n", "n + 1", "k", "step(n)"] {
+        let scope = scope_of_sv(&format!(
+            "localparam int n = 0, k = 1;
+             function automatic int step(input int x); return x + 1; endfunction
+             function automatic int f(input int n); int k = 0;
+             int L[3] = '{{{key}: n, default: 0}}; return L[1]; endfunction"
+        ));
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, "f(1)", &mut diagnostics).is_none(),
+            "{key}"
+        );
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{key}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0].message.contains("is a variable"),
+            "{key}: {}",
+            errors[0].message
+        );
     }
 }
 

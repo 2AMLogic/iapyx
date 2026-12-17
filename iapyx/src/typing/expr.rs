@@ -353,7 +353,7 @@ impl Evaluator<'_> {
     /// not read yet.
     pub(crate) fn pattern_key(&mut self, node: &SyntaxNode) -> Index {
         let element = SyntaxElement::Node(node.clone());
-        let evaluated = self.eval_element(&element, SELF, true);
+        let evaluated = self.in_scope(self.constant_scope).eval(node, SELF, true);
         if evaluated.is_type {
             self.unsupported(
                 node.text_range(),

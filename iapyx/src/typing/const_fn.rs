@@ -46,6 +46,7 @@ struct Frame {
 struct Locals<'a> {
     parent: &'a dyn Resolver,
     variables: &'a BTreeMap<String, Binding>,
+    read_values: bool,
 }
 
 impl Resolver for Locals<'_> {
@@ -53,10 +54,13 @@ impl Resolver for Locals<'_> {
         let [name] = path else {
             return None;
         };
-        self.variables
-            .get(*name)
-            .cloned()
-            .or_else(|| self.parent.lookup(path))
+        match self.variables.get(*name) {
+            Some(Binding::Value { ty, .. }) if !self.read_values => {
+                Some(Binding::variable(ty.clone()))
+            }
+            Some(local) => Some(local.clone()),
+            None => self.parent.lookup(path),
+        }
     }
 
     fn time_scale(&self) -> TimeScale {
@@ -437,8 +441,16 @@ impl Frame {
         let locals = Locals {
             parent: declared_in,
             variables: &self.variables,
+            read_values: true,
+        };
+        // A pattern key may use a local's type, but its current value is
+        // available only to expressions executed by this call (§10.9.1).
+        let declarations = Locals {
+            read_values: false,
+            ..locals
         };
         let mut inner = evaluator.in_scope(&locals);
+        inner.constant_scope = &declarations;
         body(&mut inner)
     }
 

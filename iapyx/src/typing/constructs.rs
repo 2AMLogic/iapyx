@@ -710,15 +710,8 @@ fn key_of(item: &ast::PatternItem) -> Key {
     }
     let node = item.syntax();
     match item.key() {
-        Some(key)
-            if key.kind() == SyntaxKind::DATA_TYPE
-                || node
-                    .first_token()
-                    .is_some_and(|token| token.kind().is_data_type_keyword()) =>
-        {
-            Key::Type
-        }
-        Some(key) => Key::Expression(key),
+        Some(key) if ast::is_expr(&key) => Key::Expression(key),
+        Some(_) => Key::Type,
         // A type of one keyword is a token, not a node.
         None if node
             .children_with_tokens()

@@ -1489,6 +1489,11 @@ fn assignment_pattern_values_exclude_their_keys() {
             [Some("default"), None],
             ["10", "20"],
         ),
+        (
+            "'{int'(1):10, byte'(n) + 1:20}",
+            [Some("int'(1)"), Some("byte'(n) + 1")],
+            ["10", "20"],
+        ),
         // An index is an expression, as a member's name is a name: one that
         // starts with a name does not end with it (§10.9.1).
         ("'{n+1:10, n:20}", [Some("n+1"), Some("n")], ["10", "20"]),

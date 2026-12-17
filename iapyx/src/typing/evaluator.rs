@@ -155,6 +155,8 @@ impl Evaluated {
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
+    /// The same lexical scope with only declaration-time values visible.
+    pub(crate) constant_scope: &'a dyn Resolver,
     pub(crate) diags: &'a mut Diagnostics,
     pub(crate) spendings: Rc<Spendings>,
     pub(crate) options: Options,
@@ -174,6 +176,7 @@ impl<'a> Evaluator<'a> {
     ) -> Self {
         Self {
             scope,
+            constant_scope: scope,
             diags,
             spendings: Rc::new(Spendings::default()),
             options,
@@ -278,6 +281,7 @@ impl<'a> Evaluator<'a> {
     pub(crate) fn in_scope<'b>(&'b mut self, scope: &'b dyn Resolver) -> Evaluator<'b> {
         Evaluator {
             scope,
+            constant_scope: scope,
             diags: self.diags,
             spendings: Rc::clone(&self.spendings),
             options: self.options,
