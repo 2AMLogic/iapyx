@@ -20,7 +20,7 @@ use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
 use super::value::Value;
-use crate::typing::literal::digits::decimal;
+use crate::typing::literal::digits;
 
 /// What an expression may ask of the scope it is written in.
 pub trait Constants {
@@ -360,7 +360,7 @@ fn literal(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         .chars()
         .filter(|c| *c != '_')
         .collect();
-    match decimal(&text, 4096) {
+    match digits::decimal(&text, 4096) {
         Ok(bits) if bits.len() < 4096 => {
             let width = (bits.len() as u32 + 1).max(32);
             Value::Int(
@@ -390,7 +390,7 @@ fn based(
         Some('o') | Some('O') => 8,
         _ => 2,
     };
-    let digits: String = number
+    let text: String = number
         .digits()
         .unwrap_or_default()
         .chars()
@@ -409,65 +409,27 @@ fn based(
     if matches!(declared, Some(size) if size > 4096) {
         return unsupported(cx, node, "a based number wider than 4096 bits");
     }
-    if radix == 10 {
-        // A decimal number has no x or z digits; an unknown digit makes the whole value unknown.
-        let fill = digits.chars().find_map(|character| match character {
-            'x' | 'X' => Some(Bit::X),
-            'z' | 'Z' | '?' => Some(Bit::Z),
-            _ => None,
-        });
-        if let Some(fill) = fill {
-            return Value::Int(Vec4::filled(declared.unwrap_or(32), fill), sign_of(signed));
-        }
-        let Ok(bits) = decimal(&digits, declared.unwrap_or(4096)) else {
-            return unsupported(cx, node, "this based decimal literal");
-        };
-        if declared.is_none() && bits.len() > 4096 {
-            return unsupported(cx, node, "a based decimal literal wider than 4096 bits");
-        }
-        let width = declared.unwrap_or_else(|| (bits.len() as u32).max(32));
-        return Value::Int(
-            Vec4::from_bits(&bits).resized(width, Sign::Unsigned),
-            sign_of(signed),
-        );
-    }
-    let mut bits: Vec<Bit> = Vec::new();
-    for character in digits.chars() {
-        let fill = match character {
-            'x' | 'X' => Some(Bit::X),
-            'z' | 'Z' | '?' => Some(Bit::Z),
-            _ => None,
-        };
-        if let Some(fill) = fill {
-            bits.extend(std::iter::repeat_n(fill, radix.ilog2() as usize));
-            continue;
-        }
-        let Some(value) = character.to_digit(radix) else {
-            return unsupported(cx, node, "this based number");
-        };
-        for shift in (0..radix.ilog2()).rev() {
-            bits.push(if value >> shift & 1 == 1 {
-                Bit::One
+    let mut invalid = false;
+    let bits = digits::based(&text, radix, declared.unwrap_or(4096), |_| invalid = true);
+    if invalid {
+        return unsupported(
+            cx,
+            node,
+            if radix == 10 {
+                "this based decimal literal"
             } else {
-                Bit::Zero
-            });
-        }
+                "this based number"
+            },
+        );
     }
     if bits.is_empty() {
         return unsupported(cx, node, "a based number without digits");
     }
-    let size = declared.map_or_else(|| bits.len().max(32), |size| size as usize);
-    if bits.len() > size {
-        bits.drain(..bits.len() - size);
-    } else if bits.len() < size {
-        // Only an x or z leading digit supplies padding (IEEE 1364-2005 §2.5.1).
-        let fill = match bits[0] {
-            Bit::X | Bit::Z => bits[0],
-            _ => Bit::Zero,
-        };
-        bits.splice(..0, std::iter::repeat_n(fill, size - bits.len()));
+    if radix == 10 && declared.is_none() && bits.len() > 4096 {
+        return unsupported(cx, node, "a based decimal literal wider than 4096 bits");
     }
-    Value::Int(Vec4::from_bits(&bits), sign_of(signed))
+    let width = declared.unwrap_or_else(|| (bits.len() as u32).max(32));
+    Value::Int(digits::fit(&bits, width), sign_of(signed))
 }
 
 /// The one identifier a name is, when the expression is a name with no
@@ -1259,4 +1221,46 @@ fn clog2(bits: &Vec4) -> Value {
     let high_bit = index as i128 * 64 + i128::from(lane.ilog2());
     let round_up = !lane.is_power_of_two() || lanes[..index].iter().any(|&lower| lower != 0);
     Value::integer(high_bit + i128::from(round_up))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a constant expression reports, and nothing else.
+    #[derive(Default)]
+    struct Reports(Vec<String>);
+
+    impl Constants for Reports {
+        fn constant(
+            &mut self,
+            _name: &str,
+            _at: &SyntaxNode,
+        ) -> Option<(Value, Option<(i128, i128)>)> {
+            None
+        }
+
+        fn report(&mut self, _node: &SyntaxNode, message: String) {
+            self.0.push(message);
+        }
+    }
+
+    /// The lexer ends a decimal number's digits before a character that is
+    /// not one of them, so a digit string that mixes another character with
+    /// an `x` reaches the evaluator only when a number of another base is
+    /// read as decimal: here the digits of `8'hax`, with the base `'d`.
+    #[test]
+    fn a_decimal_digit_string_that_mixes_another_character_with_an_x_is_rejected() {
+        let node = iapyx_syntax::parse_systemverilog("module top; localparam P = 8'hax; endmodule")
+            .syntax()
+            .descendant(NUMBER)
+            .expect("a number literal");
+        let number = iapyx_syntax::ast::Number::from_syntax(node.clone());
+        let mut cx = Reports::default();
+        assert_eq!(based(&mut cx, &node, &number, "'d"), Value::Error);
+        assert_eq!(
+            cx.0,
+            ["not supported yet in a constant expression: this based decimal literal"]
+        );
+    }
 }
