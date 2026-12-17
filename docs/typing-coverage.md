@@ -71,7 +71,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §6.7 | An unpacked struct is an aggregate: its type, its members' types, a constant of it and a member of the constant | done | | `record`, `member` | `tests/typing_sv.rs::unpacked_structs_are_aggregates`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Dynamic arrays, associative arrays and queues as declared types | done | | `array_dimension` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Values of dynamic arrays, associative arrays and queues | not started | `new` with a size, and a constant of such a type | | |
-| 1800-2017 | §10.9 | Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member, and a keyed pattern gives a fixed-size unpacked array the value of each `index: value` entry to the element its index names in the declared range and the value of a `default` entry to every other element; each value is converted to its declared type; a count, an index, a repeated entry or an element left without a value is an error at the pattern or at the entry | partial | a pattern with `member keys`, `type keys` or a `default` for a struct, one that is `mixed`, a `replication`, a `nested` pattern, a pattern for a `dynamic array`, a `queue`, an `associative array`, a `value of another type`, and a pattern with `no type from its context` | `assign_pattern`, `pattern_value`, `keyed_pattern`, `pattern_key` | `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::assignment_pattern_elements_convert_to_their_declared_types`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_keyed_pattern`, `tests/typing_sv.rs::keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_require_constant_indices_inside_functions`, `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`, `tests/typing_sv.rs::assignment_patterns_type_the_initializers_of_variables`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | §10.9 | Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member; a keyed pattern gives a fixed-size unpacked array the value of each `index: value` entry to the element its index names in the declared range and the value of a `default` entry to every other element, or an unpacked struct the value of each `member: value` entry to the member it names and of a `default` entry to every other member, each in the member's declared type; each value is converted to its declared type; a count, an index, a member name, a repeated entry or an element left without a value is an error at the pattern or at the entry | partial | a pattern with `type keys`, one that is `mixed`, a `replication`, a `nested` pattern, a pattern for a `dynamic array`, a `queue`, an `associative array`, a `value of another type`, and a pattern with `no type from its context` | `assign_pattern`, `pattern_value`, `keyed_pattern`, `member_pattern`, `pattern_key` | `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::assignment_pattern_elements_convert_to_their_declared_types`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_keyed_pattern`, `tests/typing_sv.rs::keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_require_constant_indices_inside_functions`, `tests/typing_sv.rs::keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_keyed_pattern`, `tests/typing_sv.rs::keyed_assignment_pattern_reads_a_struct_default_only_if_needed`, `tests/typing_sv.rs::keyed_assignment_pattern_charges_for_the_strings_of_a_struct`, `tests/typing_sv.rs::keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::the_forms_of_an_assignment_pattern_are_reported_before_its_entries`, `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`, `tests/typing_sv.rs::assignment_patterns_type_the_initializers_of_variables`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §20.7 | `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` | done | | `array_query` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.5.1 | Selects of a packed array and of a packed struct's members | done | | `selection`, `path` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
 | 1800-2017 | §11.6.1 | Expression bit lengths (Table 11-21), including `'1`, a cast and a time literal (a realtime) | done | | `type_of` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`, `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_differential.rs::known_expressions_match_both_references` |
@@ -226,6 +226,24 @@ give a value in one error at the pattern that names them. IEEE 1800-2017
 where it is reported. Icarus Verilog 13.0 does not parse a keyed pattern, so
 the values are compared with Verilator alone.
 
+The same holds for a struct. With `typedef struct { int a; byte b;
+logic [7:0] c; } agg_t;`, Verilator 5.054 reports `Assignment pattern
+missed initializing elements: 'int' 'a'` at the pattern of `'{c: 1}` and then
+aborts, `Assignment pattern key 'z' not found as member` at the key of
+`'{z: 1, default: 0}`, `Assignment pattern contains duplicate entry: a` at
+the second key of `'{a: 1, a: 2, default: 0}`, `Multiple '{ default: }
+clauses` at the pattern of `'{default: 1, default: 2}`, and for a key that is
+not a name, `'{1 + 1: 2, a: 1, default: 0}`, `Assignment pattern key not
+supported/understood: ADD` at the key. It also reads a data type as the key
+of a member of that type: `'{int: 1, byte: 2, default: 3}` gives `a` 1, `b`
+2 and `c` 3, and `'{int: 1, byte: 2}` reports only the member `c` left
+without a value. Type keys are the `type keys` this crate does not read. A
+`default` no member takes is not checked: `'{a: 1, b: 2, c: 3,
+default: 1.5}` builds. This crate reports a key that names no member at the
+key, a member named twice at the second key, a second `default` at the
+entry, and members that no entry and no `default` give a value in one error
+at the pattern that names them, in the order of the declaration.
+
 ### An array assigned to an array of other bounds
 
 For `localparam logic [3:0] D[3:0] = '{4, 3, 2, 1};`, Verilator 5.054 gives
@@ -250,7 +268,7 @@ an unpacked array parameter
 Verilator 5.054 reports a true `$isunknown` and a false case comparison
 against `4'b1010` for the parameter.
 
-### A real assigned to a string in a positional pattern
+### A real assigned to a string in a pattern
 
 For `localparam string A[1] = '{2.5};`, iapyx diagnoses `2.5` at the
 pattern element. The implicit conversion to string takes an integral
@@ -259,6 +277,15 @@ expression (§6.16), and each positional item follows assignment conversion
 byte `03` after converting the real to an integer. Icarus Verilog 13.0
 declines unpacked array parameters and fails to compile the corresponding
 array variable initialized with the pattern.
+
+The same holds for a `default` of a struct: for `typedef struct { real r;
+string s; logic [3:0] v; } t_t;` and `localparam t_t T = '{default: 1.5};`,
+iapyx diagnoses `1.5`, the value for the member `s`. Verilator 5.054 emits
+C++ that does not compile, `could not convert ‘2’ from ‘long long unsigned
+int’ to ‘std::string’`: it converts the real to the integer 2 for the string
+member. With an integral `default`, `'{default: 1}`, it builds, and so does
+`'{s: "x", default: 1.5}`, whose `default` gives only the real and the
+vector a value.
 
 ### A block parameter with the name of its enclosing function
 
@@ -292,8 +319,8 @@ values are compared with Verilator alone as well.
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-17, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 723 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,338 comparisons with zero mismatches. The command is in
+  Across 737 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.054 made 1,352 comparisons with zero mismatches. The command is in
   [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table

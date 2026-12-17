@@ -101,6 +101,17 @@ element is diagnosed at the whole pattern. The other forms of pattern, and
 a pattern for a value of another type, are reported as unsupported at the
 element that has the form.
 
+A keyed pattern for an unpacked struct gives each `member: value` entry to
+the member its key names, whatever the order of the entries, and a
+`default` entry to every member no entry names. A key is the name of a
+member, read as such and never looked up in the scope; a key that names
+no member is an error at the key, a member named twice at the second key.
+Each value is read in its member's type, so a `default` is read again for
+each type its members declare, and not at all when every member has an
+entry of its own. Of what a pattern writes that is not read or is wrong,
+the form of the keys is checked first, then the form of each value, and
+only then the count of a positional pattern or the entries of a keyed one.
+
 An index of an array constant picks the element at the position the index
 has in the declared range. A member of a struct constant is the value
 stored for it. An index outside the range, or one with an `x` or a `z`,
@@ -108,7 +119,8 @@ gives the default value of the element type (§11.5.1, Table 6-7), the same
 value a local of that type starts with in a constant function. An
 aggregate is bounded as a vector is: its values together may hold at most
 2^20 bits. A keyed pattern counts the string bytes in each element before
-copying a default into the array.
+copying a default into the array, and in each member before copying a
+default into the struct.
 
 A declared type is bounded as a value is. The bits of a type's element
 times every packed dimension written around it, a named type repeated by a
@@ -145,9 +157,9 @@ A construct iapyx does not read is reported as *unsupported*, apart from
 the errors of the language, with the range of the construct; the
 [coverage table](typing-coverage.md) lists each with a test that proves
 it is reported where it is written. Today those are the assignment
-patterns that are neither positional nor indexed (a member name or a data
-type as a key, a `default` for a struct, a pattern that mixes values with
-keys and values without, a replication, a nested pattern), patterns and
+patterns that are neither positional nor keyed by an index or a member's
+name (a data type as a key, a pattern that mixes values with keys and
+values without, a replication, a nested pattern), patterns and
 constants of dynamic, associative and queue types, an assignment to an
 element of an array in a constant function, the methods of strings and
 enums, `foreach` in a constant function, `type ( ... )` as a data type,
