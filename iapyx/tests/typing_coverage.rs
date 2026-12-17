@@ -9,13 +9,14 @@
 
 mod common;
 
-use common::{code_tables, coverage_table, read, tables};
+use common::{
+    code_tables, coverage_table, crate_dir, defines_function, read, rust_files_under, tables,
+    ScanDepth,
+};
 use iapyx::typing::{Diagnostics, MapScope};
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, SyntaxKind};
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
 
 const DOC: &str = "docs/typing-coverage.md";
 const STATUSES: [&str; 3] = ["done", "partial", "not started"];
@@ -30,10 +31,6 @@ const COLUMNS: [&str; 7] = [
 ];
 const STANDARDS: [&str; 2] = ["1364-2005", "1800-2017"];
 
-fn crate_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
 fn code_spans(cell: &str) -> Vec<&str> {
     cell.split('`').skip(1).step_by(2).collect()
 }
@@ -45,45 +42,12 @@ fn names(cell: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The sources of the typing module.
-fn sources() -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut pending = vec![crate_dir().join("src/typing")];
-    while let Some(dir) = pending.pop() {
-        for entry in fs::read_dir(&dir).expect("the typing directory") {
-            let path = entry.expect("an entry").path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
-                found.push(path);
-            }
-        }
-    }
-    found
-}
-
 /// Whether a function of this name is defined in the typing module, with
 /// generic parameters or without.
 fn function_defined(name: &str) -> bool {
-    let needles = [format!("fn {name}("), format!("fn {name}<")];
-    sources().iter().any(|path| {
-        fs::read_to_string(path)
-            .map(|text| {
-                text.lines()
-                    .any(|line| needles.iter().any(|needle| line.contains(needle)))
-            })
-            .unwrap_or(false)
-    })
-}
-
-/// Whether a test of this name is defined in a file of the crate's tests.
-fn test_defined(file: &str, function: &str) -> bool {
-    fs::read_to_string(crate_dir().join("tests").join(file))
-        .map(|text| {
-            text.lines()
-                .any(|line| line.contains(&format!("fn {function}(")))
-        })
-        .unwrap_or(false)
+    rust_files_under(&crate_dir().join("src/typing"), ScanDepth::Recursive)
+        .iter()
+        .any(|path| defines_function(path, name))
 }
 
 /// A construct a row lists as not done, with the body of a module it is
@@ -295,7 +259,9 @@ fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it(
                 problems.push(format!("{section}: `{test}` is not `file::function`"));
                 continue;
             };
-            if !file.ends_with(".rs") || !test_defined(file, function) {
+            if !file.ends_with(".rs")
+                || !defines_function(&crate_dir().join("tests").join(file), function)
+            {
                 problems.push(format!("{section}: `{test}` names no test function"));
             }
         }

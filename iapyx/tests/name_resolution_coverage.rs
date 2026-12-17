@@ -8,9 +8,9 @@
 
 mod common;
 
-use common::{coverage_table, read, tables};
-use std::fs;
-use std::path::PathBuf;
+use common::{
+    coverage_table, crate_dir, defines_function, read, rust_files_under, tables, ScanDepth,
+};
 
 const DOC: &str = "docs/name-resolution-coverage.md";
 const STATUSES: [&str; 3] = ["done", "partial", "not started"];
@@ -24,31 +24,11 @@ const COLUMNS: [&str; 6] = [
 ];
 const TEST_FILE: &str = "tests/name_resolution.rs";
 
-fn crate_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
 /// Whether a function of this name is defined in the files of a directory.
 fn function_defined(directory: &str, function: &str) -> bool {
-    let Ok(entries) = fs::read_dir(crate_dir().join(directory)) else {
-        return false;
-    };
-    entries
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .path()
-                .extension()
-                .is_some_and(|extension| extension == "rs")
-        })
-        .any(|entry| {
-            fs::read_to_string(entry.path())
-                .map(|text| {
-                    text.lines()
-                        .any(|line| line.contains(&format!("fn {function}(")))
-                })
-                .unwrap_or(false)
-        })
+    rust_files_under(&crate_dir().join(directory), ScanDepth::Direct)
+        .iter()
+        .any(|path| defines_function(path, function))
 }
 
 /// The names a cell lists, split at its commas.
@@ -57,6 +37,12 @@ fn names(cell: &str) -> Vec<&str> {
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .collect()
+}
+
+#[test]
+fn a_nested_helper_cannot_satisfy_a_name_resolution_row() {
+    assert!(function_defined("tests/typing_common", "scope_of_sv"));
+    assert!(!function_defined("tests", "scope_of_sv"));
 }
 
 #[test]
