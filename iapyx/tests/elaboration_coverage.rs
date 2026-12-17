@@ -9,13 +9,11 @@
 
 mod common;
 
-use common::{code_tables, coverage_table, read};
+use common::{code_tables, coverage_table, crate_dir, defines_function, read};
 use iapyx::design::{Code, ProcessKind, Section, Severity, SourceUnit};
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::Language;
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 const DOC: &str = "docs/elaboration-coverage.md";
@@ -28,7 +26,6 @@ const COLUMNS: [&str; 5] = [
     "Tests",
 ];
 const HERE: &str = "tests/elaboration_coverage.rs";
-const HERE_FILE: &str = "elaboration_coverage.rs";
 
 /// What a probe of a section shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -414,20 +411,6 @@ fn probes() -> BTreeMap<&'static str, Probe> {
     ])
 }
 
-fn crate_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-/// Whether a file of the crate's tests defines a function of a name.
-fn test_defined(file: &str, name: &str) -> bool {
-    fs::read_to_string(crate_dir().join(file))
-        .map(|text| {
-            text.lines()
-                .any(|line| line.contains(&format!("fn {name}(")))
-        })
-        .unwrap_or(false)
-}
-
 fn elaborate_probe(probe: &Probe) -> Elaborated {
     let unit = SourceUnit::file("probe.v", Arc::from(probe.text));
     elaborate(
@@ -606,26 +589,38 @@ fn every_row_is_a_section_with_its_label_its_clauses_and_a_status() {
     }
 }
 
+fn check_tests_cell(section: &str, cell: &str) {
+    let mut here = false;
+    for test in cell.replace('`', "").split(',').map(str::trim) {
+        let (file, name) = test
+            .split_once("::")
+            .filter(|(file, _)| file.starts_with("tests/"))
+            .unwrap_or_else(|| panic!("{test:?} does not name a test of this crate"));
+        let generated = file == HERE && probes().contains_key(name);
+        assert!(
+            generated || defines_function(&crate_dir().join(file), name),
+            "{section} does not define `{name}`"
+        );
+        here |= file == HERE;
+    }
+    assert!(here, "{section} names no test of {HERE}");
+}
+
 #[test]
 fn every_row_names_tests_that_exist() {
     let table = coverage_table(&read(DOC), &COLUMNS, code_tables);
     for row in &table.rows {
-        let mut here = false;
-        for test in row[4].replace('`', "").split(',').map(str::trim) {
-            let (file, name) = test
-                .strip_prefix("tests/")
-                .and_then(|test| test.split_once("::"))
-                .unwrap_or_else(|| panic!("{test:?} does not name a test of this crate"));
-            let generated = file == HERE_FILE && probes().contains_key(name);
-            assert!(
-                generated || test_defined(&format!("tests/{file}"), name),
-                "{} does not define `{name}`",
-                row[0]
-            );
-            here |= file == HERE_FILE;
-        }
-        assert!(here, "{} names no test of {HERE}", row[0]);
+        check_tests_cell(&row[0], &row[4]);
     }
+}
+
+#[test]
+fn a_repeated_separator_keeps_the_test_path_relative_to_the_crate() {
+    check_tests_cell(
+        "literals",
+        "tests/elaboration_coverage.rs::literals, \
+         tests//elaboration.rs::integer_literals_take_the_size_the_base_and_the_digits_give",
+    );
 }
 
 #[test]
