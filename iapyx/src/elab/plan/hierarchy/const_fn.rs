@@ -814,7 +814,7 @@ fn run(
             .map(|scale| {
                 let measure = |scale: crate::design::Scale| Measure {
                     magnitude: u32::from(scale.magnitude),
-                    unit: TimeUnit::from_name(scale.unit.name()).expect("a design time unit"),
+                    unit: TimeUnit::from_design(scale.unit),
                 };
                 TimeScale {
                     unit: measure(scale.unit),
