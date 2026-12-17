@@ -14,8 +14,6 @@ tools/bench/README.md.
 
 import argparse
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 import platform
@@ -66,6 +64,12 @@ EXIT_INCOMPLETE = 1
 EXIT_USAGE = 2
 EXIT_MANIFEST = 3
 
+sys.path.insert(0, str(HERE.parent))
+
+from module_loader import load_module  # noqa: E402
+
+sys.path.pop(0)
+
 
 class BenchError(Exception):
     def __init__(self, code, message):
@@ -88,11 +92,7 @@ def read(path):
 def corpus_module():
     """tools/corpus/corpus, loaded as a module: its manifest reader, its
     fetch and the recipe it compiles and runs a design with."""
-    loader = importlib.machinery.SourceFileLoader("corpus", str(ROOT / "tools" / "corpus" / "corpus"))
-    spec = importlib.util.spec_from_loader("corpus", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return load_module("corpus", ROOT / "tools" / "corpus" / "corpus")
 
 
 CORPUS = corpus_module()
