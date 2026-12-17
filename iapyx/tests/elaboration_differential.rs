@@ -1304,10 +1304,7 @@ fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
     );
     // The references also print `n` at elaboration, which shows the control
     // bit each of them selects; iapyx stops at the control bit before.
-    let reference_program = program.replace(
-        "endmodule",
-        "  $info(\"N=%0d\", n);\nendmodule",
-    );
+    let reference_program = program.replace("endmodule", "  $info(\"N=%0d\", n);\nendmodule");
     let source = work.join("case0.sv");
     fs::write(&source, reference_program).expect("the source");
     let Err(error) = ours(program, Language::SystemVerilog, false) else {
