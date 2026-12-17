@@ -102,7 +102,7 @@ fn probes() -> BTreeMap<&'static str, Probe> {
             SV(concat!(
                 "module top;\n",
                 "  localparam [7:0] V = 8'hA5;\n",
-                "  localparam N = $countones(V);\n",
+                "  localparam N = $countones(V), C = $countbits(V, '1, 'x);\n",
                 "endmodule\n",
             )),
         ),
