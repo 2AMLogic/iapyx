@@ -6,8 +6,11 @@ pub(super) mod probe;
 pub mod value;
 
 mod hierarchy;
+mod timing;
 
-use std::collections::BTreeMap;
+pub(super) use hierarchy::const_fn::call_resolved;
+
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
@@ -20,7 +23,7 @@ pub(super) use value::Value;
 #[cfg(test)]
 mod tests;
 
-use crate::design::{Code, Diagnostic, Loc, Section};
+use crate::design::{Code, Diagnostic, Loc, Section, TimeScale};
 
 /// Which kind of definition a scope is an instance of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +50,8 @@ pub struct Definition {
     port_names: Vec<String>,
     /// The items of the body, in order.
     pub items: Vec<Item>,
+    pub(super) time_scale: Option<TimeScale>,
+    pub(super) time_diagnostics: Vec<Diagnostic>,
 }
 
 /// The generate construct a block was taken from.
@@ -130,6 +135,13 @@ impl Scope {
         &self.segment.identifier
     }
 
+    fn lexical_parent(&self) -> Option<ScopeId> {
+        match self.kind {
+            ScopeKind::Generate { .. } => self.parent,
+            _ => None,
+        }
+    }
+
     fn loop_index(&self, name: &str) -> Option<i128> {
         match &self.kind {
             ScopeKind::Generate {
@@ -199,7 +211,7 @@ pub struct Plan {
     /// The function declarations a constant expression ran as constant
     /// functions (IEEE 1364-2005 §10.3.5). A function no constant expression
     /// called is not read for its body, and elaboration reports it.
-    pub constant_functions: Vec<iapyx_syntax::SyntaxNode>,
+    pub(super) constant_functions: HashSet<Loc>,
 }
 
 /// Parses nothing and elaborates everything: the definitions of `files`, and
@@ -226,8 +238,16 @@ impl Plan {
             scopes: Vec::new(),
             roots: Vec::new(),
             diagnostics: Vec::new(),
-            constant_functions: Vec::new(),
+            constant_functions: HashSet::new(),
         };
+        let timing: Vec<_> = design
+            .files
+            .iter()
+            .enumerate()
+            .map(|(file, source)| {
+                timing::UnitTiming::collect(&source.parse.syntax(), file, &mut design.diagnostics)
+            })
+            .collect();
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         let mut unsupported: Vec<(usize, TextRange, String)> = Vec::new();
         let entries: Vec<(usize, String, DefinitionKind, iapyx_syntax::SyntaxNode)> = design
@@ -296,8 +316,15 @@ impl Plan {
                 has_parameter_ports: false,
                 port_names: Vec::new(),
                 items: Vec::new(),
+                time_scale: None,
+                time_diagnostics: Vec::new(),
             };
             if kind != DefinitionKind::Primitive {
+                definition.time_scale = timing[file].module(
+                    &ast::ModuleDecl::from_syntax(node.clone()),
+                    file,
+                    &mut definition.time_diagnostics,
+                );
                 let items: Vec<Item> = match kind {
                     DefinitionKind::Interface => ast::InterfaceDecl::from_syntax(node.clone())
                         .items()

@@ -4,7 +4,7 @@
 //! A constant function called where a parameter, a range bound or a
 //! generate condition is evaluated runs in `const_fn`.
 
-mod const_fn;
+pub(super) mod const_fn;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -200,7 +200,7 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         applied: HashSet::new(),
         applying: false,
         depth: 0,
-        ran: Vec::new(),
+        ran: HashSet::new(),
     };
     builder.pass(design, roots);
     if !builder.defparams.is_empty() {
@@ -330,8 +330,8 @@ impl Constants for Context<'_> {
             let named = super::simple_name(name);
             let message = if self
                 .builder
-                .function(self.design, self.scope, &named)
-                .is_some()
+                .declaration(self.design, self.scope, &named)
+                .is_some_and(|(_, decl)| matches!(decl, const_fn::Declaration::Function { .. }))
             {
                 format!("`{name}` names a function: call it with parentheses")
             } else {
@@ -395,7 +395,7 @@ struct Builder {
     depth: usize,
     /// The functions a constant expression ran, so that elaboration reads
     /// a function declaration it called and reports one it did not.
-    ran: Vec<SyntaxNode>,
+    ran: HashSet<crate::design::Loc>,
 }
 
 impl Builder {
@@ -410,82 +410,35 @@ impl Builder {
         name: &str,
         at: Option<&SyntaxNode>,
     ) -> Option<Found> {
-        let mut current = Some(scope);
-        while let Some(id) = current {
+        let (id, declared) = self.declaration(design, scope, name)?;
+        match declared {
+            const_fn::Declaration::Index(value) => Some(Found::Index(value)),
+            const_fn::Declaration::Parameter(index) => {
+                self.resolve(design, id, index, at);
+                let param = &self.scopes[id].params[index];
+                param
+                    .resolved
+                    .clone()
+                    .map(|value| Found::Parameter(value, param.ty.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    fn declaration(
+        &self,
+        design: &super::Plan,
+        scope: ScopeId,
+        name: &str,
+    ) -> Option<(ScopeId, const_fn::Declaration)> {
+        const_fn::find_declaration(design, scope, name, |id| {
             let state = &self.scopes[id];
             let index = state
                 .params
                 .iter()
                 .position(|param| param.declared.name == name);
-            let is_generate = matches!(state.scope.kind, ScopeKind::Generate { .. });
-            let parent = state.scope.parent;
-            if let Some(value) = state.scope.loop_index(name) {
-                return Some(Found::Index(value));
-            }
-            if let Some(index) = index {
-                self.resolve(design, id, index, at);
-                let param = &self.scopes[id].params[index];
-                return param
-                    .resolved
-                    .clone()
-                    .map(|value| Found::Parameter(value, param.ty.clone()));
-            }
-            if is_generate {
-                current = parent;
-            } else {
-                break;
-            }
-        }
-        None
-    }
-
-    /// The function `name` declares in the scope or in the generate blocks
-    /// around it, with the scope it is declared in (IEEE 1364-2005 §10.3.5:
-    /// a constant function is local to the module that calls it).
-    fn function(
-        &self,
-        design: &super::Plan,
-        scope: ScopeId,
-        name: &str,
-    ) -> Option<(ast::FunctionDecl, ScopeId)> {
-        let is_named = |function: &ast::FunctionDecl| {
-            function
-                .name()
-                .is_some_and(|declared| super::simple_name(declared) == name)
-        };
-        let mut current = Some(scope);
-        while let Some(id) = current {
-            let state = &self.scopes[id];
-            match &state.scope.kind {
-                ScopeKind::Generate { .. } => {
-                    let found = state.scope.items.iter().find_map(|item| match item {
-                        GenerateKind::Item(Item::Function(function)) if is_named(function) => {
-                            Some(function)
-                        }
-                        _ => None,
-                    });
-                    if let Some(function) = found {
-                        return Some((function.clone(), id));
-                    }
-                    current = state.scope.parent;
-                }
-                kind => {
-                    let definition = match kind {
-                        ScopeKind::Top => design.definition(&state.scope.name)?,
-                        ScopeKind::Instance { definition } => *definition,
-                        _ => return None,
-                    };
-                    let function = design.definitions[definition].items.iter().find_map(
-                        |item| match item {
-                            Item::Function(function) if is_named(function) => Some(function),
-                            _ => None,
-                        },
-                    )?;
-                    return Some((function.clone(), id));
-                }
-            }
-        }
-        None
+            (&state.scope, index)
+        })
     }
 
     fn pass(&mut self, design: &super::Plan, roots: &[usize]) {
@@ -1327,6 +1280,7 @@ impl Builder {
             // The step reads the enclosing declarations and the genvar, not the
             // body's own (IEEE 1800 §27.4): set the body's parameters aside.
             let body_params = std::mem::take(&mut self.scopes[id].params);
+            let body_items = std::mem::take(&mut self.scopes[id].scope.items);
             let next = self.loop_step(
                 design,
                 id,
@@ -1337,6 +1291,7 @@ impl Builder {
                 file,
             );
             self.scopes[id].params = body_params;
+            self.scopes[id].scope.items = body_items;
             current = next.ok_or_else(|| step.syntax().text_range())?;
         }
         self.report(

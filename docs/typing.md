@@ -115,18 +115,18 @@ answers, for a path of names, what the path names in the scope it stands
 for: a type, a value and its type (a parameter's value is a constant, a
 variable's is not), or a function. `MapScope` answers from a table of
 single names, which the tests use and which a flat scope is: a module's
-own parameters in order, a constant function's locals above the scope it
-was called in, a package's items. Elaboration's hierarchy pass answers it
-for a scope of the instance tree, with the parameters the instance gives
-its module and the functions it declares, so that a constant function
-called there runs with them. The rest of the scope tree of a design, its
+own parameters in order or a package's items. Elaboration answers it for a
+scope of the instance tree during hierarchy construction and declaration
+lowering. It resolves names from the nearest scope and provides each
+instance's parameter values and module time scale. The rest of the scope tree of a design, its
 packages and its named blocks, is name resolution's work and will
 implement the same trait.
 
 A constant function is run on a `Resolver` of its own: the arguments and
-the locals, above the scope of the call. It may read nothing in another
-scope (IEEE 1364-2005 §10.3.5), assign only its own variables and its
-name, and it costs a step of a budget per statement and per pass of a
+the locals, above the scope where the function was declared. The
+arguments are evaluated where the call is written. The body cannot read
+hierarchical names (IEEE 1364-2005 §10.3.5), assigns only its own variables and its
+name, and costs a step of a budget per statement and per pass of a
 loop, so one that never ends is reported. The values it reads are
 evaluated with the same walk as any expression, including nested calls.
 

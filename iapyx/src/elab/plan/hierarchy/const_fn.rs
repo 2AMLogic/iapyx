@@ -10,48 +10,189 @@
 //! reported as one.
 
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::collections::HashSet;
 
 use iapyx_syntax::ast::{self, AstNode};
-use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxKind, SyntaxNode};
 use iapyx_value::Sign;
 
-use super::super::eval::Constants;
-use super::{super::loc, Builder, Context, Found, GenerateKind, Item, ScopeId, ScopeKind};
-use crate::design::{Code, Diagnostic, Element, Section, Type};
+use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
+use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
 use crate::elab::plan::param::ResolvedType;
-use crate::elab::plan::value::Value;
+use crate::elab::plan::{loc, simple_name, Plan, Value};
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
 };
 use crate::typing::scope::{Binding, Resolver};
+use crate::typing::time::{Measure, TimeScale, TimeUnit};
 use crate::typing::{Diagnostics, Evaluator, Value as Typed};
 
-/// A scope of the hierarchy as typing reads it: the parameters and the loop
-/// indices of the scope and of the generate blocks around it up to its
-/// module instance, and the functions declared on the way.
-struct ScopeView<'a> {
-    builder: Rc<RefCell<&'a mut Builder>>,
-    design: &'a super::super::Plan,
-    scope: ScopeId,
-    /// The scope the functions this one calls were declared in: another
-    /// one when the call is written inside a generate block.
-    declared_in: Option<Rc<ScopeView<'a>>>,
+const GENERATED_FUNCTION: &str =
+    "a constant function may not be declared inside a generate block (IEEE 1800 §13.4.3)";
+
+pub(super) enum Declaration {
+    Index(i128),
+    Parameter(usize),
+    Function {
+        function: ast::FunctionDecl,
+        in_generate: bool,
+    },
+    Other(Option<SyntaxNode>),
 }
 
-impl Resolver for ScopeView<'_> {
+fn definition(plan: &Plan, scope: &Scope) -> Option<usize> {
+    match scope.kind {
+        ScopeKind::Top => plan.definition(&scope.name),
+        ScopeKind::Instance { definition } => Some(definition),
+        _ => None,
+    }
+}
+
+fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declaration> {
+    let named = |declared: &str| simple_name(declared) == name;
+    let node = item.syntax();
+    if let Item::Function(function) = item {
+        return function
+            .name()
+            .filter(|name| named(name))
+            .map(|_| Declaration::Function {
+                function: function.clone(),
+                in_generate,
+            });
+    }
+    let is_named = node
+        .child_node(SyntaxKind::NAME)
+        .and_then(|node| node.first_token_text().map(simple_name))
+        .is_some_and(|declared| declared == name)
+        || node
+            .child_nodes(SyntaxKind::DECL_ITEM)
+            .filter_map(ast::DeclItem::cast)
+            .any(|decl| decl.name().is_some_and(named))
+        || matches!(item, Item::Instantiation(inst) if inst.instances().any(|i| i.name().is_some_and(named)));
+    is_named.then(|| match item {
+        Item::Net(_) | Item::Var(_) | Item::Port(_) => Declaration::Other(Some(node.clone())),
+        _ => Declaration::Other(None),
+    })
+}
+
+fn generate_item_declaration(
+    item: &GenerateKind,
+    name: &str,
+    in_generate: bool,
+) -> Option<Declaration> {
+    match item {
+        GenerateKind::Item(item) => item_declaration(item, name, in_generate),
+        _ => None,
+    }
+}
+
+/// Finds the nearest declaration before deciding how a name can be used.
+/// An instance is a lexical boundary even when it is inside a generate block.
+pub(super) fn find_declaration<'a>(
+    plan: &Plan,
+    mut id: ScopeId,
+    name: &str,
+    scope_and_parameter: impl Fn(ScopeId) -> (&'a Scope, Option<usize>),
+) -> Option<(ScopeId, Declaration)> {
+    loop {
+        let (scope, parameter) = scope_and_parameter(id);
+        if let Some(index) = scope.loop_index(name) {
+            return Some((id, Declaration::Index(index)));
+        }
+        if let Some(parameter) = parameter {
+            return Some((id, Declaration::Parameter(parameter)));
+        }
+        if let Some(definition) = definition(plan, scope) {
+            let definition = &plan.definitions[definition];
+            let declared = super::super::body_items(&definition.items)
+                .find_map(|item| generate_item_declaration(&item, name, false));
+            return declared
+                .or_else(|| {
+                    definition
+                        .port_names
+                        .iter()
+                        .any(|port| simple_name(port) == name)
+                        .then_some(Declaration::Other(None))
+                })
+                .map(|declared| (id, declared));
+        }
+        if let Some(declared) = scope
+            .items
+            .iter()
+            .find_map(|item| generate_item_declaration(item, name, true))
+        {
+            return Some((id, declared));
+        }
+        id = scope.lexical_parent()?;
+    }
+}
+
+/// Parameter values are resolved lazily during hierarchy construction and
+/// are already available when lowering declaration bounds.
+#[derive(Clone, Copy)]
+struct Scopes<'a, 'b> {
+    plan: &'a Plan,
+    building: Option<&'a RefCell<&'b mut Builder>>,
+}
+
+impl Scopes<'_, '_> {
+    fn with_scope<T>(&self, id: ScopeId, read: impl FnOnce(&Scope) -> T) -> T {
+        if let Some(builder) = self.building {
+            read(&builder.borrow().scopes[id].scope)
+        } else {
+            read(&self.plan.scopes[id])
+        }
+    }
+
+    fn declaration(&self, id: ScopeId, name: &str) -> Option<(ScopeId, Declaration)> {
+        if let Some(builder) = self.building {
+            builder.borrow().declaration(self.plan, id, name)
+        } else {
+            find_declaration(self.plan, id, name, |id| {
+                let scope = &self.plan.scopes[id];
+                let index = scope.params.iter().position(|param| param.name == name);
+                (scope, index)
+            })
+        }
+    }
+
+    fn parameter(&self, id: ScopeId, index: usize) -> Option<Binding> {
+        if let Some(builder) = self.building {
+            let mut builder = builder.borrow_mut();
+            builder.resolve(self.plan, id, index, None);
+            let param = &builder.scopes[id].params[index];
+            binding(param.resolved.as_ref()?, &param.ty)
+        } else {
+            let param = &self.plan.scopes[id].params[index];
+            binding(&param.value, &param.ty)
+        }
+    }
+}
+
+#[derive(Default)]
+struct Evaluation {
+    ran: RefCell<HashSet<Loc>>,
+    typing_declarations: RefCell<Vec<SyntaxNode>>,
+}
+
+/// Reads a scope of the hierarchy through the typing layer's resolver.
+struct ScopeView<'a, 'b> {
+    scopes: Scopes<'a, 'b>,
+    id: ScopeId,
+    file: usize,
+    time_scale: TimeScale,
+    evaluation: &'a Evaluation,
+    declared_in: Option<&'a ScopeView<'a, 'b>>,
+}
+
+impl Resolver for ScopeView<'_, '_> {
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         let [name] = path else {
             return None;
         };
-        let name = super::super::simple_name(name);
-        let found = self
-            .builder
-            .borrow_mut()
-            .find_constant(self.design, self.scope, &name, None);
-        match found {
-            Some(Found::Index(value)) => {
+        let (id, declared) = self.scopes.declaration(self.id, &simple_name(name))?;
+        match declared {
+            Declaration::Index(value) => {
                 let Value::Int(bits, sign) = Value::integer(value) else {
                     return None;
                 };
@@ -60,8 +201,24 @@ impl Resolver for ScopeView<'_> {
                     Typed::Int(bits, sign),
                 ))
             }
-            Some(Found::Parameter(value, ty)) => binding(&value, &ty),
-            None => self.variable(&name),
+            Declaration::Parameter(index) => self.scopes.parameter(id, index),
+            Declaration::Function { function, .. } => Some(Binding::Function(function)),
+            Declaration::Other(node) => {
+                let ty = node.and_then(|node| {
+                    if self.evaluation.typing_declarations.borrow().contains(&node) {
+                        return None;
+                    }
+                    self.evaluation
+                        .typing_declarations
+                        .borrow_mut()
+                        .push(node.clone());
+                    let mut diagnostics = Diagnostics::new();
+                    let ty = Evaluator::new(self, &mut diagnostics).type_in(&node);
+                    self.evaluation.typing_declarations.borrow_mut().pop();
+                    ty.filter(|ty| *ty != DataType::Error)
+                });
+                Some(Binding::variable(ty.unwrap_or(DataType::Error)))
+            }
         }
     }
 
@@ -69,86 +226,40 @@ impl Resolver for ScopeView<'_> {
         let [name] = path else {
             return None;
         };
-        self.builder
-            .borrow()
-            .function(self.design, self.scope, &super::super::simple_name(name))
-            .map(|(function, _)| function)
+        match self.scopes.declaration(self.id, &simple_name(name))? {
+            (_, Declaration::Function { function, .. }) => Some(function),
+            _ => None,
+        }
     }
 
     fn declaring_scope(&self) -> Option<&dyn Resolver> {
-        self.declared_in
-            .as_deref()
-            .map(|scope| scope as &dyn Resolver)
+        self.declared_in.map(|scope| scope as &dyn Resolver)
     }
-}
 
-impl ScopeView<'_> {
-    /// A net or a variable the scope, or the generate blocks around it up
-    /// to its module instance, declares. It holds no constant, so the
-    /// typing layer reports a read of it in the body of the function.
-    fn variable(&self, name: &str) -> Option<Binding> {
-        let declares = |node: &SyntaxNode| {
-            node.child_nodes(SyntaxKind::DECL_ITEM)
-                .filter_map(ast::DeclItem::cast)
-                .any(|declared| {
-                    declared
-                        .name()
-                        .is_some_and(|declared| super::super::simple_name(declared) == name)
-                })
-        };
-        let mut current = Some(self.scope);
-        let mut found = None;
-        while let Some(id) = current {
-            let state = &self.builder.borrow().scopes[id];
-            let (items, walk_up): (Vec<SyntaxNode>, bool) = match &state.scope.kind {
-                ScopeKind::Generate { .. } => (
-                    state
-                        .scope
-                        .items
-                        .iter()
-                        .filter_map(|item| match item {
-                            GenerateKind::Item(Item::Var(decl)) => Some(decl.syntax().clone()),
-                            GenerateKind::Item(Item::Net(decl)) => Some(decl.syntax().clone()),
-                            GenerateKind::Item(Item::Port(decl)) => Some(decl.syntax().clone()),
-                            _ => None,
-                        })
-                        .collect(),
-                    true,
-                ),
-                kind => {
-                    let definition = match kind {
-                        ScopeKind::Top => self.design.definition(&state.scope.name)?,
-                        ScopeKind::Instance { definition } => *definition,
-                        _ => return None,
-                    };
-                    (
-                        self.design.definitions[definition]
-                            .items
-                            .iter()
-                            .filter_map(|item| match item {
-                                Item::Var(_) | Item::Net(_) | Item::Port(_) => {
-                                    Some(item.syntax().clone())
-                                }
-                                _ => None,
-                            })
-                            .collect(),
-                        false,
-                    )
-                }
-            };
-            found = items.into_iter().find(|node| declares(node));
-            if found.is_some() || !walk_up {
-                break;
-            }
-            current = state.scope.parent;
+    fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {
+        if function.name().is_some_and(|name| {
+            matches!(
+                self.scopes.declaration(self.id, &simple_name(name)),
+                Some((
+                    _,
+                    Declaration::Function {
+                        in_generate: true,
+                        ..
+                    }
+                ))
+            )
+        }) {
+            return Err(GENERATED_FUNCTION);
         }
-        let node = found?;
-        let mut diagnostics = Diagnostics::new();
-        let ty = Evaluator::new(self, &mut diagnostics)
-            .type_in(&node)
-            .filter(|ty| *ty != DataType::Error)
-            .unwrap_or(DataType::logic());
-        Some(Binding::variable(ty))
+        self.evaluation
+            .ran
+            .borrow_mut()
+            .insert(loc(self.file, function.syntax().text_range()));
+        Ok(())
+    }
+
+    fn time_scale(&self) -> TimeScale {
+        self.time_scale
     }
 }
 
@@ -320,115 +431,172 @@ fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
     }
 }
 
-/// Runs the call of the constant function `name` written in the scope of
-/// `cx`, and gives its value. What the call, the function or its body get
-/// wrong is reported where it stands; a construct of the body elaboration
-/// does not read under `typing`.
+/// The value of a call, with any diagnostics and the declarations it ran.
+pub(in crate::elab) struct CallResult {
+    pub value: Value,
+    pub diagnostics: Vec<Diagnostic>,
+    pub ran: HashSet<Loc>,
+}
+
 pub(super) fn call(cx: &mut Context<'_>, node: &SyntaxNode, call: &ast::Call, name: &str) -> Value {
-    let scope = cx.scope;
-    let name = super::super::simple_name(name);
-    let Some((function, declared_in)) = cx.builder.function(cx.design, scope, &name) else {
-        let message = if cx.find(&name, None).is_some() {
-            format!("`{name}` is a parameter or a loop index variable, not a function")
-        } else {
-            format!("`{name}` does not name a function declared in this scope")
-        };
-        cx.report(node, message);
-        return Value::Error;
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes {
+        plan: cx.design,
+        building: Some(&builder),
     };
-    let design = cx.design;
-    let function_node = function.syntax().clone();
-    // The arguments are the only text of the call that may stand in
-    // another file than the function: an override, written where the
-    // module is instantiated.
-    let arguments: Vec<TextRange> = call
-        .args()
-        .map(|args| {
-            args.args()
-                .filter(|arg| !arg.is_empty())
-                .map(|arg| arg.syntax().text_range())
-                .collect()
-        })
-        .unwrap_or_default();
-    let builder: &mut Builder = cx.builder;
-    let cell = Rc::new(RefCell::new(builder));
+    let result = run(scopes, cx.scope, node, call, name);
+    let builder = builder.into_inner();
+    builder.diagnostics.extend(result.diagnostics);
+    builder.ran.extend(result.ran);
+    result.value
+}
+
+pub(in crate::elab) fn call_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    call: &ast::Call,
+    name: &str,
+) -> CallResult {
+    run(
+        Scopes {
+            plan,
+            building: None,
+        },
+        scope,
+        node,
+        call,
+        name,
+    )
+}
+
+fn run(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+    call: &ast::Call,
+    name: &str,
+) -> CallResult {
+    let name = simple_name(name);
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let location = loc(file, node.text_range());
+    let error = |message| CallResult {
+        value: Value::Error,
+        diagnostics: vec![Diagnostic::error(Code::Parameter, location, message)],
+        ran: HashSet::new(),
+    };
+    let (declared_in, function) = match scopes.declaration(id, &name) {
+        Some((
+            id,
+            Declaration::Function {
+                function,
+                in_generate: false,
+            },
+        )) => (id, function),
+        Some((
+            _,
+            Declaration::Function {
+                in_generate: true, ..
+            },
+        )) => {
+            return error("a constant function may not be declared inside a generate block (IEEE 1800 §13.4.3)".to_owned());
+        }
+        Some(_) => {
+            return error(format!(
+                "`{name}` names a declaration that is not a function"
+            ))
+        }
+        None => {
+            return error(format!(
+                "`{name}` does not name a function declared in this scope"
+            ))
+        }
+    };
+    let time_scale = scopes.with_scope(declared_in, |scope| {
+        definition(scopes.plan, scope)
+            .and_then(|definition| scopes.plan.definitions[definition].time_scale)
+            .map(|scale| {
+                let measure = |scale: crate::design::Scale| Measure {
+                    magnitude: u32::from(scale.magnitude),
+                    unit: TimeUnit::from_name(scale.unit.name()).expect("a design time unit"),
+                };
+                TimeScale {
+                    unit: measure(scale.unit),
+                    precision: measure(scale.precision),
+                }
+            })
+            .unwrap_or(TimeScale::DEFAULT)
+    });
+    let evaluation = Evaluation::default();
+    let declared = ScopeView {
+        scopes,
+        id: declared_in,
+        file,
+        time_scale,
+        evaluation: &evaluation,
+        declared_in: None,
+    };
+    let site = ScopeView {
+        id,
+        declared_in: Some(&declared),
+        ..declared
+    };
     let mut diagnostics = Diagnostics::new();
-    let evaluated = {
-        let mut site = ScopeView {
-            builder: Rc::clone(&cell),
-            design,
-            scope,
-            declared_in: None,
-        };
-        if declared_in != scope {
-            site.declared_in = Some(Rc::new(ScopeView {
-                builder: Rc::clone(&cell),
-                design,
-                scope: declared_in,
-                declared_in: None,
-            }));
-        }
-        Evaluator::new(&site, &mut diagnostics).call_function(call, &function, true)
-    };
-    let builder = Rc::try_unwrap(cell)
-        .ok()
-        .expect("the scope views are gone")
-        .into_inner();
-    let site_file = builder.scopes[scope].scope.file;
-    let function_file = builder.scopes[declared_in].scope.file;
-    let file_of = |range: TextRange| {
-        let at_site = function_file != site_file
-            && arguments
-                .iter()
-                .any(|argument| range.start >= argument.start && range.end <= argument.end);
-        if at_site {
-            site_file
-        } else {
-            function_file
-        }
-    };
-    builder.ran.push(function_node);
-    for diagnostic in diagnostics.errors() {
-        builder.diagnostics.push(Diagnostic::error(
-            Code::Parameter,
-            loc(file_of(diagnostic.range), diagnostic.range),
-            diagnostic.message.clone(),
-        ));
-    }
-    for diagnostic in diagnostics.unsupported_constructs() {
-        let what = diagnostic
-            .message
-            .strip_suffix(" is not supported yet")
-            .unwrap_or(&diagnostic.message);
-        builder.diagnostics.push(
+    let evaluated = Evaluator::new(&site, &mut diagnostics).call_function(call, &function, true);
+    let mut reported: Vec<_> = diagnostics
+        .errors()
+        .iter()
+        .map(|diagnostic| {
             Diagnostic::error(
-                Code::Unsupported,
-                loc(file_of(diagnostic.range), diagnostic.range),
-                format!("not supported yet in a constant expression: {what}"),
+                Code::Parameter,
+                loc(file, diagnostic.range),
+                diagnostic.message.clone(),
             )
-            .in_section(Section::Typing),
-        );
-    }
-    let Some(value) = evaluated.value else {
-        if !diagnostics.has_errors() {
-            builder.report(
-                node,
-                site_file,
-                format!("the call of `{name}` gave no value"),
-            );
-        }
-        return Value::Error;
-    };
-    match value_of(&evaluated.ty, value) {
-        Ok(value) => value,
-        Err(what) => {
-            builder.unsupported(
-                node,
-                site_file,
-                Section::Typing,
-                &format!("not supported yet in a constant expression: {what}"),
+        })
+        .collect();
+    reported.extend(
+        diagnostics
+            .unsupported_constructs()
+            .iter()
+            .map(|diagnostic| {
+                let what = diagnostic
+                    .message
+                    .strip_suffix(" is not supported yet")
+                    .unwrap_or(&diagnostic.message);
+                Diagnostic::error(
+                    Code::Unsupported,
+                    loc(file, diagnostic.range),
+                    format!("not supported yet in a constant expression: {what}"),
+                )
+                .in_section(Section::Typing)
+            }),
+    );
+    let value = match evaluated.value {
+        Some(value) => value_of(&evaluated.ty, value).unwrap_or_else(|what| {
+            reported.push(
+                Diagnostic::error(
+                    Code::Unsupported,
+                    location,
+                    format!("not supported yet in a constant expression: {what}"),
+                )
+                .in_section(Section::Typing),
             );
             Value::Error
+        }),
+        None => {
+            if !diagnostics.has_errors() {
+                reported.push(Diagnostic::error(
+                    Code::Parameter,
+                    location,
+                    format!("the call of `{name}` gave no value"),
+                ));
+            }
+            Value::Error
         }
+    };
+    CallResult {
+        value,
+        diagnostics: reported,
+        ran: evaluation.ran.into_inner(),
     }
 }

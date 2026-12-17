@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iapyx::design::{
-    BinaryOp, CaseKind, Code, Const, Construct, DefKind, Direction, Edge, Element, ExprId,
+    BinaryOp, CaseKind, Code, Const, Construct, DefKind, Dim, Direction, Edge, Element, ExprId,
     ExprKind, ExprKind::*, Found, GateKind, NetType, ObjKind, ProcessKind, Section, Select,
     Severity, SourceUnit, StmtId, StmtKind, Strength, TimeUnit, UnaryOp,
 };
@@ -1963,7 +1963,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "  covergroup cg; endgroup\n",
         "  import \"DPI-C\" function void f();\n",
         "  constraint other::c { x > 0; }\n",
-        "  wire [3:0] r [0:fnc(gi)];\n",
+        "  wire [3:0] r [0:$sqrt(4)];\n",
         "  specify specparam t = 1; endspecify\n",
         "  parameter struct packed { logic a; } S = 1;\n",
         "  function fnc; input a; fnc = a; endfunction\n",
@@ -2138,7 +2138,7 @@ fn a_constant_function_runs_with_the_parameters_of_each_instance() {
 
 /// A constant function is called wherever a constant is needed: by a
 /// `defparam`, inside a generate block, on an array and a real argument, and
-/// recursively; a function declared in a generate block is seen there.
+/// recursively.
 #[test]
 fn a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array() {
     let found = systemverilog(concat!(
@@ -2165,10 +2165,7 @@ fn a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array() {
         "  endfunction\n",
         "  if (P) begin : blk\n",
         "    localparam K = 3;\n",
-        "    function integer add(input integer a, input integer b);\n",
-        "      add = a + b + K;\n",
-        "    endfunction\n",
-        "    localparam B = add(1, 2);\n",
+        "    localparam B = twice(K);\n",
         "  end\n",
         "  leaf u();\n",
         "  defparam u.P = twice(5);\n",
@@ -2187,8 +2184,133 @@ fn a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array() {
     assert_eq!(value("top.blk.B"), Some(Const::int(6, 32, true)));
     assert_eq!(value("top.u.P"), Some(Const::int(10, 32, true)));
     assert_eq!(value("top.u.Q"), Some(Const::int(20, 32, true)));
-    // The verdict is both pinned references' on 2026-12-17: each prints
-    // the same values for the program run as a simulation.
+}
+
+#[test]
+fn a_constant_function_cannot_be_declared_inside_a_generate_block() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  function integer identity(input integer v); identity = v; endfunction\n",
+        "  if (1) begin : blk\n",
+        "    function integer inner(input integer v); inner = v; endfunction\n",
+        "    localparam A = inner(1);\n",
+        "    localparam B = identity(inner(2));\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    for location in ["top.sv:5:20", "top.sv:6:29"] {
+        assert!(
+            has(
+                &errors,
+                &format!(
+                    "{location}: a constant function may not be declared inside a generate block"
+                )
+            ),
+            "{}",
+            found.render()
+        );
+    }
+    assert!(!found.design.is_complete());
+}
+
+#[test]
+fn a_constant_call_respects_shadowing_in_arguments_and_callees() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam P = 2;\n",
+        "  function integer id(input integer v); id = v; endfunction\n",
+        "  function integer hidden(input integer v); hidden = v; endfunction\n",
+        "  localparam good = hidden(id(1));\n",
+        "  if (1) begin : blk\n",
+        "    wire [7:0] P;\n",
+        "    localparam hidden = 4;\n",
+        "    localparam A = id(P);\n",
+        "    localparam B = hidden(1);\n",
+        "    localparam C = id(hidden(1));\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    for message in [
+        "top.sv:9:23: `P` is a variable",
+        "top.sv:10:20: `hidden` names a declaration that is not a function",
+        "top.sv:11:23: `hidden` is a value of type",
+    ] {
+        assert!(has(&errors, message), "{}", found.render());
+    }
+    assert_eq!(errors.len(), 3, "{}", found.render());
+    for name in ["top.blk.A", "top.blk.B", "top.blk.C"] {
+        assert!(matches!(
+            &found.design.object(object(&found, name)).kind,
+            ObjKind::Param { value: None, .. }
+        ));
+    }
+}
+
+#[test]
+fn declaration_bounds_use_constant_functions_in_the_owning_instance() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W = 0);\n",
+        "  function integer width(input integer v); width = v + W; endfunction\n",
+        "  if (W) begin : blk\n",
+        "    localparam K = 3;\n",
+        "    wire [width(K)-1:0] bus;\n",
+        "    wire arrayed [0:width(K)-1];\n",
+        "  end\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf inactive();\n",
+        "  leaf #(1) a();\n",
+        "  leaf #(3) b();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let ty = |path| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, path)).ty)
+    };
+    assert_eq!(ty("top.a.blk.bus").width(), Some(4));
+    assert_eq!(ty("top.b.blk.bus").width(), Some(6));
+    assert_eq!(ty("top.a.blk.arrayed").unpacked, [Dim::new(0, 3)]);
+    assert_eq!(ty("top.b.blk.arrayed").unpacked, [Dim::new(0, 5)]);
+}
+
+#[test]
+fn constant_functions_use_the_effective_time_scale_of_their_module() {
+    let found = systemverilog(concat!(
+        "timeunit 1ns/1ps;\n",
+        "module fine;\n",
+        "  function integer ticks(input integer v); ticks = v + 1us; endfunction\n",
+        "  localparam T = ticks(0);\n",
+        "endmodule\n",
+        "`timescale 1us/1ns\n",
+        "module coarse;\n",
+        "  function integer ticks(input integer v); ticks = v + 1us; endfunction\n",
+        "  if (1) begin : blk\n",
+        "    localparam T = ticks(0);\n",
+        "  end\n",
+        "endmodule\n",
+        "module precise;\n",
+        "  timeunit 10ns/1ns;\n",
+        "  function integer ticks(input integer v); ticks = v + 1us; endfunction\n",
+        "  localparam T = ticks(0);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for (name, ticks) in [("fine.T", 1000), ("coarse.blk.T", 1), ("precise.T", 100)] {
+        assert!(
+            matches!(
+                &found.design.object(object(&found, name)).kind,
+                ObjKind::Param { value: Some(value), .. } if value == &Const::int(ticks, 32, true)
+            ),
+            "{name}: {}",
+            found.render()
+        );
+    }
 }
 
 /// What a constant call, the function or its body gets wrong is reported
@@ -2298,8 +2420,14 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
 fn a_function_is_read_where_a_constant_expression_calls_it() {
     let found = systemverilog(concat!(
         "module top;\n",
-        "  localparam a = used(3);\n",
+        "  localparam a = used(from_argument(1));\n",
         "  function int used(input int v);\n",
+        "    return inc(inc(v));\n",
+        "  endfunction\n",
+        "  function int inc(input int v);\n",
+        "    return v + 1;\n",
+        "  endfunction\n",
+        "  function int from_argument(input int v);\n",
         "    return v + 1;\n",
         "  endfunction\n",
         "  function int unused(input int v);\n",
@@ -2310,7 +2438,7 @@ fn a_function_is_read_where_a_constant_expression_calls_it() {
     assert_eq!(
         problems(&found, Severity::Error),
         [format!(
-            "top.sv:6:3: a function declaration ({}) is not elaborated yet",
+            "top.sv:12:3: a function declaration ({}) is not elaborated yet",
             Section::TasksFunctions.citation()
         )],
         "{}",

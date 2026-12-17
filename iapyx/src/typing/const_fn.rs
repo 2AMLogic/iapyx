@@ -45,6 +45,7 @@ struct Frame {
 /// not read at all (§10.3.5: no hierarchical reference).
 struct Locals<'a> {
     parent: &'a dyn Resolver,
+    function_name: &'a str,
     variables: &'a BTreeMap<String, Binding>,
 }
 
@@ -70,7 +71,17 @@ impl Resolver for Locals<'_> {
     /// The function's own name is a variable of the frame; a call of it is
     /// still a call of the function.
     fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
+        let [name] = path else {
+            return None;
+        };
+        if *name != self.function_name && self.variables.contains_key(*name) {
+            return None;
+        }
         self.parent.function(path)
+    }
+
+    fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {
+        self.parent.enter_constant_function(function)
     }
 
     fn declaring_scope(&self) -> Option<&dyn Resolver> {
@@ -147,6 +158,9 @@ impl Evaluator<'_> {
         let Some(mut frame) = self.frame(function, name, variables, &return_type) else {
             return Evaluated::new(return_type, None);
         };
+        if let Err(message) = self.scope.enter_constant_function(function) {
+            return self.error(node.text_range(), message);
+        }
         self.spendings.calls.set(self.spendings.calls.get() + 1);
         let result = frame.run(self, function);
         self.spendings.calls.set(self.spendings.calls.get() - 1);
@@ -436,6 +450,7 @@ impl Frame {
         let declared_in = evaluator.scope.declaring_scope().unwrap_or(evaluator.scope);
         let locals = Locals {
             parent: declared_in,
+            function_name: &self.name,
             variables: &self.variables,
         };
         let mut inner = evaluator.in_scope(&locals);

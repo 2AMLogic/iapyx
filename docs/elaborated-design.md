@@ -195,9 +195,13 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   its body are read where the function was declared, each in the instance
   at hand (IEEE 1364-2005 §10.3.5; IEEE 1800 §13.4): a parameter the body
   reads takes the value the instance gives it, and a cycle through the call
-  is reported. A function a constant expression called is read; one no
-  constant expression called, a task and a call of either outside a
-  constant expression are reported as unread. A timing control, a
+  is reported. A declaration's packed and unpacked bounds can call a
+  constant function. The nearest declaration supplies the callee or
+  argument name, and time literals use the module's effective time scale.
+  A call to a function declared in a generate block is an error
+  (IEEE 1800 §13.4.3). A function executed by a constant expression,
+  including through a nested call, is read. An unused function, a task,
+  and a call of either outside a constant expression are reported as unread. A timing control, a
   nonblocking assignment or a hierarchical name in the body is an error
   where it stands, as both references report each, and so is a read of a
   variable of the module. Icarus Verilog 13.0

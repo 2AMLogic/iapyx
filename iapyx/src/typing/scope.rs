@@ -82,6 +82,12 @@ pub trait Resolver {
             .and_then(|binding| binding.function().cloned())
     }
 
+    /// Records a constant call about to execute, or rejects a function
+    /// the scope disallows in a constant expression.
+    fn enter_constant_function(&self, _function: &FunctionDecl) -> Result<(), &'static str> {
+        Ok(())
+    }
+
     /// Whether this is the scope of a constant function's body, where a
     /// name in another scope is not allowed (IEEE 1364-2005 §10.3.5).
     fn is_constant_function(&self) -> bool {
@@ -113,6 +119,10 @@ impl Resolver for &dyn Resolver {
 
     fn function(&self, path: &[&str]) -> Option<FunctionDecl> {
         (**self).function(path)
+    }
+
+    fn enter_constant_function(&self, function: &FunctionDecl) -> Result<(), &'static str> {
+        (**self).enter_constant_function(function)
     }
 
     fn declaring_scope(&self) -> Option<&dyn Resolver> {

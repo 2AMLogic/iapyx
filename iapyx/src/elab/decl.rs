@@ -58,7 +58,7 @@ struct Scan {
     qualifiers: Vec<&'static str>,
 }
 
-impl Elaborator {
+impl Elaborator<'_> {
     /// Declares what a module's header declares: its parameters and, for
     /// a header of port declarations, its ports. A port that inherits the
     /// direction of the declaration before it, the `b` of `input a, b`,
@@ -932,8 +932,8 @@ pub(super) fn parameter_element(keyword: &str) -> Element {
     }
 }
 
-struct RangeConstants<'a> {
-    elaborator: &'a mut Elaborator,
+struct RangeConstants<'a, 'plan> {
+    elaborator: &'a mut Elaborator<'plan>,
     ctx: Ctx,
 }
 
@@ -982,7 +982,7 @@ fn scalar(value: &Const) -> Value {
     }
 }
 
-impl RangeConstants<'_> {
+impl RangeConstants<'_, '_> {
     /// The parameter a name denotes in the declaration's scope, with its
     /// declared packed bounds; reports nothing.
     fn parameter(&mut self, name: &str) -> Option<(Value, Option<(i128, i128)>)> {
@@ -1002,7 +1002,7 @@ impl RangeConstants<'_> {
     }
 }
 
-impl eval::Constants for RangeConstants<'_> {
+impl eval::Constants for RangeConstants<'_, '_> {
     fn lookup(&mut self, name: &str) -> Option<Value> {
         self.parameter(name).map(|(value, _)| value)
     }
@@ -1016,6 +1016,21 @@ impl eval::Constants for RangeConstants<'_> {
             );
         }
         constant
+    }
+
+    fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Value {
+        let result = super::plan::call_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            node,
+            call,
+            name,
+        );
+        self.elaborator.constant_functions.extend(result.ran);
+        for diagnostic in &result.diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
+        }
+        result.value
     }
 
     fn report(&mut self, node: &SyntaxNode, message: String) {

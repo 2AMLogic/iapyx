@@ -1048,6 +1048,10 @@ impl Resolver for EnumScope<'_> {
         self.outer.function(path)
     }
 
+    fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {
+        self.outer.enter_constant_function(function)
+    }
+
     fn time_scale(&self) -> TimeScale {
         self.outer.time_scale()
     }

@@ -12,7 +12,7 @@ use crate::design::{
     Section, Strength,
 };
 
-impl Elaborator {
+impl Elaborator<'_> {
     /// A continuous assignment: a process with one assignment per `lvalue
     /// = expression` (IEEE 1364-2005 §6.1).
     pub(crate) fn continuous_assign(&mut self, ctx: Ctx, node: &SyntaxNode) {
