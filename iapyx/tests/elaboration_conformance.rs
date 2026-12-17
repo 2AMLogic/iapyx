@@ -2,13 +2,15 @@
 //!
 //! The suite that `tools/conformance` runs (`tools/conformance/README.md`)
 //! types some of its tests `elaboration`. The selection is the runner's own:
-//! what `tools/conformance/conformance list --type elaboration` prints with
-//! the clause tags of [`TAGS`], the constants of IEEE 1800 §6.20.2 to §6.20.6
-//! and the constant functions of §13.4.3. Each selected test is elaborated
-//! here through the entry point of `iapyx::elab`, in-process, and through both
-//! pinned references in the modes that stop before simulation: Icarus Verilog
-//! compiles the test and no `vvp` runs it, Verilator reads it with
-//! `--lint-only` and builds no model. What each of the three did is a
+//! what `tools/conformance/conformance list --json --type elaboration` gives
+//! with the clause tags of [`TAGS`], the constants of IEEE 1800 §6.20.2 to
+//! §6.20.6 and the constant functions of §13.4.3. So are the inputs of each
+//! test, the records of that listing as the runner resolved them: its files,
+//! include directories, defines, top module and runner flags. Each selected
+//! test is elaborated here through the entry point of `iapyx::elab`, in-process,
+//! and through both pinned references in the modes that stop before simulation:
+//! Icarus Verilog compiles the test and no `vvp` runs it, Verilator reads it
+//! with `--lint-only` and builds no model. What each of the three did is a
 //! [`State`], and it must be the state the test's row records in
 //! `docs/elaboration-conformance.md`: that table is the baseline, its header
 //! names the pinned versions, and a moved pin that changes the selection or an
@@ -27,6 +29,7 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::Read;
@@ -189,21 +192,39 @@ struct Observation {
 }
 
 /// One test of the selection, with what the runner gives a simulator for it:
-/// the metadata lines the suite documents, read as its `make_test` reads them.
+/// a record of the runner's `list --json`, each file named relative to the
+/// suite's `tests/` where it is under it, and `top` as the top module of a
+/// test that declares none.
 struct Test {
     /// The test's path under the suite's `tests/`.
     path: String,
     /// The runner's expectation, `pass` or `fail`.
     expected: String,
-    /// Each file of the test and its path under `tests/`.
+    /// Each file of the test and the name it is given in a diagnostic.
     files: Vec<(PathBuf, String)>,
     incdirs: Vec<PathBuf>,
     defines: Vec<String>,
-    /// The top module: the test's `:top_module:`, else a module named `top`,
-    /// else the first module.
+    /// The top module.
     top: String,
     icarus_flags: Vec<String>,
     verilator_flags: Vec<String>,
+}
+
+/// A record of the runner's `list --json`: a selected test with the inputs a
+/// run gives a simulator for it, as the runner resolved them. The listing's
+/// clause and types are not read.
+#[derive(serde::Deserialize)]
+struct Record {
+    path: String,
+    expected: String,
+    files: Vec<PathBuf>,
+    incdirs: Vec<PathBuf>,
+    defines: Vec<String>,
+    /// The test's `:top_module:`, else the module the runner guesses from its
+    /// text; `None` when it declares none.
+    top: Option<String>,
+    /// The test's `runner_<tool>_flags`, by tool.
+    tool_flags: HashMap<String, Vec<String>>,
 }
 
 /// How a run of a reference ended: its exit status, `None` when a signal
@@ -237,148 +258,50 @@ fn read(relative: &str) -> String {
     fs::read_to_string(&path).unwrap_or_else(|error| panic!("{relative}: {error}"))
 }
 
-/// The suite's `:key: value` lines of a text, the first of each key, as the
-/// runner's `read_metadata` keeps them.
-fn metadata(text: &str) -> Vec<(String, String)> {
-    let mut meta: Vec<(String, String)> = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        let Some((key, value)) = trimmed
-            .strip_prefix(':')
-            .and_then(|rest| rest.split_once(':'))
-        else {
-            continue;
-        };
-        if key.is_empty()
-            || !key.chars().all(|character| {
-                character.is_ascii_alphabetic() || character == '_' || character == '-'
-            })
-        {
-            continue;
-        }
-        if !meta.iter().any(|(seen, _)| seen == key) {
-            meta.push((key.to_owned(), value.trim().to_owned()));
-        }
-    }
-    meta
-}
-
-/// The value of a metadata key.
-fn value<'a>(meta: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    meta.iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value.as_str())
-}
-
-/// The text without its comments, a line break kept where one was.
-fn strip_comments(text: &str) -> String {
-    let mut clean = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(character) = chars.next() {
-        match character {
-            '/' if chars.peek() == Some(&'/') => {
-                for next in chars.by_ref() {
-                    if next == '\n' {
-                        clean.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut previous = ' ';
-                for next in chars.by_ref() {
-                    if previous == '*' && next == '/' {
-                        break;
-                    }
-                    if next == '\n' {
-                        clean.push('\n');
-                    }
-                    previous = next;
-                }
-            }
-            _ => clean.push(character),
-        }
-    }
-    clean
-}
-
-/// The top module the runner guesses for a text (`guess_top`): a module named
-/// `top`, else the first module declared.
-fn guess_top(text: &str) -> Option<String> {
-    let is_name =
-        |character: char| character.is_ascii_alphanumeric() || character == '_' || character == '$';
-    let mut names = Vec::new();
-    for line in strip_comments(text).lines() {
-        let rest = line.trim_start();
-        for keyword in ["macromodule", "module"] {
-            if let Some(after) = rest.strip_prefix(keyword) {
-                if let Some(after) = after.strip_prefix(char::is_whitespace) {
-                    let name: String = after
-                        .chars()
-                        .take_while(|character| is_name(*character))
-                        .collect();
-                    if !name.is_empty() {
-                        names.push(name);
-                    }
-                }
-                break;
-            }
-        }
-    }
-    names
-        .iter()
-        .find(|name| name.as_str() == "top")
-        .or_else(|| names.first())
-        .cloned()
-}
-
-fn make_test(tests: &Path, path: &str, expected: &str) -> Test {
+/// The test of a record: its flags split by the presets the harness runs and
+/// its files named relative to the suite's `tests/` where they are under it.
+fn make_test(tests: &Path, record: Record) -> Test {
     let shown = |file: &Path| {
         file.strip_prefix(tests)
             .unwrap_or(file)
             .to_string_lossy()
             .into_owned()
     };
-    let file = tests.join(path);
-    let text = fs::read_to_string(&file)
-        .unwrap_or_else(|error| panic!("read {}: {error}", file.display()));
-    let meta = metadata(&text);
-    let list = |key: &str| -> Vec<String> {
-        value(&meta, key)
-            .map(|value| value.split_whitespace().map(str::to_owned).collect())
-            .unwrap_or_default()
-    };
-    let names = list("files");
-    let directories = list("incdirs");
     Test {
-        path: path.to_owned(),
-        expected: expected.to_owned(),
-        files: if names.is_empty() {
-            vec![(file.clone(), path.to_owned())]
-        } else {
-            names
-                .iter()
-                .map(|name| {
-                    let file = tests.join(name);
-                    (file.clone(), shown(&file))
-                })
-                .collect()
-        },
-        incdirs: if directories.is_empty() {
-            vec![file.parent().expect("the test's directory").to_path_buf()]
-        } else {
-            directories.iter().map(|name| tests.join(name)).collect()
-        },
-        defines: list("defines"),
-        top: value(&meta, "top_module")
-            .filter(|top| !top.is_empty())
-            .map(str::to_owned)
-            .or_else(|| guess_top(&text))
-            .unwrap_or_else(|| "top".to_owned()),
-        icarus_flags: list("runner_iverilog_flags"),
-        verilator_flags: list("runner_verilator_flags"),
+        path: record.path,
+        expected: record.expected,
+        files: record
+            .files
+            .into_iter()
+            .map(|file| {
+                let name = shown(&file);
+                (file, name)
+            })
+            .collect(),
+        incdirs: record.incdirs,
+        defines: record.defines,
+        top: record.top.unwrap_or_else(|| "top".to_owned()),
+        icarus_flags: record
+            .tool_flags
+            .get("iverilog")
+            .cloned()
+            .unwrap_or_default(),
+        verilator_flags: record
+            .tool_flags
+            .get("verilator")
+            .cloned()
+            .unwrap_or_default(),
     }
+}
+
+/// The records `list --json` prints, as the tests of the harness.
+fn read_records(json: &str, tests: &Path) -> Vec<Test> {
+    let records: Vec<Record> = serde_json::from_str(json)
+        .unwrap_or_else(|error| panic!("read the conformance runner's records: {error}"));
+    records
+        .into_iter()
+        .map(|record| make_test(tests, record))
+        .collect()
 }
 
 /// The conformance runner, `tools/conformance/conformance`.
@@ -398,11 +321,12 @@ fn suite_dir() -> Option<PathBuf> {
     (!path.is_empty() && Path::new(path).is_dir()).then(|| PathBuf::from(path))
 }
 
-/// The selected tests, in the runner's path order.
+/// The selected tests, in the runner's path order: the records its `list
+/// --json` prints for the selection.
 fn selection(suite: &Path) -> Vec<Test> {
     let output = Command::new("python3")
         .arg(runner())
-        .args(["list", "--type", "elaboration"])
+        .args(["list", "--json", "--type", "elaboration"])
         .args(TAGS.iter().flat_map(|tag| ["--tag", tag]))
         .output()
         .unwrap_or_else(|error| panic!("run the conformance runner: {error}"));
@@ -411,16 +335,10 @@ fn selection(suite: &Path) -> Vec<Test> {
         "the conformance runner did not list the selection: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let tests = suite.join("tests");
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let path = fields.next()?;
-            let expected = fields.nth(2)?;
-            Some(make_test(&tests, path, expected))
-        })
-        .collect()
+    read_records(
+        &String::from_utf8_lossy(&output.stdout),
+        &suite.join("tests"),
+    )
 }
 
 /// The version a reference prints, read as `tools/oracle/pin.rs` reads it.
@@ -891,7 +809,7 @@ fn every_selected_test_has_its_recorded_outcome_in_iapyx_and_both_references() {
     let tests = selection(&suite);
     assert!(
         !tests.is_empty(),
-        "the selection is empty: `tools/conformance/conformance list --type elaboration` with the tags {TAGS:?} names no test"
+        "the selection is empty: `tools/conformance/conformance list --json --type elaboration` with the tags {TAGS:?} names no test"
     );
     let doc = read(DOC);
     let rows = rows(&record(&doc));
@@ -1355,25 +1273,83 @@ fn a_diagnostic_line_is_split_into_its_file_and_its_message() {
 }
 
 #[test]
-fn the_top_module_and_the_metadata_are_the_runners() {
-    let source = "/*\n:name: probe\n:tags: 6.20.2\n:tags: 6.20.3\n:top_module: chip\n:files: a.sv b.svh\n*/\n\
-                  module other; endmodule\n";
-    let meta = metadata(source);
-    assert_eq!(value(&meta, "name"), Some("probe"));
-    assert_eq!(value(&meta, "tags"), Some("6.20.2"));
-    assert_eq!(value(&meta, "files"), Some("a.sv b.svh"));
-    assert_eq!(value(&meta, "defines"), None);
-    assert_eq!(guess_top(source).as_deref(), Some("other"));
+fn the_records_of_the_runner_are_the_tests_and_their_inputs() {
+    let json = r#"[
+  {
+    "path": "chapter-6/6.20.2--parts.sv",
+    "clause": "6.20.2",
+    "type": ["elaboration"],
+    "expected": "pass",
+    "files": ["/suite/tests/chapter-6/6.20.2--parts.sv", "/suite/third_party/tests/uvm/src/uvm_pkg.sv"],
+    "incdirs": ["/suite/third_party/tests/uvm/src", "/suite/tests/chapter-6/include"],
+    "defines": ["WIDTH=8", "DEBUG"],
+    "top": "chip",
+    "tool_flags": {"iverilog": ["-gstrict-expr-width"], "verilator": ["-Werror-WIDTH", "--assert"]}
+  },
+  {
+    "path": "chapter-6/6.20.6--const.sv",
+    "clause": null,
+    "type": ["parsing", "elaboration"],
+    "expected": "fail",
+    "files": ["/suite/tests/chapter-6/6.20.6--const.sv"],
+    "incdirs": ["/suite/tests/chapter-6"],
+    "defines": [],
+    "top": null,
+    "tool_flags": {}
+  }
+]"#;
+    let tests = read_records(json, Path::new("/suite/tests"));
+    assert_eq!(tests.len(), 2);
+    let first = &tests[0];
+    assert_eq!(first.path, "chapter-6/6.20.2--parts.sv");
     assert_eq!(
-        guess_top("// module hidden;\nmodule leaf; endmodule\nmodule top; endmodule\n").as_deref(),
-        Some("top")
+        Expect::from_runner_word(&first.expected),
+        Some(Expect::Accept)
     );
     assert_eq!(
-        guess_top("macromodule m; endmodule\n").as_deref(),
-        Some("m")
+        first.files,
+        [
+            (
+                PathBuf::from("/suite/tests/chapter-6/6.20.2--parts.sv"),
+                "chapter-6/6.20.2--parts.sv".to_owned()
+            ),
+            (
+                PathBuf::from("/suite/third_party/tests/uvm/src/uvm_pkg.sv"),
+                "/suite/third_party/tests/uvm/src/uvm_pkg.sv".to_owned()
+            )
+        ]
     );
-    assert_eq!(guess_top("module; endmodule\nendmodule\n"), None);
-    assert_eq!(strip_comments("a /* x\n y */ b // c\nd"), "a \n b \nd");
+    assert_eq!(
+        first.incdirs,
+        [
+            PathBuf::from("/suite/third_party/tests/uvm/src"),
+            PathBuf::from("/suite/tests/chapter-6/include")
+        ]
+    );
+    assert_eq!(first.defines, ["WIDTH=8", "DEBUG"]);
+    assert_eq!(first.top, "chip");
+    assert_eq!(first.icarus_flags, ["-gstrict-expr-width"]);
+    assert_eq!(first.verilator_flags, ["-Werror-WIDTH", "--assert"]);
+    let second = &tests[1];
+    assert_eq!(
+        Expect::from_runner_word(&second.expected),
+        Some(Expect::Reject)
+    );
+    assert_eq!(
+        second.files,
+        [(
+            PathBuf::from("/suite/tests/chapter-6/6.20.6--const.sv"),
+            "chapter-6/6.20.6--const.sv".to_owned()
+        )]
+    );
+    assert!(second.defines.is_empty());
+    assert!(second.icarus_flags.is_empty());
+    assert!(second.verilator_flags.is_empty());
+    assert_eq!(
+        second.top, "top",
+        "a test that declares no module has `top`"
+    );
+    assert!(read_records("[]", Path::new("/suite/tests")).is_empty());
 }
 
 #[test]
