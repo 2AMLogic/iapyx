@@ -636,6 +636,21 @@ const ICARUS_ONLY: &[(&str, &str, &str)] = &[
         ),
         "A select of a four-state constant reads `x` outside the declared range, below bit 0 and at every index of a base with an `x` or a `z`, in Icarus Verilog 13.0 and here (IEEE 1800-2017 §11.5.1). Verilator 5.054 reads `0` above the top (`0010` for `P[14+:4]`), gives another value for a negative base (`xx10` for `P[-2+:4]`) and stops with `Internal Error: ../V3Number.cpp: toUInt with 4-state` at an unknown base",
     ),
+    (
+        "a string generate case skips a packed item containing unknown bits",
+        r#"module top;
+            localparam string S = "AB";
+            case (S)
+              16'hxx42: begin : unknown_item initial $display("%m"); end
+              "AB": begin : matching_string initial $display("%m"); end
+            endcase
+            case (16'hzz42)
+              S: begin : string_item initial $display("%m"); end
+              default: begin : fallback initial $display("%m"); end
+            endcase
+        endmodule"#,
+        "Icarus Verilog 13.0 selects the matching string and the fallback (IEEE 1800 §6.16, §27.5). Verilator 5.054 rejects an x in a generate case item.",
+    ),
 ];
 
 /// Programs where iapyx follows Verilator and Icarus Verilog rejects the
@@ -1235,6 +1250,35 @@ fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects
             "{simulator} {version} reads the program otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
+    }
+    fs::remove_dir_all(&work).ok();
+}
+
+/// Icarus permits an indexed part select of a scalar where Verilator requires
+/// a vector (IEEE 1800-2017 §6.9.1, §11.5.1).
+#[test]
+fn an_indexed_part_select_of_a_scalar_is_accepted_as_icarus_accepts_it() {
+    let references = references();
+    let work = scratch_directory("indexed-scalar");
+    let program = r#"module top;
+        localparam logic F = 1'b1;
+        localparam X = F[0+:1];
+        initial $display("%m %0d", X);
+    endmodule"#;
+    let source = work.join("case0.sv");
+    fs::write(&source, program).expect("the source");
+
+    assert_eq!(
+        ours(program, Language::SystemVerilog, false).unwrap(),
+        ["top 1"]
+    );
+    for (simulator, _path, version) in &references {
+        match *simulator {
+            "iverilog" => assert_eq!(lines(&run_iverilog(&source, &work, 0).unwrap()), ["top 1"]),
+            _ => lint("verilator", &source).unwrap_or_else(|error| {
+                panic!("{simulator} {version} changed the scalar select result: {error}")
+            }),
+        }
     }
     fs::remove_dir_all(&work).ok();
 }

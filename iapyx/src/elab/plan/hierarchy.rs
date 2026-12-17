@@ -1399,23 +1399,17 @@ impl Builder {
                             in_specparam: false,
                         };
                         // The arms compare with the case equality (IEEE 1364-2005 §12.4.3).
-                        let matches = match (&selector, eval::eval(&mut cx, &pattern)) {
+                        let item = eval::eval(&mut cx, &pattern);
+                        let matches = match (&selector, &item) {
                             (Value::Int(a, a_sign), Value::Int(b, b_sign)) => {
-                                a.case_eq(&b, expression_sign([*a_sign, b_sign])) == Bit::One
+                                a.case_eq(b, expression_sign([*a_sign, *b_sign])) == Bit::One
                             }
-                            (Value::Str(a), Value::Str(b)) => *a == b,
-                            // In a string comparison a packed character constant
-                            // takes its string value (IEEE 1800 §6.16).
-                            (s @ Value::Str(_), v @ Value::Int(..)) => {
-                                *s == param::to_string(&mut cx, v, &pattern, "a string case item")
-                            }
-                            (v @ Value::Int(..), s @ Value::Str(_)) => {
-                                param::to_string(
-                                    &mut cx,
-                                    v.clone(),
-                                    &selector_node,
-                                    "a string case selector",
-                                ) == s
+                            (Value::Str(a), Value::Str(b)) => a == b,
+                            // A packed character constant compares by its string
+                            // value (IEEE 1800 §6.16). An x or z prevents a match.
+                            (string @ Value::Str(_), Value::Int(bits, _))
+                            | (Value::Int(bits, _), string @ Value::Str(_)) => {
+                                Value::string_from_bits(bits).as_ref() == Some(string)
                             }
                             (_, Value::Error) => return Err(pattern.text_range()),
                             _ => {

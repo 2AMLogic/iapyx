@@ -36,6 +36,22 @@ impl Value {
         Self::Str(bytes.into_iter().filter(|&byte| byte != 0).collect())
     }
 
+    /// Convert known packed character bits to a string (IEEE 1800 §6.16).
+    pub(super) fn string_from_bits(bits: &Vec4) -> Option<Self> {
+        if !bits.is_two_state() {
+            return None;
+        }
+        let mut raw = bits.to_bits();
+        while raw.len() % 8 != 0 {
+            raw.insert(0, Bit::Zero);
+        }
+        let bytes = raw.chunks(8).map(|byte| {
+            byte.iter()
+                .fold(0u8, |byte, bit| (byte << 1) | u8::from(*bit == Bit::One))
+        });
+        Some(Self::string_from_bytes(bytes))
+    }
+
     /// An unsigned constant of `width` bits.
     #[cfg(test)]
     pub fn uint(width: u32, value: u128) -> Value {

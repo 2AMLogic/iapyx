@@ -1352,6 +1352,35 @@ fn generate_case_matches_strings_and_nested_probes_see_the_loop_index() {
     );
 }
 
+#[test]
+fn generate_case_treats_unknown_bits_as_a_nonmatch_in_a_string_comparison() {
+    let design = design(
+        r#"
+        module top;
+          localparam string S = "AB";
+          localparam P = 16'hzz42;
+          case (S)
+            16'hxx42: begin : unknown_item initial $display("%m"); end
+            "AB": begin : matching_string initial $display("%m"); end
+          endcase
+          case (P)
+            S: begin : string_item initial $display("%m"); end
+            16'hzz42: begin : matching_integral initial $display("%m"); end
+          endcase
+        endmodule
+    "#,
+    );
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(
+        design.probe_lines().unwrap(),
+        ["top.matching_string", "top.matching_integral"]
+    );
+}
+
 /// A probe reads a select of a two-state parameter as `0` outside the range
 /// and at an unknown index, and an element of a two-state array read out of
 /// range as `0`; a four-state parameter reads `x` (IEEE 1800-2017 §11.5.1).
@@ -1689,9 +1718,9 @@ fn an_indexed_part_select_accepts_the_same_maximum_width_as_a_fixed_select() {
 /// The width of an indexed part select shall be a positive constant integer
 /// and its base a constant integer (IEEE 1800-2017 §11.5.1). A width that is
 /// zero, negative, unknown or not an integer is an error at the width, and a
-/// real base an error at the base. Both references reject a width of zero, a
-/// width that is not an integer and a real base; only Verilator 5.054
-/// rejects one that is negative or unknown.
+/// real base an error at the base. Both references reject zero, unknown
+/// and nonintegral widths and a real base. Only Verilator 5.054 rejects the
+/// negative width.
 #[test]
 fn an_indexed_part_select_with_an_invalid_width_or_base_is_reported_where_it_is_written() {
     for (select, column) in [
