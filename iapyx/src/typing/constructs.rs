@@ -333,7 +333,8 @@ impl Evaluator<'_> {
     /// pattern gives a fixed-size unpacked array or an unpacked struct one
     /// value per element or member, in order, and a keyed pattern a
     /// fixed-size unpacked array the value of each `index: value` entry at
-    /// the element the index names and the value of a `default` entry
+    /// the element the index names, of the last matching `type: value`
+    /// entry at every other element and the value of a `default` entry
     /// everywhere else, or an unpacked struct the value of each `member:
     /// value` entry at the member it names, of the last matching type key
     /// at each member without a name key, and of a `default`
@@ -361,7 +362,7 @@ impl Evaluator<'_> {
                         return self.error(node.text_range(), "the array has too many elements");
                     };
                     let element = array.element_type();
-                    match self.keyed_form(&items, false) {
+                    match self.keyed_form(&items) {
                         Err(reported) => reported,
                         Ok(true) => {
                             self.keyed_pattern(pattern, target, *range, &element, &items, want)
@@ -392,7 +393,7 @@ impl Evaluator<'_> {
             DataType::Struct(record) if record.union => {
                 self.unsupported(node.text_range(), "an assignment pattern for a union")
             }
-            DataType::Struct(record) if !record.packed => match self.keyed_form(&items, true) {
+            DataType::Struct(record) if !record.packed => match self.keyed_form(&items) {
                 Err(reported) => reported,
                 Ok(true) => self.member_pattern(pattern, target, record, &items, want),
                 Ok(false) => self.positional_pattern(
@@ -414,22 +415,20 @@ impl Evaluator<'_> {
     /// Whether the pattern of `items` is keyed throughout (`Ok(true)`),
     /// positional throughout (`Ok(false)`), or of a form that is not read
     /// (IEEE 1800-2017 §10.9): a pattern takes one form or the other. A
-    /// data type as a key is a keyed entry where `types` is set, as for an
-    /// unpacked struct, and is a form that is not read elsewhere. `Err` is
-    /// what was reported.
-    fn keyed_form(&mut self, items: &[ast::PatternItem], types: bool) -> Result<bool, Evaluated> {
+    /// data type as a key is a keyed entry, for a fixed-size array as for
+    /// an unpacked struct. `Err` is what was reported.
+    fn keyed_form(&mut self, items: &[ast::PatternItem]) -> Result<bool, Evaluated> {
         let keyed = items
             .first()
             .is_some_and(|item| !matches!(key_of(item), Key::Positional));
         for item in items {
-            let construct = match key_of(item) {
-                Key::Type if !types => "a type as the key of an assignment pattern",
-                Key::Positional if keyed => MIXED,
-                Key::Default | Key::Expression(_) | Key::Type if !keyed => MIXED,
-                Key::Default | Key::Expression(_) | Key::Type => continue,
-                Key::Positional => continue,
+            let mixed = match key_of(item) {
+                Key::Positional => keyed,
+                Key::Default | Key::Expression(_) | Key::Type => !keyed,
             };
-            return Err(self.unsupported(item.syntax().text_range(), construct));
+            if mixed {
+                return Err(self.unsupported(item.syntax().text_range(), MIXED));
+            }
         }
         Ok(keyed)
     }
@@ -444,15 +443,17 @@ impl Evaluator<'_> {
 
     /// A keyed assignment pattern for a fixed-size unpacked array (IEEE
     /// 1800-2017 §10.9): an `index: value` entry gives its value to the
-    /// element the index names in the declared range, and a `default:
-    /// value` entry to every element no entry names. Each value is read in
-    /// the element type, as a positional pattern reads it. A key shall be a
-    /// constant, known index inside the range; an index shall be named once
-    /// and a `default` written once. An entry that breaks a rule is an error
-    /// at the entry, and elements that no entry and no `default` give a
-    /// value are an error at the pattern. The entries are read by the scan
-    /// a struct's pattern shares, each key resolved to the element it
-    /// names.
+    /// element the index names in the declared range, the last `type:
+    /// value` entry whose type matches the element type gives its value to
+    /// every element no index names, and a `default: value` entry to every
+    /// element no other entry names. Each value is read in the element
+    /// type, as a positional pattern reads it. A key shall be a constant,
+    /// known index inside the range, or a name that names a type here; an
+    /// index shall be named once and a `default` written once. An entry
+    /// that breaks a rule is an error at the entry, and elements that no
+    /// entry and no `default` give a value are an error at the pattern.
+    /// The entries are read by the scan a struct's pattern shares, each key
+    /// resolved to the element it names or to its type.
     fn keyed_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -472,7 +473,14 @@ impl Evaluator<'_> {
         let Some(count) = count else {
             return self.error(node.text_range(), "the array has too many elements");
         };
-        let keyed = match self.keyed_entries(pattern, target, items, count, want, |this, key, named| {
+        let mut keyed = match self.keyed_entries(pattern, target, items, count, want, |this, key, named| {
+            // A name that names a type here is a type key; every other key
+            // is an index.
+            if let Some(Binding::Type(ty)) =
+                member_key(key).and_then(|name| this.scope.lookup(&[name]))
+            {
+                return Ok(ResolvedKey::Type(ty));
+            }
             let number = match this.pattern_key(key) {
                 Index::Known { number } => number,
                 Index::Unknown => {
@@ -507,7 +515,30 @@ impl Evaluator<'_> {
             Ok(keyed) => keyed,
             Err(reported) => return reported,
         };
+        if let Err(reported) = self.type_keyed_slots(node, &mut keyed, want, |_| element) {
+            return reported;
+        }
         let missing = keyed.missing();
+        // A default can initialize a whole element by assignment conversion,
+        // including a packed value or an unpacked row with different bounds.
+        let accepts_default = |target: &DataType, source: &DataType| {
+            if target.is_integral() {
+                source.is_integral() || source.is_real() || *source == DataType::String
+            } else {
+                target.accepts_aggregate_assignment(source)
+            }
+        };
+        // Every missing array element has the same type.
+        let missing_type = (!missing.is_empty()).then_some(element);
+        if let Err(reported) = self.recursive_matching(
+            node,
+            &keyed,
+            missing_type,
+            accepts_default,
+            DataType::matches_type,
+        ) {
+            return reported;
+        }
         let mut values = keyed.values;
         let mut bits = keyed.bits;
         if let Some(item) = keyed.default {
@@ -575,55 +606,20 @@ impl Evaluator<'_> {
             Ok(keyed) => keyed,
             Err(reported) => return reported,
         };
-        // Walk backwards so only the last matching type key supplies a
-        // value. Evaluate each winning entry once and budget all copies.
-        for (ty, item) in keyed.typed.iter().rev() {
-            let of_type: Vec<usize> = (0..record.members.len())
-                .filter(|&index| !keyed.named[index] && record.members[index].ty.matches_type(ty))
-                .collect();
-            if of_type.is_empty() {
-                continue;
-            }
-            let evaluated = self.pattern_value(item, ty, want);
-            if evaluated.ty == DataType::Error {
-                return evaluated;
-            }
-            for &index in &of_type {
-                keyed.named[index] = true;
-            }
-            if let Some(value) = evaluated.value {
-                keyed.bits +=
-                    value.additional_string_bits(keyed.included_bytes) * of_type.len() as u128;
-                if let Err(message) = checked_total(keyed.bits, "the constant") {
-                    return self.error(node.text_range(), message);
-                }
-                for index in of_type {
-                    keyed.values[index] = Some(value.clone());
-                }
-            }
+        let member_type = |index: usize| &record.members[index].ty;
+        if let Err(reported) = self.type_keyed_slots(node, &mut keyed, want, member_type) {
+            return reported;
         }
         let missing = keyed.missing();
-        // A default whose own type matches an aggregate initializes the
-        // whole member. Otherwise §10.9.2 descends into its subparts.
-        let mut aggregates = missing
-            .iter()
-            .map(|&i| &record.members[i].ty)
-            .filter(|ty| ty.has_pattern_subparts())
-            .peekable();
-        if aggregates.peek().is_some() && (keyed.default.is_some() || !keyed.typed.is_empty()) {
-            let default_type = keyed
-                .default
-                .and_then(|item| item.value())
-                .map(|expr| self.pattern_expr(&expr, SELF, false).ty);
-            if default_type == Some(DataType::Error) {
-                return Self::poison();
-            }
-            if aggregates.any(|ty| !default_type.as_ref().is_some_and(|dt| ty.matches_type(dt))) {
-                return self.unsupported(
-                    node.text_range(),
-                    "recursive type and default matching in an assignment pattern",
-                );
-            }
+        let missing_types = missing.iter().map(|&index| member_type(index));
+        if let Err(reported) = self.recursive_matching(
+            node,
+            &keyed,
+            missing_types,
+            DataType::matches_type,
+            DataType::matches_type,
+        ) {
+            return reported;
         }
         let mut members = keyed.values;
         let mut bits = keyed.bits;
@@ -751,6 +747,95 @@ impl Evaluator<'_> {
             }
         }
         Ok(keyed)
+    }
+
+    /// Gives the slots no entry names a value from the type keys of
+    /// `keyed` (IEEE 1800-2017 §10.9.2): of the keys whose type matches a
+    /// slot's type under §6.22.1, the last written wins, so the keys are
+    /// read backwards and each winning entry is read once, in the type of
+    /// its key, and shared by the slots it initializes. A key no slot takes
+    /// is not read. `Err` is what was reported.
+    fn type_keyed_slots<'t>(
+        &mut self,
+        node: &SyntaxNode,
+        keyed: &mut Keyed<'_>,
+        want: bool,
+        slot_type: impl Fn(usize) -> &'t DataType,
+    ) -> Result<(), Evaluated> {
+        // Walk backwards so only the last matching type key supplies a
+        // value. Evaluate each winning entry once and budget all copies.
+        for (ty, item) in keyed.typed.iter().rev() {
+            let of_type: Vec<usize> = (0..keyed.named.len())
+                .filter(|&slot| !keyed.named[slot] && slot_type(slot).matches_type(ty))
+                .collect();
+            if of_type.is_empty() {
+                continue;
+            }
+            let evaluated = self.pattern_value(item, ty, want);
+            if evaluated.ty == DataType::Error {
+                return Err(evaluated);
+            }
+            for &slot in &of_type {
+                keyed.named[slot] = true;
+            }
+            if let Some(value) = evaluated.value {
+                keyed.bits +=
+                    value.additional_string_bits(keyed.included_bytes) * of_type.len() as u128;
+                if let Err(message) = checked_total(keyed.bits, "the constant") {
+                    return Err(self.error(node.text_range(), message));
+                }
+                for slot in of_type {
+                    keyed.values[slot] = Some(value.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports the pattern when its type keys or its `default` would have
+    /// to reach into a slot of one of the missing types (IEEE 1800-2017
+    /// §10.9.2). A default of exactly the slot's type (`exact`) initializes
+    /// the whole slot even when a type key matches a subpart of it. A default
+    /// that `accepts_default` only by assignment conversion does so only if
+    /// no type key matches a subpart. `Err` is what was reported.
+    fn recursive_matching<'t>(
+        &mut self,
+        node: &SyntaxNode,
+        keyed: &Keyed<'_>,
+        missing_types: impl IntoIterator<Item = &'t DataType>,
+        accepts_default: impl Fn(&DataType, &DataType) -> bool,
+        exact: impl Fn(&DataType, &DataType) -> bool,
+    ) -> Result<(), Evaluated> {
+        let mut aggregates = missing_types
+            .into_iter()
+            .filter(|ty| ty.has_pattern_subparts())
+            .peekable();
+        if aggregates.peek().is_none() || (keyed.default.is_none() && keyed.typed.is_empty()) {
+            return Ok(());
+        }
+        let default_type = keyed
+            .default
+            .and_then(|item| item.value())
+            .map(|expr| self.pattern_expr(&expr, SELF, false).ty);
+        if default_type == Some(DataType::Error) {
+            return Err(Self::poison());
+        }
+        if aggregates.any(|ty| {
+            !default_type
+                .as_ref()
+                .is_some_and(|dt| accepts_default(ty, dt))
+                || (!default_type.as_ref().is_some_and(|dt| exact(ty, dt))
+                    && keyed
+                        .typed
+                        .iter()
+                        .any(|(key, _)| ty.pattern_subpart_matches(key)))
+        }) {
+            return Err(self.unsupported(
+                node.text_range(),
+                "recursive type and default matching in an assignment pattern",
+            ));
+        }
+        Ok(())
     }
 
     fn positional_pattern<'a>(

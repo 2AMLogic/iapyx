@@ -361,15 +361,16 @@ impl Evaluator<'_> {
 
     /// The key of an entry of an assignment pattern (IEEE 1800-2017
     /// §10.9.1): a constant index, read as a constant whatever is asked of
-    /// the pattern's values. A type standing as the key is a form that is
-    /// not read yet.
+    /// the pattern's values. A type reached this way is one written with a
+    /// select or a qualifier; the keyword and the one name a pattern reads
+    /// are resolved before.
     pub(crate) fn pattern_key(&mut self, node: &SyntaxNode) -> Index {
         let element = SyntaxElement::Node(node.clone());
         let evaluated = self.in_scope(self.constant_scope).eval(node, SELF, true);
         if evaluated.is_type {
             self.unsupported(
                 node.text_range(),
-                "a type as the key of an assignment pattern",
+                "a type as the key of an assignment pattern, written with a select or a qualifier",
             );
             return Index::Broken;
         }
