@@ -162,7 +162,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   for every bit of an index with an `x` or a `z` (IEEE 1800-2017 §11.5.1,
   Table 6-7): `0` where the constant is two-state, a `bit` vector or an
   integer atom type, and `x` where it is four-state. A genvar is an
-  integer, four-state. Icarus Verilog 13.0 reads `x` for a two-state
+  integer, four-state. A select after a concatenation or a replication
+  reads the same of the operands' vector (§11.4.12), which is two-state
+  while every operand is a two-state constant: `0` outside it then, and
+  `x` as soon as one operand is four-state or is not the name of a
+  constant. Icarus Verilog 13.0 reads `x` for a two-state
   constant too, and Verilator 5.054 stops with an internal error on a
   constant unknown index; the readings are in
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
