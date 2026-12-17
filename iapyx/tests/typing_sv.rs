@@ -4333,9 +4333,10 @@ fn array_pattern_defaults_convert_to_whole_elements() {
     }
 }
 
-/// A type key matches an element of an aggregate type only as that whole
-/// type. A key or a `default` that would have to reach into the elements is
-/// the recursive matching that is not read (IEEE 1800-2017 §10.9.2).
+/// A type key matches an element of an aggregate type as that whole type
+/// when it does, and otherwise reaches into its elements: an element no
+/// entry names takes, part by part, the last type key of each part's type,
+/// else the `default` (IEEE 1800-2017 §10.9.2).
 #[test]
 fn array_type_keys_match_aggregate_elements_as_a_whole() {
     let rows = "localparam int R[2] = '{1, 2}; typedef int row_t[2]; ";
@@ -4353,19 +4354,293 @@ fn array_type_keys_match_aggregate_elements_as_a_whole() {
             "{expression}"
         );
     }
-    for (declarations, construct) in [
+}
+
+/// A type key and a `default` reach into the elements of an unnamed element
+/// of an array pattern, at every depth: each part takes the last type key of
+/// its type, else the `default`, and a type key no part takes is not read
+/// (IEEE 1800-2017 §10.9.2).
+#[test]
+fn type_keys_and_defaults_reach_into_unnamed_array_elements() {
+    let rows = "localparam int R[2] = '{1, 2}; int i; ";
+    let scope = scope_of_sv(&format!(
+        "{rows}localparam int A[2][2] = '{{int: 7, default: 0}}; \
+         localparam int B[2][2] = '{{int: 7, byte: 1, default: 3}}; \
+         localparam int C[2][2] = '{{default: 7}}; \
+         localparam int D[2][2] = '{{0: R, default: 7}}; \
+         localparam int E[2][2] = '{{0: R, int: 7}}; \
+         localparam int F[2][3] = '{{int: 7}}; \
+         localparam int G[2][2][2] = '{{default: 7}}; \
+         localparam int H[2][2][2] = '{{1: '{{int: 1}}, int: 7}}; \
+         localparam int I[2][2] = '{{0: R, 1: R, int: i}};"
+    ));
+    for (expression, expected) in [
+        ("A[0][0]", 7),
+        ("A[1][1]", 7),
+        ("B[0][1]", 7),
+        ("B[1][0]", 7),
+        ("C[0][0]", 7),
+        ("C[1][1]", 7),
+        ("D[0][1]", 2),
+        ("D[1][0]", 7),
+        ("D[1][1]", 7),
+        ("E[0][1]", 2),
+        ("E[1][1]", 7),
+        ("F[1][2]", 7),
+        ("G[1][1][1]", 7),
+        ("H[0][1][0]", 7),
+        ("H[1][0][1]", 1),
+        ("H[1][1][1]", 1),
+        ("I[0][1]", 2),
+        ("I[1][0]", 1),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+/// A type key reaches into the members of a packed element of an array
+/// pattern too, and the parts read are assembled into the packed value
+/// (IEEE 1800-2017 §10.9.2).
+#[test]
+fn type_keys_reach_into_packed_elements_of_array_patterns() {
+    for (declarations, construct, first, last) in [
         (
-            "localparam int A[2][2] = '{int: 7, default: 0};",
-            "'{int: 7, default: 0}",
+            "typedef struct packed { byte h, l; } word_t;",
+            "'{byte: 1, default: '0}",
+            0x0101,
+            0x0101,
         ),
-        ("localparam int A[2][2] = '{int: 7};", "'{int: 7}"),
-        ("localparam int A[2][2] = '{default: 7};", "'{default: 7}"),
         (
-            "localparam int A[2][2] = '{0: R, default: 7};",
-            "'{0: R, default: 7}",
+            "typedef logic [3:0] nibble_t; typedef logic [1:0][3:0] word_t;",
+            "'{nibble_t: 1, 0: 8'ha5, default: '0}",
+            0xa5,
+            0x11,
+        ),
+        (
+            "typedef byte byte_t; typedef byte_t [1:0] word_t;",
+            "'{byte_t: 1, default: '0}",
+            0x0101,
+            0x0101,
+        ),
+        (
+            "typedef struct packed { byte h, l; } pair_t; typedef struct packed { pair_t p; bit flag; } word_t;",
+            "'{byte: 1, default: '0}",
+            0x202,
+            0x202,
+        ),
+        (
+            "typedef struct packed { byte h, l; } word_t;",
+            "'{default: 8'h12, 0: 8'ha5}",
+            0xa5,
+            0x12,
         ),
     ] {
-        let source = format!("module m;\n{rows}{declarations}\nendmodule\n");
+        let scope = scope_of_sv(&format!(
+            "{declarations}localparam word_t A[2] = {construct};"
+        ));
+        for (expression, expected) in [("A[0]", first), ("A[1]", last)] {
+            assert_eq!(
+                eval_sv(&scope, expression).to_i128(),
+                Some(expected),
+                "{declarations} {construct}: {expression}"
+            );
+        }
+    }
+    // A row of another range is not of the element's type: its elements take
+    // the type key.
+    let scope = scope_of_sv(
+        "typedef int word_t[1:0]; localparam int R[4:5] = '{10, 20};          localparam word_t A[2] = '{int: 7, default: R};          localparam word_t B[2] = '{default: R};",
+    );
+    for (expression, expected) in [
+        ("A[0][1]", 7),
+        ("A[1][0]", 7),
+        ("B[0][0]", 20),
+        ("B[1][1]", 10),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    let scope = scope_of_sv(
+        "typedef struct packed { byte h, l; } word_t;
+         localparam word_t A[2] = '{byte: 1, default: '0};",
+    );
+    for expression in ["A[1].h", "A[1].l"] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(1),
+            "{expression}"
+        );
+    }
+}
+
+/// A type key and a `default` reach into a member of aggregate type that no
+/// entry names, at every depth: each part takes the last type key of its
+/// type, else the `default`, which a part of another type takes with its
+/// conversion (IEEE 1800-2017 §10.9.2).
+#[test]
+fn type_keys_and_defaults_reach_into_unnamed_struct_members() {
+    let scope = scope_of_sv(
+        "typedef struct { int x; byte y; } inner_t; \
+         typedef struct { inner_t a; byte b; } outer_t; \
+         localparam outer_t S = '{int: 7, default: 0}; \
+         localparam outer_t T = '{int: 7, byte: 3}; \
+         localparam outer_t U = '{default: 7}; \
+         localparam outer_t V = '{a: '{x: 1, default: 2}, default: 3}; \
+         localparam outer_t W = '{int: 7, int: 8, byte: 3, default: 0}; \
+         typedef struct { inner_t inner; int k; } deep_t; \
+         localparam deep_t X = '{default: 7}; \
+         localparam deep_t Y = '{int: 1, byte: 2, default: 3}; \
+         localparam inner_t N[2] = '{int: 5, default: 6}; \
+         localparam inner_t M[2] = '{1: '{default: 4}, default: 8}; \
+         typedef struct { int c[2]; byte b; } arr_t; \
+         localparam arr_t Q = '{int: 7, default: 0}; \
+         localparam arr_t P = '{int: 7, byte: 3}; \
+         typedef struct { real r; int i; } real_t; \
+         localparam real_t R = '{int: 1, default: 2.5}; \
+         localparam real_t R2 = '{default: 2.5}; \
+         typedef struct packed { byte h, l; } word_t; \
+         typedef struct { byte tag; word_t w; } both_t; \
+         localparam both_t B = '{byte: 1, default: '0};",
+    );
+    for (expression, expected) in [
+        ("S.a.x", 7),
+        ("S.a.y", 0),
+        ("S.b", 0),
+        ("T.a.x", 7),
+        ("T.a.y", 3),
+        ("T.b", 3),
+        ("U.a.x", 7),
+        ("U.a.y", 7),
+        ("U.b", 7),
+        ("V.a.x", 1),
+        ("V.a.y", 2),
+        ("V.b", 3),
+        ("W.a.x", 8),
+        ("W.a.y", 3),
+        ("W.b", 3),
+        ("X.inner.x", 7),
+        ("X.inner.y", 7),
+        ("X.k", 7),
+        ("Y.inner.x", 1),
+        ("Y.inner.y", 2),
+        ("Y.k", 1),
+        ("N[0].x", 5),
+        ("N[0].y", 6),
+        ("N[1].y", 6),
+        ("M[0].x", 8),
+        ("M[0].y", 8),
+        ("M[1].x", 4),
+        ("M[1].y", 4),
+        ("Q.c[0]", 7),
+        ("Q.c[1]", 7),
+        ("Q.b", 0),
+        ("P.c[0]", 7),
+        ("P.c[1]", 7),
+        ("P.b", 3),
+        ("B.tag", 1),
+        ("B.w", 0x0101),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    for (expression, expected) in [("R.r", 2.5), ("R2.r", 2.5)] {
+        assert_eq!(eval_sv(&scope, expression).as_real(), Some(expected));
+    }
+    for (expression, expected) in [("R.i", 1), ("R2.i", 3)] {
+        assert_eq!(eval_sv(&scope, expression).to_i128(), Some(expected));
+    }
+}
+
+/// A type key and a `default` reach into an unnamed aggregate slot of a
+/// local of a constant function as they do in a local parameter.
+#[test]
+fn a_constant_function_reads_keys_that_reach_into_aggregate_locals() {
+    let types = "typedef struct { int x; byte y; } inner_t;
+                 typedef struct { inner_t a; byte b; } outer_t; ";
+    for (body, expected) in [
+        (
+            "outer_t S = '{int: 7, default: 0}; return S.a.x * 10 + S.a.y + S.b;",
+            70,
+        ),
+        (
+            "outer_t S = '{int: 7, byte: 3}; return S.a.x * 100 + S.a.y * 10 + S.b;",
+            733,
+        ),
+        ("int A[2][2]; A = '{default: 7}; return A[1][1];", 7),
+        ("int A[2][2]; A = '{int: 7}; return A[1][0];", 7),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "{types}function automatic int f(); {body} endfunction"
+        ));
+        assert_eq!(eval_sv(&scope, "f()").to_i128(), Some(expected), "{body}");
+    }
+}
+
+/// A part of an unnamed aggregate slot that no type key gives a value to is
+/// one error at the pattern, naming the first part in the order of the
+/// declaration; a value read inside the slot is an error at the value; and
+/// a type key no part takes is not read (IEEE 1800-2017 §10.9.2).
+#[test]
+fn keys_that_reach_into_aggregate_slots_report_missing_parts_at_the_pattern() {
+    let types = "typedef struct { int x; byte y; } inner_t; ";
+    for (declarations, reported, message) in [
+        (
+            "typedef struct { inner_t a; } only_t; localparam only_t S = '{int: 7};",
+            "'{int: 7}",
+            "the assignment pattern gives no value to member `a.y` of `struct { struct { int x, byte y } a }` and has no `default`",
+        ),
+        (
+            "typedef struct { inner_t a; int b; } outer_t; localparam outer_t S = '{int: 7};",
+            "'{int: 7}",
+            "the assignment pattern gives no value to member `a.y` of `struct { struct { int x, byte y } a, int b }` and has no `default`",
+        ),
+        (
+            "typedef struct { byte b; inner_t a; } outer_t; localparam outer_t S = '{int: 7};",
+            "'{int: 7}",
+            "the assignment pattern gives no value to member `b` of `struct { byte b, struct { int x, byte y } a }` and has no `default`",
+        ),
+        (
+            "typedef struct { inner_t a[2]; int b; } outer_t; localparam outer_t S = '{int: 7};",
+            "'{int: 7}",
+            "the assignment pattern gives no value to member `a[0].y` of `struct { struct { int x, byte y } $ [0:1] a, int b }` and has no `default`",
+        ),
+        (
+            "localparam byte A[2][2] = '{int: 7};",
+            "'{int: 7}",
+            "the assignment pattern gives no value to element `[0][0]` of `",
+        ),
+        (
+            "typedef struct { inner_t a; byte b; } outer_t; localparam outer_t S = '{int: Z, default: 0};",
+            "Z",
+            "`Z` is not a name this scope knows",
+        ),
+        (
+            "typedef struct { inner_t a; byte b; } outer_t; int i; localparam outer_t S = '{int: i, default: 0};",
+            "i",
+            "`i` is a variable",
+        ),
+        (
+            "typedef struct { inner_t a; byte b; } outer_t; localparam outer_t S = '{byte: 1, default: nosuch};",
+            "nosuch",
+            "`nosuch` is not a name this scope knows",
+        ),
+        (
+            "typedef struct { int c[2]; byte b; } arr_t; localparam arr_t S = '{c: '{1, 2}, int: 1};",
+            "'{c: '{1, 2}, int: 1}",
+            "the assignment pattern gives no value to member `b` of `struct { int $ [0:1] c, byte b }` and has no `default`",
+        ),
+    ] {
+        let source = format!("module m;\n{types}{declarations}\nendmodule\n");
         let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
         assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
         let mut scope = MapScope::new();
@@ -4373,29 +4648,76 @@ fn array_type_keys_match_aggregate_elements_as_a_whole() {
         for item in common::module_items(&parse) {
             scope.add_item(&item, &mut diagnostics);
         }
-        assert!(
-            diagnostics.errors().is_empty(),
-            "{declarations}: {:?}",
-            diagnostics.messages()
-        );
-        let unsupported = diagnostics.unsupported_constructs();
+        let errors = diagnostics.errors();
         assert_eq!(
-            unsupported.len(),
+            errors.len(),
             1,
             "{declarations}: {:?}",
             diagnostics.messages()
         );
         assert!(
-            unsupported[0]
-                .message
-                .contains("recursive type and default matching"),
+            errors[0].message.contains(message),
             "{declarations}: {}",
-            unsupported[0].message
+            errors[0].message
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
         );
         assert_eq!(
-            &source[unsupported[0].range.start.as_usize()..unsupported[0].range.end.as_usize()],
-            construct,
-            "{declarations}: the range is not `{construct}`"
+            &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+            reported,
+            "{declarations}: {}",
+            errors[0].message
+        );
+    }
+    // A type key no part takes is not read, and the same errors are
+    // reported in the body of a constant function.
+    let outer = "typedef struct { inner_t a; byte b; } outer_t; ";
+    let scope = scope_of_sv(&format!(
+        "{types}localparam int R[2] = '{{1, 2}}; int i; \
+         localparam int A[2][2] = '{{0: R, 1: R, int: i}};"
+    ));
+    for (expression, expected) in [("A[0][0]", 1), ("A[1][1]", 2)] {
+        assert_eq!(eval_sv(&scope, expression).to_i128(), Some(expected));
+    }
+    for (body, message) in [
+        (
+            "outer_t S; S = '{int: 7}; return S.a.x;",
+            "gives no value to member `a.y` of `struct { struct { int x, byte y } a, byte b }` and has no `default`",
+        ),
+        (
+            "outer_t S; S = '{int: Z, default: 0}; return S.a.x;",
+            "`Z` is not a name this scope knows",
+        ),
+    ] {
+        let source = format!(
+            "module m;\n{types}{outer}function automatic int f(); {body} endfunction\nlocalparam P = f();\nendmodule\n"
+        );
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{body}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get("P").is_none(), "{body}");
+        assert_eq!(
+            diagnostics.errors().len(),
+            1,
+            "{body}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            diagnostics.errors()[0].message.contains(message),
+            "{body}: {}",
+            diagnostics.errors()[0].message
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{body}: {:?}",
+            diagnostics.messages()
         );
     }
 }
@@ -4425,53 +4747,6 @@ fn an_exactly_typed_default_takes_a_whole_slot_that_a_type_key_reaches_into() {
         ("D[1][0]", 10),
     ] {
         assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
-    }
-}
-
-#[test]
-fn array_pattern_defaults_cannot_hide_recursive_type_keys() {
-    for (declarations, construct) in [
-        (
-            "typedef struct packed { byte h, l; } word_t;",
-            "'{byte: 1, default: '0}",
-        ),
-        (
-            "typedef int word_t[1:0]; localparam int R[4:5] = '{10, 20};",
-            "'{int: 7, default: R}",
-        ),
-        (
-            "typedef logic [3:0] nibble_t; typedef logic [1:0][3:0] word_t;",
-            "'{nibble_t: 1, 0: 8'ha5, default: '0}",
-        ),
-        (
-            "typedef byte byte_t; typedef byte_t [1:0] word_t;",
-            "'{byte_t: 1, default: '0}",
-        ),
-        (
-            "typedef struct packed { byte h, l; } pair_t; typedef struct packed { pair_t p; bit flag; } word_t;",
-            "'{byte: 1, default: '0}",
-        ),
-    ] {
-        let source = format!("module m;\n{declarations}\nlocalparam word_t A[2] = {construct};\nendmodule\n");
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
-        let unsupported = diagnostics.unsupported_constructs();
-        assert!(
-            diagnostics.errors().is_empty() && unsupported.len() == 1 && scope.get("A").is_none(),
-            "{declarations} {construct}: {:?}",
-            diagnostics.messages()
-        );
-        let reported = &unsupported[0];
-        assert!(reported.message.contains("recursive type and default matching"));
-        assert_eq!(
-            &source[reported.range.start.as_usize()..reported.range.end.as_usize()],
-            construct
-        );
     }
 }
 
@@ -5463,21 +5738,6 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
             "localparam int A = '{1};",
             "'{1}",
             "an assignment pattern for a value of type `int`",
-        ),
-        (
-            "typedef struct { int x; } A; typedef struct { A a; byte b; } B; localparam B S = '{int: 7, default: 0};",
-            "'{int: 7, default: 0}",
-            "recursive type and default matching",
-        ),
-        (
-            "typedef struct { int x; } A; typedef struct { A a; } B; localparam B S = '{int: 7};",
-            "'{int: 7}",
-            "recursive type and default matching",
-        ),
-        (
-            "typedef struct { int a[2]; } B; localparam B S = '{default: 7};",
-            "'{default: 7}",
-            "recursive type and default matching",
         ),
         (
             "typedef struct packed { logic [3:0] a, b; } p_t; localparam p_t P = '{1, 2};",
