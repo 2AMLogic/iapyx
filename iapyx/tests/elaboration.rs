@@ -2295,6 +2295,153 @@ endmodule",
 }
 
 #[test]
+fn an_explicit_input_starts_a_new_constant_function_port_type() {
+    for (ports, width) in [
+        ("input integer a, input b, c", 1),
+        ("input integer a, b, c", 5),
+        ("input integer a, input logic b, c", 1),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  function automatic integer f({ports}); return b | c; endfunction
+  localparam N = f(0, 4, 4);
+  wire [N:0] w;
+endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{ports}: {}", found.render());
+        assert!(found.design.is_complete(), "{ports}: {}", found.render());
+        let wire = found.design.object(object(&found, "top.w"));
+        assert_eq!(found.design.r#type(wire.ty).width(), Some(width), "{ports}");
+    }
+}
+
+#[test]
+fn named_procedural_blocks_shadow_functions_in_the_scope_that_declares_them() {
+    for (process, hides) in [
+        ("initial begin : width end", true),
+        ("always @(*) begin : width end", true),
+        ("initial fork : width join", true),
+        ("initial begin if (1) begin : width end end", true),
+        ("initial begin : outer_proc begin : width end end", false),
+        ("initial begin integer i; begin : width end end", false),
+        ("initial for (int i=0; i<1; i++) begin : width end", false),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  function int width(input int x); return x; endfunction
+  localparam Good = width(1);
+  if (1) begin : g
+    {process}
+    localparam N = width(3);
+  end
+endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(
+            has(
+                &errors,
+                "top.sv:6:20: `width` names a declaration that is not a function"
+            ),
+            hides,
+            "{process}: {}",
+            found.render()
+        );
+        let expected = (!hides).then(|| Const::int(3, 32, true));
+        assert!(
+            matches!(
+                &found.design.object(object(&found, "top.g.N")).kind,
+                ObjKind::Param { value, .. } if *value == expected
+            ),
+            "{process}: {}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn invalid_constant_function_bodies_are_rejected_on_untaken_paths() {
+    for (statement, column, message) in [
+        ("f <= 1;", 17, "a nonblocking assignment"),
+        ("fork f = 1; join", 17, "a parallel block"),
+        ("f = v;", 21, "`v` is a variable"),
+        ("f = top.Q;", 21, "shall not read a hierarchical name"),
+        ("v = x;", 17, "shall only assign its own variables"),
+        ("top.v = x;", 17, "shall not assign a hierarchical name"),
+        ("f = $size(v, v);", 30, "`v` is a variable"),
+        ("f = x ? x : v;", 29, "`v` is a variable"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  integer v;
+  localparam Q = 2;
+  function automatic int f(input int x);
+    if (x == 0) {statement} else f = x;
+  endfunction
+  localparam N = f(4);
+endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{statement}: {}", found.render());
+        assert!(
+            errors[0].starts_with(&format!("top.sv:5:{column}: ")),
+            "{statement}: {}",
+            found.render()
+        );
+        assert!(
+            errors[0].contains(message),
+            "{statement}: {}",
+            found.render()
+        );
+        assert!(matches!(
+            &found.design.object(object(&found, "top.N")).kind,
+            ObjKind::Param { value: None, .. }
+        ));
+    }
+}
+
+#[test]
+fn checking_untaken_paths_respects_local_scopes_and_does_not_evaluate_them() {
+    let found = systemverilog(
+        "module top;
+  integer v;
+  function automatic int f(input int x);
+    if (x == 0) begin : unused
+      int v = 3;
+      for (int i = 0; i < x; i++) v += i;
+      return v + N;
+    end
+    return x + $bits(v);
+  endfunction
+  localparam N = f(4);
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    assert!(matches!(&found.design.object(object(&found, "top.N")).kind,
+        ObjKind::Param { value: Some(value), .. } if *value == Const::int(36, 32, true)));
+
+    let found = systemverilog(
+        "module top;
+  integer v;
+  function automatic int f(input int x);
+    if (x == 0) begin int v; return v; end
+    if (x == 1) return v;
+    return x;
+  endfunction
+  localparam N = f(4);
+endmodule",
+    );
+    assert!(
+        has(
+            &problems(&found, Severity::Error),
+            "top.sv:5:24: `v` is a variable"
+        ),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
 fn timing_controls_in_untaken_function_statements_are_reported_at_the_control() {
     for (statement, column, what) in [
         ("#1 f = 4;", 17, "timing control"),

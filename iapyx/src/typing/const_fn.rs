@@ -8,6 +8,8 @@
 //! name is not read. Every statement and every pass of a loop costs a step
 //! of a budget, so a loop that never ends is reported, not waited for.
 
+mod validate;
+
 use std::collections::BTreeMap;
 
 use iapyx_syntax::ast::{self, AstNode};
@@ -190,18 +192,8 @@ impl Evaluator<'_> {
                 );
             }
         }
-        // Timing controls are forbidden even in branches these arguments skip.
-        for node in function.syntax().descendants() {
-            let message = match node.kind() {
-                SyntaxKind::DELAY_CONTROL | SyntaxKind::EVENT_CONTROL | SyntaxKind::CYCLE_DELAY => {
-                    "a timing control in a constant function"
-                }
-                SyntaxKind::WAIT_STMT | SyntaxKind::WAIT_ORDER_STMT => {
-                    "a wait in a constant function"
-                }
-                _ => continue,
-            };
-            return self.error(node.text_range(), message);
+        if let Err((range, message)) = validate::body(function, declaring_scope) {
+            return self.error(range, message);
         }
         // A declaration's initializer can call another constant function too.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
@@ -259,6 +251,8 @@ impl Evaluator<'_> {
             let body_type = declared.get(&port_name).filter(|_| explicit.is_none());
             if let Some(base) = explicit {
                 previous = base;
+            } else if port.direction().is_some() {
+                previous = DataType::logic();
             }
             let port_type = if let Some(ty) = body_type {
                 ty.clone()
@@ -1083,13 +1077,7 @@ impl Frame {
             self.bindings.get(name),
             Some(Local::Variable(_) | Local::FunctionResult(_))
         ) {
-            return report(
-                evaluator,
-                expression.text_range(),
-                format!(
-                    "a constant function shall only assign its own variables, its arguments and its name, and `{name}` is none of them"
-                ),
-            );
+            return report(evaluator, expression.text_range(), invalid_target(name));
         }
         Ok((name.clone(), path.selects().collect()))
     }
@@ -1250,6 +1238,10 @@ impl Frame {
         }
         Ok(Flow::Next)
     }
+}
+
+fn invalid_target(name: &str) -> String {
+    format!("a constant function shall only assign its own variables, its arguments and its name, and `{name}` is none of them")
 }
 
 /// Reports and fails.

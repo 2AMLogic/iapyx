@@ -25,7 +25,7 @@ use crate::elab::plan::{loc, simple_name, Plan, Value};
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
 };
-use crate::typing::scope::{Binding, Resolver};
+use crate::typing::scope::{Binding, ConstantName, Resolver};
 use crate::typing::time::{Measure, TimeScale, TimeUnit};
 use crate::typing::{Diagnostics, Evaluator, Value as Typed};
 
@@ -60,6 +60,39 @@ fn named_declarator(node: &SyntaxNode, name: &str) -> Option<ast::DeclItem> {
         .find(|item| item.name().is_some_and(|text| simple_name(text) == name))
 }
 
+/// Which block names the process declares in its enclosing scope. Plain
+/// begin/end and control statements can wrap such a block without naming it.
+fn process_declares(process: &SyntaxNode, name: &str) -> bool {
+    use SyntaxKind::*;
+    let mut pending = vec![process.clone()];
+    while let Some(node) = pending.pop() {
+        if matches!(node.kind(), SEQ_BLOCK | PAR_BLOCK | STMT) {
+            if let Some(label) = node.child_text(NAME) {
+                if simple_name(label) == name {
+                    return true;
+                }
+                continue;
+            }
+            if node.child_node(BLOCK_ITEM).is_some() {
+                continue;
+            }
+        }
+        match node.kind() {
+            FOREACH_STMT => continue,
+            FOR_STMT
+                if node
+                    .child_node(FOR_SPEC)
+                    .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()) =>
+            {
+                continue
+            }
+            EXPR | LVALUE | ATTRIBUTE => continue,
+            _ => pending.extend(node.children()),
+        }
+    }
+    false
+}
+
 fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declaration> {
     let named = |declared: &str| simple_name(declared) == name;
     let node = item.syntax();
@@ -85,6 +118,7 @@ fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declar
         .child_node(SyntaxKind::NAME)
         .and_then(|node| node.first_token_text().map(simple_name))
         .is_some_and(|declared| declared == name)
+        || matches!(item, Item::Process(process) if process_declares(process, name))
         || matches!(item, Item::Instantiation(inst) if inst.instances().any(|i| i.name().is_some_and(named)));
     is_named.then_some(Declaration::Other)
 }
@@ -272,6 +306,16 @@ impl ScopeView<'_, '_> {
 }
 
 impl Resolver for ScopeView<'_, '_> {
+    fn constant_name(&self, name: &str) -> ConstantName {
+        match self.scopes.declaration(self.id, &simple_name(name)) {
+            Some((_, Declaration::Parameter(_) | Declaration::Index(_))) => {
+                ConstantName::ConstantOrType
+            }
+            Some((_, Declaration::Object { .. })) => ConstantName::Variable,
+            _ => ConstantName::Other,
+        }
+    }
+
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         let [name] = path else {
             return None;

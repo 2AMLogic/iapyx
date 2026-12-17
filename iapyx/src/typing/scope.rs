@@ -67,12 +67,33 @@ impl Binding {
     }
 }
 
+/// How a name in the declaring scope may be used by a constant function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConstantName {
+    /// A constant or a type can supply a value or a member.
+    ConstantOrType,
+    /// A net, variable or port has a type, but its value is unavailable.
+    Variable,
+    /// An unknown name or a declaration outside the value/type namespace.
+    Other,
+}
+
 /// What a path names in a scope.
 pub trait Resolver {
     /// What `path` names, its segments outermost first: `top.u1.P` is
     /// `["top", "u1", "P"]` and `pkg::T` is `["pkg", "T"]`. `None` when the
     /// scope does not know the path.
     fn lookup(&self, path: &[&str]) -> Option<Binding>;
+
+    /// Classifies a free name without requiring its parameter value. A lazy
+    /// resolver can validate an untaken branch without evaluating that branch.
+    fn constant_name(&self, name: &str) -> ConstantName {
+        match self.lookup(&[name]) {
+            Some(Binding::Value { value: None, .. }) => ConstantName::Variable,
+            Some(Binding::Value { .. } | Binding::Type(_)) => ConstantName::ConstantOrType,
+            _ => ConstantName::Other,
+        }
+    }
 
     /// The function `path` names. A scope where a value shadows a function's
     /// name, as a constant function's own name does inside its body,
@@ -109,6 +130,10 @@ pub trait Resolver {
 }
 
 impl Resolver for &dyn Resolver {
+    fn constant_name(&self, name: &str) -> ConstantName {
+        (**self).constant_name(name)
+    }
+
     fn is_constant_function(&self) -> bool {
         (**self).is_constant_function()
     }

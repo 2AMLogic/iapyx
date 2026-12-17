@@ -197,17 +197,20 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   reads takes the value the instance gives it, and a cycle through the call
   is reported. A declaration's packed and unpacked bounds can call a
   constant function. The nearest declaration supplies the callee or
-  argument name, including when a named generate block hides an enclosing
-  function. Time literals use the module's effective time scale.
+  argument name. A named generate or procedural block can hide a function
+  in an enclosing scope. Time literals use the module's effective time scale.
   A call to a function declared in a generate block is an error
   (IEEE 1800 §13.4.3). A function executed by a constant expression,
   including through a nested call, is read. When a `defparam` changes the
   hierarchy, function uses come from the final hierarchy and from resolving
   the targets and values of the applied overrides. An unused function, a task, and a
   call of either outside a constant expression are reported as unread.
-  Constant calls require input ports. A timing control is an error even in
-  an untaken branch. A nonblocking assignment, a hierarchical name, or
-  a read of a module variable in the body is an error at its source.
+  Constant calls require input ports. In `input integer a, b`, both
+  formals are integers. In `input integer a, input b`, `b` is one bit.
+  A timing control, parallel block, nonblocking assignment, hierarchical
+  value reference, or read of a module variable is diagnosed at its source
+  even in an untaken branch. A type query such as `$bits(v)` can use a
+  module variable's declared width.
   Icarus Verilog 13.0 also rejects a constant function that reads a parameter declared after
   the function; Verilator 5.054 and iapyx read it, as they read a
   parameter declared after the expression that uses it.

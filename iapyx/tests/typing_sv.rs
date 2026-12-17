@@ -2162,7 +2162,7 @@ fn keyed_assignment_patterns_of_struct_constants() {
 #[test]
 fn a_constant_function_initializes_a_local_struct_with_a_keyed_pattern() {
     let scope = scope_of_sv(
-        "localparam N = 1; \
+        "localparam N = 1; int b; \
          typedef struct { int a; byte b; logic [7:0] c; } s_t; \
          function automatic int init(input int i); s_t L = '{b: i + 9, c: i, default: 4}; \
          return L.a * 100 + L.b * 10 + L.c; endfunction \
