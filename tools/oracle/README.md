@@ -9,7 +9,7 @@ build and run the same pair.
 | [`pins.toml`](pins.toml) | The one file the versions live in: `version`, `url` and `sha256` per tool |
 | [`oracle`](oracle) | The one script that builds, caches and verifies them |
 | [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
-| [`pin.rs`](pin.rs) | The check that a simulator on `PATH` reports its pinned version, which the value library's, the preprocessor's and the typing's differential tests and the syntax parser's conformance test each include with `#[path]` |
+| [`pin.rs`](pin.rs) | The check that a simulator on `PATH` reports its pinned version, and the lookup the value and typing differential tests share that reports a simulator missing from `PATH`: a local run skips it and a run under `IAPYX_REQUIRE_ORACLES` fails. The value library's, the preprocessor's, the elaboration and name resolution's and the typing's differential tests and the syntax parser's and elaboration's conformance tests each include the file with `#[path]` |
 | `iverilog`, `vvp`, `verilator` | Symlinks that run the pinned binaries through the script |
 | [`smoke/`](smoke) | A counter design both references run in CI, checked against `expected.txt` |
 | [`tests/`](tests) | Unit and end-to-end tests for the script; they need no network and no real simulator |
