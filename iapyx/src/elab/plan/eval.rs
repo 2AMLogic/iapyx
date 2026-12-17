@@ -1260,7 +1260,34 @@ fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         return unsupported(cx, node, "a concatenation wider than 2^22 bits");
     }
     let references: Vec<&Vec4> = parts.iter().collect();
-    Value::Int(Vec4::concat(&references), Sign::Unsigned)
+    match selected(cx, Vec4::concat(&references), node) {
+        Ok(bits) => Value::Int(bits, Sign::Unsigned),
+        Err(value) => value,
+    }
+}
+
+/// The one select a concatenation and a replication take, `{a, b}[i]` and
+/// `{n{a}}[i]` (IEEE 1800-2017 Annex A.8.1, A.8.4): the operands give an
+/// unsigned vector (§11.4.12), which the select reads as it reads a
+/// four-state constant of a name (§11.5.1). A second select is in no
+/// production and is reported where it stands.
+fn selected(cx: &mut impl Constants, bits: Vec4, node: &SyntaxNode) -> Result<Vec4, Value> {
+    let mut selects = node.child_nodes(SELECT);
+    let Some(select) = selects.next() else {
+        return Ok(bits);
+    };
+    let selected = match part_select(cx, &bits, None, false, &select) {
+        Value::Int(selected, _) => selected,
+        value => return Err(value),
+    };
+    match selects.next() {
+        None => Ok(selected),
+        Some(second) => Err(unsupported(
+            cx,
+            &second,
+            "a second select of a concatenation or a replication",
+        )),
+    }
 }
 
 /// `{n{...}}`: `Ok(None)` for a count of zero, which is legal inside a
@@ -1291,6 +1318,13 @@ fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<Vec4
                 cx,
                 node,
                 "a replication whose count is not a known nonnegative integer",
+            ));
+        }
+        if node.child_node(SELECT).is_some() {
+            return Err(unsupported(
+                cx,
+                node,
+                "a select of a replication with a zero count",
             ));
         }
         return Ok(None);
@@ -1324,7 +1358,7 @@ fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<Vec4
     match total {
         Some(total) if total <= 1 << 22 => {
             let references: Vec<&Vec4> = parts.iter().collect();
-            Ok(Some(Vec4::concat(&references).replicate(count)))
+            selected(cx, Vec4::concat(&references).replicate(count), node).map(Some)
         }
         Some(_) => Err(unsupported(cx, node, "a replication wider than 2^22 bits")),
         None => Err(unsupported(cx, node, "a replication whose width overflows")),
