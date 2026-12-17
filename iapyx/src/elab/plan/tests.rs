@@ -96,6 +96,8 @@ fn a_specparam_takes_its_value_from_its_declaration_in_each_instance() {
 fn specparam_initializers_use_earlier_values_in_size_queries_and_escaped_names() {
     let design = design(concat!(
         "module top;\n",
+        "  function integer f(input integer D); return \\D +1; endfunction\n",
+        "  specparam FromLocal=f(3);\n",
         "  parameter P = 1;\n",
         "  specparam [7:0] \\D = \\P +1;\n",
         "  specparam X = D+1, Y = \\X +1, Z = \\D +1;\n",
@@ -109,6 +111,7 @@ fn specparam_initializers_use_earlier_values_in_size_queries_and_escaped_names()
         design.render_diagnostics()
     );
     for (name, value) in [
+        ("FromLocal", "4"),
         ("X", "3"),
         ("Y", "4"),
         ("Z", "3"),

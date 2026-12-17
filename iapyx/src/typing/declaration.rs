@@ -1070,7 +1070,7 @@ struct EnumScope<'a> {
 
 impl Resolver for EnumScope<'_> {
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
-        if self.members.lookup(&[name]).is_some() {
+        if self.members.get(name).is_some() {
             None
         } else {
             self.outer.reference_error(name, at)

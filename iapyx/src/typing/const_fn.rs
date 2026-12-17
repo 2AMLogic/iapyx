@@ -73,7 +73,7 @@ struct Locals<'a> {
 
 impl Resolver for Locals<'_> {
     fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
-        if self.bindings.contains_key(name) {
+        if self.bindings.contains_key(identifier_key(name)) {
             None
         } else {
             self.parent.reference_error(name, at)
