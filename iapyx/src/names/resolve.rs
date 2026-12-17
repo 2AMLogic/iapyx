@@ -40,7 +40,7 @@ pub(crate) enum Miss {
 }
 
 /// Where a name is used: its file and where it starts.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Use {
     pub file: FileId,
     pub start: TextSize,
@@ -55,7 +55,7 @@ impl Use {
     }
 
     fn follows(self, file: FileId, declaration: &SyntaxNode) -> bool {
-        (file, declaration.text_range().start) < (self.file, self.start)
+        Self::at(file, declaration) < self
     }
 }
 
@@ -472,15 +472,6 @@ struct At {
     scope: ScopeId,
 }
 
-/// Whether an unpacked dimension is the unsized `[]`: no range, no size,
-/// and neither `$` nor `*` (IEEE 1800 A.2.5).
-fn is_unsized(dimension: &SyntaxNode) -> bool {
-    !dimension
-        .children_with_tokens()
-        .any(|child| matches!(child.kind(), DOLLAR | STAR))
-        && ast::exprs(dimension).next().is_none()
-}
-
 /// The bounds of an unpacked dimension of a fixed-size array, `[size]` or
 /// `[left:right]` (IEEE 1800 §7.6, A.2.5), as the scope `scope` of the
 /// elaboration plan reads its constant expressions: `size` alone, or `left`
@@ -700,6 +691,9 @@ fn declared_before(t: &Tables, scope: ScopeId, symbol: SymbolId, used: Option<Us
         return true;
     };
     let declaration = &t.symbols[symbol];
+    if let Some((file, node)) = t.scopes[scope].explicit_import_sites.get(&declaration.name) {
+        return used.follows(*file, node);
+    }
     if declaration.scope != scope || used.follows(declaration.file, &declaration.node) {
         return true;
     }
@@ -755,6 +749,13 @@ struct WildcardBinding {
     packages: Vec<ElementId>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ActiveWildcard {
+    symbol: SymbolId,
+    package: ElementId,
+    used: Use,
+}
+
 /// Finds the simple name `name` as seen from `start`: each scope up to
 /// `$unit`, its declarations, then its wildcard imports (§23.8). A
 /// declaration that follows the use is not visible to it (§6.5, §23.7), so
@@ -769,11 +770,19 @@ fn lookup(
     let mut scope = Some(start);
     let mut later = None;
     while let Some(id) = scope {
-        if let Some(&symbol) = t.scopes[id].symbols.get(name) {
-            if declared_before(t, id, symbol, used) {
+        let current = &t.scopes[id];
+        let active = current
+            .active_wildcards
+            .get(name)
+            .filter(|active| used.is_none_or(|used| used >= active.used));
+        if let Some(&symbol) = current.symbols.get(name) {
+            let explicit = current.explicit_import_sites.contains_key(name);
+            if declared_before(t, id, symbol, used) && !(explicit && active.is_some()) {
                 return Ok((symbol, None));
             }
-            later = later.or(Some(symbol));
+            if !explicit {
+                later = later.or(Some(symbol));
+            }
         }
         if let Some(base) = t.scopes[id]
             .element
@@ -783,8 +792,11 @@ fn lookup(
                 return Ok((member, None));
             }
         }
+        if let Some(active) = active {
+            return Ok((active.symbol, None));
+        }
         let mut found: Vec<(ElementId, SymbolId)> = Vec::new();
-        for import in &t.scopes[id].wildcard_imports {
+        for import in &current.wildcard_imports {
             if let Some(candidate) = wildcard_candidate(t, import, name, used) {
                 if !found.contains(&candidate) {
                     found.push(candidate);
@@ -992,6 +1004,7 @@ impl Builder {
                 self.resolve_imports(scope);
                 self.resolve_base(scope);
             }
+            self.activate_wildcards(&scopes);
             for &scope in &scopes {
                 self.resolve_types(scope);
             }
@@ -1005,6 +1018,7 @@ impl Builder {
             self.resolve_imports(scope);
             self.resolve_base(scope);
         }
+        self.activate_wildcards(&other);
         for &scope in &other {
             self.resolve_types(scope);
             if let Some(element) = self.scopes[scope].element {
@@ -1019,13 +1033,14 @@ impl Builder {
         for scope in other {
             self.resolve_names(scope);
         }
+        self.check_wildcard_conflicts();
     }
 
     /// An interface port declares unpacked dimensions (IEEE 1800 A.1.3),
     /// each a constant range or a constant expression (A.2.5), so that each
     /// dimension of the port has a size to compare with the dimension of the
-    /// array connected to it (§23.3.3.5). The unsized dimension `[]`, that of
-    /// a variable, is reported where it is written.
+    /// array connected to it (§23.3.3.5). Variable dimensions are reported
+    /// where they are written.
     fn check_port_dimensions(&mut self) {
         for symbol in 0..self.symbols.len() {
             let declaration = &self.symbols[symbol];
@@ -1038,15 +1053,27 @@ impl Builder {
                 .element_of(declaration.scope)
                 .map_or(String::new(), |element| self.elements[element].name.clone());
             for dimension in self.dimensions_of(symbol) {
-                if is_unsized(&dimension) {
-                    self.error(
-                        file,
-                        dimension.text_range(),
-                        format!(
-                            "the interface port `{port}` of `{owner}` declares an unsized dimension `[]`: each dimension of an array of interface ports shall have a size"
-                        ),
-                    );
-                }
+                let Some(dimension) = ast::UnpackedDimension::cast(dimension) else {
+                    continue;
+                };
+                let kind = if dimension.is_unbounded() {
+                    "an unsized"
+                } else if dimension.is_associative() {
+                    "an associative array"
+                } else if dimension.is_queue() {
+                    "a queue"
+                } else {
+                    continue;
+                };
+                let node = dimension.syntax();
+                let text = node.text();
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "the interface port `{port}` of `{owner}` declares {kind} dimension `{text}`: each dimension of an array of interface ports shall have a size"
+                    ),
+                );
             }
         }
     }
@@ -1206,7 +1233,14 @@ impl Builder {
         let (symbol, wildcard) = lookup(&self.tables(), scope, name, used)?;
         if let Some(binding) = wildcard {
             if let Some(used) = used {
-                self.later_declaration(binding.scope, name, binding.packages[0], used);
+                self.scopes[binding.scope].active_wildcards.insert(
+                    name.to_owned(),
+                    ActiveWildcard {
+                        symbol,
+                        package: binding.packages[0],
+                        used,
+                    },
+                );
             }
             if self.scopes[binding.scope].kind == ScopeKind::Package {
                 for package in binding.packages {
@@ -1221,35 +1255,86 @@ impl Builder {
         Ok(symbol)
     }
 
-    /// "If a wildcard imported symbol is made locally visible in a scope, any
-    /// later locally visible declaration of the same name in that scope shall
-    /// be illegal" (IEEE 1800 §26.3). A reference at `used` binds a symbol
-    /// from the wildcard import of `package` in `source`, while `source`
-    /// declares `name` after the reference: that declaration is reported
-    /// once, where it is written, naming the reference.
-    fn later_declaration(&mut self, source: ScopeId, name: &str, package: ElementId, used: Use) {
-        let Some(&later) = self.scopes[source].symbols.get(name) else {
-            return;
-        };
-        if !self.shadowed_imports.insert(later) {
+    /// The first reference makes a wildcard candidate locally visible
+    /// (§26.3). Collect lexical uses in source order because type and name
+    /// resolution visit different kinds of references in separate passes,
+    /// and a nested scope can use a name before a later use in its parent.
+    fn activate_wildcards(&mut self, scopes: &[ScopeId]) {
+        if !self.scopes.iter().any(|scope| {
+            scope.wildcard_imports.len() > 1
+                || (!scope.wildcard_imports.is_empty() && !scope.explicit_import_sites.is_empty())
+        }) {
             return;
         }
-        let package = &self.elements[package].name;
-        let range = self.symbols[later].node.text_range();
-        let file = self.symbols[later].file;
-        let reference = self.position(used.file, super::TextRange::new(used.start, used.start));
-        let reference = if used.file == file {
-            reference
-        } else {
-            format!("{}:{reference}", self.files[used.file].name)
-        };
-        self.error(
-            file,
-            range,
-            format!(
-                "`{name}` is declared after a reference made it locally visible from package `{package}` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at {reference})"
-            ),
-        );
+        self.wildcard_uses = Some(Vec::new());
+        for &scope in scopes {
+            self.resolve_names(scope);
+            for pending in &self.types[scope] {
+                let Some(&symbol) = pending.symbols.first() else {
+                    continue;
+                };
+                let file = self.symbols[symbol].file;
+                let name = if pending.node.kind() == PATH_EXPR {
+                    let parsed = path::parse(&pending.node);
+                    Self::lexical_path_use(self.unit, scope, file, &parsed)
+                } else {
+                    path::identifier(&pending.node)
+                        .map(|name| (scope, name, Use::at(file, &pending.node)))
+                };
+                self.wildcard_uses.as_mut().unwrap().extend(name);
+            }
+        }
+        let mut uses = self.wildcard_uses.take().unwrap();
+        uses.sort_by_key(|(_, _, used)| *used);
+        for (scope, name, used) in uses {
+            let _ = self.lookup(scope, &name, Some(used));
+        }
+    }
+
+    /// A locally visible wildcard name conflicts with a subsequent local
+    /// declaration or an explicit import of a different symbol (§26.3).
+    fn check_wildcard_conflicts(&mut self) {
+        let mut conflicts = Vec::new();
+        for scope in &self.scopes {
+            for (name, active) in &scope.active_wildcards {
+                let Some(&symbol) = scope.symbols.get(name) else {
+                    continue;
+                };
+                let definition = &self.symbols[symbol];
+                let explicit = scope.explicit_import_sites.get(name);
+                let (file, node) = match explicit {
+                    Some((file, node)) if symbol != active.symbol => (*file, node),
+                    Some(_) => continue,
+                    None => (definition.file, &definition.node),
+                };
+                if active.used.follows(file, node) {
+                    continue;
+                }
+                let package = &self.elements[active.package].name;
+                let range = node.text_range();
+                let used = active.used;
+                let reference =
+                    self.position(used.file, super::TextRange::new(used.start, used.start));
+                let reference = if used.file == file {
+                    reference
+                } else {
+                    format!("{}:{reference}", self.files[used.file].name)
+                };
+                let message = if explicit.is_some() {
+                    format!(
+                        "explicit import of `{name}` conflicts with the wildcard import from package `{package}` made locally visible by the reference at {reference}"
+                    )
+                } else {
+                    format!(
+                        "`{name}` is declared after a reference made it locally visible from package `{package}` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at {reference})"
+                    )
+                };
+                conflicts.push((file, range, message));
+            }
+        }
+        for (file, range, message) in conflicts {
+            self.error(file, range, message);
+        }
     }
 
     /// Where the name `node` is used, for the order of declarations; `None`
@@ -1344,6 +1429,10 @@ impl Builder {
                 );
             } else {
                 self.scopes[scope].symbols.insert(name.clone(), original);
+                self.scopes[scope]
+                    .explicit_import_sites
+                    .entry(name.clone())
+                    .or_insert((file, node));
                 if self.scopes[scope].kind == ScopeKind::Package {
                     self.scopes[scope]
                         .imported
@@ -1934,7 +2023,7 @@ impl Builder {
                 let root = self.files[file].parse.syntax();
                 for item in root.children().collect::<Vec<_>>() {
                     match item.kind() {
-                        CONFIG_DECL => self.error(
+                        CONFIG_DECL if self.wildcard_uses.is_none() => self.error(
                             file,
                             item.text_range(),
                             "a configuration is not resolved by name resolution yet".to_owned(),
@@ -1952,11 +2041,13 @@ impl Builder {
         if let Some(element) = self.scopes[scope].element {
             let kind = self.elements[element].kind;
             if kind == ElementKind::Checker {
-                self.error(
-                    file,
-                    self.elements[element].node.text_range(),
-                    "a checker is not resolved by name resolution yet".to_owned(),
-                );
+                if self.wildcard_uses.is_none() {
+                    self.error(
+                        file,
+                        self.elements[element].node.text_range(),
+                        "a checker is not resolved by name resolution yet".to_owned(),
+                    );
+                }
                 return;
             }
             if !kind.is_instantiated() && kind != ElementKind::Package && kind != ElementKind::Class
@@ -1992,7 +2083,7 @@ impl Builder {
                                 .map(callees_of)
                                 .unwrap_or_default();
                         } else {
-                            if inner.kind() == ARG_LIST {
+                            if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
                                 self.named_arguments(scope, file, &inner, &callees);
                             }
                             self.walk(scope, file, &inner);
@@ -2013,22 +2104,36 @@ impl Builder {
                     }
                 }
                 MODULE_HEADER => self.walk_header(scope, file, &child),
-                NET_ASSIGN => self.walk_net_assignment(scope, file, &child),
+                NET_ASSIGN if self.wildcard_uses.is_none() => {
+                    self.walk_net_assignment(scope, file, &child);
+                }
                 INSTANTIATION => {
                     self.check_connections(scope, file, &child);
-                    self.walk(scope, file, &child);
+                    if self.wildcard_uses.is_some() {
+                        // The instantiated module name is in the definition
+                        // namespace. Its parameters and connections are lexical.
+                        for item in child.children().filter(|item| item.kind() != PATH_EXPR) {
+                            self.walk(scope, file, &item);
+                        }
+                    } else {
+                        self.walk(scope, file, &child);
+                    }
                 }
                 PORT_CONNECTION => self.implicit_connection(scope, file, &child),
-                BIND_DECL => self.error(
-                    file,
-                    child.text_range(),
-                    "a `bind` directive is not resolved by name resolution yet".to_owned(),
-                ),
-                COVERGROUP_DECL => self.error(
-                    file,
-                    child.text_range(),
-                    "a covergroup is not resolved by name resolution yet".to_owned(),
-                ),
+                BIND_DECL | COVERGROUP_DECL => {
+                    if self.wildcard_uses.is_none() {
+                        let construct = if child.kind() == BIND_DECL {
+                            "a `bind` directive"
+                        } else {
+                            "a covergroup"
+                        };
+                        self.error(
+                            file,
+                            child.text_range(),
+                            format!("{construct} is not resolved by name resolution yet"),
+                        );
+                    }
+                }
                 kind if opens_scope(kind) => {}
                 IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
                 _ => self.walk(scope, file, &child),
@@ -2094,6 +2199,36 @@ impl Builder {
             return;
         };
         if !self.elements[element].kind.is_instantiated() {
+            return;
+        }
+        if let Some(uses) = &mut self.wildcard_uses {
+            for instance in inst.child_nodes(INSTANCE) {
+                let Some(connections) = ast::Instance::from_syntax(instance).connections() else {
+                    continue;
+                };
+                let mut named = BTreeSet::new();
+                let mut wildcard = None;
+                for connection in connections.connections() {
+                    if connection.is_wildcard() {
+                        wildcard = Some(Use::at(file, connection.syntax()));
+                    } else if let Some(name) = connection
+                        .syntax()
+                        .child_node(NAME)
+                        .and_then(|name| path::identifier(&name))
+                    {
+                        named.insert(name);
+                    }
+                }
+                if let Some(used) = wildcard {
+                    uses.extend(
+                        self.elements[element]
+                            .ports
+                            .keys()
+                            .filter(|name| !named.contains(*name))
+                            .map(|name| (scope, name.clone(), used)),
+                    );
+                }
+            }
             return;
         }
         let body = self.elements[element].scope;
@@ -2466,6 +2601,10 @@ impl Builder {
         let Some(text) = path::identifier(&name) else {
             return;
         };
+        if let Some(uses) = &mut self.wildcard_uses {
+            uses.push((scope, text, Use::at(file, &name)));
+            return;
+        }
         let target = match self.lookup(scope, &text, self.used(file, &name)) {
             Ok(symbol) => Some(symbol),
             Err(miss) => {
@@ -2545,6 +2684,13 @@ impl Builder {
         if self.typed.contains(&node) || node.children().any(|child| self.typed.contains(&child)) {
             return;
         }
+        let parsed = path::parse(&node);
+        if let Some(uses) = &mut self.wildcard_uses {
+            if !self.binding_ports {
+                uses.extend(Self::lexical_path_use(self.unit, scope, file, &parsed));
+            }
+            return;
+        }
         let usage = if is_call {
             PathUse::Call
         } else if let Some(usage) = self.actual_uses.get(&(file, node.text_range())) {
@@ -2552,7 +2698,6 @@ impl Builder {
         } else {
             PathUse::Value
         };
-        let parsed = path::parse(&node);
         let Resolved {
             target,
             instance,
@@ -2567,6 +2712,24 @@ impl Builder {
             instance,
             sites,
         });
+    }
+
+    fn lexical_path_use(
+        unit: ScopeId,
+        scope: ScopeId,
+        file: FileId,
+        path: &Path,
+    ) -> Option<(ScopeId, String, Use)> {
+        let first = path.segments.first()?;
+        let (scope, segment) =
+            if first.system && first.text == "$unit" && path.links.first() == Some(&Link::Scope) {
+                (unit, path.segments.get(1)?)
+            } else if first.system || first.keyword.is_some() {
+                return None;
+            } else {
+                (scope, first)
+            };
+        Some((scope, segment.text.clone(), Use::at(file, &segment.node)))
     }
 
     fn resolve_path(

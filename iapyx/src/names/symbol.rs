@@ -203,6 +203,11 @@ pub struct Scope {
     pub symbols: BTreeMap<String, SymbolId>,
     /// The wildcard imports of the scope, in order.
     pub wildcard_imports: Vec<WildcardImport>,
+    /// Where each explicit binding was imported, independently of where its
+    /// original symbol was declared.
+    pub(crate) explicit_import_sites: BTreeMap<String, (FileId, SyntaxNode)>,
+    /// Wildcard names made locally visible by a reference (§26.3).
+    pub(crate) active_wildcards: BTreeMap<String, super::resolve::ActiveWildcard>,
     /// Actual imports by immediate source package, for export declarations.
     pub(crate) imported: BTreeMap<ElementId, BTreeMap<String, SymbolId>>,
     /// The `export` declarations of a package.

@@ -791,6 +791,75 @@ fn a_wildcard_import_only_participates_after_its_declaration() {
 }
 
 #[test]
+fn a_wildcard_name_stays_visible_after_a_second_wildcard_import() {
+    let packages =
+        "package a; parameter V = 1; endpackage\npackage b; parameter V = 2; endpackage\n";
+    for first_use in ["localparam W = V;", "initial begin $display(V); end"] {
+        let design = resolve(&format!(
+            "{packages}module top; import a::*; {first_use} import b::*; localparam X = V; endmodule"
+        ));
+        clean(&design);
+        let imported = Target::Symbol(design.symbols_of(body(&design, "a"))["V"]);
+        assert_eq!(nth_reference(&design, "V", 0), Some(imported));
+        assert_eq!(nth_reference(&design, "V", 1), Some(imported));
+        assert_eq!(
+            design.lookup(body(&design, "top"), "V"),
+            Some(design.symbols_of(body(&design, "a"))["V"])
+        );
+    }
+    let design = resolve(&format!(
+        "{packages}module V; endmodule\n\
+         module top; import a::*; V u(); import b::*; localparam X = V; endmodule"
+    ));
+    one_error(
+        &design,
+        &["`V` is ambiguous: it is exported by `a` and `b`"],
+    );
+
+    let design = resolve(&format!(
+        "{packages}module sink(input wire V); endmodule\n\
+         module top; import a::*; if (1) begin : g sink u(.*); end\n\
+         import b::*; localparam X = V; endmodule"
+    ));
+    clean(&design);
+    let imported = Target::Symbol(design.symbols_of(body(&design, "a"))["V"]);
+    assert_eq!(target(&design, ".*"), imported);
+    assert_eq!(target(&design, "V"), imported);
+}
+
+#[test]
+fn a_later_explicit_import_conflicts_with_an_activated_wildcard() {
+    let packages =
+        "package a; parameter V = 1; endpackage\npackage b; parameter V = 2; endpackage\n";
+    let design = resolve(&format!(
+        "{packages}module top; import a::*; localparam W = V;\n  import b::V;\n  localparam X = V; endmodule"
+    ));
+    one_error(
+        &design,
+        &["t.sv:4:10: error:", "explicit import", "`V`", "package `a`"],
+    );
+    let from_a = Target::Symbol(design.symbols_of(body(&design, "a"))["V"]);
+    assert_eq!(nth_reference(&design, "V", 0), Some(from_a));
+    assert_eq!(nth_reference(&design, "V", 1), Some(from_a));
+
+    let design = resolve(&format!(
+        "{packages}module top; import a::*; import b::V; localparam W = V; endmodule"
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "V"),
+        Target::Symbol(design.symbols_of(body(&design, "b"))["V"])
+    );
+    let design = resolve(&format!(
+        "{packages}module top; import a::*; localparam W = V; import a::V; localparam X = V; endmodule"
+    ));
+    clean(&design);
+    let from_a = Target::Symbol(design.symbols_of(body(&design, "a"))["V"]);
+    assert_eq!(nth_reference(&design, "V", 0), Some(from_a));
+    assert_eq!(nth_reference(&design, "V", 1), Some(from_a));
+}
+
+#[test]
 fn a_later_module_parameter_conflicts_with_a_wildcard_use() {
     let design = resolve(concat!(
         "package p; parameter int V = 1; endpackage\n",
@@ -2162,6 +2231,32 @@ fn an_interface_port_array_declares_the_size_of_each_dimension() {
             .all(|message| message.contains("declares an unsized dimension `[]`")),
         "{messages:?}"
     );
+}
+
+#[test]
+fn an_interface_port_array_rejects_associative_and_queue_dimensions() {
+    let program = |dimension| {
+        format!(
+            "interface bus; endinterface\n\
+             module leaf(bus p{dimension}); endmodule\n\
+             module top; bus q[3](); leaf u(.p(q)); endmodule"
+        )
+    };
+    for (dimension, kind) in [
+        ("[int]", "associative array"),
+        ("[*]", "associative array"),
+        ("[$]", "queue"),
+        ("[$:2]", "queue"),
+    ] {
+        one_error_at(
+            &program(dimension),
+            2,
+            dimension,
+            &[format!("{kind} dimension `{dimension}`")],
+        );
+    }
+    clean(&resolve(&program("[3]")));
+    clean(&resolve(&program("[2:0]")));
 }
 
 #[test]

@@ -118,10 +118,8 @@ pub(crate) struct Builder {
     /// element of an instance array and per iteration of a loop that repeats
     /// its declaration.
     pub(super) instance_scopes: Vec<Vec<plan::ScopeId>>,
-    /// The declarations reported because they follow a reference that made
-    /// a wildcard import of their name locally visible in their scope (IEEE
-    /// 1800 §26.3), so that each is reported once.
-    pub(super) shadowed_imports: BTreeSet<SymbolId>,
+    /// Lexical uses collected before resolving names in pass order.
+    pub(super) wildcard_uses: Option<Vec<(ScopeId, String, resolve::Use)>>,
     /// The declarations of methods outside their class, `function C::m`
     /// (IEEE 1800 §8.24), each with the scope it is written in, its file and
     /// the kind of subprogram it is, to give its body to the prototype the
@@ -193,7 +191,7 @@ impl Builder {
             actual_uses: HashMap::new(),
             plan: None,
             instance_scopes: Vec::new(),
-            shadowed_imports: BTreeSet::new(),
+            wildcard_uses: None,
             out_of_block: Vec::new(),
             out_of_block_bodies: BTreeMap::new(),
             extern_methods: BTreeSet::new(),
@@ -268,6 +266,8 @@ impl Builder {
             owner: None,
             symbols: BTreeMap::new(),
             wildcard_imports: Vec::new(),
+            explicit_import_sites: BTreeMap::new(),
+            active_wildcards: BTreeMap::new(),
             imported: BTreeMap::new(),
             exports: Vec::new(),
         });
