@@ -7,7 +7,8 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
+use crate::typing::data_type::{ArrayDimension, DataType, PackedArrayType, Range, VectorType};
+use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::literal;
 use crate::typing::scope::{Binding, ConstantName};
@@ -127,16 +128,18 @@ pub(crate) enum Index {
 /// What a select of a value takes from it.
 pub(crate) enum Selected {
     /// Bits of an integral type, where the selection places them.
-    Bits(Selection, u32),
+    Bits(Selection, DataType),
     /// An element of an unpacked array, at its position in the declared
     /// range; `None` for an index outside the range or one that is not known.
     Element(Option<usize>),
 }
 
-/// A selection's least significant storage position and its width in bits.
+/// Where a packed selection reads or writes, and how to read its bits.
 pub(crate) struct Selection {
     lsb: Option<i128>,
     width: u32,
+    sign: Sign,
+    fill: Bit,
 }
 
 impl Selection {
@@ -149,14 +152,14 @@ impl Selection {
         u32::try_from(self.lsb?.checked_add(i128::from(bit))?).ok()
     }
 
-    pub(crate) fn of(&self, base: &Vec4) -> Vec4 {
-        let mut selected = Vec4::unknown(self.width);
+    pub(crate) fn read(&self, base: &Vec4) -> Value {
+        let mut selected = Vec4::filled(self.width, self.fill);
         for bit in 0..self.width {
             if let Some(index) = self.position(bit).filter(|&i| i < base.width()) {
                 selected.set_bit(bit, base.bit(index));
             }
         }
-        selected
+        Value::Int(selected, self.sign)
     }
 
     /// Map a replacement bit back through every select to the original
@@ -197,6 +200,7 @@ impl Evaluator<'_> {
     pub(crate) fn eval(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let depth = self.spendings.depth.get();
         if depth >= self.options.max_depth {
+            self.diags.evaluation_limited = true;
             if self.spendings.depth_reported.replace(true) {
                 return Self::poison();
             }
@@ -650,12 +654,12 @@ impl Evaluator<'_> {
             Binding::Value { ty, value } => {
                 if value.is_none() && want {
                     let name = names[..len].join(".");
-                    let message = if self.scope.constant_name(&name) == ConstantName::Specparam {
-                        specparam_read(&name)
-                    } else {
-                        variable_read(&name)
-                    };
-                    return self.error(node.text_range(), message);
+                    if self.scope.constant_name(&name) == ConstantName::Specparam {
+                        return self.error(node.text_range(), specparam_read(&name));
+                    }
+                    self.diags
+                        .runtime_value_error(node.text_range(), variable_read(&name));
+                    return Self::poison();
                 }
                 (ty, value)
             }
@@ -780,17 +784,12 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         match self.selection(ty, select, want) {
-            Ok(Selected::Bits(selection, width)) => {
-                let selected =
-                    value
-                        .filter(|value| matches!(value, Value::Int(_, _)))
-                        .map(|value| {
-                            Value::Int(
-                                selection.of(value.bits().expect("an integral value")),
-                                Sign::Unsigned,
-                            )
-                        });
-                Evaluated::new(Self::selected_type(ty, width), selected)
+            Ok(Selected::Bits(selection, ty)) => {
+                let selected = value
+                    .as_ref()
+                    .and_then(Value::bits)
+                    .map(|bits| selection.read(bits));
+                Evaluated::new(ty, selected)
             }
             Ok(Selected::Element(position)) => {
                 let element = ty.array().expect("an array").element_type();
@@ -852,10 +851,14 @@ impl Evaluator<'_> {
             return Err(self.error(select.text_range(), format!("`{ty}` has no bits to select")));
         }
         let layout = PackedLayout::of(ty);
-        let (lsb, elements) = match (exprs.as_slice(), operator) {
+        let struct_array = matches!(
+            layout.element,
+            DataType::Struct(_) | DataType::PackedArray(_)
+        );
+        let (lsb, slice) = match (exprs.as_slice(), operator) {
             ([index], None) => match self.index_for(index, want) {
-                Index::Known { number } => (Some(layout.offset(number)), 1),
-                Index::Unknown => (None, 1),
+                Index::Known { number } => (Some(layout.offset(number)), None),
+                Index::Unknown => (None, None),
                 Index::Broken => return Err(Self::poison()),
             },
             ([msb, lsb], None) => match (self.index(msb), self.index(lsb)) {
@@ -872,10 +875,7 @@ impl Evaluator<'_> {
                             "the left bound of a part-select is on the wrong side of its right bound for the declared direction",
                         ));
                     }
-                    (
-                        Some(layout.offset(lsb)),
-                        msb.abs_diff(lsb).saturating_add(1),
-                    )
+                    (Some(layout.offset(lsb)), Some(Range::new(msb, lsb)))
                 }
                 (first, second) if first == Index::Broken || second == Index::Broken => {
                     return Err(Self::poison());
@@ -889,7 +889,7 @@ impl Evaluator<'_> {
             },
             ([base, len], Some(kind)) => {
                 let width = match self.index(len) {
-                    Index::Known { number } if number > 0 => number as u128,
+                    Index::Known { number } if number > 0 => number,
                     Index::Known { .. } => {
                         return Err(self.error(
                             select.text_range(),
@@ -904,21 +904,34 @@ impl Evaluator<'_> {
                     }
                     Index::Broken => return Err(Self::poison()),
                 };
-                let span = width as i128 - 1;
-                let lsb = match self.index_for(base, want) {
+                let span = width - 1;
+                let plus = kind == SyntaxKind::PLUS_COLON;
+                // A constant base fixes the type bounds of a struct-array slice.
+                // A variable base moves the selected bits within a fixed type.
+                let fixed_base = if struct_array {
+                    self.constant_slice_base(base)?
+                } else {
+                    None
+                };
+                let index = match fixed_base {
+                    Some(number) => Index::Known { number },
+                    None => self.index_for(base, want),
+                };
+                let lsb = match index {
                     Index::Known { number } => {
-                        let plus = kind == SyntaxKind::PLUS_COLON;
-                        let right = match (plus, layout.range.is_ascending()) {
-                            (true, true) => number.saturating_add(span),
-                            (false, false) => number.saturating_sub(span),
-                            _ => number,
-                        };
-                        Some(layout.offset(right))
+                        let offset = layout.offset(number);
+                        Some(if plus == layout.range.is_ascending() {
+                            offset.saturating_sub(
+                                span.saturating_mul(i128::from(layout.element_width)),
+                            )
+                        } else {
+                            offset
+                        })
                     }
                     Index::Unknown => None,
                     Index::Broken => return Err(Self::poison()),
                 };
-                (lsb, width)
+                (lsb, Some(layout.indexed_range(fixed_base, span, plus)))
             }
             _ => {
                 return Err(self.error(
@@ -927,65 +940,153 @@ impl Evaluator<'_> {
                 ));
             }
         };
-        let bits = elements.saturating_mul(u128::from(layout.element_width));
-        let width = u32::try_from(bits).unwrap_or(u32::MAX);
+        let elements = slice.map_or(1, |range| range.width());
+        let width = elements.saturating_mul(layout.element_width);
         if checked_width(width, "the select").is_err() {
             return Err(self.error(select.text_range(), "the select is too wide"));
         }
-        Ok(Selected::Bits(Selection { lsb, width }, width))
+        let selected_type = layout.selected(slice);
+        // Missing bits of a packed struct array take the selected type's
+        // default. Ordinary vector bit- and part-selects keep their X fill.
+        let fill = if struct_array && selected_type.is_two_state() {
+            Bit::Zero
+        } else {
+            Bit::X
+        };
+        let selection = Selection {
+            lsb,
+            width,
+            sign: selected_type.sign().unwrap_or_default(),
+            fill,
+        };
+        Ok(Selected::Bits(selection, selected_type))
     }
 
-    /// The type of `width` bits selected from a value of type `ty`: whole
-    /// elements of its first packed dimension, with the dimensions after it
-    /// kept, unsigned (IEEE 1800-2017 §7.4.3, §11.5.1).
-    pub(crate) fn selected_type(ty: &DataType, width: u32) -> DataType {
-        let layout = PackedLayout::of(ty);
-        let count = width / layout.element_width.max(1);
-        let mut dims = Vec::new();
-        if count > 1 {
-            dims.push(Range::new(i128::from(count) - 1, 0));
+    /// An indexed slice allows a variable base. Try its declaration-time value
+    /// for the result type, even when only typing a query such as `$left`.
+    /// The caller checks a nonconstant base in the normal expression scope.
+    fn constant_slice_base(&mut self, base: &SyntaxNode) -> Result<Option<i128>, Evaluated> {
+        let mut diagnostics = Diagnostics::new();
+        let mut probe = self.in_scope(self.constant_scope);
+        probe.probing_slice_base = true;
+        probe.diags = &mut diagnostics;
+        let index = probe.index_for(base, true);
+        if diagnostics.failed_constant_probe() {
+            self.diags.extend(diagnostics);
+            return Err(Self::poison());
         }
-        dims.extend(layout.rest);
-        DataType::Vector(VectorType {
-            element: layout.element,
-            sign: Sign::Unsigned,
-            dims,
+        Ok(match index {
+            Index::Known { number } if diagnostics.is_empty() => Some(number),
+            _ => None,
         })
     }
 }
 
 /// How the first packed dimension of an integral type is laid out in its
 /// bits: the declared range, the element of one index, and what follows.
-pub(crate) struct PackedLayout {
+struct PackedLayout {
     range: Range,
-    element: ElementType,
+    /// The type of one index of the first dimension: a vector's element,
+    /// unsigned, or the element a packed array repeats.
+    element: DataType,
     rest: Vec<Range>,
     /// The bits one index of the first dimension selects.
     element_width: u32,
 }
 
 impl PackedLayout {
-    pub(crate) fn of(ty: &DataType) -> Self {
-        if let DataType::Vector(vector) = ty {
-            if let Some((range, rest)) = vector.dims.split_first() {
-                let inner = rest.iter().fold(vector.element.width(), |bits, dim| {
-                    bits.saturating_mul(dim.width())
-                });
-                return Self {
-                    range: *range,
+    fn of(ty: &DataType) -> Self {
+        let (element, dims) = match ty {
+            DataType::Vector(vector) => (
+                DataType::Vector(VectorType {
                     element: vector.element,
-                    rest: rest.to_vec(),
-                    element_width: inner,
-                };
+                    sign: Sign::Unsigned,
+                    dims: Vec::new(),
+                }),
+                &vector.dims,
+            ),
+            DataType::PackedArray(array) if array.has_struct_elements() => {
+                ((*array.element).clone(), &array.dims)
             }
+            // Other integral types keep their flat bit-select layout.
+            _ => return Self::of_bits(ty),
+        };
+        let Some((range, rest)) = dims.split_first() else {
+            return Self::of_bits(ty);
+        };
+        let inner = rest
+            .iter()
+            .fold(element.bit_width().unwrap_or(0), |bits, dim| {
+                bits.saturating_mul(dim.width())
+            });
+        Self {
+            range: *range,
+            element,
+            rest: rest.to_vec(),
+            element_width: inner,
         }
-        // A scalar, an integer atom, a packed struct or an enum is a vector
-        // of bits `[width-1:0]`.
+    }
+
+    /// The layout of a type with no packed dimension of its own: one bit to
+    /// an index, over `[width-1:0]`.
+    fn of_bits(ty: &DataType) -> Self {
         Self {
             range: Range::new(i128::from(ty.bit_width().unwrap_or(1).max(1)) - 1, 0),
-            element: ElementType::Logic,
+            element: DataType::logic(),
             rest: Vec::new(),
             element_width: 1,
+        }
+    }
+
+    /// Bounds of a slice in the declared direction. A variable position
+    /// keeps the right bound of the declared dimension (IEEE 1800-2017 §7.4.6).
+    fn indexed_range(&self, base: Option<i128>, span: i128, plus: bool) -> Range {
+        let ascending = self.range.is_ascending();
+        let (bound, is_low) = match base {
+            Some(base) => (base, plus),
+            None => (self.range.right, !ascending),
+        };
+        // Keep the full width even when an out-of-range endpoint exceeds i128.
+        let low = if is_low {
+            bound.min(i128::MAX - span)
+        } else {
+            bound.saturating_sub(span)
+        };
+        let high = low + span;
+        if ascending {
+            Range::new(low, high)
+        } else {
+            Range::new(high, low)
+        }
+    }
+
+    /// An index removes the first dimension. A slice of a struct array
+    /// retains it, even for a single element (IEEE 1800-2017 §7.4.6).
+    fn selected(self, slice: Option<Range>) -> DataType {
+        let mut dims = self.rest;
+        match self.element {
+            DataType::Vector(mut vector) => {
+                // Vector part-selects use the existing zero-based bit range.
+                if let Some(range) = slice.filter(|range| range.width() > 1) {
+                    dims.insert(0, Range::new(i128::from(range.width()) - 1, 0));
+                }
+                vector.dims = dims;
+                DataType::Vector(vector)
+            }
+            element => {
+                if let Some(range) = slice {
+                    dims.insert(0, range);
+                }
+                if dims.is_empty() {
+                    element
+                } else {
+                    DataType::PackedArray(PackedArrayType {
+                        element: Box::new(element),
+                        sign: Sign::Unsigned,
+                        dims,
+                    })
+                }
+            }
         }
     }
 

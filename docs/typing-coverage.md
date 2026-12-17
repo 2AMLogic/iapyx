@@ -64,16 +64,16 @@ reported as unsupported where it is written.
 | 1800-2017 | §6.18 | Typedefs, with the dimensions after the name | done | | `typedef` | `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
 | 1800-2017 | §6.19 | Enums: the base type, the names and their values, a name as a constant | partial | the methods of an enum value, as `next`; a `range` on an enum name | `enumeration` | `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet` |
 | 1800-2017 | §6.20.2 | Unpacked dimensions give an implicitly typed array parameter its target type for a positional pattern | done | | `parameter` | `tests/typing_sv.rs::implicit_array_parameters_give_positional_patterns_a_type` |
-| 1800-2017 | §6.24 | Casts: a size, a signing, a named type, `const'` | done | | `cast`, `cast_type` | `tests/typing_sv.rs::casts_convert_to_the_cast_type` |
+| 1800-2017 | §6.24 | Casts: a size, a signing, a named type, `const'` | done | | `cast`, `cast_type` | `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_sv.rs::packed_struct_array_signing_casts_keep_the_array_type` |
 | 1800-2017 | §7.2 | Packed structs: the width, the members and their offsets, `packed signed` | done | | `record` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
 | 1800-2017 | §7.3 | Packed unions: members of equal width, all at bit 0 | partial | `tagged` unions | `record` | `tests/typing_sv.rs::packed_unions_require_equal_member_widths`, `tests/typing_sv.rs::unsupported_types_report_a_diagnostic_with_their_location` |
-| 1800-2017 | §7.4 | Packed arrays of several dimensions | done | | `packed_dims` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
+| 1800-2017 | §7.4 | Packed arrays of several dimensions; a packed array of a packed struct keeps the struct as its element and the declared bounds of its dimensions | done | | `PackedLayout::of`, `query_dimensions` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated`, `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`, `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`, `tests/typing_sv.rs::packed_arrays_of_other_elements_read_as_they_did`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §6.7 | An unpacked struct is an aggregate: its type, its members' types, a constant of it and a member of the constant | done | | `record`, `member` | `tests/typing_sv.rs::unpacked_structs_are_aggregates`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Dynamic arrays, associative arrays and queues as declared types | done | | `array_dimension` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Values of dynamic arrays, associative arrays and queues | not started | `new` with a size, and a constant of such a type | | |
 | 1800-2017 | §10.9 | Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member; a keyed pattern gives a fixed-size unpacked array the value of each `index: value` entry to the element its index names in the declared range and the value of a `default` entry to every other element, or an unpacked struct the value of each `member: value` entry to the member it names, of the last matching `type: value` entry to each member without a name key, and of a `default` entry to every other member, each in the member's declared type; each value is converted to its declared type; diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values | partial | a pattern with a `type key for an array` or `recursive type and default matching`, one that is `mixed`, a `replication`, a `nested` pattern, a pattern for a `dynamic array`, a `queue`, an `associative array`, a `value of another type`, and a pattern with `no type from its context` | `assign_pattern`, `pattern_value`, `keyed_entries`, `keyed_pattern`, `member_pattern`, `pattern_key`, `type_key` | `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::assignment_pattern_elements_convert_to_their_declared_types`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_keyed_pattern`, `tests/typing_sv.rs::keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_require_constant_indices_inside_functions`, `tests/typing_sv.rs::keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_keyed_pattern`, `tests/typing_sv.rs::type_keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::struct_patterns_select_the_last_matching_type_key`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_type_keyed_pattern`, `tests/typing_sv.rs::type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern`, `tests/typing_sv.rs::a_type_key_no_member_takes_is_not_read`, `tests/typing_sv.rs::keyed_assignment_pattern_reads_a_struct_default_only_if_needed`, `tests/typing_sv.rs::keyed_assignment_pattern_charges_for_the_strings_of_a_struct`, `tests/typing_sv.rs::keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::struct_pattern_keys_preserve_packed_array_types`, `tests/typing_sv.rs::keyed_assignment_patterns_report_the_first_entry_that_breaks_a_rule`, `tests/typing_sv.rs::keyed_assignment_patterns_charge_an_entry_before_the_next_is_read`, `tests/typing_sv.rs::an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct`, `tests/typing_sv.rs::the_forms_of_an_assignment_pattern_are_reported_before_its_entries`, `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`, `tests/typing_sv.rs::assignment_patterns_type_the_initializers_of_variables`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1800-2017 | §20.7 | `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` | done | | `array_query` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1800-2017 | §11.5.1 | Selects of a packed array and of a packed struct's members | done | | `selection`, `path` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
+| 1800-2017 | §20.7 | `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` | done | | `array_query` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | §11.5.1 | Selects of a packed array and of a packed struct's members | done | | `selection`, `path` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::typedefs_resolve_through_the_scope`, `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`, `tests/typing_sv.rs::packed_struct_array_slices_keep_the_selected_dimension`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.6.1 | Expression bit lengths (Table 11-21), including `'1`, a cast and a time literal (a realtime) | done | | `type_of` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`, `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.6 | The wildcard equality `==?` and `!=?` | done | | `wildcard_eq` | `tests/typing_sv.rs::wildcard_equality` |
 | 1800-2017 | §11.4.7 | The logical implication `->` and the equivalence `<->` | done | | `logical` | `tests/typing_sv.rs::implication_and_equivalence` |
@@ -157,6 +157,43 @@ For `localparam logic [7:0] V = 8'b10100101;`, `V[9:6]` is `xx10` in
 this crate and in Icarus Verilog 13.0, and `0010` in Verilator 5.054, which
 also warns `SELRANGE`. IEEE 1800-2017 §11.5.1 makes the bits outside the
 declared range `x`, so the crate follows the standard and Icarus Verilog.
+
+### A part-select of a packed array of signed structs
+
+For `typedef struct packed signed { logic [3:0] x; logic [3:0] y; } S;` and
+`typedef S [1:0] SA;` with `localparam SA V = 16'h80F0;`, all three read an
+element in its own type and the array as a whole as unsigned: `V[1]` is
+-128, `V < 0` is false and `V[1] < 0` is true in Icarus Verilog 13.0, in
+Verilator 5.054 and in this crate. A part-select of two elements is where
+they part ways.
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 and this crate |
+|---|---|---|
+| `V[1:0]` | -32528, signed | 33008, unsigned |
+| `V[0 +: 2] < 0` | true | false |
+
+An index gives the declared element type. An ordinary or indexed slice gives
+an unsigned packed array of the selected elements, including a slice of one
+element (IEEE 1800-2017 §7.4.6 and §11.5.1). Icarus Verilog 13.0 misreads
+packed struct array parameters and aborts on member access, so the typing
+differential suite checks these expressions with Verilator alone.
+
+For dimension queries, Verilator 5.054 keeps the element bounds of an
+ordinary slice but counts bits for an indexed slice. For four-bit struct
+elements declared over `[3:2]`, it gives 1 for `$size(V[3:3])` and 4 for
+`$size(V[3 +: 1])`. This crate gives 1 for both, consistent with §7.4.6 and
+with slang 12.2.0. For a variable base, the result type takes its right
+bound from the declared dimension and its size from the slice width.
+`tests/typing_sv.rs::packed_struct_array_slices_keep_the_selected_dimension`
+covers both directions and the constant-function assignment path.
+
+For a signed four-bit struct element holding `4'hA`, `t[i] /= 2.0` and
+`t[i] = t[i] / 2.0` both store −3 (`4'hD`) in iapyx and Verilator 5.054.
+Slang 12.2.0 stores `4'h5` with the compound assignment and `4'hD` with
+the expanded assignment. The Verilator differential case returns the stored
+bits through `logic [7:0]`. With a packed array of signed structs as the
+function return type, Verilator infers a signed localparam from the call,
+while iapyx and slang infer an unsigned localparam.
 
 ### Array queries with a type argument
 
@@ -376,8 +413,8 @@ values are compared with Verilator alone as well.
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-17, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 754 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,369 comparisons with zero mismatches. The command is in
+  Across 790 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.054 made 1,405 comparisons with zero mismatches. The command is in
   [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table

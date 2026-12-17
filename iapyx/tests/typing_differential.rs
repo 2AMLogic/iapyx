@@ -461,6 +461,44 @@ fn systemverilog_cases() -> Vec<Case> {
         "$bits(AGXS)",
         "AGXK(0)",
         "AGXK(1)",
+        // Elements and members of a packed array of packed structs, and the
+        // dimensions of the array.
+        "PSA[1]",
+        "PSA[0][3]",
+        "PSA[0][3].x",
+        "PSA[0][2].y",
+        "PSA[0][3:2]",
+        "PSA[1 +: 1]",
+        "PSA[0][2 +: 2]",
+        "PSA[0][3 -: 2]",
+        "$bits(PSA[0])",
+        "$left(PSA)",
+        "$right(PSA)",
+        "$size(PSA)",
+        "$left(PSA, 2)",
+        "$size(PSA, 2)",
+        "$size(PSA, 3)",
+        "$dimensions(PSA)",
+        "PSB[1]",
+        "PSB[1] < 0",
+        "PS_divide()",
+        "PSB < 0",
+        "$signed(PSB) < 0",
+        "signed'(PSB) < 0",
+        "unsigned'(PSB)",
+        "PSB[1:1] < 0",
+        "PSB[1 +: 1] < 0",
+        "PSB[1 -: 1] < 0",
+        "$size(PSB[1:1])",
+        "$left(PSA[0][3:2])",
+        "$right(PSA[0][3:2])",
+        "PSC[0][3]",
+        "PSC[0][2].y",
+        "$dimensions(PSC)",
+        "PSD[1]",
+        "PSD[1][3]",
+        "PSD[1][3].x",
+        "$size(PSD, 2)",
         // Members of struct constants that a type-keyed assignment pattern
         // gives their values, and a constant function that initializes a
         // local struct with one.
@@ -495,9 +533,11 @@ fn systemverilog_cases() -> Vec<Case> {
 /// Cases checked against Verilator alone. Icarus Verilog 13.0 rejects
 /// `inside`, streaming concatenations, `<->`, `const'` and array queries
 /// on type keywords. In constant expressions it also rejects members of
-/// struct parameters and explicit dimensions on array variable queries.
-/// It aborts on the enum cast, and refuses a parameter of an unpacked array
-/// or struct type, so every case that reads one is Verilator's alone.
+/// struct parameters and explicit dimensions on array variable queries. It
+/// refuses a parameter of an unpacked array or struct type, it misreads a
+/// parameter of a packed array of packed structs (`P[1]` prints `0001` for
+/// `16'hA55A`), and on a member of an element of one it aborts; it aborts on
+/// the enum cast. Every case that reads one of those is Verilator's alone.
 fn verilator_only(case: &Case) -> bool {
     case.text.contains("inside")
         || case.text.contains("{<<")
@@ -510,7 +550,14 @@ fn verilator_only(case: &Case) -> bool {
         || matches!(case.text.as_str(), "$size(int)" | "$dimensions(int)")
         || case.text.contains("(pk, ")
         || case.text.contains("M2")
+        || reads_struct_array(case)
         || reads_aggregate(case)
+}
+
+/// Whether a case reads a constant of [`STRUCT_ARRAYS`]: their names start
+/// with `PS`, which no other leaf of a case does.
+fn reads_struct_array(case: &Case) -> bool {
+    case.text.contains("PS")
 }
 
 /// Whether a case reads a constant of [`AGGREGATES`]: its names all start
@@ -576,14 +623,32 @@ const SV_DECLARATIONS: &str = "typedef logic [7:0] byte_t; typedef logic [1:0][3
 /// into a module only when a case that Verilator alone checks names it.
 const MULTIDIMENSIONAL: &str = " localparam logic [1:0][3:0] M2 = 8'hA5;";
 
+/// Packed arrays of packed structs: directly, through a typedef of the
+/// array's row, and as the element of an unpacked array; and one of a signed
+/// struct. Icarus Verilog 13.0 does not read their parameters, so they are
+/// written into a module only when a case that Verilator alone checks names
+/// them.
+const STRUCT_ARRAYS: &str = "typedef struct packed { logic [3:0] x; logic [3:0] y; } cell_t; \
+    typedef cell_t [1:0][3:2] grid_t; localparam grid_t PSA = 32'h12345678; \
+    typedef cell_t [3:2] srow_t; typedef srow_t [1:0] snest_t; localparam snest_t PSC = 32'h12345678; \
+    localparam srow_t PSD [2] = '{8'hA5, 8'h5A}; \
+    typedef struct packed signed { logic [3:0] x; } scell_t; typedef scell_t [1:0] srow2_t; \
+    localparam srow2_t PSB = 8'h80; \
+    function automatic logic [7:0] PS_divide(); srow2_t t = 8'hA5; t[1] /= 2.0; return t; endfunction";
+
 /// The module a set of cases is written into.
 pub fn module(fixture: &Fixture, cases: &[Case]) -> String {
     let mut source = String::from("`timescale 1ns/1ps\nmodule top;\n");
     source.push_str(fixture.declarations);
     source.push('\n');
     source.push_str(fixture.functions);
+    source.push('\n');
     if cases.iter().any(|case| case.text.contains("M2")) {
         source.push_str(MULTIDIMENSIONAL);
+    }
+    if cases.iter().any(reads_struct_array) {
+        source.push_str(STRUCT_ARRAYS);
+        source.push('\n');
     }
     if cases.iter().any(reads_aggregate) {
         source.push_str(AGGREGATES);

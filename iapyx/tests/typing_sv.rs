@@ -17,7 +17,8 @@ use common::{
 };
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
-    Evaluator, MapScope, Member, Options, Range, Sign, StructType, Value, VectorType,
+    Evaluator, MapScope, Member, Options, PackedArrayType, Range, Sign, StructType, Value,
+    VectorType,
 };
 use iapyx_syntax::Language;
 use iapyx_value::Vec4;
@@ -599,6 +600,514 @@ fn packed_unions_require_equal_member_widths() {
     );
     assert!(errors[0].message.contains("8"), "{:?}", errors[0]);
     assert!(errors[0].message.contains("2"), "{:?}", errors[0]);
+}
+
+/// A packed array of a packed struct keeps the element type and the declared
+/// bounds of its dimensions: the array query functions read the declared
+/// range, and an index gives the element in its own type, with its members
+/// (IEEE 1800-2017 §7.4.1, §11.5.1, §20.7). Icarus Verilog 13.0 and Verilator
+/// 5.054 print `left=3 right=2 size=2` and read `a` and `5` for an array
+/// variable of the same type and value.
+#[test]
+fn packed_struct_arrays_keep_their_element_and_bounds() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] x; } A; typedef A [3:2] AA; \
+         localparam AA V = 8'hA5;",
+    );
+    let Some(Binding::Type(element)) = scope.get("A") else {
+        panic!("`A` is not a type");
+    };
+    let array = DataType::PackedArray(PackedArrayType {
+        element: Box::new(element.clone()),
+        sign: Sign::Unsigned,
+        dims: vec![Range::new(3, 2)],
+    });
+    assert_eq!(scope.get("AA"), Some(&Binding::Type(array.clone())));
+    assert_eq!(scope.get("V").unwrap().ty(), Some(&array));
+    assert_eq!(array.bit_width(), Some(8));
+    assert!(array.is_integral());
+    for (expression, expected) in [("$left(V)", 3), ("$right(V)", 2), ("$size(V)", 2)] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(typed_sv(&scope, "$left(V)"), DataType::int());
+    assert_eq!(typed_sv(&scope, "V[3]"), *element);
+    assert_eq!(eval_sv(&scope, "V[3]").to_string(), "4'b1010");
+    assert_eq!(
+        typed_sv(&scope, "V[2].x"),
+        DataType::vector(4, Sign::Unsigned)
+    );
+    assert_eq!(eval_sv(&scope, "V[2].x").to_string(), "4'b0101");
+}
+
+/// A select of a packed array of structs counts elements of its first
+/// dimension, as a select of any packed array does (IEEE 1800-2017
+/// §11.5.1): an index gives the element with the dimensions after the first,
+/// a part-select whole elements, and an indexed part-select counts elements.
+/// An element has the signedness of its own type, and the array as a whole
+/// is unsigned. A member named before any index is an error. Verilator 5.054
+/// reads the same values and widths; Icarus Verilog 13.0 reads a part-select
+/// of a signed struct's elements as signed, where a select is unsigned here.
+#[test]
+fn selects_of_packed_struct_arrays_count_elements() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] x; logic [3:0] y; } cell_t; \
+         typedef cell_t [1:0][3:2] grid_t; localparam grid_t W = 32'h12345678; \
+         typedef cell_t [3:2] row_only_t; typedef row_only_t [1:0] rows_t; localparam rows_t N = 32'h12345678; \
+         localparam cell_t [3:2] P = 8'h5A; \
+         typedef struct packed signed { logic [3:0] x; } signed_t; typedef signed_t [1:0] signed_row_t; \
+         localparam signed_row_t SV = 8'h80; \
+         typedef struct packed { logic [1:0] tail; cell_t [1:0] inner; } outer_t; \
+         localparam outer_t O = 18'h2A55A;",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let named = |name: &str| match scope.get(name) {
+        Some(Binding::Type(ty)) => ty.clone(),
+        _ => panic!("`{name}` is not a type"),
+    };
+    let cell = named("cell_t");
+    let array = |dims: Vec<Range>| {
+        DataType::PackedArray(PackedArrayType {
+            element: Box::new(cell.clone()),
+            sign: Sign::Unsigned,
+            dims,
+        })
+    };
+    let row = array(vec![Range::new(3, 2)]);
+    assert_eq!(ty("W"), array(vec![Range::new(1, 0), Range::new(3, 2)]));
+    // The same array through a typedef of its row, and through the
+    // dimensions written after a type name in a declaration.
+    assert_eq!(named("rows_t"), ty("W"));
+    assert_eq!(ty("P"), row);
+    assert_eq!(
+        ty("W").to_string(),
+        "struct packed { logic [3:0] x, logic [3:0] y } [1:0] [3:2]"
+    );
+    for (expression, expected) in [
+        ("$left(W)", 1),
+        ("$right(W)", 0),
+        ("$size(W)", 2),
+        ("$left(W, 2)", 3),
+        ("$right(W, 2)", 2),
+        ("$size(W, 2)", 2),
+        ("$size(W, 3)", 8),
+        ("$left(W, 3)", 7),
+        ("$dimensions(W)", 3),
+        ("$unpacked_dimensions(W)", 0),
+        ("$dimensions(N)", 3),
+        ("$left(P)", 3),
+        ("$right(P)", 2),
+        ("$size(P)", 2),
+        ("$bits(W)", 32),
+        ("$bits(W[0])", 16),
+        ("$bits(W[0][3])", 8),
+        ("$bits(SV[1])", 4),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(typed_sv(&scope, "W[0]"), row);
+    assert_eq!(typed_sv(&scope, "W[0][3]"), cell);
+    assert_eq!(
+        typed_sv(&scope, "W[0][3].x"),
+        DataType::vector(4, Sign::Unsigned)
+    );
+    for (expression, expected) in [
+        ("W[1]", "16'b0001001000110100"),
+        ("W[0]", "16'b0101011001111000"),
+        ("W[0][3]", "8'b01010110"),
+        ("W[0][3].x", "4'b0101"),
+        ("W[0][2].y", "4'b1000"),
+        ("W[1][3].x", "4'b0001"),
+        ("W[1][2].y", "4'b0100"),
+        ("W[1:0]", "32'b00010010001101000101011001111000"),
+        ("W[0][3:2]", "16'b0101011001111000"),
+        ("W[1 +: 1]", "16'b0001001000110100"),
+        ("W[0][2 +: 2]", "16'b0101011001111000"),
+        ("W[0][3 -: 2]", "16'b0101011001111000"),
+        ("W[0][2 -: 2]", "16'b01111000xxxxxxxx"),
+        ("N[1][3]", "8'b00010010"),
+        ("N[0][2].y", "4'b1000"),
+        ("P[2]", "8'b01011010"),
+        ("O.tail", "2'b10"),
+        ("O.inner[1]", "8'b10100101"),
+        ("O.inner[1].x", "4'b1010"),
+        ("O.inner[0].y", "4'b1010"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    assert_eq!(typed_sv(&scope, "W[2]"), row);
+    assert_eq!(eval_sv(&scope, "W[2]").to_string(), "16'bxxxxxxxxxxxxxxxx");
+    let signed = named("signed_t");
+    assert_eq!(signed.sign(), Some(Sign::Signed));
+    assert_eq!(ty("SV").sign(), Some(Sign::Unsigned));
+    assert_eq!(typed_sv(&scope, "SV[1]"), signed);
+    assert_eq!(eval_sv(&scope, "SV[1]").to_i128(), Some(-8));
+    assert_eq!(eval_sv(&scope, "SV[1] < 0"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "SV[0] < 0"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "SV < 0"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "$signed(SV) < 0"), bit_value(true));
+    assert_eq!(
+        typed_sv(&scope, "$signed(SV)"),
+        ty("SV").with_sign(Sign::Signed)
+    );
+    assert_eq!(
+        typed_sv(&scope, "SV[1:0] < 0"),
+        DataType::vector(1, Sign::Unsigned)
+    );
+    assert_eq!(eval_sv(&scope, "SV[1:0] < 0"), bit_value(false));
+    for expression in ["W.x", "SV.x", "O.inner.x"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.messages()[0].contains("has no member"),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+#[test]
+fn packed_struct_array_signing_casts_keep_the_array_type() {
+    let scope = scope_of_sv(
+        "typedef struct packed signed { logic [3:0] x; } S; typedef S [3:2] T; \
+         localparam T V = 8'hA5;",
+    );
+    let array = scope.get("V").unwrap().ty().unwrap();
+    for (cast, sign, expected) in [
+        ("signed'(V)", Sign::Signed, -91),
+        ("$signed(V)", Sign::Signed, -91),
+        ("unsigned'(V)", Sign::Unsigned, 165),
+        ("$unsigned(V)", Sign::Unsigned, 165),
+    ] {
+        assert_eq!(typed_sv(&scope, cast), array.with_sign(sign), "{cast}");
+        assert_eq!(eval_sv(&scope, cast).to_i128(), Some(expected), "{cast}");
+    }
+    assert_eq!(eval_sv(&scope, "signed'(V) < 0"), bit_value(true));
+}
+
+#[test]
+fn packed_struct_arrays_keep_separately_signed_inner_dimensions() {
+    let mut scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] x; } S; typedef S [3:2] row_t; \
+         localparam row_t R = 8'hA5;",
+    );
+    let row = typed_sv(&scope, "signed'(R)");
+    scope.insert("signed_row_t", Binding::Type(row.clone()));
+    let grid = declared_in(&scope, Language::SystemVerilog, "signed_row_t [5:4] grid");
+    scope.insert(
+        "G",
+        Binding::constant(grid, Value::int(0xA512, 16, Sign::Unsigned)),
+    );
+
+    assert_eq!(typed_sv(&scope, "G[5]"), row);
+    for (expression, expected) in [
+        ("$dimensions(G)", 3),
+        ("$left(G)", 5),
+        ("$left(G, 2)", 3),
+        ("$size(G, 3)", 4),
+        ("G[5] < 0", 1),
+        ("G[5:5] < 0", 0),
+        ("G[5][2].x", 5),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn packed_struct_array_slices_keep_the_selected_dimension() {
+    let scope = scope_of_sv(
+        "typedef struct packed signed { logic [3:0] x; } S; typedef S [3:2] T; \
+         localparam T V = 8'hA5; typedef S [2:4] U; localparam U A = 12'hA51; int pos; \
+         function automatic T shifted(input int i); T t; t = V; \
+         t[i +: 1] >>>= 1; t[2:2] >>>= 1; return t; endfunction",
+    );
+    for (expression, expected) in [
+        ("V[3] < 0", 1),
+        ("V[3:3] < 0", 0),
+        ("V[3 +: 1] < 0", 0),
+        ("V[3 -: 1] < 0", 0),
+        ("$size(V[3:3])", 1),
+        ("$left(V[3:2])", 3),
+        ("$right(V[3:2])", 2),
+        ("$dimensions(V[3:3])", 2),
+        ("$size(V[3:3], 2)", 4),
+        ("$left(A[2:3])", 2),
+        ("$right(A[2:3])", 3),
+        ("A[2:3]", 0xA5),
+        ("$size(V[3 +: 1])", 1),
+        ("$left(V[(2 + 1) -: 1])", 3),
+        ("$right(A[3 +: 2])", 4),
+        ("$left(A[3 -: 2])", 2),
+        ("$left(V[pos +: 1])", 2),
+        ("$right(A[pos -: 2])", 4),
+        ("shifted(3)", 0x52),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn packed_struct_array_slice_types_allow_runtime_system_functions() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] x; } S; typedef S [3:2] T; \
+         localparam T V = 8'hA5;",
+    );
+    let expected = typed_sv(&scope, "V[2:2]");
+    for (base, direction) in [("$time()", "+:"), ("$urandom()", "-:")] {
+        let slice = format!("V[{base} {direction} 1]");
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, &slice, &mut diagnostics),
+            expected,
+            "{slice}: {diagnostics:?}"
+        );
+        assert!(diagnostics.is_empty(), "{slice}: {diagnostics:?}");
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({slice})")).to_i128(),
+            Some(4)
+        );
+
+        assert!(eval_sv_diags(&scope, &slice, &mut diagnostics).is_none());
+        assert!(
+            diagnostics
+                .errors()
+                .iter()
+                .any(|error| { error.message.contains("not a constant system function") }),
+            "{slice}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn packed_struct_array_slice_base_keeps_a_failing_constant_call() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] x; } A; typedef A [3:2] AA; \
+         localparam AA V = 8'hA5; int pos; \
+         function automatic int base(); return $countbits(3'b111, 1'b1); endfunction \
+         function automatic int runtime_base(); return pos; endfunction \
+         function automatic int bad_width(); return V[2 +: $time()]; endfunction \
+         function automatic int missing_base(); return missing; endfunction",
+    );
+    for (expression, message) in [
+        ("$left(V[base() +: 1])", "$countbits"),
+        ("$left(V[base() -: 1])", "$countbits"),
+        ("$left(V[missing_base() +: 1])", "missing"),
+        ("$bits(V[missing_base() + $time() +: 1])", "missing"),
+        ("$bits(V[bad_width() -: 1])", "$time"),
+        ("$bits(V[$urandom(missing) -: 1])", "missing"),
+        ("$bits(V[$realtime() +: 1])", "not an integer"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|text| text.contains(message)),
+            "{expression}: {diagnostics:?}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "$left(V[pos +: 1])").to_i128(), Some(2));
+    assert_eq!(
+        eval_sv(&scope, "$left(V[runtime_base() +: 1])").to_i128(),
+        Some(2)
+    );
+}
+
+#[test]
+fn packed_struct_array_compound_assignment_reads_a_signed_element() {
+    let scope = scope_of_sv(
+        "typedef struct packed signed { logic [3:0] x; } S; typedef S [3:2] T; \
+         function automatic T compound(); T t = 8'hA5; t[3] /= 2.0; return t; endfunction \
+         function automatic T expanded(); T t = 8'hA5; t[3] = t[3] / 2.0; return t; endfunction",
+    );
+    for expression in ["expanded()", "compound()"] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(0xD5),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn packed_struct_array_missing_bits_take_the_selected_type_default() {
+    let scope = scope_of_sv(
+        "typedef struct packed { bit [3:0] x; } B; typedef B [3:2] Bs; localparam Bs BV = 8'hA5; \
+         typedef struct packed { logic [3:0] x; } L; typedef L [3:2] Ls; localparam Ls LV = 8'hA5; \
+         function automatic Bs counted(); Bs t = BV; t[4:3]++; return t; endfunction",
+    );
+    for (expression, expected) in [
+        ("$isunknown(BV[9])", "1'b0"),
+        ("BV[2'bxx]", "4'b0000"),
+        ("BV[4:3]", "8'b00001010"),
+        ("$isunknown(LV[9])", "1'b1"),
+        ("LV[2'bxx]", "4'bxxxx"),
+        ("LV[4:3]", "8'bxxxx1010"),
+        ("counted()", "8'b10110101"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn packed_struct_array_slice_queries_propagate_evaluation_limits() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] x; } S; typedef S [3:2] T; localparam T V = 8'hA5; int pos; \
+         function automatic int base(); int k; k = 3; return k; endfunction",
+    );
+    let query = "$left(V[base() +: 1])";
+    assert_eq!(eval_sv(&scope, query).to_i128(), Some(3));
+
+    for (options, message) in [
+        (
+            Options {
+                max_steps: 1,
+                ..Options::default()
+            },
+            "did not finish within 1 statements",
+        ),
+        (
+            Options {
+                max_call_depth: 0,
+                ..Options::default()
+            },
+            "deeper than 0 levels",
+        ),
+        (
+            Options {
+                max_depth: 3,
+                ..Options::default()
+            },
+            "the expression nests deeper than 3 levels",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
+        assert_eq!(
+            evaluator.evaluate(&expr_sv("$left(V[pos +: 1])"), None),
+            Some(Value::int(2, 32, Sign::Signed))
+        );
+        assert_eq!(evaluator.evaluate(&expr_sv(query), None), None);
+        assert!(
+            diagnostics.messages().iter().any(|m| m.contains(message)),
+            "{diagnostics:?}"
+        );
+    }
+}
+
+/// Named vectors with matching signing retain their packed dimensions. Arrays
+/// of enums and packed unions retain their declared element type for type
+/// matching, but their queries and selects still use the total bit width.
+#[test]
+fn packed_arrays_of_other_elements_read_as_they_did() {
+    let scope = scope_of_sv(
+        "localparam logic [1:0][3:0] M = 8'hA5; localparam logic [3:0] N = 4'h5; \
+         typedef enum logic [1:0] { E0, E1 } e_t; typedef e_t [1:0] ea_t; localparam ea_t EV = 4'b0110; \
+         localparam bit [1:0][3:0] B = 8'hA5; localparam e_t E = E1; \
+         typedef logic [3:0] nib_t; typedef nib_t [1:0] two_t; localparam two_t TV = 8'hA5; \
+         typedef logic signed [3:0] snib_t; typedef snib_t [1:0] signed_elements_t; localparam signed_elements_t SE = 8'hA5; \
+         typedef union packed { logic [3:0] u; } u_t; typedef u_t [1:0] ua_t; localparam ua_t UV = 8'hA5;",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(
+        ty("M"),
+        vector(
+            ElementType::Logic,
+            Sign::Unsigned,
+            &[Range::new(1, 0), Range::new(3, 0)]
+        )
+    );
+    assert_eq!(ty("N"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(ty("TV"), ty("M"));
+    for (name, element) in [("EV", "e_t"), ("UV", "u_t"), ("SE", "snib_t")] {
+        let Some(Binding::Type(element)) = scope.get(element) else {
+            panic!("missing element type for {name}");
+        };
+        assert_eq!(
+            ty(name),
+            DataType::PackedArray(PackedArrayType {
+                element: Box::new(element.clone()),
+                dims: vec![Range::new(1, 0)],
+                sign: Sign::Unsigned,
+            }),
+            "{name}"
+        );
+    }
+    for (expression, expected) in [
+        ("$left(M)", 1),
+        ("$right(M)", 0),
+        ("$size(M)", 2),
+        ("$size(M, 2)", 4),
+        ("$dimensions(M)", 2),
+        ("$left(N)", 3),
+        ("$size(N)", 4),
+        ("$dimensions(N)", 1),
+        ("$left(E)", 1),
+        ("$right(E)", 0),
+        ("$size(E)", 2),
+        ("$left(EV)", 3),
+        ("$right(EV)", 0),
+        ("$size(EV)", 4),
+        ("$dimensions(EV)", 1),
+        ("$left(TV)", 1),
+        ("$size(TV)", 2),
+        ("$dimensions(TV)", 2),
+        ("$left(SE)", 7),
+        ("$dimensions(SE)", 1),
+        ("$left(UV)", 7),
+        ("$size(UV)", 8),
+        ("$dimensions(UV)", 1),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "M[1]").to_string(), "4'b1010");
+    assert_eq!(eval_sv(&scope, "M[1:0]").to_string(), "8'b10100101");
+    assert_eq!(eval_sv(&scope, "B[2]").to_string(), "4'bxxxx");
+    assert_eq!(typed_sv(&scope, "EV[1]"), DataType::logic());
+    for expression in ["EV[1]", "UV[5]", "SE[5]"] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            "1'b1",
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "TV[1]").to_string(), "4'b1010");
 }
 
 /// A struct or union that is not packed is an aggregate: it has no bits, and
