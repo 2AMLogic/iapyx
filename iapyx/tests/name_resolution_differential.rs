@@ -542,8 +542,10 @@ fn check_ports(scratch: &str, programs: &[Port<'_>]) {
 /// Verilator 5.054 reads a generic interface port and resolves it through
 /// its connection in each instance of the element that declares it (IEEE
 /// 1800 §25.3.3), as the resolver does, by name as by position (§23.3.2.1).
-/// These are the programs it elaborates and the resolver reports nothing
-/// about, and the programs both refuse.
+/// It also refuses a hierarchical reference that resolves through an
+/// arrayed instance or a generate block, as §25.3 requires. These are the
+/// programs it elaborates and the resolver reports nothing about, and the
+/// programs both refuse.
 #[test]
 fn interface_ports_agree_with_verilator() {
     check_ports(
@@ -1103,6 +1105,88 @@ fn interface_ports_agree_with_verilator() {
             verilator: "Interface port 'ib' is not connected to interface/modport pin expression",
             ours: &["`ib` is a generic interface port, and nothing is connected to it in the instance `top.v` (ib.x)"],
         },
+        // A hierarchical reference connected to an interface port "shall
+        // refer to an interface instance and shall not resolve through an
+        // arrayed instance or a generate block" (§25.3). Verilator 5.054
+        // refuses every hierarchical reference to an interface; these are
+        // refused as the resolver refuses them.
+        Port {
+            name: "hierarchical_actual_through_an_arrayed_instance",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module holder; bus_a a(); endmodule\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; holder h[2](); leaf u(.ib(h[0].a)); endmodule\n",
+            ),
+            verilator: "Expected an interface but '' is not an interface",
+            ours: &["`h[0].a` resolves through the arrayed instance `h`"],
+        },
+        Port {
+            name: "hierarchical_actual_through_an_arrayed_instance_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module holder; bus_a a(); endmodule\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; holder h[2](); leaf u(h[0].a); endmodule\n",
+            ),
+            verilator: "Expected an interface but '' is not an interface",
+            ours: &["`h[0].a` resolves through the arrayed instance `h`"],
+        },
+        Port {
+            name: "hierarchical_actual_through_an_unindexed_arrayed_instance",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module holder; bus_a a(); endmodule\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; holder h[2](); leaf u(.ib(h.a)); endmodule\n",
+            ),
+            verilator: "Expected an interface but 'a' is not an interface",
+            ours: &["`h.a` resolves through the arrayed instance `h`"],
+        },
+        Port {
+            name: "gate_connected_to_an_unused_interface_port",
+            program: concat!(
+                "module holder; wire y, x; buf b(y,x); endmodule\n",
+                "module leaf(interface p); endmodule\n",
+                "module top; holder h[2](); leaf u(h.b); endmodule\n",
+            ),
+            verilator: "Can't find definition of 'b'",
+            ours: &["`h.b` is a gate instance; the port `p` of `leaf` is an interface port"],
+        },
+        Port {
+            name: "nested_generate_in_an_array_of_interfaces",
+            program: concat!(
+                "interface bus; endinterface\n",
+                "interface wrapper; if (1) begin : inner bus a(); end endinterface\n",
+                "module leaf(interface q); endmodule\n",
+                "module top; if (1) begin : outer wrapper h[2](); end\n",
+                "leaf u(outer.h.inner.a); endmodule\n",
+            ),
+            verilator: "Expected an interface but 'a' is not an interface",
+            ours: &["`outer.h.inner.a` resolves through the generate block `outer`"],
+        },
+        Port {
+            name: "hierarchical_actual_through_a_generate_block",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; if (1) begin : g bus_a a(); end\n",
+                "leaf u(.ib(g.a)); endmodule\n",
+            ),
+            verilator: "Expected an interface but 'a' is not an interface",
+            ours: &["`g.a` resolves through the generate block `g`"],
+        },
+        Port {
+            name: "hierarchical_actual_through_a_loop_generate_block",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; for (genvar i = 0; i < 2; i++) begin : blk bus_a a(); end\n",
+                "leaf u(.ib(blk[0].a)); endmodule\n",
+            ),
+            verilator: "Expected an interface but '' is not an interface",
+            ours: &["`blk[0].a` resolves through the loop generate block `blk`"],
+        },
         Port {
             name: "member_missing_in_one_of_two_instances_wired_by_position",
             program: concat!(
@@ -1144,9 +1228,12 @@ fn interface_ports_agree_with_verilator() {
 /// used"; Verilator accepts `.ib` and `.*`. §23.8 and §25.3.3: an upward name
 /// reaches a generic interface port of an enclosing instance, and §25.3
 /// lets the actual of an interface port be a hierarchical reference to an
-/// interface instance; Verilator refuses both. §25.5.3 connects a modport to
-/// a generic interface port, by name as by position, to restrict the members
-/// the port reaches; Verilator accepts a member outside the modport.
+/// interface instance; Verilator refuses both. §25.3: a hierarchical
+/// reference connected to an interface port "shall not resolve through an
+/// arrayed instance or a generate block"; Verilator accepts it for a port
+/// that declares its interface. §25.5.3 connects a modport to a generic
+/// interface port, by name as by position, to restrict the members the port
+/// reaches; Verilator accepts a member outside the modport.
 #[test]
 fn interface_port_disagreements_with_verilator_follow_the_standard() {
     check_ports(
@@ -1192,6 +1279,44 @@ fn interface_port_disagreements_with_verilator_follow_the_standard() {
             ),
             verilator: "Expected an interface but 'a' is not an interface",
             ours: &[],
+        },
+        // §25.3: a hierarchical reference connected to an interface port
+        // "shall not resolve through an arrayed instance or a generate
+        // block". Verilator 5.054 accepts the reference for a port that
+        // declares its interface; the resolver refuses it as for a generic
+        // port.
+        Port {
+            name: "typed_port_through_an_arrayed_instance",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module holder; bus_a a(); endmodule\n",
+                "module leaf(bus_a p); assign p.x = 1; endmodule\n",
+                "module top; holder h[2](); leaf u(.p(h[0].a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &["`h[0].a` resolves through the arrayed instance `h`; the actual of the interface port `p` of `leaf`"],
+        },
+        Port {
+            name: "typed_port_through_an_arrayed_instance_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module holder; bus_a a(); endmodule\n",
+                "module leaf(bus_a p); assign p.x = 1; endmodule\n",
+                "module top; holder h[2](); leaf u(h[0].a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &["`h[0].a` resolves through the arrayed instance `h`; the actual of the interface port `p` of `leaf`"],
+        },
+        Port {
+            name: "typed_port_through_a_generate_block",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(bus_a p); assign p.x = 1; endmodule\n",
+                "module top; if (1) begin : g bus_a a(); end\n",
+                "leaf u(.p(g.a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &["`g.a` resolves through the generate block `g`; the actual of the interface port `p` of `leaf`"],
         },
         Port {
             name: "member_outside_the_modport_a_positional_connection_names",
