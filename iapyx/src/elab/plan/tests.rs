@@ -1457,6 +1457,45 @@ fn an_indexed_part_select_uses_wide_integer_operands() {
 }
 
 #[test]
+fn an_indexed_part_select_packs_string_literals_in_its_base_and_width() {
+    let source = r#"module top;
+        localparam [71:0] MASK = {5'b0, 2'b10, {65{1'b1}}};
+        localparam BASE = MASK["A"+:2], WIDTH = MASK[0+:"A"];
+        localparam [16'h4142:16'h4141] LETTERS = 2'b10;
+        localparam MULTIBYTE = LETTERS[("AB")-:2];
+        endmodule"#;
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let design = elaborate(vec![SourceFile::new("top.v", language.parse(source))], None);
+        assert!(
+            design.diagnostics.is_empty(),
+            "{}",
+            design.render_diagnostics()
+        );
+        assert_eq!(binary(&design, "top", "BASE"), "10");
+        assert_eq!(binary(&design, "top", "WIDTH"), "1".repeat(65));
+        assert_eq!(binary(&design, "top", "MULTIBYTE"), "10");
+    }
+}
+
+#[test]
+fn an_indexed_part_select_reports_the_limit_for_oversized_positive_widths() {
+    for width in [
+        "4194305",
+        "128'h80000000000000000000000000000000",
+        "256'sd1 << 200",
+    ] {
+        let design = design(&format!(
+            "module top;\n  localparam [3:0] P = 4'hf;\n  localparam X = P[0+:{width}];\nendmodule\n"
+        ));
+        assert_eq!(
+            design.render_diagnostics(),
+            "top.sv:3:19: error: not supported yet in a constant expression: a select wider than 2^22 bits\n",
+            "{width}"
+        );
+    }
+}
+
+#[test]
 fn an_indexed_part_select_keeps_its_width_at_overflowing_endpoints() {
     let design = design(concat!(
         "module top;\n",

@@ -144,6 +144,7 @@ pub(super) fn eval_with_width(
 /// can flow back down through them before any width-dependent operation runs.
 enum Prepared {
     Value(Value),
+    StringLiteral(Vec<u8>),
     Integral(Integral),
 }
 
@@ -182,6 +183,7 @@ impl Prepared {
                 sign,
                 kind: IntegralKind::Bits(bits),
             }),
+            Self::StringLiteral(bytes) => Err(Value::Str(bytes)),
             Self::Value(value) => Err(value),
         }
     }
@@ -254,7 +256,7 @@ fn prepare(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
         {
             Some(SyntaxElement::Node(inner)) => return prepare(cx, &inner),
             Some(SyntaxElement::Token(token)) if token.kind() == STRING => {
-                Value::Str(unescape(token.text()))
+                return Prepared::StringLiteral(unescape(token.text()));
             }
             Some(_) => unsupported(cx, node, "a lone token in a constant expression"),
             None => Value::Error,
@@ -701,22 +703,23 @@ fn indexed_select(
     ascending: bool,
 ) -> Value {
     let (base, width_expr) = operands;
-    let width = eval(cx, width_expr);
-    if matches!(width, Value::Error) {
-        return Value::Error;
-    }
-    let Some(width) = indexed_operand(&width).filter(|&width| width > 0) else {
-        return invalid(
+    let width = eval_indexed_operand(cx, width_expr);
+    let width = match &width {
+        Value::Int(bits, sign) if bits.gt(&Vec4::zero(1), *sign) == Bit::One => {
+            indexed_operand(&width)
+        }
+        Value::Error => return Value::Error,
+        _ => return invalid(
             cx,
             width_expr,
             "the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)",
-        );
+        ),
     };
-    if width > i128::from(MAX_SELECT_WIDTH) {
+    let Some(width) = width.filter(|&width| width <= i128::from(MAX_SELECT_WIDTH)) else {
         return unsupported(cx, select, "a select wider than 2^22 bits");
-    }
+    };
     let width = width as u32;
-    let index = eval(cx, base);
+    let index = eval_indexed_operand(cx, base);
     let Value::Int(_, _) = index else {
         return if matches!(index, Value::Error) {
             Value::Error
@@ -747,6 +750,18 @@ fn indexed_select(
         offset.saturating_sub(i128::from(width) - 1)
     };
     select_bits(bits, low, width, fill(two_state))
+}
+
+/// A string literal in either integral operand position denotes its packed
+/// unsigned bytes (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9).
+fn eval_indexed_operand(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+    match prepare(cx, node) {
+        Prepared::StringLiteral(bytes) => Value::Int(
+            crate::typing::Value::byte_string_bits(&bytes),
+            Sign::Unsigned,
+        ),
+        operand => operand.evaluate(None),
+    }
 }
 
 /// A wide operand fits when its upper bits are all zero or sign extension.
