@@ -387,11 +387,7 @@ refuses it with the message of those rows. A generic interface port at an
 array of instances, `leaf u[4](a)` with `leaf(interface p)`, is an internal
 fault of Verilator 5.054, `Not every generic interface implicit param is
 used`, as two instances of one generic port are, so the resolver's reading
-of it rests on its rule tests. Verilator 5.050 accepts `leaf u[3](a)` with
-`bus a[4]()`, refuses `leaf u[4](a)` with `bus a[2]()` through an internal
-error only, and reports internal errors for two-dimensional instance
-arrays and for an array of interface ports at an array of instances; it is
-no oracle for these rows.
+of it rests on its rule tests.
 
 ## Ordered connection probes against the pinned simulators
 
