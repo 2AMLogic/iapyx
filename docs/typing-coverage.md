@@ -256,6 +256,14 @@ With `bit signed [31:0] x` and `bit signed [0:31] y`, the flat pattern
 Verilator 5.054 gives `(0, 0)`. The range test records the standard result.
 Both evaluators assign `1.5` to a `realtime` member from `real: 1.5`.
 
+A single packed dimension over a scalar `logic signed` typedef is a
+simple bit vector (§6.11.1). For a `[3:0]` member of this type, iapyx
+and Verilator 5.054 both assign `4'b1001` from `default: 9`. The
+differential test compares the member bits because an inferred local
+parameter holding that member compares below zero in Verilator and above
+zero in iapyx. With bounds `[63:0]`, the unsigned four-state vector
+matches a `time` key under §6.22.1(e).
+
 A packed array of structs, unions or enums matches a type key only when
 the element type and declared bounds match (§6.22.1). Typedef aliases
 preserve declaration identity, and a plain vector of the same width has
@@ -353,8 +361,8 @@ values are compared with Verilator alone as well.
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-17, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 751 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,366 comparisons with zero mismatches. The command is in
+  Across 754 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.054 made 1,369 comparisons with zero mismatches. The command is in
   [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table

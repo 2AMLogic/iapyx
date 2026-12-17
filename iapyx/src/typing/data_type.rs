@@ -453,8 +453,8 @@ impl ArrayType {
     }
 }
 
-/// A packed array whose elements are packed structs, unions or enums. Its
-/// value is integral, but type matching uses its element and declared ranges.
+/// A packed array that retains its element type, including the declaration
+/// of a struct, union or enum, or the separate signing of a vector element.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedArrayType {
     pub element: Box<DataType>,
@@ -463,6 +463,16 @@ pub struct PackedArrayType {
 }
 
 impl PackedArrayType {
+    /// A scalar bit or logic typedef may carry its own signing. One packed
+    /// dimension over that scalar is a simple bit vector (§6.11.1).
+    fn scalar_bit_element(&self) -> Option<ElementType> {
+        let DataType::Vector(vector) = self.element.as_ref() else {
+            return None;
+        };
+        (vector.dims.is_empty() && matches!(vector.element, ElementType::Bit | ElementType::Logic))
+            .then_some(vector.element)
+    }
+
     pub fn width(&self) -> u32 {
         self.dims
             .iter()
@@ -586,6 +596,18 @@ impl DataType {
             (Self::PackedArray(a), Self::PackedArray(b)) => {
                 a.sign == b.sign && a.dims == b.dims && a.element.matches_type(&b.element)
             }
+            (Self::PackedArray(array), Self::Vector(vector))
+            | (Self::Vector(vector), Self::PackedArray(array)) => {
+                // A predefined-width integer matches a simple bit vector by
+                // the vector's signing, state and range (§6.22.1(e)). Any
+                // enclosing packed dimensions must also match (§6.22.1(f)).
+                vector.element.width() > 1
+                    && array.sign == vector.sign
+                    && array.scalar_bit_element().is_some_and(|element| {
+                        element.is_two_state() == vector.element.is_two_state()
+                    })
+                    && array.dims.iter().copied().eq(vector.matching_ranges())
+            }
             (
                 Self::Real(RealType::Real | RealType::Realtime),
                 Self::Real(RealType::Real | RealType::Realtime),
@@ -610,7 +632,10 @@ impl DataType {
     pub(crate) fn has_pattern_subparts(&self) -> bool {
         match self {
             Self::Struct(record) => !record.union,
-            Self::Array(_) | Self::PackedArray(_) => true,
+            Self::Array(_) => true,
+            Self::PackedArray(array) => {
+                array.dims.len() != 1 || array.scalar_bit_element().is_none()
+            }
             Self::Vector(vector) => vector.matching_ranges().nth(1).is_some(),
             _ => false,
         }

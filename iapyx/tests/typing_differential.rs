@@ -473,6 +473,9 @@ fn systemverilog_cases() -> Vec<Case> {
         "AGXV.c",
         "AGXT_LAST.a",
         "AGXT_REAL.d == 1.5",
+        "AG_DEFAULT.nib == 4'd9",
+        "AG_TYPED.nib == 4'd9",
+        "AG_TYPED.tag",
         "AGXTK(3)",
         "AGXTK(0)",
     ];
@@ -540,6 +543,10 @@ const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t
     typedef struct { realtime d; } agg_real_t; localparam agg_real_t AGXT_REAL = '{real: 1.5, default: 0.0}; \
     localparam agg_t AGXT_LAST = '{int: 1, int: 2, default: 0}; \
     localparam agg_t AGXT = '{int: 5, byte: 6, default: 7}; \
+    typedef logic signed agg_sbit_t; typedef agg_sbit_t [3:0] agg_nibble_t; \
+    typedef struct { agg_nibble_t nib; int tag; } agg_row_t; \
+    localparam agg_row_t AG_DEFAULT = '{default: 9}; \
+    localparam agg_row_t AG_TYPED = '{int: 7, default: 9}; \
     localparam agg_t AGXU = '{int: 1, a: 5, default: 0}; localparam agg_t AGXV = '{default: 0, int: 5, byte: 2}; \
     function automatic int AGXTK(input int i); agg_t L = '{int: i, byte: i + 1, default: i + 2}; \
     return L.a * 100 + L.b * 10 + L.c; endfunction \

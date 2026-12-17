@@ -2719,6 +2719,58 @@ fn struct_pattern_keys_keep_array_and_element_signing_apart() {
     }
 }
 
+#[test]
+fn struct_pattern_defaults_initialize_vectors_of_signed_scalar_bits() {
+    let scope = scope_of_sv(
+        "typedef logic signed sbit_t; typedef sbit_t [3:0] nib_t; \
+         typedef struct { nib_t nib; int tag; } row_t; \
+         localparam row_t Q = '{default: 9}; \
+         localparam row_t P = '{int: 7, default: 9};",
+    );
+    for (expr, expected) in [("Q.nib", 9), ("Q.tag", 9), ("P.nib", 9), ("P.tag", 7)] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+}
+
+#[test]
+fn struct_pattern_keys_match_predefined_integers_to_vectors_of_signed_scalar_bits() {
+    let scope = scope_of_sv(
+        "typedef logic signed sbit_t; typedef sbit_t [63:0] word_t; \
+         typedef bit signed bit_t; typedef bit_t [63:0] two_state_t; \
+         typedef sbit_t [0:63] ascending_t; typedef sbit_t [64:1] shifted_t; \
+         typedef struct { word_t x; time y; time signed t; two_state_t b; ascending_t a; shifted_t s; } row_t; \
+         localparam word_t zero = '0; \
+         localparam row_t R = '{two_state_t: 1, ascending_t: 2, shifted_t: 3, time: 7, default: zero}; \
+         localparam row_t S = '{two_state_t: 1, ascending_t: 2, shifted_t: 3, word_t: 8, default: zero};",
+    );
+    for (expr, expected) in [
+        ("R.x", 7),
+        ("R.y", 7),
+        ("R.t", 0),
+        ("R.b", 1),
+        ("R.a", 2),
+        ("R.s", 3),
+        ("S.x", 8),
+        ("S.y", 8),
+        ("S.t", 0),
+        ("S.b", 1),
+        ("S.a", 2),
+        ("S.s", 3),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+
+    let scope = scope_of_sv(
+        "typedef logic signed sbit_t; typedef sbit_t [63:0] word_t; \
+         typedef time clock_t; typedef clock_t [1:0] clocks_t; \
+         typedef word_t [1:0] words_t; typedef word_t [0:1] reversed_t; \
+         typedef struct { words_t w; reversed_t r; } pair_t; \
+         localparam pair_t P = '{reversed_t: 1, clocks_t: 7};",
+    );
+    assert_eq!(eval_sv(&scope, "P.w").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "P.r").to_i128(), Some(1));
+}
+
 /// A constant function gives a local struct the same initializer semantics
 /// with a data type as a key: in the initializer of a declaration and in an
 /// assignment of the whole struct. An argument and a constant of the scope
