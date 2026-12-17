@@ -6,14 +6,14 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxKind::*, SyntaxNode};
 
-use crate::typing::scope::{ConstantName, Resolver};
+use crate::typing::scope::{identifier_key, ConstantName, Resolver};
 
 type Error = (TextRange, String);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Local {
     Variable,
-    Parameter,
+    ConstantOrType,
     FunctionResult,
     Block(TextRange),
 }
@@ -88,7 +88,7 @@ pub(super) fn body(
                     locals.push((name.to_owned(), Local::Block(node.text_range())));
                 }
             }
-            FOR_STMT | FOREACH_STMT => pending.push(Visit::LeaveScope(locals.len())),
+            FOR_STMT | FOREACH_STMT | ENUM_DECL => pending.push(Visit::LeaveScope(locals.len())),
             DISABLE_STMT => {
                 let statement = ast::DisableStmt::from_syntax(node);
                 let range = statement.syntax().text_range();
@@ -147,12 +147,30 @@ pub(super) fn body(
                             let kind = if node.kind() == VAR_DECL {
                                 Local::Variable
                             } else {
-                                Local::Parameter
+                                Local::ConstantOrType
                             };
                             pending.push(Visit::Declare(name.to_owned(), kind));
                         }
                     }
                     pending.push(Visit::Node(child, access));
+                }
+                // Enum initializers see earlier literals. Only a typedef that
+                // defines the enum also declares those literals in this scope.
+                if node.kind() == TYPEDEF_DECL {
+                    let decl = ast::TypedefDecl::from_syntax(node.clone());
+                    if let Some(enumeration) = decl.data_type().and_then(|ty| ty.enum_decl()) {
+                        for literal in enumeration.names() {
+                            if let Some(name) = literal.name() {
+                                pending
+                                    .push(Visit::Declare(name.to_owned(), Local::ConstantOrType));
+                            }
+                        }
+                    }
+                }
+                if matches!(node.kind(), TYPEDEF_DECL | ENUM_NAME) {
+                    if let Some(name) = node.child_text(NAME) {
+                        pending.push(Visit::Declare(name.to_owned(), Local::ConstantOrType));
+                    }
                 }
             }
         }
@@ -166,12 +184,9 @@ pub(super) fn body(
 fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<TextRange> {
     let mut segments = path.segments();
     let first = segments.next()?;
-    let same_name = |left: &str, right: &str| {
-        left.strip_prefix('\\').unwrap_or(left) == right.strip_prefix('\\').unwrap_or(right)
-    };
     let index = locals
         .iter()
-        .rposition(|(name, _)| same_name(name, &first))?;
+        .rposition(|(name, _)| identifier_key(name) == identifier_key(&first))?;
     let Local::Block(mut target) = locals[index].1 else {
         return None;
     };
@@ -183,7 +198,7 @@ fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<Te
         });
     for segment in segments {
         let (name, range) = nested.next()?;
-        if !same_name(name, &segment) {
+        if identifier_key(name) != identifier_key(&segment) {
             return None;
         }
         target = range;
@@ -195,7 +210,7 @@ fn local(locals: &[(String, Local)], name: &str) -> Option<Local> {
     locals
         .iter()
         .rev()
-        .find(|(bound, _)| bound == name)
+        .find(|(bound, _)| identifier_key(bound) == identifier_key(name))
         .map(|(_, kind)| *kind)
 }
 
@@ -330,7 +345,9 @@ pub(super) fn match_arguments<'a>(
     for (index, argument) in args.iter().enumerate() {
         let index = if let Some(port_name) = argument.name() {
             named = true;
-            let Some(index) = ports.iter().position(|port| port.name() == Some(port_name)) else {
+            let Some(index) = ports.iter().position(|port| {
+                port.name().map(identifier_key) == Some(identifier_key(port_name))
+            }) else {
                 return Err((
                     argument.syntax().text_range(),
                     format!("`{name}` has no argument named `{port_name}`"),

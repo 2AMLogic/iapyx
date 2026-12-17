@@ -15,6 +15,27 @@ use crate::typing::data_type::DataType;
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
+/// The name an identifier is compared by. An escaped identifier whose
+/// characters are those of a simple identifier is that identifier (IEEE
+/// 1364-2005 §2.7.1), so `\leaf ` names `leaf`; any other escaped identifier
+/// keeps its backslash.
+pub(crate) fn identifier_key(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix('\\') else {
+        return text;
+    };
+    let rest = rest.trim_end();
+    let mut chars = rest.chars();
+    let simple = chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    if simple {
+        rest
+    } else {
+        text
+    }
+}
+
 /// What a path names.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Binding {
@@ -82,7 +103,9 @@ pub enum ConstantName {
 pub trait Resolver {
     /// What `path` names, its segments outermost first: `top.u1.P` is
     /// `["top", "u1", "P"]` and `pkg::T` is `["pkg", "T"]`. `None` when the
-    /// scope does not know the path.
+    /// scope does not know the path. Segments use their source spelling.
+    /// In each scope, equivalent escaped and plain identifiers name the
+    /// same binding before lookup continues in the parent.
     fn lookup(&self, path: &[&str]) -> Option<Binding>;
 
     /// Classifies a free name without requiring its parameter value. A lazy
@@ -173,12 +196,12 @@ impl MapScope {
 
     /// Binds a name, and returns what it named before.
     pub fn insert(&mut self, name: &str, binding: Binding) -> Option<Binding> {
-        self.names.insert(name.to_owned(), binding)
+        self.names.insert(identifier_key(name).to_owned(), binding)
     }
 
     /// What a single name names.
     pub fn get(&self, name: &str) -> Option<&Binding> {
-        self.names.get(name)
+        self.names.get(identifier_key(name))
     }
 
     /// Every binding, by name.
@@ -204,7 +227,7 @@ impl Resolver for MapScope {
         let [name] = path else {
             return None;
         };
-        self.names.get(*name).cloned()
+        self.get(name).cloned()
     }
 
     fn time_scale(&self) -> TimeScale {

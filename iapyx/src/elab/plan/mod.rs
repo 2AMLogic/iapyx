@@ -566,25 +566,9 @@ fn body_items(items: &[Item]) -> impl Iterator<Item = ast::GenerateKind> + '_ {
     })
 }
 
-/// The name an identifier is compared by. An escaped identifier whose
-/// characters are those of a simple identifier is that identifier (IEEE
-/// 1364-2005 §2.7.1), so `\leaf ` names `leaf`; any other escaped identifier
-/// keeps its backslash.
+/// The lookup key for an identifier in the hierarchy.
 pub(crate) fn simple_name(text: &str) -> String {
-    let Some(rest) = text.strip_prefix('\\') else {
-        return text.to_owned();
-    };
-    let rest = rest.trim_end();
-    let mut chars = rest.chars();
-    let simple = chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-    if simple {
-        rest.to_owned()
-    } else {
-        text.to_owned()
-    }
+    crate::typing::scope::identifier_key(text).to_owned()
 }
 
 fn loc(file: usize, range: TextRange) -> Loc {
