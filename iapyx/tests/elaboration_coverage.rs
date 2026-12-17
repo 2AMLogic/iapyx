@@ -7,14 +7,16 @@
 //! table agree with its rows; and a probe of each section elaborates the
 //! way its status says.
 
+mod common;
+
+use common::{code_tables, coverage_table, read};
+use iapyx::design::{Code, ProcessKind, Section, Severity, SourceUnit};
+use iapyx::elab::{elaborate, Elaborated, SourceFile};
+use iapyx_syntax::Language;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-
-use iapyx::design::{Code, ProcessKind, Section, Severity, SourceUnit};
-use iapyx::elab::{elaborate, Elaborated, SourceFile};
-use iapyx_syntax::Language;
 
 const DOC: &str = "docs/elaboration-coverage.md";
 const STATUSES: [&str; 3] = ["done", "partial", "not started"];
@@ -416,48 +418,6 @@ fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn document() -> String {
-    fs::read_to_string(crate_dir().parent().unwrap().join(DOC)).expect(DOC)
-}
-
-/// The lines of the table under its heading.
-fn table(document: &str) -> Vec<Vec<String>> {
-    let mut lines = document
-        .lines()
-        .skip_while(|line| line.trim() != "## The table");
-    assert_eq!(lines.next(), Some("## The table"));
-    let mut rows = Vec::new();
-    let mut header = None;
-    for line in lines {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            if header.is_some() {
-                break;
-            }
-            continue;
-        }
-        if !trimmed.starts_with('|') {
-            break;
-        }
-        let cells: Vec<String> = trimmed
-            .trim_start_matches('|')
-            .trim_end_matches('|')
-            .split('|')
-            .map(|cell| cell.trim().to_owned())
-            .collect();
-        if cells.iter().all(|cell| !cell.is_empty()) && header.is_none() {
-            header = Some(cells.clone());
-            continue;
-        }
-        if cells.iter().all(|cell| cell.chars().all(|c| c == '-')) {
-            continue;
-        }
-        rows.push(cells);
-    }
-    assert_eq!(header.expect("a header"), COLUMNS, "the table's header");
-    rows
-}
-
 /// Whether a file of the crate's tests defines a function of a name.
 fn test_defined(file: &str, name: &str) -> bool {
     fs::read_to_string(crate_dir().join(file))
@@ -540,9 +500,9 @@ macro_rules! section_test {
         $(
             #[test]
             fn $id() {
-                let table = table(&document());
+                let table = coverage_table(&read(DOC), &COLUMNS, code_tables);
                 let id = stringify!($id);
-                let row = row_of(&table, id);
+                let row = row_of(&table.rows, id);
                 probe_section(id, &row[2]);
             }
         )*
@@ -605,10 +565,10 @@ section_test!(
 
 #[test]
 fn every_row_is_a_section_with_its_label_its_clauses_and_a_status() {
-    let table = table(&document());
-    assert_eq!(table.len(), Section::ALL.len());
+    let table = coverage_table(&read(DOC), &COLUMNS, code_tables);
+    assert_eq!(table.rows.len(), Section::ALL.len());
     let mut seen = Vec::new();
-    for row in &table {
+    for row in &table.rows {
         assert_eq!(row.len(), COLUMNS.len(), "{row:?}");
         let section = Section::ALL
             .iter()
@@ -648,8 +608,8 @@ fn every_row_is_a_section_with_its_label_its_clauses_and_a_status() {
 
 #[test]
 fn every_row_names_tests_that_exist() {
-    let table = table(&document());
-    for row in &table {
+    let table = coverage_table(&read(DOC), &COLUMNS, code_tables);
+    for row in &table.rows {
         let mut here = false;
         for test in row[4].replace('`', "").split(',').map(str::trim) {
             let (file, name) = test
@@ -670,15 +630,15 @@ fn every_row_names_tests_that_exist() {
 
 #[test]
 fn the_totals_agree_with_the_table() {
-    let document = document();
-    let table = table(&document);
+    let document = read(DOC);
+    let table = coverage_table(&document, &COLUMNS, code_tables);
     let mut counts = BTreeMap::new();
-    for row in &table {
+    for row in &table.rows {
         *counts.entry(row[2].as_str()).or_insert(0) += 1;
     }
     let total = format!(
         "{} rows: {} done, {} partial, {} not started.",
-        table.len(),
+        table.rows.len(),
         counts.get("done").copied().unwrap_or(0),
         counts.get("partial").copied().unwrap_or(0),
         counts.get("not started").copied().unwrap_or(0)

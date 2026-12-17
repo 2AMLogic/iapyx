@@ -103,6 +103,21 @@ pub fn code_tables(md: &str) -> Vec<Table> {
     tables_in(&unfenced(md).join("\n"))
 }
 
+/// Find the coverage table under the document's `## The table` heading.
+pub fn coverage_table(md: &str, columns: &[&str], parse: fn(&str) -> Vec<Table>) -> Table {
+    let mut lines = unfenced(md).into_iter();
+    lines
+        .find(|line| line.trim() == "## The table")
+        .expect("missing `## The table` heading");
+    let section: Vec<_> = lines
+        .take_while(|line| !matches!(line.split_whitespace().next(), Some("#" | "##")))
+        .collect();
+    parse(&section.join("\n"))
+        .into_iter()
+        .find(|table| table.has_header(columns))
+        .expect("no matching coverage table under `## The table`")
+}
+
 fn tables_in(text: &str) -> Vec<Table> {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
