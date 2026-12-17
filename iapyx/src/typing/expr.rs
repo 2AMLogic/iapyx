@@ -851,10 +851,11 @@ impl Evaluator<'_> {
             return Err(self.error(select.text_range(), format!("`{ty}` has no bits to select")));
         }
         let layout = PackedLayout::of(ty);
-        let struct_array = matches!(
-            layout.element,
-            DataType::Struct(_) | DataType::PackedArray(_)
-        );
+        // A select of a packed array counts elements of its first dimension
+        // (IEEE 1800-2017 §7.4.6), whatever its element type.
+        let packed_array = !layout.bits;
+        let struct_elements =
+            matches!(ty, DataType::PackedArray(array) if array.has_struct_elements());
         let (lsb, slice) = match (exprs.as_slice(), operator) {
             ([index], None) => match self.index_for(index, want) {
                 Index::Known { number } => (Some(layout.offset(number)), None),
@@ -906,9 +907,9 @@ impl Evaluator<'_> {
                 };
                 let span = width - 1;
                 let plus = kind == SyntaxKind::PLUS_COLON;
-                // A constant base fixes the type bounds of a struct-array slice.
+                // A constant base fixes the type bounds of a packed array's slice.
                 // A variable base moves the selected bits within a fixed type.
-                let fixed_base = if struct_array {
+                let fixed_base = if packed_array {
                     self.constant_slice_base(base)?
                 } else {
                     None
@@ -947,8 +948,8 @@ impl Evaluator<'_> {
         }
         let selected_type = layout.selected(slice);
         // Missing bits of a packed struct array take the selected type's
-        // default. Ordinary vector bit- and part-selects keep their X fill.
-        let fill = if struct_array && selected_type.is_two_state() {
+        // default. Every other select keeps its X fill.
+        let fill = if struct_elements && selected_type.is_two_state() {
             Bit::Zero
         } else {
             Bit::X
@@ -992,11 +993,14 @@ struct PackedLayout {
     rest: Vec<Range>,
     /// The bits one index of the first dimension selects.
     element_width: u32,
+    /// Whether the dimension repeats plain bits, whose part-selects take the
+    /// zero-based bit range of a vector.
+    bits: bool,
 }
 
 impl PackedLayout {
     fn of(ty: &DataType) -> Self {
-        let (element, dims) = match ty {
+        let (element, dims, bits) = match ty {
             DataType::Vector(vector) => (
                 DataType::Vector(VectorType {
                     element: vector.element,
@@ -1004,10 +1008,11 @@ impl PackedLayout {
                     dims: Vec::new(),
                 }),
                 &vector.dims,
+                true,
             ),
-            DataType::PackedArray(array) if array.has_struct_elements() => {
-                ((*array.element).clone(), &array.dims)
-            }
+            // A packed array repeats its element over each of its
+            // dimensions, before the element's own (IEEE 1800-2017 §7.4.1).
+            DataType::PackedArray(array) => ((*array.element).clone(), &array.dims, false),
             // Other integral types keep their flat bit-select layout.
             _ => return Self::of_bits(ty),
         };
@@ -1024,6 +1029,7 @@ impl PackedLayout {
             element,
             rest: rest.to_vec(),
             element_width: inner,
+            bits,
         }
     }
 
@@ -1035,6 +1041,7 @@ impl PackedLayout {
             element: DataType::logic(),
             rest: Vec::new(),
             element_width: 1,
+            bits: true,
         }
     }
 
@@ -1060,12 +1067,12 @@ impl PackedLayout {
         }
     }
 
-    /// An index removes the first dimension. A slice of a struct array
+    /// An index removes the first dimension. A slice of a packed array
     /// retains it, even for a single element (IEEE 1800-2017 §7.4.6).
     fn selected(self, slice: Option<Range>) -> DataType {
         let mut dims = self.rest;
         match self.element {
-            DataType::Vector(mut vector) => {
+            DataType::Vector(mut vector) if self.bits => {
                 // Vector part-selects use the existing zero-based bit range.
                 if let Some(range) = slice.filter(|range| range.width() > 1) {
                     dims.insert(0, Range::new(i128::from(range.width()) - 1, 0));
