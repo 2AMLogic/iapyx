@@ -28,10 +28,11 @@ pub enum ParamType {
         two_state: bool,
     },
     /// An integer type keyword: `integer`, `time`, `int`, `logic` and the
-    /// rest of IEEE 1800 §6.3, with the `signed` or `unsigned` that follows
-    /// it, which overrides the keyword's own signing.
+    /// rest of IEEE 1800 §6.3, as the element it names, with the `signed`
+    /// or `unsigned` that follows it, which overrides the element's own
+    /// signing.
     Integer {
-        keyword: &'static str,
+        element: Element,
         sign: Option<Sign>,
     },
     /// Only `signed` or `unsigned`: the value keeps its width and takes this
@@ -117,11 +118,11 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
         // a signing is written. Scalar parameters can infer the RHS width.
         let element = match declared {
             ParamType::Inferred => ParamType::Integer {
-                keyword: "logic",
+                element: Element::Logic,
                 sign: None,
             },
             ParamType::Signing(sign) => ParamType::Integer {
-                keyword: "logic",
+                element: Element::Logic,
                 sign: Some(*sign),
             },
             ty => ty.clone(),
@@ -168,16 +169,14 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
             KW_unsigned => Some(Sign::Unsigned),
             _ => None,
         });
-    let keyword = list
+    // The element the type keyword before the names names. An integer
+    // element gives the parameter its bits, its signing and its state.
+    let element = list
         .children_with_tokens()
         .take_while(|element| element.kind() != PARAM_ASSIGN)
         .filter_map(iapyx_syntax::SyntaxElement::into_token)
-        .find(|token| {
-            token.kind().is_integer_vector_type()
-                || token.kind().is_integer_atom_type()
-                || token.kind().is_non_integer_type()
-                || token.kind() == KW_string
-        });
+        .find_map(|token| crate::elab::element_of(token.kind()));
+    let integer = element.filter(|element| element.bits().is_some());
     let typed = list.child_node(DATA_TYPE);
     // A type that is one name is read when the parameter is resolved: it
     // names a type parameter of the scope, or it is reported as a type this
@@ -224,33 +223,22 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
                 msb,
                 lsb,
                 signed: explicit == Some(Sign::Signed) || decl.is_signed(),
-                two_state: keyword
-                    .as_ref()
-                    .is_some_and(|token| is_two_state(token.kind().name())),
+                two_state: integer.is_some_and(|element| !element.is_four_state()),
             };
         }
     }
-    match keyword {
-        Some(token) if token.kind().is_non_integer_type() => ParamType::Real,
-        Some(token)
-            if token.kind().is_integer_vector_type() || token.kind().is_integer_atom_type() =>
-        {
-            ParamType::Integer {
-                keyword: token.kind().name(),
-                sign: explicit,
-            }
-        }
-        Some(token) if token.kind() == KW_string => ParamType::String,
+    match element {
+        Some(Element::Real | Element::ShortReal | Element::RealTime) => ParamType::Real,
+        Some(Element::String) => ParamType::String,
+        Some(element) if element.bits().is_some() => ParamType::Integer {
+            element,
+            sign: explicit,
+        },
         _ => match explicit {
             Some(sign) => ParamType::Signing(sign),
             None => ParamType::Inferred,
         },
     }
-}
-
-/// An integer type whose bits are 0 or 1 only (IEEE 1800 §6.11.2).
-pub(super) fn is_two_state(keyword: &str) -> bool {
-    matches!(keyword, "bit" | "byte" | "shortint" | "int" | "longint")
 }
 
 /// The type a parameter takes in one scope, once its dimensions are read.
@@ -297,6 +285,27 @@ impl ResolvedType {
             Self::Integral { range, .. } => *range,
             _ => None,
         }
+    }
+
+    /// The integral type an integer element names: its bits, the signing
+    /// its keyword gives them and its state (IEEE 1800 §6.3, §6.11.2). The
+    /// `signed` or `unsigned` a declaration writes after the keyword
+    /// replaces the element's own signing. An element without bits is not
+    /// an integer type.
+    pub(crate) fn of_integer(element: Element, signing: Option<Sign>) -> Option<Self> {
+        Some(Self::Integral {
+            width: element.bits()?,
+            sign: signing.unwrap_or_else(|| {
+                if element.is_signed_by_default() {
+                    Sign::Signed
+                } else {
+                    Sign::Unsigned
+                }
+            }),
+            range: None,
+            two_state: !element.is_four_state(),
+            element,
+        })
     }
 
     /// The type a cast to a data type of the design gives its value: as
@@ -554,15 +563,9 @@ pub(crate) fn resolve_type(
             Value::Type(base) => ResolvedType::of_type(cx, node, &base),
             _ => ResolvedType::Error,
         },
-        ParamType::Integer { keyword, sign } => {
-            let (width, default) = eval::integer_type(keyword).unwrap_or((32, Sign::Signed));
-            ResolvedType::Integral {
-                width,
-                sign: sign.unwrap_or(default),
-                range: None,
-                two_state: is_two_state(keyword),
-                element: crate::elab::decl::parameter_element(keyword),
-            }
+        // The element an integer parameter names always has bits.
+        ParamType::Integer { element, sign } => {
+            ResolvedType::of_integer(*element, *sign).unwrap_or(ResolvedType::Error)
         }
         ParamType::Array { element, dims } => {
             let mut ty = resolve_type(cx, element, node);

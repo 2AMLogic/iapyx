@@ -13,7 +13,7 @@
 
 use iapyx_syntax::ast::{AstNode, BinaryExpr, ConditionalExpr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, TextRange};
+use iapyx_syntax::{Language, SyntaxElement, SyntaxKind, SyntaxNode, TextRange};
 use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
@@ -1113,60 +1113,37 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         Some(Value::Type(ty)) => Some(ty),
         _ => None,
     };
+    // An integer type keyword casts to the type of the element it names; a
+    // cast is an IEEE 1800 construct, so the keyword is read with the
+    // SystemVerilog keywords. A real or a string keyword casts its own way
+    // below.
+    let integer = SyntaxKind::from_keyword_in(type_name, Language::SystemVerilog)
+        .and_then(crate::elab::element_of)
+        .and_then(|element| param::ResolvedType::of_integer(element, None));
     let width = named
         .as_ref()
         .and_then(|ty| ty.width())
         .map(|bits| u32::try_from(bits).unwrap_or(u32::MAX))
-        .or_else(|| integer_type(type_name).map(|(width, _)| width));
+        .or_else(|| integer.as_ref().and_then(param::ResolvedType::width));
     let value = eval_with_width(cx, &inner, width);
     if let Some(ty) = named {
         let resolved = param::ResolvedType::cast_type(cx, node, &ty);
         return param::convert(cx, value, &resolved, node);
     }
-    match (type_name, value) {
-        (_, Value::Error) => Value::Error,
-        ("signed", Value::Int(bits, _)) => Value::Int(bits, Sign::Signed),
-        ("unsigned", Value::Int(bits, _)) => Value::Int(bits, Sign::Unsigned),
-        (name, value @ (Value::Int(_, _) | Value::Real(_))) if width.is_some() => {
-            convert_int(cx, node, value, name)
+    match (type_name, value, integer) {
+        (_, Value::Error, _) => Value::Error,
+        ("signed", Value::Int(bits, _), _) => Value::Int(bits, Sign::Signed),
+        ("unsigned", Value::Int(bits, _), _) => Value::Int(bits, Sign::Unsigned),
+        // An integer type keyword coerces a number: resized, and rounded
+        // when it is real (IEEE 1364-2005 §4.8.2, §5.4.1).
+        (_, value @ (Value::Int(_, _) | Value::Real(_)), Some(integer)) => {
+            param::convert(cx, value, &integer, node)
         }
-        ("real", value) if !matches!(value, Value::Str(_)) => {
+        ("real", value, _) if !matches!(value, Value::Str(_)) => {
             value.to_f64().map_or(Value::Error, Value::Real)
         }
-        ("string", value) => param::to_string(cx, value, node, "a string cast"),
+        ("string", value, _) => param::to_string(cx, value, node, "a string cast"),
         _ => unsupported(cx, node, "this cast"),
-    }
-}
-
-/// The width of an integer type keyword (IEEE 1800 §6.3), with its signedness.
-pub fn integer_type(name: &str) -> Option<(u32, Sign)> {
-    Some(match name {
-        "bit" | "logic" | "reg" => (1, Sign::Unsigned),
-        "byte" => (8, Sign::Signed),
-        "shortint" => (16, Sign::Signed),
-        "int" | "integer" => (32, Sign::Signed),
-        "longint" => (64, Sign::Signed),
-        "time" => (64, Sign::Unsigned),
-        _ => return None,
-    })
-}
-
-/// A value coerced to an integer type: resized, and rounded when it is real
-/// (IEEE 1364-2005 §4.8.2, §5.4.1).
-pub fn convert_int(
-    cx: &mut impl Constants,
-    node: &SyntaxNode,
-    value: Value,
-    type_name: &str,
-) -> Value {
-    let Some((width, sign)) = integer_type(type_name) else {
-        return unsupported(cx, node, "a cast to a type that is not an integer type");
-    };
-    match value {
-        Value::Int(_, _) | Value::Real(_) => {
-            param::to_integer(cx, value, width, sign, param::is_two_state(type_name), node)
-        }
-        other => other,
     }
 }
 
