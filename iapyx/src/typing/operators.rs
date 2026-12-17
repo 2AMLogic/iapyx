@@ -76,7 +76,7 @@ fn real_number(value: &Option<Value>) -> Option<f64> {
 #[derive(Clone, Copy)]
 pub(super) enum Operand<'a> {
     Expression(&'a SyntaxElement),
-    Value(&'a DataType, &'a Value, TextRange),
+    Value(&'a DataType, Option<&'a Value>, TextRange),
 }
 
 impl Operand<'_> {
@@ -90,7 +90,7 @@ impl Operand<'_> {
     fn eval(self, evaluator: &mut Evaluator<'_>, ctx: Context) -> Evaluated {
         match self {
             Self::Expression(expression) => evaluator.eval_element(expression, ctx, true),
-            Self::Value(ty, value, _) => Evaluated::new(ty.clone(), Some(value.clone())),
+            Self::Value(ty, value, _) => Evaluated::new(ty.clone(), value.cloned()),
         }
     }
 
@@ -282,22 +282,37 @@ impl Evaluator<'_> {
         }
     }
 
-    /// Evaluate the binary operation of a compound assignment or increment,
-    /// then convert its result for storage.
+    /// Check the binary operation of a compound assignment or increment.
+    /// When a value is wanted, evaluate and convert the result for storage.
     pub(super) fn assignment_operator(
         &mut self,
         kind: SyntaxKind,
         lhs: Operand<'_>,
         rhs: Operand<'_>,
         target: &DataType,
-    ) -> Option<Value> {
+        want: bool,
+    ) -> Result<Option<Value>, ()> {
         let ctx = Context::of_target(target);
         let result = match class_of(kind) {
-            Some(Class::Arithmetic | Class::Bitwise) => self.arithmetic(kind, lhs, rhs, ctx, true),
-            Some(Class::Shift) => self.shift(kind, lhs, rhs, ctx, true),
+            Some(Class::Arithmetic | Class::Bitwise) => self.arithmetic(kind, lhs, rhs, ctx, want),
+            Some(Class::Shift) => self.shift(kind, lhs, rhs, ctx, want),
             _ => unreachable!("assignment operators use arithmetic, bitwise or shift operators"),
         };
-        result.value.map(|value| value.convert_to(target))
+        if result.ty == DataType::Error {
+            return Err(());
+        }
+        if result.incompatible_assignment(target, want) {
+            self.diags.error(
+                lhs.range().cover(rhs.range()),
+                format!(
+                    "the result of `{}` has type `{}`, and the target has type `{target}`",
+                    operator_name(kind),
+                    result.ty
+                ),
+            );
+            return Err(());
+        }
+        Ok(result.value.map(|value| value.convert_to(target)))
     }
 
     /// `+ - * / % & | ^ ~^ ^~`: the operands are evaluated at the width of

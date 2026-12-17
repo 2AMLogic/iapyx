@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-17T14:27:51Z (snapshot; compare against live labels)_
+_Generated: 2026-12-17T18:13:48Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -55,15 +55,13 @@ Issues currently being built (`loom:building`).
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#277**: Interface connections are not distributed over an array of module instances (§25.3)
-- **#299**: Move the coverage-document tests onto the shared markdown table reader
-- **#301**: Share the reference-discovery loop between the preproc and iapyx differential tests
-- **#304**: typing: a Verilog-2005 array declaration reads as a scalar
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#287**: fix(names): distribute interface arrays over arrays of instances *(held)*
+- **#302**: feat(elab): read indexed part selects in constant expressions
 - **#305**: feat(typing): assign an element of an array in a constant function
 
 ## Approved (Awaiting Merge)
@@ -74,7 +72,6 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11 *(held: champion critical-file hold)*
 - **#232**: fix: read a string literal's escapes with one decoder in every stage — closes #226 *(held: champion critical-file hold)*
 - **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249 *(held: champion critical-file hold)*
-- **#300**: test: read the coverage-document tables through the shared reader — closes #299
 
 ## Proposed
 
@@ -85,7 +82,7 @@ Issues carrying `loom:curated`.
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes *(curated)*
 - **#277**: Interface connections are not distributed over an array of module instances (§25.3) *(curated)*
-- **#304**: typing: a Verilog-2005 array declaration reads as a scalar *(curated)*
+- **#304**: typing: a Verilog-2005 array declaration reads as a scalar *(curated)* *(held)*
 
 ## Proposed (Architect / Hermit)
 
@@ -108,10 +105,10 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 12 |
+| In Progress (`loom:building`) | 9 |
 | Held, no other bucket | 1 |
-| PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 5 |
+| PRs awaiting review | 3 |
+| Approved PRs awaiting merge | 4 |
 | Curated | 6 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |

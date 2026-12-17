@@ -12,6 +12,23 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-17
 
+- **PR #320**: fix(elab): read a string literal given to $bits and $clog2
+- **PR #319**: refactor: share the integral assignment conversion of typing and elab
+- **PR #315**: feat(names): compare an index in the loop iteration the path selects
+- **PR #312**: fix(typing): keep the unpacked range of a Verilog-2005 memory
+- **PR #313**: test: share the coverage tests' function scans in tests/common
+- **PR #314**: refactor: share the hierarchy path parser between design and plan
+- **PR #310**: refactor: parse time units once on the design unit
+- **PR #308**: test: share reference discovery between three differential suites
+- **PR #300**: test: read the coverage-document tables through the shared reader
+- **Issue #317** (closed): Elaboration silently selects the wrong generate branch for $bits("A") and $clog2("A")
+- **Issue #318** (closed): Share integral assignment conversion between typing and elaboration
+- **Issue #309** (closed): Share the coverage tests' source-scan helpers in iapyx/tests/common
+- **Issue #311** (closed): Share the hierarchy path parser between design lookup and plan tests
+- **Issue #307** (closed): Share the time-unit parser across elaboration and typing
+- **Issue #301** (closed): Share the reference-discovery loop between the preproc and iapyx differential tests
+- **Issue #299** (closed): Move the coverage-document tests onto the shared markdown table reader
+
 - **PR #298**: fix(names): check the index of an array of interface ports
 - **PR #296**: feat(typing): let type keys and defaults reach into aggregate slots
 - **PR #297**: refactor: move the pin-file line grammar into tools/pinned.py

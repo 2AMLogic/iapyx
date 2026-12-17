@@ -1173,20 +1173,7 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
-        // Check enum identity and real-to-string compatibility before
-        // conversion erases the source type (§6.19.3, §6.16, §10.8).
-        if (matches!(ty, DataType::Enum(_)) && !ty.matches_type(&evaluated.ty))
-            || evaluated.incompatible_aggregate(ty, want)
-            || (*ty == DataType::String && evaluated.ty.is_real())
-        {
-            return self.mismatch(range, text, &evaluated.ty, ty);
-        }
-        // A chandle, an event or a void takes only its own type, with or
-        // without a value (IEEE 1800-2017 §6.14).
-        if matches!(ty, DataType::Chandle | DataType::Event | DataType::Void)
-            && !matches!(evaluated.ty, DataType::Named(_))
-            && evaluated.ty != *ty
-        {
+        if evaluated.incompatible_assignment(ty, want) {
             return self.mismatch(range, text, &evaluated.ty, ty);
         }
         if !want {
@@ -1415,12 +1402,12 @@ pub(super) fn member_key(key: &SyntaxNode) -> Option<&str> {
 
 /// Whether the value of a `default` of type `source` gives an element of
 /// type `target` of an array pattern a value as an assignment does (IEEE
-/// 1800-2017 §10.8, §10.9): an integral value, a real or a string takes an
+/// 1800-2017 §10.8, §10.9): an integral value or a real can initialize an
 /// integral element, and an aggregate takes an element of an equivalent
 /// type.
 fn accepts_array_default(target: &DataType, source: &DataType) -> bool {
     if target.is_integral() {
-        source.is_integral() || source.is_real() || *source == DataType::String
+        source.is_integral() || source.is_real()
     } else {
         target.accepts_aggregate_assignment(source)
     }

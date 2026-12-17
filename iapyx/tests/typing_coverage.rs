@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 24] = [
+const PROBES: [Probe; 27] = [
     Probe {
         section: "§20.9",
         construct: "$countbits",
@@ -141,10 +141,22 @@ const PROBES: [Probe; 24] = [
         source: "int d[] = new[3];",
     },
     Probe {
-        section: "§10.3.5",
-        construct: "element of an array",
-        source: "function integer f; input integer x; integer a [0:2]; \
-                 begin a[0] = x; f = a[0]; end endfunction localparam P = f(1);",
+        section: "§7.5, §7.8, §7.10",
+        construct: "a dynamic array element",
+        source: "function automatic int f(); int d[]; d[0] = 5; return 1; endfunction \
+                 localparam P = f();",
+    },
+    Probe {
+        section: "§7.5, §7.8, §7.10",
+        construct: "an associative array element",
+        source: "function automatic int f(); int a[string]; a[\"k\"] = 5; return 1; endfunction \
+                 localparam P = f();",
+    },
+    Probe {
+        section: "§7.5, §7.8, §7.10",
+        construct: "a queue element",
+        source: "function automatic int f(); int q[$]; q[0] = 5; return 1; endfunction \
+                 localparam P = f();",
     },
     Probe {
         section: "§13.4",
@@ -152,6 +164,13 @@ const PROBES: [Probe; 24] = [
         source: "function integer f; input integer x; integer a [0:2]; integer s; \
                  begin s = 0; foreach (a[i]) s = s + 1; f = s; end endfunction \
                  localparam P = f(1);",
+    },
+    Probe {
+        section: "§13.4",
+        construct: "assignment to a struct member",
+        source: "typedef struct { int x; int y; } pair_t; \
+                 function automatic int f(); pair_t p = '{1, 2}; p.x = 5; return p.x; endfunction \
+                 localparam P = f();",
     },
     Probe {
         section: "§6.23",

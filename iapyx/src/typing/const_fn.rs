@@ -17,10 +17,11 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::DataType;
+use crate::typing::data_type::{ArrayDimension, DataType};
 use crate::typing::declaration::bind_typedef;
-use crate::typing::evaluator::{Context, Evaluated, Evaluator};
+use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator};
 use crate::typing::expr::{integral_bits, signs_together, Selected, Selection};
+use crate::typing::literal::MAX_WIDTH;
 use crate::typing::operators::Operand;
 use crate::typing::scope::{identifier_key, Binding, Resolver};
 use crate::typing::time::TimeScale;
@@ -46,8 +47,8 @@ struct Frame {
 }
 
 enum Local {
-    FunctionResult(Binding),
-    Variable(Binding),
+    FunctionResult(Binding, Option<AggregateSize>),
+    Variable(Binding, Option<AggregateSize>),
     /// A parameter, typedef or enum literal, available in later declarations.
     ConstantOrType(Binding),
 }
@@ -55,8 +56,8 @@ enum Local {
 impl Local {
     fn binding(&self) -> &Binding {
         match self {
-            Self::FunctionResult(binding)
-            | Self::Variable(binding)
+            Self::FunctionResult(binding, _)
+            | Self::Variable(binding, _)
             | Self::ConstantOrType(binding) => binding,
         }
     }
@@ -85,7 +86,7 @@ impl Resolver for Locals<'_> {
             return None;
         };
         match self.bindings.get(identifier_key(name)) {
-            Some(Local::Variable(binding) | Local::FunctionResult(binding))
+            Some(Local::Variable(binding, _) | Local::FunctionResult(binding, _))
                 if !self.read_values =>
             {
                 binding.ty().cloned().map(Binding::variable)
@@ -110,7 +111,7 @@ impl Resolver for Locals<'_> {
             return None;
         };
         match self.bindings.get(identifier_key(name)) {
-            None | Some(Local::FunctionResult(_)) => self.parent.function(path),
+            None | Some(Local::FunctionResult(..)) => self.parent.function(path),
             Some(_) => None,
         }
     }
@@ -312,7 +313,7 @@ impl Evaluator<'_> {
                 );
                 return None;
             }
-            if evaluated.incompatible_aggregate(&port_type, want) {
+            if evaluated.incompatible_assignment(&port_type, want) {
                 self.diags.error(
                     supplied_range,
                     format!(
@@ -347,17 +348,20 @@ impl Evaluator<'_> {
             name: name.to_owned(),
             bindings: variables
                 .into_iter()
-                .map(|(name, binding)| (name, Local::Variable(binding)))
+                .map(|(name, binding)| (name, Local::Variable(binding, None)))
                 .collect(),
             shadowed: Vec::new(),
             disable_targets,
         };
         frame.bind(
             name,
-            Local::FunctionResult(Binding::Value {
-                ty: return_type.clone(),
-                value: Value::initial(return_type),
-            }),
+            Local::FunctionResult(
+                Binding::Value {
+                    ty: return_type.clone(),
+                    value: Value::initial(return_type),
+                },
+                None,
+            ),
         );
         for item in function.items() {
             let decl = match ast::Item::from_node(item) {
@@ -392,15 +396,26 @@ impl Evaluator<'_> {
                 };
                 frame.bind(
                     declared_name,
-                    Local::Variable(Binding::Value {
-                        ty: item_type.clone(),
-                        value: start,
-                    }),
+                    Local::Variable(
+                        Binding::Value {
+                            ty: item_type.clone(),
+                            value: start,
+                        },
+                        None,
+                    ),
                 );
                 if let Some(init) = declared.value() {
                     // A later declaration can shadow a name used in this initializer.
                     let value = frame.value_of(self, &init, Some(&item_type)).ok()?;
-                    frame.store(declared_name, &[], value).ok()?;
+                    frame
+                        .store(
+                            self,
+                            declared_name,
+                            &Target::default(),
+                            value,
+                            declared.syntax().text_range(),
+                        )
+                        .ok()?;
                 }
             }
         }
@@ -640,10 +655,13 @@ impl Frame {
             };
             self.bind(
                 name,
-                Local::Variable(Binding::Value {
-                    ty: item_type,
-                    value,
-                }),
+                Local::Variable(
+                    Binding::Value {
+                        ty: item_type,
+                        value,
+                    },
+                    None,
+                ),
             );
         }
         Ok(Flow::Next)
@@ -764,7 +782,7 @@ impl Frame {
                         .unwrap_or(DataType::Error);
                     let value = self.value_of(evaluator, &value, Some(&ty))?;
                     let name = self.name.clone();
-                    self.store(&name, &[], value)?;
+                    self.store(evaluator, &name, &Target::default(), value, range)?;
                 }
                 Ok(Flow::Returned)
             }
@@ -1044,16 +1062,34 @@ impl Frame {
             return Err(());
         };
         let segments: Vec<String> = path.segments().collect();
-        let [name] = segments.as_slice() else {
-            return report(
-                evaluator,
-                expression.text_range(),
-                "a constant function shall not assign a hierarchical name",
-            );
+        let name = match segments.as_slice() {
+            [name] => name,
+            [base, _, ..]
+                if matches!(
+                    self.bindings.get(identifier_key(base)),
+                    Some(Local::Variable(..) | Local::FunctionResult(..))
+                ) =>
+            {
+                // Resolve selects and members in source order, as for a read of a[0].x.
+                if self.read(evaluator, |inner| inner.type_of(&expression)) != DataType::Error {
+                    evaluator.diags.unsupported(
+                        expression.text_range(),
+                        "an assignment to a struct member in a constant function",
+                    );
+                }
+                return Err(());
+            }
+            _ => {
+                return report(
+                    evaluator,
+                    expression.text_range(),
+                    "a constant function shall not assign a hierarchical name",
+                );
+            }
         };
         if !matches!(
             self.bindings.get(identifier_key(name)),
-            Some(Local::Variable(_) | Local::FunctionResult(_))
+            Some(Local::Variable(..) | Local::FunctionResult(..))
         ) {
             return report(evaluator, expression.text_range(), invalid_target(name));
         }
@@ -1086,50 +1122,79 @@ impl Frame {
             .filter_map(|element| element.into_token())
             .find_map(|token| compound_operator(token.kind()));
         let (ty, path) = self.selection_path(evaluator, &name, &selects)?;
+        let reaches = path.reaches();
         let new = if let Some(operator) = operator {
-            let current = self.selected_value(evaluator, &name, &path, range)?;
+            let current = if reaches {
+                self.selected_value(evaluator, &name, &path, range)?
+            } else if let Some(default) = Value::initial(&ty) {
+                // An invalid array index reads the element type's default.
+                default
+            } else {
+                return fail(
+                    evaluator,
+                    lvalue.syntax().text_range(),
+                    "the left-hand side of the assignment is not a value",
+                );
+            };
             let rhs = SyntaxElement::Node(value);
             self.read(evaluator, |inner| {
                 inner.assignment_operator(
                     operator,
-                    Operand::Value(&ty, &current, lvalue.syntax().text_range()),
+                    Operand::Value(&ty, Some(&current), lvalue.syntax().text_range()),
                     Operand::Expression(&rhs),
                     &ty,
+                    true,
                 )
-            })
+            })?
             .ok_or(())?
         } else {
             self.value_of(evaluator, &value, Some(&ty))?
         };
-        self.store(&name, &path, new)
+        // Evaluate the right-hand side even when no element takes the result.
+        if reaches {
+            self.store(evaluator, &name, &path, new, lvalue.syntax().text_range())
+        } else {
+            Ok(Flow::Next)
+        }
     }
 
-    /// Resolve each select once, using the remaining packed dimensions to
-    /// interpret the next index. A select that names an element of an array
-    /// is not assigned yet.
+    /// Resolve each select once, using the type the selects before it give:
+    /// an element of an unpacked array, then the bits of an integral value.
+    /// An index outside the declared range, or one with an `x` or a `z`,
+    /// names no element, and the target reaches none.
     fn selection_path(
         &self,
         evaluator: &mut Evaluator<'_>,
         name: &str,
         selects: &[SyntaxNode],
-    ) -> Result<(DataType, Vec<Selection>), ()> {
+    ) -> Result<(DataType, Target), ()> {
         let mut ty = self.binding(name).and_then(Binding::ty).ok_or(())?.clone();
-        let mut path = Vec::new();
+        let mut path = Target::default();
         for select in selects {
+            if ty
+                .array()
+                .is_some_and(|array| !matches!(array.dims.first(), Some(ArrayDimension::Fixed(_))))
+            {
+                evaluator.diags.unsupported(
+                    select.text_range(),
+                    format!("an element write to the non-fixed array `{name}` of type `{ty}` in a constant function"),
+                );
+                return Err(());
+            }
             match self
                 .read(evaluator, |inner| inner.selection(&ty, select, true))
                 .map_err(|_| ())?
             {
                 Selected::Bits(selection, selected_type) => {
-                    path.push(selection);
+                    if path.bits.is_empty() {
+                        path.packed_base_is_two_state = ty.is_two_state();
+                    }
+                    path.bits.push(selection);
                     ty = selected_type;
                 }
-                Selected::Element(_) => {
-                    evaluator.diags.unsupported(
-                        select.text_range(),
-                        "an assignment to an element of an array in a constant function",
-                    );
-                    return Err(());
+                Selected::Element(position) => {
+                    path.elements.push(position);
+                    ty = ty.array().expect("an array").element_type();
                 }
             }
         }
@@ -1140,17 +1205,25 @@ impl Frame {
         &self,
         evaluator: &mut Evaluator<'_>,
         name: &str,
-        path: &[Selection],
+        path: &Target,
         range: TextRange,
     ) -> Result<Value, ()> {
-        let Some(mut value) = self.binding(name).and_then(Binding::value).cloned() else {
+        let Some(mut value) = self.binding(name).and_then(Binding::value) else {
             return report(
                 evaluator,
                 range,
                 "the left-hand side of the assignment is not a value",
             );
         };
-        for selection in path {
+        for position in &path.elements {
+            let position = position.expect("selected_value requires a reachable target");
+            let Value::Array(elements) = value else {
+                return Err(());
+            };
+            value = elements.get(position).ok_or(())?;
+        }
+        let mut value = value.clone();
+        for selection in &path.bits {
             let bits = value.bits().ok_or(())?;
             value = selection.read(bits);
         }
@@ -1183,22 +1256,43 @@ impl Frame {
     ) -> Ran {
         let (name, selects) = self.target(evaluator, lvalue)?;
         let (ty, path) = self.selection_path(evaluator, &name, &selects)?;
-        let selected = self.selected_value(evaluator, &name, &path, range)?;
-        let one = Value::int(1, ty.bit_width().unwrap_or(32), Sign::Unsigned);
-        let new = evaluator
-            .assignment_operator(
-                kind,
-                Operand::Value(&ty, &selected, range),
-                Operand::Value(&ty, &one, range),
-                &ty,
+        let reaches = path.reaches();
+        // A missing element still has a type for the operator to check.
+        let selected = reaches
+            .then(|| self.selected_value(evaluator, &name, &path, range))
+            .transpose()?;
+        let one = reaches.then(|| Value::int(1, ty.bit_width().unwrap_or(32), Sign::Unsigned));
+        let new = evaluator.assignment_operator(
+            kind,
+            Operand::Value(&ty, selected.as_ref(), range),
+            Operand::Value(&ty, one.as_ref(), range),
+            &ty,
+            reaches,
+        )?;
+        if reaches {
+            self.store(
+                evaluator,
+                &name,
+                &path,
+                new.ok_or(())?,
+                lvalue.syntax().text_range(),
             )
-            .ok_or(())?;
-        self.store(&name, &path, new)
+        } else {
+            Ok(Flow::Next)
+        }
     }
 
-    /// Stores the converted value in a whole variable or a packed select.
-    fn store(&mut self, name: &str, path: &[Selection], value: Value) -> Ran {
-        let Some(Local::Variable(binding) | Local::FunctionResult(binding)) =
+    /// Stores the converted value in a whole variable, in the element of one
+    /// of its arrays the selects name, or in the packed select of one.
+    fn store(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        name: &str,
+        path: &Target,
+        value: Value,
+        range: TextRange,
+    ) -> Ran {
+        let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
             self.bindings.get_mut(identifier_key(name))
         else {
             return Err(());
@@ -1206,15 +1300,120 @@ impl Frame {
         let Binding::Value { ty, value: slot } = binding else {
             return Err(());
         };
-        if path.is_empty() {
-            *slot = Some(value);
-        } else {
-            let Some(Value::Int(base, _)) = slot else {
+        if path.elements.is_empty() {
+            // The variable itself, whole or in the bits the selects name.
+            if path.bits.is_empty() {
+                *size = None;
+                *slot = Some(value);
+            } else {
+                let Some(Value::Int(base, _)) = slot else {
+                    return Err(());
+                };
+                Selection::store(
+                    &path.bits,
+                    base,
+                    value.bits().ok_or(())?,
+                    path.packed_base_is_two_state,
+                );
+            }
+            return Ok(Flow::Next);
+        }
+        // An element of one of the variable's arrays. The callers return
+        // before a target that reaches no element is stored.
+        let Some(mut current) = slot.as_mut() else {
+            let message = if let Some(width) = ty
+                .value_bits()
+                .filter(|&width| width > u128::from(MAX_WIDTH))
+            {
+                format!(
+                        "the array `{name}` needs {width} bits, exceeding the constant value limit of {MAX_WIDTH} bits"
+                    )
+            } else {
+                format!("the array `{name}` has no constant value to update")
+            };
+            return fail(evaluator, range, message);
+        };
+        // Only a string or an aggregate replacement can change the size.
+        // Count the enclosing array once, then charge each changed element.
+        if size.is_none() && matches!(value, Value::Str(_) | Value::Array(_) | Value::Struct(_)) {
+            *size = Some(AggregateSize::of(ty, current));
+        }
+        for position in &path.elements {
+            let Some(position) = position else {
+                return Ok(Flow::Next);
+            };
+            let Value::Array(elements) = current else {
                 return Err(());
             };
-            Selection::store(path, base, value.bits().ok_or(())?, ty.is_two_state());
+            current = elements.get_mut(*position).ok_or(())?;
+        }
+        if path.bits.is_empty() {
+            if let Some(size) = size {
+                if let Err(message) = size.replace(current, &value) {
+                    return fail(evaluator, range, message);
+                }
+            }
+            *current = value;
+        } else {
+            let Value::Int(base, _) = current else {
+                return Err(());
+            };
+            Selection::store(
+                &path.bits,
+                base,
+                value.bits().ok_or(())?,
+                path.packed_base_is_two_state,
+            );
         }
         Ok(Flow::Next)
+    }
+}
+
+/// The declared width of an aggregate plus the string payload it holds.
+struct AggregateSize {
+    bits: u128,
+    /// A known declared width already counts one byte for each string.
+    included_bytes: usize,
+}
+
+impl AggregateSize {
+    fn of(ty: &DataType, value: &Value) -> Self {
+        let declared = ty.value_bits();
+        let included_bytes = usize::from(declared.is_some());
+        Self {
+            bits: declared.unwrap_or(0) + value.additional_string_bits(included_bytes),
+            included_bytes,
+        }
+    }
+
+    fn replace(&mut self, old: &Value, new: &Value) -> Result<(), String> {
+        let retained = self.bits - old.additional_string_bits(self.included_bytes);
+        let bits = retained + new.additional_string_bits(self.included_bytes);
+        checked_total(bits, "the constant")?;
+        self.bits = bits;
+        Ok(())
+    }
+}
+
+/// The selects of the left-hand side of an assignment in a constant
+/// function: the elements of the unpacked arrays it descends through, each
+/// at its position in the declared range, then the bits of the integral
+/// value they lead to. An element that is `None` names no element: an
+/// index outside the declared range, or one with an `x` or a `z`, gives no
+/// element a value (IEEE 1800-2017 §11.5.1).
+#[derive(Default)]
+struct Target {
+    elements: Vec<Option<usize>>,
+    bits: Vec<Selection>,
+    /// Whether the variable or array element that contains the selected bits
+    /// converts `x` and `z` to zero on assignment (IEEE 1800-2017 §6.3.1).
+    packed_base_is_two_state: bool,
+}
+
+impl Target {
+    /// Whether every select names an element or bits of the variable.
+    fn reaches(&self) -> bool {
+        self.elements.iter().all(Option::is_some)
     }
 }
 
