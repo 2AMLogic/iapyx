@@ -40,7 +40,7 @@ impl Evaluator<'_> {
         };
         if callee.is_system() {
             let name = callee.name().unwrap_or_default().to_owned();
-            let args = self.arguments(call);
+            let args = Self::arguments(call);
             return self.system_function(&name, &args, node.text_range(), want);
         }
         let segments: Vec<String> = callee.segments().collect();
@@ -87,7 +87,7 @@ impl Evaluator<'_> {
     }
 
     /// The arguments of a call, as written.
-    pub(crate) fn arguments(&mut self, call: &ast::Call) -> Vec<ast::Arg> {
+    pub(crate) fn arguments(call: &ast::Call) -> Vec<ast::Arg> {
         call.args()
             .map(|args| args.args().collect())
             .unwrap_or_default()
@@ -916,6 +916,13 @@ fn value_form(item: &ast::PatternItem) -> Option<(&'static str, TextRange)> {
 /// of it (IEEE 1800-2017 §10.9.1). A key that is another expression, a
 /// qualified name or a select names none.
 fn member_index(record: &StructType, key: &SyntaxNode) -> Option<usize> {
+    let name = member_key(key)?;
+    record.members.iter().position(|member| member.name == name)
+}
+
+/// A bare identifier is interpreted as a member name or an array index by
+/// the target type of its assignment pattern.
+pub(super) fn member_key(key: &SyntaxNode) -> Option<&str> {
     let Unwrapped::Node(inner) = Evaluator::unwrap(key) else {
         return None;
     };
@@ -928,8 +935,7 @@ fn member_index(record: &StructType, key: &SyntaxNode) -> Option<usize> {
     if names.next().is_some() || path.selects().next().is_some() {
         return None;
     }
-    let name = path.syntax().text_at(name.first_token()?.text_range());
-    record.members.iter().position(|member| member.name == name)
+    Some(key.text_at(name.first_token()?.text_range()))
 }
 
 /// The error of a keyed assignment pattern that gives no value to the

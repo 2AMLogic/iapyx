@@ -16,7 +16,7 @@ use crate::design::{
 };
 use crate::typing::literal::{digits, MAX_WIDTH};
 
-impl Elaborator {
+impl Elaborator<'_> {
     /// Lowers an expression node to an expression of the design.
     pub(crate) fn lower_expr(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let loc = self.loc(node);
