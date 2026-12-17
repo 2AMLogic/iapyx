@@ -2799,8 +2799,8 @@ impl Builder {
     /// each instance that reads the name and, within a generate loop, in
     /// each iteration; the first index that selects nothing is reported,
     /// once in each instance. `None` when every index selects an element,
-    /// and when the elaboration plan gives no value to an index or to the
-    /// extent of what it selects.
+    /// when the name has no index, and when the elaboration plan gives no
+    /// value to an index or to the extent of what it selects.
     fn outside(
         &self,
         cursor: &Cursor,
@@ -2808,6 +2808,10 @@ impl Builder {
         text: &str,
         read_in: ReadIn<'_>,
     ) -> Option<IndexProblem> {
+        // A name without an index selects all of what it names.
+        if previous.selects.is_empty() {
+            return None;
+        }
         let plan = self.plan.as_ref()?;
         let (what, selected) = match cursor {
             // An instance array, declared in the instance above it.
