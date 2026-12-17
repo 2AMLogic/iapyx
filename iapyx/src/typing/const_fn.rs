@@ -18,6 +18,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::DataType;
+use crate::typing::declaration::bind_typedef;
 use crate::typing::evaluator::{Context, Evaluated, Evaluator};
 use crate::typing::expr::{integral_bits, signs_together, Selected, Selection};
 use crate::typing::operators::Operand;
@@ -47,15 +48,16 @@ struct Frame {
 enum Local {
     FunctionResult(Binding),
     Variable(Binding),
-    Parameter(Binding),
+    /// A parameter, typedef or enum literal, available in later declarations.
+    ConstantOrType(Binding),
 }
 
 impl Local {
     fn binding(&self) -> &Binding {
         match self {
-            Self::FunctionResult(binding) | Self::Variable(binding) | Self::Parameter(binding) => {
-                binding
-            }
+            Self::FunctionResult(binding)
+            | Self::Variable(binding)
+            | Self::ConstantOrType(binding) => binding,
         }
     }
 }
@@ -351,6 +353,10 @@ impl Evaluator<'_> {
                     frame.declare_parameters(self, &decl).ok()?;
                     continue;
                 }
+                ast::Item::Typedef(decl) => {
+                    frame.declare_typedef(self, &decl).ok()?;
+                    continue;
+                }
                 _ => continue,
             };
             let ty = frame
@@ -424,8 +430,32 @@ impl Frame {
                     inner.parameter(&assign, written.as_ref(), signing)
                 })
                 .ok_or(())?;
-            self.bind(&name, Local::Parameter(binding));
+            self.bind(&name, Local::ConstantOrType(binding));
         }
+        Ok(())
+    }
+
+    fn declare_typedef(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        decl: &ast::TypedefDecl,
+    ) -> Result<(), ()> {
+        if decl.is_forward() {
+            evaluator.diags.unsupported(
+                decl.syntax().text_range(),
+                "a forward typedef in a constant function",
+            );
+            return Err(());
+        }
+        let (name, ty) = self
+            .read_declarations(evaluator, |inner| inner.typedef(decl))
+            .ok_or(())?;
+        if ty == DataType::Error {
+            return Err(());
+        }
+        bind_typedef(decl, &name, ty, |name, binding| {
+            self.bind(name, Local::ConstantOrType(binding));
+        });
         Ok(())
     }
 
@@ -564,6 +594,10 @@ impl Frame {
             ast::Item::Var(decl) => Some(decl),
             ast::Item::Param(decl) => {
                 self.declare_parameters(evaluator, &decl)?;
+                return Ok(Flow::Next);
+            }
+            ast::Item::Typedef(decl) => {
+                self.declare_typedef(evaluator, &decl)?;
                 return Ok(Flow::Next);
             }
             _ => ast::VarDecl::cast(item.clone()),

@@ -13,7 +13,7 @@ type Error = (TextRange, String);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Local {
     Variable,
-    Parameter,
+    ConstantOrType,
     FunctionResult,
     Block(TextRange),
 }
@@ -88,7 +88,7 @@ pub(super) fn body(
                     locals.push((name.to_owned(), Local::Block(node.text_range())));
                 }
             }
-            FOR_STMT | FOREACH_STMT => pending.push(Visit::LeaveScope(locals.len())),
+            FOR_STMT | FOREACH_STMT | ENUM_DECL => pending.push(Visit::LeaveScope(locals.len())),
             DISABLE_STMT => {
                 let statement = ast::DisableStmt::from_syntax(node);
                 let range = statement.syntax().text_range();
@@ -147,12 +147,30 @@ pub(super) fn body(
                             let kind = if node.kind() == VAR_DECL {
                                 Local::Variable
                             } else {
-                                Local::Parameter
+                                Local::ConstantOrType
                             };
                             pending.push(Visit::Declare(name.to_owned(), kind));
                         }
                     }
                     pending.push(Visit::Node(child, access));
+                }
+                // Enum initializers see earlier literals. Only a typedef that
+                // defines the enum also declares those literals in this scope.
+                if node.kind() == TYPEDEF_DECL {
+                    let decl = ast::TypedefDecl::from_syntax(node.clone());
+                    if let Some(enumeration) = decl.data_type().and_then(|ty| ty.enum_decl()) {
+                        for literal in enumeration.names() {
+                            if let Some(name) = literal.name() {
+                                pending
+                                    .push(Visit::Declare(name.to_owned(), Local::ConstantOrType));
+                            }
+                        }
+                    }
+                }
+                if matches!(node.kind(), TYPEDEF_DECL | ENUM_NAME) {
+                    if let Some(name) = node.child_text(NAME) {
+                        pending.push(Visit::Declare(name.to_owned(), Local::ConstantOrType));
+                    }
                 }
             }
         }

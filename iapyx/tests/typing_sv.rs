@@ -2798,6 +2798,83 @@ fn function_arguments_shadow_typedef_keys_in_struct_patterns() {
 }
 
 #[test]
+fn struct_pattern_keys_use_the_nearest_local_typedef() {
+    let declarations = "typedef int slot_t; typedef struct { int i; byte b; } pair_t;";
+    let initialize = "pair_t s = '{slot_t: 7, default: 2}; return s.i * 10 + s.b;";
+    for (local, expected) in [("", 72), ("typedef byte slot_t;", 27)] {
+        for body in [
+            format!("{local} {initialize}"),
+            format!("begin {local} {initialize} end"),
+        ] {
+            let scope = scope_of_sv(&format!(
+                "{declarations} function automatic int f(); {body} endfunction localparam int R = f();"
+            ));
+            assert_eq!(eval_sv(&scope, "R").to_i128(), Some(expected), "{body}");
+        }
+    }
+}
+
+#[test]
+fn leaving_a_block_restores_the_struct_pattern_type_key() {
+    let scope = scope_of_sv(
+        "typedef int slot_t; typedef struct { int i; byte b; } pair_t; \
+         function automatic int f(); \
+           typedef byte slot_t; int saved; pair_t s; \
+           begin \
+             typedef int slot_t; typedef slot_t alias_t; \
+             s = '{alias_t: 7, default: 2}; saved = s.i * 10 + s.b; \
+           end \
+           s = '{slot_t: 7, default: 2}; return saved * 100 + s.i * 10 + s.b; \
+         endfunction localparam int R = f();",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(7227));
+}
+
+#[test]
+fn a_local_enum_type_key_keeps_its_literals_in_the_declaring_scope() {
+    let scope = scope_of_sv(
+        "typedef enum byte { Mark = 1 } slot_t; \
+         function automatic int f(); \
+           typedef enum byte { Start = 2, Mark = Start + 5 } slot_t; \
+           typedef struct { int i; slot_t b; } pair_t; \
+           pair_t s = '{slot_t: Mark, default: 2}; \
+           begin \
+             localparam int Mark = 3; typedef slot_t alias_t; \
+             s = '{alias_t: s.b, default: Mark}; \
+           end \
+           return s.i * 10 + s.b; \
+         endfunction localparam int R = f();",
+    );
+    assert_eq!(eval_sv(&scope, "R").to_i128(), Some(37));
+    assert_eq!(eval_sv(&scope, "Mark").to_i128(), Some(1));
+}
+
+#[test]
+fn a_forward_typedef_in_a_constant_function_is_reported_at_the_declaration() {
+    let source = "module m; function automatic int f(); typedef struct slot_t; \
+                  typedef struct { int a; } slot_t; return 1; endfunction localparam R = f(); endmodule";
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(scope.get("R").is_none());
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{:?}",
+        diagnostics.messages()
+    );
+    let unsupported = diagnostics.unsupported_constructs();
+    assert_eq!(unsupported.len(), 1, "{:?}", diagnostics.messages());
+    assert_eq!(
+        parse.syntax().text_at(unsupported[0].range),
+        "typedef struct slot_t;"
+    );
+}
+
+#[test]
 fn struct_pattern_keys_match_predefined_integers_to_vectors_of_signed_scalar_bits() {
     let scope = scope_of_sv(
         "typedef logic signed sbit_t; typedef sbit_t [63:0] word_t; \

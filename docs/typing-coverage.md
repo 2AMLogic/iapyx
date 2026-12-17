@@ -251,6 +251,13 @@ and Verilator 5.054. A matching aggregate default initializes a whole member.
 If the pattern requires recursive application of its keys within a member,
 iapyx reports the pattern as unsupported.
 
+In a constant function, a typedef key uses the nearest declaration visible
+at the pattern. For a struct with an `int` and a `byte` member, a local
+`typedef byte slot_t;` makes `'{slot_t: 7, default: 2}` give the members
+2 and 7. With only the module's `typedef int slot_t;`, the values are 7
+and 2. Leaving a block restores the enclosing declaration. Forward typedefs
+in a constant function are reported as unsupported at the declaration.
+
 With `bit signed [31:0] x` and `bit signed [0:31] y`, the flat pattern
 `'{int: 7, default: 0}` gives `(7, 0)` in iapyx under §6.22.1(e).
 Verilator 5.054 gives `(0, 0)`. The range test records the standard result.

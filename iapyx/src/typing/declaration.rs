@@ -1002,13 +1002,9 @@ impl MapScope {
             }
             ast::Item::Typedef(decl) if !decl.is_forward() => {
                 if let Some((name, ty)) = Evaluator::new(self, diags).typedef(decl) {
-                    if let DataType::Enum(enumeration) = &ty {
-                        for member in enumeration.names.iter() {
-                            let value = Value::Int(member.value.clone(), enumeration.sign());
-                            self.insert(&member.name, Binding::constant(ty.clone(), value));
-                        }
-                    }
-                    self.insert(&name, Binding::Type(ty));
+                    bind_typedef(decl, &name, ty, |name, binding| {
+                        self.insert(name, binding);
+                    });
                 }
             }
             ast::Item::Function(function) => {
@@ -1103,10 +1099,41 @@ impl Resolver for EnumScope<'_> {
 impl Evaluator<'_> {
     /// A typedef: the name it gives its type (IEEE 1800-2017 §6.18). The
     /// dimensions after the name are the type's unpacked dimensions.
-    fn typedef(&mut self, decl: &ast::TypedefDecl) -> Option<(String, DataType)> {
+    pub(super) fn typedef(&mut self, decl: &ast::TypedefDecl) -> Option<(String, DataType)> {
         let node = decl.syntax();
         let name = name_of(node)?;
         let ty = self.type_in(node).unwrap_or(DataType::Error);
         Some((name, self.with_unpackaged(ty, decl.dimensions())))
     }
+}
+
+/// Bind the alias and any enum literals introduced by this declaration (§6.19).
+pub(super) fn bind_typedef(
+    decl: &ast::TypedefDecl,
+    name: &str,
+    ty: DataType,
+    mut insert: impl FnMut(&str, Binding),
+) {
+    if decl
+        .data_type()
+        .and_then(|data_type| data_type.enum_decl())
+        .is_some()
+    {
+        let mut element = &ty;
+        loop {
+            match element {
+                DataType::Array(array) => element = &array.element,
+                DataType::PackedArray(array) => element = &array.element,
+                DataType::Enum(enumeration) => {
+                    for member in enumeration.names.iter() {
+                        let value = Value::Int(member.value.clone(), enumeration.sign());
+                        insert(&member.name, Binding::constant(element.clone(), value));
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    insert(name, Binding::Type(ty));
 }
