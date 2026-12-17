@@ -147,8 +147,8 @@ pub struct Reference {
     /// exists: the first name of an upward search (IEEE 1800 §23.8), or a
     /// generic interface port (§25.3.3). What the name resolved to in each,
     /// in the order of the instance tree. `target` and `instance` are those
-    /// of the first. A downward lexical path also records its sites when
-    /// it resolves to different targets across instances.
+    /// of the first. A lexical path also records its sites when it resolves
+    /// to different targets across instances.
     pub sites: Vec<Site>,
 }
 
