@@ -90,11 +90,12 @@ def main():
         sources.append(root)
         build_args += ["-s", "iapyx_dump"]
         os.environ["SIM_CMD_SUFFIX"] = "-vcd"
+    make = COCOTB_BUILD.prepare(
+        runner, recipe, build, always=True, waves=waves, sources=sources, build_args=build_args
+    )
     start = time.monotonic()
     try:
-        COCOTB_BUILD.build(
-            runner, recipe, build, always=True, waves=waves, sources=sources, build_args=build_args
-        )
+        make()
     except Exception as err:
         report(
             build_seconds=time.monotonic() - start,

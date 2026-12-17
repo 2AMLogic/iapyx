@@ -15,8 +15,10 @@ import unittest
 
 from support import PROFILE, ROOT_MANIFEST, TINY, CorpusCase, cocotb_design, fake_cocotb, load_profiler, load_script
 
+CORPUS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIMS = ("icarus", "verilator")
 BUILD_LOG = "build.log"
+CALL = "build-call.json"
 
 
 class BuildCall(CorpusCase):
@@ -27,22 +29,34 @@ class BuildCall(CorpusCase):
         self.designs = self.tmp / "designs"
         self.tool = load_script()
         self.profile = load_profiler()
+        sys.path.insert(0, str(CORPUS))
+        self.addCleanup(sys.path.remove, str(CORPUS))
+        import cocotb_run
+
+        self.runner_module = cocotb_run
 
     def read(self, build, name):
         return json.loads((build / name).read_text(encoding="utf-8"))
 
+    def read_fresh(self, build):
+        """The build call the entry point just made: the stand-in must have written it again."""
+        return self.read(build, CALL)
+
     def corpus_build(self, design, sim, build, dump=False):
         """The build call `corpus run` and `compare` make for `design` under `sim`, through `cocotb_run.py`."""
+        build.mkdir(parents=True, exist_ok=True)
+        (build / CALL).unlink(missing_ok=True)
         result = self.tool.run_cocotb(
             design, self.designs, sim, build, self.env, 2, 10, 1, sys.executable, dump=dump
         )
         self.assertEqual(result["code"], 0, result)
-        return self.read(build, "build-call.json")
+        return self.read_fresh(build)
 
     def profile_build(self, design, sim, build, waves, sample=None):
         """The build call `cocotb_profile.py build` makes for `design`, or the
         one `test` makes before it writes `sample`, from the recipe its `run` writes."""
         build.mkdir(parents=True, exist_ok=True)
+        (build / CALL).unlink(missing_ok=True)
         recipe = build / "profile-recipe.json"
         self.profile.write_json(
             recipe,
@@ -54,7 +68,7 @@ class BuildCall(CorpusCase):
             cwd=build, env=self.env, capture_output=True, text=True, check=False,
         )
         self.assertEqual(done.returncode, 0, done.stderr)
-        return self.read(build, "build-call.json")
+        return self.read_fresh(build)
 
     def test_the_build_call_carries_every_recipe_field(self):
         entry = cocotb_design(
@@ -149,6 +163,24 @@ class BuildCall(CorpusCase):
                 )
                 self.assertEqual(sampled, {**built, "always": False})
                 self.assertEqual(self.read(build, "test-call.json")["waves"], True)
+
+    def test_preparing_the_call_makes_no_build_so_the_corpus_timer_brackets_the_build_alone(self):
+        calls = []
+
+        class Runner:
+            def build(self, **kwargs):
+                calls.append(kwargs)
+
+        build_module = self.runner_module.cocotb_build_module()
+        recipe = {
+            "sim": "verilator", "sources": ["a.v"], "includes": [], "defines": {},
+            "parameters": {}, "build_args": [], "top": "tb",
+        }
+        make = build_module.prepare(Runner(), recipe, self.tmp, always=True, waves=False)
+        self.assertEqual(calls, [])
+        make()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["build_args"], ["--timing"])
 
     def test_a_build_that_fails_is_reported_with_its_log(self):
         result = self.tool.run_cocotb(

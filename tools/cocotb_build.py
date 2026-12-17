@@ -20,17 +20,18 @@ BUILD_LOG = "build.log"
 TIMING = "--timing"
 
 
-def build(runner, recipe, build_dir, always, waves, sources=(), build_args=()):
-    """Build the design of `recipe` with `runner` in `build_dir`.
+def prepare(runner, recipe, build_dir, always, waves, sources=(), build_args=()):
+    """Translate `recipe` into a call of `runner.build` and return it, not yet made.
 
-    `always` is the runner's rebuild policy and `waves` its wave setting.
-    `sources` and `build_args` follow the recipe's own. The log of the build
-    is `BUILD_LOG` in `build_dir`.
+    A caller that times the build prepares first and times the returned call
+    alone. `always` is the runner's rebuild policy and `waves` its wave
+    setting. `sources` and `build_args` follow the recipe's own. The log of
+    the build is `BUILD_LOG` in `build_dir`.
     """
     args = list(recipe["build_args"])
     if recipe["sim"] == "verilator" and TIMING not in args:
         args.append(TIMING)
-    runner.build(
+    call = dict(
         sources=[Path(s) for s in (*recipe["sources"], *sources)],
         includes=[Path(i) for i in recipe["includes"]],
         defines=recipe["defines"],
@@ -42,3 +43,9 @@ def build(runner, recipe, build_dir, always, waves, sources=(), build_args=()):
         waves=waves,
         log_file=build_dir / BUILD_LOG,
     )
+    return lambda: runner.build(**call)
+
+
+def build(runner, recipe, build_dir, always, waves, sources=(), build_args=()):
+    """Build the design of `recipe` with `runner` in `build_dir`; see `prepare`."""
+    prepare(runner, recipe, build_dir, always, waves, sources, build_args)()
