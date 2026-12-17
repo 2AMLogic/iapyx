@@ -1478,6 +1478,31 @@ fn an_indexed_part_select_packs_string_literals_in_its_base_and_width() {
 }
 
 #[test]
+fn an_indexed_part_select_reads_a_named_verilog_character_constant() {
+    let source = r#"module top;
+        localparam C = "A";
+        localparam [71:0] MASK = {5'b0, 2'b10, {65{1'b1}}};
+        localparam BASE = MASK[C+:2], WIDTH = MASK[0+:C];
+        localparam BYTEVAL = C[0+:8];
+        localparam NEXT = MASK[(C + 1)+:2];
+        endmodule"#;
+    let files = vec![SourceFile::new(
+        "top.v",
+        Language::Verilog2005.parse(source),
+    )];
+    let design = elaborate(files, None);
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(binary(&design, "top", "BASE"), "10");
+    assert_eq!(binary(&design, "top", "WIDTH"), "1".repeat(65));
+    assert_eq!(binary(&design, "top", "BYTEVAL"), "01000001");
+    assert_eq!(binary(&design, "top", "NEXT"), "01");
+}
+
+#[test]
 fn an_indexed_part_select_reports_the_limit_for_oversized_positive_widths() {
     for width in [
         "4194305",

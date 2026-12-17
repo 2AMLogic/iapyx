@@ -256,7 +256,13 @@ fn prepare(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
         {
             Some(SyntaxElement::Node(inner)) => return prepare(cx, &inner),
             Some(SyntaxElement::Token(token)) if token.kind() == STRING => {
-                return Prepared::StringLiteral(unescape(token.text()));
+                let bytes = unescape(token.text());
+                if node.language().is_systemverilog() {
+                    return Prepared::StringLiteral(bytes);
+                }
+                // Verilog string literals are packed unsigned constants even
+                // when a parameter takes its type from the literal.
+                packed_string(&bytes)
             }
             Some(_) => unsupported(cx, node, "a lone token in a constant expression"),
             None => Value::Error,
@@ -752,16 +758,24 @@ fn indexed_select(
     select_bits(bits, low, width, fill(two_state))
 }
 
-/// A string literal in either integral operand position denotes its packed
-/// unsigned bytes (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9).
+/// A SystemVerilog string literal in either integral operand position
+/// denotes its packed unsigned bytes (IEEE 1800-2017 §5.9).
 fn eval_indexed_operand(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     match prepare(cx, node) {
-        Prepared::StringLiteral(bytes) => Value::Int(
-            crate::typing::Value::byte_string_bits(&bytes),
-            Sign::Unsigned,
-        ),
+        Prepared::StringLiteral(bytes) => packed_string(&bytes),
         operand => operand.evaluate(None),
     }
+}
+
+/// The unsigned bytes of a string literal, with one zero byte for an empty
+/// literal (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9).
+fn packed_string(bytes: &[u8]) -> Value {
+    let bits = if bytes.is_empty() {
+        Vec4::zero(8)
+    } else {
+        crate::typing::Value::byte_string_bits(bytes)
+    };
+    Value::Int(bits, Sign::Unsigned)
 }
 
 /// A wide operand fits when its upper bits are all zero or sign extension.
