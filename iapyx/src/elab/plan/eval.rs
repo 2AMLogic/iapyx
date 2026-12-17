@@ -629,8 +629,18 @@ fn part_select(
     two_state: bool,
     select: &SyntaxNode,
 ) -> Value {
-    let Value::Int(bits, _) = value else {
-        return unsupported(cx, select, "a select of a value that is not an integer");
+    let packed;
+    let bits = match value {
+        Value::Int(bits, _) => bits,
+        // An indexed select of a named character constant reads its packed bytes.
+        Value::Str(bytes) if is_indexed(select) => {
+            let Value::Int(bits, _) = packed_string(bytes) else {
+                unreachable!("a packed string is an integer")
+            };
+            packed = bits;
+            &packed
+        }
+        _ => return unsupported(cx, select, "a select of a value that is not an integer"),
     };
     let indexed = select
         .children_with_tokens()
@@ -648,6 +658,13 @@ fn part_select(
         return unsupported(cx, select, "an indexed part select of a constant");
     };
     indexed_select(cx, bits, range, two_state, select, (base, width), ascending)
+}
+
+fn is_indexed(select: &SyntaxNode) -> bool {
+    select
+        .children_with_tokens()
+        .filter_map(SyntaxElement::into_token)
+        .any(|token| matches!(token.kind(), PLUS_COLON | DASH_COLON))
 }
 
 /// `[msb:lsb]` or `[index]` of an integral constant.
@@ -760,10 +777,64 @@ fn indexed_select(
 
 /// A SystemVerilog string literal in either integral operand position
 /// denotes its packed unsigned bytes (IEEE 1800-2017 §5.9).
+///
+/// A named constant that holds such a literal is read the same way here, as
+/// the packed unsigned bytes of its text, so `MASK[C+:2]` and `C + 1` in an
+/// operand agree with `MASK["A"+:2]` (IEEE 1800-2017 §6.20.2).
 fn eval_indexed_operand(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
-    match prepare(cx, node) {
+    match prepare(&mut PackedNames(cx), node) {
         Prepared::StringLiteral(bytes) => packed_string(&bytes),
         operand => operand.evaluate(None),
+    }
+}
+
+/// A scope whose names read a string as its packed bytes.
+struct PackedNames<'a>(&'a mut dyn Constants);
+
+impl Constants for PackedNames<'_> {
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant> {
+        self.0.constant(name, at).map(|mut constant| {
+            if let Value::Str(bytes) = &constant.value {
+                constant.value = packed_string(bytes);
+            }
+            constant
+        })
+    }
+
+    fn lookup(&mut self, name: &str) -> Option<Value> {
+        self.0.lookup(name)
+    }
+
+    fn specparam_bits(
+        &mut self,
+        node: &SyntaxNode,
+    ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+        self.0.specparam_bits(node)
+    }
+
+    fn constant_function(
+        &mut self,
+        node: &SyntaxNode,
+        call: &iapyx_syntax::ast::Call,
+        name: &str,
+    ) -> Value {
+        self.0.constant_function(node, call, name)
+    }
+
+    fn report(&mut self, node: &SyntaxNode, message: String) {
+        self.0.report(node, message);
+    }
+
+    fn report_range(&mut self, range: TextRange, message: String) {
+        self.0.report_range(range, message);
+    }
+
+    fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
+        self.0.unsupported_type(node, what);
+    }
+
+    fn unsupported(&mut self, node: &SyntaxNode, what: &str) {
+        self.0.unsupported(node, what);
     }
 }
 
