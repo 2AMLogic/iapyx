@@ -1588,6 +1588,70 @@ fn generated_instances_use_their_evaluated_parameters_and_parent_scope() {
     assert_eq!(paths, ["top.g[0]", "top.g[1]"]);
 }
 
+/// An escaped identifier ends at the space after it (IEEE 1364-2005
+/// §2.7.1), so the index of an element of an instance array follows that
+/// space, while a dot or brackets inside an escaped name belong to the
+/// name: `top.\a.b [1]` is an element of the array `\a.b` and `top.\a.b[1]`
+/// is the one instance called `\a.b[1]`.
+#[test]
+fn a_path_tells_an_instance_index_from_the_brackets_of_an_escaped_name() {
+    let found = plain(concat!(
+        "module leaf; parameter V = 1, \\p.q = 2; endmodule\n",
+        "module top;\n",
+        "  leaf \\a.b [1:0] ();\n",
+        "  leaf \\a.b[1] ();\n",
+        "  defparam \\a.b [1].V = 9;\n",
+        "  defparam \\a.b[1] .\\p.q = 10;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+
+    let [top] = design.roots() else {
+        panic!("one top-level instance, found {:?}", design.roots());
+    };
+    let children = design.children(*top);
+    let paths: Vec<_> = children
+        .iter()
+        .map(|child| design.instance_path(*child))
+        .collect();
+    assert_eq!(paths, [r"top.\a.b [0]", r"top.\a.b [1]", r"top.\a.b[1] "]);
+    for child in children {
+        let path = design.instance_path(*child);
+        assert_eq!(design.find(&path), Some(Found::Instance(*child)), "{path}");
+    }
+    assert_eq!(
+        design.find(r"top.\a.b [1]"),
+        Some(Found::Instance(children[1]))
+    );
+    assert_eq!(
+        design.find(r"top.\a.b[1] "),
+        Some(Found::Instance(children[2]))
+    );
+    assert_eq!(
+        design.find(r"top.\a.b[1]"),
+        Some(Found::Instance(children[2]))
+    );
+
+    for (path, value) in [
+        (r"top.\a.b [0].V", 1),
+        (r"top.\a.b [1].V", 9),
+        (r"top.\a.b[1] .V", 1),
+        (r"top.\a.b [1].\p.q ", 2),
+        (r"top.\a.b[1] .\p.q ", 10),
+    ] {
+        assert!(
+            matches!(
+                &design.object(object(&found, path)).kind,
+                ObjKind::Param { value: Some(v), .. } if *v == Const::int(value, 32, true)
+            ),
+            "{path}"
+        );
+    }
+    assert!(design.find(r"top.\a").is_none());
+    assert!(design.find(r"top.\a.b [2]").is_none());
+}
+
 /// A generate block has no module definition, so a net, a variable or an
 /// event it declares is declared at once in the block: no port of a
 /// header that lists names collects it.

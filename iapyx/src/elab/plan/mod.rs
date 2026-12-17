@@ -25,6 +25,9 @@ mod tests;
 
 use crate::design::{Code, Diagnostic, Loc, Section, TimeScale};
 
+#[cfg(test)]
+use crate::design::{path_segments, PathSegment};
+
 /// Which kind of definition a scope is an instance of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DefinitionKind {
@@ -453,7 +456,8 @@ impl Plan {
     #[cfg(test)]
     pub fn find(&self, path: &str) -> Option<ScopeId> {
         let mut at: Option<ScopeId> = None;
-        for segment in path_segments(path)? {
+        for PathSegment { identifier, index } in path_segments(path)? {
+            let segment = ScopeSegment::new(identifier, index);
             let candidates = match at {
                 Some(parent) => &self.scopes[parent].children,
                 None => &self.roots,
@@ -554,37 +558,6 @@ impl fmt::Debug for Plan {
             )
             .field("diagnostics", &self.diagnostics)
             .finish()
-    }
-}
-
-/// The names of a hierarchical path, split at the dots that are not inside an
-/// escaped identifier. An escaped identifier starts with a backslash and ends
-/// at white space, which is not part of its name.
-#[cfg(test)]
-fn path_segments(mut path: &str) -> Option<Vec<ScopeSegment>> {
-    let mut segments = Vec::new();
-    loop {
-        let boundary = if path.starts_with('\\') {
-            path.find(char::is_whitespace)
-        } else {
-            path.find(['.', '['])
-        };
-        let (identifier, rest) = path.split_at(boundary.unwrap_or(path.len()));
-        if identifier.is_empty() {
-            return None;
-        }
-        let rest = rest.trim_start();
-        let (index, rest) = if let Some(select) = rest.strip_prefix('[') {
-            let (index, rest) = select.split_once(']')?;
-            (Some(index.trim().parse().ok()?), rest.trim_start())
-        } else {
-            (None, rest)
-        };
-        segments.push(ScopeSegment::new(identifier, index));
-        if rest.is_empty() {
-            return Some(segments);
-        }
-        path = rest.strip_prefix('.')?;
     }
 }
 
