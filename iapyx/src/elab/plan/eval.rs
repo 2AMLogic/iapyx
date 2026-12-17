@@ -164,6 +164,14 @@ enum IntegralKind {
 }
 
 impl Prepared {
+    /// Preserve the bytes of a literal when its context expects a string.
+    fn literal_as_string(self) -> Self {
+        match self {
+            Self::StringLiteral(bytes) => Self::Value(Value::Str(bytes)),
+            other => other,
+        }
+    }
+
     fn evaluate(self, width: Option<u32>) -> Value {
         match self.into_integral() {
             Ok(value) => {
@@ -176,16 +184,17 @@ impl Prepared {
     }
 
     fn into_integral(self) -> Result<Integral, Value> {
-        match self {
-            Self::Integral(integral) => Ok(integral),
-            Self::Value(Value::Int(bits, sign)) => Ok(Integral {
-                width: bits.width(),
-                sign,
-                kind: IntegralKind::Bits(bits),
-            }),
-            Self::StringLiteral(bytes) => Err(Value::Str(bytes)),
-            Self::Value(value) => Err(value),
-        }
+        let (bits, sign) = match self {
+            Self::Integral(integral) => return Ok(integral),
+            Self::StringLiteral(bytes) => (packed_string(&bytes), Sign::Unsigned),
+            Self::Value(Value::Int(bits, sign)) => (bits, sign),
+            Self::Value(other) => return Err(other),
+        };
+        Ok(Integral {
+            width: bits.width(),
+            sign,
+            kind: IntegralKind::Bits(bits),
+        })
     }
 }
 
@@ -256,13 +265,7 @@ fn prepare(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
         {
             Some(SyntaxElement::Node(inner)) => return prepare(cx, &inner),
             Some(SyntaxElement::Token(token)) if token.kind() == STRING => {
-                let bytes = unescape(token.text());
-                if node.language().is_systemverilog() {
-                    return Prepared::StringLiteral(bytes);
-                }
-                // Verilog string literals are packed unsigned constants even
-                // when a parameter takes its type from the literal.
-                packed_string(&bytes)
+                return Prepared::StringLiteral(unescape(token.text()));
             }
             Some(_) => unsupported(cx, node, "a lone token in a constant expression"),
             None => Value::Error,
@@ -533,7 +536,11 @@ fn path(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     }
     match selects.as_slice() {
         [] => value,
-        [select] => part_select(cx, &value, range, two_state, select),
+        [select] => match &value {
+            Value::Int(bits, _) => part_select(cx, bits, range, two_state, select),
+            Value::Str(bytes) => string_index(cx, bytes, select),
+            _ => unsupported(cx, select, "a select of a value that is not an integer"),
+        },
         _ => unsupported(cx, node, "a multi-dimensional select of a constant"),
     }
 }
@@ -624,24 +631,11 @@ const MAX_SELECT_WIDTH: u32 = 1 << 22;
 /// constant (IEEE 1364-2005 §5.2.1).
 fn part_select(
     cx: &mut impl Constants,
-    value: &Value,
+    bits: &Vec4,
     range: Option<(i128, i128)>,
     two_state: bool,
     select: &SyntaxNode,
 ) -> Value {
-    let packed;
-    let bits = match value {
-        Value::Int(bits, _) => bits,
-        // An indexed select of a named character constant reads its packed bytes.
-        Value::Str(bytes) if is_indexed(select) => {
-            let Value::Int(bits, _) = packed_string(bytes) else {
-                unreachable!("a packed string is an integer")
-            };
-            packed = bits;
-            &packed
-        }
-        _ => return unsupported(cx, select, "a select of a value that is not an integer"),
-    };
     let indexed = select
         .children_with_tokens()
         .filter_map(SyntaxElement::into_token)
@@ -660,11 +654,26 @@ fn part_select(
     indexed_select(cx, bits, range, two_state, select, (base, width), ascending)
 }
 
-fn is_indexed(select: &SyntaxNode) -> bool {
-    select
-        .children_with_tokens()
-        .filter_map(SyntaxElement::into_token)
-        .any(|token| matches!(token.kind(), PLUS_COLON | DASH_COLON))
+/// A string subscript reads one unsigned byte, starting at its leftmost
+/// character. An unknown or out-of-bounds index reads zero (IEEE 1800 §6.16).
+fn string_index(cx: &mut impl Constants, bytes: &[u8], select: &SyntaxNode) -> Value {
+    let mut bounds = iapyx_syntax::ast::exprs(select);
+    let (Some(index), None) = (bounds.next(), bounds.next()) else {
+        return invalid(cx, select, "a string subscript shall select one character");
+    };
+    let value = eval(cx, &index);
+    match value {
+        Value::Int(..) => {
+            let byte = integer_operand(&value)
+                .and_then(|i| usize::try_from(i).ok())
+                .and_then(|i| bytes.get(i))
+                .copied()
+                .unwrap_or(0);
+            Value::Int(Vec4::from_u128(8, u128::from(byte)), Sign::Unsigned)
+        }
+        Value::Error => Value::Error,
+        _ => invalid(cx, &index, "a string index shall be an integer"),
+    }
 }
 
 /// `[msb:lsb]` or `[index]` of an integral constant.
@@ -726,10 +735,10 @@ fn indexed_select(
     ascending: bool,
 ) -> Value {
     let (base, width_expr) = operands;
-    let width = eval_indexed_operand(cx, width_expr);
+    let width = eval(cx, width_expr);
     let width = match &width {
         Value::Int(bits, sign) if bits.gt(&Vec4::zero(1), *sign) == Bit::One => {
-            indexed_operand(&width)
+            integer_operand(&width)
         }
         Value::Error => return Value::Error,
         _ => return invalid(
@@ -742,7 +751,7 @@ fn indexed_select(
         return unsupported(cx, select, "a select wider than 2^22 bits");
     };
     let width = width as u32;
-    let index = eval_indexed_operand(cx, base);
+    let index = eval(cx, base);
     let Value::Int(_, _) = index else {
         return if matches!(index, Value::Error) {
             Value::Error
@@ -756,7 +765,7 @@ fn indexed_select(
     };
     // A base that is unknown, or too large to name a bit of the constant,
     // gives the default of the base's bits at every position.
-    let Some(start) = indexed_operand(&index) else {
+    let Some(start) = integer_operand(&index) else {
         return Value::Int(Vec4::filled(width, fill(two_state)), Sign::Unsigned);
     };
     // Work in bit offsets and carry the explicit width. A saturated offset is
@@ -775,82 +784,18 @@ fn indexed_select(
     select_bits(bits, low, width, fill(two_state))
 }
 
-/// A SystemVerilog string literal in either integral operand position
-/// denotes its packed unsigned bytes (IEEE 1800-2017 §5.9).
-///
-/// A named constant that holds such a literal is read the same way here, as
-/// the packed unsigned bytes of its text, so `MASK[C+:2]` and `C + 1` in an
-/// operand agree with `MASK["A"+:2]` (IEEE 1800-2017 §6.20.2).
-fn eval_indexed_operand(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
-    match prepare(&mut PackedNames(cx), node) {
-        Prepared::StringLiteral(bytes) => packed_string(&bytes),
-        operand => operand.evaluate(None),
-    }
-}
-
-/// A scope whose names read a string as its packed bytes.
-struct PackedNames<'a>(&'a mut dyn Constants);
-
-impl Constants for PackedNames<'_> {
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant> {
-        self.0.constant(name, at).map(|mut constant| {
-            if let Value::Str(bytes) = &constant.value {
-                constant.value = packed_string(bytes);
-            }
-            constant
-        })
-    }
-
-    fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.0.lookup(name)
-    }
-
-    fn specparam_bits(
-        &mut self,
-        node: &SyntaxNode,
-    ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        self.0.specparam_bits(node)
-    }
-
-    fn constant_function(
-        &mut self,
-        node: &SyntaxNode,
-        call: &iapyx_syntax::ast::Call,
-        name: &str,
-    ) -> Value {
-        self.0.constant_function(node, call, name)
-    }
-
-    fn report(&mut self, node: &SyntaxNode, message: String) {
-        self.0.report(node, message);
-    }
-
-    fn report_range(&mut self, range: TextRange, message: String) {
-        self.0.report_range(range, message);
-    }
-
-    fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
-        self.0.unsupported_type(node, what);
-    }
-
-    fn unsupported(&mut self, node: &SyntaxNode, what: &str) {
-        self.0.unsupported(node, what);
-    }
-}
-
 /// The unsigned bytes of a string literal, with one zero byte for an empty
 /// literal (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9).
-fn packed_string(bytes: &[u8]) -> Value {
-    let bits = if bytes.is_empty() {
+fn packed_string(bytes: &[u8]) -> Vec4 {
+    if bytes.is_empty() {
         Vec4::zero(8)
     } else {
         crate::typing::Value::byte_string_bits(bytes)
-    };
-    Value::Int(bits, Sign::Unsigned)
+    }
 }
 
 /// A wide operand fits when its upper bits are all zero or sign extension.
-fn indexed_operand(value: &Value) -> Option<i128> {
+fn integer_operand(value: &Value) -> Option<i128> {
     match value {
         Value::Int(bits, sign) if bits.width() > 128 => {
             let narrow = bits.resized(128, *sign);
@@ -1179,8 +1124,13 @@ fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
         ));
     };
     let truth = eval_condition(cx, &condition);
-    let then = prepare(cx, &then).into_integral();
-    let otherwise = prepare(cx, &otherwise).into_integral();
+    let (then, otherwise) = match (prepare(cx, &then), prepare(cx, &otherwise)) {
+        (s @ Prepared::Value(Value::Str(_)), other) => (s, other.literal_as_string()),
+        (other, s @ Prepared::Value(Value::Str(_))) => (other.literal_as_string(), s),
+        arms => arms,
+    };
+    let then = then.into_integral();
+    let otherwise = otherwise.into_integral();
     let Ok(truth) = truth else {
         return Prepared::Value(Value::Error);
     };
@@ -1395,7 +1345,9 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         .and_then(|ty| ty.width())
         .map(|bits| u32::try_from(bits).unwrap_or(u32::MAX))
         .or_else(|| integer.as_ref().and_then(param::ResolvedType::width));
-    let value = eval_with_width(cx, &inner, width);
+    // Keep the literal's bytes for explicit casts, which handle strings
+    // according to the target type.
+    let value = prepare(cx, &inner).literal_as_string().evaluate(width);
     if let Some(ty) = named {
         let resolved = param::ResolvedType::cast_type(cx, node, &ty);
         return param::convert(cx, value, &resolved, node);

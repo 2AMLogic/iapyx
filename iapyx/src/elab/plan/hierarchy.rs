@@ -1404,6 +1404,19 @@ impl Builder {
                                 a.case_eq(&b, expression_sign([*a_sign, b_sign])) == Bit::One
                             }
                             (Value::Str(a), Value::Str(b)) => *a == b,
+                            // In a string comparison a packed character constant
+                            // takes its string value (IEEE 1800 §6.16).
+                            (s @ Value::Str(_), v @ Value::Int(..)) => {
+                                *s == param::to_string(&mut cx, v, &pattern, "a string case item")
+                            }
+                            (v @ Value::Int(..), s @ Value::Str(_)) => {
+                                param::to_string(
+                                    &mut cx,
+                                    v.clone(),
+                                    &selector_node,
+                                    "a string case selector",
+                                ) == s
+                            }
                             (_, Value::Error) => return Err(pattern.text_range()),
                             _ => {
                                 self.unsupported(&pattern, file, Section::Generate, "not supported yet: comparing different types in a generate case");

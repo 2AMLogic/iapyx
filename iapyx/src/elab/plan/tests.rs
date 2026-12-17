@@ -1325,6 +1325,9 @@ fn generate_case_matches_strings_and_nested_probes_see_the_loop_index() {
     let design = design(concat!(
         "module top;\n",
         "  localparam MODE = \"fast\";\n",
+        "  localparam string TYPED = \"fast\";\n",
+        "  case (TYPED) \"fast\": begin : typed_selector end endcase\n",
+        "  case (\"fast\") TYPED: begin : typed_item end endcase\n",
         "  case (MODE)\n",
         "    \"slow\", \"fast\": begin : chosen\n",
         "      for (genvar i = 0; i < 2; i++) begin : g\n",
@@ -1341,6 +1344,8 @@ fn generate_case_matches_strings_and_nested_probes_see_the_loop_index() {
         design.render_diagnostics()
     );
     assert!(design.find("top.unused").is_none());
+    assert!(design.find("top.typed_selector").is_some());
+    assert!(design.find("top.typed_item").is_some());
     assert_eq!(
         design.probe_lines().unwrap(),
         ["top.chosen.g[0].sub 0", "top.chosen.g[1].sub 1"]
@@ -1461,6 +1466,7 @@ fn an_indexed_part_select_packs_string_literals_in_its_base_and_width() {
     let source = r#"module top;
         localparam [71:0] MASK = {5'b0, 2'b10, {65{1'b1}}};
         localparam BASE = MASK["A"+:2], WIDTH = MASK[0+:"A"];
+        localparam NEXT = MASK[(("A")+1)+:2], PAIR = MASK[0+:(("A")-63)];
         localparam [16'h4142:16'h4141] LETTERS = 2'b10;
         localparam MULTIBYTE = LETTERS[("AB")-:2];
         endmodule"#;
@@ -1474,6 +1480,8 @@ fn an_indexed_part_select_packs_string_literals_in_its_base_and_width() {
         assert_eq!(binary(&design, "top", "BASE"), "10");
         assert_eq!(binary(&design, "top", "WIDTH"), "1".repeat(65));
         assert_eq!(binary(&design, "top", "MULTIBYTE"), "10");
+        assert_eq!(binary(&design, "top", "NEXT"), "01");
+        assert_eq!(binary(&design, "top", "PAIR"), "11");
     }
 }
 
@@ -1499,6 +1507,32 @@ fn an_indexed_part_select_reads_a_named_character_constant() {
         assert_eq!(binary(&design, "top", "BYTEVAL"), "01000001");
         assert_eq!(binary(&design, "top", "NEXT"), "01");
     }
+}
+
+#[test]
+fn an_indexed_part_select_reads_bytes_from_a_string_parameter() {
+    let design = design(
+        r#"module top;
+        localparam string S = "AB";
+        localparam [0:127] P = {65'd0, 3'b101, 60'd0};
+        localparam X = P[S[0]+:2], Y = P[S[1]+:2];
+        localparam MISSING = S[2], WIDE_INDEX = S[256'd1];
+        localparam ALIAS = 1 ? "AB" : S;
+        localparam BY_WIDTH = P[65+:(ALIAS[1] - 64)];
+        if (X == 2'b10) begin : first end
+        if (Y == 2'b01) begin : second end
+        endmodule"#,
+    );
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert!(design.find("top.first").is_some());
+    assert!(design.find("top.second").is_some());
+    assert_eq!(binary(&design, "top", "MISSING"), "00000000");
+    assert_eq!(binary(&design, "top", "WIDE_INDEX"), "01000010");
+    assert_eq!(binary(&design, "top", "BY_WIDTH"), "10");
 }
 
 #[test]

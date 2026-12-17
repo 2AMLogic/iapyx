@@ -639,8 +639,19 @@ const ICARUS_ONLY: &[(&str, &str, &str)] = &[
 ];
 
 /// Programs where iapyx follows Verilator and Icarus Verilog rejects the
-/// program or names a construct it does not support yet.
+/// program or produces a different value.
 const VERILATOR_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "a string subscript supplies the base of an indexed part select",
+        r#"module top;
+            localparam string S = "AB";
+            localparam [0:127] P = {65'd0, 3'b101, 60'd0};
+            localparam X = P[S[0]+:2], Y = P[S[1]+:2];
+            if (X == 2'b10 && Y == 2'b01) begin : bytes initial $display("%m"); end
+            else begin : other initial $display("%m"); end
+        endmodule"#,
+        "IEEE 1800 §6.16 indexes a string by character. Verilator 5.054 selects top.bytes. Icarus Verilog 13.0 reads bits 0 and 1 and selects top.other.",
+    ),
     (
         "unpacked array and string parameters",
         concat!(

@@ -17,7 +17,6 @@ use core::ops::Range;
 use crate::green::{GreenElement, GreenNode, GreenToken};
 use crate::syntax_kind::SyntaxKind;
 use crate::text::{slice, TextRange, TextSize};
-use crate::Language;
 
 /// A node of the tree: a nonterminal with children.
 #[derive(Clone)]
@@ -25,7 +24,6 @@ pub struct SyntaxNode {
     green: Arc<GreenNode>,
     offset: TextSize,
     source: Arc<str>,
-    language: Language,
 }
 
 /// A token of the tree: a leaf with a kind, trivia included.
@@ -44,23 +42,13 @@ pub enum SyntaxElement {
 }
 
 impl SyntaxNode {
-    /// A cursor at the root of a Verilog-2005 green tree over `source`.
+    /// A cursor at the root of a green tree over `source`.
     pub fn new_root(green: Arc<GreenNode>, source: Arc<str>) -> Self {
-        Self::new_root_in(green, source, Language::Verilog2005)
-    }
-
-    pub(crate) fn new_root_in(green: Arc<GreenNode>, source: Arc<str>, language: Language) -> Self {
         Self {
             green,
             offset: TextSize::new(0),
             source,
-            language,
         }
-    }
-
-    /// The language this node was parsed in.
-    pub fn language(&self) -> Language {
-        self.language
     }
 
     pub fn kind(&self) -> SyntaxKind {
@@ -82,7 +70,6 @@ impl SyntaxNode {
             green: self.green.clone(),
             offset: self.offset,
             source: self.source.clone(),
-            language: self.language,
             index: 0,
         }
     }
@@ -93,7 +80,6 @@ impl SyntaxNode {
             green: self.green.clone(),
             offset: self.offset,
             source: self.source.clone(),
-            language: self.language,
             index: 0,
         }
     }
@@ -280,7 +266,6 @@ pub struct SyntaxNodeChildren {
     green: Arc<GreenNode>,
     offset: TextSize,
     source: Arc<str>,
-    language: Language,
     index: usize,
 }
 
@@ -298,7 +283,6 @@ impl Iterator for SyntaxNodeChildren {
                     green: node.clone(),
                     offset,
                     source: self.source.clone(),
-                    language: self.language,
                 });
             }
         }
@@ -311,7 +295,6 @@ pub struct SyntaxElementChildren {
     green: Arc<GreenNode>,
     offset: TextSize,
     source: Arc<str>,
-    language: Language,
     index: usize,
 }
 
@@ -329,7 +312,6 @@ impl Iterator for SyntaxElementChildren {
                 green: node.clone(),
                 offset,
                 source,
-                language: self.language,
             }),
             GreenElement::Token(token) => SyntaxElement::Token(SyntaxToken {
                 green: token.clone(),

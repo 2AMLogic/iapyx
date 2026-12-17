@@ -97,7 +97,6 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
         green,
         diagnostics: parser.diagnostics,
         lines,
-        language,
     }
 }
 
