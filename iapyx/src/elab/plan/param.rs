@@ -5,7 +5,7 @@
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
-use iapyx_value::{Bit, Sign, Vec4};
+use iapyx_value::{Sign, Vec4};
 
 use super::eval::{self, Constants};
 use super::hierarchy::MAX_ELEMENTS;
@@ -885,23 +885,10 @@ pub(crate) fn to_string(
             value => mismatch(cx, value, node, &format!("{what} given")),
         };
     };
-    if !bits.is_two_state() {
+    Value::string_from_bits(&bits).unwrap_or_else(|| {
         cx.report(node, format!("{what} given a value with x or z bits"));
-        return Value::Error;
-    }
-    let mut raw = bits.to_bits();
-    while raw.len() % 8 != 0 {
-        raw.insert(0, Bit::Zero);
-    }
-    let bytes = raw
-        .chunks(8)
-        .map(|byte| {
-            byte.iter()
-                .fold(0u8, |byte, bit| (byte << 1) | u8::from(*bit == Bit::One))
-        })
-        .filter(|&byte| byte != 0)
-        .collect();
-    Value::Str(bytes)
+        Value::Error
+    })
 }
 
 /// The report of a value of another kind given to a parameter of the kind
