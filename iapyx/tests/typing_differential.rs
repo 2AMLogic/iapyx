@@ -335,6 +335,14 @@ fn systemverilog_cases() -> Vec<Case> {
         "$clog2(u12)",
         "$clog2(u40)",
         "$bits(u40)",
+        // A string literal of zero characters is the one NUL character:
+        // alone, in parentheses and in a concatenation (IEEE 1800-2017 §5.9).
+        "$bits(\"\")",
+        "$bits((\"\"))",
+        "$bits({\"\"})",
+        "$clog2(\"\")",
+        "(\"\")",
+        "$bits((\"A\"))",
         // Cases the review of the first typing increment found wrong.
         "A8[15]",
         "B8[0:3]",
