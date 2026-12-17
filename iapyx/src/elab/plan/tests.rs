@@ -510,7 +510,7 @@ fn every_bad_elaboration_is_reported_with_its_file_line_and_column() {
         (
             16,
             17,
-            "not supported yet in a constant expression: a call to the function `func`",
+            "`func` does not name a function declared in this scope",
         ),
     ] {
         let expected = format!("top.sv:{line}:{column}: error: {message}");
