@@ -3315,6 +3315,38 @@ endmodule",
 }
 
 #[test]
+fn an_instance_array_written_as_a_size_elaborates_from_zero() {
+    // "[size] becomes the same as [0:size-1]" (IEEE 1800-2017 §7.4.2).
+    let found = systemverilog(
+        "module leaf; wire q; endmodule
+module top;
+  leaf sized[3](), descending[2:0]();
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for path in [
+        "top.sized[0]",
+        "top.sized[2]",
+        "top.descending[0]",
+        "top.descending[2]",
+    ] {
+        assert!(found.design.find(path).is_some(), "{path}");
+    }
+    assert!(found.design.find("top.sized[3]").is_none());
+    // A size that is not positive declares no element.
+    let found = systemverilog(
+        "module leaf; wire q; endmodule
+module top; leaf none[0](); endmodule",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:2:22: an instance array whose size is not positive".to_owned()],
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
 fn declaration_bounds_use_constant_functions_in_the_owning_instance() {
     let found = systemverilog(concat!(
         "module leaf #(parameter W = 0);\n",

@@ -1953,7 +1953,13 @@ impl Builder {
             };
             eval::eval(&mut cx, &bound)
         });
-        let (Some(left), Some(right)) = (left, right) else {
+        // A single number is the size of the array: `[size]` is `[0:size-1]`
+        // (IEEE 1800 §7.4.2).
+        let sized = right.is_none()
+            && !array
+                .children_with_tokens()
+                .any(|child| child.kind() == COLON);
+        let Some(left) = left else {
             self.report(
                 &array,
                 file,
@@ -1961,20 +1967,56 @@ impl Builder {
             );
             return;
         };
-        let (Some(left), Some(right)) = (left.to_i128(), right.to_i128()) else {
-            if !matches!(left, Value::Error) && !matches!(right, Value::Error) {
+        let bounds = match right {
+            Some(right) => {
+                if !matches!(left, Value::Error)
+                    && !matches!(right, Value::Error)
+                    && (left.to_i128().is_none() || right.to_i128().is_none())
+                {
+                    self.report(
+                        &array,
+                        file,
+                        "an instance array whose bounds are not constant integers".to_owned(),
+                    );
+                }
+                match (left.to_i128(), right.to_i128()) {
+                    (Some(left), Some(right)) if left <= right => Some((left, right)),
+                    (Some(left), Some(right)) => Some((right, left)),
+                    _ => None,
+                }
+            }
+            None if sized => match left.to_i128() {
+                Some(size) if size > 0 => Some((0, size - 1)),
+                Some(_) => {
+                    self.report(
+                        &array,
+                        file,
+                        "an instance array whose size is not positive".to_owned(),
+                    );
+                    None
+                }
+                None => {
+                    if !matches!(left, Value::Error) {
+                        self.report(
+                            &array,
+                            file,
+                            "an instance array whose size is not a constant integer".to_owned(),
+                        );
+                    }
+                    None
+                }
+            },
+            None => {
                 self.report(
                     &array,
                     file,
-                    "an instance array whose bounds are not constant integers".to_owned(),
+                    "an instance array without both its bounds".to_owned(),
                 );
+                None
             }
-            return;
         };
-        let (low, high) = if left <= right {
-            (left, right)
-        } else {
-            (right, left)
+        let Some((low, high)) = bounds else {
+            return;
         };
         match high
             .checked_sub(low)
