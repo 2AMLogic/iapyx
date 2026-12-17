@@ -219,22 +219,26 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   Icarus Verilog 13.0 also rejects a constant function that reads a parameter declared after
   the function; Verilator 5.054 and iapyx read it, as they read a
   parameter declared after the expression that uses it.
-- **Specparams.** A specparam of the body of a module is declared in the
-  scope of each instance with its value (IEEE 1364-2005 §3.12; IEEE 1800
-  §6.20.5): the expression it is given, read in the scope of the instance,
-  in the range its declaration writes or in the type of the value. It may
-  read the parameters of the scope and the other specparams of it, and a
-  delay, a gate terminal and a process expression read it by name, as they
-  read a parameter. It gives a delay or a timing check its value and gives
-  nothing else one: a parameter, a localparam, a range bound and a generate
-  condition that read it are reported at the read, an instantiation and a
-  `defparam` cannot give it a value, and the body of a constant function
-  does not read it. Verilator 5.054 rejects each of those and Icarus
-  Verilog 13.0 accepts them, with a warning where a constant expression
-  reads the specparam. A specparam in a generate region is the module's, as
-  a parameter of one is. A `PATHPULSE$` specparam, and a specparam inside a
-  specify block, a generate block, an interface or a program, are not read
-  and are reported where they stand.
+- **Specparams.** A module-body specparam is declared in each instance and
+  evaluated in the instance's scope. It takes its declared range or the
+  type of its initializer. Its initializer can read parameters and other
+  specparams (IEEE 1364-2005 §3.12 and IEEE 1800 §6.20.5). The names share
+  the module namespace and are reserved when implicit generate blocks
+  receive their names (§27.6).
+  Delays, input terminals and process expressions can read specparams.
+  In processes they can supply bit indices, indexed-select bases, constant
+  part-select bounds and widths, and replication counts (§11.5.1,
+  §11.4.12.1 and A.8.4).
+  A fixed-size `$bits` query reads the type at elaboration time
+  (§11.2.1 and §20.6.2), including in a parameter initializer, a
+  declaration range or a constant function. Parameter initializers,
+  overrides, declaration ranges and constant functions reject direct
+  reads of the specparam value. The hierarchy evaluator also rejects
+  direct reads in generate conditions. Assignments, driven connections
+  and parameter overrides cannot change a specparam.
+  A specparam in a generate region belongs to the enclosing module.
+  `PATHPULSE$` and specparams in specify blocks, generate blocks,
+  interfaces or programs receive unsupported diagnostics.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over

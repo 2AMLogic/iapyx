@@ -10,7 +10,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
 use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::literal;
-use crate::typing::scope::Binding;
+use crate::typing::scope::{Binding, ConstantName};
 use crate::typing::time::TimeUnit;
 use crate::typing::value::Value;
 
@@ -184,6 +184,10 @@ impl Selection {
 
 pub(super) fn variable_read(name: &str) -> String {
     format!("`{name}` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums")
+}
+
+pub(crate) fn specparam_read(name: &str) -> String {
+    format!("`{name}` is a specparam: its value is unavailable in this constant expression")
 }
 
 impl Evaluator<'_> {
@@ -576,7 +580,12 @@ impl Evaluator<'_> {
             .collect();
         let mut found = None;
         for len in (1..=names.len()).rev() {
-            if let Some(binding) = self.scope.lookup(&names[..len]) {
+            let binding = if want {
+                self.scope.lookup(&names[..len])
+            } else {
+                self.scope.lookup_type(&names[..len])
+            };
+            if let Some(binding) = binding {
                 found = Some((len, binding));
                 break;
             }
@@ -634,7 +643,13 @@ impl Evaluator<'_> {
             }
             Binding::Value { ty, value } => {
                 if value.is_none() && want {
-                    return self.error(node.text_range(), variable_read(&names[..len].join(".")));
+                    let name = names[..len].join(".");
+                    let message = if self.scope.constant_name(&name) == ConstantName::Specparam {
+                        specparam_read(&name)
+                    } else {
+                        variable_read(&name)
+                    };
+                    return self.error(node.text_range(), message);
                 }
                 (ty, value)
             }

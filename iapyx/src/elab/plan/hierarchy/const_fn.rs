@@ -13,7 +13,8 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 
 use iapyx_syntax::ast::{self, AstNode};
-use iapyx_syntax::{SyntaxKind, SyntaxNode};
+use iapyx_syntax::SyntaxKind::{self, PATH_EXPR, PATH_NAME};
+use iapyx_syntax::SyntaxNode;
 use iapyx_value::Sign;
 
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
@@ -65,15 +66,14 @@ fn named_declarator(node: &SyntaxNode, name: &str) -> Option<ast::DeclItem> {
 
 /// Which block names the process declares in its enclosing scope. Plain
 /// begin/end and control statements can wrap such a block without naming it.
-fn process_declares(process: &SyntaxNode, name: &str) -> bool {
+pub(super) fn process_names(process: &SyntaxNode) -> Vec<SyntaxNode> {
     use SyntaxKind::*;
+    let mut names = Vec::new();
     let mut pending = vec![process.clone()];
     while let Some(node) = pending.pop() {
         if matches!(node.kind(), SEQ_BLOCK | PAR_BLOCK | STMT) {
-            if let Some(label) = node.child_text(NAME) {
-                if simple_name(label) == name {
-                    return true;
-                }
+            if let Some(label) = node.child_node(NAME) {
+                names.push(label);
                 continue;
             }
             if node.child_node(BLOCK_ITEM).is_some() {
@@ -93,7 +93,7 @@ fn process_declares(process: &SyntaxNode, name: &str) -> bool {
             _ => pending.extend(node.children()),
         }
     }
-    false
+    names
 }
 
 fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declaration> {
@@ -129,7 +129,7 @@ fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declar
         .child_node(SyntaxKind::NAME)
         .and_then(|node| node.first_token_text().map(simple_name))
         .is_some_and(|declared| declared == name)
-        || matches!(item, Item::Process(process) if process_declares(process, name))
+        || matches!(item, Item::Process(process) if process_names(process).iter().any(|node| node.first_token_text().is_some_and(named)))
         || matches!(item, Item::Instantiation(inst) if inst.instances().any(|i| i.name().is_some_and(named)));
     is_named.then_some(Declaration::Other)
 }
@@ -171,7 +171,7 @@ fn generate_item_declaration(
 ) -> Option<Declaration> {
     if let Some(node) = super::generate_construct(item) {
         let mut found = false;
-        super::visit_generate_names(node, &mut |block| found |= simple_name(block) == name);
+        super::visit_generate_names(node, &mut |block, _| found |= simple_name(block) == name);
         return found.then_some(Declaration::Other);
     }
     match item {
@@ -285,21 +285,28 @@ impl Scopes<'_, '_> {
         }
     }
 
-    /// A specparam of the scope, resolved first. `None` outside the
-    /// expression of another specparam, where a constant expression does
-    /// not read it.
+    /// A specparam's type is visible to queries. Its initializer's value is
+    /// needed for an inferred type or for another specparam's expression.
     fn specparam(&self, id: ScopeId, index: usize) -> Option<Binding> {
-        if !self.in_specparam {
-            return None;
-        }
+        let binding_of = |value: &Value, ty: &ResolvedType| {
+            if self.in_specparam {
+                binding(value, ty)
+            } else {
+                parameter_type(value, ty).map(Binding::variable)
+            }
+        };
         if let Some(builder) = self.building {
             let mut builder = builder.borrow_mut();
+            let ty = builder.resolve_specparam_type(self.plan, id, index);
+            if !self.in_specparam && !matches!(ty, ResolvedType::Inferred) {
+                return binding_of(&Value::Error, &ty);
+            }
             builder.resolve_specparam(self.plan, id, index, None);
             let specparam = &builder.scopes[id].specparams[index];
-            binding(specparam.resolved.as_ref()?, &specparam.ty)
+            binding_of(specparam.resolved.as_ref()?, &ty)
         } else {
             let specparam = &self.plan.scopes[id].specparams[index];
-            binding(&specparam.value, &specparam.ty)
+            binding_of(&specparam.value, &specparam.ty)
         }
     }
 }
@@ -350,9 +357,24 @@ impl Resolver for ScopeView<'_, '_> {
             Some((_, Declaration::Parameter(_) | Declaration::Index(_))) => {
                 ConstantName::ConstantOrType
             }
+            Some((_, Declaration::Specparam(_))) if self.scopes.in_specparam => {
+                ConstantName::ConstantOrType
+            }
+            Some((_, Declaration::Specparam(_))) => ConstantName::Specparam,
             Some((_, Declaration::Object { .. })) => ConstantName::Variable,
             _ => ConstantName::Other,
         }
+    }
+
+    fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
+        Self {
+            scopes: Scopes {
+                in_specparam: false,
+                ..self.scopes
+            },
+            ..*self
+        }
+        .lookup(path)
     }
 
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
@@ -593,6 +615,80 @@ fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
     }
 }
 
+pub(super) fn specparam_bits(
+    cx: &mut Context<'_>,
+    node: &SyntaxNode,
+) -> Option<Result<u32, String>> {
+    let builder = RefCell::new(&mut *cx.builder);
+    bits(
+        Scopes {
+            plan: cx.design,
+            building: Some(&builder),
+            in_specparam: false,
+        },
+        cx.scope,
+        node,
+    )
+}
+
+pub(in crate::elab) fn specparam_bits_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+) -> Option<Result<u32, String>> {
+    bits(
+        Scopes {
+            plan,
+            building: None,
+            in_specparam: false,
+        },
+        scope,
+        node,
+    )
+}
+
+fn bits(scopes: Scopes<'_, '_>, id: ScopeId, node: &SyntaxNode) -> Option<Result<u32, String>> {
+    // Expressions without specparams keep the existing evaluator's behavior.
+    let mentions_specparam = std::iter::once(node.clone())
+        .chain(node.descendants())
+        .filter(|path| path.kind() == PATH_EXPR)
+        .filter_map(|path| {
+            let mut names = path.child_nodes(PATH_NAME);
+            let name = names.next()?;
+            names
+                .next()
+                .is_none()
+                .then(|| name.first_token_text().map(simple_name))
+                .flatten()
+        })
+        .any(|name| {
+            matches!(
+                scopes.declaration(id, &name),
+                Some((_, Declaration::Specparam(_)))
+            )
+        });
+    if !mentions_specparam {
+        return None;
+    }
+    let evaluation = Evaluation::default();
+    let view = ScopeView {
+        scopes,
+        id,
+        file: scopes.with_scope(id, |scope| scope.file),
+        time_scale: TimeScale::DEFAULT,
+        evaluation: &evaluation,
+        declared_in: None,
+    };
+    let mut diagnostics = Diagnostics::new();
+    let ty = Evaluator::new(&view, &mut diagnostics).type_of(node);
+    Some(crate::typing::bits_of(&ty).ok_or_else(|| {
+        diagnostics.errors().first().map_or_else(
+            || "`$bits` requires a fixed-size bit-stream type at elaboration".to_owned(),
+            |diagnostic| diagnostic.message.clone(),
+        )
+    }))
+}
+
 /// The value of a call, with any diagnostics and the declarations it ran.
 pub(in crate::elab) struct CallResult {
     pub value: Value,
@@ -693,7 +789,10 @@ fn run(
     });
     let evaluation = Evaluation::default();
     let declared = ScopeView {
-        scopes,
+        scopes: Scopes {
+            in_specparam: false,
+            ..scopes
+        },
         id: declared_in,
         file,
         time_scale,
@@ -701,6 +800,7 @@ fn run(
         declared_in: None,
     };
     let site = ScopeView {
+        scopes,
         id,
         declared_in: Some(&declared),
         ..declared

@@ -1123,19 +1123,35 @@ impl Elaborator<'_> {
     /// first.
     pub(crate) fn declare(&mut self, object: Object) -> Option<ObjectId> {
         let (scope, loc, name) = (object.scope, object.loc, object.name.clone());
-        if let Some(previous) = self.design().lookup(scope, &name) {
-            let previous = self.design().object(previous).loc;
-            self.report(
-                Diagnostic::error(
-                    Code::Duplicate,
-                    loc,
-                    format!("`{name}` is declared twice in one scope"),
-                )
-                .with_note(previous, "it was declared here".to_owned()),
-            );
+        if let Some(previous) = self.design().lookup(scope, &name).or_else(|| {
+            self.design()
+                .lookup(scope, &plan::simple_name(&name))
+                .filter(|&id| matches!(self.design().object(id).kind, ObjKind::Specparam { .. }))
+        }) {
+            let previous = self.design().object(previous);
+            // Constants are lowered before other objects, even if they appear later.
+            let (loc, first) = if matches!(previous.kind, ObjKind::Specparam { .. })
+                && previous.loc.start > loc.start
+            {
+                (previous.loc, loc)
+            } else {
+                (loc, previous.loc)
+            };
+            self.duplicate_object(&name, loc, first);
             return None;
         }
         Some(self.builder.add_object(object))
+    }
+
+    fn duplicate_object(&mut self, name: &str, loc: Loc, first: Loc) {
+        self.report(
+            Diagnostic::error(
+                Code::Duplicate,
+                loc,
+                format!("`{name}` is declared twice in one scope"),
+            )
+            .with_note(first, "it was declared here".to_owned()),
+        );
     }
 
     /// The object an undeclared name stands for in a port connection or
@@ -1187,6 +1203,41 @@ impl Elaborator<'_> {
             };
         }
         self.lower_expr(ctx, node)
+    }
+
+    pub(crate) fn assignment_target(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        implicit: bool,
+    ) -> ExprId {
+        let expr = self.lvalue(ctx, node, implicit);
+        self.check_specparam_target(expr);
+        expr
+    }
+
+    /// Checks the written objects of a target. Select operands can still read specparams.
+    fn check_specparam_target(&mut self, expr: ExprId) -> bool {
+        let mut pending = vec![expr];
+        let mut writable = true;
+        while let Some(id) = pending.pop() {
+            let expr = self.design().expr(id);
+            match &expr.kind {
+                ExprKind::Ref(id) => {
+                    let object = self.design().object(*id);
+                    if matches!(object.kind, ObjKind::Specparam { .. }) {
+                        let message =
+                            format!("`{}` is a specparam and cannot be written", object.name);
+                        self.error(Code::Assignment, expr.loc, message);
+                        writable = false;
+                    }
+                }
+                ExprKind::Select { base, .. } => pending.push(*base),
+                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                _ => {}
+            }
+        }
+        writable
     }
 
     /// Whether an expression can take a value: a name, a select of one,

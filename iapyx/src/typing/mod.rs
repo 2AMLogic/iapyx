@@ -68,7 +68,9 @@ pub use data_type::{
 };
 pub use diagnostics::Diagnostics;
 pub use evaluator::{Evaluator, Options};
+pub(crate) use expr::specparam_read;
 pub use iapyx_value::Sign;
 pub use scope::{Binding, MapScope, Resolver};
+pub(crate) use system::bits_of;
 pub use time::{Measure, TimeScale, TimeUnit};
 pub use value::Value;

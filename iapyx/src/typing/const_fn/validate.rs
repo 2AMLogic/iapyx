@@ -275,6 +275,9 @@ fn check_path(
             ConstantName::Variable if access == Access::Read => {
                 crate::typing::expr::variable_read(name)
             }
+            ConstantName::Specparam if access == Access::Read => {
+                crate::typing::expr::specparam_read(name)
+            }
             ConstantName::Other if hierarchical => {
                 "a constant function shall not read a hierarchical name".into()
             }

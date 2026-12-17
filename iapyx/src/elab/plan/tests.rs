@@ -97,7 +97,7 @@ fn a_specparam_takes_its_value_from_its_declaration_in_each_instance() {
 /// where it stands, as Verilator 5.054 reports it (IEEE 1800 §6.20.2).
 #[test]
 fn a_specparam_is_reported_where_a_constant_expression_reads_it() {
-    let read = "`d` is a specparam: it gives a delay or a timing check its value, and cannot be read in a constant expression";
+    let read = "`d` is a specparam: its value is unavailable in this constant expression";
     for (program, line, column) in [
         (
             concat!(
@@ -149,12 +149,7 @@ fn a_specparam_is_reported_where_a_constant_expression_reads_it() {
             rendered.lines().any(|found| found.contains(&position)),
             "nothing at {line}:{column} in:\n{rendered}"
         );
-        // In the body of a constant function the typing layer reports the name.
-        let expected = if program.contains("function") {
-            position
-        } else {
-            format!("{position}{read}")
-        };
+        let expected = format!("{position}{read}");
         assert_eq!(rendered.lines().count(), 1, "{rendered}");
         assert!(rendered.contains(&expected), "{rendered}");
     }

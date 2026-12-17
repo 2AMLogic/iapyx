@@ -94,7 +94,7 @@ pub(super) fn is_array_query(name: &str) -> bool {
 /// elements all together, an unpacked struct's members all together (IEEE
 /// 1800-2017 §20.6.2, `$bits`). `None` when the size is not fixed or the
 /// type has no bits.
-fn bits_of(ty: &DataType) -> Option<u32> {
+pub(crate) fn bits_of(ty: &DataType) -> Option<u32> {
     if let Some(width) = ty.bit_width() {
         return Some(width);
     }

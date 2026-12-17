@@ -2141,7 +2141,7 @@ fn a_specparam_declaration_is_read_with_its_value() {
 /// Icarus Verilog 13.0 accepts each with a warning.
 #[test]
 fn a_specparam_read_in_a_constant_expression_is_rejected() {
-    let read = "`delay` is a specparam: it gives a delay or a timing check its value, and cannot be read in a constant expression";
+    let read = "`delay` is a specparam: its value is unavailable in this constant expression";
     for (program, position) in [
         (
             concat!(
@@ -2235,6 +2235,163 @@ fn a_specparam_read_in_a_constant_expression_is_rejected() {
         assert_eq!(
             problems(&found, Severity::Error),
             [format!("{position}: {read}")],
+            "{program}"
+        );
+    }
+}
+
+#[test]
+fn specparams_reserve_hierarchy_names_in_their_module_scope() {
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  if (1) begin leaf u(); end\n",
+        "  specparam genblk1 = 7, genblk01 = 2;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    instance(&found, "top.genblk001.u");
+
+    for (first, second, position) in [
+        ("specparam x = 2;", "leaf x();", 8),
+        ("leaf x();", "specparam x = 2;", 13),
+        ("specparam x = 2;", "if (1) begin : x end", 18),
+        ("if (1) begin : x end", "specparam x = 2;", 13),
+        ("specparam x = 2;", "initial begin : x end", 19),
+        ("initial begin : x end", "specparam x = 2;", 13),
+        ("specparam x = 2;", "genvar x;", 10),
+        ("genvar x;", "specparam x = 2;", 13),
+        ("specparam x = 2;", "wire x;", 8),
+        ("wire x;", "specparam x = 2;", 13),
+    ] {
+        let program =
+            format!("module leaf; endmodule\nmodule top;\n  {first}\n  {second}\nendmodule\n");
+        let found = systemverilog(&program);
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{program}\n{}", found.render());
+        assert!(
+            errors[0].starts_with(&format!("top.sv:4:{position}: `x` is declared twice")),
+            "{program}\n{}",
+            found.render()
+        );
+    }
+    let found = systemverilog("module top(x); input x; specparam x = 2; endmodule");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:1:35: `x` is declared twice in one scope"],
+    );
+}
+
+#[test]
+fn fixed_size_queries_use_specparam_types_without_reading_their_values() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W = 8);\n",
+        "  specparam [W-1:0] D = N;\n",
+        "  specparam E = 4'd3;\n",
+        "  function integer width_of_d(); return $bits(D); endfunction\n",
+        "  localparam N = $bits(D), M = width_of_d(), E_WIDTH = $bits(E);\n",
+        "  localparam COMPOUND = $bits((D[2:0] + 6'd1));\n",
+        "  wire [$bits(D)-1:0] w;\n",
+        "endmodule\n",
+        "module top; leaf u(); leaf #(12) v(); endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    for (inst, width) in [("top.u", 8), ("top.v", 12)] {
+        for (name, expected) in [("N", width), ("M", width), ("COMPOUND", 6), ("E_WIDTH", 4)] {
+            let object = design.object(object(&found, &format!("{inst}.{name}")));
+            assert!(
+                matches!(
+                    &object.kind,
+                    ObjKind::Param { value: Some(value), .. } if value == &Const::int(expected, 32, true)
+                ),
+                "{inst}.{name}: {:?}",
+                object.kind
+            );
+        }
+        let wire = design.object(object(&found, &format!("{inst}.w")));
+        assert_eq!(design.r#type(wire.ty).width(), Some(width));
+    }
+    for statement in [
+        "localparam N = $clog2(D);",
+        "localparam N = $bits({D{1'b1}});",
+        "function integer f(input integer n); return n; endfunction localparam N = f(D);",
+        "function integer f(); return D; endfunction localparam N = f();",
+    ] {
+        let program = format!("module top; specparam [7:0] D = 3; {statement} endmodule");
+        let found = systemverilog(&program);
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| { error.contains("`D` is a specparam: its value is unavailable") }),
+            "{program}\n{}",
+            found.render()
+        );
+    }
+}
+
+#[test]
+fn specparams_cannot_be_written_through_assignment_or_driver_targets() {
+    for statement in [
+        "initial D = 4;",
+        "initial D[0] <= 1;",
+        "initial {r, D[2:1]} = 3;",
+        "initial force D = 3;",
+        "assign D = 4;",
+        "buf g (r, D[0], 1'b1);",
+        "tran g (r, D[0]);",
+        "driver u (D[0]);",
+        "driver u (.D);",
+        "driver u (.*);",
+    ] {
+        let program = format!(
+            "module driver(output wire D); endmodule\nmodule top; specparam [7:0] D = 2; reg r; {statement} endmodule"
+        );
+        let found = systemverilog(&program);
+        let diagnostics = problems(&found, Severity::Error);
+        assert_eq!(diagnostics.len(), 1, "{program}\n{}", found.render());
+        assert!(
+            diagnostics[0].contains("`D` is a specparam and cannot be written"),
+            "{program}\n{}",
+            found.render()
+        );
+    }
+    let found = systemverilog(concat!(
+        "module reader(input wire D); endmodule\n",
+        "module top; specparam [7:0] D = 2; wire w; reg [7:0] r;\n",
+        "  reader u (.D(D[0]));\n",
+        "  buf g (w, D[0]);\n",
+        "  initial #D r[D] = D;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+#[test]
+fn process_specparam_operands_can_determine_selects_and_replications() {
+    for expression in [
+        "w[D:0]",
+        "w[7:D]",
+        "w[0+:D]",
+        "w[7-:D]",
+        "{D{1'b1}}",
+        "w[D]",
+        "w[D+:1]",
+    ] {
+        let program = format!(
+            "module top; specparam [7:0] D = 2; wire [7:0] w; initial $display({expression}); endmodule"
+        );
+        let found = systemverilog(&program);
+        assert!(
+            found.diagnostics.is_empty(),
+            "{program}\n{}",
+            found.render()
+        );
+        let (_, body) = procedural(&found, "top", 0);
+        let mut read = Vec::new();
+        references(&found, body, &mut read);
+        assert!(
+            read.iter().any(|&id| found.design.object(id).name == "D"),
             "{program}"
         );
     }

@@ -74,6 +74,8 @@ pub enum ConstantName {
     ConstantOrType,
     /// A net, variable or port has a type, but its value is unavailable.
     Variable,
+    /// A specify parameter whose type is visible but whose value is unavailable.
+    Specparam,
     /// An unknown name or a declaration outside the value/type namespace.
     Other,
 }
@@ -84,6 +86,12 @@ pub trait Resolver {
     /// `["top", "u1", "P"]` and `pkg::T` is `["pkg", "T"]`. `None` when the
     /// scope does not know the path.
     fn lookup(&self, path: &[&str]) -> Option<Binding>;
+
+    /// Looks up a binding for a type-only expression. Lazy resolvers can
+    /// leave initializers unevaluated when the declaration supplies a type.
+    fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
+        self.lookup(path)
+    }
 
     /// Classifies a free name without requiring its parameter value. A lazy
     /// resolver can validate an untaken branch without evaluating that branch.
@@ -130,6 +138,10 @@ pub trait Resolver {
 }
 
 impl Resolver for &dyn Resolver {
+    fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
+        (*self).lookup_type(path)
+    }
+
     fn constant_name(&self, name: &str) -> ConstantName {
         (**self).constant_name(name)
     }

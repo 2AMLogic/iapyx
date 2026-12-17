@@ -1289,7 +1289,7 @@ fn the_record_is_read_from_its_table() {
          | Test | Expects | iapyx | Icarus Verilog {icarus} | Verilator {verilator} | iapyx's first diagnostic | Not elaborated |\n\
          |---|---|---|---|---|---|---|\n\
          | `chapter-6/6.20.2--parameter.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |\n\
-         | `chapter-6/6.20.5--specparam_inv.sv` | reject | `rejected` | `elaborated` | `rejected` | `delay` is a specparam: it gives a delay or a timing check its value, and cannot be read in a constant expression | — |\n\
+         | `chapter-6/6.20.5--specparam_inv.sv` | reject | `rejected` | `elaborated` | `rejected` | `delay` is a specparam: its value is unavailable in this constant expression | — |\n\
          | `chapter-6/6.20.6--const.sv` | accept | `unsupported` | `elaborated` | `elaborated` | a class declaration (IEEE 1800 clause 8) is not elaborated yet | class and an interface class |\n"
     );
     let rows = rows(&record(&doc));
@@ -1307,7 +1307,7 @@ fn the_record_is_read_from_its_table() {
     );
     assert_eq!(
         rows[1].diagnostic,
-        "delay is a specparam: it gives a delay or a timing check its value, and cannot be read in a constant expression"
+        "delay is a specparam: its value is unavailable in this constant expression"
     );
     assert_eq!(rows[1].coverage, "");
     assert_eq!(rows[2].path, "chapter-6/6.20.6--const.sv");
@@ -1348,11 +1348,11 @@ fn an_unsupported_record_row_requires_a_coverage_reference() {
 fn a_diagnostic_line_is_split_into_its_file_and_its_message() {
     assert_eq!(
         located(
-            "chapter-6/6.20.5--specparam_inv.sv:19:16: error: `delay` is a specparam: it gives a delay or a timing check its value, and cannot be read in a constant expression"
+            "chapter-6/6.20.5--specparam_inv.sv:19:16: error: `delay` is a specparam: its value is unavailable in this constant expression"
         ),
         Some((
             "chapter-6/6.20.5--specparam_inv.sv",
-            "`delay` is a specparam: it gives a delay or a timing check its value, and cannot be read in a constant expression"
+            "`delay` is a specparam: its value is unavailable in this constant expression"
         ))
     );
     assert_eq!(

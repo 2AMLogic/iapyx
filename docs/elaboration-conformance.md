@@ -74,7 +74,7 @@ that is not elaborated.
 | `chapter-6/6.20.4--localparam_string.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
 | `chapter-6/6.20.4--localparam_unsigned_int.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
 | `chapter-6/6.20.5--specparam.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
-| `chapter-6/6.20.5--specparam_inv.sv` | reject | `rejected` | `elaborated` | `rejected` | `delay` is a specparam: it gives a delay or a timing check its value, and cannot be read in a constant expression | — |
+| `chapter-6/6.20.5--specparam_inv.sv` | reject | `rejected` | `elaborated` | `rejected` | `delay` is a specparam: its value is unavailable in this constant expression | — |
 | `chapter-6/6.20.6--const.sv` | accept | `unsupported` | `elaborated` | `elaborated` | a class declaration (IEEE 1800 clause 8) is not elaborated yet | class and an interface class |
 
 16 tests: iapyx elaborates 14, rejects 1, and reports 1 as unsupported;
@@ -108,7 +108,7 @@ tests by iapyx, for 14 by Icarus Verilog 13.0 and for 16 by Verilator 5.054.
 | Test | Icarus Verilog 13.0 | Verilator 5.054 | iapyx | Clause |
 |---|---|---|---|---|
 | `chapter-6/6.20.2--parameter_aggregate.sv`, a parameter of an unpacked array type | `unsupported`: `sorry: unpacked array parameters are not supported yet.` | `elaborated` | `elaborated` | IEEE 1800 §6.20.2, the clause the suite tags the test with. Icarus Verilog names the construct as one it does not support yet, so Verilator is the reference for it until it does; what elaboration reads of these parameters was measured against Verilator 5.054 and is recorded in `elaboration-coverage.md`. |
-| `chapter-6/6.20.5--specparam_inv.sv`, a parameter whose value reads a specparam | `elaborated`, with a warning that the specparam is used in a constant expression | `rejected`: `Expecting expression to be constant, but variable isn't const: 'delay'` | `rejected`: `delay` is a specparam: it gives a delay or a timing check its value, and cannot be read in a constant expression | The suite tags the test IEEE 1800 §6.20.5, which defines a specparam as a parameter of a specify block (clause 30), and §6.20.2 gives a parameter its value by a constant expression. iapyx reads a specparam as the delay value those clauses name and not as a constant a parameter may read, as Verilator 5.054 and the suite do. The other uses of a specparam are in `elaboration-coverage.md`. |
+| `chapter-6/6.20.5--specparam_inv.sv`, a parameter whose value reads a specparam | `elaborated`, with a warning that the specparam is used in a constant expression | `rejected`: `Expecting expression to be constant, but variable isn't const: 'delay'` | `rejected`: `delay` is a specparam: its value is unavailable in this constant expression | IEEE 1800 §6.20.5 forbids a parameter initializer from using a specparam value. iapyx and Verilator enforce this rule. |
 
 ## How the record is kept true
 

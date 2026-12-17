@@ -43,6 +43,8 @@ pub enum Code {
     /// An instance connected to the wrong number of ports, to a port it
     /// does not have, or to something that cannot take a value.
     Connection,
+    /// An assignment or driver targets a read-only object.
+    Assignment,
     /// A module missing, defined twice, or no top-level module.
     Definition,
     /// An instance tree that loops back on itself.
@@ -68,6 +70,7 @@ impl Code {
             Code::Duplicate => "duplicate",
             Code::Port => "port",
             Code::Connection => "connection",
+            Code::Assignment => "assignment",
             Code::Definition => "definition",
             Code::Recursion => "recursion",
             Code::Literal => "literal",

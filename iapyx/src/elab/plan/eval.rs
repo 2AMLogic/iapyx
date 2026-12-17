@@ -36,6 +36,11 @@ pub trait Constants {
         None
     }
 
+    /// Size of a type-only query involving a specparam (IEEE 1800 §20.6.2).
+    fn specparam_bits(&mut self, _node: &SyntaxNode) -> Option<Result<u32, String>> {
+        None
+    }
+
     /// A call of the function `name` in a constant expression, run on
     /// arguments read in this scope (IEEE 1364-2005 §10.3.5; IEEE 1800
     /// §13.4). `node` is the call. A scope that runs no constant functions
@@ -447,17 +452,6 @@ pub(super) fn single_name(node: &SyntaxNode) -> Option<String> {
     let name = names.next()?;
     let name = name.first_token_text()?;
     names.next().is_none().then(|| super::simple_name(name))
-}
-
-/// The report of a specparam read where a constant expression is evaluated.
-/// A specparam gives a delay or a timing check its value (IEEE 1364-2005
-/// §3.12; IEEE 1800 §6.20.5); a parameter, a range bound and a generate
-/// condition take theirs from a constant expression (IEEE 1800 §6.20.2,
-/// §27.3, §27.4).
-pub(crate) fn specparam_read(name: &str) -> String {
-    format!(
-        "`{name}` is a specparam: it gives a delay or a timing check its value, and cannot be read in a constant expression"
-    )
 }
 
 /// A simple identifier, with an optional constant part select (IEEE 1364-2005
@@ -1181,6 +1175,17 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let Some(argument) = argument.node() else {
         return Value::Error;
     };
+    if name == "$bits" {
+        if let Some(bits) = cx.specparam_bits(argument) {
+            return match bits {
+                Ok(width) => Value::integer(i128::from(width)),
+                Err(message) => {
+                    cx.report(argument, message);
+                    Value::Error
+                }
+            };
+        }
+    }
     let value = eval(cx, argument);
     match value {
         Value::Error => Value::Error,

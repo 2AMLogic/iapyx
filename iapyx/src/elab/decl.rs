@@ -325,8 +325,14 @@ impl Elaborator<'_> {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
         for port in &ports {
             let name = port.name.as_str();
-            if name.is_empty() || self.lookup(ctx, name).is_some() {
-                // A blank slot declares no object. An ANSI port already has one.
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(id) = self.lookup(ctx, name) {
+                let object = self.design().object(id);
+                if matches!(object.kind, ObjKind::Specparam { .. }) {
+                    self.duplicate_object(name, object.loc, port.loc);
+                }
                 continue;
             }
             let key = (ctx.instance, port.name.clone());
@@ -1000,8 +1006,7 @@ impl eval::Constants for RangeConstants<'_, '_> {
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
         let constant = self.parameter(name);
         if constant.is_none() {
-            // A specparam gives a delay its value, not the bound of a range
-            // (IEEE 1364-2005 §3.12), as in every constant expression.
+            // A declaration range cannot use a specparam's value (IEEE 1800 §6.20.5).
             let specparam = self
                 .elaborator
                 .lookup(self.ctx, &super::plan::simple_name(name))
@@ -1012,13 +1017,17 @@ impl eval::Constants for RangeConstants<'_, '_> {
                     )
                 });
             let message = if specparam {
-                super::plan::eval::specparam_read(name)
+                crate::typing::specparam_read(name)
             } else {
                 format!("`{name}` does not name a constant in this scope")
             };
             self.report(at, message);
         }
         constant
+    }
+
+    fn specparam_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, String>> {
+        super::plan::specparam_bits_resolved(self.elaborator.hierarchy, self.ctx.plan_scope, node)
     }
 
     fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Value {
