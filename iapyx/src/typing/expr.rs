@@ -11,7 +11,7 @@ use crate::typing::data_type::{ArrayDimension, DataType, PackedArrayType, Range,
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::literal;
-use crate::typing::scope::{Binding, ConstantName};
+use crate::typing::scope::{identifier_key, Binding, ConstantName};
 use crate::typing::time::TimeUnit;
 use crate::typing::value::Value;
 
@@ -137,12 +137,32 @@ pub(crate) enum Selected {
     Member(usize, DataType),
 }
 
+/// After resolving the leading names to a value, only dot members and
+/// bracket selects can follow. The resolved prefix may itself contain `::`.
+pub(super) fn value_selections(
+    path: &SyntaxNode,
+    bound_names: usize,
+) -> impl Iterator<Item = Result<SyntaxNode, (TextRange, &'static str)>> {
+    let mut suffix = path.children_with_tokens();
+    for _ in 0..bound_names {
+        suffix.find(|child| child.kind() == SyntaxKind::PATH_NAME);
+    }
+    suffix.filter_map(|child| match child.kind() {
+        SyntaxKind::PATH_NAME | SyntaxKind::SELECT => child.into_node().map(Ok),
+        SyntaxKind::COLON2 => Some(Err((
+            child.text_range(),
+            "a value cannot be used as the scope of `::`",
+        ))),
+        _ => None,
+    })
+}
+
 /// Where a packed selection reads or writes, and how to read its bits.
 pub(crate) struct Selection {
     lsb: Option<i128>,
     width: u32,
     sign: Sign,
-    fill: Bit,
+    two_state: bool,
 }
 
 impl Selection {
@@ -159,17 +179,18 @@ impl Selection {
     /// member's offset from the least significant bit of the struct (IEEE
     /// 1800-2017 §7.2.1). A read outside the base yields `0` where the
     /// member is two-state, else `x`.
-    pub(crate) fn member(offset: u32, ty: &DataType, two_state: bool) -> Self {
+    fn member(offset: u32, ty: &DataType) -> Self {
         Self {
             lsb: Some(i128::from(offset)),
             width: ty.bit_width().unwrap_or(0),
             sign: ty.sign().unwrap_or_default(),
-            fill: if two_state { Bit::Zero } else { Bit::X },
+            two_state: ty.is_two_state(),
         }
     }
 
     pub(crate) fn read(&self, base: &Vec4) -> Value {
-        let mut selected = Vec4::filled(self.width, self.fill);
+        let fill = if self.two_state { Bit::Zero } else { Bit::X };
+        let mut selected = Vec4::filled(self.width, fill);
         for bit in 0..self.width {
             if let Some(index) = self.position(bit).filter(|&i| i < base.width()) {
                 selected.set_bit(bit, base.bit(index));
@@ -180,7 +201,10 @@ impl Selection {
 
     /// Map a replacement bit back through every select to the original
     /// variable. A bit outside any intermediate dimension has no destination.
-    pub(crate) fn store(path: &[Self], base: &mut Vec4, value: &Vec4, two_state: bool) {
+    pub(crate) fn store(path: &[Self], base: &mut Vec4, value: &Vec4) {
+        // A select inside a two-state member still writes its two-state bits,
+        // even when the enclosing packed struct also has four-state members.
+        let two_state = path.iter().any(|selection| selection.two_state);
         for bit in 0..value.width() {
             let index = path
                 .iter()
@@ -659,7 +683,12 @@ impl Evaluator<'_> {
                         format!("the type `{ty}` has no member `{member}`"),
                     );
                 };
-                let Some(name) = enumeration.names.iter().find(|name| name.name == *member) else {
+                let key = identifier_key(member);
+                let Some(name) = enumeration
+                    .names
+                    .iter()
+                    .find(|name| identifier_key(&name.name) == key)
+                else {
                     return self.error(
                         node.text_range(),
                         format!("`{member}` is not a name of the enum `{ty}`"),
@@ -691,11 +720,11 @@ impl Evaluator<'_> {
         // A type's member, as `state_t::A`, was read above; what follows
         // selects from it.
         let rest = if is_type_binding { len + 1 } else { len };
-        let suffix = node
-            .children()
-            .filter(|child| matches!(child.kind(), SyntaxKind::PATH_NAME | SyntaxKind::SELECT))
-            .skip(rest);
-        for child in suffix {
+        for step in value_selections(node, rest) {
+            let child = match step {
+                Ok(child) => child,
+                Err((range, message)) => return self.error(range, message),
+            };
             let selected = self.select(&ty, value, &child, want);
             if selected.ty == DataType::Error {
                 return selected;
@@ -735,21 +764,16 @@ impl Evaluator<'_> {
                 ),
             });
         };
-        let Some((index, member)) = record
-            .members
-            .iter()
-            .enumerate()
-            .find(|(_, member)| member.name == segment)
-        else {
+        let Some(index) = record.member_index(segment) else {
             return Err(self.error(
                 node.text_range(),
                 format!("`{ty}` has no member `{segment}`"),
             ));
         };
+        let member = &record.members[index];
         let member_type = member.ty.clone();
         if record.packed {
-            let selection =
-                Selection::member(member.offset, &member_type, member_type.is_two_state());
+            let selection = Selection::member(member.offset, &member_type);
             Ok(Selected::Bits(selection, member_type))
         } else {
             Ok(Selected::Member(index, member_type))
@@ -973,12 +997,11 @@ impl Evaluator<'_> {
         // A bit outside the declared range, and every bit of an unknown
         // index, reads the default of the base's bits: `0` where the base is
         // two-state and `x` where it is four-state (IEEE 1800-2017 §11.5.1).
-        let fill = if ty.is_two_state() { Bit::Zero } else { Bit::X };
         let selection = Selection {
             lsb,
             width,
             sign: selected_type.sign().unwrap_or_default(),
-            fill,
+            two_state: ty.is_two_state(),
         };
         Ok(Selected::Bits(selection, selected_type))
     }

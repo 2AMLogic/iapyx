@@ -20,7 +20,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 use crate::typing::data_type::{ArrayDimension, DataType};
 use crate::typing::declaration::bind_typedef;
 use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator};
-use crate::typing::expr::{integral_bits, signs_together, Selected, Selection};
+use crate::typing::expr::{integral_bits, signs_together, value_selections, Selected, Selection};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::operators::Operand;
 use crate::typing::scope::{identifier_key, Binding, Resolver};
@@ -1090,12 +1090,9 @@ impl Frame {
             return report(evaluator, expression.text_range(), invalid_target(name));
         }
         // The selects and member names after the variable's own name.
-        let steps = path
-            .syntax()
-            .children()
-            .filter(|child| matches!(child.kind(), SyntaxKind::SELECT | SyntaxKind::PATH_NAME))
-            .skip(1)
-            .collect();
+        let steps = value_selections(path.syntax(), 1)
+            .collect::<Result<_, _>>()
+            .map_err(|(range, message)| evaluator.diags.error(range, message))?;
         Ok((name.clone(), steps))
     }
 
@@ -1199,17 +1196,6 @@ impl Frame {
                 .map_err(|_| ())?;
             match selected {
                 Selected::Bits(selection, selected_type) => {
-                    if path.bits.is_empty() {
-                        // What holds the selected bits converts `x` and `z`
-                        // to zero where it is two-state: the variable or
-                        // element a select names, or the member of a packed
-                        // struct (IEEE 1800-2017 §6.3.1).
-                        path.packed_base_is_two_state = if member {
-                            selected_type.is_two_state()
-                        } else {
-                            ty.is_two_state()
-                        };
-                    }
                     path.bits.push(selection);
                     ty = selected_type;
                 }
@@ -1337,12 +1323,7 @@ impl Frame {
                 let Some(Value::Int(base, _)) = slot else {
                     return Err(());
                 };
-                Selection::store(
-                    &path.bits,
-                    base,
-                    value.bits().ok_or(())?,
-                    path.packed_base_is_two_state,
-                );
+                Selection::store(&path.bits, base, value.bits().ok_or(())?);
             }
             return Ok(Flow::Next);
         }
@@ -1395,12 +1376,7 @@ impl Frame {
             let Value::Int(base, _) = current else {
                 return Err(());
             };
-            Selection::store(
-                &path.bits,
-                base,
-                value.bits().ok_or(())?,
-                path.packed_base_is_two_state,
-            );
+            Selection::store(&path.bits, base, value.bits().ok_or(())?);
         }
         Ok(Flow::Next)
     }
@@ -1442,10 +1418,6 @@ impl AggregateSize {
 struct Target {
     parts: Vec<Part>,
     bits: Vec<Selection>,
-    /// Whether what holds the selected bits converts `x` and `z` to zero on
-    /// assignment: the variable, the array element, or the member of a
-    /// packed struct (IEEE 1800-2017 §6.3.1).
-    packed_base_is_two_state: bool,
 }
 
 /// A step of the left-hand side of an assignment through an aggregate value

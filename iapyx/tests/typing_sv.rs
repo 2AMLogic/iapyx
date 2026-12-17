@@ -1483,6 +1483,7 @@ fn enums_take_their_base_type_and_number_their_names() {
     assert_eq!(eval_sv(&scope, "C").to_u128(), Some(5));
     assert_eq!(eval_sv(&scope, "D").to_u128(), Some(6));
     assert_eq!(eval_sv(&scope, "state_t::D").to_u128(), Some(6));
+    assert_eq!(eval_sv(&scope, r"state_t::\D ").to_u128(), Some(6));
     assert_eq!(eval_sv(&scope, "S").to_u128(), Some(5));
     assert_eq!(eval_sv(&scope, "$bits(A)").to_i128(), Some(3));
     assert_eq!(eval_sv(&scope, "$bits(X)").to_i128(), Some(32));
@@ -2529,6 +2530,75 @@ fn declarations_check_assignment_compatibility_before_conversion() {
     assert_eq!(eval_sv(&scope, "R"), Value::Real(12594.0));
 }
 
+#[test]
+fn packed_member_writes_preserve_two_state_conversion_through_nesting() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic tag; byte b; } inner_t;
+         typedef struct packed { inner_t s; logic a; } outer_t;
+         function automatic int direct();
+             inner_t s = '0;
+             s.b[0] = 1'bx;
+             s.b[3:1] = 3'b1z1;
+             s.tag = 1'bz;
+             return s === {1'bz, 8'h0a};
+         endfunction
+         function automatic int nested();
+             outer_t o = '0;
+             o.s.b[0] = 1'bx;
+             o.s.b[3:1] = 3'b1z1;
+             o.s.tag = 1'bz;
+             return o === {1'bz, 8'h0a, 1'b0};
+         endfunction",
+    );
+    for call in ["direct()", "nested()"] {
+        assert_eq!(eval_sv(&scope, call).to_u128(), Some(1), "{call}");
+    }
+}
+
+#[test]
+fn struct_member_names_accept_equivalent_escaped_spellings() {
+    let scope = scope_of_sv(
+        r"typedef struct packed { logic [3:0] x; logic [3:0] \y ; } pair_t;
+          function automatic int update_pair();
+              pair_t s = '0;
+              s.\x  = 7;
+              s.y = 3;
+              return s.\x  * 10 + s.y;
+          endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "update_pair()").to_u128(), Some(73));
+}
+
+#[test]
+fn scope_resolution_cannot_select_a_struct_member() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] x; } t;
+         localparam t S = 7;
+         localparam t ITEMS[1] = '{S};
+         typedef enum { A, B } e_t;
+         function automatic int write_scoped(); t s = 0; s::x = 7; return s; endfunction
+         function automatic int read_scoped(); t s = 7; return s::x; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "S.x").to_u128(), Some(7));
+    assert_eq!(eval_sv(&scope, "e_t::B").to_u128(), Some(1));
+    assert_eq!(eval_sv(&scope, "ITEMS[0].x[e_t::B]").to_u128(), Some(1));
+    for text in ["write_scoped()", "read_scoped()", "S::x", "ITEMS[0]::x"] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, text, &mut diagnostics).is_none(),
+            "{text}"
+        );
+        assert!(
+            diagnostics
+                .errors()
+                .iter()
+                .any(|error| error.message.contains("::")),
+            "{text}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
+
 /// A write through a struct member of a constant function names what it
 /// reaches. A member that is not declared is diagnosed at its name, even
 /// where an index before it names no element; a member of a constant of the
@@ -2544,6 +2614,7 @@ fn writes_to_struct_members_report_their_target() {
         ("pair_t p = '{1, 2};", "p.z = 7;", "z", "has no member `z`"),
         ("pair_t a[2];", "a[0].z = 7;", "z", "has no member `z`"),
         ("pair_t a[2];", "a[9].z = 7;", "z", "has no member `z`"),
+        ("pair_t a[2];", "if (0) a[0]::x++;", "::", "scope of `::`"),
         ("int v;", "v.x = 7;", "x", "`int` has no member `x`"),
         ("", "P.x = 7;", "P.x", "`P` is none of them"),
         (

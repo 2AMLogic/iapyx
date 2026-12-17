@@ -282,6 +282,14 @@ fn check_path(
         return Ok(());
     };
     let local = local(locals, name);
+    if matches!(
+        local,
+        Some(Local::Variable | Local::ConstVariable | Local::FunctionResult)
+    ) {
+        if let Some((range, message)) = super::value_selections(node, 1).find_map(Result::err) {
+            return Err(BodyError::Invalid(range, message.into()));
+        }
+    }
     let hierarchical = node.child_nodes(PATH_NAME).nth(1).is_some();
     let message = if access == Access::Write {
         if local == Some(Local::ConstVariable) {

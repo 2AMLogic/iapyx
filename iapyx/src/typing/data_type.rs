@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 use iapyx_value::{Sign, Vec4};
 
+use crate::typing::scope::identifier_key;
+
 /// A declared range `[left:right]` of a dimension, as written: descending
 /// as `[7:0]` usually, or ascending (IEEE 1364-2005 §3.4, §3.10).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -322,7 +324,14 @@ impl StructType {
 
     /// The member of a name.
     pub fn member(&self, name: &str) -> Option<&Member> {
-        self.members.iter().find(|member| member.name == name)
+        self.member_index(name).map(|index| &self.members[index])
+    }
+
+    pub(super) fn member_index(&self, name: &str) -> Option<usize> {
+        let key = identifier_key(name);
+        self.members
+            .iter()
+            .position(|member| identifier_key(&member.name) == key)
     }
 }
 
