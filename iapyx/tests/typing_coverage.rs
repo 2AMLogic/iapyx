@@ -103,7 +103,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 25] = [
+const PROBES: [Probe; 24] = [
     Probe {
         section: "§20.9",
         construct: "$countbits",
@@ -138,11 +138,6 @@ const PROBES: [Probe; 25] = [
         section: "§10.9",
         construct: "type key with a select",
         source: "typedef int T; localparam int A[2] = '{T[1:0]: 1, default: 0};",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "recursive type and default matching",
-        source: "typedef struct { int x; } A; typedef struct { A a; byte b; } B; localparam B S = '{int: 7, default: 0};",
     },
     Probe {
         section: "§10.9",

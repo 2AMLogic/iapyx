@@ -129,9 +129,14 @@ The evaluator also accepts the bare `string` key used in the §10.9.2 example.
 
 Each selected value is evaluated in its destination type. Members of a
 matching type share the result, and an unused entry is skipped. A default
-of a matching aggregate type initializes the whole member. A pattern that
-requires applying its type or default keys recursively inside a member is
-reported as unsupported at the pattern.
+of a matching aggregate type initializes the whole member. Where no type
+key matches an element or member of aggregate type as a whole and the
+`default` is not of its type, the keys reach into it (§10.9.2): each of
+its members or elements takes the last type key of its type, else the
+`default`, at every depth, and the parts of a packed value are assembled
+into it. For `typedef struct { int x; byte y; } inner_t;` and
+`'{int: 7, default: 0}` applied to a struct with an `inner_t` member, the
+member is `(7, 0)`.
 
 An index of an array constant picks the element at the position the index
 has in the declared range. A member of a struct constant is the value
@@ -180,8 +185,7 @@ the errors of the language, with the range of the construct; the
 it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
-values without, a type key written with a select, a replication), recursive
-matching inside a struct member or an element of an array, patterns and
+values without, a type key written with a select, a replication), patterns and
 constants of dynamic, associative and queue types, an assignment to an
 element of an array in a constant function, the methods of strings and
 enums, `foreach` in a constant function, `type ( ... )` as a data type,
