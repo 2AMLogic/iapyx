@@ -38,9 +38,10 @@ An expression is one of these: a constant, with its value (an integer as
 a four-state vector of the literal's width or a context-sized fill bit, a real, a string's bytes with
 its escape sequences decoded, or a time literal); a reference to an
 object; a unary, binary or conditional operator over its operands; a
-concatenation or a replication; a select of a name (a bit, a part, or the
-indexed `+:` and `-:` forms); a call, of a system task or function by the
-name after the `$`, or of a function by name; a `min:typ:max` triple; or
+concatenation or a replication; a select of a name, of a concatenation or of
+a replication (a bit, a part, or the indexed `+:` and `-:` forms); a call,
+of a system task or function by the name after the `$`, or of a function by
+name; a `min:typ:max` triple; or
 an unread expression, which elaboration reports where it stands. A
 statement is one of the statements of Verilog-2005 (IEEE 1364-2005
 clause 9): assignments with their intra-assignment timing control,
