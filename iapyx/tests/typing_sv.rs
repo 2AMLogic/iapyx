@@ -513,7 +513,8 @@ fn packed_structs_sum_their_members() {
                 ty: DataType::vector(4, Sign::Unsigned),
                 offset: 0,
             },
-        ],
+        ]
+        .into(),
     });
     let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
     assert_eq!(scope.get("pair_t"), Some(&Binding::Type(pair.clone())));
@@ -651,7 +652,8 @@ fn enums_take_their_base_type_and_number_their_names() {
                 name: "D".to_owned(),
                 value: Vec4::from_u128(3, 6),
             },
-        ],
+        ]
+        .into(),
     });
     assert_eq!(scope.get("state_t"), Some(&Binding::Type(state.clone())));
     assert_eq!(scope.get("S").unwrap().ty(), Some(&state));
@@ -682,7 +684,8 @@ fn enums_take_their_base_type_and_number_their_names() {
                     name: "Z".to_owned(),
                     value: Vec4::from_u128(32, 2),
                 },
-            ],
+            ]
+            .into(),
         })))
     );
     assert_eq!(typed_sv(&scope, "X").sign(), Some(Sign::Signed));
@@ -2469,7 +2472,7 @@ fn keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern() {
 /// gives its value to every member of that type, whatever the order of the
 /// entries, and `default` gives a value to the members left. A member that
 /// a name key names takes that entry's value, whichever entry is written
-/// first. The key is a type keyword, with a packed range, or the name of a
+/// first. The key is a simple type keyword or the name of a
 /// typedef, and it matches a member declared through a typedef of the same
 /// type; a name that is both a member's and a type's is the member's, and
 /// a `shortreal` and a `realtime` are two keys (IEEE 1800-2017 §10.9, §6.22).
@@ -2485,9 +2488,9 @@ fn type_keyed_assignment_patterns_of_struct_constants() {
          localparam s_t X = '{bit: 9, shortint: 9, int: 2, byte: 3, default: 0}; \
          typedef struct { int a; int b; byte c; } two_t; localparam two_t Y = '{int: 7, default: 1}; \
          typedef struct { real r; string s; logic [3:0] v; } t_t; \
-         localparam t_t Z = '{real: 1.5, string: \"ab\", default: 9}; \
+         typedef string text_t; localparam t_t Z = '{real: 1.5, text_t: \"ab\", default: 9}; \
          typedef struct { logic [3:0] a; logic [7:0] b; bit k; } q_t; \
-         localparam q_t Q = '{logic [3:0]: 5, bit: 1, default: 'x}; \
+         typedef logic [3:0] nibble_t; localparam q_t Q = '{nibble_t: 5, bit: 1, default: 'x}; \
          typedef int i_t; typedef struct { i_t a; int b; byte c; } d_t; \
          localparam d_t D = '{int: 2, default: 3}; localparam d_t E = '{i_t: 2, byte: 4}; \
          typedef int a; localparam s_t N = '{a: 6, default: 7}; \
@@ -2593,6 +2596,52 @@ fn type_keyed_assignment_patterns_of_struct_constants() {
     assert_eq!(eval_sv(&scope, "$bits(S)").to_i128(), Some(48));
 }
 
+/// Matching follows §6.22.1. The last matching type key wins after explicit
+/// member names (§10.9.2), including in a constant-function local.
+#[test]
+fn struct_patterns_select_the_last_matching_type_key() {
+    let scope = scope_of_sv(
+        "typedef bit signed [31:0] word_t; \
+         typedef struct { word_t x; bit signed [0:31] y; int z; integer w; } words_t; \
+         localparam words_t RangeMatch = '{int: 7, default: 0}; \
+         localparam words_t P = '{int: 1, z: 3, word_t: 7, default: 0}; \
+         function automatic int f(); words_t L = '{word_t: 7, int: 2, default: 0}; return L.x; endfunction \
+         typedef struct { real a; realtime b; shortreal c; } reals_t; \
+         localparam reals_t R = '{real: 1.5, default: 0.0}; \
+         localparam reals_t T = '{real: 1.0, realtime: 2.5, default: 0.0}; \
+         typedef struct { int x; } A; typedef A alias_t; typedef struct { int x; } B; \
+         typedef struct { A a; B b; } pair_t; localparam A one = '{1}; localparam B two = '{2}; \
+         localparam pair_t S = '{A: one, alias_t: one, default: two}; \
+         typedef bit [3:0] nibble_t; typedef nibble_t [1:0] octet_t; \
+         typedef struct { bit [1:0][3:0] packed_pair; bit [7:0] flat; } packed_t; \
+         localparam packed_t V = '{octet_t: 9, default: 5}; \
+         typedef int row_t [1:0]; typedef word_t words_row_t [1:0]; typedef int rev_t [0:1]; \
+         typedef struct { words_row_t row; rev_t rev; } rows_t; \
+         localparam row_t descending = '{3, 4}; localparam rev_t ascending = '{5, 6}; \
+         localparam rows_t Rows = '{row_t: descending, default: ascending};",
+    );
+    for (expr, expected) in [
+        ("RangeMatch.x", 7),
+        ("RangeMatch.y", 0),
+        ("P.x", 7),
+        ("P.y", 0),
+        ("P.z", 3),
+        ("P.w", 0),
+        ("f()", 2),
+        ("S.a.x", 1),
+        ("S.b.x", 2),
+        ("V.packed_pair", 9),
+        ("V.flat", 5),
+        ("Rows.row[1]", 3),
+        ("Rows.rev[0]", 5),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+    for (expr, expected) in [("R.b", 1.5), ("T.a", 2.5), ("T.b", 2.5), ("T.c", 0.0)] {
+        assert_eq!(eval_sv(&scope, expr), Value::real(expected), "{expr}");
+    }
+}
+
 /// A constant function gives a local struct the same initializer semantics
 /// with a data type as a key: in the initializer of a declaration and in an
 /// assignment of the whole struct. An argument and a constant of the scope
@@ -2627,8 +2676,7 @@ fn a_constant_function_initializes_a_local_struct_with_a_type_keyed_pattern() {
     }
 }
 
-/// A data type is written as a key once: twice, or as itself and through a
-/// typedef, is an error at the second key. A type key leaves the members of
+/// A type key leaves the members of
 /// other types to their own entry or to the `default`, so a member left
 /// without a value is one error at the pattern, and a value that cannot
 /// take the key's type is an error at the value. An entry keyed by a type no
@@ -2674,9 +2722,14 @@ fn type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern() 
             "`missing` is not a name this scope knows",
         ),
         (
-            "int i; localparam s_t S = '{logic [7:0]: i, default: 0};",
-            "i",
-            "`i` is a variable",
+            "localparam s_t S = '{logic [7:0]: 1, default: 0};",
+            "logic [7:0]",
+            "a simple type",
+        ),
+        (
+            "localparam s_t S = '{int unsigned: 1, default: 0};",
+            "int unsigned",
+            "a simple type",
         ),
         (
             "localparam int v = 1; localparam s_t S = '{v: 2, default: 0};",
@@ -2718,73 +2771,8 @@ fn type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern() 
             errors[0].message
         );
     }
-    // A type written twice is an error at the second of the two keys,
-    // whichever way it is written.
-    for (declarations, before, key, ty) in [
-        (
-            "localparam s_t S = '{int: 1, byte: 2, int: 3, default: 0};",
-            "byte: 2, ",
-            "int",
-            "int",
-        ),
-        (
-            "typedef int T; localparam s_t S = '{T: 1, byte: 2, int: 3, default: 0};",
-            "byte: 2, ",
-            "int",
-            "int",
-        ),
-        (
-            "typedef int T; localparam s_t S = '{int: 1, byte: 2, T: 3, default: 0};",
-            "byte: 2, ",
-            "T",
-            "int",
-        ),
-        (
-            "localparam s_t S = '{logic [7:0]: 1, byte: 2, logic [7:0]: 3, default: 0};",
-            "byte: 2, ",
-            "logic [7:0]",
-            "logic [7:0]",
-        ),
-    ] {
-        let source = format!(
-            "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{declarations}\nendmodule\n"
-        );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
-        let errors = diagnostics.errors();
-        assert_eq!(
-            errors.len(),
-            1,
-            "{declarations}: {:?}",
-            diagnostics.messages()
-        );
-        assert!(
-            errors[0].message.contains(&format!(
-                "the assignment pattern has a key of type `{ty}` already"
-            )),
-            "{declarations}: {}",
-            errors[0].message
-        );
-        assert!(diagnostics.unsupported_constructs().is_empty());
-        let start = errors[0].range.start.as_usize();
-        let end = errors[0].range.end.as_usize();
-        assert_eq!(&source[start..end], key, "{declarations}");
-        assert!(
-            source[..start].ends_with(before),
-            "{declarations}: the error is not at the second key"
-        );
-        assert!(scope.get("S").is_none());
-    }
     // In the body of a constant function the same rules hold.
     for (function, message) in [
-        (
-            "function automatic int f(); s_t L = '{int: 1, byte: 2, int: 3, default: 0}; return L.a; endfunction",
-            "the assignment pattern has a key of type `int` already",
-        ),
         (
             "function automatic int f(); s_t L = '{int: 1, byte: 2}; return L.a; endfunction",
             "gives no value to member `c` of",
@@ -2828,7 +2816,7 @@ fn a_type_key_no_member_takes_is_not_read() {
     let scope = scope_of_sv(
         "typedef struct { int a; byte b; logic [7:0] c; } s_t; \
          function automatic int countdown(input int n); if (n == 0) return 0; return countdown(n - 1); endfunction \
-         localparam s_t A = '{bit: countdown(70), int: 1, default: 2}; \
+         localparam s_t A = '{int: countdown(70), bit: countdown(70), int: 1, default: 2}; \
          localparam s_t B = '{int: countdown(70), a: 1, default: 2}; \
          int i; localparam s_t C = '{bit: i, int: 1, default: 2};",
     );
@@ -3045,6 +3033,21 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
             "an assignment pattern for a value of type `int`",
         ),
         (
+            "typedef struct { int x; } A; typedef struct { A a; byte b; } B; localparam B S = '{int: 7, default: 0};",
+            "'{int: 7, default: 0}",
+            "recursive type and default matching",
+        ),
+        (
+            "typedef struct { int x; } A; typedef struct { A a; } B; localparam B S = '{int: 7};",
+            "'{int: 7}",
+            "recursive type and default matching",
+        ),
+        (
+            "typedef struct { int a[2]; } B; localparam B S = '{default: 7};",
+            "'{default: 7}",
+            "recursive type and default matching",
+        ),
+        (
             "typedef struct packed { logic [3:0] a, b; } p_t; localparam p_t P = '{1, 2};",
             "'{1, 2}",
             "an assignment pattern for a value of type `struct packed { logic [3:0] a, logic [3:0] b }`",
@@ -3131,7 +3134,7 @@ fn assignment_patterns_type_the_initializers_of_variables() {
          int V[2] = '{1, k}; s_t S = '{k, 2}; wire WB[2] = '{1, 1}; \
          real R[2] = '{k, 2.5}; byte W[3] = '{1: k, default: k}; wire [3:0] U[2] = '{0: k, default: 1}; \
          s_t SK = '{b: k, default: k}; s_t SD = '{default: k}; \
-         s_t ST = '{int: k, byte: k}; s_t SN = '{a: k, byte: k, int: k}; s_t SX = '{bit: k, default: k};",
+         s_t ST = '{int: 1, byte: k, int: k}; s_t SN = '{a: k, byte: k, int: k}; s_t SX = '{bit: k, default: k};",
     );
     assert_eq!(
         scope.get("V").unwrap().ty().unwrap().to_string(),
@@ -3199,10 +3202,6 @@ fn assignment_patterns_type_the_initializers_of_variables() {
         (
             "typedef struct { int a; byte b; } s_t; s_t SR = '{a: 1, a: 2, default: 0};",
             "two entries of the assignment pattern give a value to member `a`",
-        ),
-        (
-            "typedef struct { int a; byte b; } s_t; s_t ST = '{int: k, byte: k, int: k};",
-            "the assignment pattern has a key of type `int` already",
         ),
         (
             "typedef struct { string s; int a; } t_t; t_t SS = '{default: 1.5};",

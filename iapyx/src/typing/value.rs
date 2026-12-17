@@ -253,7 +253,7 @@ impl Value {
                         Value::Struct(members) if self.fits(target) => Value::Struct(
                             members
                                 .iter()
-                                .zip(&record.members)
+                                .zip(record.members.iter())
                                 .map(|(value, member)| value.convert_to(&member.ty))
                                 .collect(),
                         ),
@@ -358,7 +358,7 @@ impl Value {
                         && members.len() == record.members.len()
                         && members
                             .iter()
-                            .zip(&record.members)
+                            .zip(record.members.iter())
                             .all(|(value, member)| value.fits(&member.ty))
                 }
                 _ => false,
@@ -738,7 +738,7 @@ mod tests {
             packed: false,
             union: false,
             sign: Sign::Unsigned,
-            members: vec![],
+            members: vec![].into(),
         })));
         assert!(!Value::Struct(vec![]).fits(&pair));
         assert_eq!(
@@ -760,7 +760,8 @@ mod tests {
                     ty: DataType::real(),
                     offset: 0,
                 },
-            ],
+            ]
+            .into(),
         });
         let members = Value::Struct(vec![
             Value::int(300, 32, Sign::Signed),

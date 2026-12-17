@@ -335,8 +335,8 @@ impl Evaluator<'_> {
     /// fixed-size unpacked array the value of each `index: value` entry at
     /// the element the index names and the value of a `default` entry
     /// everywhere else, or an unpacked struct the value of each `member:
-    /// value` entry at the member it names, of each `type: value` entry at
-    /// every member of the type no name key names, and of a `default`
+    /// value` entry at the member it names, of the last matching type key
+    /// at each member without a name key, and of a `default`
     /// entry at every other member; each value is converted to the type the
     /// declaration gives it. A pattern for a value of another type, and the
     /// other forms of pattern, are reported as unsupported where they are
@@ -574,20 +574,10 @@ impl Evaluator<'_> {
         Evaluated::new(target.clone(), values)
     }
 
-    /// A keyed assignment pattern for an unpacked struct (IEEE 1800-2017
-    /// §10.9): a `member: value` entry gives its value to the member its
-    /// key names, a `type: value` entry to every member of the type that no
-    /// name key names, and a `default: value` entry to every member no
-    /// other entry gives a value. Each value is read in the type of the
-    /// member it is written for, as a positional pattern reads it; the
-    /// members one entry gives a value to read it from one reading of it,
-    /// and an entry no member takes a value from is not read. A name key
-    /// shall be the name of a member, or else the name of a type the scope
-    /// knows, which keys the members of that type; a member shall be named
-    /// once, a type written once as a key and a `default` written once. An
-    /// entry that breaks a rule is an error at the entry, at its key or at
-    /// its value, and members that no entry and no `default` give a value
-    /// are an error at the pattern.
+    /// A keyed assignment pattern for an unpacked struct (§10.9.2). Use
+    /// the explicit member name first, then the last matching type key,
+    /// then the default. Each winning expression is read in the destination
+    /// type and shared among the members it initializes.
     fn member_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -613,9 +603,7 @@ impl Evaluator<'_> {
         let mut members: Vec<Option<Value>> = if want { vec![None; count] } else { Vec::new() };
         let mut named = vec![false; count];
         let mut default = None;
-        // The entries keyed by a data type, in the order they are written.
-        // Each gives its value to the members of its type that no name key
-        // names, so each is read once every name key has been read.
+        // Collect type keys in source order while resolving member names.
         let mut typed: Vec<(DataType, &ast::PatternItem)> = Vec::new();
         for item in items {
             match key_of(item) {
@@ -633,9 +621,7 @@ impl Evaluator<'_> {
                     if ty == DataType::Error {
                         return Self::poison();
                     }
-                    if let Err(reported) = self.type_entry(item, ty, range, &mut typed) {
-                        return reported;
-                    }
+                    typed.push((ty, item));
                 }
                 Key::Expression(key) => {
                     if let Some(index) = member_index(record, &key) {
@@ -676,23 +662,17 @@ impl Evaluator<'_> {
                             );
                         }
                     };
-                    if let Err(reported) =
-                        self.type_entry(item, ty.clone(), key.text_range(), &mut typed)
-                    {
-                        return reported;
-                    }
+                    typed.push((ty, item));
                 }
                 Key::Positional => unreachable!("the form of the pattern was read"),
             }
         }
-        // The members of a type that no name key names take the value of
-        // the entry keyed by it, from one reading of it in that type; an
-        // entry no member takes a value from is not read. The bytes of
-        // every string are counted before any is copied.
-        let mut given = named.clone();
-        for (ty, item) in &typed {
+        // Walk backwards so only the last matching type key supplies a
+        // value. Evaluate each winning entry once and budget all copies.
+        let mut given = named;
+        for (ty, item) in typed.iter().rev() {
             let of_type: Vec<usize> = (0..count)
-                .filter(|&index| !named[index] && record.members[index].ty == *ty)
+                .filter(|&index| !given[index] && record.members[index].ty.matches_type(ty))
                 .collect();
             if of_type.is_empty() {
                 continue;
@@ -719,6 +699,27 @@ impl Evaluator<'_> {
             .enumerate()
             .filter_map(|(index, given)| (!*given).then_some(index))
             .collect();
+        // A default whose own type matches an aggregate initializes the
+        // whole member. Otherwise §10.9.2 descends into its subparts.
+        let mut aggregates = missing
+            .iter()
+            .map(|&i| &record.members[i].ty)
+            .filter(|ty| ty.has_pattern_subparts())
+            .peekable();
+        if aggregates.peek().is_some() && (default.is_some() || !typed.is_empty()) {
+            let default_type = default
+                .and_then(|item| item.value())
+                .map(|expr| self.pattern_expr(&expr, SELF, false).ty);
+            if default_type == Some(DataType::Error) {
+                return Self::poison();
+            }
+            if aggregates.any(|ty| !default_type.as_ref().is_some_and(|dt| ty.matches_type(dt))) {
+                return self.unsupported(
+                    node.text_range(),
+                    "recursive type and default matching in an assignment pattern",
+                );
+            }
+        }
         if let Some(item) = default {
             // Members of one type read the default once, and each of them
             // takes its value; the bytes of every string are counted before
@@ -726,7 +727,7 @@ impl Evaluator<'_> {
             let mut groups: Vec<(&DataType, Vec<usize>)> = Vec::new();
             for index in missing {
                 let ty = &record.members[index].ty;
-                match groups.iter_mut().find(|(seen, _)| *seen == ty) {
+                match groups.iter_mut().find(|(seen, _)| seen.matches_type(ty)) {
                     Some((_, indices)) => indices.push(index),
                     None => groups.push((ty, vec![index])),
                 }
@@ -762,27 +763,6 @@ impl Evaluator<'_> {
             )
         });
         Evaluated::new(target.clone(), values)
-    }
-
-    /// Collects the entry `item` of an assignment pattern, keyed by the
-    /// data type `ty` (IEEE 1800-2017 §10.9). A type is written as a key
-    /// once, whatever way it is written, as itself or through a typedef; a
-    /// second entry keyed by it is an error at `range`, its key.
-    fn type_entry<'a>(
-        &mut self,
-        item: &'a ast::PatternItem,
-        ty: DataType,
-        range: TextRange,
-        typed: &mut Vec<(DataType, &'a ast::PatternItem)>,
-    ) -> Result<(), Evaluated> {
-        if typed.iter().any(|(seen, _)| *seen == ty) {
-            return Err(self.error(
-                range,
-                format!("the assignment pattern has a key of type `{ty}` already"),
-            ));
-        }
-        typed.push((ty, item));
-        Ok(())
     }
 
     fn positional_pattern<'a>(
@@ -854,18 +834,13 @@ impl Evaluator<'_> {
             ast::Expr::Node(kind) => (kind.syntax().text_range(), kind.syntax().text()),
             ast::Expr::Str(token) | ast::Expr::Token(token) => (token.text_range(), token.text()),
         };
-        let ctx = Context::of_target(ty);
-        let evaluated = match &value {
-            ast::Expr::Node(kind) => self.value_of_node(kind.syntax(), ctx, want),
-            ast::Expr::Str(token) => self.string_literal(token, ctx),
-            ast::Expr::Token(token) => self.token(token, ctx),
-        };
+        let evaluated = self.pattern_expr(&value, Context::of_target(ty), want);
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
         // Check enum identity and real-to-string compatibility before
         // conversion erases the source type (§6.19.3, §6.16, §10.8).
-        if (matches!(ty, DataType::Enum(_)) && evaluated.ty != *ty)
+        if (matches!(ty, DataType::Enum(_)) && !ty.matches_type(&evaluated.ty))
             || evaluated.incompatible_aggregate(ty, want)
             || (*ty == DataType::String && evaluated.ty.is_real())
         {
@@ -890,6 +865,14 @@ impl Evaluator<'_> {
             return self.mismatch(range, text, &evaluated.ty, ty);
         }
         Evaluated::new(ty.clone(), Some(converted))
+    }
+
+    fn pattern_expr(&mut self, value: &ast::Expr, ctx: Context, want: bool) -> Evaluated {
+        match value {
+            ast::Expr::Node(kind) => self.value_of_node(kind.syntax(), ctx, want),
+            ast::Expr::Str(token) => self.string_literal(token, ctx),
+            ast::Expr::Token(token) => self.token(token, ctx),
+        }
     }
 
     /// The error of a value that cannot take the type of the element of a

@@ -9,6 +9,7 @@
 //! has the member's type.
 
 use std::fmt;
+use std::sync::Arc;
 
 use iapyx_value::{Sign, Vec4};
 
@@ -209,6 +210,16 @@ impl VectorType {
         }
     }
 
+    /// Include the implicit innermost range of an integer atom when
+    /// comparing packed dimensions (§6.22.1).
+    fn matching_ranges(&self) -> impl Iterator<Item = Range> + '_ {
+        let width = self.element.width();
+        self.dims
+            .iter()
+            .copied()
+            .chain((width > 1).then(|| Range::new(i128::from(width) - 1, 0)))
+    }
+
     /// The number of bits: the element's width times every dimension.
     pub fn width(&self) -> u32 {
         self.dims
@@ -280,7 +291,8 @@ pub struct StructType {
     pub packed: bool,
     pub union: bool,
     pub sign: Sign,
-    pub members: Vec<Member>,
+    /// A declaration owns one member list. Its typedef aliases share it.
+    pub members: Arc<[Member]>,
 }
 
 impl StructType {
@@ -317,7 +329,8 @@ pub struct EnumName {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnumType {
     pub base: Box<DataType>,
-    pub names: Vec<EnumName>,
+    /// A declaration owns one name list. Its typedef aliases share it.
+    pub names: Arc<[EnumName]>,
 }
 
 impl EnumType {
@@ -347,6 +360,14 @@ pub enum ArrayDimension {
 }
 
 impl ArrayDimension {
+    fn matches_dimension(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Associative(a), Self::Associative(b)) => a.matches_type(b),
+            (Self::Queue { .. }, Self::Queue { .. }) => true,
+            _ => self == other,
+        }
+    }
+
     fn equivalent(&self, from: &Self) -> bool {
         match (self, from) {
             (Self::Fixed(a), Self::Fixed(b)) => {
@@ -394,6 +415,18 @@ pub struct ArrayType {
 }
 
 impl ArrayType {
+    /// Typedefs can split the unpacked dimensions across several array
+    /// types. Compare the declared bounds in order through those aliases.
+    fn shape(&self) -> (impl Iterator<Item = &ArrayDimension>, &DataType) {
+        let layers = std::iter::successors(Some(self), |array| array.element.array());
+        let base = &*layers
+            .clone()
+            .last()
+            .expect("starts with this array")
+            .element;
+        (layers.flat_map(|array| &array.dims), base)
+    }
+
     /// The number of elements of a fixed-size array; `None` when any
     /// dimension is not fixed.
     pub fn element_count(&self) -> Option<u128> {
@@ -518,6 +551,44 @@ impl DataType {
         )
     }
 
+    /// Matching types for assignment-pattern keys (IEEE 1800-2017 §6.22.1).
+    pub(crate) fn matches_type(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Vector(a), Self::Vector(b)) => {
+                a.sign == b.sign
+                    && a.element.is_two_state() == b.element.is_two_state()
+                    && a.matching_ranges().eq(b.matching_ranges())
+            }
+            (
+                Self::Real(RealType::Real | RealType::Realtime),
+                Self::Real(RealType::Real | RealType::Realtime),
+            ) => true,
+            (Self::Struct(a), Self::Struct(b)) => {
+                a.sign == b.sign && Arc::ptr_eq(&a.members, &b.members)
+            }
+            (Self::Enum(a), Self::Enum(b)) => Arc::ptr_eq(&a.names, &b.names),
+            (Self::Array(a), Self::Array(b)) => {
+                let (mut left, left_base) = a.shape();
+                let (mut right, right_base) = b.shape();
+                left.all(|x| right.next().is_some_and(|y| x.matches_dimension(y)))
+                    && right.next().is_none()
+                    && left_base.matches_type(right_base)
+            }
+            _ => self == other,
+        }
+    }
+
+    /// An unmatched member of this type can require recursive application
+    /// of type and default keys (§10.9.2). A simple bit vector is a leaf.
+    pub(crate) fn has_pattern_subparts(&self) -> bool {
+        match self {
+            Self::Struct(record) => !record.union,
+            Self::Array(_) => true,
+            Self::Vector(vector) => vector.matching_ranges().nth(1).is_some(),
+            _ => false,
+        }
+    }
+
     /// Equivalent element types for an unpacked aggregate assignment
     /// (§6.22.2). Fixed array dimensions correspond by length.
     pub(crate) fn equivalent_element(&self, from: &Self) -> bool {
@@ -528,7 +599,7 @@ impl DataType {
                 (Some(x), Some(y))
                     if x.equivalent(y) && a.element_type().equivalent_element(&b.element_type())
             ),
-            (Self::Enum(_), _) | (_, Self::Enum(_)) => self == from,
+            (Self::Enum(_), _) | (_, Self::Enum(_)) => self.matches_type(from),
             (a, b) if a.is_integral() && b.is_integral() => {
                 a.bit_width() == b.bit_width()
                     && a.sign() == b.sign()
@@ -538,6 +609,7 @@ impl DataType {
                 Self::Real(RealType::Real | RealType::Realtime),
                 Self::Real(RealType::Real | RealType::Realtime),
             ) => true,
+            (Self::Struct(_), Self::Struct(_)) => self.matches_type(from),
             _ => self == from,
         }
     }
@@ -778,7 +850,8 @@ mod tests {
             names: vec![EnumName {
                 name: "A".into(),
                 value: Vec4::zero(3),
-            }],
+            }]
+            .into(),
         });
         assert_eq!(enumeration.bit_width(), Some(3));
         assert_eq!(enumeration.sign(), Some(Sign::Unsigned));

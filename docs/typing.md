@@ -101,24 +101,25 @@ element is diagnosed at the whole pattern. The other forms of pattern, and
 a pattern for a value of another type, are reported as unsupported at the
 element that has the form.
 
-A keyed pattern for an unpacked struct gives each `member: value` entry to
-the member its key names, whatever the order of the entries, each `type:
-value` entry to every member of that type that no name key names, and a
-`default` entry to every member no other entry gives a value. A name key is
-the name of a member, read as such and never looked up in the scope, unless
-it names no member and the scope binds a type of that name: it then keys
-the members of that type. A type is read from a type keyword, with a
-signing or a packed range, or from the name of a typedef, and it matches a
-member whose declared type is the same, through a typedef or not. A key
-that names no member and no type is an error at the key; a member named
-twice and a type written twice are an error at the second key. Each value
-is read in the type of the members it is written for, once for all of them,
-and not at all when no member takes a value from it: a `default` is read
-again for each type its members declare, and not at all when every member
-has an entry of its own. Of what a pattern writes that is not read or is
-wrong, the form of the keys is checked first, then the form of each value,
-and only then the count of a positional pattern or the entries of a keyed
-one.
+In a keyed pattern for an unpacked struct, an explicit member name wins.
+Each remaining member takes the value of the last matching type key, or
+the `default` when there is no match (IEEE 1800-2017 §10.9.2). A bare name
+that could name both a member and a typedef selects the member. An unknown
+name and a second explicit entry for the same member are diagnosed at the key.
+
+Type matching follows §6.22.1. For example, `int` matches
+`bit signed [31:0]`, while `bit signed [0:31]` has different bounds.
+`real` and `realtime` match. A typedef preserves the identity of a struct
+or enum, and each separate declaration defines a distinct type. Use a
+typedef to key a signed or dimensioned type, such as
+`typedef logic [3:0] nibble_t;` followed by `'{nibble_t: 5, default: 0}`.
+The evaluator also accepts the bare `string` key used in the §10.9.2 example.
+
+Each selected value is evaluated in its destination type. Members of a
+matching type share the result, and an unused entry is skipped. A default
+of a matching aggregate type initializes the whole member. A pattern that
+requires applying its type or default keys recursively inside a member is
+reported as unsupported at the pattern.
 
 An index of an array constant picks the element at the position the index
 has in the declared range. A member of a struct constant is the value
@@ -165,7 +166,8 @@ it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or the type of a struct's member (a data type as the key of an entry
 for an array, a pattern that mixes values with keys and
-values without, a replication, a nested pattern), patterns and
+values without, a replication, a nested pattern), recursive matching inside
+a struct member, patterns and
 constants of dynamic, associative and queue types, an assignment to an
 element of an array in a constant function, the methods of strings and
 enums, `foreach` in a constant function, `type ( ... )` as a data type,

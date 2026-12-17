@@ -175,20 +175,26 @@ impl Evaluator<'_> {
         self.type_of_parts(parts, node.text_range())
     }
 
-    /// The data type a key of an entry of an assignment pattern writes (IEEE
-    /// 1800-2017 §10.9): the elements of the entry up to its `:`, read as a
-    /// `data_type`. A key that is no data type is an error at `range`.
+    /// A keyword type key is a simple_type (§10.9, §A.2.2.1). Also accept
+    /// the bare string keyword used in the structure example in §10.9.2.
     pub(crate) fn type_key(&mut self, node: &SyntaxNode, range: TextRange) -> DataType {
-        let (parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::COLON);
-        if !started || parts.is_empty() {
-            return self
-                .error(
-                    range,
-                    "the key of an entry of an assignment pattern is not a data type",
-                )
-                .ty;
+        let mut tokens = node.descendant_tokens().filter(|token| !token.is_trivia());
+        if let Some(token) = tokens.next() {
+            let kind = token.kind();
+            if (kind.is_integer_vector_type()
+                || kind.is_integer_atom_type()
+                || kind.is_non_integer_type()
+                || kind == SyntaxKind::KW_string)
+                && tokens
+                    .next()
+                    .is_some_and(|next| next.kind() == SyntaxKind::COLON)
+            {
+                let mut parts = TypeParts::default();
+                self.type_token(&token, &mut parts);
+                return self.type_of_parts(parts, range);
+            }
         }
-        self.type_of_parts(parts, range)
+        self.error(range, "an assignment pattern type key must be a simple type (use a typedef for this data type)").ty
     }
 
     fn type_node(&mut self, child: &SyntaxNode, parts: &mut TypeParts) -> TypeStep {
@@ -389,6 +395,11 @@ impl Evaluator<'_> {
                 }
                 (_, other) => other,
             };
+        }
+        if let DataType::Vector(mut vector) = ty {
+            vector.sign = signing.unwrap_or(vector.sign);
+            vector.dims.splice(..0, dims.iter().copied());
+            return DataType::Vector(vector);
         }
         DataType::vector(
             total,
@@ -620,7 +631,7 @@ impl Evaluator<'_> {
             packed,
             union,
             sign,
-            members,
+            members: members.into(),
         })
     }
 
@@ -750,7 +761,7 @@ impl Evaluator<'_> {
         }
         DataType::Enum(EnumType {
             base: Box::new(base),
-            names,
+            names: names.into(),
         })
     }
 
@@ -984,7 +995,7 @@ impl MapScope {
             ast::Item::Typedef(decl) if !decl.is_forward() => {
                 if let Some((name, ty)) = Evaluator::new(self, diags).typedef(decl) {
                     if let DataType::Enum(enumeration) = &ty {
-                        for member in &enumeration.names {
+                        for member in enumeration.names.iter() {
                             let value = Value::Int(member.value.clone(), enumeration.sign());
                             self.insert(&member.name, Binding::constant(ty.clone(), value));
                         }
