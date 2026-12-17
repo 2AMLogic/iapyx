@@ -2369,6 +2369,26 @@ fn an_ordered_connection_with_no_port_at_its_position_is_reported() {
         &design,
         &["t.sv:2:29: error: `leaf` declares no ports; ordered connection 1 (`x`) has no port"],
     );
+    // A token literal is reported at the literal, even after an attribute
+    // on another line.
+    let design = resolve(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  leaf u((* keep *)\n",
+        "         \"abc\");\n",
+        "  leaf v(null);\n",
+        "  leaf w((* keep *)\n",
+        "         null);\n",
+        "endmodule",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:4:10: error: `leaf` declares no ports; ordered connection 1 (`\"abc\"`) has no port",
+            "t.sv:5:10: error: `leaf` declares no ports; ordered connection 1 (`null`) has no port",
+            "t.sv:7:10: error: `leaf` declares no ports; ordered connection 1 (`null`) has no port",
+        ]
+    );
     // Fewer ordered connections than ports leave the rest unconnected,
     // which is no error here.
     let design = resolve(concat!(

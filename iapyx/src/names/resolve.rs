@@ -1595,11 +1595,7 @@ impl Builder {
     ) {
         let port = ast::PortConnection::from_syntax(connection.clone());
         let (written, at) = match port.expr() {
-            Some(expr) => (
-                format!("`{}`", expr.text()),
-                expr.node()
-                    .map_or(connection.text_range(), SyntaxNode::text_range),
-            ),
+            Some(expr) => (format!("`{}`", expr.text()), expr.text_range()),
             None => ("blank".to_owned(), connection.text_range()),
         };
         let declared = match ports {
@@ -2673,13 +2669,9 @@ impl Builder {
         if let Some(path) = connection_path(expr) {
             return self.actual(port, site, scope, file, &path);
         }
-        let range = match expr {
-            ast::Expr::Node(kind) => kind.syntax().text_range(),
-            ast::Expr::Str(token) | ast::Expr::Token(token) => token.text_range(),
-        };
         self.other(
             expr.text(),
-            range,
+            expr.text_range(),
             "not an interface instance, a modport or an interface port".to_owned(),
         )
     }
