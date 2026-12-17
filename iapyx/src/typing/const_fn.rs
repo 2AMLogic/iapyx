@@ -383,7 +383,6 @@ impl Evaluator<'_> {
                 value: Value::initial(return_type),
             }),
         );
-        let mut initializers = Vec::new();
         for item in function.items() {
             let decl = match ast::Item::from_node(item) {
                 ast::Item::Var(decl) => decl,
@@ -400,30 +399,31 @@ impl Evaluator<'_> {
                 return None;
             }
             for declared in decl.names() {
-                let Some(declared_name) = declared.name().map(str::to_owned) else {
+                let Some(declared_name) = declared.name() else {
                     continue;
                 };
                 let item_type =
                     frame.read_declarations(self, |inner| inner.with_dimensions(&ty, &declared));
                 // A port declared again in the body, as `input n;
                 // integer n;`, keeps the value of its argument.
-                let start = match frame.binding(&declared_name).and_then(Binding::value) {
+                let start = match frame.binding(declared_name).and_then(Binding::value) {
                     Some(value) => Some(value.convert_to(&item_type)),
                     None => Value::initial(&item_type),
                 };
                 frame.bind(
-                    declared_name.clone(),
+                    declared_name.to_owned(),
                     Local::Variable(Binding::Value {
                         ty: item_type.clone(),
                         value: start,
                     }),
                 );
                 if let Some(init) = declared.value() {
-                    initializers.push((declared_name, item_type, init));
+                    // A later declaration can shadow a name used in this initializer.
+                    let value = frame.value_of(self, &init, Some(&item_type)).ok()?;
+                    frame.store(declared_name, &[], value).ok()?;
                 }
             }
         }
-        frame.initialize(self, initializers).ok()?;
         Some(frame)
     }
 }
@@ -465,20 +465,6 @@ impl Frame {
             self.bind(name, Local::Parameter(binding));
         }
         Ok(())
-    }
-
-    /// Reads the initial values of the frame, each in the frame's own scope.
-    fn initialize(
-        &mut self,
-        evaluator: &mut Evaluator<'_>,
-        initializers: Vec<(String, DataType, SyntaxNode)>,
-    ) -> Ran {
-        for (name, ty, expression) in initializers {
-            let value = self.read(evaluator, |inner| inner.evaluate(&expression, Some(&ty)));
-            let value = value.ok_or(())?;
-            self.store(&name, &[], value)?;
-        }
-        Ok(Flow::Next)
     }
 
     /// Reads something with an evaluator over this frame.

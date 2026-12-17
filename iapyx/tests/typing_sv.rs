@@ -1691,6 +1691,35 @@ fn a_constant_function_initializes_a_local_array_with_a_keyed_pattern() {
 }
 
 #[test]
+fn array_bounds_and_initializer_keys_bind_before_a_later_local_parameter() {
+    let scope = scope_of_sv(
+        "localparam int P = 0;
+         function automatic int f();
+           int A[P:P] = '{P: 7};
+           localparam int P = 1;
+           return A[$left(A)];
+         endfunction
+         localparam int X = f();",
+    );
+    assert_eq!(eval_sv(&scope, "X").to_i128(), Some(7));
+}
+
+#[test]
+fn a_later_local_parameter_cannot_redirect_an_earlier_initializer_key() {
+    let scope = scope_of_sv(
+        "localparam int P = 0;
+         function automatic int f();
+           localparam int K = P;
+           int A[2] = '{P: 7, default: 0};
+           localparam int P = 1;
+           return A[K];
+         endfunction
+         localparam int X = f();",
+    );
+    assert_eq!(eval_sv(&scope, "X").to_i128(), Some(7));
+}
+
+#[test]
 fn keyed_assignment_pattern_evaluates_a_default_only_if_needed() {
     let scope = scope_of_sv(
         "function automatic int countdown(input int n); \

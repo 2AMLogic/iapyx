@@ -93,10 +93,11 @@ the declared range, and the value of a `default` entry to every element no
 entry names. The declared element type applies to every entry, including
 an unused `default`. The evaluator reads the default's value only when it
 needs to fill an element. Each value takes the conversion of an assignment
-(§10.8). A key is read as a constant whatever is asked of the values: an
-index that is not a known constant, or is outside the range, is an error at
-the key; a pattern with another count, a repeated entry or an element left
-without a value is an error at the pattern. The other forms of pattern, and
+(§10.8). A key must be a known constant within the declared range. An
+invalid index is diagnosed at its key, a repeated index at the second key,
+and a repeated `default` at the second `default` entry. A positional
+pattern with the wrong number of values or a keyed pattern with a missing
+element is diagnosed at the whole pattern. The other forms of pattern, and
 a pattern for a value of another type, are reported as unsupported at the
 element that has the form.
 
