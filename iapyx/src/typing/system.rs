@@ -76,6 +76,22 @@ const FUNCTIONS: [&str; 43] = [
     "isunknown",
 ];
 
+/// Array inquiries read their first operand's type and an optional
+/// dimension number's value.
+pub(super) fn is_array_query(name: &str) -> bool {
+    matches!(
+        name,
+        "size"
+            | "left"
+            | "right"
+            | "high"
+            | "low"
+            | "increment"
+            | "dimensions"
+            | "unpacked_dimensions"
+    )
+}
+
 /// The bits a value of `ty` holds: an integral type's width, an array's
 /// elements all together, an unpacked struct's members all together (IEEE
 /// 1800-2017 §20.6.2, `$bits`). `None` when the size is not fixed or the
@@ -215,14 +231,7 @@ impl Evaluator<'_> {
             "signed" | "unsigned" => self.sign_function(name, args, range, want),
             "bits" => self.bits_function(args, range),
             "clog2" => self.clog2(args, range, want),
-            "size"
-            | "left"
-            | "right"
-            | "high"
-            | "low"
-            | "increment"
-            | "dimensions"
-            | "unpacked_dimensions" => self.array_query(name, args, range),
+            name if is_array_query(name) => self.array_query(name, args, range),
             "itor" | "rtoi" | "bitstoreal" | "realtobits" | "shortrealtobits"
             | "bitstoshortreal" => self.conversion_function(name, args, range, want),
             "countones" | "onehot" | "onehot0" | "isunknown" => {

@@ -182,6 +182,10 @@ impl Selection {
     }
 }
 
+pub(super) fn variable_read(name: &str) -> String {
+    format!("`{name}` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums")
+}
+
 impl Evaluator<'_> {
     /// Types `node`, and evaluates it when `want` is set, in the `ctx` its
     /// context gives it. The depth is bounded: a deeper expression is
@@ -630,14 +634,7 @@ impl Evaluator<'_> {
             }
             Binding::Value { ty, value } => {
                 if value.is_none() && want {
-                    return self.error(
-                        node.text_range(),
-                        format!(
-                            "`{}` is a variable: a constant expression may only read parameters, \
-                             localparams, specparams, genvars and the members of enums",
-                            names[..len].join(".")
-                        ),
-                    );
+                    return self.error(node.text_range(), variable_read(&names[..len].join(".")));
                 }
                 (ty, value)
             }

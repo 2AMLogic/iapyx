@@ -311,6 +311,14 @@ member. With an integral `default`, `'{default: 1}`, it builds, and so does
 `'{s: "x", default: 1.5}`, whose `default` gives only the real and the
 vector a value.
 
+### A block parameter with the name of its enclosing function
+
+A recursive call can use the function's name. If a named block inside
+the function declares a local parameter of that name, iapyx finds the
+parameter by the scope lookup rule in IEEE 1800-2017 §23.8 and reports
+an error at the call. Icarus Verilog 13.0 rejects the call too.
+Verilator 5.054 accepts the same program with `--lint-only`.
+
 ### What Icarus Verilog 13.0 does not read
 
 Checked against Verilator alone, because Icarus Verilog refuses them or

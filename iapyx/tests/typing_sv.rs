@@ -17,7 +17,8 @@ use common::{
 };
 use iapyx::typing::{
     ArrayDimension, ArrayType, Binding, DataType, Diagnostics, ElementType, EnumName, EnumType,
-    MapScope, Member, PackedArrayType, Range, Sign, StructType, Value, VectorType,
+    Evaluator, MapScope, Member, Options, PackedArrayType, Range, Sign, StructType, Value,
+    VectorType,
 };
 use iapyx_syntax::Language;
 use iapyx_value::Vec4;
@@ -2408,7 +2409,7 @@ fn keyed_assignment_patterns_of_struct_constants() {
 #[test]
 fn a_constant_function_initializes_a_local_struct_with_a_keyed_pattern() {
     let scope = scope_of_sv(
-        "localparam N = 1; \
+        "localparam N = 1; int b; \
          typedef struct { int a; byte b; logic [7:0] c; } s_t; \
          function automatic int init(input int i); s_t L = '{b: i + 9, c: i, default: 4}; \
          return L.a * 100 + L.b * 10 + L.c; endfunction \
@@ -3638,13 +3639,14 @@ fn string_parameters() {
 #[test]
 fn constant_functions_of_ieee_1800() {
     let scope = scope_of_sv(
-        "function automatic int f(input int a, b = 5, output logic [7:0] o = 8'h00); \
+        "function automatic int f(input int a, b = 5, input logic [7:0] o = 8'h00); \
          int i = 0; \
          for (int j = 0; j < 3; j++) i += j; \
          i++; \
          o = 8'hFF; \
          return a + b + i; \
          endfunction \
+         function int with_output(output int value = 0); return value; endfunction \
          function real average(input real a, b); return (a + b) / 2; endfunction \
          function void nothing(); endfunction \
          function integer sum(input integer n); integer k, s = 0; \
@@ -3658,7 +3660,9 @@ fn constant_functions_of_ieee_1800() {
     assert_eq!(eval_sv(&scope, "average(1.0, 2.0)"), real_value(1.5));
     assert_eq!(eval_sv(&scope, "sum(4)").to_i128(), Some(10));
     assert_eq!(typed_sv(&scope, "nothing()"), DataType::Void);
+    assert_eq!(typed_sv(&scope, "with_output()"), DataType::int());
     for (call, expected) in [
+        ("with_output()", "requires input ports"),
         ("f()", "takes 1 to 3 arguments, not 0"),
         ("f(1, 2, 3, 4)", "at most 3 arguments"),
     ] {
@@ -3971,6 +3975,55 @@ fn a_constant_function_reads_declaration_types_in_its_own_scope() {
     );
     assert_eq!(eval_sv(&scope, "get_w(8'h80)").to_i128(), Some(128));
     assert_eq!(eval_sv(&scope, "call_w(3)").to_i128(), Some(128));
+}
+
+#[test]
+fn local_bindings_hide_a_constant_function_in_declarations_and_statements() {
+    let scope = scope_of_sv(
+        "function automatic int f(input int n); if (n == 0) return 7; \
+           begin : nested localparam int f = 1; return f(n - 1); end endfunction \
+         function automatic int in_decl(input int f); localparam int P = f(0); return P; endfunction \
+         function automatic int in_body(); localparam int f = 1; return f(0); endfunction",
+    );
+    for call in ["in_decl(1)", "in_body()", "f(1)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, call, &mut diagnostics), None);
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("`f` names a declaration that is not a function")),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+#[test]
+fn a_call_in_a_local_initializer_counts_toward_the_call_depth() {
+    let scope = scope_of_sv(
+        "function automatic int leaf(); return 7; endfunction \
+         function automatic int outer(); int v = leaf(); return v; endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    let mut evaluator = Evaluator::with_options(
+        &scope,
+        &mut diagnostics,
+        Options {
+            max_call_depth: 1,
+            ..Options::default()
+        },
+    );
+    assert_eq!(evaluator.evaluate(&expr_sv("outer()"), None), None);
+    // A failed initializer releases the outer call's depth.
+    assert_eq!(
+        evaluator.evaluate(&expr_sv("leaf()"), None),
+        Some(Value::int(7, 32, Sign::Signed)),
+    );
+    assert!(diagnostics
+        .messages()
+        .iter()
+        .any(|message| message.contains("deeper than 1")));
 }
 
 #[test]

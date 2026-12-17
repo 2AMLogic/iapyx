@@ -190,6 +190,33 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (IEEE 1364-2005 §2.6.1), and to a real parameter that value as a real.
   Icarus Verilog 13.0 rejects an integer given to a `string` parameter;
   Verilator 5.054 takes its bytes, as elaboration does.
+- **Constant functions.** A function called in a constant expression runs
+  on its arguments, read where the call is written, and the free names of
+  its body are read where the function was declared, each in the instance
+  at hand (IEEE 1364-2005 §10.3.5; IEEE 1800 §13.4): a parameter the body
+  reads takes the value the instance gives it, and a cycle through the call
+  is reported. A declaration's packed and unpacked bounds can call a
+  constant function. The nearest declaration supplies the callee or
+  argument name. A named generate or procedural block can hide a function
+  in an enclosing scope. Time literals use the module's effective time scale.
+  A call to a function declared in a generate block is an error
+  (IEEE 1800 §13.4.3). A function executed by a constant expression,
+  including through a nested call, is read. When a `defparam` changes the
+  hierarchy, function uses come from the final hierarchy and from resolving
+  the targets and values of the applied overrides. An unused function, a task, and a
+  call of either outside a constant expression are reported as unread.
+  Constant calls require input ports. In `input integer a, b`, both
+  formals are integers. In `input integer a, input b`, `b` is one bit.
+  A timing control, parallel block, nonblocking assignment, hierarchical
+  value reference, or read of a module variable is diagnosed at its source
+  even in an untaken branch. A type query such as `$bits(v)` can use a
+  module variable's declared width. An untaken branch still has to resolve
+  names and match user-function arguments to their ports. It does not
+  evaluate the arguments or their defaults. A `disable` can exit an
+  enclosing named block. Disabling the function itself is an error.
+  Icarus Verilog 13.0 also rejects a constant function that reads a parameter declared after
+  the function; Verilator 5.054 and iapyx read it, as they read a
+  parameter declared after the expression that uses it.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over
@@ -207,7 +234,7 @@ section of the language it belongs to. It renders as a compiler prints
 it, with a note per macro expansion:
 
 ```
-defs.vh:1:30: error: a call to the function `f` (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet
+defs.vh:1:30: error: the system function `$ln` (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet
 top.v:3:3: note: in this expansion of macro `LIMIT`
 defs.vh:1:9: note: macro `LIMIT` defined here
 ```
