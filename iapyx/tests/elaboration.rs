@@ -2744,6 +2744,14 @@ fn a_constant_call_respects_shadowing_in_arguments_and_callees() {
     }
 }
 
+/// A named generate block declares its name in the scope it is written in,
+/// so a constant call of that name there does not reach a function of an
+/// enclosing scope (IEEE 1800 §27.4, §27.5, §23.9, §23.8.1). Icarus Verilog
+/// 13.0 reads the function for the loop spelling; Verilator 5.054 rejects the
+/// call as elaboration does, which is the disagreement the "Where the
+/// references disagree" table of `docs/elaboration-coverage.md` records for a
+/// named loop generate block beside the call. For the `if`, `case` and
+/// `else if` spellings, both references reject the call too.
 #[test]
 fn named_generate_blocks_shadow_constant_functions_in_their_enclosing_scope() {
     for block in [
@@ -2773,7 +2781,10 @@ endmodule"
             ObjKind::Param { value: None, .. }
         ));
     }
-    // A block one level deeper belongs to that child, so width() remains visible.
+    // A block one level deeper belongs to that child, so width() remains
+    // visible: §27.5 directly nests a conditional construct in a conditional
+    // one only, so the `if (1)` holding the loop is a scope of its own. Both
+    // references accept the call.
     let found = systemverilog(
         "module top;
   function int width(input int x); return x; endfunction
