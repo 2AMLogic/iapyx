@@ -220,6 +220,21 @@ impl VectorType {
             .chain((width > 1).then(|| Range::new(i128::from(width) - 1, 0)))
     }
 
+    /// The type of one element of the outermost dimension. A select of
+    /// several packed dimensions is unsigned (IEEE 1800-2017 §11.5.1); the
+    /// element left once one dimension remains keeps the declared signing.
+    pub(crate) fn row(&self) -> DataType {
+        DataType::Vector(Self {
+            element: self.element,
+            sign: if self.dims.len() > 1 {
+                Sign::Unsigned
+            } else {
+                self.sign
+            },
+            dims: self.dims[1..].to_vec(),
+        })
+    }
+
     /// The number of bits: the element's width times every dimension.
     pub fn width(&self) -> u32 {
         self.dims
@@ -463,6 +478,21 @@ pub struct PackedArrayType {
 }
 
 impl PackedArrayType {
+    /// The type of one element of the outermost dimension: an unsigned
+    /// select while dimensions remain (IEEE 1800-2017 §11.5.1), else the
+    /// element type itself.
+    pub(crate) fn row(&self) -> DataType {
+        if self.dims.len() > 1 {
+            DataType::PackedArray(Self {
+                element: self.element.clone(),
+                sign: Sign::Unsigned,
+                dims: self.dims[1..].to_vec(),
+            })
+        } else {
+            (*self.element).clone()
+        }
+    }
+
     /// A scalar bit or logic typedef may carry its own signing. One packed
     /// dimension over that scalar is a simple bit vector (§6.11.1).
     fn scalar_bit_element(&self) -> Option<ElementType> {
@@ -651,19 +681,8 @@ impl DataType {
         match self {
             Self::Struct(record) => record.members.iter().any(|member| matches(&member.ty)),
             Self::Array(array) => matches(&array.element_type()),
-            Self::Vector(vector) => matches(&Self::Vector(VectorType {
-                element: vector.element,
-                sign: vector.sign,
-                dims: vector.dims[1..].to_vec(),
-            })),
-            Self::PackedArray(array) if array.dims.len() > 1 => {
-                matches(&Self::PackedArray(PackedArrayType {
-                    element: array.element.clone(),
-                    sign: array.sign,
-                    dims: array.dims[1..].to_vec(),
-                }))
-            }
-            Self::PackedArray(array) => matches(&array.element),
+            Self::Vector(vector) => matches(&vector.row()),
+            Self::PackedArray(array) => matches(&array.row()),
             _ => false,
         }
     }

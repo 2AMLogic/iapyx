@@ -4478,6 +4478,29 @@ fn type_keys_reach_into_packed_elements_of_array_patterns() {
             "{expression}"
         );
     }
+    // An element of a signed packed vector is unsigned, so only the unsigned
+    // key matches it (IEEE 1800-2017 §11.5.1, §6.22.1).
+    let scope = scope_of_sv(
+        "typedef logic [3:0] u4; typedef logic signed [3:0] s4; \
+         typedef logic signed [1:0][3:0] word_t; \
+         localparam word_t A[1] = '{u4: 1, s4: 2, default: '0};",
+    );
+    assert_eq!(eval_sv(&scope, "A[0]").to_i128(), Some(0x11));
+    // Once the walk reaches a struct below an array, the struct's own rule
+    // applies: a scalar default fills every member of the packed member.
+    let scope = scope_of_sv(
+        "typedef struct packed { byte h, l; } pair_t; \
+         typedef struct { pair_t p; } outer_t; \
+         localparam outer_t rows[1] = '{default: 1}; \
+         localparam outer_t one = '{default: 1};",
+    );
+    for expression in ["rows[0].p", "one.p"] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(0x0101),
+            "{expression}"
+        );
+    }
 }
 
 /// A type key and a `default` reach into a member of aggregate type that no
@@ -4618,6 +4641,16 @@ fn keys_that_reach_into_aggregate_slots_report_missing_parts_at_the_pattern() {
             "localparam byte A[2][2] = '{int: 7};",
             "'{int: 7}",
             "the assignment pattern gives no value to element `[0][0]` of `",
+        ),
+        (
+            "localparam byte A[4:3][7:6] = '{int: 7};",
+            "'{int: 7}",
+            "the assignment pattern gives no value to element `[4][7]` of `",
+        ),
+        (
+            "typedef struct { byte b; } leaf_t; typedef struct { leaf_t ready; real missing; } mid_t; typedef struct { mid_t a; } outer_t; localparam leaf_t L = '{b: 1}; localparam outer_t S = '{leaf_t: L};",
+            "'{leaf_t: L}",
+            "the assignment pattern gives no value to member `a.missing` of `",
         ),
         (
             "typedef struct { inner_t a; byte b; } outer_t; localparam outer_t S = '{int: Z, default: 0};",

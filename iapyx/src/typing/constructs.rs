@@ -7,9 +7,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{
-    ArrayDimension, DataType, PackedArrayType, Range, StructType, VectorType,
-};
+use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
 use crate::typing::evaluator::{
     checked_total, checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF,
 };
@@ -925,7 +923,7 @@ impl Evaluator<'_> {
             return Ok(Filled::Given(self.read_entry(node, item, key, keys, want)?));
         }
         if ty.has_pattern_subparts() && !keys.takes_whole(ty, accepts_default) {
-            return self.fill_parts(node, ty, keys, accepts_default, want);
+            return self.fill_parts(node, ty, keys, want);
         }
         match keys.default {
             Fallback::Pattern(item) | Fallback::Typed(item, _) => {
@@ -945,13 +943,12 @@ impl Evaluator<'_> {
         node: &SyntaxNode,
         ty: &DataType,
         keys: &mut Keys<'_, '_>,
-        accepts_default: fn(&DataType, &DataType) -> bool,
         want: bool,
     ) -> Result<Filled, Evaluated> {
         let mut parts = Vec::new();
         if let DataType::Struct(record) = ty {
             for member in record.members.iter() {
-                match self.filled_from_keys(node, &member.ty, keys, accepts_default, want)? {
+                match self.filled_from_keys(node, &member.ty, keys, DataType::matches_type, want)? {
                     Filled::Given(value) => parts.push(value),
                     Filled::Missing => return Ok(Filled::Missing),
                 }
@@ -997,30 +994,14 @@ impl Evaluator<'_> {
                     ));
                 }
             },
-            DataType::Vector(vector) => (
-                DataType::Vector(VectorType {
-                    element: vector.element,
-                    sign: vector.sign,
-                    dims: vector.dims[1..].to_vec(),
-                }),
-                vector.dims[0].width() as usize,
-            ),
-            DataType::PackedArray(array) if !array.dims.is_empty() => (
-                if array.dims.len() > 1 {
-                    DataType::PackedArray(PackedArrayType {
-                        element: array.element.clone(),
-                        sign: array.sign,
-                        dims: array.dims[1..].to_vec(),
-                    })
-                } else {
-                    (*array.element).clone()
-                },
-                array.dims[0].width() as usize,
-            ),
+            DataType::Vector(vector) => (vector.row(), vector.dims[0].width() as usize),
+            DataType::PackedArray(array) if !array.dims.is_empty() => {
+                (array.row(), array.dims[0].width() as usize)
+            }
             _ => return Ok(Filled::Missing),
         };
         for _ in 0..count {
-            match self.filled_from_keys(node, &part, keys, accepts_default, want)? {
+            match self.filled_from_keys(node, &part, keys, accepts_array_default, want)? {
                 Filled::Given(value) => parts.push(value),
                 Filled::Missing => return Ok(Filled::Missing),
             }
@@ -1503,45 +1484,40 @@ fn packed_parts(parts: Vec<Option<Value>>, sign: Sign, width: u32) -> Value {
 /// The empty path is the value itself. `None` when every part takes a type
 /// key.
 fn first_untaken(ty: &DataType, typed: &[(DataType, &ast::PatternItem)]) -> Option<String> {
-    let untaken = |part: &DataType| !typed.iter().any(|(key, _)| part.matches_type(key));
+    // A type key that takes the part as a whole gives every subpart a value.
+    if typed.iter().any(|(key, _)| ty.matches_type(key)) {
+        return None;
+    }
     if !ty.has_pattern_subparts() {
-        return untaken(ty).then(String::new);
+        return Some(String::new());
     }
     let path = |prefix: &str, part: String| match part.as_bytes().first() {
         Some(b'[') => format!("{prefix}{part}"),
         Some(_) => format!("{prefix}.{part}"),
         None => prefix.to_owned(),
     };
+    // The first element is the one at the declared left bound.
+    let first = |range: Option<Range>| format!("[{}]", range.map_or(0, |range| range.left));
     let (prefix, part) = match ty {
         DataType::Struct(record) => {
             return record.members.iter().find_map(|member| {
                 first_untaken(&member.ty, typed).map(|part| path(&member.name, part))
             });
         }
-        DataType::Array(array) => ("[0]", array.element_type()),
-        DataType::Vector(vector) => (
-            "[0]",
-            DataType::Vector(VectorType {
-                element: vector.element,
-                sign: vector.sign,
-                dims: vector.dims[1..].to_vec(),
+        DataType::Array(array) => (
+            first(match array.dims.first() {
+                Some(ArrayDimension::Fixed(range)) => Some(*range),
+                _ => None,
             }),
+            array.element_type(),
         ),
-        DataType::PackedArray(array) if !array.dims.is_empty() => (
-            "[0]",
-            if array.dims.len() > 1 {
-                DataType::PackedArray(PackedArrayType {
-                    element: array.element.clone(),
-                    sign: array.sign,
-                    dims: array.dims[1..].to_vec(),
-                })
-            } else {
-                (*array.element).clone()
-            },
-        ),
+        DataType::Vector(vector) => (first(vector.dims.first().copied()), vector.row()),
+        DataType::PackedArray(array) if !array.dims.is_empty() => {
+            (first(array.dims.first().copied()), array.row())
+        }
         _ => return None,
     };
-    Some(path(prefix, first_untaken(&part, typed)?))
+    Some(path(&prefix, first_untaken(&part, typed)?))
 }
 
 /// The error of a keyed assignment pattern that gives no value to the
