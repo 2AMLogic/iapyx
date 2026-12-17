@@ -248,6 +248,13 @@ const ACCEPTED: &[(&str, &str)] = &[
         ),
     ),
     (
+        "loop_generate_block_select_in_another_instance",
+        concat!(
+            "module mid; for (genvar i = 0; i < 2; i++) begin : b wire x; end endmodule\n",
+            "module top; parameter I = 1; mid m(); wire y = m.b[I].x; endmodule\n",
+        ),
+    ),
+    (
         "instance_select_by_the_genvar",
         concat!(
             "module child; wire z; endmodule\n",
@@ -404,6 +411,16 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "index 5 of loop generate block `b` is out of range: its blocks are indexed from 0 to 1 (b[5].x)",
             "index 2 of loop generate block `s` is out of range: its blocks are indexed 1, 3, 5 (s[2].x)",
             "index 0 of loop generate block `n` is out of range: the loop ran no iteration (n[0].x)",
+        ],
+    ),
+    (
+        "loop_generate_block_select_out_of_range_in_another_instance",
+        concat!(
+            "module mid; for (genvar i = 0; i < 2; i++) begin : b wire x; end endmodule\n",
+            "module top; parameter I = 5; mid m(); wire y = m.b[I].x; endmodule\n",
+        ),
+        &[
+            "index 5 of loop generate block `b` is out of range: its blocks are indexed from 0 to 1 (m.b[I].x)",
         ],
     ),
     (

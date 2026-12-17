@@ -1239,6 +1239,31 @@ fn an_index_of_a_loop_generate_block_out_of_range_is_reported_at_the_index() {
 }
 
 #[test]
+fn an_index_of_a_loop_generate_block_is_compared_through_another_instance() {
+    // The index is read in the caller, and the bounds come from the
+    // instance the path reaches (§23.6, §27.4).
+    for prefix in ["", "top.", "$root.top."] {
+        let path = format!("{prefix}short_loop.b[N].x");
+        let program = format!(
+            "module mid #(parameter N = 2); for (genvar i = 0; i < N; i++) begin : b wire x; end endmodule\n\
+             module top; localparam N = 1; mid long_loop(); mid #(.N(1)) short_loop();\n\
+             wire a = {prefix}long_loop.b[N].x; wire y = {path}; endmodule"
+        );
+        one_error_at(
+            &program,
+            3,
+            "[N].x; endmodule",
+            &[selects_nothing(
+                "1",
+                "loop generate block `b`",
+                "its blocks are indexed 0",
+                &path,
+            )],
+        );
+    }
+}
+
+#[test]
 fn an_index_of_a_loop_generate_block_is_compared_in_each_instance_and_iteration() {
     let design = resolve(concat!(
         "module mid #(parameter N = 2); for (genvar i = 0; i < N; i++) begin : b wire x; end\n",

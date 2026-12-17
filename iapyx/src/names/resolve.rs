@@ -207,10 +207,12 @@ enum Selected {
         declared: (InstanceId, ScopeId),
         dimensions: Vec<SyntaxNode>,
     },
-    /// The loop generate construct, and the lexical scope it is written in.
+    /// The loop generate construct, its enclosing lexical scope, and the
+    /// instance the path reached, if the path resolved to one.
     Loop {
         construct: super::TextRange,
         enclosing: ScopeId,
+        instance: Option<InstanceId>,
     },
 }
 
@@ -2210,8 +2212,15 @@ impl Builder {
                         // an instance select selects an element of it (§23.6).
                         if !first.selects.is_empty() {
                             let text = parsed.text();
+                            // A local loop name denotes the loop in each
+                            // reading instance. An instance array needs a
+                            // concrete instance cursor for its declaration.
+                            let cursor_site = match self.symbols[symbol].kind {
+                                SymbolKind::Instance { .. } => site.or_else(|| self.site(scope)),
+                                _ => site,
+                            };
                             let outside = self
-                                .cursor_of(symbol, site.or_else(|| self.site(scope)))
+                                .cursor_of(symbol, cursor_site)
                                 .filter(|cursor| self.indexed(cursor, first, &text).is_none())
                                 .and_then(|cursor| {
                                     self.outside(
@@ -2825,13 +2834,18 @@ impl Builder {
                     },
                 )
             }
-            Cursor::Scope(scope, _) if self.scopes[*scope].kind == ScopeKind::GenerateLoop => (
-                "loop generate block",
-                Selected::Loop {
-                    construct: *self.generate_sources.get(scope)?,
-                    enclosing: self.scopes[*scope].parent?,
-                },
-            ),
+            Cursor::Scope(scope, instance)
+                if self.scopes[*scope].kind == ScopeKind::GenerateLoop =>
+            {
+                (
+                    "loop generate block",
+                    Selected::Loop {
+                        construct: *self.generate_sources.get(scope)?,
+                        enclosing: self.scopes[*scope].parent?,
+                        instance: *instance,
+                    },
+                )
+            }
             _ => return None,
         };
         for &site in read_in.sites {
@@ -2881,11 +2895,10 @@ impl Builder {
         None
     }
 
-    /// The scopes of the plan that elaborate the declaration of what
-    /// `selected` is, in the instance `site` the hierarchical name is read
-    /// in: those of the lexical scope that declares the instance array, or
-    /// of the one the loop generate construct is written in. A declaration a
-    /// generate loop repeats has one per iteration.
+    /// The plan scopes that elaborate the declaration in the instance the
+    /// path reached. A lexical loop name without a bound instance uses the
+    /// reading instance `site`. There is one scope per iteration when an
+    /// enclosing generate loop repeats the declaration.
     fn declared_in(
         &self,
         plan: &crate::elab::plan::Plan,
@@ -2897,7 +2910,11 @@ impl Builder {
                 declared: (instance, scope),
                 ..
             } => (*instance, *scope),
-            Selected::Loop { enclosing, .. } => (site, *enclosing),
+            Selected::Loop {
+                enclosing,
+                instance,
+                ..
+            } => (instance.unwrap_or(site), *enclosing),
         };
         self.plan_scopes_in(plan, instance, scope)
     }
