@@ -1354,8 +1354,10 @@ fn a_constant_function_local_keeps_its_unpacked_range() {
             evaluator.evaluate(&node, None)
         })
     };
+    let verilog_value = call(Language::Verilog2005, &scope_of(function));
+    assert_eq!(verilog_value.as_ref().and_then(Value::to_i128), Some(7));
     assert_eq!(
-        call(Language::Verilog2005, &scope_of(function)),
+        verilog_value,
         call(Language::SystemVerilog, &scope_of_sv(function)),
         "`f(0)` in the notation of Verilog-2005 and of IEEE 1800"
     );

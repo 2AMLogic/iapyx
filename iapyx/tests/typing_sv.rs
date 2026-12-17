@@ -2086,47 +2086,566 @@ fn a_constant_function_reads_an_element_of_an_array() {
         "{:?}",
         diagnostics.messages()
     );
-    // Assigning an element in a constant function is not read yet, and is
-    // reported at the select `[0]` that names the element.
-    let source = "module m;\nfunction automatic int put(); int L[2] = '{1, 2}; L[0] = 5; return L[0]; endfunction\nlocalparam P = put();\nendmodule\n";
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
+}
+
+/// The containing variable's type governs writes through a packed select
+/// (IEEE 1800-2017 §6.3.1, §6.8). Compare inside the function so converting its
+/// return value cannot hide an unknown bit.
+#[test]
+fn packed_writes_to_two_state_locals_convert_unknowns() {
+    for (ty, initial, select, value, expected) in [
+        ("int", "32'h2f", "[3]", "1'bx", "32'h27"),
+        ("int", "32'h2f", "[3:0]", "4'bx1z1", "32'h25"),
+        ("byte", "8'h2f", "[2]", "1'bz", "8'h2b"),
+        ("byte", "8'h2f", "[0 +: 4]", "4'bz1x1", "8'h25"),
+        ("bit", "1'b1", "[0]", "1'bx", "1'b0"),
+        ("bit", "1'b1", "[0:0]", "1'bz", "1'b0"),
+        ("logic [7:0]", "8'h2f", "[3:0]", "4'bx1z1", "8'b0010x1z1"),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "function automatic bit scalar(); {ty} v = {initial}; \
+             v{select} = {value}; return v === {expected}; endfunction \
+             function automatic bit array_element(); {ty} a[2] = '{{{initial}, {initial}}}; \
+             a[1]{select} = {value}; \
+             return (a[0] === {initial}) && (a[1] === {expected}); endfunction",
+        ));
+        for call in ["scalar()", "array_element()"] {
+            assert_eq!(
+                eval_sv(&scope, call).to_u128(),
+                Some(1),
+                "{ty}{select} = {value} in {call}"
+            );
+        }
     }
-    assert!(scope.get("P").is_none());
+}
+
+/// A constant function assigns an element of one of its arrays: the element
+/// the index names in the declared range takes the value, converted to the
+/// element type, and the other elements keep theirs. A select inside the
+/// element writes its bits, a compound assignment and `++` read the element
+/// first, and a whole array assigned afterwards replaces what was written.
+/// An index outside the declared range, or one with an `x` or a `z`, gives
+/// no element a value, and the array keeps its values (IEEE 1364-2005
+/// §5.2.1, §10.3.5; IEEE 1800-2017 §11.5.1, §13.4).
+#[test]
+fn a_constant_function_assigns_an_element_of_an_array() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } s_t; localparam s_t S = '{9, 1}; localparam int A[2] = '{3, 4}; \
+         typedef enum { e0, e1, e2 } e3_t; \
+         function automatic int put(input int i, v); int L[3] = '{7, 8, 9}; L[i] = v; \
+         return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
+         function automatic int in_loop(); int L[4]; int s = 0; \
+         for (int i = 0; i < 4; i++) L[i] = i * i; for (int i = 0; i < 4; i++) s += L[i]; return s; endfunction \
+         function automatic int two_d(input int i, j); int L[2][2] = '{'{1, 2}, '{3, 4}}; L[i][j] = 9; \
+         return L[1][0] * 1000 + L[0][1] * 100 + L[1][1] * 10 + L[0][0]; endfunction \
+         function automatic int ranged(input int i); int L[5:7]; L[5] = 1; L[6] = 2; L[7] = 3; L[i] = 9; \
+         return L[5] * 100 + L[6] * 10 + L[7]; endfunction \
+         function automatic int descending(input int i); int M[3:1]; M[3] = 1; M[2] = 2; M[1] = 3; M[i] = 9; \
+         return M[3] * 100 + M[2] * 10 + M[1]; endfunction \
+         function automatic int narrow(input int v); byte L[2] = '{1, 2}; L[1] = v; return L[1]; endfunction \
+         function automatic int ubyte(input int v); byte unsigned L[2] = '{1, 2}; L[1] = v; return L[1]; endfunction \
+         function automatic int bits4(input logic [3:0] v); logic [3:0] L[2] = '{4'h3, 4'h5}; L[1] = v; \
+         return {L[0], L[1]}; endfunction \
+         function automatic int two_state(); bit [3:0] L[2]; L[1] = 4'b1x0z; return {L[0], L[1]}; endfunction \
+         function automatic int whole_then(); int L[3] = '{7, 8, 9}; int M[3] = '{1, 1, 1}; M[0] = 4; L = M; \
+         return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
+         function automatic int then_whole(); int L[3] = '{7, 8, 9}; L[1] = 5; L = '{1, 2, 3}; return L[1]; endfunction \
+         function automatic int plus(input int v); int L[3] = '{7, 8, 9}; L[1] += v; L[2]++; return L[1] * 10 + L[2]; endfunction \
+         function automatic int minus(); int L[3] = '{7, 8, 9}; L[1] -= 3; L[0]--; return L[1] * 10 + L[0]; endfunction \
+         function automatic int bit_in(input int i, j); logic [3:0] L[2] = '{4'h3, 4'h5}; L[i][j] = 1'b1; \
+         return {L[0], L[1]}; endfunction \
+         function automatic int part_in(); logic [7:0] L[2] = '{8'h12, 8'h34}; L[1][7:4] = 4'hA; \
+         return {L[0], L[1]}; endfunction \
+         function automatic int outside(input int i); int L[2] = '{1, 2}; L[i] = 5; return L[0] * 10 + L[1]; endfunction \
+         function automatic int unknown(input logic u); int L[2] = '{1, 2}; L[u] = 5; return L[0] * 10 + L[1]; endfunction \
+         function automatic int compound_index(input logic [31:0] i); int L[2] = '{1, 2}; L[i] += 5; L[i]++; \
+         return L[0] * 10 + L[1]; endfunction \
+         function automatic int struct_elt(input int v); s_t L[2] = '{'{1, 2}, '{3, 4}}; s_t s = '{v, 5}; L[1] = s; L[0] = S; \
+         return L[1].a * 1000 + L[1].b * 100 + L[0].a * 10 + L[0].b; endfunction \
+         function automatic int row(); int L[2][2] = '{'{1, 2}, '{3, 4}}; int R[2] = '{8, 9}; L[0] = R; \
+         return L[0][0] * 1000 + L[0][1] * 100 + L[1][0] * 10 + L[1][1]; endfunction \
+         function automatic int port(input int a[2], input int i); a[i] = 7; return a[0] * 10 + a[1]; endfunction \
+         function automatic int by_value(); int L[3] = '{7, 8, 9}; L[L[0] - 7] = 5; return L[0]; endfunction \
+         function automatic int default_then(); int L[2]; L[1] = 5; return L[0] * 10 + L[1]; endfunction \
+         function automatic int str_elt(); string S[2] = '{\"a\", \"b\"}; S[1] = \"cde\"; return (S[1] == \"cde\") * 10 + (S[0] == \"a\"); endfunction \
+         function automatic int real_elt(); real R[2]; R[1] = 2.5; return (R[1] == 2.5) * 10 + (R[0] == 0.0); endfunction \
+         function automatic int enum_elt(); e3_t E[2]; E[1] = e2; return (E[1] == e2) * 10 + (E[0] == e0); endfunction \
+         function automatic int chosen(input int i); int L[2] = '{1, 2}; if (i > 1) L[1] = 5; else L[0] = 5; \
+         return L[0] * 10 + L[1]; endfunction \
+         function automatic int bad(); A[0] = 1; return A[0]; endfunction \
+         function automatic int bad_value(); int L[2]; L[9] = S; return 1; endfunction \
+         function automatic int bad_compound_value(); int L[2]; L[9] += S; return 1; endfunction",
+    );
+    for (call, expected) in [
+        ("put(1, 5)", 759),
+        ("put(0, 50)", 5_089),
+        ("put(2, 1)", 781),
+        ("put(2, 300)", 1_080),
+        ("in_loop()", 14),
+        ("two_d(1, 0)", 9_241),
+        ("two_d(0, 1)", 3_941),
+        ("ranged(6)", 193),
+        ("ranged(5)", 923),
+        ("ranged(7)", 129),
+        ("descending(2)", 193),
+        ("descending(3)", 923),
+        ("descending(1)", 129),
+        ("narrow(300)", 44),
+        ("ubyte(513)", 1),
+        ("ubyte(-1)", 255),
+        ("bits4(8'hFA)", 0x3A),
+        ("two_state()", 0x08),
+        ("whole_then()", 411),
+        ("then_whole()", 2),
+        ("plus(3)", 120),
+        ("minus()", 56),
+        ("bit_in(1, 1)", 0x37),
+        ("bit_in(0, 2)", 0x75),
+        // A bit outside the element's range, and one whose index is not
+        // known, has no destination.
+        ("bit_in(1, 7)", 0x35),
+        ("bit_in(1, 'x)", 0x35),
+        ("part_in()", 0x12A4),
+        ("outside(2)", 12),
+        ("outside(-1)", 12),
+        ("unknown(1'bx)", 12),
+        ("unknown(1'bz)", 12),
+        ("compound_index(1)", 18),
+        ("compound_index(2)", 12),
+        ("compound_index(1'bx)", 12),
+        ("compound_index(1'bz)", 12),
+        // A row that does not exist, and an element that does not exist.
+        ("two_d(2, 0)", 3_241),
+        ("two_d(1, 2)", 3_241),
+        ("struct_elt(7)", 7_591),
+        ("row()", 8_934),
+        ("port(A, 1)", 37),
+        ("by_value()", 5),
+        ("default_then()", 5),
+        ("str_elt()", 11),
+        ("real_elt()", 11),
+        ("enum_elt()", 11),
+        ("chosen(2)", 15),
+        ("chosen(0)", 52),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_u128(), Some(expected), "{call}");
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+    }
+    // A signed element keeps the sign of what it wraps to: 129 is -127 in a
+    // `byte`.
+    assert_eq!(eval_sv(&scope, "narrow(129)").to_i128(), Some(-127));
+    assert_eq!(eval_sv(&scope, "narrow(-1)").to_i128(), Some(-1));
+    // The right-hand side is read in the element's type even where no
+    // element takes it: a value that cannot take the type is still an error.
+    for (call, expected_diagnostic) in [
+        ("bad_value()", "the target has type `int`"),
+        (
+            "bad_compound_value()",
+            "`+` needs integral or real operands",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let node = expr_sv(call);
+        assert_eq!(
+            common::with_scope(&scope, &mut diagnostics, |evaluator| {
+                evaluator.evaluate(&node, None)
+            }),
+            None,
+            "{call}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(expected_diagnostic)),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    // An element of a constant of the scope is not the function's to assign.
+    let mut diagnostics = Diagnostics::new();
+    let node = expr_sv("bad()");
+    let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+        evaluator.evaluate(&node, None)
+    });
     assert!(
-        diagnostics.errors().is_empty(),
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("`A` is none of them")),
         "{:?}",
         diagnostics.messages()
     );
-    let unsupported = diagnostics.unsupported_constructs();
-    assert_eq!(unsupported.len(), 1, "{:?}", diagnostics.messages());
-    assert!(
-        unsupported[0]
-            .message
-            .starts_with("an assignment to an element of an array in a constant function"),
-        "{}",
-        unsupported[0].message
+}
+
+/// Assignment checks see the declared source type before conversion, in both
+/// constant evaluation and type-only initializers (§6.16, §6.19.3, §10.9).
+#[test]
+fn declarations_check_assignment_compatibility_before_conversion() {
+    let declarations = r#"localparam string S = "12";
+                          typedef enum { RED, BLUE } color_t;
+                          typedef struct { int n; } rec_t;
+                          function automatic int f(input int v); return v; endfunction"#;
+    for (declaration, offending, diagnostic) in [
+        (
+            "localparam color_t P = 7;",
+            "7",
+            "the target has type `enum int { RED, BLUE }`",
+        ),
+        ("localparam int P = S;", "S", "the target has type `int`"),
+        ("localparam real P = S;", "S", "the target has type `real`"),
+        (
+            "localparam string P = 2.5;",
+            "2.5",
+            "the target has type `string`",
+        ),
+        ("localparam int P = f(S);", "S", "the port has type `int`"),
+        (
+            "localparam int P[1] = '{default: S};",
+            "S",
+            "assignment pattern has type `int`",
+        ),
+        (
+            "localparam rec_t P = '{default: S};",
+            "S",
+            "assignment pattern has type `int`",
+        ),
+        ("string s; int P = s;", "s", "the target has type `int`"),
+        ("string s; int P = f(s);", "s", "the port has type `int`"),
+    ] {
+        let parse = Language::SystemVerilog
+            .parse(&format!("module m; {declarations} {declaration} endmodule"));
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let [error] = diagnostics.errors() else {
+            panic!("{declaration}: {:?}", diagnostics.all());
+        };
+        assert!(
+            error.message.contains(diagnostic),
+            "{declaration}: {error:?}"
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&parse.source()[start..end], offending, "{declaration}");
+        assert!(
+            scope.get("P").and_then(Binding::value).is_none(),
+            "{declaration}"
+        );
+    }
+
+    let scope = scope_of_sv(&format!(
+        r#"{declarations}
+           localparam color_t C = color_t'(7), B = BLUE;
+           localparam int I = int'(S), L = "12", F = f(int'(S));
+           localparam real R = int'(S);
+           localparam int A[1] = '{{default: int'(S)}};
+           localparam rec_t T = '{{default: "12"}};"#
+    ));
+    assert_eq!(eval_sv(&scope, "C").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "B").to_i128(), Some(1));
+    for name in ["I", "L", "F", "A[0]", "T.n"] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(0x3132), "{name}");
+    }
+    assert_eq!(eval_sv(&scope, "R"), Value::Real(12594.0));
+}
+
+#[test]
+fn writes_to_members_of_local_struct_arrays_report_the_member_assignment() {
+    for (variable, target) in [
+        ("rec_t p", "p.x"),
+        ("rec_t a[2]", "a[0].x"),
+        ("rec_t a[2][2]", "a[1][0].x"),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef struct {{ int x; }} rec_t; function automatic int f(); \
+             {variable}; {target} = 5; return 1; endfunction"
+        ));
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, "f()", &mut diagnostics), None);
+        let [unsupported] = diagnostics.unsupported_constructs() else {
+            panic!("{target}: {:?}", diagnostics.all());
+        };
+        assert!(
+            unsupported
+                .message
+                .contains("an assignment to a struct member"),
+            "{target}: {unsupported:?}"
+        );
+    }
+}
+
+#[test]
+fn constant_function_locals_declared_const_reject_writes_at_the_lvalue() {
+    let decl = "const int a[2] = '{10, 20};";
+    for (statement, target) in [
+        ("a[0] = 7;", "a[0]"),
+        ("a[0] += 7;", "a[0]"),
+        ("a[0]++;", "a[0]"),
+        ("a[2] = 7;", "a[2]"),
+        ("if (0) a[0]--;", "a[0]"),
+        ("a = '{0, 0};", "a"),
+    ] {
+        for (open, close) in [("", ""), ("begin", "end")] {
+            let source = format!(
+                "module m; function automatic int f(); {open} {decl} {statement} \
+                 return a[0]; {close} endfunction localparam int P = f(); endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for item in common::module_items(&parse) {
+                scope.add_item(&item, &mut diagnostics);
+            }
+            assert!(
+                scope.get("P").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {:?}", diagnostics.all());
+            };
+            assert_eq!(error.message, "cannot assign to const variable `a`");
+            let (start, end) = error.range.as_usize();
+            assert_eq!(
+                start,
+                source.find(statement).unwrap() + statement.find(target).unwrap()
+            );
+            assert_eq!(&source[start..end], target);
+        }
+    }
+
+    let scope = scope_of_sv(
+        "function automatic int read_only(); const int a[2] = '{10, 20}; \
+           return a[0]; endfunction \
+         function automatic int writable(); int a[2] = '{const'(10), 20}; \
+           a[0] = 7; return a[0]; endfunction \
+         function automatic int shadowed(); const int a = 10; \
+           begin int a = 0; a++; end return a; endfunction",
     );
-    let select = parse
-        .syntax()
-        .descendants()
-        .find(|node| node.text() == "L[0] = 5;")
-        .and_then(|node| {
-            node.descendants().find(|inner| {
-                inner.text() == "L[0]" && inner.kind() == iapyx_syntax::SyntaxKind::PATH_EXPR
-            })
-        })
-        .expect("the path `L[0]`")
-        .descendants()
-        .find(|node| node.kind() == iapyx_syntax::SyntaxKind::SELECT)
-        .expect("the select `[0]`");
-    assert_eq!(unsupported[0].range, select.text_range());
+    for (call, expected) in [("read_only()", 10), ("writable()", 7), ("shadowed()", 10)] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{call}"
+        );
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
+
+#[test]
+fn array_element_writes_check_assignment_compatibility_even_when_the_index_misses() {
+    let enums = "typedef enum { RED, BLUE } color_t; typedef enum { OTHER = 4 } other_t;";
+    let color = "enum int { RED, BLUE }";
+    for (ty, assignment, expected_type) in [
+        ("color_t", "= 7", color),
+        ("color_t", "= OTHER", color),
+        ("color_t", "+= 1", color),
+        ("color_t", "<<= 1", color),
+        ("color_t", "++", color),
+        ("color_t", "--", color),
+        ("string", "= 2.5", "string"),
+        ("int", "= s", "int"),
+        ("real", "= s", "real"),
+        ("shortreal", "= s", "shortreal"),
+        ("realtime", "= s", "realtime"),
+        ("chandle", "= 5", "chandle"),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "{enums} function automatic int f(input logic [31:0] i); string s = \"12\"; \
+             {ty} a[1]; a[i] {assignment}; return 42; endfunction"
+        ));
+        for index in ["0", "1", "'x", "'z"] {
+            let mut diagnostics = Diagnostics::new();
+            let value = eval_sv_diags(&scope, &format!("f({index})"), &mut diagnostics);
+            assert_eq!(value, None, "a[{index}] {assignment}");
+            let [error] = diagnostics.errors() else {
+                panic!("a[{index}] {assignment}: {:?}", diagnostics.all());
+            };
+            assert!(
+                error
+                    .message
+                    .contains(&format!("the target has type `{expected_type}`")),
+                "a[{index}] {assignment}: {error:?}"
+            );
+        }
+    }
+
+    let scope = scope_of_sv(&format!(
+        "{enums} function automatic int valid(input int i); \
+         color_t colors[1]; string names[1]; \
+         colors[i] = BLUE; names[i] = \"blue\"; \
+         return (colors[0] == BLUE) + (names[0] == \"blue\"); endfunction \
+         function automatic int explicit_cast(); color_t a[1]; \
+         a[0] = color_t'(7); return a[0]; endfunction"
+    ));
+    assert_eq!(eval_sv(&scope, "valid(0)").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "valid(1)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "explicit_cast()").to_i128(), Some(7));
+
+    let scope = scope_of_sv(
+        r#"function automatic int strings(input logic [31:0] i);
+             string s = "12";
+             string names[1];
+             int literal[1], casted[1];
+             names[i] = s;
+             literal[i] = "12";
+             casted[i] = int'(s);
+             return (names[0] == s) + (literal[0] == 'h3132) + (casted[0] == 'h3132);
+           endfunction"#,
+    );
+    for (index, expected) in [("0", 3), ("1", 0), ("'x", 0), ("'z", 0)] {
+        assert_eq!(
+            eval_sv(&scope, &format!("strings({index})")).to_i128(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn array_increments_check_the_selected_type_for_missing_elements() {
+    for (operator, arithmetic, result) in [("++", "+", 43), ("--", "-", 41)] {
+        for statement in [
+            format!("a[i]{operator};"),
+            format!("for (step = 0; step < 1; a[i]{operator}) step++;"),
+        ] {
+            let scope = scope_of_sv(&format!(
+                "typedef struct {{ int n; }} rec_t; \
+                 function automatic int nonnumeric(input logic [31:0] i); \
+                 rec_t a[2]; int step; {statement} return 42; endfunction \
+                 function automatic int numeric(input logic [31:0] i); \
+                 int a[2]; int step; {statement} return 42 + a[0] + a[1]; endfunction",
+            ));
+            for index in ["0", "2", "'x", "'z"] {
+                let mut diagnostics = Diagnostics::new();
+                let call = format!("nonnumeric({index})");
+                let value = eval_sv_diags(&scope, &call, &mut diagnostics);
+                assert_eq!(value, None, "{statement} in {call}");
+                let [error] = diagnostics.errors() else {
+                    panic!("{statement} in {call}: {:?}", diagnostics.all());
+                };
+                assert!(
+                    error
+                        .message
+                        .contains(&format!("`{arithmetic}` needs integral or real operands")),
+                    "{statement} in {call}: {error:?}"
+                );
+
+                let call = format!("numeric({index})");
+                let expected = if index == "0" { result } else { 42 };
+                let mut diagnostics = Diagnostics::new();
+                assert_eq!(
+                    eval_sv_diags(&scope, &call, &mut diagnostics)
+                        .and_then(|value| value.to_i128()),
+                    Some(expected),
+                    "{statement} in {call}"
+                );
+                assert!(diagnostics.messages().is_empty(), "{statement} in {call}");
+            }
+        }
+    }
+}
+
+#[test]
+fn constant_array_writes_diagnose_values_above_the_allocation_limit() {
+    for (target, value, expected) in [("a[0]", "5", 5), ("a[0][0]", "1'b1", 1)] {
+        let scope = scope_of_sv(&format!(
+            "function automatic int f(); int a[32768]; \
+             {target} = {value}; return a[0]; endfunction localparam int P = f();",
+        ));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected));
+
+        let parse = Language::SystemVerilog.parse(&format!(
+            "module m; function automatic int f(); int a[32769]; \
+             {target} = {value}; return a[0]; endfunction localparam int P = f(); endmodule"
+        ));
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get("P").and_then(Binding::value).is_none());
+        let [error] = diagnostics.errors() else {
+            panic!("{target}: {:?}", diagnostics.all());
+        };
+        assert_eq!(
+            error.message,
+            "the array `a` needs 1048608 bits, exceeding the constant value limit of 1048576 bits"
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&parse.source()[start..end], target);
+    }
+}
+
+#[test]
+fn replacing_an_array_element_counts_the_strings_in_the_result() {
+    // Two 64 KiB strings exactly fill the aggregate. Replace one string,
+    // either directly or as part of a row or struct.
+    let half = "x".repeat(64 * 1024);
+    for (declaration, target, replacement, read) in [
+        ("string a[2] = '{S, S}", "a[1]", "s", "a[1]"),
+        ("string a[2][1] = '{'{S}, '{S}}", "a[1][0]", "s", "a[1][0]"),
+        ("string a[2][1] = '{'{S}, '{S}}", "a[1]", "'{s}", "a[1][0]"),
+        ("row_t a[2] = '{'{S}, '{S}}", "a[1]", "'{s}", "a[1].text"),
+    ] {
+        let scope = scope_of_sv(&format!(
+            r#"localparam string S = "{half}", T = "{half}x";
+               typedef struct {{ string text; }} row_t;
+               function automatic int f(input string s);
+                 {declaration};
+                 {target} = {replacement};
+                 return {read} == s;
+               endfunction"#
+        ));
+        for call in ["f(S)", r#"f("ok")"#] {
+            assert_eq!(
+                eval_sv(&scope, call).to_i128(),
+                Some(1),
+                "{declaration}: {call}"
+            );
+        }
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, "f(T)", &mut diagnostics),
+            None,
+            "{declaration}"
+        );
+        assert_eq!(
+            diagnostics.messages(),
+            ["the constant would be 1048584 bits wide: the widest a value may be is 1048576"],
+            "{declaration}"
+        );
+    }
+
+    // Shrinking one element leaves room for the other to grow. A whole
+    // array assignment in between can take that room back.
+    let scope = scope_of_sv(&format!(
+        r#"localparam string S = "{half}", T = "{half}x";
+           function automatic int grow_after_shrink(input bit reset_array);
+             string a[2] = '{{S, S}};
+             a[0] = "";
+             if (reset_array) a = '{{S, S}};
+             a[1] = T;
+             return a[1] == T;
+           endfunction"#
+    ));
+    assert_eq!(eval_sv(&scope, "grow_after_shrink(0)").to_i128(), Some(1));
+    let mut diagnostics = Diagnostics::new();
     assert_eq!(
-        &source[unsupported[0].range.start.as_usize()..unsupported[0].range.end.as_usize()],
-        "[0]"
+        eval_sv_diags(&scope, "grow_after_shrink(1)", &mut diagnostics),
+        None
+    );
+    assert_eq!(
+        diagnostics.messages(),
+        ["the constant would be 1048584 bits wide: the widest a value may be is 1048576"]
     );
 }
 
@@ -3040,7 +3559,7 @@ fn keyed_assignment_pattern_charges_for_the_strings_of_a_struct() {
     let scope = scope_of_sv(&format!(
         "localparam string S = \"{bytes}\", Longer = \"{bytes}x\"; \
          typedef struct {{ {} }} a_t; localparam a_t A = '{{default: S}}; \
-         typedef struct {{ {} int n; }} b_t; localparam b_t B = '{{m0: Longer, default: S}};",
+         typedef struct {{ {} int n; }} b_t; localparam b_t B = '{{m0: Longer, n: int'(S), default: S}};",
         strings(64),
         strings(63),
     ));
@@ -3051,7 +3570,7 @@ fn keyed_assignment_pattern_charges_for_the_strings_of_a_struct() {
         Some(format!("{bytes}x").as_str())
     );
     assert_eq!(eval_sv(&scope, "B.m62").as_str(), Some(bytes.as_str()));
-    // A string assigned to an `int` keeps its low 32 bits.
+    // Casting the string to an `int` keeps its low 32 bits.
     assert_eq!(eval_sv(&scope, "B.n").to_i128(), Some(0x7878_7878));
 
     for (declarations, bits) in [
@@ -6997,7 +7516,8 @@ fn string_escapes_contribute_one_byte_each() {
             "{expression}"
         );
     }
-    let scope = scope_of_sv(r#"localparam string S = "\377Z"; localparam logic [15:0] P = S;"#);
+    let scope =
+        scope_of_sv(r#"localparam string S = "\377Z"; localparam logic [15:0] P = int'(S);"#);
     assert_eq!(eval_sv(&scope, "S").as_bytes(), Some(&b"\xffZ"[..]));
     assert_eq!(eval_sv(&scope, "P").to_u128(), Some(0xff5a));
 }

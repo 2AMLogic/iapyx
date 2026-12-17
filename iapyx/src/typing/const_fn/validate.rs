@@ -22,6 +22,7 @@ impl From<(TextRange, String)> for BodyError {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Local {
     Variable,
+    ConstVariable,
     ConstantOrType,
     FunctionResult,
     Block(TextRange),
@@ -146,23 +147,23 @@ pub(super) fn body(
                         .map(|node| Visit::Node(node, access)),
                 );
             }
-            _ => {
+            VAR_DECL | PARAM_DECL => {
+                let kind = match ast::VarDecl::cast(node.clone()) {
+                    Some(decl) if decl.is_const() => Local::ConstVariable,
+                    Some(_) => Local::Variable,
+                    None => Local::ConstantOrType,
+                };
                 for child in node.children() {
-                    if matches!(
-                        (node.kind(), child.kind()),
-                        (VAR_DECL, DECL_ITEM) | (PARAM_DECL, PARAM_ASSIGN)
-                    ) {
+                    if matches!(child.kind(), DECL_ITEM | PARAM_ASSIGN) {
                         if let Some(name) = child.child_text(NAME) {
-                            let kind = if node.kind() == VAR_DECL {
-                                Local::Variable
-                            } else {
-                                Local::ConstantOrType
-                            };
                             pending.push(Visit::Declare(name.to_owned(), kind));
                         }
                     }
                     pending.push(Visit::Node(child, access));
                 }
+            }
+            _ => {
+                pending.extend(node.children().map(|child| Visit::Node(child, access)));
                 // Enum initializers see earlier literals. Only a typedef that
                 // defines the enum also declares those literals in this scope.
                 if node.kind() == TYPEDEF_DECL {
@@ -285,6 +286,8 @@ fn check_path(
     let message = if access == Access::Write {
         if hierarchical && local.is_none() {
             "a constant function shall not assign a hierarchical name".into()
+        } else if local == Some(Local::ConstVariable) {
+            format!("cannot assign to const variable `{name}`")
         } else if !matches!(local, Some(Local::Variable | Local::FunctionResult)) {
             super::invalid_target(name)
         } else {
