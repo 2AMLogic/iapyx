@@ -82,7 +82,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | The one select after a concatenation and after a replication: a bit select, a part select and an indexed part select of the operands as one unsigned vector, unsigned and of the select's width, extended to its context as a leaf; a position outside the vector, and every position of an unknown index, reads the default of a four-state type | done | | `concat`, `replication`, `selected` | `tests/typing_sv.rs::a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type; `$countones`, `$onehot`, `$onehot0`, `$isunknown` | done | | `bits_function`, `bit_query` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword` |
-| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return` | partial | `foreach` and an `assignment to a struct member` | `call_function`, `frame` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`, `tests/typing_sv.rs::writes_to_members_of_local_struct_arrays_report_the_member_assignment` |
+| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return`; an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after; an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type | partial | `foreach` | `call_function`, `frame`, `selection_path`, `store`, `member_selection` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`, `tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`, `tests/typing_sv.rs::writes_to_struct_members_report_their_target`, `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`, `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`, `tests/typing_differential.rs::struct_member_assignments_match_both_references` |
 | 1800-2017 | §20.9 | `$countbits` | not started | `$countbits` | | |
 | 1800-2017 | §6.23 | `type ( expression )` as a data type | not started | `type ( expression )` | | |
 | 1800-2017 | §8, §25 | Classes, virtual classes and interfaces as types | not started | `class`, `virtual` interface | | |
@@ -393,6 +393,62 @@ The differential cases use SystemVerilog syntax.
 checks that a write to a local declared as `integer L[0:2]` produces the
 same value in Verilog-2005 and SystemVerilog.
 
+### An assignment to a member of a struct in a constant function
+
+For `s_t s = '{1, 2, 3}; s.a = v;` in a constant function, where `s_t` is
+an unpacked struct, the member takes the value converted to its type and
+the other members keep theirs; a member of a packed struct is a part select
+of the struct's bits, which a select inside the member writes, and a
+two-state member takes `x` and `z` as zero (IEEE 1364-2005 §5.2.1,
+§10.3.5; IEEE 1800-2017 §6.3.1, §7.2.1, §11.5.1, §13.4). Both references
+read a member of a packed struct: assigned a value, with `++` and `+=`,
+through a bit or part select inside the member, of an element of a packed
+array by a compound assignment, as a whole, with the whole struct assigned
+before or after, and inside a packed struct that is itself a member.
+Verilator 5.054 also reads the unpacked forms:
+several members, a compound assignment and `++`, a member of an element of
+an array by an argument's index, a member nested in a struct, a member
+assigned a whole struct, and a whole struct assigned before or after.
+`tests/typing_differential.rs::struct_member_assignments_match_both_references`
+compares the packed forms with each reference, and the unpacked forms are
+compared with Verilator alone. Where the references do not follow:
+
+- A select inside a member of an unpacked struct, as `s.a[3] = 1'b1`:
+  Verilator 5.054 reports `Select LHS isn't simple variable`, and Icarus
+  Verilog 13.0 reads no unpacked struct. This crate writes the bit.
+- A member of a packed struct that is an element of an unpacked array, as
+  `a[1].x = 4'hF` for `pk_t a[2]`: Verilator 5.054 reports the same
+  `Select LHS isn't simple variable`, and Icarus Verilog 13.0 rejects the
+  assignment (`cannot be implicitly cast to the target type`). This crate
+  writes the member.
+- A member of an element of a packed array that a variable names, as
+  `q[i].x = 4'hF` with `i` an argument: Icarus Verilog 13.0 aborts
+  (`Array index expressions must be constant here`, then an assertion in
+  `collapse_array_indices`). This crate writes the member.
+- An index outside the declared range before the member, as `q[2].x = 4'hF`
+  for `pk_t q[1:0]`: Icarus Verilog 13.0 leaves the value unchanged, as this
+  crate does, and Verilator 5.054 writes into another element (`16'h12F4`
+  for `16'h1234`). The case is not in the differential test.
+- An unknown bit written to a member: Verilator 5.054 prints `X` for the
+  function's result, and Icarus Verilog 13.0 prints a decimal for a struct
+  that still holds an unknown bit (`16` for `pk_t p; p.x = 1;`). A two-state
+  member is not compared either: for `struct packed { logic [3:0] x; bit
+  [3:0] y; }` and `p.y = 4'b1x0z`, Icarus Verilog 13.0 gives `8'h18`, the
+  conversion of the member's type that IEEE 1800-2017 §6.3.1 requires, and
+  Verilator 5.054 prints `X`.
+
+A member of a constant of the enclosing scope is not the function's to
+assign: `S.a = 1` reports `S` as none of the variables a constant function
+assigns, at the left-hand side.
+
+`tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`,
+`tests/typing_sv.rs::writes_to_struct_members_report_their_target` and
+`tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`
+check these against the standard; the last also checks assignment
+compatibility in the member's declared type (§6.16, §6.19.3), for a member
+reached through an index that names no element too, and that a string
+member is counted in the size of its struct.
+
 ### Assignment compatibility in declarations, calls and pattern defaults
 
 IEEE 1800-2017 §6.16 distinguishes a string literal from an expression
@@ -686,10 +742,14 @@ compared with Verilator alone.
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-17, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 902 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,523 comparisons with zero mismatches, and the 18
-  calls of `array_element_assignments_match_both_references` 36 more. The
-  command is in [`tools/oracle/README.md`](../tools/oracle/README.md).
+  Across 911 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.054 made 1,532 comparisons with zero mismatches, the 18 calls
+  of `array_element_assignments_match_both_references` 36 more, and the 14
+  calls of `struct_member_assignments_match_both_references` 28 more.
+  `known_expressions_match_both_references` asserts these two totals against
+  this record, so an added case fails the test until the record is made
+  again. The command is in
+  [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table
 

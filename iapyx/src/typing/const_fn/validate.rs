@@ -282,14 +282,27 @@ fn check_path(
         return Ok(());
     };
     let local = local(locals, name);
+    if matches!(
+        local,
+        Some(Local::Variable | Local::ConstVariable | Local::FunctionResult)
+    ) {
+        if let Some((range, message)) = super::value_selections(node, 1).find_map(Result::err) {
+            return Err(BodyError::Invalid(range, message.into()));
+        }
+    }
     let hierarchical = node.child_nodes(PATH_NAME).nth(1).is_some();
     let message = if access == Access::Write {
-        if hierarchical && local.is_none() {
-            "a constant function shall not assign a hierarchical name".into()
-        } else if local == Some(Local::ConstVariable) {
+        if local == Some(Local::ConstVariable) {
             format!("cannot assign to const variable `{name}`")
         } else if !matches!(local, Some(Local::Variable | Local::FunctionResult)) {
-            super::invalid_target(name)
+            // A member of a constant or of a variable of the scope is not
+            // the function's to assign either; a name the scope does not
+            // know is a hierarchical name.
+            if hierarchical && scope.constant_name(name) == ConstantName::Other {
+                "a constant function shall not assign a hierarchical name".into()
+            } else {
+                super::invalid_target(name)
+            }
         } else {
             return Ok(());
         }

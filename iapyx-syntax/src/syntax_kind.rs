@@ -1377,6 +1377,26 @@ impl SyntaxKind {
         matches!(self, Self::KW_module | Self::KW_macromodule)
     }
 
+    /// The binary operator a compound assignment names, `+` for `+=` up to
+    /// `>>>` for `>>>=` (IEEE 1800 §11.4.1); `None` for any other kind.
+    pub fn compound_assignment_operator(self) -> Option<SyntaxKind> {
+        Some(match self {
+            Self::PLUS_EQ => Self::PLUS,
+            Self::DASH_EQ => Self::DASH,
+            Self::STAR_EQ => Self::STAR,
+            Self::SLASH_EQ => Self::SLASH,
+            Self::PERCENT_EQ => Self::PERCENT,
+            Self::AMP_EQ => Self::AMP,
+            Self::PIPE_EQ => Self::PIPE,
+            Self::CARET_EQ => Self::CARET,
+            Self::SHL_EQ => Self::SHL,
+            Self::SHR_EQ => Self::SHR,
+            Self::ASHL_EQ => Self::ASHL,
+            Self::ASHR_EQ => Self::ASHR,
+            _ => return None,
+        })
+    }
+
     /// The name a token kind prints in a diagnostic.
     pub fn name(self) -> &'static str {
         self.token_name().unwrap_or("token")
