@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 
 use crate::syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
 use crate::syntax_kind::SyntaxKind::{self, *};
+use crate::text::TextRange;
 
 /// A node of the tree with one kind, seen through a type.
 pub trait AstNode {
@@ -401,6 +402,14 @@ impl Expr {
         match self {
             Expr::Node(kind) => kind.syntax().text(),
             Expr::Str(token) | Expr::Token(token) => token.text(),
+        }
+    }
+
+    /// The source range of the expression's node or literal token.
+    pub fn text_range(&self) -> TextRange {
+        match self {
+            Expr::Node(kind) => kind.syntax().text_range(),
+            Expr::Str(token) | Expr::Token(token) => token.text_range(),
         }
     }
 

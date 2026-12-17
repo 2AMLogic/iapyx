@@ -2335,6 +2335,126 @@ fn positional_and_named_port_connections_are_not_mixed_in_one_instantiation() {
 }
 
 #[test]
+fn an_ordered_connection_with_no_port_at_its_position_is_reported() {
+    // "The port expressions listed for the module instance shall be in the
+    // same order as the ports listed in the module declaration" (§23.3.2.1):
+    // an ordered connection past the last position of the header, an
+    // expression or a blank, has no port to connect to, and each is
+    // reported at the connection.
+    let design = resolve(concat!(
+        "module leaf(input logic a, input logic b); endmodule\n",
+        "module top;\n",
+        "  logic x, y;\n",
+        "  leaf u(x, y, x);\n",
+        "  leaf v(x, y, );\n",
+        "  leaf w[1:0](x, y, , (* keep *) x);\n",
+        "endmodule",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:4:16: error: `leaf` declares 2 ports; ordered connection 3 (`x`) has no port",
+            "t.sv:5:16: error: `leaf` declares 2 ports; ordered connection 3 (blank) has no port",
+            "t.sv:6:21: error: `leaf` declares 2 ports; ordered connection 3 (blank) has no port",
+            "t.sv:6:34: error: `leaf` declares 2 ports; ordered connection 4 (`x`) has no port",
+        ]
+    );
+    // An element that declares no port takes no ordered connection; an
+    // empty list connects none.
+    let design = resolve(concat!(
+        "module leaf; endmodule\n",
+        "module top; logic x; leaf u(x); leaf v(); leaf w( ); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:2:29: error: `leaf` declares no ports; ordered connection 1 (`x`) has no port"],
+    );
+    // A token literal is reported at the literal, even after an attribute
+    // on another line.
+    let design = resolve(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  leaf u((* keep *)\n",
+        "         \"abc\");\n",
+        "  leaf v(null);\n",
+        "  leaf w((* keep *)\n",
+        "         null);\n",
+        "endmodule",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:4:10: error: `leaf` declares no ports; ordered connection 1 (`\"abc\"`) has no port",
+            "t.sv:5:10: error: `leaf` declares no ports; ordered connection 1 (`null`) has no port",
+            "t.sv:7:10: error: `leaf` declares no ports; ordered connection 1 (`null`) has no port",
+        ]
+    );
+    // Fewer ordered connections than ports leave the rest unconnected,
+    // which is no error here.
+    let design = resolve(concat!(
+        "module leaf(input logic a, input logic b); endmodule\n",
+        "module top; logic x; leaf u(x); leaf v(, x); endmodule",
+    ));
+    clean(&design);
+    // An empty slot of a non-ANSI header holds its position: a connection
+    // there has a position, and one past it has no port.
+    let design = resolve(concat!(
+        "module leaf(, p); input p; endmodule\n",
+        "module top; logic x, y, z; leaf u(x, y); leaf v(, x, z); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:2:54: error: `leaf` declares 2 ports; ordered connection 3 (`z`) has no port"],
+    );
+    // A concatenation in a non-ANSI header is one position, which names
+    // no port; a connection past it has no port.
+    let design = resolve(concat!(
+        "module leaf({a, b}); input a; input b; endmodule\n",
+        "module top; logic x, y; leaf u(x, y); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:2:35: error: `leaf` declares one port; ordered connection 2 (`y`) has no port"],
+    );
+    // An interface port is a position too, and a connection past the last
+    // port of the header has none, whichever it would reach.
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface\n",
+        "module leaf(interface ib, input logic c); assign ib.x = c; endmodule\n",
+        "module top; logic c; bus_a a(); leaf u(a, c, c); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:3:46: error: `leaf` declares 2 ports; ordered connection 3 (`c`) has no port"],
+    );
+    // A program is checked as a module is, each instance on its own.
+    let design = resolve(concat!(
+        "program leaf(input logic a); endprogram\n",
+        "module top; logic x, y; leaf u(x, y), v(x, y, y); endmodule",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:2:35: error: `leaf` declares one port; ordered connection 2 (`y`) has no port",
+            "t.sv:2:44: error: `leaf` declares one port; ordered connection 2 (`y`) has no port",
+            "t.sv:2:47: error: `leaf` declares one port; ordered connection 3 (`y`) has no port",
+        ]
+    );
+    // The names of a reported connection are still resolved.
+    let design = resolve(concat!(
+        "module leaf(input logic a, input logic b); endmodule\n",
+        "module top; logic x, y; leaf u(x, y, z); endmodule",
+    ));
+    assert_eq!(
+        rendered(&design),
+        [
+            "t.sv:2:38: error: `leaf` declares 2 ports; ordered connection 3 (`z`) has no port",
+            "t.sv:2:38: error: `z` is not declared: no declaration in this scope, its enclosing scopes, `$unit` or a package import",
+        ]
+    );
+}
+
+#[test]
 fn a_typed_interface_port_takes_its_own_interface_only() {
     let design = resolve(concat!(
         "interface bus_a; logic x; endinterface interface bus_b; logic x; endinterface ",

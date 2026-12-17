@@ -63,8 +63,8 @@ pub mod time;
 pub mod value;
 
 pub use data_type::{
-    ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, Range, RealType,
-    StructType, VectorType,
+    ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, PackedArrayType,
+    Range, RealType, StructType, VectorType,
 };
 pub use diagnostics::Diagnostics;
 pub use evaluator::{Evaluator, Options};

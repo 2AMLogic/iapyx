@@ -14,7 +14,7 @@ use iapyx_syntax::SyntaxKind;
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::constructs::flag;
-use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType, VectorType};
+use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
 use crate::typing::value::Value;
@@ -138,6 +138,7 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
     dimensions.extend(ty.packed_dims().iter().copied().map(Dimension::Fixed));
     let implicit_width = match ty {
         DataType::Vector(vector) if vector.element.width() > 1 => Some(vector.element.width()),
+        DataType::PackedArray(array) => Some(array.width()).filter(|&width| width > 1),
         DataType::Struct(record) if record.packed => Some(record.width()),
         _ => None,
     };
@@ -272,14 +273,9 @@ impl Evaluator<'_> {
             Sign::Unsigned
         };
         let ty = match &evaluated.ty {
-            DataType::Vector(vector) => DataType::Vector(VectorType {
-                sign,
-                ..vector.clone()
-            }),
-            DataType::Struct(record) if record.packed => DataType::Struct(StructType {
-                sign,
-                ..record.clone()
-            }),
+            DataType::Vector(_)
+            | DataType::PackedArray(_)
+            | DataType::Struct(StructType { packed: true, .. }) => evaluated.ty.with_sign(sign),
             other => {
                 return self.error(
                     range,

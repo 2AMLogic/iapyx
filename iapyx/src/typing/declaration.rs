@@ -10,8 +10,8 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{
-    ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, Range, RealType,
-    StructType, VectorType,
+    ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, PackedArrayType,
+    Range, RealType, StructType, VectorType,
 };
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{checked_repeat, checked_total, Context, Evaluator};
@@ -155,14 +155,9 @@ impl Evaluator<'_> {
         {
             let sign = parts.signing.unwrap_or_default();
             return match operand {
-                DataType::Vector(vector) => DataType::Vector(VectorType {
-                    sign,
-                    ..vector.clone()
-                }),
-                DataType::Struct(record) if record.packed => DataType::Struct(StructType {
-                    sign,
-                    ..record.clone()
-                }),
+                DataType::Vector(_)
+                | DataType::PackedArray(_)
+                | DataType::Struct(StructType { packed: true, .. }) => operand.with_sign(sign),
                 _ => {
                     self.error(
                         node.text_range(),
@@ -173,6 +168,28 @@ impl Evaluator<'_> {
             };
         }
         self.type_of_parts(parts, node.text_range())
+    }
+
+    /// A keyword type key is a simple_type (§10.9, §A.2.2.1). Also accept
+    /// the bare string keyword used in the structure example in §10.9.2.
+    pub(crate) fn type_key(&mut self, node: &SyntaxNode, range: TextRange) -> DataType {
+        let mut tokens = node.descendant_tokens().filter(|token| !token.is_trivia());
+        if let Some(token) = tokens.next() {
+            let kind = token.kind();
+            if (kind.is_integer_vector_type()
+                || kind.is_integer_atom_type()
+                || kind.is_non_integer_type()
+                || kind == SyntaxKind::KW_string)
+                && tokens
+                    .next()
+                    .is_some_and(|next| next.kind() == SyntaxKind::COLON)
+            {
+                let mut parts = TypeParts::default();
+                self.type_token(&token, &mut parts);
+                return self.type_of_parts(parts, range);
+            }
+        }
+        self.error(range, "an assignment pattern type key must be a simple type (use a typedef for this data type)").ty
     }
 
     fn type_node(&mut self, child: &SyntaxNode, parts: &mut TypeParts) -> TypeStep {
@@ -336,10 +353,8 @@ impl Evaluator<'_> {
         }
     }
 
-    /// A struct, a union, an enum or a named type with the signing and the
-    /// packed dimensions written outside it: `T [3:0]` is a vector of as
-    /// many of the type's bits as the dimensions hold, and an error when
-    /// that is more than a value may hold.
+    /// Apply the signing and packed dimensions written around a type. A
+    /// typedef can supply the element type and any inner dimensions.
     fn resign(
         &mut self,
         ty: DataType,
@@ -360,11 +375,14 @@ impl Evaluator<'_> {
             }
             return ty;
         };
-        let Some(total) = checked_repeat(width, dims) else {
+        if checked_repeat(width, dims).is_none() {
             return self.error(range, "the type is too wide").ty;
-        };
+        }
         if dims.is_empty() {
             return match (signing, ty) {
+                (Some(sign), DataType::PackedArray(array)) => {
+                    DataType::PackedArray(PackedArrayType { sign, ..array })
+                }
                 (Some(sign), DataType::Vector(vector)) => {
                     DataType::Vector(VectorType { sign, ..vector })
                 }
@@ -374,10 +392,27 @@ impl Evaluator<'_> {
                 (_, other) => other,
             };
         }
-        DataType::vector(
-            total,
-            signing.unwrap_or_else(|| ty.sign().unwrap_or_default()),
-        )
+        // A packed array is unsigned unless it is declared signed, whatever
+        // the sign of its element (IEEE 1800-2017 §7.4.1). The new dimensions
+        // join an element of the same sign; otherwise the element keeps its
+        // own sign beneath the array, and the two are distinct types
+        // (§6.22.1(f)).
+        let sign = signing.unwrap_or_default();
+        match ty {
+            DataType::Vector(mut vector) if vector.sign == sign => {
+                vector.dims.splice(..0, dims.iter().copied());
+                DataType::Vector(vector)
+            }
+            DataType::PackedArray(mut array) if array.sign == sign => {
+                array.dims.splice(..0, dims.iter().copied());
+                DataType::PackedArray(array)
+            }
+            element => DataType::PackedArray(PackedArrayType {
+                element: Box::new(element),
+                dims: dims.to_vec(),
+                sign,
+            }),
+        }
     }
 
     /// A named type resolved through the scope; a name the scope does not
@@ -604,7 +639,7 @@ impl Evaluator<'_> {
             packed,
             union,
             sign,
-            members,
+            members: members.into(),
         })
     }
 
@@ -734,7 +769,7 @@ impl Evaluator<'_> {
         }
         DataType::Enum(EnumType {
             base: Box::new(base),
-            names,
+            names: names.into(),
         })
     }
 
@@ -967,13 +1002,9 @@ impl MapScope {
             }
             ast::Item::Typedef(decl) if !decl.is_forward() => {
                 if let Some((name, ty)) = Evaluator::new(self, diags).typedef(decl) {
-                    if let DataType::Enum(enumeration) = &ty {
-                        for member in &enumeration.names {
-                            let value = Value::Int(member.value.clone(), enumeration.sign());
-                            self.insert(&member.name, Binding::constant(ty.clone(), value));
-                        }
-                    }
-                    self.insert(&name, Binding::Type(ty));
+                    bind_typedef(decl, &name, ty, |name, binding| {
+                        self.insert(name, binding);
+                    });
                 }
             }
             ast::Item::Function(function) => {
@@ -1076,10 +1107,41 @@ impl Resolver for EnumScope<'_> {
 impl Evaluator<'_> {
     /// A typedef: the name it gives its type (IEEE 1800-2017 §6.18). The
     /// dimensions after the name are the type's unpacked dimensions.
-    fn typedef(&mut self, decl: &ast::TypedefDecl) -> Option<(String, DataType)> {
+    pub(super) fn typedef(&mut self, decl: &ast::TypedefDecl) -> Option<(String, DataType)> {
         let node = decl.syntax();
         let name = name_of(node)?;
         let ty = self.type_in(node).unwrap_or(DataType::Error);
         Some((name, self.with_unpackaged(ty, decl.dimensions())))
     }
+}
+
+/// Bind the alias and any enum literals introduced by this declaration (§6.19).
+pub(super) fn bind_typedef(
+    decl: &ast::TypedefDecl,
+    name: &str,
+    ty: DataType,
+    mut insert: impl FnMut(&str, Binding),
+) {
+    if decl
+        .data_type()
+        .and_then(|data_type| data_type.enum_decl())
+        .is_some()
+    {
+        let mut element = &ty;
+        loop {
+            match element {
+                DataType::Array(array) => element = &array.element,
+                DataType::PackedArray(array) => element = &array.element,
+                DataType::Enum(enumeration) => {
+                    for member in enumeration.names.iter() {
+                        let value = Value::Int(member.value.clone(), enumeration.sign());
+                        insert(&member.name, Binding::constant(element.clone(), value));
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    insert(name, Binding::Type(ty));
 }
