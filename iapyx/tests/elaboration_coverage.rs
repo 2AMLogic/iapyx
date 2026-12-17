@@ -9,13 +9,11 @@
 
 mod common;
 
-use common::{code_tables, coverage_table, read};
+use common::{code_tables, coverage_table, crate_dir, defines_function, read};
 use iapyx::design::{Code, ProcessKind, Section, Severity, SourceUnit};
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_syntax::Language;
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 const DOC: &str = "docs/elaboration-coverage.md";
@@ -414,20 +412,6 @@ fn probes() -> BTreeMap<&'static str, Probe> {
     ])
 }
 
-fn crate_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-/// Whether a file of the crate's tests defines a function of a name.
-fn test_defined(file: &str, name: &str) -> bool {
-    fs::read_to_string(crate_dir().join(file))
-        .map(|text| {
-            text.lines()
-                .any(|line| line.contains(&format!("fn {name}(")))
-        })
-        .unwrap_or(false)
-}
-
 fn elaborate_probe(probe: &Probe) -> Elaborated {
     let unit = SourceUnit::file("probe.v", Arc::from(probe.text));
     elaborate(
@@ -618,7 +602,7 @@ fn every_row_names_tests_that_exist() {
                 .unwrap_or_else(|| panic!("{test:?} does not name a test of this crate"));
             let generated = file == HERE_FILE && probes().contains_key(name);
             assert!(
-                generated || test_defined(&format!("tests/{file}"), name),
+                generated || defines_function(&crate_dir().join("tests").join(file), name),
                 "{} does not define `{name}`",
                 row[0]
             );
