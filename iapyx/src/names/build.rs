@@ -323,6 +323,7 @@ impl Builder {
             file,
             scopes: Vec::new(),
             ports: BTreeMap::new(),
+            port_order: Vec::new(),
             modports: BTreeMap::new(),
             reexports: BTreeMap::new(),
             exports: Vec::new(),
@@ -450,7 +451,10 @@ impl Builder {
     }
 
     /// Index the names available for named connections after non-ANSI body
-    /// declarations are known. An unnamed select or concatenation is positional.
+    /// declarations are known, with the order of the header, which an
+    /// ordered connection connects by (IEEE 1800 §23.3.2.1). An unnamed
+    /// select or concatenation is positional only: it holds its position in
+    /// the list and names no port.
     fn index_ports(
         &mut self,
         element: ElementId,
@@ -460,9 +464,10 @@ impl Builder {
     ) {
         for port in ports.ports() {
             if port.child_node(ARG_LIST).is_some() {
-                if let Some(name) = port.child_text(NAME) {
-                    self.declare(scope, name, SymbolKind::PortAlias, port.clone(), file);
-                }
+                let alias = port.child_text(NAME).and_then(|name| {
+                    self.declare(scope, name, SymbolKind::PortAlias, port.clone(), file)
+                });
+                self.elements[element].port_order.push(alias);
                 continue;
             }
             let plain = port.child_node(PATH_EXPR).and_then(|path| {
@@ -470,11 +475,14 @@ impl Builder {
                 let first = children.next()?;
                 (first.kind() == PATH_NAME && children.next().is_none()).then_some(first)
             });
+            let before = self.elements[element].port_order.len();
             for item in port.child_nodes(DECL_ITEM).chain(plain) {
                 let Some(name) = path::identifier(&item) else {
+                    self.elements[element].port_order.push(None);
                     continue;
                 };
                 let Some(&symbol) = self.scopes[scope].symbols.get(&name) else {
+                    self.elements[element].port_order.push(None);
                     continue;
                 };
                 // A header name is a port only when the body declares it as
@@ -486,13 +494,18 @@ impl Builder {
                         .iter()
                         .any(|pending| pending.symbols.contains(&symbol))
                 };
-                if matches!(
+                let port = (matches!(
                     self.symbols[symbol].kind,
                     SymbolKind::Port { .. } | SymbolKind::InterfacePort { .. }
-                ) || (self.symbols[symbol].kind == SymbolKind::Var && named_type())
-                {
-                    self.elements[element].ports.insert(name, symbol);
+                ) || (self.symbols[symbol].kind == SymbolKind::Var && named_type()))
+                .then_some(symbol);
+                if let Some(port) = port {
+                    self.elements[element].ports.insert(name, port);
                 }
+                self.elements[element].port_order.push(port);
+            }
+            if self.elements[element].port_order.len() == before {
+                self.elements[element].port_order.push(None);
             }
         }
     }

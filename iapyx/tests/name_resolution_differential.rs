@@ -20,12 +20,11 @@
 //! interface port, which has the interface its connection names in each
 //! instance of the element that declares it (§25.3.3). Icarus Verilog 13.0
 //! reads no interface port, so Verilator 5.054 is their one reference: it
-//! agrees on the programs of `interface_ports_agree_with_verilator`, and
-//! where it differs from the standard, in
+//! agrees on the programs of `interface_ports_agree_with_verilator`, those
+//! connected by position (§23.3.2.1) included, and where it differs from
+//! the standard, in
 //! `interface_port_disagreements_with_verilator_follow_the_standard`, the
-//! resolver follows the standard. A port connected by position is not
-//! resolved yet, which `a_generic_interface_port_connected_by_position_is_not_resolved_yet`
-//! holds the resolver to saying.
+//! resolver follows the standard.
 //!
 //! The programs are about upward name referencing from an element that is
 //! instantiated more than once (IEEE 1800 §23.8): each instance of `child`
@@ -542,8 +541,9 @@ fn check_ports(scratch: &str, programs: &[Port<'_>]) {
 
 /// Verilator 5.054 reads a generic interface port and resolves it through
 /// its connection in each instance of the element that declares it (IEEE
-/// 1800 §25.3.3), as the resolver does. These are the programs it elaborates
-/// and the resolver reports nothing about, and the programs both refuse.
+/// 1800 §25.3.3), as the resolver does, by name as by position (§23.3.2.1).
+/// These are the programs it elaborates and the resolver reports nothing
+/// about, and the programs both refuse.
 #[test]
 fn interface_ports_agree_with_verilator() {
     check_ports(
@@ -710,7 +710,7 @@ fn interface_ports_agree_with_verilator() {
             name: "top_level_port_nothing_connects",
             program: "module top(interface ib); assign ib.x = 1; endmodule\n",
             verilator: "Parameter type without default value is never given value",
-            ours: &["`ib` is a generic interface port, and no named connection gives it an interface (ib.x)"],
+            ours: &["`ib` is a generic interface port, and nothing is connected to it (ib.x)"],
         },
         Port {
             name: "open_port_a_member_is_read_through",
@@ -719,7 +719,7 @@ fn interface_ports_agree_with_verilator() {
                 "module top; leaf u(.ib()); endmodule\n",
             ),
             verilator: "Interface port 'ib' is not connected",
-            ours: &["`ib` is a generic interface port, and no named connection gives it an interface (ib.x)"],
+            ours: &["`ib` is a generic interface port, and nothing is connected to it (ib.x)"],
         },
         Port {
             name: "typed_port_wired_to_another_interface",
@@ -756,6 +756,236 @@ fn interface_ports_agree_with_verilator() {
             verilator: "Illegal port connection 'ib'",
             ours: &["instance array `arr` requires an index (arr)"],
         },
+        // A connection by position gives the port at that position in the
+        // header what a connection by name gives it (§23.3.2.1).
+        Port {
+            name: "instance_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a a(); leaf u(a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "modport_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; modport m (input x); endinterface\n",
+                "module leaf(interface ib); wire w = ib.x; endmodule\n",
+                "module top; bus_a a(); leaf u(a.m); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "position_after_a_data_port",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib, input logic c); assign ib.x = c; endmodule\n",
+                "module top; logic c; bus_a a(); leaf u(a, c); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "position_before_a_data_port",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(input logic c, interface ib); assign ib.x = c; endmodule\n",
+                "module top; logic c; bus_a a(); leaf u(c, a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "passed_through_a_port_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module mid(interface ib); leaf u(ib); endmodule\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a a(); mid m(a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "element_of_an_instance_array_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a arr[2](); leaf u(arr[1]); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "array_of_interface_ports_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib[2]); wire w = ib[1].x; endmodule\n",
+                "module top; bus_a arr[2](); leaf u(arr); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "two_instances_connected_by_position_to_distinct_interfaces",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "interface bus_b; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a a(); bus_b b(); leaf u(a); leaf v(b); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "non_ansi_interface_port_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(p, c);\n",
+                "  bus_a p;\n",
+                "  input c;\n",
+                "  wire w = p.x & c;\n",
+                "endmodule\n",
+                "module top; logic c; bus_a a(); leaf u(a, c); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_in_a_generate_block_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; if (1) begin : g bus_a a(); leaf u(a); end endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        // The example of §25.5.3.
+        Port {
+            name: "modports_of_the_2553_example_connected_by_position",
+            program: concat!(
+                "interface simple_bus (input logic clk);\n",
+                "logic req, gnt;\n",
+                "modport slave (input req, clk, output gnt);\n",
+                "modport master (input gnt, clk, output req);\n",
+                "endinterface: simple_bus\n",
+                "module memMod(interface a);\n",
+                "always @(posedge a.clk) a.gnt <= a.req;\n",
+                "endmodule\n",
+                "module cpuMod(interface b);\n",
+                "wire w = b.req & b.clk;\n",
+                "endmodule\n",
+                "module top;\n",
+                "logic clk = 0;\n",
+                "simple_bus sb_intf(clk);\n",
+                "memMod mem(sb_intf.slave);\n",
+                "cpuMod cpu(sb_intf.master);\n",
+                "endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        // What reaches an interface port by position is what reaches it by
+        // name (§25.3), and an interface port cannot be left unconnected
+        // (§23.3.3.4).
+        Port {
+            name: "blank_connection_to_a_generic_port",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib, input logic c); assign ib.x = c; endmodule\n",
+                "module top; logic c; bus_a a(); leaf u(, c); endmodule\n",
+            ),
+            verilator: "Interface port 'ib' is not connected to interface/modport pin expression",
+            ours: &["`ib` is a generic interface port, and nothing is connected to it (ib.x)"],
+        },
+        Port {
+            name: "typed_port_wired_by_position_to_another_interface",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "interface bus_b; logic x; endinterface\n",
+                "module leaf(bus_a p); wire w = p.x; endmodule\n",
+                "module top; bus_b b(); leaf u(b); endmodule\n",
+            ),
+            verilator: "Interface 'bus_a' not connected",
+            ours: &["`b` is an instance of interface `bus_b`; the port `p` of `leaf` is an instance of interface `bus_a` (b)"],
+        },
+        Port {
+            name: "a_net_connected_by_position_to_a_generic_port",
+            program: concat!(
+                "module leaf(interface ib); endmodule\n",
+                "module top; wire w; leaf u(w); endmodule\n",
+            ),
+            verilator: "Generic interfaces can only connect to an interface",
+            ours: &["`w` is a net; the port `ib` of `leaf` is an interface port (w)"],
+        },
+        Port {
+            name: "a_module_instance_connected_by_position",
+            program: concat!(
+                "module other; endmodule\n",
+                "module leaf(interface ib); endmodule\n",
+                "module top; other o(); leaf u(o); endmodule\n",
+            ),
+            verilator: "Expected an interface but 'o' is not an interface",
+            ours: &["`o` is an instance of module `other`; the port `ib` of `leaf` is an interface port (o)"],
+        },
+        Port {
+            name: "a_concatenation_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); endmodule\n",
+                "module top; bus_a a(); leaf u({a}); endmodule\n",
+            ),
+            verilator: "Expected an interface but '' is not an interface",
+            ours: &["`{a}` is not an interface instance, a modport or an interface port; the port `ib` of `leaf` is an interface port ({a})"],
+        },
+        Port {
+            name: "a_modport_the_interface_lacks_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; modport m (input x); endinterface\n",
+                "interface bus_b; logic x; endinterface\n",
+                "module leaf(interface.m ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_b b(); leaf u(b); endmodule\n",
+            ),
+            verilator: "Modport not found under interface 'bus_b'",
+            ours: &["interface `bus_b` has no modport `m`, which the port `ib` of `leaf` names (b)"],
+        },
+        Port {
+            name: "one_of_two_instances_left_unconnected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a a(); leaf u(a); leaf v(); endmodule\n",
+            ),
+            verilator: "Interface port 'ib' is not connected to interface/modport pin expression",
+            ours: &["`ib` is a generic interface port, and nothing is connected to it in the instance `top.v` (ib.x)"],
+        },
+        Port {
+            name: "member_missing_in_one_of_two_instances_wired_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "interface bus_b; logic x; logic y; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; assign ib.y = 1; endmodule\n",
+                "module top; bus_a a(); bus_b b(); leaf u(a); leaf v(b); endmodule\n",
+            ),
+            verilator: "Can't find definition of 'y'",
+            ours: &["`y` is not declared in interface `bus_a` (ib.y in the instance `top.u`)"],
+        },
+        // "Positional and named module port connections shall not be mixed
+        // in the same module instantiation" (§23.3.2).
+        Port {
+            name: "positional_and_named_connections_mixed",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib, input logic c); assign ib.x = c; endmodule\n",
+                "module top; logic c; bus_a a(); leaf u(c, .ib(a)); endmodule\n",
+            ),
+            verilator: "Mixing positional and .*/named instantiation connection",
+            ours: &["positional and named port connections shall not be mixed in one instantiation of `leaf`"],
+        },
     ]);
 }
 
@@ -765,7 +995,9 @@ fn interface_ports_agree_with_verilator() {
 /// used"; Verilator accepts `.ib` and `.*`. §23.8 and §25.3.3: an upward name
 /// reaches a generic interface port of an enclosing instance, and §25.3
 /// lets the actual of an interface port be a hierarchical reference to an
-/// interface instance; Verilator refuses both.
+/// interface instance; Verilator refuses both. §25.5.3 connects a modport to
+/// a generic interface port, by name as by position, to restrict the members
+/// the port reaches; Verilator accepts a member outside the modport.
 #[test]
 fn interface_port_disagreements_with_verilator_follow_the_standard() {
     check_ports(
@@ -812,27 +1044,15 @@ fn interface_port_disagreements_with_verilator_follow_the_standard() {
             verilator: "Expected an interface but 'a' is not an interface",
             ours: &[],
         },
-    ]);
-}
-
-/// A generic interface port connected by position, `leaf u(a)`, gets no
-/// interface yet: the resolver matches no ordered connection to a port
-/// (§23.3.2), and says so where a member of the port is read. IEEE
-/// 1800-2017 permits the connection, and its own example in §25.5.4 uses
-/// one; Verilator 5.054 elaborates the program.
-#[test]
-fn a_generic_interface_port_connected_by_position_is_not_resolved_yet() {
-    check_ports(
-        "interface-port-position",
-        &[Port {
-            name: "positional_connection",
+        Port {
+            name: "member_outside_the_modport_a_positional_connection_names",
             program: concat!(
-                "interface bus_a; logic x; endinterface\n",
-                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
-                "module top; bus_a a(); leaf u(a); endmodule\n",
+                "interface bus_a; logic x; logic y; modport m (input x); endinterface\n",
+                "module leaf(interface ib); wire w = ib.y; endmodule\n",
+                "module top; bus_a a(); leaf u(a.m); endmodule\n",
             ),
             verilator: "",
-            ours: &["`ib` is a generic interface port, and the interface of a port connected by position is not resolved yet (ib.x)"],
-        }],
-    );
+            ours: &["`y` is not declared in modport `m` of interface `bus_a`, the port `ib` names (ib.y)"],
+        },
+    ]);
 }

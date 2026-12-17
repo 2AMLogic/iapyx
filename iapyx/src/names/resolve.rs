@@ -149,23 +149,20 @@ enum Head {
 }
 
 /// What an instantiation connects to an interface port in one instance of
-/// the element that declares it (IEEE 1800 §25.3).
+/// the element that declares it (IEEE 1800 §25.3). A connection is named or
+/// at the position of the port in the header (§23.3.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Connection {
     /// An instance of an interface, a modport of one, or an interface port
     /// of the instantiating element; the modport when the connection names
     /// one.
     Interface(ElementId, Option<String>),
-    /// No named connection gives the port an interface: it is omitted, left
-    /// open, or connected by position, which the resolver does not match to
-    /// a port. The port `port` of the instance `site` is the one no named
-    /// connection gives an interface: this port, or the generic interface
-    /// port of an enclosing instance that this port is connected on to.
-    Open {
-        port: SymbolId,
-        site: InstanceId,
-        positioned: bool,
-    },
+    /// Nothing is connected to the port: it is omitted, left open, or its
+    /// positional connection is blank (§23.3.2.1). The port `port` of the
+    /// instance `site` is the one nothing is connected to: this port, or
+    /// the generic interface port of an enclosing instance that this port
+    /// is connected on to.
+    Open { port: SymbolId, site: InstanceId },
     /// The expression does not resolve; its own reference says so.
     Unresolved,
     /// The expression is wrong for the port.
@@ -889,7 +886,8 @@ impl Builder {
     }
 
     /// A named body type can make a non-ANSI header name an interface
-    /// port. Any candidate still classified as a variable is internal.
+    /// port. Any candidate still classified as a variable is internal, and
+    /// keeps a position in the header that no port occupies.
     fn finalize_ports(&mut self, element: ElementId) {
         let invalid: Vec<_> = self.elements[element]
             .ports
@@ -897,6 +895,11 @@ impl Builder {
                 self.symbols[*symbol].kind == SymbolKind::Var
             })
             .collect();
+        for slot in &mut self.elements[element].port_order {
+            if slot.is_some_and(|symbol| self.symbols[symbol].kind == SymbolKind::Var) {
+                *slot = None;
+            }
+        }
         for (name, symbol) in invalid {
             let declaration = &self.symbols[symbol];
             self.error(
@@ -1283,11 +1286,15 @@ impl Builder {
         }
     }
 
-    /// Checks the named connections of an instantiation against the element
-    /// it instantiates (IEEE 1800 §23.3.2, §23.10): a named port or parameter
-    /// the element does not declare is an error, and `.*` binds each port the
-    /// instantiation does not name to the same name in the instantiating
-    /// scope. Compatibility of the connected types is not checked here.
+    /// Checks the connections of an instantiation against the element it
+    /// instantiates (IEEE 1800 §23.3.2, §23.10): a named port or parameter
+    /// the element does not declare is an error, positional and named port
+    /// connections are not mixed in one instantiation, `.*` binds each port
+    /// the instantiation does not name to the same name in the instantiating
+    /// scope, and an ordered connection reaches the port at its position in
+    /// the header (§23.3.2.1). What is connected to an interface port is
+    /// checked, by name and by position; the compatibility of the other
+    /// ports is not.
     fn check_connections(&mut self, scope: ScopeId, file: FileId, inst: &SyntaxNode) {
         let Some(type_node) = inst.child_node(PATH_EXPR) else {
             return;
@@ -1348,11 +1355,40 @@ impl Builder {
             };
             let mut named = BTreeSet::new();
             let mut wildcard = None;
-            for connection in connections.child_nodes(PORT_CONNECTION) {
+            // Whether the connections are by name; positional and named
+            // connections are not mixed (§23.3.2), and the first connection
+            // written in the other form is reported.
+            let mut by_name: Option<bool> = None;
+            let mut mixed = false;
+            for (position, connection) in connections.child_nodes(PORT_CONNECTION).enumerate() {
                 let dot = connection
                     .children_with_tokens()
                     .any(|element| element.kind() == DOT);
+                if by_name.is_some_and(|first| first != dot) && !mixed {
+                    mixed = true;
+                    self.error(
+                        file,
+                        connection.text_range(),
+                        format!(
+                            "positional and named port connections shall not be mixed in one instantiation of `{type_name}`"
+                        ),
+                    );
+                }
+                by_name.get_or_insert(dot);
                 if !dot {
+                    // The port an ordered connection reaches is the one at
+                    // its position in the header (§23.3.2.1).
+                    let port = self.elements[element]
+                        .port_order
+                        .get(position)
+                        .copied()
+                        .flatten()
+                        .filter(|&port| {
+                            matches!(self.symbols[port].kind, SymbolKind::InterfacePort { .. })
+                        });
+                    if let Some(port) = port {
+                        self.check_interface_connection(file, &instance, port);
+                    }
                     continue;
                 }
                 match connection.child_node(NAME) {
@@ -2094,8 +2130,8 @@ impl Builder {
     /// 1800 §25.3.3). As with an upward search, an element instantiated more
     /// than once resolves the port in each of its instances, so one member
     /// may be declared by the interface of some connections and not of
-    /// others. A port that no named connection gives an interface is
-    /// reported where its member is read, in each instance that reads it.
+    /// others. A port nothing is connected to is reported where its member
+    /// is read, in each instance that reads it.
     fn generic_port(
         &mut self,
         scope: ScopeId,
@@ -2121,9 +2157,8 @@ impl Builder {
                 Connection::Open {
                     port: origin,
                     site: at,
-                    positioned,
                 } => {
-                    open.push((site, origin, at, positioned));
+                    open.push((site, origin, at));
                     None
                 }
                 _ => None,
@@ -2135,10 +2170,9 @@ impl Builder {
     }
 
     /// The diagnostics for a generic interface port `port` whose member is
-    /// read where no named connection gives it an interface. `open` holds
-    /// each instance that reads it, with the port no connection gives an
-    /// interface, the instance of it, and whether that port is connected by
-    /// position: the port is this port itself, or a port of an enclosing
+    /// read where nothing is connected to it. `open` holds each instance
+    /// that reads it, with the port nothing is connected to and the instance
+    /// of it: the port is this port itself, or a port of an enclosing
     /// instance it is connected on to. No instance is named when all
     /// `total` of them read so; the ones that do are named otherwise.
     fn unconnected(
@@ -2147,57 +2181,42 @@ impl Builder {
         node: &SyntaxNode,
         text: &str,
         port: SymbolId,
-        open: &[(InstanceId, SymbolId, InstanceId, bool)],
+        open: &[(InstanceId, SymbolId, InstanceId)],
         total: usize,
     ) {
         let name = self.symbols[port].name.clone();
-        for positioned in [false, true] {
-            let direct: Vec<InstanceId> = open
-                .iter()
-                .filter(|(_, origin, _, by_position)| *origin == port && *by_position == positioned)
-                .map(|(site, _, _, _)| *site)
-                .collect();
-            if direct.is_empty() {
-                continue;
-            }
+        let direct: Vec<InstanceId> = open
+            .iter()
+            .filter(|(_, origin, _)| *origin == port)
+            .map(|(site, _, _)| *site)
+            .collect();
+        if !direct.is_empty() {
             let named = self.named_unless_all(&direct, total);
-            let unconnected = if positioned {
-                "the interface of a port connected by position is not resolved yet"
-            } else {
-                "no named connection gives it an interface"
-            };
             self.error(
                 file,
                 node.text_range(),
-                format!("`{name}` is a generic interface port, and {unconnected}{named} ({text})"),
+                format!("`{name}` is a generic interface port, and nothing is connected to it{named} ({text})"),
             );
         }
-        let mut passed_on: Vec<(SymbolId, InstanceId, bool, Vec<InstanceId>)> = Vec::new();
-        for &(site, origin, at, positioned) in open.iter().filter(|(_, origin, ..)| *origin != port)
-        {
+        let mut passed_on: Vec<(SymbolId, InstanceId, Vec<InstanceId>)> = Vec::new();
+        for &(site, origin, at) in open.iter().filter(|(_, origin, _)| *origin != port) {
             match passed_on
                 .iter_mut()
-                .find(|(first, instance, by_position, _)| {
-                    *first == origin && *instance == at && *by_position == positioned
-                }) {
-                Some((_, _, _, sites)) => sites.push(site),
-                None => passed_on.push((origin, at, positioned, vec![site])),
+                .find(|(first, instance, _)| *first == origin && *instance == at)
+            {
+                Some((_, _, sites)) => sites.push(site),
+                None => passed_on.push((origin, at, vec![site])),
             }
         }
-        for (origin, at, positioned, sites) in passed_on {
+        for (origin, at, sites) in passed_on {
             let named = self.named_unless_all(&sites, total);
             let origin = self.symbols[origin].name.clone();
             let at = self.hierarchical_path(at);
-            let unconnected = if positioned {
-                "whose connection by position is not resolved yet"
-            } else {
-                "which has nothing connected to it"
-            };
             self.error(
                 file,
                 node.text_range(),
                 format!(
-                    "`{name}` is connected to the generic interface port `{origin}` of the instance `{at}`, {unconnected}{named} ({text})"
+                    "`{name}` is connected to the generic interface port `{origin}` of the instance `{at}`, which has nothing connected to it{named} ({text})"
                 ),
             );
         }
@@ -2218,27 +2237,33 @@ impl Builder {
     /// modport of one, or an interface port of the instantiating element. A
     /// named connection gives its expression; `.name` and `.*` read the name
     /// of the port where the instantiation is written (§23.3.2.3,
-    /// §23.3.2.4), which no generic interface port takes (§25.3.3). The
-    /// names of the expression are read silently: its own reference says
-    /// what does not resolve.
+    /// §23.3.2.4), which no generic interface port takes (§25.3.3). An
+    /// ordered connection gives the expression at the position of the port
+    /// in the header (§23.3.2.1), and a blank one leaves the port
+    /// unconnected. The names of the expression are read silently: its own
+    /// reference says what does not resolve.
     fn connection(&mut self, port: SymbolId, site: InstanceId) -> Connection {
         let name = self.symbols[port].name.clone();
         // A top-level instance has no instantiation that connects it.
         let Some(declaration) = self.instances[site].symbol else {
-            return Connection::Open {
-                port,
-                site,
-                positioned: false,
-            };
+            return Connection::Open { port, site };
         };
+        // An ordered connection reaches the port at its position in the header.
+        let position = self
+            .element_of(self.symbols[port].scope)
+            .and_then(|element| {
+                self.elements[element]
+                    .port_order
+                    .iter()
+                    .position(|slot| *slot == Some(port))
+            });
         let mut wildcard = None;
         let mut named = None;
-        // An ordered connection may be the port's; none is matched to a port.
-        let mut ordered = false;
+        let mut ordered = None;
         if let Some(connections) = ast::Instance::cast(self.symbols[declaration].node.clone())
             .and_then(|i| i.connections())
         {
-            for connection in connections.connections() {
+            for (index, connection) in connections.connections().enumerate() {
                 let node = connection.syntax();
                 if connection.is_wildcard() {
                     wildcard = Some(node.clone());
@@ -2251,22 +2276,26 @@ impl Builder {
                 {
                     named = Some(node.clone());
                     break;
-                } else if !connection.is_named() && !connection.is_empty() {
-                    ordered = true;
+                } else if !connection.is_named() && Some(index) == position {
+                    ordered = Some(connection);
                 }
             }
         }
-        let open = Connection::Open {
-            port,
-            site,
-            positioned: ordered,
-        };
+        let open = Connection::Open { port, site };
         let file = self.symbols[declaration].file;
         let scope = self.instances[site].scope;
         let Some(connection) = named else {
-            return match wildcard {
-                Some(connection) => self.implicit(port, site, scope, &connection),
-                None => open,
+            return match (ordered, wildcard) {
+                // An expression at the position of the port, read as a named
+                // connection's is.
+                (Some(connection), _) if connection.expr().is_some() => {
+                    self.expression(port, site, scope, file, connection.syntax())
+                }
+                // A blank one leaves the port unconnected, an attribute
+                // instance written in it notwithstanding.
+                (Some(_), _) => open,
+                (None, Some(connection)) => self.implicit(port, site, scope, &connection),
+                (None, None) => open,
             };
         };
         // `.p` reads the name of the port.
@@ -2275,19 +2304,30 @@ impl Builder {
         };
         // `.p()` is open.
         let Some(arg) = args.child_node(ARG) else {
-            return Connection::Open {
-                port,
-                site,
-                positioned: false,
-            };
+            return open;
         };
-        let Some(expr) = arg
+        self.expression(port, site, scope, file, &arg)
+    }
+
+    /// The interface the expression gives the port, read where the
+    /// instantiation is written: `.p(expr)`, or the expression at the
+    /// position of the port. `holder` is the node written around the
+    /// expression.
+    fn expression(
+        &mut self,
+        port: SymbolId,
+        site: InstanceId,
+        scope: ScopeId,
+        file: FileId,
+        holder: &SyntaxNode,
+    ) -> Connection {
+        let Some(expr) = holder
             .child_node(EXPR)
             .and_then(|expr| expr.child_node(PATH_EXPR))
         else {
             return self.other(
-                arg.text(),
-                arg.text_range(),
+                holder.text(),
+                holder.text_range(),
                 "not an interface instance, a modport or an interface port".to_owned(),
             );
         };
@@ -3010,14 +3050,13 @@ impl Builder {
                             Connection::Open {
                                 port: origin,
                                 site: at,
-                                positioned,
                             } => {
                                 self.unconnected(
                                     file,
                                     &segment.node,
                                     text,
                                     port,
-                                    &[(site, origin, at, positioned)],
+                                    &[(site, origin, at)],
                                     1,
                                 );
                                 return None;

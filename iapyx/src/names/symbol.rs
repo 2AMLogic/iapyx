@@ -106,6 +106,10 @@ pub struct Element {
     /// Named ports as seen by an instantiation. An explicit external name
     /// belongs to this namespace even when the body uses a different name.
     pub ports: BTreeMap<String, SymbolId>,
+    /// The ports in the order the header lists them, each at the position an
+    /// ordered connection reaches it by (IEEE 1800 §23.3.2.1); `None` where
+    /// the header lists a name that is no port.
+    pub port_order: Vec<Option<SymbolId>>,
     /// The modports, for an interface.
     pub modports: BTreeMap<String, Modport>,
     /// Imported declarations this package makes visible through an export.
