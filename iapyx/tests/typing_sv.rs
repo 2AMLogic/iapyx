@@ -1092,34 +1092,67 @@ fn packed_struct_array_slice_queries_propagate_evaluation_limits() {
     }
 }
 
-/// Named vectors with matching signing retain their packed dimensions. Arrays
-/// of enums and packed unions retain their declared element type for type
-/// matching, but their queries and selects still use the total bit width.
+/// A packed array keeps the element it repeats, whatever packed type that
+/// is: an enum, a typedef'd vector, an integer atom type, a vector of
+/// another signing or a packed union, as it keeps a packed struct (IEEE
+/// 1800-2017 §7.4.1). The array query functions read the declared range of
+/// the array first and the element's own after it, and an index gives the
+/// element in its own type (§11.5.1, §20.7). A named vector of the array's
+/// signing joins its dimensions to the array's, and reads the same bounds.
+/// Icarus Verilog 13.0 and Verilator 5.054 print these bounds and element
+/// values for variables of the same declared types. They part ways on
+/// `$dimensions` of a union array: a packed union is one vector, whose bit
+/// range is a dimension, so the count is 2 here and in Icarus Verilog. The
+/// slices follow the packed struct arrays, whose note in
+/// `docs/typing-coverage.md` records where each reference differs.
 #[test]
-fn packed_arrays_of_other_elements_read_as_they_did() {
+fn packed_arrays_of_other_elements_keep_their_element_and_bounds() {
     let scope = scope_of_sv(
         "localparam logic [1:0][3:0] M = 8'hA5; localparam logic [3:0] N = 4'h5; \
-         typedef enum logic [1:0] { E0, E1 } e_t; typedef e_t [1:0] ea_t; localparam ea_t EV = 4'b0110; \
-         localparam bit [1:0][3:0] B = 8'hA5; localparam e_t E = E1; \
-         typedef logic [3:0] nib_t; typedef nib_t [1:0] two_t; localparam two_t TV = 8'hA5; \
+         localparam bit [1:0][3:0] B = 8'hA5; \
+         typedef enum logic [1:0] { E0, E1, E2 } E; typedef E [1:0] EA; localparam EA ev = 4'b1001; \
+         typedef logic [7:0] T; typedef T [3:0] TA; localparam TA tv = 32'h12345678; \
+         typedef union packed { logic [3:0] u; } U; typedef U [1:0] UA; localparam UA uv = 8'hA5; \
          typedef logic signed [3:0] snib_t; typedef snib_t [1:0] signed_elements_t; localparam signed_elements_t SE = 8'hA5; \
-         typedef union packed { logic [3:0] u; } u_t; typedef u_t [1:0] ua_t; localparam ua_t UV = 8'hA5;",
+         typedef E [2:1][1:0] E2A; localparam E2A ev2 = 8'b10000110; \
+         typedef E [0:1] EASC; localparam EASC easc = 4'b0110; \
+         typedef int TI; typedef TI [1:0] TIA; localparam TIA tia = 64'h123456789; \
+         typedef enum { EA0, EA1 } EI; typedef EI [1:0] EIA; \
+         int pos;",
     );
     let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let named = |name: &str| match scope.get(name) {
+        Some(Binding::Type(ty)) => ty.clone(),
+        _ => panic!("`{name}` is not a type"),
+    };
+    let (enumeration, byte, union, signed_nibble) =
+        (named("E"), named("T"), named("U"), named("snib_t"));
     assert_eq!(
         ty("M"),
         vector(
             ElementType::Logic,
             Sign::Unsigned,
-            &[Range::new(1, 0), Range::new(3, 0)]
+            &[Range::new(1, 0), Range::new(3, 0)],
         )
     );
     assert_eq!(ty("N"), DataType::vector(4, Sign::Unsigned));
-    assert_eq!(ty("TV"), ty("M"));
-    for (name, element) in [("EV", "e_t"), ("UV", "u_t"), ("SE", "snib_t")] {
-        let Some(Binding::Type(element)) = scope.get(element) else {
-            panic!("missing element type for {name}");
-        };
+    // The dimensions written around a named vector of the same signing join
+    // its own, and the array reads the bounds of both.
+    assert_eq!(byte, DataType::vector(8, Sign::Unsigned));
+    assert_eq!(
+        ty("tv"),
+        vector(
+            ElementType::Logic,
+            Sign::Unsigned,
+            &[Range::new(3, 0), Range::new(7, 0)],
+        )
+    );
+    for (name, element) in [
+        ("ev", &enumeration),
+        ("uv", &union),
+        ("SE", &signed_nibble),
+        ("tia", &DataType::int()),
+    ] {
         assert_eq!(
             ty(name),
             DataType::PackedArray(PackedArrayType {
@@ -1130,7 +1163,20 @@ fn packed_arrays_of_other_elements_read_as_they_did() {
             "{name}"
         );
     }
+    assert_eq!(
+        ty("ev2"),
+        DataType::PackedArray(PackedArrayType {
+            element: Box::new(enumeration.clone()),
+            dims: vec![Range::new(2, 1), Range::new(1, 0)],
+            sign: Sign::Unsigned,
+        })
+    );
+    assert_eq!(
+        ty("ev").to_string(),
+        "enum logic [1:0] { E0, E1, E2 } [1:0]"
+    );
     for (expression, expected) in [
+        // A vector of several dimensions reads as it did.
         ("$left(M)", 1),
         ("$right(M)", 0),
         ("$size(M)", 2),
@@ -1139,21 +1185,82 @@ fn packed_arrays_of_other_elements_read_as_they_did() {
         ("$left(N)", 3),
         ("$size(N)", 4),
         ("$dimensions(N)", 1),
+        // An enum alone reads as its base type.
         ("$left(E)", 1),
         ("$right(E)", 0),
         ("$size(E)", 2),
-        ("$left(EV)", 3),
-        ("$right(EV)", 0),
-        ("$size(EV)", 4),
-        ("$dimensions(EV)", 1),
-        ("$left(TV)", 1),
-        ("$size(TV)", 2),
-        ("$dimensions(TV)", 2),
-        ("$left(SE)", 7),
-        ("$dimensions(SE)", 1),
-        ("$left(UV)", 7),
-        ("$size(UV)", 8),
-        ("$dimensions(UV)", 1),
+        ("$dimensions(E)", 1),
+        // The array's range comes first, then the element's.
+        ("$left(ev)", 1),
+        ("$right(ev)", 0),
+        ("$size(ev)", 2),
+        ("$dimensions(ev)", 2),
+        ("$left(ev, 2)", 1),
+        ("$right(ev, 2)", 0),
+        ("$size(ev, 2)", 2),
+        ("$high(ev)", 1),
+        ("$low(ev)", 0),
+        ("$increment(ev)", 1),
+        ("$unpacked_dimensions(ev)", 0),
+        ("$bits(ev)", 4),
+        ("$left(tv)", 3),
+        ("$right(tv)", 0),
+        ("$size(tv)", 4),
+        ("$dimensions(tv)", 2),
+        ("$left(tv, 2)", 7),
+        ("$right(tv, 2)", 0),
+        ("$size(tv, 2)", 8),
+        ("$bits(tv)", 32),
+        ("$left(uv)", 1),
+        ("$right(uv)", 0),
+        ("$size(uv)", 2),
+        ("$dimensions(uv)", 2),
+        ("$left(uv, 2)", 3),
+        ("$right(uv, 2)", 0),
+        ("$size(uv, 2)", 4),
+        ("$bits(uv)", 8),
+        ("$dimensions(U)", 1),
+        ("$left(U)", 3),
+        ("$size(U)", 4),
+        ("$left(SE)", 1),
+        ("$right(SE)", 0),
+        ("$size(SE)", 2),
+        ("$dimensions(SE)", 2),
+        ("$left(SE, 2)", 3),
+        ("$right(SE, 2)", 0),
+        ("$size(SE, 2)", 4),
+        // Each packed dimension counts, and an ascending range counts down.
+        ("$left(ev2)", 2),
+        ("$right(ev2)", 1),
+        ("$size(ev2)", 2),
+        ("$dimensions(ev2)", 3),
+        ("$left(ev2, 2)", 1),
+        ("$right(ev2, 2)", 0),
+        ("$size(ev2, 2)", 2),
+        ("$size(ev2, 3)", 2),
+        ("$increment(ev2)", 1),
+        ("$bits(ev2)", 8),
+        ("$left(easc)", 0),
+        ("$right(easc)", 1),
+        ("$size(easc)", 2),
+        ("$increment(easc)", -1),
+        ("$dimensions(easc)", 2),
+        // An integer atom element has its implicit bit range, as an `int`
+        // does, and so has an enum whose base type is `int`.
+        ("$left(tia)", 1),
+        ("$right(tia)", 0),
+        ("$size(tia)", 2),
+        ("$dimensions(tia)", 2),
+        ("$left(tia, 2)", 31),
+        ("$right(tia, 2)", 0),
+        ("$size(tia, 2)", 32),
+        ("$bits(tia)", 64),
+        ("$left(EIA)", 1),
+        ("$size(EIA)", 2),
+        ("$dimensions(EIA)", 2),
+        ("$left(EIA, 2)", 31),
+        ("$size(EIA, 2)", 32),
+        ("$bits(EIA)", 64),
     ] {
         assert_eq!(
             eval_sv(&scope, expression).to_i128(),
@@ -1161,18 +1268,156 @@ fn packed_arrays_of_other_elements_read_as_they_did() {
             "{expression}"
         );
     }
-    assert_eq!(eval_sv(&scope, "M[1]").to_string(), "4'b1010");
-    assert_eq!(eval_sv(&scope, "M[1:0]").to_string(), "8'b10100101");
-    assert_eq!(eval_sv(&scope, "B[2]").to_string(), "4'b0000");
-    assert_eq!(typed_sv(&scope, "EV[1]"), DataType::logic());
-    for expression in ["EV[1]", "UV[5]", "SE[5]"] {
+    assert_eq!(typed_sv(&scope, "$left(ev)"), DataType::int());
+    // An index gives the element in its own type, with its own signedness.
+    assert_eq!(typed_sv(&scope, "ev[1]"), enumeration);
+    assert_eq!(typed_sv(&scope, "tv[1]"), byte);
+    assert_eq!(typed_sv(&scope, "uv[1]"), union);
+    assert_eq!(typed_sv(&scope, "SE[1]"), signed_nibble);
+    assert_eq!(typed_sv(&scope, "tia[1]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "ev[pos]"), enumeration);
+    for (expression, expected) in [
+        ("ev[1]", "2'b10"),
+        ("ev[0]", "2'b01"),
+        ("tv[1]", "8'b01010110"),
+        ("tv[0]", "8'b01111000"),
+        ("tv[3]", "8'b00010010"),
+        ("tv[2]", "8'b00110100"),
+        ("uv[1]", "4'b1010"),
+        ("uv[0]", "4'b0101"),
+        ("SE[1]", "4'b1010"),
+        ("SE[0]", "4'b0101"),
+        ("tia[1]", "32'b00000000000000000000000000000001"),
+        ("tia[0]", "32'b00100011010001010110011110001001"),
+        ("ev2[2][0]", "2'b00"),
+        ("ev2[1][1]", "2'b01"),
+        ("easc[0]", "2'b01"),
+        ("easc[1]", "2'b10"),
+        // A slice gives an unsigned array of the selected elements, which
+        // keeps the dimension, a slice of one element included (§7.4.6).
+        ("ev[1:0]", "4'b1001"),
+        ("tv[2:1]", "16'b0011010001010110"),
+        ("ev[0 +: 1]", "2'b01"),
+        ("ev[1 -: 1]", "2'b10"),
+        ("uv[1 -: 1]", "4'b1010"),
+        ("SE[1:0]", "8'b10100101"),
+        ("SE[1:0][1]", "4'b1010"),
+        // An index outside the range gives the element type, filled with `x`.
+        ("ev[2]", "2'bxx"),
+        ("uv[2]", "4'bxxxx"),
+        ("SE[2]", "4'bxxxx"),
+        ("tv[4]", "8'bxxxxxxxx"),
+        // The elements read in their own signedness; the array as a whole
+        // is unsigned.
+        ("SE[1] >>> 1", "4'b1101"),
+    ] {
         assert_eq!(
             eval_sv(&scope, expression).to_string(),
-            "1'b1",
+            expected,
             "{expression}"
         );
     }
-    assert_eq!(eval_sv(&scope, "TV[1]").to_string(), "4'b1010");
+    assert_eq!(eval_sv(&scope, "tv[1]").to_i128(), Some(86));
+    assert_eq!(eval_sv(&scope, "SE[1]").to_i128(), Some(-6));
+    assert_eq!(
+        typed_sv(&scope, "uv[1].u"),
+        DataType::vector(4, Sign::Unsigned)
+    );
+    assert_eq!(eval_sv(&scope, "uv[1].u").to_string(), "4'b1010");
+    assert_eq!(
+        typed_sv(&scope, "easc"),
+        DataType::PackedArray(PackedArrayType {
+            element: Box::new(enumeration.clone()),
+            dims: vec![Range::new(0, 1)],
+            sign: Sign::Unsigned,
+        })
+    );
+    assert_eq!(typed_sv(&scope, "SE[1] >>> 1"), signed_nibble);
+    assert_eq!(typed_sv(&scope, "ev2[2]"), ty("ev"));
+    for (expression, expected) in [
+        ("$left(ev[1:0])", 1),
+        ("$right(ev[1:0])", 0),
+        ("$size(ev[1:0])", 2),
+        ("$dimensions(ev[1:0])", 2),
+        ("$bits(ev[1:0])", 4),
+        ("$left(ev[0 +: 1])", 0),
+        ("$right(ev[0 +: 1])", 0),
+        ("$size(ev[0 +: 1])", 1),
+        ("$dimensions(ev[0 +: 1])", 2),
+        ("$bits(ev[0 +: 1])", 2),
+        ("$left(ev[1 -: 1])", 1),
+        ("$right(ev[1 -: 1])", 1),
+        ("$size(ev[1 -: 1])", 1),
+        ("$left(uv[1 -: 1])", 1),
+        ("$size(uv[1 -: 1])", 1),
+        ("$size(uv[1 -: 1], 2)", 4),
+        ("$left(SE[1:0])", 1),
+        ("$right(SE[1:0])", 0),
+        ("$size(SE[1:0])", 2),
+        ("$dimensions(SE[1:0])", 2),
+        ("$bits(SE[1:0])", 8),
+        ("$left(ev[pos +: 1])", 0),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(typed_sv(&scope, "ev[1:0]"), ty("ev"));
+    assert_eq!(typed_sv(&scope, "SE[1:0]"), ty("SE"));
+    // A slice of one signed element is an unsigned array of it, by the same
+    // rule as a slice of a packed struct array (§7.4.6).
+    let one_signed_element = DataType::PackedArray(PackedArrayType {
+        element: Box::new(signed_nibble.clone()),
+        dims: vec![Range::new(1, 1)],
+        sign: Sign::Unsigned,
+    });
+    assert_eq!(typed_sv(&scope, "SE[1:1]"), one_signed_element);
+    assert_eq!(typed_sv(&scope, "SE[1 +: 1]"), one_signed_element);
+    for expression in ["SE[1:0] < 0", "SE[1:1] < 0", "SE[1 +: 1] < 0", "SE < 0"] {
+        assert_eq!(
+            eval_sv(&scope, expression),
+            bit_value(false),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "SE[0] < 0"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "SE[1] < 0"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "tia[1] < 0"), bit_value(false));
+    for (expression, expected) in [
+        ("ev[1] + 1", 3),
+        ("tv[1] + 1", 87),
+        ("ev + 1", 10),
+        ("uv + 1", 166),
+        ("SE + 1", 166),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        typed_sv(&scope, "ev[1] + 1"),
+        DataType::vector(32, Sign::Unsigned)
+    );
+    assert_eq!(
+        typed_sv(&scope, "ev + 1"),
+        DataType::vector(32, Sign::Unsigned)
+    );
+    assert_eq!(
+        typed_sv(&scope, "uv + 1"),
+        DataType::vector(32, Sign::Unsigned)
+    );
+    assert_eq!(
+        typed_sv(&scope, "tia[1] + 1"),
+        DataType::vector(32, Sign::Signed)
+    );
+    // A vector of plain bits still reads as it did.
+    assert_eq!(eval_sv(&scope, "M[1]").to_string(), "4'b1010");
+    assert_eq!(eval_sv(&scope, "M[1:0]").to_string(), "8'b10100101");
+    assert_eq!(eval_sv(&scope, "B[2]").to_string(), "4'b0000");
 }
 
 /// A struct or union that is not packed is an aggregate: it has no bits, and

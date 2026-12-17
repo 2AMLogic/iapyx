@@ -151,20 +151,21 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
     }
     let unpacked = dimensions.len();
 
-    while let DataType::Enum(enumeration) = ty {
-        ty = &enumeration.base;
-    }
-    // Walk each packed dimension down to the struct's implicit bit range.
-    if matches!(ty, DataType::PackedArray(array) if array.has_struct_elements()) {
-        while let DataType::PackedArray(array) = ty {
-            dimensions.extend(array.dims.iter().copied().map(Dimension::Fixed));
-            ty = &array.element;
+    // Walk each packed dimension down to the element's own: an enum's base
+    // type, or the implicit bit range of a packed struct or union.
+    loop {
+        match ty {
+            DataType::Enum(enumeration) => ty = &enumeration.base,
+            DataType::PackedArray(array) => {
+                dimensions.extend(array.dims.iter().copied().map(Dimension::Fixed));
+                ty = &array.element;
+            }
+            _ => break,
         }
     }
     dimensions.extend(ty.packed_dims().iter().copied().map(Dimension::Fixed));
     let implicit_width = match ty {
         DataType::Vector(vector) if vector.element.width() > 1 => Some(vector.element.width()),
-        DataType::PackedArray(array) => Some(array.width()).filter(|&width| width > 1),
         DataType::Struct(record) if record.packed => Some(record.width()),
         _ => None,
     };
