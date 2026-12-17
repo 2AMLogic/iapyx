@@ -4956,6 +4956,68 @@ endmodule"#,
     }
 }
 
+/// A string literal given whole to `$bits` or `$clog2` is the unsigned
+/// constant it stands for, eight bits a character (IEEE 1364-2005 §2.6.1,
+/// §17.11; IEEE 1800-2017 §5.9, §20.6.2): `$bits` gives its width and
+/// `$clog2` the logarithm of its value.
+#[test]
+fn a_string_literal_given_to_bits_or_clog2_is_read_as_an_unsigned_constant() {
+    // The value of a parameter of `top`: `None` when elaboration left it
+    // unread.
+    let parameter = |found: &Elaborated, name: &str| {
+        let ObjKind::Param { value, .. } = &found
+            .design
+            .object(object(found, &format!("top.{name}")))
+            .kind
+        else {
+            panic!("top.{name} is not a parameter");
+        };
+        value.clone()
+    };
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  localparam W = $bits(\"A\"), C = $clog2(\"A\");\n",
+        "  localparam WIDE = $bits(\"AB\"), LOG = $clog2(\"AB\");\n",
+        "  if (W == 8 && C == 7 && WIDE == 16 && LOG == 15)\n",
+        "    begin : expected leaf u(); end\n",
+        "  else begin : unexpected leaf v(); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [("W", 8), ("C", 7), ("WIDE", 16), ("LOG", 15)] {
+        assert_eq!(
+            parameter(&found, name),
+            Some(Const::int(expected, 32, true)),
+            "top.{name}"
+        );
+    }
+    instance(&found, "top.expected.u");
+    assert!(
+        found.design.find("top.unexpected").is_none(),
+        "{}",
+        found.render()
+    );
+
+    let found = plain("module top; localparam C = $clog2(\"AB\"); endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(parameter(&found, "C"), Some(Const::int(15, 32, true)));
+}
+
+/// A lone token that is not a string literal, such as `null`, given to a
+/// constant system function is reported, not left unread without a word.
+#[test]
+fn a_lone_keyword_token_given_to_bits_is_reported() {
+    let found = systemverilog("module top; localparam N = $bits(null); endmodule");
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:1:28: a lone token in a constant expression (IEEE 1364-2005 §5.4; IEEE 1800 \
+          clause 11) is not elaborated yet"
+        ]
+    );
+}
+
 #[test]
 fn signing_alone_declares_one_bit_array_elements() {
     use iapyx::design::{Dim, Type};
