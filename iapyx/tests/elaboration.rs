@@ -5669,6 +5669,71 @@ endmodule"#,
     );
 }
 
+/// A string literal control of `$countbits` reads by its low bit, with or
+/// without parentheses, directly and in a constant function, and the name
+/// is case-sensitive (IEEE 1800-2017 §5.6.3, §5.9, §20.9).
+#[test]
+fn countbits_reads_a_string_control_both_ways_and_matches_its_name_as_written() {
+    let found = systemverilog(
+        r#"module top;
+  function automatic int bare(input [3:0] v);
+    return $countbits(v, "A");
+  endfunction
+  function automatic int wrapped(input [3:0] v);
+    return $countbits(v, ("A"));
+  endfunction
+  localparam A = $countbits(4'b1011, "A"), B = $countbits(4'b1011, ("A"));
+  localparam C = bare(4'b1011), D = wrapped(4'b1011);
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["A", "B", "C", "D"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(3, 32, true)),
+            "top.{name}"
+        );
+    }
+
+    let found = systemverilog(
+        r#"module top;
+  function automatic int upper(input [7:0] v);
+    return $COUNTBITS(v, '1);
+  endfunction
+  localparam U = upper(8'h42);
+endmodule"#,
+    );
+    assert!(!found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// An unpacked operand of `$countbits` is reported as not supported yet at
+/// the operand, directly and in a constant function.
+#[test]
+fn countbits_reports_an_unpacked_operand_the_same_in_a_constant_function() {
+    for source in [
+        "module top;\n  localparam int A[2] = '{1, 2};\n  localparam N = $countbits(A, '1);\nendmodule",
+        "module top;\n  localparam int A[2] = '{1, 2};\n  function automatic int f(input int x);\n    return $countbits(A, '1);\n  endfunction\n  localparam N = f(0);\nendmodule",
+    ] {
+        let found = systemverilog(source);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert!(
+            diagnostic
+                .message
+                .contains("`$countbits` of an unpacked value"),
+            "{}",
+            found.render()
+        );
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some("A"),
+            "{}",
+            found.render()
+        );
+    }
+}
+
 /// A string literal of zero characters given to `$bits` or `$clog2` is the
 /// one NUL character, eight bits of zero (IEEE 1364-2005 §2.6.1; IEEE
 /// 1800-2017 §5.9): `$bits` gives 8 and `$clog2` 0, as both references

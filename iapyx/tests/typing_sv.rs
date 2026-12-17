@@ -7750,6 +7750,84 @@ fn countbits_typing_reports_invalid_calls() {
     }
 }
 
+/// Every control of `$countbits` is checked, whatever order the controls
+/// stand in: a control without a constant value leaves the result unknown
+/// and does not end the check of the rest.
+#[test]
+fn countbits_typing_checks_every_control() {
+    let scope = scope_of_sv("localparam logic [7:0] v = 8'h42; int idx;");
+    for (expression, reason) in [
+        ("$countbits(v, idx, missing)", "missing"),
+        ("$countbits(v, missing, idx)", "missing"),
+        ("$countbits(v, idx, 1.5)", "needs an integral argument"),
+        ("$countbits(v, 1.5, idx)", "needs an integral argument"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        typed_sv_diags(&scope, expression, &mut diagnostics);
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|msg| msg.contains(reason)),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    assert_eq!(typed_sv(&scope, "$countbits(v, idx, '1)"), DataType::int());
+}
+
+/// A string literal control reads by its low bit with or without
+/// parentheses (IEEE 1800-2017 §5.9, §20.9): `"A"` is `8'h41`.
+#[test]
+fn countbits_typing_reads_a_string_literal_control_both_ways() {
+    let scope = scope_of_sv("localparam logic [3:0] v = 4'b1011;");
+    for expression in ["$countbits(v, \"A\")", "$countbits(v, (\"A\"))"] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(3),
+            "{expression}"
+        );
+    }
+}
+
+/// System function names are case-sensitive (IEEE 1800-2017 §5.6.3).
+#[test]
+fn countbits_typing_matches_the_name_as_written() {
+    let scope = scope_of_sv("localparam logic [7:0] v = 8'h42;");
+    for expression in ["$COUNTBITS(v, '1)", "$CountBits(v, '1)"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(!diagnostics.errors().is_empty(), "{expression}");
+    }
+}
+
+/// An unpacked operand of `$countbits` is a deferred feature, reported at
+/// the operand and not as an invalid design.
+#[test]
+fn countbits_typing_reports_an_unpacked_operand_as_unsupported() {
+    let scope = scope_of_sv("localparam int A[2] = '{1, 2};");
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "$countbits(A, '1)", &mut diagnostics),
+        None
+    );
+    assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+    let [unsupported] = diagnostics.unsupported_constructs() else {
+        panic!("{:?}", diagnostics.all());
+    };
+    assert_eq!(
+        unsupported.message,
+        "`$countbits` of an unpacked value is not supported yet"
+    );
+    // The range is the operand `A`, one character, and not the whole call.
+    let (start, end) = unsupported.range.as_usize();
+    assert_eq!(end - start, 1);
+}
+
 // ---- operators of IEEE 1800 (§11.4) -----------------------------------------------
 
 /// The logical implication `->` and the equivalence `<->` give one bit from

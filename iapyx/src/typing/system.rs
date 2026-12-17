@@ -295,6 +295,16 @@ impl Evaluator<'_> {
             }
             self.bit_query(query, &name, &args, range, want)
         } else if name == "countbits" {
+            // System function names are case-sensitive (IEEE 1800-2017
+            // §5.6.3), and this built-in is matched as written.
+            if written_name != "$countbits" {
+                return self.error(
+                    range,
+                    format!(
+                        "`{written_name}` is not a system function; did you mean `$countbits`?"
+                    ),
+                );
+            }
             if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
                 return self.error(diagnostic.range, diagnostic.message);
             }
@@ -829,10 +839,21 @@ impl Evaluator<'_> {
             }
         }
         let evaluated = self.argument(value, SELF, want);
+        // An unpacked operand is a deferred language feature, not an invalid
+        // design: report it at the operand, as elaboration does.
+        if evaluated.ty.is_aggregate() {
+            return self.unsupported(
+                value.syntax().text_range(),
+                "`$countbits` of an unpacked value",
+            );
+        }
         let Some(bits) = self.integral_argument("countbits", &evaluated, range) else {
             return Evaluated::error();
         };
         let mut wanted = Vec::with_capacity(controls.len());
+        // A control without a constant value leaves the result unknown, and
+        // the remaining controls are still checked.
+        let mut known = true;
         for control in controls {
             let evaluated = self.argument(control, SELF, want);
             let Some(bits) = self.integral_argument("countbits", &evaluated, range) else {
@@ -848,12 +869,12 @@ impl Evaluator<'_> {
                         );
                     }
                 },
-                None => return Evaluated::new(DataType::int(), None),
+                None => known = false,
             }
         }
         Evaluated::new(
             DataType::int(),
-            bits.map(|bits| {
+            bits.filter(|_| known).map(|bits| {
                 Value::int(
                     i128::from(count_matching_bits(&bits, &wanted)),
                     32,

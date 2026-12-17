@@ -1579,16 +1579,24 @@ fn count_bits(cx: &mut impl Constants, call: &iapyx_syntax::ast::Call) -> Value 
     };
     let mut wanted = Vec::with_capacity(controls.len());
     for control in controls {
-        let Some(Expr::Node(kind)) = control.expr() else {
-            return invalid(cx, control.syntax(), CONTROL);
+        // A string literal is a packed constant, read by its low bit
+        // whether or not it is parenthesized.
+        let expression = control.expr();
+        let (at, value) = match &expression {
+            Some(Expr::Node(kind)) => (kind.syntax(), eval(cx, kind.syntax())),
+            Some(Expr::Str(token)) => (
+                control.syntax(),
+                Value::Int(packed_string(&unescape(token.text())), Sign::Unsigned),
+            ),
+            _ => return invalid(cx, control.syntax(), CONTROL),
         };
-        match eval(cx, kind.syntax()) {
+        match value {
             Value::Int(bits, _) => match control_bit(&bits) {
                 Some(bit) => wanted.push(bit),
-                None => return invalid(cx, kind.syntax(), CONTROL),
+                None => return invalid(cx, at, CONTROL),
             },
             Value::Error => return Value::Error,
-            _ => return invalid(cx, kind.syntax(), CONTROL),
+            _ => return invalid(cx, at, CONTROL),
         }
     }
     Value::Int(

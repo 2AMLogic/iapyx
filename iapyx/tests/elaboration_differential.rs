@@ -733,8 +733,8 @@ endmodule"#,
     (
         "a string literal given to $countbits",
         r#"module top;
-  localparam N = $countbits("A", '1), O = $countbits(("A"), '0);
-  initial $display("%m N=%0d O=%0d", N, O);
+  localparam N = $countbits("A", '1), O = $countbits(("A"), '0), P = $countbits(4'b1011, "A"), Q = $countbits(4'b1011, ("A"));
+  initial $display("%m N=%0d O=%0d P=%0d Q=%0d", N, O, P, Q);
 endmodule"#,
         "Icarus Verilog 13.0 rejects the string literal (`$countbits() does not support a string argument`); Verilator 5.054 counts the bits of the unsigned constant it stands for (IEEE 1800 §5.9 and §20.9).",
     ),
@@ -1297,13 +1297,19 @@ fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
     let work = scratch_directory("countbits");
     let program = concat!(
         "module top;\n",
-        "  localparam [7:0] v = 8'b1010_0101;\n",
+        "  localparam [7:0] v = 8'b0000_0001;\n",
         "  localparam n = $countbits(v, 1.5);\n",
         "  initial $display(\"%m n=%0d\", n);\n",
         "endmodule\n",
     );
+    // The references also print `n` at elaboration, which shows the control
+    // bit each of them selects; iapyx stops at the control bit before.
+    let reference_program = program.replace(
+        "endmodule",
+        "  $info(\"N=%0d\", n);\nendmodule",
+    );
     let source = work.join("case0.sv");
-    fs::write(&source, program).expect("the source");
+    fs::write(&source, reference_program).expect("the source");
     let Err(error) = ours(program, Language::SystemVerilog, false) else {
         panic!("iapyx accepted a real control bit of `$countbits`");
     };
@@ -1330,7 +1336,9 @@ fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
                 ]
                 .as_slice(),
                 true,
-                "",
+                // The operand has one one and seven zeros, so `N=7` shows
+                // that the converted real selects the zeros.
+                "N=7",
             ),
         };
         let mut command = Command::new(*simulator);
