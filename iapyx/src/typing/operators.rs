@@ -301,6 +301,17 @@ impl Evaluator<'_> {
         if result.ty == DataType::Error {
             return Err(());
         }
+        if result.incompatible_assignment(target, want) {
+            self.diags.error(
+                lhs.range().cover(rhs.range()),
+                format!(
+                    "the result of `{}` has type `{}`, and the target has type `{target}`",
+                    operator_name(kind),
+                    result.ty
+                ),
+            );
+            return Err(());
+        }
         Ok(result.value.map(|value| value.convert_to(target)))
     }
 

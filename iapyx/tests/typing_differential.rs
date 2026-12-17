@@ -1156,7 +1156,7 @@ const SV: Fixture = Fixture {
 /// abort. The forms that Verilator alone reads are in [`AGGREGATES`].
 const ELEMENT_WRITES: Fixture = Fixture {
     language: Language::SystemVerilog,
-    declarations: "",
+    declarations: "typedef enum { RED, BLUE } color_t;",
     functions: "function automatic int ew_put(input int i, v); int L[3]; L[0] = 7; L[1] = 8; L[2] = 9; L[i] = v; return L[i]; endfunction \
                 function automatic int ew_whole(input int i, v); int L[3]; L[0] = 7; L[1] = 8; L[2] = 9; L[i] = v; \
                 return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
@@ -1174,6 +1174,7 @@ const ELEMENT_WRITES: Fixture = Fixture {
                 function automatic int ew_logic(input logic [3:0] v); logic [3:0] L[2]; L[0] = 4'h3; L[1] = 4'h5; L[1] = v; \
                 return {L[0], L[1]}; endfunction \
                 function automatic int ew_twice(); int L[3]; L[0] = 7; L[1] = 8; L[2] = 9; L[1] = 5; L[1] = 6; return L[1]; endfunction \
+                function automatic int ew_enum(); color_t L[1]; L[0] = BLUE; return L[0]; endfunction \
                 function automatic int ew_outside(); int L[3]; L[0] = 1; L[1] = 2; L[2] = 3; L[7] = 5; \
                 return L[0] * 100 + L[1] * 10 + L[2]; endfunction",
 };
@@ -1197,6 +1198,7 @@ fn element_write_cases() -> Vec<Case> {
         "ew_narrow(513)",
         "ew_logic(8'hFA)",
         "ew_twice()",
+        "ew_enum()",
         "ew_outside()",
     ]
     .iter()

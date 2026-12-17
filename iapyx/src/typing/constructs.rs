@@ -1173,12 +1173,7 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
-        // Check enum identity and real-to-string compatibility before
-        // conversion erases the source type (§6.19.3, §6.16, §10.8).
-        if (matches!(ty, DataType::Enum(_)) && !ty.matches_type(&evaluated.ty))
-            || evaluated.incompatible_aggregate(ty, want)
-            || (*ty == DataType::String && evaluated.ty.is_real())
-        {
+        if evaluated.incompatible_assignment(ty, want) {
             return self.mismatch(range, text, &evaluated.ty, ty);
         }
         // A chandle, an event or a void takes only its own type, with or

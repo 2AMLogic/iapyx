@@ -313,7 +313,7 @@ impl Evaluator<'_> {
                 );
                 return None;
             }
-            if evaluated.incompatible_aggregate(&port_type, want) {
+            if evaluated.incompatible_assignment(&port_type, want) {
                 self.diags.error(
                     supplied_range,
                     format!(
@@ -1197,7 +1197,7 @@ impl Frame {
         path: &Target,
         range: TextRange,
     ) -> Result<Value, ()> {
-        let Some(mut value) = self.binding(name).and_then(Binding::value).cloned() else {
+        let Some(mut value) = self.binding(name).and_then(Binding::value) else {
             return report(
                 evaluator,
                 range,
@@ -1208,8 +1208,9 @@ impl Frame {
             let Value::Array(elements) = value else {
                 return Err(());
             };
-            value = elements.into_iter().nth(*position).ok_or(())?;
+            value = elements.get(*position).ok_or(())?;
         }
+        let mut value = value.clone();
         for selection in &path.bits {
             let bits = value.bits().ok_or(())?;
             value = selection.read(bits);

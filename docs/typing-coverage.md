@@ -332,6 +332,18 @@ compared with Verilator alone. Where the references do not follow:
 `tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`
 checks these against the standard.
 
+An enum element requires a value of the same enum type or an explicit cast
+(IEEE 1800-2017 §6.19.3). Both references reject an integer literal or a
+member of another enum and accept a member of the destination enum.
+For `+= 1`, `++` and `--` on an enum element, Verilator 5.054 diagnoses
+the implicit conversion of the arithmetic result. Icarus Verilog 13.0 aborts.
+A string element also rejects an implicit conversion from `real` (§6.16).
+For `string a[1]; a[0] = 2.5; return 1;`, Icarus Verilog 13.0 aborts
+and Verilator 5.054 accepts the assignment with a real-to-integer warning
+when warnings are nonfatal. The regression
+`tests/typing_sv.rs::array_element_writes_check_assignment_compatibility_even_when_the_index_misses`
+checks the destination type for valid, out-of-range and unknown indices.
+
 The differential cases use SystemVerilog syntax.
 `tests/typing.rs::a_constant_function_local_keeps_its_unpacked_range`
 checks that a write to a local declared as `integer L[0:2]` produces the
@@ -606,8 +618,8 @@ compared with Verilator alone.
   it as unsupported, at the construct.
 - On 2026-12-17, Icarus Verilog 13.0 matched all 556 four-state expressions.
   Across 882 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,497 comparisons with zero mismatches, and the 17
-  calls of `array_element_assignments_match_both_references` 34 more. The
+  Verilator 5.054 made 1,497 comparisons with zero mismatches, and the 18
+  calls of `array_element_assignments_match_both_references` 36 more. The
   command is in [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table

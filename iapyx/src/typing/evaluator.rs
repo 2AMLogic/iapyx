@@ -134,9 +134,18 @@ impl Evaluated {
         }
     }
 
-    /// Check the declared types even when only typing. When evaluating,
-    /// also check the aggregate shape supplied by the resolver before conversion.
-    pub(crate) fn incompatible_aggregate(&self, target: &DataType, want: bool) -> bool {
+    /// Check assignment compatibility before conversion erases the source
+    /// type (IEEE 1800-2017 §6.16, §6.19.3, §6.22). An aggregate value from
+    /// the resolver must also fit the destination when evaluating.
+    pub(crate) fn incompatible_assignment(&self, target: &DataType, want: bool) -> bool {
+        if self.ty == DataType::Error {
+            return false;
+        }
+        if (matches!(target, DataType::Enum(_)) && !target.matches_type(&self.ty))
+            || (*target == DataType::String && self.ty.is_real())
+        {
+            return true;
+        }
         if (target.is_aggregate() || self.ty.is_aggregate())
             && !target.accepts_aggregate_assignment(&self.ty)
         {
@@ -201,7 +210,7 @@ impl<'a> Evaluator<'a> {
     /// none, on its own. An assignment pattern at the top of `expr` takes
     /// `target` for its type (IEEE 1800-2017 §10.9). `None` when the
     /// expression is not constant, reports a diagnostic or is a value that
-    /// cannot take an aggregate target.
+    /// cannot be assigned to the target.
     pub fn evaluate(&mut self, expr: &SyntaxNode, target: Option<&DataType>) -> Option<Value> {
         if let Some(evaluated) = self.assignment_pattern(expr, target, true) {
             return evaluated.value;
@@ -211,7 +220,7 @@ impl<'a> Evaluator<'a> {
         let Some(target) = target else {
             return result.value;
         };
-        if result.incompatible_aggregate(target, true) {
+        if result.incompatible_assignment(target, true) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
             return None;
         }
@@ -228,13 +237,12 @@ impl<'a> Evaluator<'a> {
             return;
         }
         let result = self.eval(expr, Context::of_target(target), false);
-        if result.incompatible_aggregate(target, false) {
+        if result.incompatible_assignment(target, false) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
         }
     }
 
-    /// The error of an expression of one type where an aggregate of another
-    /// is assigned to (IEEE 1800-2017 §6.22).
+    /// Report an incompatible assignment at its right-hand side.
     fn cannot_take(&mut self, range: TextRange, text: &str, from: &DataType, target: &DataType) {
         self.diags.error(
             range,

@@ -2279,6 +2279,52 @@ fn a_constant_function_assigns_an_element_of_an_array() {
 }
 
 #[test]
+fn array_element_writes_check_assignment_compatibility_even_when_the_index_misses() {
+    let enums = "typedef enum { RED, BLUE } color_t; typedef enum { OTHER = 4 } other_t;";
+    let color = "enum int { RED, BLUE }";
+    for (ty, assignment, expected_type) in [
+        ("color_t", "= 7", color),
+        ("color_t", "= OTHER", color),
+        ("color_t", "+= 1", color),
+        ("color_t", "<<= 1", color),
+        ("color_t", "++", color),
+        ("color_t", "--", color),
+        ("string", "= 2.5", "string"),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "{enums} function automatic int f(input logic [31:0] i); \
+             {ty} a[1]; a[i] {assignment}; return 42; endfunction"
+        ));
+        for index in ["0", "1", "'x", "'z"] {
+            let mut diagnostics = Diagnostics::new();
+            let value = eval_sv_diags(&scope, &format!("f({index})"), &mut diagnostics);
+            assert_eq!(value, None, "a[{index}] {assignment}");
+            let [error] = diagnostics.errors() else {
+                panic!("a[{index}] {assignment}: {:?}", diagnostics.all());
+            };
+            assert!(
+                error
+                    .message
+                    .contains(&format!("the target has type `{expected_type}`")),
+                "a[{index}] {assignment}: {error:?}"
+            );
+        }
+    }
+
+    let scope = scope_of_sv(&format!(
+        "{enums} function automatic int valid(input int i); \
+         color_t colors[1]; string names[1]; \
+         colors[i] = BLUE; names[i] = \"blue\"; \
+         return (colors[0] == BLUE) + (names[0] == \"blue\"); endfunction \
+         function automatic int explicit_cast(); color_t a[1]; \
+         a[0] = color_t'(7); return a[0]; endfunction"
+    ));
+    assert_eq!(eval_sv(&scope, "valid(0)").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "valid(1)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "explicit_cast()").to_i128(), Some(7));
+}
+
+#[test]
 fn array_increments_check_the_selected_type_for_missing_elements() {
     for (operator, arithmetic, result) in [("++", "+", 43), ("--", "-", 41)] {
         for statement in [
