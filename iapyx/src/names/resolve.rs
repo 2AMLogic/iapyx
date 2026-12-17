@@ -1942,7 +1942,7 @@ impl Builder {
             }
             if let Some(problem) = self
                 .indexed(&current, previous, text)
-                .filter(|problem| self.index_reported(&current, through.as_ref(), problem))
+                .filter(|problem| self.index_reported(&current, segment, through.as_ref(), problem))
             {
                 // An array port may take a modport of the remaining subarray (§25.3, §25.5).
                 if usage == PathUse::ArrayPort
@@ -2050,17 +2050,32 @@ impl Builder {
     /// the path is read. An actual of an interface port that resolves
     /// through `cursor` is illegal whatever index is written (§25.3): the
     /// path is read on to what it refers to, and the connection is refused
-    /// there. An interface instance array is read as written: an array port
-    /// may take the whole array.
+    /// there. An interface instance array is read as written, unless the path
+    /// descends into an interface it contains: an array port may take the
+    /// whole array.
     fn index_reported(
         &self,
         cursor: &Cursor,
+        next: &Segment,
         through: Option<&Through>,
         problem: &IndexProblem,
     ) -> bool {
         through.is_none()
             || !matches!(problem, IndexProblem::Missing(_))
-            || self.interface_array(cursor)
+            || (self.interface_array(cursor)
+                && !self
+                    .instance_element(cursor)
+                    .is_some_and(|element| self.names_instance(element, next)))
+    }
+
+    /// Whether `segment` names an instance the interface `element` contains:
+    /// the reference descends into it, so a forbidden hop already passed
+    /// stays the one reported (§25.3).
+    fn names_instance(&self, element: ElementId, segment: &Segment) -> bool {
+        matches!(
+            self.scopes[self.elements[element].scope].symbols.get(&segment.text),
+            Some(&symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Instance { .. })
+        )
     }
 
     /// The element the instance `cursor` denotes.
@@ -2786,7 +2801,18 @@ impl Builder {
                             what: "an interface port",
                             cursor,
                         },
-                        open @ Connection::Open { .. } => return open,
+                        open @ Connection::Open { .. } => {
+                            // The forbidden hop is refused whatever the last
+                            // name denotes (§25.3).
+                            return match through {
+                                Some(through) => Connection::Wrong(Problem {
+                                    written: written.to_owned(),
+                                    at: through.at,
+                                    kind: ProblemKind::Through(through.what),
+                                }),
+                                None => open,
+                            };
+                        }
                         _ => return Connection::Unresolved,
                     },
                     SymbolKind::Element(element) => {

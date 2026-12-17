@@ -4065,3 +4065,52 @@ fn named_arguments_are_bound_for_each_upward_callee() {
         );
     }
 }
+
+#[test]
+fn a_forbidden_hop_is_refused_when_the_receiving_port_is_open() {
+    // The receiving port is never used, so no downstream use masks the hop.
+    for top in [
+        "holder h[2](); leaf u(h.p);",
+        "holder h[2](); leaf u(h[0].p);",
+        "if (1) begin : g holder h(); end leaf u(g.h.p);",
+        "for (genvar i = 0; i < 2; i++) begin : g holder h(); end leaf u(g[0].h.p);",
+    ] {
+        let program = format!(
+            "module holder(interface p); endmodule\nmodule leaf(interface q); endmodule\nmodule top; {top} endmodule\n"
+        );
+        let rendered = rendered(&resolve(&program));
+        assert_eq!(rendered.len(), 1, "{top}: {}", rendered.join("\n"));
+        assert!(
+            rendered[0].contains("resolves through"),
+            "{top}: {}",
+            rendered[0]
+        );
+    }
+}
+
+#[test]
+fn an_unindexed_array_keeps_the_first_forbidden_hop_to_a_nested_interface() {
+    let design = "interface bus_a; endinterface\n\
+                  interface wrapper; bus_a a(); endinterface\n\
+                  module leaf(interface p); endmodule\n";
+    for top in [
+        "if (1) begin : g wrapper h[2](); end leaf u(g.h.a);",
+        "if (1) begin : g wrapper h[2](); end leaf u(g.h[0].a);",
+        "wrapper h[2](); leaf u(h.a);",
+        "wrapper h[2](); leaf u(h[0].a);",
+    ] {
+        let program = format!("{design}module top; {top} endmodule\n");
+        let rendered = rendered(&resolve(&program));
+        assert_eq!(rendered.len(), 1, "{top}: {}", rendered.join("\n"));
+        assert!(
+            rendered[0].contains("resolves through"),
+            "{top}: {}",
+            rendered[0]
+        );
+        assert!(
+            !rendered[0].contains("requires an index"),
+            "{top}: {}",
+            rendered[0]
+        );
+    }
+}
