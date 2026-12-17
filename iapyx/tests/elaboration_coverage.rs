@@ -322,7 +322,8 @@ fn probes() -> BTreeMap<&'static str, Probe> {
             "specify",
             UNREAD(concat!(
                 "module top(input a, b, output y); assign y = a & b;\n",
-                "  specify specparam t = 1; (a => y) = 1; (b *> y) = (1, 2); $setup(a, posedge b, 1);\n",
+                "  specparam t = 1;\n",
+                "  specify specparam u = 1; (a => y) = 1; (b *> y) = (1, 2); $setup(a, posedge b, 1);\n",
                 "  endspecify\n",
                 "endmodule\n",
             )),

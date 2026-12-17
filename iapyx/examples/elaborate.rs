@@ -160,6 +160,7 @@ fn kind(object: &iapyx::design::Object) -> String {
         ObjKind::Net(net) => net.to_string(),
         ObjKind::Var => "var".to_owned(),
         ObjKind::Param { local, .. } => if *local { "localparam" } else { "parameter" }.to_owned(),
+        ObjKind::Specparam { .. } => "specparam".to_owned(),
         ObjKind::Event => "event".to_owned(),
     };
     if object.implicit {

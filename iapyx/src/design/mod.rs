@@ -373,6 +373,12 @@ pub enum ObjKind {
         origin: ParameterOrigin,
         value_loc: Option<Loc>,
     },
+    /// A specparam of a module body, with its value once evaluated (IEEE
+    /// 1364-2005 §3.12; IEEE 1800 §6.20.5). It gives a delay or a timing
+    /// check its value; no parameter takes its value from it.
+    Specparam {
+        value: Option<Const>,
+    },
     Event,
 }
 
@@ -383,7 +389,7 @@ impl ObjKind {
     }
 }
 
-/// A net, a variable, a parameter or an event that a scope declares.
+/// A net, a variable, a parameter, a specparam or an event that a scope declares.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Object {
     pub name: String,

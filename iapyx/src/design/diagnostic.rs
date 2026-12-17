@@ -43,6 +43,8 @@ pub enum Code {
     /// An instance connected to the wrong number of ports, to a port it
     /// does not have, or to something that cannot take a value.
     Connection,
+    /// An assignment or driver targets a read-only object.
+    Assignment,
     /// A module missing, defined twice, or no top-level module.
     Definition,
     /// An instance tree that loops back on itself.
@@ -68,6 +70,7 @@ impl Code {
             Code::Duplicate => "duplicate",
             Code::Port => "port",
             Code::Connection => "connection",
+            Code::Assignment => "assignment",
             Code::Definition => "definition",
             Code::Recursion => "recursion",
             Code::Literal => "literal",
@@ -324,7 +327,7 @@ impl Section {
             Section::TasksFunctions => "IEEE 1364-2005 clause 10; IEEE 1800 clause 13",
             Section::Gates => "IEEE 1364-2005 clause 7; IEEE 1800 clause 28",
             Section::Udps => "IEEE 1364-2005 clause 8; IEEE 1800 clause 29",
-            Section::Specify => "IEEE 1800 clause 30, clause 31",
+            Section::Specify => "IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5, clause 30, clause 31",
             Section::TimeScales => "IEEE 1364-2005 clause 19; IEEE 1800 §3.14.2",
             Section::Packages => "IEEE 1800 clause 26",
             Section::Interfaces => "IEEE 1800 clause 25",
