@@ -798,7 +798,10 @@ impl Design {
 
     /// Finds an instance, scope or object by its hierarchical name.
     pub fn find(&self, path: &str) -> Option<Found> {
-        let segments = path_segments(path)?;
+        let segments: Vec<String> = path_segments(path)?
+            .iter()
+            .map(PathSegment::local_name)
+            .collect();
         let (first, rest) = segments.split_first()?;
         let root = self
             .roots
@@ -1344,31 +1347,57 @@ impl fmt::Display for Found {
     }
 }
 
-// Split only outside an escaped identifier, and canonicalize the whitespace
-// between an escaped name and the index of its instance array element.
-fn path_segments(mut path: &str) -> Option<Vec<String>> {
+/// One component of a lookup path. An index is distinct from brackets in an
+/// escaped identifier, and a dot in an escaped identifier is part of that
+/// component.
+pub(crate) struct PathSegment<'a> {
+    pub(crate) identifier: &'a str,
+    pub(crate) index: Option<i128>,
+}
+
+impl PathSegment<'_> {
+    /// The name an instance or a scope is stored under: an escaped name and
+    /// the index of an element of its instance array are separated by one
+    /// space.
+    fn local_name(&self) -> String {
+        match self.index {
+            Some(index) => {
+                let separator = if self.identifier.starts_with('\\') {
+                    " "
+                } else {
+                    ""
+                };
+                format!("{}{separator}[{index}]", self.identifier)
+            }
+            None => self.identifier.to_owned(),
+        }
+    }
+}
+
+/// The names of a hierarchical path, split at the dots that are not inside
+/// an escaped identifier. An escaped identifier starts with a backslash and
+/// ends at white space, which is not part of its name (IEEE 1364-2005
+/// §2.7.1).
+pub(crate) fn path_segments(mut path: &str) -> Option<Vec<PathSegment<'_>>> {
     let mut segments = Vec::new();
     loop {
-        let escaped = path.starts_with('\\');
-        let boundary = if escaped {
+        let boundary = if path.starts_with('\\') {
             path.find(char::is_whitespace)
         } else {
             path.find(['.', '['])
         };
-        let (name, rest) = path.split_at(boundary.unwrap_or(path.len()));
-        if name.is_empty() {
+        let (identifier, rest) = path.split_at(boundary.unwrap_or(path.len()));
+        if identifier.is_empty() {
             return None;
         }
         let rest = rest.trim_start();
-        let (segment, rest) = if let Some(select) = rest.strip_prefix('[') {
+        let (index, rest) = if let Some(select) = rest.strip_prefix('[') {
             let (index, rest) = select.split_once(']')?;
-            let index = index.trim().parse::<i128>().ok()?;
-            let separator = if escaped { " " } else { "" };
-            (format!("{name}{separator}[{index}]"), rest.trim_start())
+            (Some(index.trim().parse().ok()?), rest.trim_start())
         } else {
-            (name.to_owned(), rest)
+            (None, rest)
         };
-        segments.push(segment);
+        segments.push(PathSegment { identifier, index });
         if rest.is_empty() {
             return Some(segments);
         }
