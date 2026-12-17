@@ -19,7 +19,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType};
 use crate::typing::declaration::bind_typedef;
-use crate::typing::evaluator::{Context, Evaluated, Evaluator};
+use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator};
 use crate::typing::expr::{integral_bits, signs_together, Selected, Selection};
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::operators::Operand;
@@ -47,8 +47,8 @@ struct Frame {
 }
 
 enum Local {
-    FunctionResult(Binding),
-    Variable(Binding),
+    FunctionResult(Binding, Option<AggregateSize>),
+    Variable(Binding, Option<AggregateSize>),
     /// A parameter, typedef or enum literal, available in later declarations.
     ConstantOrType(Binding),
 }
@@ -56,8 +56,8 @@ enum Local {
 impl Local {
     fn binding(&self) -> &Binding {
         match self {
-            Self::FunctionResult(binding)
-            | Self::Variable(binding)
+            Self::FunctionResult(binding, _)
+            | Self::Variable(binding, _)
             | Self::ConstantOrType(binding) => binding,
         }
     }
@@ -86,7 +86,7 @@ impl Resolver for Locals<'_> {
             return None;
         };
         match self.bindings.get(identifier_key(name)) {
-            Some(Local::Variable(binding) | Local::FunctionResult(binding))
+            Some(Local::Variable(binding, _) | Local::FunctionResult(binding, _))
                 if !self.read_values =>
             {
                 binding.ty().cloned().map(Binding::variable)
@@ -111,7 +111,7 @@ impl Resolver for Locals<'_> {
             return None;
         };
         match self.bindings.get(identifier_key(name)) {
-            None | Some(Local::FunctionResult(_)) => self.parent.function(path),
+            None | Some(Local::FunctionResult(..)) => self.parent.function(path),
             Some(_) => None,
         }
     }
@@ -348,17 +348,20 @@ impl Evaluator<'_> {
             name: name.to_owned(),
             bindings: variables
                 .into_iter()
-                .map(|(name, binding)| (name, Local::Variable(binding)))
+                .map(|(name, binding)| (name, Local::Variable(binding, None)))
                 .collect(),
             shadowed: Vec::new(),
             disable_targets,
         };
         frame.bind(
             name,
-            Local::FunctionResult(Binding::Value {
-                ty: return_type.clone(),
-                value: Value::initial(return_type),
-            }),
+            Local::FunctionResult(
+                Binding::Value {
+                    ty: return_type.clone(),
+                    value: Value::initial(return_type),
+                },
+                None,
+            ),
         );
         for item in function.items() {
             let decl = match ast::Item::from_node(item) {
@@ -393,10 +396,13 @@ impl Evaluator<'_> {
                 };
                 frame.bind(
                     declared_name,
-                    Local::Variable(Binding::Value {
-                        ty: item_type.clone(),
-                        value: start,
-                    }),
+                    Local::Variable(
+                        Binding::Value {
+                            ty: item_type.clone(),
+                            value: start,
+                        },
+                        None,
+                    ),
                 );
                 if let Some(init) = declared.value() {
                     // A later declaration can shadow a name used in this initializer.
@@ -649,10 +655,13 @@ impl Frame {
             };
             self.bind(
                 name,
-                Local::Variable(Binding::Value {
-                    ty: item_type,
-                    value,
-                }),
+                Local::Variable(
+                    Binding::Value {
+                        ty: item_type,
+                        value,
+                    },
+                    None,
+                ),
             );
         }
         Ok(Flow::Next)
@@ -1078,7 +1087,7 @@ impl Frame {
         };
         if !matches!(
             self.bindings.get(identifier_key(name)),
-            Some(Local::Variable(_) | Local::FunctionResult(_))
+            Some(Local::Variable(..) | Local::FunctionResult(..))
         ) {
             return report(evaluator, expression.text_range(), invalid_target(name));
         }
@@ -1280,7 +1289,7 @@ impl Frame {
         value: Value,
         range: TextRange,
     ) -> Ran {
-        let Some(Local::Variable(binding) | Local::FunctionResult(binding)) =
+        let Some(Local::Variable(binding, size) | Local::FunctionResult(binding, size)) =
             self.bindings.get_mut(identifier_key(name))
         else {
             return Err(());
@@ -1291,6 +1300,7 @@ impl Frame {
         if path.elements.is_empty() {
             // The variable itself, whole or in the bits the selects name.
             if path.bits.is_empty() {
+                *size = None;
                 *slot = Some(value);
             } else {
                 let Some(Value::Int(base, _)) = slot else {
@@ -1320,6 +1330,11 @@ impl Frame {
             };
             return fail(evaluator, range, message);
         };
+        // Only a string or an aggregate replacement can change the size.
+        // Count the enclosing array once, then charge each changed element.
+        if size.is_none() && matches!(value, Value::Str(_) | Value::Array(_) | Value::Struct(_)) {
+            *size = Some(AggregateSize::of(ty, current));
+        }
         for position in &path.elements {
             let Some(position) = position else {
                 return Ok(Flow::Next);
@@ -1330,6 +1345,11 @@ impl Frame {
             current = elements.get_mut(*position).ok_or(())?;
         }
         if path.bits.is_empty() {
+            if let Some(size) = size {
+                if let Err(message) = size.replace(current, &value) {
+                    return fail(evaluator, range, message);
+                }
+            }
             *current = value;
         } else {
             let Value::Int(base, _) = current else {
@@ -1343,6 +1363,32 @@ impl Frame {
             );
         }
         Ok(Flow::Next)
+    }
+}
+
+/// The declared width of an aggregate plus the string payload it holds.
+struct AggregateSize {
+    bits: u128,
+    /// A known declared width already counts one byte for each string.
+    included_bytes: usize,
+}
+
+impl AggregateSize {
+    fn of(ty: &DataType, value: &Value) -> Self {
+        let declared = ty.value_bits();
+        let included_bytes = usize::from(declared.is_some());
+        Self {
+            bits: declared.unwrap_or(0) + value.additional_string_bits(included_bytes),
+            included_bytes,
+        }
+    }
+
+    fn replace(&mut self, old: &Value, new: &Value) -> Result<(), String> {
+        let retained = self.bits - old.additional_string_bits(self.included_bytes);
+        let bits = retained + new.additional_string_bits(self.included_bytes);
+        checked_total(bits, "the constant")?;
+        self.bits = bits;
+        Ok(())
     }
 }
 

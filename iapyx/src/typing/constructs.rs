@@ -1410,12 +1410,12 @@ pub(super) fn member_key(key: &SyntaxNode) -> Option<&str> {
 
 /// Whether the value of a `default` of type `source` gives an element of
 /// type `target` of an array pattern a value as an assignment does (IEEE
-/// 1800-2017 §10.8, §10.9): an integral value, a real or a string takes an
+/// 1800-2017 §10.8, §10.9): an integral value or a real can initialize an
 /// integral element, and an aggregate takes an element of an equivalent
 /// type.
 fn accepts_array_default(target: &DataType, source: &DataType) -> bool {
     if target.is_integral() {
-        source.is_integral() || source.is_real() || *source == DataType::String
+        source.is_integral() || source.is_real()
     } else {
         target.accepts_aggregate_assignment(source)
     }

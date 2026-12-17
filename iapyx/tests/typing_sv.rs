@@ -2290,9 +2290,13 @@ fn array_element_writes_check_assignment_compatibility_even_when_the_index_misse
         ("color_t", "++", color),
         ("color_t", "--", color),
         ("string", "= 2.5", "string"),
+        ("int", "= s", "int"),
+        ("real", "= s", "real"),
+        ("shortreal", "= s", "shortreal"),
+        ("realtime", "= s", "realtime"),
     ] {
         let scope = scope_of_sv(&format!(
-            "{enums} function automatic int f(input logic [31:0] i); \
+            "{enums} function automatic int f(input logic [31:0] i); string s = \"12\"; \
              {ty} a[1]; a[i] {assignment}; return 42; endfunction"
         ));
         for index in ["0", "1", "'x", "'z"] {
@@ -2322,6 +2326,24 @@ fn array_element_writes_check_assignment_compatibility_even_when_the_index_misse
     assert_eq!(eval_sv(&scope, "valid(0)").to_i128(), Some(2));
     assert_eq!(eval_sv(&scope, "valid(1)").to_i128(), Some(0));
     assert_eq!(eval_sv(&scope, "explicit_cast()").to_i128(), Some(7));
+
+    let scope = scope_of_sv(
+        r#"function automatic int strings(input logic [31:0] i);
+             string s = "12";
+             string names[1];
+             int literal[1], casted[1];
+             names[i] = s;
+             literal[i] = "12";
+             casted[i] = int'(s);
+             return (names[0] == s) + (literal[0] == 'h3132) + (casted[0] == 'h3132);
+           endfunction"#,
+    );
+    for (index, expected) in [("0", 3), ("1", 0), ("'x", 0), ("'z", 0)] {
+        assert_eq!(
+            eval_sv(&scope, &format!("strings({index})")).to_i128(),
+            Some(expected)
+        );
+    }
 }
 
 #[test]
@@ -2398,6 +2420,70 @@ fn constant_array_writes_diagnose_values_above_the_allocation_limit() {
         let (start, end) = error.range.as_usize();
         assert_eq!(&parse.source()[start..end], target);
     }
+}
+
+#[test]
+fn replacing_an_array_element_counts_the_strings_in_the_result() {
+    // Two 64 KiB strings exactly fill the aggregate. Replace one string,
+    // either directly or as part of a row or struct.
+    let half = "x".repeat(64 * 1024);
+    for (declaration, target, replacement, read) in [
+        ("string a[2] = '{S, S}", "a[1]", "s", "a[1]"),
+        ("string a[2][1] = '{'{S}, '{S}}", "a[1][0]", "s", "a[1][0]"),
+        ("string a[2][1] = '{'{S}, '{S}}", "a[1]", "'{s}", "a[1][0]"),
+        ("row_t a[2] = '{'{S}, '{S}}", "a[1]", "'{s}", "a[1].text"),
+    ] {
+        let scope = scope_of_sv(&format!(
+            r#"localparam string S = "{half}", T = "{half}x";
+               typedef struct {{ string text; }} row_t;
+               function automatic int f(input string s);
+                 {declaration};
+                 {target} = {replacement};
+                 return {read} == s;
+               endfunction"#
+        ));
+        for call in ["f(S)", r#"f("ok")"#] {
+            assert_eq!(
+                eval_sv(&scope, call).to_i128(),
+                Some(1),
+                "{declaration}: {call}"
+            );
+        }
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, "f(T)", &mut diagnostics),
+            None,
+            "{declaration}"
+        );
+        assert_eq!(
+            diagnostics.messages(),
+            ["the constant would be 1048584 bits wide: the widest a value may be is 1048576"],
+            "{declaration}"
+        );
+    }
+
+    // Shrinking one element leaves room for the other to grow. A whole
+    // array assignment in between can take that room back.
+    let scope = scope_of_sv(&format!(
+        r#"localparam string S = "{half}", T = "{half}x";
+           function automatic int grow_after_shrink(input bit reset_array);
+             string a[2] = '{{S, S}};
+             a[0] = "";
+             if (reset_array) a = '{{S, S}};
+             a[1] = T;
+             return a[1] == T;
+           endfunction"#
+    ));
+    assert_eq!(eval_sv(&scope, "grow_after_shrink(0)").to_i128(), Some(1));
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "grow_after_shrink(1)", &mut diagnostics),
+        None
+    );
+    assert_eq!(
+        diagnostics.messages(),
+        ["the constant would be 1048584 bits wide: the widest a value may be is 1048576"]
+    );
 }
 
 #[test]
@@ -3310,7 +3396,7 @@ fn keyed_assignment_pattern_charges_for_the_strings_of_a_struct() {
     let scope = scope_of_sv(&format!(
         "localparam string S = \"{bytes}\", Longer = \"{bytes}x\"; \
          typedef struct {{ {} }} a_t; localparam a_t A = '{{default: S}}; \
-         typedef struct {{ {} int n; }} b_t; localparam b_t B = '{{m0: Longer, default: S}};",
+         typedef struct {{ {} int n; }} b_t; localparam b_t B = '{{m0: Longer, n: int'(S), default: S}};",
         strings(64),
         strings(63),
     ));
@@ -3321,7 +3407,7 @@ fn keyed_assignment_pattern_charges_for_the_strings_of_a_struct() {
         Some(format!("{bytes}x").as_str())
     );
     assert_eq!(eval_sv(&scope, "B.m62").as_str(), Some(bytes.as_str()));
-    // A string assigned to an `int` keeps its low 32 bits.
+    // Casting the string to an `int` keeps its low 32 bits.
     assert_eq!(eval_sv(&scope, "B.n").to_i128(), Some(0x7878_7878));
 
     for (declarations, bits) in [
@@ -7267,7 +7353,8 @@ fn string_escapes_contribute_one_byte_each() {
             "{expression}"
         );
     }
-    let scope = scope_of_sv(r#"localparam string S = "\377Z"; localparam logic [15:0] P = S;"#);
+    let scope =
+        scope_of_sv(r#"localparam string S = "\377Z"; localparam logic [15:0] P = int'(S);"#);
     assert_eq!(eval_sv(&scope, "S").as_bytes(), Some(&b"\xffZ"[..]));
     assert_eq!(eval_sv(&scope, "P").to_u128(), Some(0xff5a));
 }

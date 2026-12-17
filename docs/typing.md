@@ -146,7 +146,9 @@ value a local of that type starts with in a constant function. An
 aggregate is bounded as a vector is: its values together may hold at most
 2^20 bits. A keyed pattern counts the string bytes in each element before
 copying a default into the array, and in each member before copying a
-default into the struct.
+default into the struct. An element assignment in a constant function
+checks the size of the resulting array, including strings in nested rows
+and structs.
 
 A declared type is bounded as a value is. The bits of a type's element
 times every packed dimension written around it, a named type repeated by a

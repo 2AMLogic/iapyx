@@ -143,6 +143,7 @@ impl Evaluated {
         }
         if (matches!(target, DataType::Enum(_)) && !target.matches_type(&self.ty))
             || (*target == DataType::String && self.ty.is_real())
+            || (self.ty == DataType::String && (target.is_integral() || target.is_real()))
         {
             return true;
         }

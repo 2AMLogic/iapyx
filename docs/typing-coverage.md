@@ -340,7 +340,15 @@ the implicit conversion of the arithmetic result. Icarus Verilog 13.0 aborts.
 A string element also rejects an implicit conversion from `real` (§6.16).
 For `string a[1]; a[0] = 2.5; return 1;`, Icarus Verilog 13.0 aborts
 and Verilator 5.054 accepts the assignment with a real-to-integer warning
-when warnings are nonfatal. The regression
+when warnings are nonfatal.
+
+An assignment from a variable declared `string` to an `int`, `real`,
+`shortreal` or `realtime` element requires an explicit conversion (§6.16).
+For `string s = "12"; a[i] = s;` at a valid index, Icarus Verilog 13.0
+diagnoses the implicit conversion and Verilator 5.054 reports an internal
+error during constant evaluation. Both accept `a[i] = "12"` and
+`a[i] = int'(s)` for an integer element, and `a[i] = s` for a string
+element. The regression
 `tests/typing_sv.rs::array_element_writes_check_assignment_compatibility_even_when_the_index_misses`
 checks the destination type for valid, out-of-range and unknown indices.
 
