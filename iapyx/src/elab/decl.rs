@@ -325,8 +325,14 @@ impl Elaborator<'_> {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
         for port in &ports {
             let name = port.name.as_str();
-            if name.is_empty() || self.lookup(ctx, name).is_some() {
-                // A blank slot declares no object. An ANSI port already has one.
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(id) = self.lookup(ctx, name) {
+                let object = self.design().object(id);
+                if matches!(object.kind, ObjKind::Specparam { .. }) {
+                    self.duplicate_object(name, object.loc, port.loc);
+                }
                 continue;
             }
             let key = (ctx.instance, port.name.clone());
@@ -1000,12 +1006,32 @@ impl eval::Constants for RangeConstants<'_, '_> {
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
         let constant = self.parameter(name);
         if constant.is_none() {
-            self.report(
-                at,
-                format!("`{name}` does not name a constant in this scope"),
-            );
+            // A declaration range cannot use a specparam's value (IEEE 1800 §6.20.5).
+            let specparam = self
+                .elaborator
+                .lookup(self.ctx, name)
+                .map(|id| self.elaborator.design().object(id))
+                .filter(|object| matches!(object.kind, ObjKind::Specparam { .. }));
+            let message = if let Some(object) = specparam {
+                super::plan::specparam_order_error(
+                    &object.name,
+                    object.loc,
+                    self.elaborator.loc(at),
+                )
+                .unwrap_or_else(|| crate::typing::specparam_read(name))
+            } else {
+                format!("`{name}` does not name a constant in this scope")
+            };
+            self.report(at, message);
         }
         constant
+    }
+
+    fn specparam_bits(
+        &mut self,
+        node: &SyntaxNode,
+    ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+        super::plan::specparam_bits_resolved(self.elaborator.hierarchy, self.ctx.plan_scope, node)
     }
 
     fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Value {
@@ -1023,9 +1049,9 @@ impl eval::Constants for RangeConstants<'_, '_> {
         result.value
     }
 
-    fn report(&mut self, node: &SyntaxNode, message: String) {
+    fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
         self.elaborator
-            .error(Code::Range, self.elaborator.loc(node), message);
+            .error(Code::Range, self.elaborator.range(range), message);
     }
 
     fn unsupported(&mut self, node: &SyntaxNode, what: &str) {

@@ -485,7 +485,7 @@ impl Elaborator<'_> {
             .child_node(LVALUE)
             .and_then(|lvalue| lvalue.children().next())
         {
-            Some(target) => self.lvalue(ctx, &target, false),
+            Some(target) => self.assignment_target(ctx, &target, false),
             None => self.unread_expr(self.loc(node)),
         }
     }

@@ -294,6 +294,8 @@ fn check_path(
         format!("`{name}` names a block, not a value")
     } else if local.is_some() {
         return Ok(());
+    } else if let Some(message) = scope.reference_error(name, node.text_range()) {
+        message
     } else {
         match scope.constant_name(name) {
             ConstantName::Variable if access == Access::Read => {
@@ -301,6 +303,9 @@ fn check_path(
                     node.text_range(),
                     crate::typing::expr::variable_read(name),
                 ));
+            }
+            ConstantName::Specparam if access == Access::Read => {
+                crate::typing::expr::specparam_read(name)
             }
             ConstantName::Other if hierarchical => {
                 "a constant function shall not read a hierarchical name".into()

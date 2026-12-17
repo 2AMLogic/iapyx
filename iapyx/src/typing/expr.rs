@@ -11,7 +11,7 @@ use crate::typing::data_type::{ArrayDimension, DataType, PackedArrayType, Range,
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::literal;
-use crate::typing::scope::Binding;
+use crate::typing::scope::{Binding, ConstantName};
 use crate::typing::time::TimeUnit;
 use crate::typing::value::Value;
 
@@ -187,6 +187,10 @@ impl Selection {
 
 pub(super) fn variable_read(name: &str) -> String {
     format!("`{name}` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums")
+}
+
+pub(crate) fn specparam_read(name: &str) -> String {
+    format!("`{name}` is a specparam: its value is unavailable in this constant expression")
 }
 
 impl Evaluator<'_> {
@@ -578,9 +582,20 @@ impl Evaluator<'_> {
             .filter(|child| child.kind() == SyntaxKind::PATH_NAME)
             .filter_map(|child| Some(node.text_at(child.first_token()?.text_range())))
             .collect();
+        if let Some(message) = names
+            .first()
+            .and_then(|name| self.scope.reference_error(name, node.text_range()))
+        {
+            return self.error(node.text_range(), message);
+        }
         let mut found = None;
         for len in (1..=names.len()).rev() {
-            if let Some(binding) = self.scope.lookup(&names[..len]) {
+            let binding = if want {
+                self.scope.lookup(&names[..len])
+            } else {
+                self.scope.lookup_type(&names[..len])
+            };
+            if let Some(binding) = binding {
                 found = Some((len, binding));
                 break;
             }
@@ -638,10 +653,12 @@ impl Evaluator<'_> {
             }
             Binding::Value { ty, value } => {
                 if value.is_none() && want {
-                    self.diags.runtime_value_error(
-                        node.text_range(),
-                        variable_read(&names[..len].join(".")),
-                    );
+                    let name = names[..len].join(".");
+                    if self.scope.constant_name(&name) == ConstantName::Specparam {
+                        return self.error(node.text_range(), specparam_read(&name));
+                    }
+                    self.diags
+                        .runtime_value_error(node.text_range(), variable_read(&name));
                     return Self::poison();
                 }
                 (ty, value)
