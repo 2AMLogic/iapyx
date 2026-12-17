@@ -21,6 +21,7 @@ use crate::typing::data_type::{ArrayDimension, DataType};
 use crate::typing::declaration::bind_typedef;
 use crate::typing::evaluator::{Context, Evaluated, Evaluator};
 use crate::typing::expr::{integral_bits, signs_together, Selected, Selection};
+use crate::typing::literal::MAX_WIDTH;
 use crate::typing::operators::Operand;
 use crate::typing::scope::{identifier_key, Binding, Resolver};
 use crate::typing::time::TimeScale;
@@ -400,7 +401,15 @@ impl Evaluator<'_> {
                 if let Some(init) = declared.value() {
                     // A later declaration can shadow a name used in this initializer.
                     let value = frame.value_of(self, &init, Some(&item_type)).ok()?;
-                    frame.store(declared_name, &Target::default(), value).ok()?;
+                    frame
+                        .store(
+                            self,
+                            declared_name,
+                            &Target::default(),
+                            value,
+                            declared.syntax().text_range(),
+                        )
+                        .ok()?;
                 }
             }
         }
@@ -764,7 +773,7 @@ impl Frame {
                         .unwrap_or(DataType::Error);
                     let value = self.value_of(evaluator, &value, Some(&ty))?;
                     let name = self.name.clone();
-                    self.store(&name, &Target::default(), value)?;
+                    self.store(evaluator, &name, &Target::default(), value, range)?;
                 }
                 Ok(Flow::Returned)
             }
@@ -1120,18 +1129,19 @@ impl Frame {
             self.read(evaluator, |inner| {
                 inner.assignment_operator(
                     operator,
-                    Operand::Value(&ty, &current, lvalue.syntax().text_range()),
+                    Operand::Value(&ty, Some(&current), lvalue.syntax().text_range()),
                     Operand::Expression(&rhs),
                     &ty,
+                    true,
                 )
-            })
+            })?
             .ok_or(())?
         } else {
             self.value_of(evaluator, &value, Some(&ty))?
         };
         // Evaluate the right-hand side even when no element takes the result.
         if reaches {
-            self.store(&name, &path, new)
+            self.store(evaluator, &name, &path, new, lvalue.syntax().text_range())
         } else {
             Ok(Flow::Next)
         }
@@ -1233,31 +1243,48 @@ impl Frame {
     ) -> Ran {
         let (name, selects) = self.target(evaluator, lvalue)?;
         let (ty, path) = self.selection_path(evaluator, &name, &selects)?;
-        if !path.reaches() {
-            return Ok(Flow::Next);
-        }
-        let selected = self.selected_value(evaluator, &name, &path, range)?;
-        let one = Value::int(1, ty.bit_width().unwrap_or(32), Sign::Unsigned);
-        let new = evaluator
-            .assignment_operator(
-                kind,
-                Operand::Value(&ty, &selected, range),
-                Operand::Value(&ty, &one, range),
-                &ty,
+        let reaches = path.reaches();
+        // A missing element still has a type for the operator to check.
+        let selected = reaches
+            .then(|| self.selected_value(evaluator, &name, &path, range))
+            .transpose()?;
+        let one = reaches.then(|| Value::int(1, ty.bit_width().unwrap_or(32), Sign::Unsigned));
+        let new = evaluator.assignment_operator(
+            kind,
+            Operand::Value(&ty, selected.as_ref(), range),
+            Operand::Value(&ty, one.as_ref(), range),
+            &ty,
+            reaches,
+        )?;
+        if reaches {
+            self.store(
+                evaluator,
+                &name,
+                &path,
+                new.ok_or(())?,
+                lvalue.syntax().text_range(),
             )
-            .ok_or(())?;
-        self.store(&name, &path, new)
+        } else {
+            Ok(Flow::Next)
+        }
     }
 
     /// Stores the converted value in a whole variable, in the element of one
     /// of its arrays the selects name, or in the packed select of one.
-    fn store(&mut self, name: &str, path: &Target, value: Value) -> Ran {
+    fn store(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        name: &str,
+        path: &Target,
+        value: Value,
+        range: TextRange,
+    ) -> Ran {
         let Some(Local::Variable(binding) | Local::FunctionResult(binding)) =
             self.bindings.get_mut(identifier_key(name))
         else {
             return Err(());
         };
-        let Binding::Value { value: slot, .. } = binding else {
+        let Binding::Value { ty, value: slot } = binding else {
             return Err(());
         };
         if path.elements.is_empty() {
@@ -1280,7 +1307,17 @@ impl Frame {
         // An element of one of the variable's arrays. The callers return
         // before a target that reaches no element is stored.
         let Some(mut current) = slot.as_mut() else {
-            return Err(());
+            let message = if let Some(width) = ty
+                .value_bits()
+                .filter(|&width| width > u128::from(MAX_WIDTH))
+            {
+                format!(
+                        "the array `{name}` needs {width} bits, exceeding the constant value limit of {MAX_WIDTH} bits"
+                    )
+            } else {
+                format!("the array `{name}` has no constant value to update")
+            };
+            return fail(evaluator, range, message);
         };
         for position in &path.elements {
             let Some(position) = position else {

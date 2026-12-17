@@ -2279,6 +2279,82 @@ fn a_constant_function_assigns_an_element_of_an_array() {
 }
 
 #[test]
+fn array_increments_check_the_selected_type_for_missing_elements() {
+    for (operator, arithmetic, result) in [("++", "+", 43), ("--", "-", 41)] {
+        for statement in [
+            format!("a[i]{operator};"),
+            format!("for (step = 0; step < 1; a[i]{operator}) step++;"),
+        ] {
+            let scope = scope_of_sv(&format!(
+                "typedef struct {{ int n; }} rec_t; \
+                 function automatic int nonnumeric(input logic [31:0] i); \
+                 rec_t a[2]; int step; {statement} return 42; endfunction \
+                 function automatic int numeric(input logic [31:0] i); \
+                 int a[2]; int step; {statement} return 42 + a[0] + a[1]; endfunction",
+            ));
+            for index in ["0", "2", "'x", "'z"] {
+                let mut diagnostics = Diagnostics::new();
+                let call = format!("nonnumeric({index})");
+                let value = eval_sv_diags(&scope, &call, &mut diagnostics);
+                assert_eq!(value, None, "{statement} in {call}");
+                let [error] = diagnostics.errors() else {
+                    panic!("{statement} in {call}: {:?}", diagnostics.all());
+                };
+                assert!(
+                    error
+                        .message
+                        .contains(&format!("`{arithmetic}` needs integral or real operands")),
+                    "{statement} in {call}: {error:?}"
+                );
+
+                let call = format!("numeric({index})");
+                let expected = if index == "0" { result } else { 42 };
+                let mut diagnostics = Diagnostics::new();
+                assert_eq!(
+                    eval_sv_diags(&scope, &call, &mut diagnostics)
+                        .and_then(|value| value.to_i128()),
+                    Some(expected),
+                    "{statement} in {call}"
+                );
+                assert!(diagnostics.messages().is_empty(), "{statement} in {call}");
+            }
+        }
+    }
+}
+
+#[test]
+fn constant_array_writes_diagnose_values_above_the_allocation_limit() {
+    for (target, value, expected) in [("a[0]", "5", 5), ("a[0][0]", "1'b1", 1)] {
+        let scope = scope_of_sv(&format!(
+            "function automatic int f(); int a[32768]; \
+             {target} = {value}; return a[0]; endfunction localparam int P = f();",
+        ));
+        assert_eq!(eval_sv(&scope, "P").to_i128(), Some(expected));
+
+        let parse = Language::SystemVerilog.parse(&format!(
+            "module m; function automatic int f(); int a[32769]; \
+             {target} = {value}; return a[0]; endfunction localparam int P = f(); endmodule"
+        ));
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get("P").and_then(Binding::value).is_none());
+        let [error] = diagnostics.errors() else {
+            panic!("{target}: {:?}", diagnostics.all());
+        };
+        assert_eq!(
+            error.message,
+            "the array `a` needs 1048608 bits, exceeding the constant value limit of 1048576 bits"
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&parse.source()[start..end], target);
+    }
+}
+
+#[test]
 fn inherited_port_types_use_each_declarators_dimensions() {
     let scope = scope_of_sv(
         "localparam int A[2] = '{1, 2}; \
