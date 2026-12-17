@@ -946,13 +946,10 @@ impl Evaluator<'_> {
             return Err(self.error(select.text_range(), "the select is too wide"));
         }
         let selected_type = layout.selected(slice);
-        // Missing bits of a packed struct array take the selected type's
-        // default. Ordinary vector bit- and part-selects keep their X fill.
-        let fill = if struct_array && selected_type.is_two_state() {
-            Bit::Zero
-        } else {
-            Bit::X
-        };
+        // A bit outside the declared range, and every bit of an unknown
+        // index, reads the default of the base's bits: `0` where the base is
+        // two-state and `x` where it is four-state (IEEE 1800-2017 §11.5.1).
+        let fill = if ty.is_two_state() { Bit::Zero } else { Bit::X };
         let selection = Selection {
             lsb,
             width,

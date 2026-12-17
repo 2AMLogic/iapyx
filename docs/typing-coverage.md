@@ -47,7 +47,7 @@ reported as unsupported where it is written.
 | 1364-2005 | §5.1.8 | Shift operators, `>>>` by the signedness of the whole expression | done | | `shift` | `tests/typing.rs::a_shift_is_as_wide_as_its_left_operand`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression` |
 | 1364-2005 | §5.1.9 | The conditional operator: the wider branch, an unknown condition | done | | `conditional` | `tests/typing.rs::a_conditional_is_as_wide_as_its_wider_branch`, `tests/typing.rs::an_unknown_condition_merges_the_branches` |
 | 1364-2005 | §5.1.10, §5.1.11 | Concatenation and replication | done | | `concat`, `replication` | `tests/typing.rs::a_concatenation_sums_its_operands`, `tests/typing.rs::a_replication_multiplies_its_concatenation` |
-| 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant` |
+| 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant`, `tests/typing_sv.rs::two_state_selects_read_zero_outside_the_declared_range`, `tests/typing_sv.rs::two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range` |
 | 1364-2005 | §5.4.1 | Expression bit lengths (Table 5-22): the context-determined and self-determined operands, the width of each operator | done | | `type_of`, `eval` | `tests/typing.rs::arithmetic_takes_the_widest_operand_and_the_assignment_truncates`, `tests/typing.rs::a_wider_target_widens_the_expression_before_it_is_evaluated`, `tests/typing.rs::a_shift_amount_is_self_determined_and_its_left_operand_takes_the_context`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended` |
 | 1364-2005 | §5.5.2 | `$signed` and `$unsigned` | done | | `sign_function` | `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign` |
@@ -157,6 +157,42 @@ For `localparam logic [7:0] V = 8'b10100101;`, `V[9:6]` is `xx10` in
 this crate and in Icarus Verilog 13.0, and `0010` in Verilator 5.054, which
 also warns `SELRANGE`. IEEE 1800-2017 §11.5.1 makes the bits outside the
 declared range `x`, so the crate follows the standard and Icarus Verilog.
+
+### A select past the declared range of a two-state value
+
+IEEE 1800-2017 §11.5.1 gives a select of a two-state type `0` where it
+gives one of a four-state type `x`: a bit outside the declared range, and
+every bit of an index with an `x` or a `z`. Icarus Verilog 13.0 reads `x`
+for both. Verilator 5.054 agrees with the standard for a `bit` vector;
+past the range of an integer atom type or of a packed array it prints
+another value. It warns `SELRANGE` on each select below but `PA[4]`. For
+`localparam bit [7:0] BB = 8'hA5;`, `localparam byte BY = 8'hA5;`,
+`localparam int IN = 32'h5A5A5A5A;`, `localparam longint LO =
+64'h5A5A5A5A5A5A5A5A;` and `localparam bit [3:0][7:0] PA = 32'h12345678;`:
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `BB[9]` | `x` | `0` | `0` |
+| `BB[9:6]` | `xx10` | `0010` | `0010` |
+| `BB[2'bxx]` | `x` | stops with an internal error | `0` |
+| `BY[9]` | `x` | `0` | `0` |
+| `BY[9:8]` | `xx` | `01` | `00` |
+| `IN[40:33]` | `xxxxxxxx` | `00101101` | `00000000` |
+| `LO[70]` | `x` | `1` | `0` |
+| `PA[4]` | `xxxxxxxx` | `01111000` | `00000000` |
+| `PA[5:3]` | an error at elaboration | `xxxxxxxxxxxxxxxx00010010` | `000000000000000000010010` |
+
+Verilator stops on a constant unknown index: `Internal Error:
+../V3Number.cpp:1118: toUInt with 4-state 2'bxx` for a vector or an atom
+type, and `Selection index is constantly unknown or tristated` for a packed
+array. Icarus Verilog reports `Index PA[4] is out of range.` for a constant
+select of a packed array, so its `PA[4]` is the reading of a variable
+through a variable index. The crate follows the standard. These reads are
+not in the differential test;
+`tests/typing_sv.rs::two_state_selects_read_zero_outside_the_declared_range`
+and
+`tests/typing_sv.rs::two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range`
+check them against the standard, each beside a four-state control.
 
 ### A part-select of a packed array of signed structs
 
