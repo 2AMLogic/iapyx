@@ -208,6 +208,31 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
         Language::SystemVerilog,
     ),
     (
+        "indexed part selects of constants",
+        concat!(
+            "module leaf; initial $display(\"%m\"); endmodule\n",
+            "module inner #(parameter V = 0); initial $display(\"%m V=%0d\", V); endmodule\n",
+            "module top;\n",
+            "  localparam [15:0] P = 16'hABCD;\n",
+            "  localparam [1:4] ASC = 4'b1010;\n",
+            "  localparam [1:-2] NEG = 4'b0010;\n",
+            "  localparam bit [7:0] T = 8'hA5;\n",
+            "  localparam UP = P[9+:6], DOWN = P[9-:6];\n",
+            "  localparam AUP = ASC[2+:2], ADOWN = ASC[3-:2];\n",
+            "  localparam NUP = NEG[-1+:2], NDOWN = NEG[1-:3];\n",
+            "  localparam SUM = P[1+1+:2+2], SIGNED = P[32'sd7-:2], ONE = P[3+:1];\n",
+            "  localparam TWO_UP = T[2+:4], TWO_DOWN = T[3-:4];\n",
+            "  inner #(DOWN) u();\n",
+            "  leaf arr[P[1+:3]:0]();\n",
+            "  if (UP == 21) begin : gen_blk initial $display(\"%m %0d %0d\", NUP, NDOWN); end\n",
+            "  initial $display(\"%m %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d\",\n",
+            "                   UP, DOWN, AUP, ADOWN, NUP, NDOWN, SUM, SIGNED, ONE, TWO_UP, TWO_DOWN,\n",
+            "                   P[9+:6], NEG[1-:3], T[2+:4]);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
         "empty named overrides",
         concat!(
             "module leaf #(parameter N = 3); initial $display(\"%m N=%0d\", N); endmodule\n",
@@ -597,6 +622,20 @@ const ICARUS_ONLY: &[(&str, &str, &str)] = &[
         ),
         "A specparam in a generate region is a specparam of the module, as a parameter of one is; Verilator 5.054 reports a syntax error",
     ),
+    (
+        "an indexed part select of a constant outside its range, from a negative base, or at an unknown base",
+        concat!(
+            "module top;\n",
+            "  localparam [15:0] P = 16'hABCD;\n",
+            "  localparam ABOVE = P[12+:8], BELOW = P[1-:4], NEGATIVE = P[-2+:4], UNKNOWN = P[2'bx+:2];\n",
+            "  initial $display(\"%m %0d %0d %0d %0d %0d %0d %0d %0d %0d\",\n",
+            "    ABOVE === 8'bxxxx1010, BELOW === 4'b01xx, NEGATIVE === 4'b01xx, UNKNOWN === 2'bxx,\n",
+            "    P[14+:4] === 4'bxx10, P[-1+:2] === 2'b1x, P[0-:3] === 3'b1xx, P[8'shFF+:2] === 2'b1x,\n",
+            "    P[13+:4] === 4'bx101);\n",
+            "endmodule\n",
+        ),
+        "A select of a four-state constant reads `x` outside the declared range, below bit 0 and at every index of a base with an `x` or a `z`, in Icarus Verilog 13.0 and here (IEEE 1800-2017 §11.5.1). Verilator 5.054 reads `0` above the top (`0010` for `P[14+:4]`), gives another value for a negative base (`xx10` for `P[-2+:4]`) and stops with `Internal Error: ../V3Number.cpp: toUInt with 4-state` at an unknown base",
+    ),
 ];
 
 /// Programs where iapyx follows Verilator and Icarus Verilog rejects the
@@ -742,6 +781,9 @@ const REJECTED: &[&str] = &[
     ),
     "module top; specparam d = 5; specparam d = 6; endmodule\n",
     "module top; specparam d = 5; parameter d = 2; endmodule\n",
+    "module top; localparam [15:0] P = 16'hABCD; localparam X = P[2+:0]; endmodule\n",
+    "module top; localparam [15:0] P = 16'hABCD; localparam X = P[7-:0]; endmodule\n",
+    "module top; localparam [15:0] P = 16'hABCD; localparam X = P[2.0+:2]; endmodule\n",
 ];
 
 /// Programs Icarus Verilog refuses for their syntax and Verilator accepts.
@@ -1114,6 +1156,71 @@ fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
         let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
         assert!(
             ran.status.success() == (*simulator == "iverilog") && printed.contains(expected),
+            "{simulator} {version} reads the program otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+    fs::remove_dir_all(&work).ok();
+}
+
+/// The width of an indexed part select shall be a positive constant integer
+/// (IEEE 1800-2017 §11.5.1). Verilator 5.054 rejects a negative width and
+/// Icarus Verilog 13.0 accepts the select and gives it a value, which is the
+/// disagreement `elaboration-coverage.md` records. Elaboration rejects it at
+/// the width.
+#[test]
+fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects_it() {
+    let references = references();
+    let work = scratch_directory("indexed-width");
+    let program = concat!(
+        "module top;\n",
+        "  localparam [15:0] P = 16'hABCD;\n",
+        "  localparam X = P[2+:1-2];\n",
+        "endmodule\n",
+    );
+    let source = work.join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    let Err(error) = ours(program, Language::SystemVerilog, false) else {
+        panic!("iapyx accepted an indexed part select whose width is negative");
+    };
+    assert!(
+        error.contains(
+            "top.sv:3:23: error: the width of an indexed part select shall be a positive constant integer"
+        ),
+        "{error}"
+    );
+    for (simulator, _path, version) in &references {
+        // Whether each reference accepts the program, and the text a
+        // rejection prints, so that a moved pin which changes either reading
+        // makes the record be written again.
+        let (flags, accepted, expected): (&[&str], bool, Option<&str>) = match *simulator {
+            "iverilog" => (["-g2012", "-s", "top"].as_slice(), true, None),
+            _ => (
+                [
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+                .as_slice(),
+                false,
+                Some("Width of bit extract must be positive"),
+            ),
+        };
+        let mut command = Command::new(*simulator);
+        command.args(flags);
+        if *simulator == "iverilog" {
+            command.arg("-o").arg(work.join("case0.vvp"));
+        }
+        let ran = command
+            .arg(&source)
+            .output()
+            .map_err(|error| format!("{simulator}: {error}"))
+            .expect("run the reference");
+        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert!(
+            ran.status.success() == accepted && expected.is_none_or(|text| printed.contains(text)),
             "{simulator} {version} reads the program otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );

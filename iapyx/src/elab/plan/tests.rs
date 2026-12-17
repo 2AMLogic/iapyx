@@ -39,6 +39,22 @@ fn specparam_decimal(design: &Plan, path: &str, name: &str) -> String {
         .format_decimal()
 }
 
+/// The bits of an integral parameter, its most significant bit first, as
+/// `%b` prints them.
+fn binary(design: &Plan, path: &str, name: &str) -> String {
+    let scope = design
+        .find(path)
+        .unwrap_or_else(|| panic!("no scope `{path}` in {:?}", paths(design)));
+    match &design
+        .parameter(scope, name)
+        .unwrap_or_else(|| panic!("no parameter `{name}` in `{path}`"))
+        .value
+    {
+        Value::Int(bits, _) => bits.to_string(),
+        value => panic!("`{name}` in `{path}` is {value:?}"),
+    }
+}
+
 /// A specparam takes its value from its expression, in the range its
 /// declaration writes or in the type of the value, in each instance of its
 /// module. It reads the parameters of its scope, its other specparams and a
@@ -1350,6 +1366,114 @@ fn a_probe_reads_a_select_of_a_two_state_parameter_as_zero_outside_its_range() {
         design.render_diagnostics()
     );
     assert_eq!(design.probe_lines().unwrap(), ["top 0 0 0 x x 2"]);
+}
+
+/// An indexed part select of a constant, `[base+:width]` and `[base-:width]`,
+/// reads the `width` indices from `base` upward or downward as the part
+/// select that names them in the declared direction, of a vector declared
+/// descending, ascending or across zero. Outside the declared range, and at
+/// every index of a base with an `x` or a `z`, it reads the default of the
+/// base's bits (IEEE 1364-2005 §5.2.1; IEEE 1800-2017 §11.5.1). The bits are
+/// the ones Icarus Verilog 13.0 prints for each select of a four-state
+/// constant and for each select inside the range of a two-state one.
+#[test]
+fn an_indexed_part_select_of_a_constant_reads_from_its_base_in_either_direction() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam [15:0] P = 16'hABCD;\n",
+        "  localparam [1:4] ASC = 4'b1010;\n",
+        "  localparam [1:-2] NEG = 4'b0010;\n",
+        "  localparam [7:0] U = 8'b0000_1x00;\n",
+        "  localparam bit [7:0] T = 8'hA5;\n",
+        "  localparam logic [7:0] L = 8'hA5;\n",
+        "  localparam UP = P[9+:6], DOWN = P[9-:6];\n",
+        "  localparam AUP = ASC[2+:2], ADOWN = ASC[3-:2], AOUT = ASC[0+:2];\n",
+        "  localparam NUP = NEG[-1+:2], NDOWN = NEG[1-:3];\n",
+        "  localparam SUM = P[1+1+:2+2], SIGNED = P[32'sd7-:2], ONE = P[3+:1];\n",
+        "  localparam ABOVE = P[12+:8], BELOW = P[1-:4], NEGATIVE = P[-2+:4];\n",
+        "  localparam UNKNOWN = P[2'bx+:2], TRISTATE = P[1'bz-:4], USEL = U[1+:4];\n",
+        "  localparam TWO_UP = T[2+:4], TWO_DOWN = T[3-:4], TWO_BELOW = T[0-:3];\n",
+        "  localparam FOUR_BELOW = L[0-:3];\n",
+        "  initial $display(\"%m %0d %0d %0d %0d %0d\", P[15-:8], T[7-:4], P[9+:6], ASC[2+:2], NEG[1-:3]);\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, expected) in [
+        ("UP", "010101"),
+        ("DOWN", "111100"),
+        ("AUP", "01"),
+        ("ADOWN", "01"),
+        ("AOUT", "x1"),
+        ("NUP", "01"),
+        ("NDOWN", "001"),
+        ("SUM", "0011"),
+        ("SIGNED", "11"),
+        ("ONE", "1"),
+        ("ABOVE", "xxxx1010"),
+        ("BELOW", "01xx"),
+        ("NEGATIVE", "01xx"),
+        ("UNKNOWN", "xx"),
+        ("TRISTATE", "xxxx"),
+        ("USEL", "01x0"),
+        ("TWO_UP", "1001"),
+        ("TWO_DOWN", "0101"),
+        ("TWO_BELOW", "100"),
+        ("FOUR_BELOW", "1xx"),
+    ] {
+        assert_eq!(binary(&design, "top", name), expected, "{name}");
+    }
+    // A process reads the same select through the design.
+    assert_eq!(design.probe_lines().unwrap(), ["top 171 10 21 1 1"]);
+}
+
+/// The width of an indexed part select shall be a positive constant integer
+/// and its base a constant integer (IEEE 1800-2017 §11.5.1). A width that is
+/// zero, negative, unknown or not an integer is an error at the width, and a
+/// real base an error at the base. Both references reject a width of zero, a
+/// width that is not an integer and a real base; only Verilator 5.054
+/// rejects one that is negative or unknown.
+#[test]
+fn an_indexed_part_select_with_an_invalid_width_or_base_is_reported_where_it_is_written() {
+    for (select, column) in [
+        ("P[2+:0]", 23),
+        ("P[2-:0]", 23),
+        ("P[2+:1-2]", 23),
+        ("P[2+:2'bx]", 23),
+        ("P[2+:1.5]", 23),
+        ("P[2+:(0)]", 23),
+    ] {
+        let design = design(&format!(
+            "module top;\n  localparam [15:0] P = 16'hABCD;\n  localparam X = {select};\nendmodule\n"
+        ));
+        assert_eq!(
+            design.render_diagnostics(),
+            format!(
+                "top.sv:3:{column}: error: the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)\n"
+            ),
+            "{select}"
+        );
+        assert_eq!(
+            design.parameter(design.roots[0], "X").unwrap().value,
+            Value::Error,
+            "{select}"
+        );
+    }
+    for (select, column) in [("P[2.0+:2]", 20), ("P[1.5-:2]", 20)] {
+        let design = design(&format!(
+            "module top;\n  localparam [15:0] P = 16'hABCD;\n  localparam X = {select};\nendmodule\n"
+        ));
+        assert_eq!(
+            design.render_diagnostics(),
+            format!(
+                "top.sv:3:{column}: error: the base of an indexed part select shall be a constant integer (IEEE 1800 §11.5.1)\n"
+            ),
+            "{select}"
+        );
+    }
 }
 
 #[test]

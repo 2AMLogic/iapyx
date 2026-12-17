@@ -610,7 +610,8 @@ fn fill(two_state: bool) -> Bit {
     }
 }
 
-/// `[msb:lsb]` or `[index]` of an integral constant.
+/// `[msb:lsb]`, `[index]`, `[base+:width]` or `[base-:width]` of an integral
+/// constant (IEEE 1364-2005 §5.2.1).
 fn part_select(
     cx: &mut impl Constants,
     value: &Value,
@@ -621,13 +622,32 @@ fn part_select(
     let Value::Int(bits, _) = value else {
         return unsupported(cx, select, "a select of a value that is not an integer");
     };
-    if select
+    let indexed = select
         .children_with_tokens()
         .filter_map(SyntaxElement::into_token)
-        .any(|token| matches!(token.kind(), PLUS_COLON | DASH_COLON))
-    {
+        .find_map(|token| match token.kind() {
+            PLUS_COLON => Some(true),
+            DASH_COLON => Some(false),
+            _ => None,
+        });
+    let Some(ascending) = indexed else {
+        return fixed_select(cx, bits, range, two_state, select);
+    };
+    let bounds: Vec<SyntaxNode> = iapyx_syntax::ast::exprs(select).collect();
+    let [base, width] = bounds.as_slice() else {
         return unsupported(cx, select, "an indexed part select of a constant");
-    }
+    };
+    indexed_select(cx, bits, range, two_state, select, (base, width), ascending)
+}
+
+/// `[msb:lsb]` or `[index]` of an integral constant.
+fn fixed_select(
+    cx: &mut impl Constants,
+    bits: &Vec4,
+    range: Option<(i128, i128)>,
+    two_state: bool,
+    select: &SyntaxNode,
+) -> Value {
     let bounds: Vec<SyntaxNode> = iapyx_syntax::ast::exprs(select).collect();
     let first = bounds.first().map(|bound| eval(cx, bound));
     let second = bounds.get(1).map(|bound| eval(cx, bound));
@@ -660,6 +680,87 @@ fn part_select(
             "a select whose bound is not a known constant integer",
         );
     };
+    select_range(cx, bits, range, two_state, select, left, right)
+}
+
+/// `[base+:width]` and `[base-:width]`: the `width` indices from `base`
+/// upward or downward, which are the bits of the part select that names
+/// them in the declared direction (IEEE 1364-2005 §5.2.1). The width shall
+/// be a positive constant integer. A base with an `x` or a `z` names no
+/// bit, so every position reads the default of the base's bits, as a bit
+/// select reads for such an index (IEEE 1800-2017 §11.5.1).
+fn indexed_select(
+    cx: &mut impl Constants,
+    bits: &Vec4,
+    range: Option<(i128, i128)>,
+    two_state: bool,
+    select: &SyntaxNode,
+    operands: (&SyntaxNode, &SyntaxNode),
+    ascending: bool,
+) -> Value {
+    let (base, width) = operands;
+    let span = eval(cx, width);
+    if matches!(span, Value::Error) {
+        return Value::Error;
+    }
+    let Some(span) = span.to_i128().filter(|&span| span > 0) else {
+        return invalid(
+            cx,
+            width,
+            "the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)",
+        );
+    };
+    if span >= 1 << 22 {
+        return unsupported(cx, select, "a select wider than 2^22 bits");
+    }
+    let index = eval(cx, base);
+    let Value::Int(_, _) = index else {
+        return if matches!(index, Value::Error) {
+            Value::Error
+        } else {
+            invalid(
+                cx,
+                base,
+                "the base of an indexed part select shall be a constant integer (IEEE 1800 §11.5.1)",
+            )
+        };
+    };
+    // A base that is unknown, or too large to name a bit of the constant,
+    // gives the default of the base's bits at every position.
+    let Some(start) = index.to_i128() else {
+        return Value::Int(Vec4::filled(span as u32, fill(two_state)), Sign::Unsigned);
+    };
+    let span = span - 1;
+    let (low, high) = if ascending {
+        (start, start.saturating_add(span))
+    } else {
+        (start.saturating_sub(span), start)
+    };
+    let (left, right) = if range.is_none_or(|(left, right)| left >= right) {
+        (high, low)
+    } else {
+        (low, high)
+    };
+    select_range(cx, bits, range, two_state, select, left, right)
+}
+
+/// Reports an error of the design at `node`.
+fn invalid(cx: &mut impl Constants, node: &SyntaxNode, message: &str) -> Value {
+    cx.report(node, message.to_owned());
+    Value::Error
+}
+
+/// The bits of the indices from `right` to `left`, bounds written in the
+/// declared direction of the constant's range.
+fn select_range(
+    cx: &mut impl Constants,
+    bits: &Vec4,
+    range: Option<(i128, i128)>,
+    two_state: bool,
+    select: &SyntaxNode,
+    left: i128,
+    right: i128,
+) -> Value {
     let (decl_left, decl_right) = range.unwrap_or((i128::from(bits.width()) - 1, 0));
     let offset = |index: i128| {
         if decl_left >= decl_right {
