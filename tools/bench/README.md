@@ -10,6 +10,7 @@ and condition a published record needs.
 | [`bench`](bench) | The one script: `list` and `run` |
 | [`benchmarks.toml`](benchmarks.toml) | The benchmarks as the script runs them: the designs, the references and, for the regression, the number of tests |
 | [`../corpus_fixture.py`](../corpus_fixture.py) | The corpus fixtures that the tools' tests share: a design's archive, a manifest entry, a manifest and the fake-simulator install; [`tools/corpus`](../corpus/README.md)'s tests load it too |
+| [`../module_loader.py`](../module_loader.py) | The loader that runs a tool script as a module, by path: `bench` loads `tools/corpus/corpus` with it; [`tools/tests`](../tests) tests it |
 | `tests/` | Unit and end-to-end tests for the script; they need no network and no real simulator |
 
 ## Requirements
