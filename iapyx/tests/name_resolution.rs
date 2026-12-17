@@ -41,6 +41,17 @@ fn one_error(design: &Design, expected: &[&str]) {
     }
 }
 
+/// Fails unless the only diagnostic of the design is at line `line`, at
+/// the first character of `at` in that line, and contains each fragment of
+/// `expected`.
+fn one_error_at(program: &str, line: usize, at: &str, expected: &[String]) {
+    let column = program.lines().nth(line - 1).unwrap().find(at).unwrap() + 1;
+    let mut fragments = vec![format!("t.sv:{line}:{column}: error:")];
+    fragments.extend_from_slice(expected);
+    let fragments: Vec<&str> = fragments.iter().map(String::as_str).collect();
+    one_error(&resolve(program), &fragments);
+}
+
 /// The first name of the design written as `text`.
 fn reference<'a>(design: &'a Design, text: &str) -> &'a iapyx::names::Reference {
     design
@@ -1722,6 +1733,292 @@ fn circular_interface_connections_report_once_at_the_actual() {
             &design,
             &[&format!("t.sv:3:{column}:"), "circular", written],
         );
+    }
+}
+
+// ---- a hierarchical reference to an interface (§25.3)
+
+/// An interface, a module `holder` that instantiates it, and a module
+/// `leaf` whose generic interface port `ib` reads `x`.
+const THROUGH: &str = concat!(
+    "interface bus_a; logic x; logic y; modport m (input x); endinterface\n",
+    "module holder; bus_a a(); endmodule\n",
+    "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+);
+
+/// "... the hierarchical reference shall refer to an interface instance
+/// and shall not resolve through an arrayed instance or a generate block"
+/// (§25.3).
+const NOT_THROUGH: &str = "shall refer to an interface instance and shall not resolve through an arrayed instance or a generate block";
+
+/// The diagnostic of the actual `written`, which resolves through `what`
+/// to the interface port `port` of `owner`.
+fn resolves_through(written: &str, what: &str, port: &str, owner: &str) -> String {
+    format!(
+        "`{written}` resolves through the {what}; the actual of the interface port `{port}` of `{owner}` {NOT_THROUGH}"
+    )
+}
+
+#[test]
+fn a_hierarchical_actual_that_resolves_through_an_arrayed_instance_is_refused() {
+    // Whatever index selects its element, and by position as by name.
+    for (instance, connection, written, at) in [
+        ("h[2]()", ".ib(h.a)", "h.a", "h.a"),
+        ("h[2]()", ".ib(h[0].a)", "h[0].a", "h[0]"),
+        ("h[2]()", "h.a", "h.a", "h.a"),
+        ("h[2]()", "h[0].a", "h[0].a", "h[0]"),
+        ("h[1:0]()", ".ib(h[1].a)", "h[1].a", "h[1]"),
+        ("h[2]()", ".ib(h[0].a.m)", "h[0].a.m", "h[0]"),
+        (
+            "h[2]()",
+            ".ib($root.top.h[0].a)",
+            "$root.top.h[0].a",
+            "h[0]",
+        ),
+    ] {
+        one_error_at(
+            &format!("{THROUGH}module top; holder {instance}; leaf u({connection}); endmodule\n"),
+            4,
+            at,
+            &[resolves_through(
+                written,
+                "arrayed instance `h`",
+                "ib",
+                "leaf",
+            )],
+        );
+    }
+    // A port that declares its interface takes no such reference either.
+    one_error_at(
+        &format!(
+            "{THROUGH}module typed(bus_a p); assign p.x = 1; endmodule\n\
+             module top; bus_a b(); holder h[2](); leaf ok(.ib(b)); typed u(.p(h[0].a)); endmodule\n"
+        ),
+        5,
+        "h[0]",
+        &[resolves_through("h[0].a", "arrayed instance `h`", "p", "typed")],
+    );
+    // An interface port of the arrayed instance, and an array of interface
+    // ports.
+    one_error_at(
+        &format!(
+            "{THROUGH}module ports(interface p); endmodule\n\
+             module top; bus_a b(); ports h[2](.p(b)); leaf u(.ib(h[0].p)); endmodule\n"
+        ),
+        5,
+        "h[0]",
+        &[resolves_through(
+            "h[0].p",
+            "arrayed instance `h`",
+            "ib",
+            "leaf",
+        )],
+    );
+    one_error_at(
+        &format!(
+            "{THROUGH}module pair(interface ib[2]); endmodule\n\
+             module top; bus_a b(); holder h[2](); leaf ok(.ib(b)); pair u(.ib(h.a)); endmodule\n"
+        ),
+        5,
+        "h.a",
+        &[resolves_through(
+            "h.a",
+            "arrayed instance `h`",
+            "ib",
+            "pair",
+        )],
+    );
+    // The array is declared in an instance that encloses the reference.
+    one_error_at(
+        &format!(
+            "{THROUGH}module top; mid m[2](); endmodule\n\
+             module mid; bus_a a(); leaf u(.ib(m[0].a)); endmodule\n"
+        ),
+        5,
+        "m[0]",
+        &[resolves_through(
+            "m[0].a",
+            "arrayed instance `m`",
+            "ib",
+            "leaf",
+        )],
+    );
+    // Under two parents, the instantiation is refused once.
+    one_error_at(
+        &format!(
+            "{THROUGH}module mid; holder h[2](); leaf u(.ib(h[0].a)); endmodule\n\
+             module top; mid first(); mid second(); endmodule\n"
+        ),
+        4,
+        "h[0]",
+        &[resolves_through(
+            "h[0].a",
+            "arrayed instance `h`",
+            "ib",
+            "leaf",
+        )],
+    );
+}
+
+#[test]
+fn a_hierarchical_actual_that_resolves_through_a_generate_block_is_refused() {
+    // A conditional block, a loop block with or without its index, and a
+    // block nested in another.
+    for (blocks, connection, written, what) in [
+        (
+            "if (1) begin : g bus_a a(); end ",
+            "leaf u(.ib(g.a));",
+            "g.a",
+            "generate block `g`",
+        ),
+        (
+            "if (1) begin : g bus_a a(); end ",
+            "leaf u(g.a);",
+            "g.a",
+            "generate block `g`",
+        ),
+        (
+            "if (1) begin : g bus_a a(); end ",
+            "leaf u(.ib(g.a.m));",
+            "g.a.m",
+            "generate block `g`",
+        ),
+        (
+            "case (1) 1: begin : g bus_a a(); end endcase ",
+            "leaf u(.ib(g.a));",
+            "g.a",
+            "generate block `g`",
+        ),
+        (
+            "if (1) begin : g if (1) begin : h bus_a a(); end end ",
+            "leaf u(.ib(g.h.a));",
+            "g.h.a",
+            "generate block `g`",
+        ),
+        (
+            "for (genvar i = 0; i < 2; i++) begin : blk bus_a a(); end ",
+            "leaf u(.ib(blk[0].a));",
+            "blk[0].a",
+            "loop generate block `blk`",
+        ),
+        (
+            "for (genvar i = 0; i < 2; i++) begin : blk bus_a a(); end ",
+            "leaf u(.ib(blk.a));",
+            "blk.a",
+            "loop generate block `blk`",
+        ),
+    ] {
+        one_error_at(
+            &format!("{THROUGH}module top; {blocks}{connection} endmodule\n"),
+            4,
+            written,
+            &[resolves_through(written, what, "ib", "leaf")],
+        );
+    }
+    // Written in the block itself, the reference still resolves through it.
+    one_error_at(
+        &format!(
+            "{THROUGH}module top; if (1) begin : g bus_a a(); leaf u(.ib(g.a)); end endmodule\n"
+        ),
+        4,
+        "g.a",
+        &[resolves_through("g.a", "generate block `g`", "ib", "leaf")],
+    );
+    // An array of interface ports.
+    for actual in ["g.arr", "g.arr[0]"] {
+        one_error_at(
+            &format!(
+                "{THROUGH}module pair(interface ib[2]); endmodule\n\
+                 module top; if (1) begin : g bus_a arr[2](); leaf ok(.ib(arr[0])); end pair u(.ib({actual})); endmodule\n"
+            ),
+            5,
+            actual,
+            &[resolves_through(actual, "generate block `g`", "ib", "pair")],
+        );
+    }
+}
+
+#[test]
+fn a_hierarchical_actual_through_what_is_neither_is_accepted() {
+    // The reference refers to one interface instance (§25.3).
+    for connection in [
+        "h.a",
+        ".ib(h.a)",
+        "h.a.m",
+        ".ib(h.a.m)",
+        "top.h.a",
+        ".ib($root.top.h.a)",
+    ] {
+        clean(&resolve(&format!(
+            "{THROUGH}module top; holder h(); leaf u({connection}); endmodule\n"
+        )));
+    }
+    // A modport selects a view of an interface instance array; the reference
+    // does not resolve through the array to reach it (§25.5).
+    for (formal, actual) in [
+        ("interface p", "a[0].m"),
+        ("interface p[2]", "a.m"),
+        ("interface p[2]", ".p(a[0].m)"),
+        ("bus_a p", ".p(a[0].m)"),
+    ] {
+        clean(&resolve(&format!(
+            "interface bus_a; logic x; modport m (input x); endinterface\n\
+             module takes({formal}); endmodule\n\
+             module top; bus_a a[2](); takes u({actual}); endmodule\n"
+        )));
+    }
+    // An instance in a generate block connects an interface declared beside
+    // it by its name (§25.3.3).
+    clean(&resolve(&format!(
+        "{THROUGH}module top; if (1) begin : g bus_a a(); leaf u(.ib(a)); end endmodule\n"
+    )));
+}
+
+#[test]
+fn what_is_not_an_interface_keeps_its_diagnostic_through_an_arrayed_instance() {
+    // The reference is refused for what it refers to, not for its path.
+    let program = concat!(
+        "interface bus_a; logic x; endinterface\n",
+        "module holder; bus_a a(); wire w; endmodule\n",
+        "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+    );
+    for actual in ["h[0].w", "h.w"] {
+        one_error(
+            &resolve(&format!(
+                "{program}module top; holder h[2](); leaf u(.ib({actual})); endmodule\n"
+            )),
+            &[&format!(
+                "`{actual}` is a net; the port `ib` of `leaf` is an interface port ({actual})"
+            )],
+        );
+    }
+    one_error_at(
+        &format!(
+            "{THROUGH}module top; if (1) begin : g bus_a a(); end leaf u(.ib(g.nope)); endmodule\n"
+        ),
+        4,
+        "nope",
+        &["`nope` is not declared in generate block `g` (g.nope)".to_owned()],
+    );
+}
+
+#[test]
+fn a_gate_connected_to_an_unused_interface_port_is_reported_at_the_gate() {
+    for actual in ["h.b", "h[0].b"] {
+        for connection in [actual.to_owned(), format!(".p({actual})")] {
+            one_error_at(
+                &format!(
+                    "module holder; wire y, x; buf b(y,x); endmodule\n\
+                     module leaf(interface p); endmodule\n\
+                     module top; holder h[2](); leaf u({connection}); endmodule"
+                ),
+                3,
+                "b)",
+                &[format!(
+                    "`{actual}` is a gate instance; the port `p` of `leaf` is an interface port"
+                )],
+            );
+        }
     }
 }
 
@@ -3786,5 +4083,85 @@ fn named_arguments_are_bound_for_each_upward_callee() {
             "{}",
             rendered[0]
         );
+    }
+}
+
+#[test]
+fn a_forbidden_hop_is_refused_when_the_receiving_port_is_open() {
+    // The receiving port is never used, so no downstream use masks the hop.
+    for top in [
+        "holder h[2](); leaf u(h.p);",
+        "holder h[2](); leaf u(h[0].p);",
+        "if (1) begin : g holder h(); end leaf u(g.h.p);",
+        "for (genvar i = 0; i < 2; i++) begin : g holder h(); end leaf u(g[0].h.p);",
+    ] {
+        let program = format!(
+            "module holder(interface p); endmodule\nmodule leaf(interface q); endmodule\nmodule top; {top} endmodule\n"
+        );
+        let rendered = rendered(&resolve(&program));
+        assert_eq!(rendered.len(), 1, "{top}: {}", rendered.join("\n"));
+        assert!(
+            rendered[0].contains("resolves through"),
+            "{top}: {}",
+            rendered[0]
+        );
+    }
+}
+
+#[test]
+fn an_unindexed_array_keeps_the_first_forbidden_hop_to_a_nested_interface() {
+    let design = "interface bus_a; endinterface\n\
+                  interface wrapper; bus_a a(); endinterface\n\
+                  module leaf(interface p); endmodule\n";
+    for top in [
+        "if (1) begin : g wrapper h[2](); end leaf u(g.h.a);",
+        "if (1) begin : g wrapper h[2](); end leaf u(g.h[0].a);",
+        "wrapper h[2](); leaf u(h.a);",
+        "wrapper h[2](); leaf u(h[0].a);",
+    ] {
+        let program = format!("{design}module top; {top} endmodule\n");
+        let rendered = rendered(&resolve(&program));
+        assert_eq!(rendered.len(), 1, "{top}: {}", rendered.join("\n"));
+        assert!(
+            rendered[0].contains("resolves through"),
+            "{top}: {}",
+            rendered[0]
+        );
+        assert!(
+            !rendered[0].contains("requires an index"),
+            "{top}: {}",
+            rendered[0]
+        );
+    }
+}
+
+#[test]
+fn a_path_through_an_interface_array_reports_the_first_generate_block() {
+    for (wrapper, member) in [
+        ("if (1) begin : inner bus a(); end", "inner.a"),
+        ("", "p"),
+        ("wire x; modport m(input x);", "m"),
+    ] {
+        for array in ["h", "h[0]"] {
+            let actual = format!("outer.{array}.{member}");
+            let program = format!(
+                "interface bus; endinterface\n\
+                 interface wrapper(bus p); {wrapper} endinterface\n\
+                 module leaf(interface q); endmodule\n\
+                 module top; bus b(); if (1) begin : outer wrapper h[2](b); end\n\
+                 leaf u({actual}); endmodule"
+            );
+            one_error_at(
+                &program,
+                5,
+                "outer",
+                &[resolves_through(
+                    &actual,
+                    "generate block `outer`",
+                    "q",
+                    "leaf",
+                )],
+            );
+        }
     }
 }
