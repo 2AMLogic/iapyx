@@ -481,7 +481,9 @@ impl<'s> Parser<'s> {
                     }
                 }
                 STAR => self.bump(),
-                kind if kind.is_data_type_keyword() && !matches!(self.nth(1), EQ | COLON) => {
+                kind if kind.is_data_type_keyword()
+                    && !matches!(self.nth(1), EQ | COLON | APOSTROPHE) =>
+                {
                     self.bump();
                     self.opt_signing();
                     self.packed_dimensions();

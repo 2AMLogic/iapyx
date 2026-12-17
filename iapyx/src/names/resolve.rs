@@ -1002,9 +1002,11 @@ impl Builder {
             }
             for &scope in &scopes {
                 self.resolve_imports(scope);
-                self.resolve_base(scope);
             }
             self.activate_wildcards(&scopes);
+            for &scope in &scopes {
+                self.resolve_base(scope);
+            }
             for &scope in &scopes {
                 self.resolve_types(scope);
             }
@@ -1016,9 +1018,11 @@ impl Builder {
         }
         for &scope in &other {
             self.resolve_imports(scope);
-            self.resolve_base(scope);
         }
         self.activate_wildcards(&other);
+        for &scope in &other {
+            self.resolve_base(scope);
+        }
         for &scope in &other {
             self.resolve_types(scope);
             if let Some(element) = self.scopes[scope].element {
@@ -1048,6 +1052,7 @@ impl Builder {
                 continue;
             }
             let file = declaration.file;
+            let declaration_scope = declaration.scope;
             let port = declaration.name.clone();
             let owner = self
                 .element_of(declaration.scope)
@@ -1062,6 +1067,8 @@ impl Builder {
                     "an associative array"
                 } else if dimension.is_queue() {
                     "a queue"
+                } else if self.names_type(declaration_scope, &dimension) {
+                    "an associative array"
                 } else {
                     continue;
                 };
@@ -1076,6 +1083,33 @@ impl Builder {
                 );
             }
         }
+    }
+
+    /// Whether the one expression of a dimension is the name of a type, the
+    /// index type of an associative array (§7.8): `[index_t]` after
+    /// `typedef int index_t;`, while a parameter in brackets is a size.
+    fn names_type(&self, scope: ScopeId, dimension: &ast::UnpackedDimension) -> bool {
+        let Some(size) = dimension.size() else {
+            return false;
+        };
+        let path = if size.kind() == PATH_EXPR {
+            Some(size)
+        } else {
+            let mut inner = size.children();
+            inner
+                .next()
+                .filter(|first| first.kind() == PATH_EXPR && inner.next().is_none())
+        };
+        let Some(path) = path else {
+            return false;
+        };
+        let parsed = path::parse(&path);
+        let [segment] = parsed.segments.as_slice() else {
+            return false;
+        };
+        lookup(&self.tables(), scope, &segment.text, None).is_ok_and(|(symbol, _)| {
+            matches!(self.symbols[symbol].kind, SymbolKind::Typedef { .. })
+        })
     }
 
     /// The declarations of methods outside their class, `function C::m` (IEEE
@@ -1094,7 +1128,21 @@ impl Builder {
                 continue;
             };
             let parsed = path::parse(&path);
-            if parsed.segments.len() != 2 || parsed.links.first() != Some(&path::Link::Scope) {
+            if parsed.links.first() != Some(&path::Link::Scope) {
+                continue;
+            }
+            if parsed.segments.len() > 2 {
+                // The class of a nested method is found through its outer
+                // class; resolving that is deferred (#180), so say so.
+                let written = parsed.text();
+                self.error(
+                    file,
+                    path.text_range(),
+                    format!("the declaration of `{written}` outside a nested class is not resolved by name resolution yet"),
+                );
+                continue;
+            }
+            if parsed.segments.len() != 2 {
                 continue;
             }
             let written = parsed.text();
@@ -1282,6 +1330,23 @@ impl Builder {
                         .map(|name| (scope, name, Use::at(file, &pending.node)))
                 };
                 self.wildcard_uses.as_mut().unwrap().extend(name);
+            }
+            // An unqualified base class is a use of its name, made where the
+            // `extends` clause is written, though bases bind after this walk.
+            let base = self.base_use(scope);
+            self.wildcard_uses.as_mut().unwrap().extend(base);
+            // A named export, `export p::name;`, is a use of the name too.
+            let file = self.scopes[scope].file;
+            for declaration in self.scopes[scope].exports.clone() {
+                for item in declaration.child_nodes(IMPORT_ITEM) {
+                    if let (Some(_), Some(member), _) = import_parts(&item) {
+                        let used = Use::at(file, &item);
+                        self.wildcard_uses
+                            .as_mut()
+                            .unwrap()
+                            .push((scope, member, used));
+                    }
+                }
             }
         }
         let mut uses = self.wildcard_uses.take().unwrap();
@@ -1944,6 +2009,29 @@ impl Builder {
     }
 
     /// The base class of each class with an `extends` clause.
+    fn base_use(&self, scope: ScopeId) -> Option<(ScopeId, String, Use)> {
+        let element = self.scopes[scope].element?;
+        if self.elements[element].kind != ElementKind::Class {
+            return None;
+        }
+        let node = self.elements[element].node.clone();
+        let base = ClassDecl::from_syntax(node).extends().next()?;
+        let path = base.path()?;
+        let parsed = path::parse(path.syntax());
+        if parsed.segments.len() > 1 {
+            return None;
+        }
+        let name = path
+            .syntax()
+            .child_node(PATH_NAME)
+            .and_then(|name| path::identifier(&name))?;
+        let parent = self.scopes[self.elements[element].scope]
+            .parent
+            .unwrap_or(self.unit);
+        let file = self.elements[element].file;
+        Some((parent, name, Use::at(file, path.syntax())))
+    }
+
     fn resolve_base(&mut self, scope: ScopeId) {
         let Some(element) = self.scopes[scope].element else {
             return;

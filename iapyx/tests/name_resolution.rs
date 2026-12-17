@@ -2260,6 +2260,48 @@ fn an_interface_port_array_rejects_associative_and_queue_dimensions() {
 }
 
 #[test]
+fn an_interface_port_dimension_is_a_cast_a_parameter_or_a_named_index_type() {
+    let program = |declarations: &str, dimension: &str| {
+        format!(
+            "interface bus; endinterface\n\
+             {declarations}\n\
+             module leaf(bus p{dimension}); endmodule\n\
+             module top; bus q[3](); leaf u(.p(q)); endmodule"
+        )
+    };
+    clean(&resolve(&program("", "[int'(3)]")));
+    clean(&resolve(&program("parameter count = 3;", "[count]")));
+    one_error_at(
+        &program("typedef int index_t;", "[index_t]"),
+        3,
+        "[index_t]",
+        &["associative array dimension `[index_t]`".to_owned()],
+    );
+}
+
+#[test]
+fn a_base_class_binds_the_wildcard_name_a_earlier_use_made_visible() {
+    let design = resolve(concat!(
+        "package a; class C; int x; endclass endpackage\n",
+        "package b; class C; int y; endclass endpackage\n",
+        "module top; import a::*; C obj; import b::*;\n",
+        "class D extends C; function int f(); return x; endfunction endclass\n",
+        "endmodule"
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_named_export_is_a_use_that_makes_a_wildcard_name_visible() {
+    let design = resolve(concat!(
+        "package a; parameter V = 1; endpackage\n",
+        "package b; parameter V = 2; endpackage\n",
+        "package p; import a::*; export a::V; import b::*; localparam X = V; endpackage"
+    ));
+    clean(&design);
+}
+
+#[test]
 fn a_name_inside_a_generate_block_is_reached_through_the_block() {
     let design =
         resolve("module top; if (1) begin : c wire x; end initial $display(c.x, x); endmodule");
@@ -5592,6 +5634,22 @@ fn an_external_method_resolves_locals_and_reports_errors_in_its_definition_file(
         assert_eq!(reference.file, 1);
         assert_eq!(reference.target, Some(Target::Symbol(locals[name])));
     }
+}
+
+#[test]
+fn a_nested_external_method_is_reported_as_not_resolved_at_its_declaration() {
+    one_error_at(
+        concat!(
+            "class C; class D; extern function int m(); endclass endclass\n",
+            "function int C::D::m(); return no_such; endfunction"
+        ),
+        2,
+        "C::D::m",
+        &[
+            "`C::D::m`".to_owned(),
+            "not resolved by name resolution yet".to_owned(),
+        ],
+    );
 }
 
 #[test]
