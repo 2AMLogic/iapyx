@@ -4,14 +4,14 @@
 //! array query functions (IEEE 1800-2017 §20.7), `$bits` (IEEE 1800-2017
 //! §20.6.2), the conversion functions between reals and bits (IEEE
 //! 1364-2005 §17.4; IEEE 1800-2017 §20.4) and the bit query functions
-//! `$countones`, `$onehot`, `$onehot0` and `$isunknown` (IEEE 1800-2017
-//! clause 20). Any other system function is not a constant one and is
+//! `$countones`, `$onehot`, `$onehot0`, `$isunknown` and `$countbits` (IEEE
+//! 1800-2017 §20.9). Any other system function is not a constant one and is
 //! reported so.
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{Diagnostic, SyntaxKind};
-use iapyx_value::{Sign, Vec4};
+use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
@@ -26,8 +26,12 @@ fn int(number: i128) -> Evaluated {
 /// The mathematical functions of two arguments.
 const TWO_ARGUMENTS: [&str; 3] = ["pow", "atan2", "hypot"];
 
+/// What `$countbits` is called with (IEEE 1800-2017 §20.9).
+pub(crate) const COUNTBITS_ARGUMENTS: &str =
+    "`$countbits` takes a value and one or more control bits";
+
 /// The functions a constant expression may call.
-const FUNCTIONS: [&str; 43] = [
+const FUNCTIONS: [&str; 44] = [
     "signed",
     "unsigned",
     "bits",
@@ -71,6 +75,7 @@ const FUNCTIONS: [&str; 43] = [
     "onehot",
     "onehot0",
     "isunknown",
+    "countbits",
 ];
 
 /// Array inquiries read their first operand's type and an optional
@@ -150,8 +155,8 @@ impl BitQuery {
         }
     }
 
-    /// These system functions have a bare identifier and no `with` clause
-    /// (IEEE 1800-2017 syntax 20-9).
+    /// `$countbits` and each of these system functions has a bare identifier
+    /// and no `with` clause (IEEE 1800-2017 syntax 20-9).
     pub(crate) fn validate_call(
         callee: &ast::PathExpr,
         call: Option<&ast::Call>,
@@ -204,6 +209,23 @@ impl BitQuery {
         };
         (Vec4::from_u64(1, u64::from(flag)), Sign::Unsigned)
     }
+}
+
+/// The control bit a control argument of `$countbits` names: the least
+/// significant bit of its value. The standard writes the controls as the
+/// constants `'0`, `'1`, `'x` and `'z` (IEEE 1800-2017 §20.9), and both
+/// references read a control written wider, `1'b1` or `32'd1`, the same way.
+/// `None` for a value with no bit.
+pub(crate) fn control_bit(bits: &Vec4) -> Option<Bit> {
+    (bits.width() > 0).then(|| bits.bit(0))
+}
+
+/// The number of bits of `bits` whose value is one of `controls`, as
+/// `$countbits` counts them (IEEE 1800-2017 §20.9).
+pub(crate) fn count_matching_bits(bits: &Vec4, controls: &[Bit]) -> u32 {
+    (0..bits.width())
+        .filter(|index| controls.contains(&bits.bit(*index)))
+        .count() as u32
 }
 
 /// A dimension of a type, for the array query functions.
@@ -263,10 +285,6 @@ impl Evaluator<'_> {
             || callee.syntax().text_range(),
             |call| call.syntax().text_range(),
         );
-        if name == "countbits" {
-            // A constant function (IEEE 1800-2017 §20.9), not read yet.
-            return self.unsupported(range, "`$countbits`");
-        }
         let args = call.map_or_else(Vec::new, Self::arguments);
         if !FUNCTIONS.contains(&name.as_str()) {
             return self.non_constant_function(&name, &args, range, want);
@@ -276,6 +294,21 @@ impl Evaluator<'_> {
                 return self.error(diagnostic.range, diagnostic.message);
             }
             self.bit_query(query, &name, &args, range, want)
+        } else if name == "countbits" {
+            // System function names are case-sensitive (IEEE 1800-2017
+            // §5.6.3), and this built-in is matched as written.
+            if written_name != "$countbits" {
+                return self.error(
+                    range,
+                    format!(
+                        "`{written_name}` is not a system function; did you mean `$countbits`?"
+                    ),
+                );
+            }
+            if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
+                return self.error(diagnostic.range, diagnostic.message);
+            }
+            self.countbits(call, &args, range, want)
         } else {
             self.dispatch(&name, &args, range, want)
         };
@@ -767,6 +800,86 @@ impl Evaluator<'_> {
             bits.map(|bits| {
                 let (bits, sign) = query.evaluate(&bits);
                 Value::Int(bits, sign)
+            }),
+        )
+    }
+
+    /// `$countbits(v, '0, '1, ...)`: the number of bits of `v` whose value is
+    /// one of the control bits, an `int` (IEEE 1800-2017 §20.9). The value
+    /// is read as a bit-vector query reads it, and each control by its
+    /// least significant bit.
+    fn countbits(
+        &mut self,
+        call: Option<&ast::Call>,
+        args: &[ast::Arg],
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
+        let Some((value, controls)) = args.split_first() else {
+            return self.error(range, COUNTBITS_ARGUMENTS);
+        };
+        if controls.is_empty() {
+            return self.error(range, COUNTBITS_ARGUMENTS);
+        }
+        // The comma of `(v, '1,)` is an omitted argument the parser holds as
+        // a token alone.
+        if call
+            .and_then(ast::Call::args)
+            .is_some_and(|list| list.has_trailing_comma())
+            || args.iter().any(ast::Arg::is_empty)
+        {
+            return self.error(range, "`$countbits` takes no empty argument");
+        }
+        for arg in args {
+            if arg.name().is_some() {
+                return self.unsupported(
+                    arg.syntax().text_range(),
+                    "a named argument to `$countbits`",
+                );
+            }
+        }
+        let evaluated = self.argument(value, SELF, want);
+        // An unpacked operand is a deferred language feature, not an invalid
+        // design: report it at the operand, as elaboration does.
+        if evaluated.ty.is_aggregate() {
+            return self.unsupported(
+                value.syntax().text_range(),
+                "`$countbits` of an unpacked value",
+            );
+        }
+        let Some(bits) = self.integral_argument("countbits", &evaluated, range) else {
+            return Evaluated::error();
+        };
+        let mut wanted = Vec::with_capacity(controls.len());
+        // A control without a constant value leaves the result unknown, and
+        // the remaining controls are still checked.
+        let mut known = true;
+        for control in controls {
+            let evaluated = self.argument(control, SELF, want);
+            let Some(bits) = self.integral_argument("countbits", &evaluated, range) else {
+                return Evaluated::error();
+            };
+            match bits {
+                Some(bits) => match control_bit(&bits) {
+                    Some(bit) => wanted.push(bit),
+                    None => {
+                        return self.error(
+                            control.syntax().text_range(),
+                            "`$countbits` requires a control bit: '0, '1, 'x or 'z",
+                        );
+                    }
+                },
+                None => known = false,
+            }
+        }
+        Evaluated::new(
+            DataType::int(),
+            bits.filter(|_| known).map(|bits| {
+                Value::int(
+                    i128::from(count_matching_bits(&bits, &wanted)),
+                    32,
+                    Sign::Signed,
+                )
             }),
         )
     }
