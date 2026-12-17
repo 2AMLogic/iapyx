@@ -3998,7 +3998,11 @@ fn array_pattern_defaults_convert_to_whole_elements() {
          localparam pair_t C[2] = '{0: 8'h12, default: 8'ha5};
          typedef int row_t[1:0];
          localparam int R[4:5] = '{10, 20};
-         localparam row_t A[2] = '{default: R};",
+         localparam row_t A[2] = '{default: R};
+         localparam row_t D[2] = '{byte: 7, default: R};
+         typedef struct packed { byte h, l; } word_t;
+         localparam word_t W = 16'ha55a;
+         localparam word_t E[2] = '{byte: 7, default: W};",
     );
     for (expression, expected) in [
         ("B[0]", 0xa5),
@@ -4008,6 +4012,8 @@ fn array_pattern_defaults_convert_to_whole_elements() {
         ("C[1][0]", 0x5),
         ("A[0][1]", 10),
         ("A[1][0]", 20),
+        ("D[0][1]", 10),
+        ("E[1]", 0xa55a),
     ] {
         assert_eq!(
             eval_sv(&scope, expression).to_i128(),
@@ -4024,10 +4030,13 @@ fn array_pattern_defaults_convert_to_whole_elements() {
 fn array_type_keys_match_aggregate_elements_as_a_whole() {
     let rows = "localparam int R[2] = '{1, 2}; typedef int row_t[2]; ";
     let scope = scope_of_sv(&format!(
-        "{rows}localparam int A[2][2] = '{{row_t: R, default: R}}; \
-         localparam int B[2][2] = '{{row_t: R, 0: R}}; localparam int C[2][2] = '{{1: R, row_t: R}};"
+        "{rows}localparam int F[2] = '{{3, 4}}; \
+         localparam int A[2][2] = '{{int: 7, row_t: R, default: F}}; \
+         localparam int B[2][2] = '{{row_t: R, 0: R}}; \
+         localparam int C[2][2] = '{{1: R, row_t: R}}; \
+         localparam int D[2][2] = '{{int: 7, 0: R, 1: R, default: F}};"
     ));
-    for expression in ["A", "B", "C"] {
+    for expression in ["A", "B", "C", "D"] {
         assert_eq!(
             eval_sv(&scope, &format!("{expression}[1][1]")).to_i128(),
             Some(2),
@@ -4077,6 +4086,53 @@ fn array_type_keys_match_aggregate_elements_as_a_whole() {
             &source[unsupported[0].range.start.as_usize()..unsupported[0].range.end.as_usize()],
             construct,
             "{declarations}: the range is not `{construct}`"
+        );
+    }
+}
+
+#[test]
+fn array_pattern_defaults_cannot_hide_recursive_type_keys() {
+    for (declarations, construct) in [
+        (
+            "typedef struct packed { byte h, l; } word_t;",
+            "'{byte: 1, default: '0}",
+        ),
+        (
+            "typedef int word_t[1:0]; localparam int R[4:5] = '{10, 20};",
+            "'{int: 7, default: R}",
+        ),
+        (
+            "typedef logic [3:0] nibble_t; typedef logic [1:0][3:0] word_t;",
+            "'{nibble_t: 1, 0: 8'ha5, default: '0}",
+        ),
+        (
+            "typedef byte byte_t; typedef byte_t [1:0] word_t;",
+            "'{byte_t: 1, default: '0}",
+        ),
+        (
+            "typedef struct packed { byte h, l; } pair_t; typedef struct packed { pair_t p; bit flag; } word_t;",
+            "'{byte: 1, default: '0}",
+        ),
+    ] {
+        let source = format!("module m;\n{declarations}\nlocalparam word_t A[2] = {construct};\nendmodule\n");
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let unsupported = diagnostics.unsupported_constructs();
+        assert!(
+            diagnostics.errors().is_empty() && unsupported.len() == 1 && scope.get("A").is_none(),
+            "{declarations} {construct}: {:?}",
+            diagnostics.messages()
+        );
+        let reported = &unsupported[0];
+        assert!(reported.message.contains("recursive type and default matching"));
+        assert_eq!(
+            &source[reported.range.start.as_usize()..reported.range.end.as_usize()],
+            construct
         );
     }
 }

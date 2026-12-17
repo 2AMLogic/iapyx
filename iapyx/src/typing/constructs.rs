@@ -522,14 +522,23 @@ impl Evaluator<'_> {
         // A default can initialize a whole element by assignment conversion,
         // including a packed value or an unpacked row with different bounds.
         let accepts_default = |target: &DataType, source: &DataType| {
-            if target.is_integral() {
+            let convertible = if target.is_integral() {
                 source.is_integral() || source.is_real() || *source == DataType::String
             } else {
                 target.accepts_aggregate_assignment(source)
-            }
+            };
+            // A matching default applies to the element itself. Conversion
+            // alone cannot displace a type key that applies inside it.
+            convertible
+                && (target.matches_type(source)
+                    || !keyed
+                        .typed
+                        .iter()
+                        .any(|(key, _)| target.pattern_subpart_matches(key)))
         };
-        if let Err(reported) =
-            self.recursive_matching(node, &keyed, &missing, |_| element, accepts_default)
+        // Every missing array element has the same type.
+        let missing_type = (!missing.is_empty()).then_some(element);
+        if let Err(reported) = self.recursive_matching(node, &keyed, missing_type, accepts_default)
         {
             return reported;
         }
@@ -605,8 +614,9 @@ impl Evaluator<'_> {
             return reported;
         }
         let missing = keyed.missing();
+        let missing_types = missing.iter().map(|&index| member_type(index));
         if let Err(reported) =
-            self.recursive_matching(node, &keyed, &missing, member_type, DataType::matches_type)
+            self.recursive_matching(node, &keyed, missing_types, DataType::matches_type)
         {
             return reported;
         }
@@ -782,25 +792,22 @@ impl Evaluator<'_> {
     }
 
     /// Reports the pattern when its type keys or its `default` would have
-    /// to reach into the slots at `missing` (IEEE 1800-2017 §10.9.2): a
-    /// default accepted by `accepts_default` initializes the whole slot.
+    /// to reach into a slot of one of the missing types (IEEE 1800-2017
+    /// §10.9.2). A default accepted by `accepts_default` initializes the slot.
     /// Recursion into the subparts of a slot is unsupported. `Err` is
     /// what was reported.
     fn recursive_matching<'t>(
         &mut self,
         node: &SyntaxNode,
         keyed: &Keyed<'_>,
-        missing: &[usize],
-        slot_type: impl Fn(usize) -> &'t DataType,
+        missing_types: impl IntoIterator<Item = &'t DataType>,
         accepts_default: impl Fn(&DataType, &DataType) -> bool,
     ) -> Result<(), Evaluated> {
-        let aggregates = || {
-            missing
-                .iter()
-                .map(|&slot| slot_type(slot))
-                .filter(|ty| ty.has_pattern_subparts())
-        };
-        if aggregates().next().is_none() || (keyed.default.is_none() && keyed.typed.is_empty()) {
+        let mut aggregates = missing_types
+            .into_iter()
+            .filter(|ty| ty.has_pattern_subparts())
+            .peekable();
+        if aggregates.peek().is_none() || (keyed.default.is_none() && keyed.typed.is_empty()) {
             return Ok(());
         }
         let default_type = keyed
@@ -810,7 +817,7 @@ impl Evaluator<'_> {
         if default_type == Some(DataType::Error) {
             return Err(Self::poison());
         }
-        if aggregates().any(|ty| {
+        if aggregates.any(|ty| {
             !default_type
                 .as_ref()
                 .is_some_and(|dt| accepts_default(ty, dt))

@@ -652,6 +652,33 @@ impl DataType {
         }
     }
 
+    /// Whether a type key matches something inside this type (§10.9.2).
+    /// Each array dimension repeats one type, so only one element is checked.
+    pub(crate) fn pattern_subpart_matches(&self, key: &Self) -> bool {
+        if !self.has_pattern_subparts() {
+            return false;
+        }
+        let matches = |part: &Self| part.matches_type(key) || part.pattern_subpart_matches(key);
+        match self {
+            Self::Struct(record) => record.members.iter().any(|member| matches(&member.ty)),
+            Self::Array(array) => matches(&array.element_type()),
+            Self::Vector(vector) => matches(&Self::Vector(VectorType {
+                element: vector.element,
+                sign: vector.sign,
+                dims: vector.dims[1..].to_vec(),
+            })),
+            Self::PackedArray(array) if array.dims.len() > 1 => {
+                matches(&Self::PackedArray(PackedArrayType {
+                    element: array.element.clone(),
+                    sign: array.sign,
+                    dims: array.dims[1..].to_vec(),
+                }))
+            }
+            Self::PackedArray(array) => matches(&array.element),
+            _ => false,
+        }
+    }
+
     /// Equivalent element types for an unpacked aggregate assignment
     /// (§6.22.2). Fixed array dimensions correspond by length.
     pub(crate) fn equivalent_element(&self, from: &Self) -> bool {
