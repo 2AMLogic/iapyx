@@ -42,7 +42,7 @@ impl Value {
             return None;
         }
         let mut raw = bits.to_bits();
-        while raw.len() % 8 != 0 {
+        while !raw.len().is_multiple_of(8) {
             raw.insert(0, Bit::Zero);
         }
         let bytes = raw.chunks(8).map(|byte| {
