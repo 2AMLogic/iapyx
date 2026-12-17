@@ -1314,6 +1314,16 @@ impl DeclItem {
             .filter_map(UnpackedDimension::cast)
     }
 
+    /// The unpacked dimensions the name adds, whichever way the text was
+    /// read: the nodes of [`Self::dimensions`], or, read as Verilog-2005,
+    /// the fixed ranges of a memory, `reg mem [0:255]` (IEEE 1364-2005
+    /// §3.10), which are `SELECT` nodes.
+    pub fn unpacked_dimensions(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.0
+            .children()
+            .filter(|child| child.kind() == UNPACKED_DIMENSION || child.kind() == SELECT)
+    }
+
     /// The initial value, when there is one.
     pub fn value(&self) -> Option<SyntaxNode> {
         exprs(&self.0).next()

@@ -8,10 +8,13 @@
 mod common;
 
 use common::{
-    bin, dec, declared_in, eval, eval_in, eval_sv_diags, expr, hex, scope_of, typed, typed_diags,
-    with_scope,
+    bin, dec, declared_in, eval, eval_in, eval_sv_diags, expr, hex, scope_of, scope_of_sv, typed,
+    typed_diags, with_scope,
 };
-use iapyx::typing::{DataType, Diagnostics, Evaluator, Options, Sign, Value};
+use iapyx::typing::{
+    ArrayDimension, ArrayType, DataType, Diagnostics, Evaluator, MapScope, Options, Range, Sign,
+    Value,
+};
 use iapyx_syntax::Language;
 use iapyx_value::Vec4;
 
@@ -331,6 +334,105 @@ fn a_net_keeps_its_range_and_signing() {
          localparam [3:0] R = f(4'b1000);",
     );
     assert_eq!(eval(&scope, "R").to_string(), "4'b1100");
+}
+
+// ---- arrays (IEEE 1364-2005 §3.10) ------------------------------------------
+
+/// A memory keeps the range before its name as its element's and the ranges
+/// after it as unpacked ones: `reg [7:0] mem [0:3]` is four elements of
+/// eight bits, as `logic [7:0] mem [0:3]` is in IEEE 1800, so the array
+/// queries answer for the array first and for its element next (IEEE
+/// 1800-2017 §20.7, §20.6.2). The bounds may be constant expressions.
+#[test]
+fn a_memory_keeps_its_element_type_and_unpacked_range() {
+    let scope = scope_of(
+        "reg [7:0] mem [0:3]; reg [3:0] grid [1:0][0:2]; integer ages [4:7]; wire [7:0] bus [3:0]; \
+         localparam integer W = 4; reg [W-1:0] word [0:W];",
+    );
+    let bound = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    let fixed = |left: i128, right: i128| ArrayDimension::Fixed(Range::new(left, right));
+    assert_eq!(
+        bound("mem"),
+        DataType::Array(ArrayType {
+            element: Box::new(DataType::vector(8, Sign::Unsigned)),
+            dims: vec![fixed(0, 3)],
+        })
+    );
+    for (name, expected) in [
+        ("mem", "logic [7:0] $ [0:3]"),
+        ("grid", "logic [3:0] $ [1:0] [0:2]"),
+        ("ages", "integer $ [4:7]"),
+        ("bus", "logic [7:0] $ [3:0]"),
+        ("word", "logic [3:0] $ [0:4]"),
+    ] {
+        assert_eq!(bound(name).to_string(), expected, "the binding of `{name}`");
+    }
+    assert_eq!(
+        declared_in(&scope, Language::Verilog2005, "reg [7:0] mem [0:3]"),
+        DataType::vector(8, Sign::Unsigned),
+        "the declaration's type has no unpacked range"
+    );
+    assert_eq!(typed(&scope, "mem"), bound("mem"));
+    assert!(!bound("mem").is_integral());
+    for (expression, expected) in [
+        ("$size(mem)", 4),
+        ("$bits(mem)", 32),
+        ("$dimensions(mem)", 2),
+        ("$unpacked_dimensions(mem)", 1),
+        ("$left(mem)", 0),
+        ("$right(mem)", 3),
+        ("$low(mem)", 0),
+        ("$high(mem)", 3),
+        ("$increment(mem)", -1),
+        ("$left(mem, 2)", 7),
+        ("$right(mem, 2)", 0),
+        ("$size(mem, 2)", 8),
+        ("$bits(mem[0])", 8),
+        ("$size(grid)", 2),
+        ("$size(grid, 2)", 3),
+        ("$size(grid, 3)", 4),
+        ("$dimensions(grid)", 3),
+        ("$bits(grid)", 24),
+        ("$left(ages)", 4),
+        ("$right(ages)", 7),
+        ("$size(ages)", 4),
+        ("$bits(ages)", 128),
+        ("$left(bus)", 3),
+        ("$right(bus)", 0),
+        ("$increment(bus)", 1),
+        ("$size(word)", 5),
+        ("$bits(word)", 20),
+    ] {
+        assert_eq!(
+            eval(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+        assert_eq!(
+            typed(&scope, expression),
+            DataType::int(),
+            "the type of `{expression}`"
+        );
+    }
+}
+
+#[test]
+fn a_memory_declaration_rejects_indexed_part_selects() {
+    for range in ["[0+:3]", "[3-:2]"] {
+        let source = format!("module m; reg [7:0] mem {range}; endmodule");
+        let parse = Language::Verilog2005.parse(&source);
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert_eq!(
+            diagnostics.messages(),
+            ["a range is `[msb:lsb]`"],
+            "{range}"
+        );
+        assert_eq!(typed(&scope, "mem"), DataType::Error, "{range}");
+    }
 }
 
 // ---- the width rules (IEEE 1364-2005 §5.4.1, Table 5-22) --------------------
@@ -1215,6 +1317,49 @@ fn constant_functions_call_one_another_to_a_bounded_depth() {
             .any(|message| message.contains("deeper than 8 levels")),
         "{:?}",
         diagnostics.messages()
+    );
+}
+
+/// A local of a constant function declared as a memory is an array of whole
+/// elements, as the same declaration is when it is read as IEEE 1800
+/// (IEEE 1364-2005 §3.10, §10.3.5): a select names an element, of the
+/// declaration's type, `$bits` and `$size` count the array, and an element
+/// assigned in the function is read the same way in either notation.
+#[test]
+fn a_constant_function_local_keeps_its_unpacked_range() {
+    let scope = scope_of(
+        "function integer bits_of; integer L[0:2]; begin bits_of = $bits(L); end endfunction \
+         function integer size_of; integer L[0:2]; begin size_of = $size(L); end endfunction \
+         function integer element; input integer i; integer L[0:2]; \
+         begin element = $bits(L[i]); end endfunction \
+         function [7:0] word; input integer i; reg [7:0] L[0:2][0:1]; \
+         begin word = L[i][1]; end endfunction \
+         function integer row; input integer i; reg [7:0] L[0:2][0:1]; begin row = $size(L[i]); end endfunction \
+         localparam integer B = bits_of(); localparam integer S = size_of(); \
+         localparam integer E = element(0); localparam [7:0] D = word(1); localparam integer R = row(0);",
+    );
+    for (name, expected) in [("B", 96), ("S", 3), ("E", 32), ("R", 2)] {
+        assert_eq!(eval(&scope, name).to_i128(), Some(expected), "{name}");
+    }
+    assert_eq!(
+        typed(&scope, "word(1)"),
+        DataType::vector(8, Sign::Unsigned)
+    );
+    assert_eq!(eval(&scope, "D").to_string(), "8'bxxxxxxxx");
+    let function = "function integer f; input integer i; integer L[0:2]; \
+                    begin L[0] = 7; L[1] = 8; L[2] = 9; f = L[i]; end endfunction";
+    let call = |language: Language, scope: &MapScope| {
+        let node = common::expr_in(language, "f(0)");
+        with_scope(scope, &mut Diagnostics::new(), |evaluator| {
+            evaluator.evaluate(&node, None)
+        })
+    };
+    let verilog_value = call(Language::Verilog2005, &scope_of(function));
+    assert_eq!(verilog_value.as_ref().and_then(Value::to_i128), Some(7));
+    assert_eq!(
+        verilog_value,
+        call(Language::SystemVerilog, &scope_of_sv(function)),
+        "`f(0)` in the notation of Verilog-2005 and of IEEE 1800"
     );
 }
 

@@ -614,6 +614,12 @@ endmodule";
     assert_eq!(names[0].name(), Some("r"));
     assert_eq!(names[0].value().unwrap().text(), "-1");
     assert_eq!(names[1].select().unwrap().text(), "[0:255]");
+    let ranges: Vec<_> = names[1]
+        .unpacked_dimensions()
+        .map(|range| range.text().to_string())
+        .collect();
+    assert_eq!(ranges, ["[0:255]"]);
+    assert_eq!(names[0].unpacked_dimensions().count(), 0);
     let Item::Param(local) = &items[12] else {
         panic!("a localparam")
     };
