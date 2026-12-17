@@ -12,6 +12,13 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-17
 
+- **PR #330**: fix(elab): read selects after concatenations in constant expressions
+- **PR #334**: refactor: share the compound assignment token mapping
+- **PR #333**: docs: correct the known-value differential tally and assert it
+- **Issue #303** (closed): A select after a parenthesized expression, a concatenation or a replication is dropped in a constant expression
+- **Issue #331** (closed): Share the compound assignment token mapping across parsing and elaboration
+- **Issue #328** (closed): docs: refresh the differential-coverage tally in typing-coverage.md
+
 - **PR #326**: feat(typing): assign a member of a struct in a constant function
 - **PR #316**: feat(names): check interface ports, imports and out-of-class methods
 - **PR #325**: fix(typing): read an empty string literal as one NUL character
