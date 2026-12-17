@@ -87,11 +87,19 @@ An assignment pattern has the type of its target (IEEE 1800-2017 §10.9),
 so it is read where a target is known: at the top of an initializer, in
 [`Evaluator::evaluate`] and [`Evaluator::check_assignment`]. A positional
 pattern gives a fixed-size unpacked array or an unpacked struct one value
-per element or member; each value is evaluated in the context of the type
-the declaration gives it and converted to that type, as an assignment
-converts (§10.8), and a pattern with another count is an error at the
-pattern. The other forms of pattern, and a pattern for a value of another
-type, are reported as unsupported at the element that has the form.
+per element or member; a keyed pattern gives a fixed-size unpacked array
+the value of each `index: value` entry to the element its index names in
+the declared range, and the value of a `default` entry to every element no
+entry names. The declared element type applies to every entry, including
+an unused `default`. The evaluator reads the default's value only when it
+needs to fill an element. Each value takes the conversion of an assignment
+(§10.8). A key must be a known constant within the declared range. An
+invalid index is diagnosed at its key, a repeated index at the second key,
+and a repeated `default` at the second `default` entry. A positional
+pattern with the wrong number of values or a keyed pattern with a missing
+element is diagnosed at the whole pattern. The other forms of pattern, and
+a pattern for a value of another type, are reported as unsupported at the
+element that has the form.
 
 An index of an array constant picks the element at the position the index
 has in the declared range. A member of a struct constant is the value
@@ -99,7 +107,8 @@ stored for it. An index outside the range, or one with an `x` or a `z`,
 gives the default value of the element type (§11.5.1, Table 6-7), the same
 value a local of that type starts with in a constant function. An
 aggregate is bounded as a vector is: its values together may hold at most
-2^20 bits, and a wider one is reported, not allocated.
+2^20 bits. A keyed pattern counts the string bytes in each element before
+copying a default into the array.
 
 A declared type is bounded as a value is. The bits of a type's element
 times every packed dimension written around it, a named type repeated by a
@@ -133,12 +142,14 @@ A construct iapyx does not read is reported as *unsupported*, apart from
 the errors of the language, with the range of the construct; the
 [coverage table](typing-coverage.md) lists each with a test that proves
 it is reported where it is written. Today those are the assignment
-patterns that are not positional and bare (with keys, `default`, a
-replication, a nested pattern), patterns and constants of dynamic,
-associative and queue types, an assignment to an element of an array in a
-constant function, the methods of strings and enums, `foreach` in a
-constant function, `type ( ... )` as a data type, classes, interfaces,
-tagged unions, randomize, and any name or type in another scope.
+patterns that are neither positional nor indexed (a member name or a data
+type as a key, a `default` for a struct, a pattern that mixes values with
+keys and values without, a replication, a nested pattern), patterns and
+constants of dynamic, associative and queue types, an assignment to an
+element of an array in a constant function, the methods of strings and
+enums, `foreach` in a constant function, `type ( ... )` as a data type,
+classes, interfaces, tagged unions, randomize, and any name or type in
+another scope.
 
 ## Tests
 
