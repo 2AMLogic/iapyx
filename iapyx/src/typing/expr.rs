@@ -945,7 +945,15 @@ impl Evaluator<'_> {
         let mut probe = self.in_scope(self.constant_scope);
         probe.diags = &mut diagnostics;
         let index = probe.index_for(base, true);
-        if diagnostics.evaluation_limited {
+        // A budget stop or a failing constant call keeps its diagnostic. A
+        // variable base only reports that it is a variable and falls back to
+        // the type alone.
+        let variable_only = diagnostics.unsupported_constructs().is_empty()
+            && diagnostics
+                .errors()
+                .iter()
+                .all(|diagnostic| diagnostic.message.contains("` is a variable: "));
+        if diagnostics.evaluation_limited || !(diagnostics.is_empty() || variable_only) {
             self.diags.extend(diagnostics);
             return Err(Self::poison());
         }

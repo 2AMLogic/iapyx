@@ -837,6 +837,30 @@ fn packed_struct_array_slices_keep_the_selected_dimension() {
 }
 
 #[test]
+fn packed_struct_array_slice_base_keeps_a_failing_constant_call() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] x; } A; typedef A [3:2] AA; \
+         localparam AA V = 8'hA5; int pos; \
+         function automatic int base(); return $countbits(3'b111, 1'b1); endfunction \
+         function automatic int missing_base(); return missing; endfunction",
+    );
+    for expression in [
+        "$left(V[base() +: 1])",
+        "$left(V[base() -: 1])",
+        "$left(V[missing_base() +: 1])",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(!diagnostics.is_empty(), "{expression}: no diagnostic");
+    }
+    assert_eq!(eval_sv(&scope, "$left(V[pos +: 1])").to_i128(), Some(2));
+}
+
+#[test]
 fn packed_struct_array_compound_assignment_reads_a_signed_element() {
     let scope = scope_of_sv(
         "typedef struct packed signed { logic [3:0] x; } S; typedef S [3:2] T; \
