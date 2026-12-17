@@ -7,13 +7,15 @@
 //! totals under the table agree with its rows, and every construct a row
 //! lists as not done is reported as unsupported where it is written.
 
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
+mod common;
 
+use common::{code_tables, read, tables, Table};
 use iapyx::typing::{Diagnostics, MapScope};
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, SyntaxKind};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
 
 const DOC: &str = "docs/typing-coverage.md";
 const STATUSES: [&str; 3] = ["done", "partial", "not started"];
@@ -32,37 +34,12 @@ fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-fn document() -> String {
-    fs::read_to_string(crate_dir().parent().unwrap().join(DOC)).expect(DOC)
-}
-
-fn table_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
-    let start = lines
-        .iter()
-        .position(|line| line.trim() == "## The table")
-        .expect("the table has its heading");
-    lines[start + 1..]
-        .iter()
-        .skip_while(|line| line.trim().is_empty())
-        .take_while(|line| !line.trim().is_empty())
-        .copied()
-        .collect()
-}
-
-fn raw_cells(line: &str) -> Vec<&str> {
-    line.trim()
-        .trim_start_matches('|')
-        .trim_end_matches('|')
-        .split('|')
-        .map(str::trim)
-        .collect()
-}
-
-fn cells(line: &str) -> Vec<String> {
-    raw_cells(line)
-        .iter()
-        .map(|cell| cell.replace('`', ""))
-        .collect()
+/// The coverage table of the document, as `parsed` reads its cells.
+fn coverage_table(document: &str, parsed: fn(&str) -> Vec<Table>) -> Table {
+    parsed(document)
+        .into_iter()
+        .find(|candidate| candidate.has_header(&COLUMNS))
+        .expect("the table has its columns")
 }
 
 fn code_spans(cell: &str) -> Vec<&str> {
@@ -260,19 +237,13 @@ const PROBES: [Probe; 25] = [
 
 #[test]
 fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it() {
-    let document = document();
-    let lines: Vec<&str> = document.lines().collect();
-    let table = table_lines(&lines);
-    assert_eq!(cells(table[0]), COLUMNS, "the table's columns");
-    let rows: Vec<Vec<String>> = table
-        .iter()
-        .filter(|line| line.starts_with("| 1364-2005") || line.starts_with("| 1800-2017"))
-        .map(|line| cells(line))
-        .collect();
+    let document = read(DOC);
+    let table = coverage_table(&document, tables);
+    let rows = &table.rows;
     assert!(rows.len() >= 40, "{} rows under the table", rows.len());
     let mut counts: BTreeMap<&str, usize> = STATUSES.iter().map(|status| (*status, 0)).collect();
     let mut problems = Vec::new();
-    for row in &rows {
+    for row in rows {
         let section = &row[1];
         for standard in names(&row[0]) {
             if !STANDARDS.contains(&standard) {
@@ -326,8 +297,8 @@ fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it(
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 
     // The totals under the table agree with its rows.
-    let totals = lines
-        .iter()
+    let totals = document
+        .lines()
         .find(|line| line.contains(" rows: "))
         .expect("a totals line under the table")
         .trim();
@@ -353,17 +324,12 @@ fn every_row_of_the_coverage_table_names_what_reads_it_and_a_test_that_shows_it(
 
 #[test]
 fn every_construct_a_row_lists_as_not_done_is_reported_where_it_is_written() {
-    let document = document();
-    let lines: Vec<&str> = document.lines().collect();
-    let rows: Vec<Vec<&str>> = table_lines(&lines)
-        .into_iter()
-        .filter(|line| line.starts_with("| 1364-2005") || line.starts_with("| 1800-2017"))
-        .map(raw_cells)
-        .collect();
+    let document = read(DOC);
+    let table = coverage_table(&document, code_tables);
     let mut problems = Vec::new();
     let mut probed = Vec::new();
-    for row in &rows {
-        let (section, status, not_done) = (row[1], row[3], row[4]);
+    for row in &table.rows {
+        let (section, status, not_done) = (row[1].as_str(), row[3].as_str(), row[4].as_str());
         let constructs = code_spans(not_done);
         for construct in &constructs {
             let Some(probe) = PROBES
