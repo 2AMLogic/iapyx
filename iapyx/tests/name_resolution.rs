@@ -1326,6 +1326,51 @@ fn an_index_the_elaboration_plan_cannot_read_is_not_compared() {
 }
 
 #[test]
+fn an_index_is_compared_with_the_declaration_its_own_instance_reaches() {
+    // Each instance of `mid` selects the last element of its own array.
+    clean(&resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus b); wire z = b.x; endmodule\n",
+        "module mid #(parameter N=1); bus a[N-1:0](); leaf v(.b(a[N-1])); endmodule\n",
+        "module top; mid #(.N(1)) m1(); mid #(.N(2)) m2(); endmodule",
+    )));
+}
+
+#[test]
+fn an_index_reads_the_name_a_named_block_declares() {
+    // `N` is the local parameter of the block, which the plan has no scope
+    // for: the index is not compared.
+    clean(&resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module top; localparam N = 2; child u[1:0]();\n",
+        "initial begin : blk localparam N = 1; $display(u[N].z); end endmodule",
+    )));
+}
+
+#[test]
+fn an_explicit_generate_index_is_not_read_in_the_iteration_that_holds_the_name() {
+    // `top.g[2].u[1]` exists whichever iteration the name is written in.
+    clean(&resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module top; for (genvar i = 1; i <= 2; i++) begin : g child u[i-1:0](); ",
+        "wire y = top.g[2].u[1].z; end endmodule",
+    )));
+}
+
+#[test]
+fn the_last_index_of_a_dotted_name_is_compared() {
+    let design = resolve(concat!(
+        "module child; wire z; endmodule module mid; child u[1:0](); endmodule\n",
+        "module top; mid m(); initial $dumpvars(0, m.u[2]); endmodule",
+    ));
+    one_error(&design, &["index 2 of instance array `u` is out of range"]);
+    clean(&resolve(concat!(
+        "module child; wire z; endmodule module mid; child u[1:0](); endmodule\n",
+        "module top; mid m(); initial $dumpvars(0, m.u[1]); endmodule",
+    )));
+}
+
+#[test]
 fn a_name_inside_a_generate_block_is_reached_through_the_block() {
     let design =
         resolve("module top; if (1) begin : c wire x; end initial $display(c.x, x); endmodule");

@@ -274,6 +274,10 @@ impl Values {
 struct ReadIn<'a> {
     scope: ScopeId,
     sites: &'a [InstanceId],
+    /// An earlier name of the path selected an iteration of a loop generate
+    /// block: the declarations after it are those of that iteration, not of
+    /// the one the name is written in.
+    pinned: bool,
 }
 
 /// A diagnostic that some of the instances reading a hierarchical name
@@ -2212,26 +2216,36 @@ impl Builder {
                         // an instance select selects an element of it (§23.6).
                         if !first.selects.is_empty() {
                             let text = parsed.text();
-                            // A local loop name denotes the loop in each
-                            // reading instance. An instance array needs a
-                            // concrete instance cursor for its declaration.
-                            let cursor_site = match self.symbols[symbol].kind {
-                                SymbolKind::Instance { .. } => site.or_else(|| self.site(scope)),
-                                _ => site,
-                            };
+                            // Each reading instance pairs the declaration it
+                            // reaches with the index it reads (§23.6).
                             let outside = self
-                                .cursor_of(symbol, cursor_site)
-                                .filter(|cursor| self.indexed(cursor, first, &text).is_none())
-                                .and_then(|cursor| {
-                                    self.outside(
-                                        &cursor,
-                                        first,
-                                        &text,
-                                        ReadIn {
-                                            scope,
-                                            sites: self.reference_sites(scope, &site),
-                                        },
-                                    )
+                                .reference_sites(scope, &site)
+                                .to_vec()
+                                .into_iter()
+                                .find_map(|reading| {
+                                    // A local loop name denotes the loop in each
+                                    // reading instance. An instance array needs a
+                                    // concrete instance cursor for its declaration.
+                                    let cursor_site = match self.symbols[symbol].kind {
+                                        SymbolKind::Instance { .. } => Some(reading),
+                                        _ => site,
+                                    };
+                                    self.cursor_of(symbol, cursor_site)
+                                        .filter(|cursor| {
+                                            self.indexed(cursor, first, &text).is_none()
+                                        })
+                                        .and_then(|cursor| {
+                                            self.outside(
+                                                &cursor,
+                                                first,
+                                                &text,
+                                                ReadIn {
+                                                    scope,
+                                                    sites: std::slice::from_ref(&reading),
+                                                    pinned: false,
+                                                },
+                                            )
+                                        })
                                 });
                             if let Some(problem) = outside {
                                 let (range, message) = problem.diagnostic(first);
@@ -2255,6 +2269,7 @@ impl Builder {
         let read_in = ReadIn {
             scope,
             sites: &sites,
+            pinned: false,
         };
         let head = match first.keyword {
             Some("local") if parsed.links[0] == Link::Scope => {
@@ -2318,7 +2333,7 @@ impl Builder {
         file: FileId,
         text: &str,
         usage: PathUse,
-        read_in: ReadIn<'_>,
+        mut read_in: ReadIn<'_>,
     ) -> Resolved {
         let mut cursor = Some(head);
         let mut last_instance = None;
@@ -2373,12 +2388,29 @@ impl Builder {
             if let Cursor::Instance(id) = current {
                 last_instance = Some(id);
             }
+            if matches!(&current, Cursor::Scope(scope, _)
+                if self.scopes[*scope].kind == ScopeKind::GenerateLoop)
+                && !previous.selects.is_empty()
+            {
+                read_in.pinned = true;
+            }
             let link = parsed.links[index - 1];
             let call = usage == PathUse::Call && index == parsed.segments.len() - 1;
             cursor = match link {
                 Link::Scope => self.step_scope(current, segment, file, text),
                 Link::Member => self.step_member(current, segment, file, text, call),
             };
+        }
+        // The last name's own index selects an element too (§23.6); a range
+        // or a missing index of an array port is left to its connection.
+        if let Some((current, last)) = cursor.as_ref().zip(parsed.segments.last()) {
+            if parsed.segments.len() > 1 && self.indexed(current, last, text).is_none() {
+                if let Some(problem) = self.outside(current, last, text, read_in) {
+                    let (range, message) = problem.diagnostic(last);
+                    self.error(file, range, message);
+                    return Resolved::single(None, last_instance);
+                }
+            }
         }
         let target = cursor.as_ref().map(|cursor| match cursor {
             Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) => Target::Symbol(*symbol),
@@ -2602,6 +2634,7 @@ impl Builder {
             let read_in = ReadIn {
                 scope: read_in.scope,
                 sites: &sites,
+                ..read_in
             };
             let before = self.diagnostics.len();
             let Resolved {
@@ -2656,6 +2689,7 @@ impl Builder {
                 ReadIn {
                     scope: read_in.scope,
                     sites: &sites,
+                    ..read_in
                 },
             );
         }
@@ -2852,13 +2886,20 @@ impl Builder {
             let declared = self.declared_in(plan, &selected, site);
             let mut failure = None;
             for reference in self.plan_scopes_in(plan, site, read_in.scope) {
-                let Some(legal) = self.legal_values(plan, &selected, &declared, reference) else {
+                let Some(legal) =
+                    self.legal_values(plan, &selected, &declared, reference, read_in.pinned)
+                else {
                     continue;
                 };
                 for (values, select) in legal.iter().zip(&previous.selects) {
                     let Some(index) = ast::exprs(select).next() else {
                         continue;
                     };
+                    // A name the index reads that a named block or a
+                    // subprogram declares is no name of the plan.
+                    if self.declared_locally(read_in.scope, &index) {
+                        continue;
+                    }
                     let Some(value) = plan.constant(reference, &index) else {
                         continue;
                     };
@@ -2893,6 +2934,29 @@ impl Builder {
             }
         }
         None
+    }
+
+    /// Whether the expression `index` reads a name that a block or a
+    /// subprogram around `scope` declares: the plan has no scope for it, so
+    /// the value it would give is that of an outer name.
+    fn declared_locally(&self, scope: ScopeId, index: &SyntaxNode) -> bool {
+        let mut current = Some(scope);
+        while let Some(id) = current {
+            if !matches!(
+                self.scopes[id].kind,
+                ScopeKind::Block | ScopeKind::Function | ScopeKind::Task
+            ) {
+                break;
+            }
+            if index
+                .descendant_tokens()
+                .any(|token| self.scopes[id].symbols.contains_key(token.text()))
+            {
+                return true;
+            }
+            current = self.scopes[id].parent;
+        }
+        false
     }
 
     /// The plan scopes that elaborate the declaration in the instance the
@@ -2932,6 +2996,7 @@ impl Builder {
         selected: &Selected,
         declared: &[crate::elab::plan::ScopeId],
         reference: crate::elab::plan::ScopeId,
+        pinned: bool,
     ) -> Option<Vec<Values>> {
         // The scopes that enclose the one the name is written in give the
         // values there. When none does, the name is written outside what it
@@ -2941,7 +3006,7 @@ impl Builder {
             .copied()
             .filter(|&scope| within(plan, reference, scope))
             .collect();
-        let scopes = if inner.is_empty() {
+        let scopes = if inner.is_empty() || pinned {
             declared
         } else {
             inner.as_slice()
