@@ -836,6 +836,92 @@ fn packed_struct_array_slices_keep_the_selected_dimension() {
     }
 }
 
+#[test]
+fn packed_struct_array_compound_assignment_reads_a_signed_element() {
+    let scope = scope_of_sv(
+        "typedef struct packed signed { logic [3:0] x; } S; typedef S [3:2] T; \
+         function automatic T compound(); T t = 8'hA5; t[3] /= 2.0; return t; endfunction \
+         function automatic T expanded(); T t = 8'hA5; t[3] = t[3] / 2.0; return t; endfunction",
+    );
+    for expression in ["expanded()", "compound()"] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(0xD5),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn packed_struct_array_missing_bits_take_the_selected_type_default() {
+    let scope = scope_of_sv(
+        "typedef struct packed { bit [3:0] x; } B; typedef B [3:2] Bs; localparam Bs BV = 8'hA5; \
+         typedef struct packed { logic [3:0] x; } L; typedef L [3:2] Ls; localparam Ls LV = 8'hA5; \
+         function automatic Bs counted(); Bs t = BV; t[4:3]++; return t; endfunction",
+    );
+    for (expression, expected) in [
+        ("$isunknown(BV[9])", "1'b0"),
+        ("BV[2'bxx]", "4'b0000"),
+        ("BV[4:3]", "8'b00001010"),
+        ("$isunknown(LV[9])", "1'b1"),
+        ("LV[2'bxx]", "4'bxxxx"),
+        ("LV[4:3]", "8'bxxxx1010"),
+        ("counted()", "8'b10110101"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn packed_struct_array_slice_queries_propagate_evaluation_limits() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] x; } S; typedef S [3:2] T; localparam T V = 8'hA5; int pos; \
+         function automatic int base(); int k; k = 3; return k; endfunction",
+    );
+    let query = "$left(V[base() +: 1])";
+    assert_eq!(eval_sv(&scope, query).to_i128(), Some(3));
+
+    for (options, message) in [
+        (
+            Options {
+                max_steps: 1,
+                ..Options::default()
+            },
+            "did not finish within 1 statements",
+        ),
+        (
+            Options {
+                max_call_depth: 0,
+                ..Options::default()
+            },
+            "deeper than 0 levels",
+        ),
+        (
+            Options {
+                max_depth: 3,
+                ..Options::default()
+            },
+            "the expression nests deeper than 3 levels",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
+        assert_eq!(
+            evaluator.evaluate(&expr_sv("$left(V[pos +: 1])"), None),
+            Some(Value::int(2, 32, Sign::Signed))
+        );
+        assert_eq!(evaluator.evaluate(&expr_sv(query), None), None);
+        assert!(
+            diagnostics.messages().iter().any(|m| m.contains(message)),
+            "{diagnostics:?}"
+        );
+    }
+}
+
 /// A packed array of plain vectors or of scalars keeps its dimensions, and
 /// an enum reads the range of its base type, as before. An enum, a packed
 /// union or a named vector type repeated by dimensions is, as before, one
@@ -845,7 +931,7 @@ fn packed_arrays_of_other_elements_read_as_they_did() {
     let scope = scope_of_sv(
         "localparam logic [1:0][3:0] M = 8'hA5; localparam logic [3:0] N = 4'h5; \
          typedef enum logic [1:0] { E0, E1 } e_t; typedef e_t [1:0] ea_t; localparam ea_t EV = 4'b0110; \
-         localparam e_t E = E1; \
+         localparam bit [1:0][3:0] B = 8'hA5; localparam e_t E = E1; \
          typedef logic [3:0] nib_t; typedef nib_t [1:0] two_t; localparam two_t TV = 8'hA5; \
          typedef union packed { logic [3:0] u; } u_t; typedef u_t [1:0] ua_t; localparam ua_t UV = 8'hA5;",
     );
@@ -892,6 +978,7 @@ fn packed_arrays_of_other_elements_read_as_they_did() {
     }
     assert_eq!(eval_sv(&scope, "M[1]").to_string(), "4'b1010");
     assert_eq!(eval_sv(&scope, "M[1:0]").to_string(), "8'b10100101");
+    assert_eq!(eval_sv(&scope, "B[2]").to_string(), "4'bxxxx");
     assert_eq!(typed_sv(&scope, "EV[1]"), DataType::logic());
     for expression in ["EV[1]", "TV[5]", "UV[5]"] {
         assert_eq!(

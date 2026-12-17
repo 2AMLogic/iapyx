@@ -187,6 +187,14 @@ bound from the declared dimension and its size from the slice width.
 `tests/typing_sv.rs::packed_struct_array_slices_keep_the_selected_dimension`
 covers both directions and the constant-function assignment path.
 
+For a signed four-bit struct element holding `4'hA`, `t[i] /= 2.0` and
+`t[i] = t[i] / 2.0` both store −3 (`4'hD`) in iapyx and Verilator 5.054.
+Slang 12.2.0 stores `4'h5` with the compound assignment and `4'hD` with
+the expanded assignment. The Verilator differential case returns the stored
+bits through `logic [7:0]`. With a packed array of signed structs as the
+function return type, Verilator infers a signed localparam from the call,
+while iapyx and slang infer an unsigned localparam.
+
 ### Array queries with a type argument
 
 IEEE 1800-2017 §20.7 allows a data type as the first argument. Verilator

@@ -14,6 +14,9 @@ use iapyx_syntax::Diagnostic;
 /// The diagnostics of one elaboration.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Diagnostics {
+    /// A budget stopped evaluation, even if its diagnostic was already emitted.
+    /// An optional constant fold must propagate this failure to its caller.
+    pub(crate) evaluation_limited: bool,
     errors: Vec<Diagnostic>,
     unsupported: Vec<Diagnostic>,
 }
@@ -85,6 +88,7 @@ impl Diagnostics {
 
     /// Adds every diagnostic of `other` to this list.
     pub fn extend(&mut self, mut other: Diagnostics) {
+        self.evaluation_limited |= other.evaluation_limited;
         self.errors.append(&mut other.errors);
         self.unsupported.append(&mut other.unsupported);
     }

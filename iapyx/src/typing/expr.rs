@@ -134,10 +134,12 @@ pub(crate) enum Selected {
     Element(Option<usize>),
 }
 
-/// A selection's least significant storage position and its width in bits.
+/// Where a packed selection reads or writes, and how to read its bits.
 pub(crate) struct Selection {
     lsb: Option<i128>,
     width: u32,
+    sign: Sign,
+    fill: Bit,
 }
 
 impl Selection {
@@ -150,14 +152,14 @@ impl Selection {
         u32::try_from(self.lsb?.checked_add(i128::from(bit))?).ok()
     }
 
-    pub(crate) fn of(&self, base: &Vec4) -> Vec4 {
-        let mut selected = Vec4::unknown(self.width);
+    pub(crate) fn read(&self, base: &Vec4) -> Value {
+        let mut selected = Vec4::filled(self.width, self.fill);
         for bit in 0..self.width {
             if let Some(index) = self.position(bit).filter(|&i| i < base.width()) {
                 selected.set_bit(bit, base.bit(index));
             }
         }
-        selected
+        Value::Int(selected, self.sign)
     }
 
     /// Map a replacement bit back through every select to the original
@@ -194,6 +196,7 @@ impl Evaluator<'_> {
     pub(crate) fn eval(&mut self, node: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let depth = self.spendings.depth.get();
         if depth >= self.options.max_depth {
+            self.diags.evaluation_limited = true;
             if self.spendings.depth_reported.replace(true) {
                 return Self::poison();
             }
@@ -761,15 +764,10 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         match self.selection(ty, select, want) {
             Ok(Selected::Bits(selection, ty)) => {
-                // An element of a packed array of structs is in its own type,
-                // signed or not; a select of bits is unsigned.
-                let sign = ty.sign().unwrap_or_default();
-                let selected =
-                    value
-                        .filter(|value| matches!(value, Value::Int(_, _)))
-                        .map(|value| {
-                            Value::Int(selection.of(value.bits().expect("an integral value")), sign)
-                        });
+                let selected = value
+                    .as_ref()
+                    .and_then(Value::bits)
+                    .map(|bits| selection.read(bits));
                 Evaluated::new(ty, selected)
             }
             Ok(Selected::Element(position)) => {
@@ -886,7 +884,7 @@ impl Evaluator<'_> {
                 // A constant base fixes the type bounds of a struct-array slice.
                 // A variable base moves the selected bits within a fixed type.
                 let fixed_base = if matches!(ty, DataType::PackedArray(_)) {
-                    self.constant_slice_base(base)
+                    self.constant_slice_base(base)?
                 } else {
                     None
                 };
@@ -922,23 +920,39 @@ impl Evaluator<'_> {
         if checked_width(width, "the select").is_err() {
             return Err(self.error(select.text_range(), "the select is too wide"));
         }
-        Ok(Selected::Bits(
-            Selection { lsb, width },
-            layout.selected(slice),
-        ))
+        let selected_type = layout.selected(slice);
+        // Missing bits of a packed struct array take the selected type's
+        // default. Ordinary vector bit- and part-selects keep their X fill.
+        let fill = if matches!(ty, DataType::PackedArray(_)) && selected_type.is_two_state() {
+            Bit::Zero
+        } else {
+            Bit::X
+        };
+        let selection = Selection {
+            lsb,
+            width,
+            sign: selected_type.sign().unwrap_or_default(),
+            fill,
+        };
+        Ok(Selected::Bits(selection, selected_type))
     }
 
     /// An indexed slice allows a variable base. Try its declaration-time value
     /// for the result type, even when only typing a query such as `$left`.
     /// The caller checks a nonconstant base in the normal expression scope.
-    fn constant_slice_base(&mut self, base: &SyntaxNode) -> Option<i128> {
+    fn constant_slice_base(&mut self, base: &SyntaxNode) -> Result<Option<i128>, Evaluated> {
         let mut diagnostics = Diagnostics::new();
         let mut probe = self.in_scope(self.constant_scope);
         probe.diags = &mut diagnostics;
-        match probe.index_for(base, true) {
+        let index = probe.index_for(base, true);
+        if diagnostics.evaluation_limited {
+            self.diags.extend(diagnostics);
+            return Err(Self::poison());
+        }
+        Ok(match index {
             Index::Known { number } if diagnostics.is_empty() => Some(number),
             _ => None,
-        }
+        })
     }
 }
 

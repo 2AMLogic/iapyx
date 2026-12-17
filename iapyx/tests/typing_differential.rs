@@ -481,6 +481,7 @@ fn systemverilog_cases() -> Vec<Case> {
         "$dimensions(PSA)",
         "PSB[1]",
         "PSB[1] < 0",
+        "PS_divide()",
         "PSB < 0",
         "$signed(PSB) < 0",
         "signed'(PSB) < 0",
@@ -602,7 +603,8 @@ const STRUCT_ARRAYS: &str = "typedef struct packed { logic [3:0] x; logic [3:0] 
     typedef cell_t [3:2] srow_t; typedef srow_t [1:0] snest_t; localparam snest_t PSC = 32'h12345678; \
     localparam srow_t PSD [2] = '{8'hA5, 8'h5A}; \
     typedef struct packed signed { logic [3:0] x; } scell_t; typedef scell_t [1:0] srow2_t; \
-    localparam srow2_t PSB = 8'h80;";
+    localparam srow2_t PSB = 8'h80; \
+    function automatic logic [7:0] PS_divide(); srow2_t t = 8'hA5; t[1] /= 2.0; return t; endfunction";
 
 /// The module a set of cases is written into.
 pub fn module(fixture: &Fixture, cases: &[Case]) -> String {
@@ -610,11 +612,13 @@ pub fn module(fixture: &Fixture, cases: &[Case]) -> String {
     source.push_str(fixture.declarations);
     source.push('\n');
     source.push_str(fixture.functions);
+    source.push('\n');
     if cases.iter().any(|case| case.text.contains("M2")) {
         source.push_str(MULTIDIMENSIONAL);
     }
     if cases.iter().any(reads_struct_array) {
         source.push_str(STRUCT_ARRAYS);
+        source.push('\n');
     }
     if cases.iter().any(reads_aggregate) {
         source.push_str(AGGREGATES);

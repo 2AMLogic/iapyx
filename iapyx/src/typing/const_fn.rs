@@ -172,6 +172,7 @@ impl Evaluator<'_> {
             return Evaluated::new(return_type, None);
         }
         if self.spendings.calls.get() >= self.options.max_call_depth {
+            self.diags.evaluation_limited = true;
             return self.error(
                 node.text_range(),
                 format!(
@@ -502,6 +503,7 @@ impl Frame {
         let steps = evaluator.spendings.steps.get() + 1;
         evaluator.spendings.steps.set(steps);
         if steps > evaluator.options.max_steps {
+            evaluator.diags.evaluation_limited = true;
             fail(
                 evaluator,
                 range,
@@ -1098,7 +1100,7 @@ impl Frame {
         };
         for selection in path {
             let bits = value.bits().ok_or(())?;
-            value = Value::Int(selection.of(bits), Sign::Unsigned);
+            value = selection.read(bits);
         }
         Ok(value)
     }
