@@ -926,6 +926,76 @@ fn an_unrelated_module_does_not_change_the_wildcard_use_of_a_derived_class() {
 }
 
 #[test]
+fn a_base_selected_by_an_earlier_import_hides_the_enclosing_wildcard() {
+    for (kind, end) in [("module", "endmodule"), ("package", "endpackage")] {
+        let design = resolve(&format!(
+            "package a; class C; int x; endclass int x; endpackage\n\
+             package b; class C; int y; endclass endpackage\n\
+             {kind} p; import a::*; C first; import b::*;\n\
+             class D extends C; function int get(); return x; endfunction endclass\n\
+             int x; D d; int result = d.x; {end}"
+        ));
+        clean(&design);
+        let class = design.symbols_of(body(&design, "a"))["C"];
+        let members = design.symbol(class).members.unwrap();
+        let inherited = design.symbols_of(members)["x"];
+        assert_eq!(target(&design, "x"), Target::Symbol(inherited));
+        assert_eq!(target(&design, "d.x"), Target::Member(inherited));
+    }
+}
+
+#[test]
+fn a_named_export_keeps_its_binding_across_a_later_declaration() {
+    for (imports, export_site) in [
+        ("import a::*; export a::V;", "the reference is at 2:32"),
+        ("export a::V; import a::*;", "the reference is at 2:19"),
+    ] {
+        let design = resolve(&format!(
+            "package a; parameter V=1; endpackage\n\
+             package p; {imports}\n\
+             parameter V=2; endpackage\n\
+             module top; localparam R=p::V; endmodule"
+        ));
+        one_error(
+            &design,
+            &[
+                "t.sv:3:11:",
+                "`V` is declared after a reference",
+                "package `a`",
+                export_site,
+            ],
+        );
+        let imported = design.symbols_of(body(&design, "a"))["V"];
+        assert_eq!(target(&design, "p::V"), Target::Symbol(imported));
+    }
+    // A wildcard export in the same package must publish the same binding,
+    // even if a later explicit import of a different symbol is diagnosed.
+    let design = resolve(concat!(
+        "package a; parameter V=1; endpackage\n",
+        "package b; parameter V=2; endpackage\n",
+        "package p; import a::*; export a::V; import b::V; export *::*; endpackage\n",
+        "module top; localparam R=p::V; endmodule",
+    ));
+    one_error(&design, &["explicit import of `V` conflicts"]);
+    assert_eq!(
+        target(&design, "p::V"),
+        Target::Symbol(design.symbols_of(body(&design, "a"))["V"])
+    );
+
+    // A local declaration already in scope prevents the export from importing V.
+    let design = resolve(concat!(
+        "package a; parameter V=1; endpackage\n",
+        "package p; import a::*; parameter V=2; export a::V; endpackage\n",
+        "module top; localparam R=p::V; endmodule",
+    ));
+    one_error(&design, &["cannot export `a::V`"]);
+    assert_eq!(
+        target(&design, "p::V"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["V"])
+    );
+}
+
+#[test]
 fn a_later_class_declaration_conflicts_with_an_activated_wildcard_class() {
     let module = concat!(
         "package a; class C; int x; endclass endpackage\n",
@@ -989,6 +1059,19 @@ fn an_interface_port_dimension_is_classified_by_the_name_it_resolves_to() {
         "[T]",
         &["associative array dimension `[T]`".to_owned()],
     );
+    // A class can resolve to either its symbol or its package-qualified scope.
+    for (declaration, index) in [
+        ("class key_t; endclass", "key_t"),
+        ("package pk; class key_t; endclass endpackage", "pk::key_t"),
+    ] {
+        let dimension = format!("[{index}]");
+        one_error_at(
+            &program(declaration, &format!("(bus p{dimension})"), ""),
+            3,
+            &dimension,
+            &[format!("associative array dimension `{dimension}`")],
+        );
+    }
     // A parameter of a package, or a unit parameter that a later import of
     // a typedef of the same name does not hide, is a size.
     let unit = "package pk; typedef int N; endpackage\nparameter N = 3;";

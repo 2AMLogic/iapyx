@@ -716,32 +716,44 @@ fn use_before_declaration_matches_icarus_and_the_standard() {
 /// later declaration. Verilator 5.054 accepts it.
 #[test]
 fn a_declaration_after_a_wildcard_import_matches_icarus_and_differs_from_verilator() {
-    let program = concat!(
-        "package p; int v = 1; endpackage\n",
-        "module m; import p::*; wire a = v; int v = 2; wire c = v; endmodule\n",
-        "module top; m u(); endmodule\n",
-    );
-    let ours = ours(program).unwrap();
-    assert_eq!(ours.len(), 1, "{ours:?}");
-    assert!(
-        ours[0].contains("is declared after a reference made it locally visible"),
-        "{ours:?}"
-    );
+    let programs = [
+        concat!(
+            "package p; int v = 1; endpackage\n",
+            "module m; import p::*; wire a = v; int v = 2; wire c = v; endmodule\n",
+            "module top; m u(); endmodule\n",
+        ),
+        concat!(
+            "package a; parameter V=1; endpackage\n",
+            "package p; import a::*; export a::V; parameter V=2; endpackage\n",
+            "module top; localparam R=p::V; endmodule\n",
+        ),
+    ];
     let work = scratch_directory("wildcard-import-order");
-    let source = work.join("case.sv");
-    fs::write(&source, program).unwrap();
-    for (name, _, version) in references() {
-        if name == "iverilog" {
-            let error = iverilog(&source, &work, 0)
-                .expect_err("Icarus Verilog refuses the declaration after the reference");
-            assert!(
-                error.contains("has already been imported into this scope"),
-                "{version}: {error}"
-            );
-        } else {
-            verilator(&source).unwrap_or_else(|error| {
-                panic!("Verilator {version} rejected the declaration after the reference: {error}")
-            });
+    let simulators = references();
+    for (index, program) in programs.iter().enumerate() {
+        let ours = ours(program).unwrap();
+        assert_eq!(ours.len(), 1, "{ours:?}");
+        assert!(
+            ours[0].contains("is declared after a reference made it locally visible"),
+            "{ours:?}"
+        );
+        let source = work.join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in &simulators {
+            if *name == "iverilog" {
+                let error = iverilog(&source, &work, index)
+                    .expect_err("Icarus Verilog refuses the declaration after the reference");
+                assert!(
+                    error.contains("has already been imported into this scope"),
+                    "{version}: {error}"
+                );
+            } else {
+                verilator(&source).unwrap_or_else(|error| {
+                    panic!(
+                        "Verilator {version} rejected the declaration after the reference: {error}"
+                    )
+                });
+            }
         }
     }
     fs::remove_dir_all(work).unwrap();
@@ -998,6 +1010,28 @@ fn interface_ports_agree_with_verilator() {
             ),
             verilator: "is not an interface VAR",
             ours: &["the interface port `ib` of `leaf` declares an unsized dimension `[]`: each dimension of an array of interface ports shall have a size"],
+        },
+        Port {
+            name: "class_index_of_an_interface_port_array",
+            program: concat!(
+                "class key_t; endclass\n",
+                "interface bus; endinterface\n",
+                "module leaf(bus p[key_t]); endmodule\n",
+                "module top; bus q[3](); leaf u(q); endmodule\n",
+            ),
+            verilator: "Duplicate declaration of signal: 'p'",
+            ours: &["associative array dimension `[key_t]`"],
+        },
+        Port {
+            name: "qualified_class_index_of_an_interface_port_array",
+            program: concat!(
+                "package pk; class key_t; endclass endpackage\n",
+                "interface bus; endinterface\n",
+                "module leaf(bus p[pk::key_t]); endmodule\n",
+                "module top; bus q[3](); leaf u(q); endmodule\n",
+            ),
+            verilator: "Duplicate declaration of signal: 'p'",
+            ours: &["associative array dimension `[pk::key_t]`"],
         },
         // An index of an array of interface ports selects an element or names
         // nothing, as an index of an instance array does (§23.6). Verilator

@@ -10,7 +10,7 @@
 //! use is not visible to it (§6.5, §3.12.1): the search passes over it, and
 //! a miss names it when nothing else is found.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl};
 use iapyx_syntax::syntax::SyntaxNode;
@@ -57,6 +57,18 @@ impl Use {
     fn follows(self, file: FileId, declaration: &SyntaxNode) -> bool {
         Self::at(file, declaration) < self
     }
+}
+
+/// Operations whose lexical bindings depend on earlier source locations.
+pub(super) enum OrderedUse {
+    Name(ScopeId, String),
+    Base(ElementId, ast::PathExpr),
+    Export {
+        element: ElementId,
+        package: ElementId,
+        member: String,
+        item: SyntaxNode,
+    },
 }
 
 /// The methods every value of a built-in type has, the array methods of
@@ -760,7 +772,9 @@ struct WildcardBinding {
 pub(crate) struct ActiveWildcard {
     symbol: SymbolId,
     package: ElementId,
-    used: Use,
+    reference: Use,
+    /// A named export can appear before the import that makes it visible.
+    visible_from: Use,
 }
 
 /// Finds the simple name `name` as seen from `start`: each scope up to
@@ -781,7 +795,7 @@ fn lookup(
         let active = current
             .active_wildcards
             .get(name)
-            .filter(|active| used.is_none_or(|used| used >= active.used));
+            .filter(|active| used.is_none_or(|used| used >= active.visible_from));
         if let Some(&symbol) = current.symbols.get(name) {
             let explicit = current.explicit_import_sites.contains_key(name);
             if declared_before(t, id, symbol, used) && !(explicit && active.is_some()) {
@@ -835,6 +849,11 @@ fn lookup(
 /// The original declaration published by a package (§26.6).
 fn exported(t: &Tables, package: ElementId, name: &str) -> Option<SymbolId> {
     let package = &t.elements[package];
+    // A successfully re-exported name keeps its origin even if a later,
+    // conflicting local declaration is present during error recovery.
+    if let Some(&symbol) = package.reexports.get(name) {
+        return Some(symbol);
+    }
     t.scopes[package.scope]
         .symbols
         .get(name)
@@ -843,7 +862,6 @@ fn exported(t: &Tables, package: ElementId, name: &str) -> Option<SymbolId> {
             t.symbols[id].scope == package.scope
                 && !matches!(t.symbols[id].kind, SymbolKind::Imported { .. })
         })
-        .or_else(|| package.reexports.get(name).copied())
 }
 
 fn join(names: &[&str]) -> String {
@@ -1010,10 +1028,8 @@ impl Builder {
             for &scope in &scopes {
                 self.resolve_imports(scope);
             }
-            self.activate_wildcards(&scopes);
-            for &scope in &scopes {
-                self.resolve_base(scope);
-            }
+            let exports = self.collect_exports(element);
+            self.resolve_bases_and_wildcards(&scopes, exports);
             for &scope in &scopes {
                 self.resolve_types(scope);
             }
@@ -1026,10 +1042,7 @@ impl Builder {
         for &scope in &other {
             self.resolve_imports(scope);
         }
-        self.activate_wildcards(&other);
-        for &scope in &other {
-            self.resolve_base(scope);
-        }
+        self.resolve_bases_and_wildcards(&other, Vec::new());
         for &scope in &other {
             self.resolve_types(scope);
             if let Some(element) = self.scopes[scope].element {
@@ -1136,14 +1149,9 @@ impl Builder {
         let resolved = self.resolve_path(scope, file, &path, &parsed, PathUse::Value, None);
         // The walk reports what does not resolve; only the kind is wanted.
         self.diagnostics.truncate(reported);
-        matches!(
-            resolved.target,
-            Some(Target::Symbol(symbol) | Target::Member(symbol))
-                if matches!(
-                    self.symbols[symbol].kind,
-                    SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. }
-                )
-        )
+        resolved
+            .target
+            .is_some_and(|target| self.require_type(target).is_ok())
     }
 
     /// The declarations of methods outside their class, `function C::m` (IEEE
@@ -1314,60 +1322,61 @@ impl Builder {
     fn lookup(&mut self, scope: ScopeId, name: &str, used: Option<Use>) -> Result<SymbolId, Miss> {
         let (symbol, wildcard) = lookup(&self.tables(), scope, name, used)?;
         if let Some(binding) = wildcard {
-            if let Some(used) = used {
-                self.scopes[binding.scope].active_wildcards.insert(
-                    name.to_owned(),
-                    ActiveWildcard {
-                        symbol,
-                        package: binding.packages[0],
-                        used,
-                    },
-                );
-            }
-            if self.scopes[binding.scope].kind == ScopeKind::Package {
-                for package in binding.packages {
-                    self.scopes[binding.scope]
-                        .imported
-                        .entry(package)
-                        .or_default()
-                        .insert(name.to_owned(), symbol);
-                }
-            }
+            self.record_wildcard(name, used.map(|at| (at, at)), symbol, binding);
         }
         Ok(symbol)
+    }
+
+    fn record_wildcard(
+        &mut self,
+        name: &str,
+        positions: Option<(Use, Use)>,
+        symbol: SymbolId,
+        binding: WildcardBinding,
+    ) {
+        if let Some((reference, visible_from)) = positions {
+            self.scopes[binding.scope].active_wildcards.insert(
+                name.to_owned(),
+                ActiveWildcard {
+                    symbol,
+                    package: binding.packages[0],
+                    reference,
+                    visible_from,
+                },
+            );
+        }
+        if self.scopes[binding.scope].kind == ScopeKind::Package {
+            for package in binding.packages {
+                self.scopes[binding.scope]
+                    .imported
+                    .entry(package)
+                    .or_default()
+                    .insert(name.to_owned(), symbol);
+            }
+        }
     }
 
     /// The first reference makes a wildcard candidate locally visible
     /// (§26.3). Collect lexical uses in source order because type and name
     /// resolution visit different kinds of references in separate passes,
     /// and a nested scope can use a name before a later use in its parent.
-    fn activate_wildcards(&mut self, scopes: &[ScopeId]) {
-        if !self.scopes.iter().any(|scope| {
-            scope.wildcard_imports.len() > 1
-                || (!scope.wildcard_imports.is_empty() && !scope.explicit_import_sites.is_empty())
-        }) {
-            return;
-        }
-        // A name in a derived class reads the members of its base before the
-        // enclosing scopes (§8.15), so bind the bases first, or a reference
-        // the base satisfies would be taken to use a wildcard import. The
-        // pass only sets `base`; its diagnostics and activations are dropped
-        // and made again, with the bases bound, by the walk after this one.
-        let reported = self.diagnostics.len();
-        let active: Vec<_> = self
-            .scopes
-            .iter()
-            .map(|scope| scope.active_wildcards.clone())
-            .collect();
+    fn resolve_bases_and_wildcards(&mut self, scopes: &[ScopeId], exports: Vec<(Use, OrderedUse)>) {
+        let has_wildcards = !self.scopes[self.unit].wildcard_imports.is_empty()
+            || scopes
+                .iter()
+                .any(|&scope| !self.scopes[scope].wildcard_imports.is_empty());
+        self.wildcard_uses = Some(exports);
         for &scope in scopes {
-            self.resolve_base(scope);
-        }
-        self.diagnostics.truncate(reported);
-        for (scope, active) in self.scopes.iter_mut().zip(active) {
-            scope.active_wildcards = active;
-        }
-        self.wildcard_uses = Some(Vec::new());
-        for &scope in scopes {
+            if let Some((element, path)) = self.base_path(scope) {
+                let used = Use::at(self.elements[element].file, path.syntax());
+                self.wildcard_uses
+                    .as_mut()
+                    .unwrap()
+                    .push((used, OrderedUse::Base(element, path)));
+            }
+            if !has_wildcards {
+                continue;
+            }
             self.resolve_names(scope);
             for pending in &self.types[scope] {
                 let Some(&symbol) = pending.symbols.first() else {
@@ -1379,32 +1388,30 @@ impl Builder {
                     Self::lexical_path_use(self.unit, scope, file, &parsed)
                 } else {
                     path::identifier(&pending.node)
-                        .map(|name| (scope, name, Use::at(file, &pending.node)))
+                        .map(|name| (Use::at(file, &pending.node), OrderedUse::Name(scope, name)))
                 };
                 self.wildcard_uses.as_mut().unwrap().extend(name);
             }
-            // An unqualified base class is a use of its name, made where the
-            // `extends` clause is written, though bases bind after this walk.
-            let base = self.base_use(scope);
-            self.wildcard_uses.as_mut().unwrap().extend(base);
-            // A named export, `export p::name;`, is a use of the name too.
-            let file = self.scopes[scope].file;
-            for declaration in self.scopes[scope].exports.clone() {
-                for item in declaration.child_nodes(IMPORT_ITEM) {
-                    if let (Some(_), Some(member), _) = import_parts(&item) {
-                        let used = Use::at(file, &item);
-                        self.wildcard_uses
-                            .as_mut()
-                            .unwrap()
-                            .push((scope, member, used));
-                    }
+        }
+        let mut ordered = self.wildcard_uses.take().unwrap();
+        // At an extends clause, earlier references have selected any wildcard
+        // base. Subsequent uses in the class can now find its inherited members.
+        ordered.sort_by_key(|(used, _)| *used);
+        for (used, action) in ordered {
+            match action {
+                OrderedUse::Name(scope, name) => {
+                    let _ = self.lookup(scope, &name, Some(used));
+                }
+                OrderedUse::Base(element, path) => self.resolve_base(element, &path),
+                OrderedUse::Export {
+                    element,
+                    package,
+                    member,
+                    item,
+                } => {
+                    self.resolve_named_export(element, package, member, &item, used);
                 }
             }
-        }
-        let mut uses = self.wildcard_uses.take().unwrap();
-        uses.sort_by_key(|(_, _, used)| *used);
-        for (scope, name, used) in uses {
-            let _ = self.lookup(scope, &name, Some(used));
         }
     }
 
@@ -1424,12 +1431,12 @@ impl Builder {
                     Some(_) => continue,
                     None => (definition.file, &definition.node),
                 };
-                if active.used.follows(file, node) {
+                if active.visible_from.follows(file, node) {
                     continue;
                 }
                 let package = &self.elements[active.package].name;
                 let range = node.text_range();
-                let used = active.used;
+                let used = active.reference;
                 let reference =
                     self.position(used.file, super::TextRange::new(used.start, used.start));
                 let reference = if used.file == file {
@@ -1608,15 +1615,14 @@ impl Builder {
         }
     }
 
-    fn resolve_exports(&mut self, element: ElementId) {
+    /// Collect named exports alongside other lexical uses. An export may
+    /// precede its import (§26.6), in which case it binds as the import enters
+    /// scope. A local declaration after both cannot supply that binding.
+    fn collect_exports(&mut self, element: ElementId) -> Vec<(Use, OrderedUse)> {
         let scope = self.elements[element].scope;
         let file = self.elements[element].file;
-        let mut reexports = BTreeMap::new();
-        let mut wildcard = Vec::new();
+        let mut uses = Vec::new();
         for declaration in self.scopes[scope].exports.clone() {
-            if declaration.child_node(IMPORT_ITEM).is_none() {
-                wildcard.push(None); // export *::*;
-            }
             for item in declaration.child_nodes(IMPORT_ITEM) {
                 let (Some(name), member, _) = import_parts(&item) else {
                     continue;
@@ -1629,35 +1635,106 @@ impl Builder {
                     member.clone(),
                     item.clone(),
                 ));
-                if let Some(member) = member {
-                    // A named export is a use and may precede its import (§26.6).
-                    let binding = self.lookup(scope, &member, None).ok();
-                    let actual = self.scopes[scope]
-                        .imported
-                        .get(&package)
-                        .and_then(|imports| imports.get(&member))
-                        .copied();
-                    match actual {
-                        Some(id) if binding == Some(id) => {
-                            reexports.insert(member, id);
-                        }
-                        _ => self.error(
-                            file,
-                            item.text_range(),
-                            format!("cannot export `{name}::{member}`: it is not imported from that package"),
-                        ),
-                    }
+                let Some(member) = member else { continue };
+                let current = &self.scopes[scope];
+                let explicit = current
+                    .explicit_import_sites
+                    .get(&member)
+                    .filter(|_| {
+                        current
+                            .imported
+                            .get(&package)
+                            .is_some_and(|imports| imports.contains_key(&member))
+                    })
+                    .map(|(file, node)| (*file, node));
+                let import = current
+                    .wildcard_imports
+                    .iter()
+                    .filter(|import| import.package == Some(package))
+                    .map(|import| (import.file, &import.node))
+                    .chain(explicit)
+                    .map(|(file, node)| Use {
+                        file,
+                        start: node.text_range().end,
+                    })
+                    .min();
+                if let Some(import) = import {
+                    let used = Use::at(file, &item).max(import);
+                    uses.push((
+                        used,
+                        OrderedUse::Export {
+                            element,
+                            package,
+                            member,
+                            item,
+                        },
+                    ));
                 } else {
-                    wildcard.push(Some(package));
+                    self.error(file, item.text_range(), format!("cannot export `{name}::{member}`: it is not imported from that package"));
                 }
             }
         }
-        for (package, imports) in &self.scopes[scope].imported {
-            if wildcard.contains(&None) || wildcard.contains(&Some(*package)) {
-                reexports.extend(imports.clone());
+        uses
+    }
+
+    fn resolve_named_export(
+        &mut self,
+        element: ElementId,
+        package: ElementId,
+        member: String,
+        item: &SyntaxNode,
+        used: Use,
+    ) {
+        let scope = self.elements[element].scope;
+        let tables = self.tables();
+        let binding = lookup(&tables, scope, &member, Some(used))
+            .ok()
+            .filter(|(symbol, _)| Some(*symbol) == exported(&tables, package, &member));
+        if let Some((symbol, wildcard)) = binding {
+            if let Some(binding) = wildcard {
+                let reference = Use::at(self.elements[element].file, item);
+                self.record_wildcard(&member, Some((reference, used)), symbol, binding);
+            }
+            self.elements[element].reexports.insert(member, symbol);
+        } else {
+            let name = &self.elements[package].name;
+            self.error(
+                self.elements[element].file,
+                item.text_range(),
+                format!("cannot export `{name}::{member}`: it is not imported from that package"),
+            );
+        }
+    }
+
+    /// A wildcard export publishes only names actually imported by the
+    /// finished package, including uses in its last method body (§26.6).
+    fn resolve_exports(&mut self, element: ElementId) {
+        let package = &mut self.elements[element];
+        let scope = &self.scopes[package.scope];
+        let all = scope
+            .exports
+            .iter()
+            .any(|decl| decl.child_node(IMPORT_ITEM).is_none());
+        for (source, imports) in &scope.imported {
+            if all
+                || package
+                    .exports
+                    .iter()
+                    .any(|export| export.package == *source && export.item.is_none())
+            {
+                for (name, &symbol) in imports {
+                    // A later, conflicting explicit import cannot replace the
+                    // wildcard binding that was already made locally visible.
+                    if scope
+                        .active_wildcards
+                        .get(name)
+                        .is_none_or(|active| active.symbol == symbol)
+                    {
+                        package.reexports.insert(name.clone(), symbol);
+                    }
+                }
             }
         }
-        self.elements[element].reexports = reexports;
     }
 
     /// Decides what a declaration with a named type declares: an instance
@@ -2060,44 +2137,13 @@ impl Builder {
         done.insert(element);
     }
 
-    /// The base class of each class with an `extends` clause.
-    fn base_use(&self, scope: ScopeId) -> Option<(ScopeId, String, Use)> {
+    fn base_path(&self, scope: ScopeId) -> Option<(ElementId, ast::PathExpr)> {
         let element = self.scopes[scope].element?;
-        if self.elements[element].kind != ElementKind::Class {
-            return None;
-        }
-        let node = self.elements[element].node.clone();
-        let base = ClassDecl::from_syntax(node).extends().next()?;
-        let path = base.path()?;
-        let parsed = path::parse(path.syntax());
-        if parsed.segments.len() > 1 {
-            return None;
-        }
-        let name = path
-            .syntax()
-            .child_node(PATH_NAME)
-            .and_then(|name| path::identifier(&name))?;
-        let parent = self.scopes[self.elements[element].scope]
-            .parent
-            .unwrap_or(self.unit);
-        let file = self.elements[element].file;
-        Some((parent, name, Use::at(file, path.syntax())))
+        let class = ClassDecl::cast(self.elements[element].node.clone())?;
+        Some((element, class.extends().next()?.path()?))
     }
 
-    fn resolve_base(&mut self, scope: ScopeId) {
-        let Some(element) = self.scopes[scope].element else {
-            return;
-        };
-        if self.elements[element].kind != ElementKind::Class {
-            return;
-        }
-        let node = self.elements[element].node.clone();
-        let Some(base) = ClassDecl::from_syntax(node).extends().next() else {
-            return;
-        };
-        let Some(path) = base.path() else {
-            return;
-        };
+    fn resolve_base(&mut self, element: ElementId, path: &ast::PathExpr) {
         let scope = self.scopes[self.elements[element].scope]
             .parent
             .unwrap_or(self.unit);
@@ -2365,7 +2411,7 @@ impl Builder {
                             .ports
                             .keys()
                             .filter(|name| !named.contains(*name))
-                            .map(|name| (scope, name.clone(), used)),
+                            .map(|name| (used, OrderedUse::Name(scope, name.clone()))),
                     );
                 }
             }
@@ -2642,6 +2688,25 @@ impl Builder {
         }
     }
 
+    /// A class name may resolve to its declaration or to its qualified scope.
+    fn require_type(&self, target: Target) -> Result<(), &'static str> {
+        match target {
+            Target::Symbol(id) | Target::Member(id) => match &self.symbols[id].kind {
+                SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => Ok(()),
+                SymbolKind::Element(element)
+                    if self.elements[*element].kind == ElementKind::Class =>
+                {
+                    Ok(())
+                }
+                kind => Err(kind.as_str()),
+            },
+            Target::Scope(id) if self.scopes[id].kind == ScopeKind::Class => Ok(()),
+            Target::Scope(_) => Err("a scope"),
+            Target::Instance(_) => Err("an instance"),
+            Target::Builtin => Err("a built-in name"),
+        }
+    }
+
     /// Checks the outer type of an override (§6.20.3). The ordinary walk
     /// resolves dimensions and other nested expressions in the caller.
     fn check_type_actual(&mut self, scope: ScopeId, file: FileId, value: &SyntaxNode) {
@@ -2687,22 +2752,7 @@ impl Builder {
             mut sites,
             ..
         } = self.resolve_path(scope, file, &actual, &parsed, PathUse::Value, None);
-        let wrong_kind = match target {
-            Some(Target::Symbol(id) | Target::Member(id)) => match &self.symbols[id].kind {
-                SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => None,
-                SymbolKind::Element(element)
-                    if self.elements[*element].kind == ElementKind::Class =>
-                {
-                    None
-                }
-                kind => Some(kind.as_str()),
-            },
-            Some(Target::Scope(id)) if self.scopes[id].kind == ScopeKind::Class => None,
-            Some(Target::Scope(_)) => Some("a scope"),
-            Some(Target::Instance(_)) => Some("an instance"),
-            Some(Target::Builtin) => Some("a built-in name"),
-            None => None,
-        };
+        let wrong_kind = target.and_then(|target| self.require_type(target).err());
         if let Some(kind) = wrong_kind {
             let name = parsed.text();
             let range = parsed
@@ -2742,7 +2792,7 @@ impl Builder {
             return;
         };
         if let Some(uses) = &mut self.wildcard_uses {
-            uses.push((scope, text, Use::at(file, &name)));
+            uses.push((Use::at(file, &name), OrderedUse::Name(scope, text)));
             return;
         }
         let target = match self.lookup(scope, &text, self.used(file, &name)) {
@@ -2859,7 +2909,7 @@ impl Builder {
         scope: ScopeId,
         file: FileId,
         path: &Path,
-    ) -> Option<(ScopeId, String, Use)> {
+    ) -> Option<(Use, OrderedUse)> {
         let first = path.segments.first()?;
         let (scope, segment) =
             if first.system && first.text == "$unit" && path.links.first() == Some(&Link::Scope) {
@@ -2869,7 +2919,10 @@ impl Builder {
             } else {
                 (scope, first)
             };
-        Some((scope, segment.text.clone(), Use::at(file, &segment.node)))
+        Some((
+            Use::at(file, &segment.node),
+            OrderedUse::Name(scope, segment.text.clone()),
+        ))
     }
 
     fn resolve_path(

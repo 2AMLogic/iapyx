@@ -119,7 +119,7 @@ pub(crate) struct Builder {
     /// its declaration.
     pub(super) instance_scopes: Vec<Vec<plan::ScopeId>>,
     /// Lexical uses collected before resolving names in pass order.
-    pub(super) wildcard_uses: Option<Vec<(ScopeId, String, resolve::Use)>>,
+    pub(super) wildcard_uses: Option<Vec<(resolve::Use, resolve::OrderedUse)>>,
     /// The declarations of methods outside their class, `function C::m`
     /// (IEEE 1800 §8.24), each with the scope it is written in, its file and
     /// the kind of subprogram it is, to give its body to the prototype the
