@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 26] = [
+const PROBES: [Probe; 27] = [
     Probe {
         section: "§20.9",
         construct: "$countbits",
@@ -159,11 +159,16 @@ const PROBES: [Probe; 26] = [
                  localparam P = f();",
     },
     Probe {
+        section: "§7.5, §7.8, §7.10",
+        construct: "foreach",
+        source: "function automatic int f(); int q[$]; int n = 0; foreach (q[i]) n++; return 1; endfunction \
+                 localparam P = f();",
+    },
+    Probe {
         section: "§13.4",
         construct: "foreach",
-        source: "function integer f; input integer x; integer a [0:2]; integer s; \
-                 begin s = 0; foreach (a[i]) s = s + 1; f = s; end endfunction \
-                 localparam P = f(1);",
+        source: "function automatic int f(); int d[]; int n = 0; foreach (d[i]) n++; return 1; endfunction \
+                 localparam P = f();",
     },
     Probe {
         section: "§6.23",
