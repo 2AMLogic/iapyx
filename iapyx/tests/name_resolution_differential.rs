@@ -602,6 +602,76 @@ fn interface_ports_agree_with_verilator() {
             ours: &[],
         },
         Port {
+            name: "modport_of_an_array_element",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p); wire y = p.x; endmodule\n",
+                "module top; bus a[2](); leaf u(a[0].m); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "modport_of_a_whole_array_by_position",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p[2]); wire y = p[0].x; endmodule\n",
+                "module top; bus a[2](); leaf u(a.m); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "modport_of_a_whole_array_by_name",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p[2]); wire y = p[0].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a.m)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "index_on_a_modport",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p); wire y = p.x; endmodule\n",
+                "module top; bus a(); leaf u(a.m[0]); endmodule\n",
+            ),
+            verilator: "Expected an interface",
+            ours: &["`m` is not an array and cannot be indexed (a.m[0])"],
+        },
+        Port {
+            name: "range_on_a_modport",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(bus p); wire y = p.x; endmodule\n",
+                "module top; bus a(); leaf u(.p(a.m[3:0])); endmodule\n",
+            ),
+            verilator: "Illegal bit or array select",
+            ours: &["`m` is not an array and cannot be indexed (a.m[3:0])"],
+        },
+        Port {
+            name: "index_on_the_modport_of_an_array_element",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p); wire y = p.x; endmodule\n",
+                "module top; bus a[2](); leaf u(a[0].m[0]); endmodule\n",
+            ),
+            verilator: "Expected an interface",
+            ours: &["`m` is not an array and cannot be indexed (a[0].m[0])"],
+        },
+        Port {
+            name: "index_on_the_modport_of_a_whole_array",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p[2]); wire y = p[0].x; endmodule\n",
+                "module top; bus a[2](); leaf u(a.m[0]); endmodule\n",
+            ),
+            verilator: "Expected an interface",
+            ours: &["`m` is not an array and cannot be indexed (a.m[0])"],
+        },
+        Port {
             name: "instance_in_a_generate_block",
             program: concat!(
                 "interface bus_a; logic x; endinterface\n",

@@ -2245,6 +2245,70 @@ fn an_interface_instance_array_is_connected_to_an_interface_port_by_its_index() 
 }
 
 #[test]
+fn a_select_on_a_modport_is_reported_at_the_select() {
+    for (formal, instance, actual) in [
+        ("interface p", "a()", "a.m[0]"),
+        ("bus p", "a()", ".p(a.m[3:0])"),
+        ("interface p", "a[2]()", "a[0].m[0]"),
+        ("interface p[2]", "a[2]()", ".p(a.m[0])"),
+    ] {
+        let line = format!("module top; bus {instance}; leaf u({actual}); endmodule");
+        let column = line.find("m[").unwrap() + 2;
+        let design = resolve(&format!(
+            "interface bus; wire x; modport m(input x); endinterface\nmodule leaf({formal}); endmodule\n{line}"
+        ));
+        one_error(
+            &design,
+            &[
+                &format!("t.sv:3:{column}:"),
+                "`m` is not an array and cannot be indexed",
+            ],
+        );
+    }
+}
+
+#[test]
+fn an_interface_array_can_connect_through_its_modport() {
+    for (formal, actual, member) in [
+        ("interface p[2]", "a.m", "p[0].x"),
+        ("bus p[2]", ".p((a.m))", "p[1].x"),
+        ("interface p", "a[0].m", "p.x"),
+    ] {
+        let design = resolve(&format!(
+            "interface bus; wire x; modport m(input x); endinterface\nmodule leaf({formal}); wire y={member}; endmodule\nmodule top; bus a[2](); leaf u({actual}); endmodule"
+        ));
+        clean(&design);
+        assert_eq!(
+            target(&design, member),
+            interface_member(&design, "bus", "x")
+        );
+    }
+
+    let design = resolve(concat!(
+        "interface bus; wire x, hidden; modport m(input x); endinterface\n",
+        "module leaf(interface p[2]); wire y = p[0].x, z = p[1].hidden; endmodule\n",
+        "module mid(interface q[2]); leaf u(q.m); endmodule\n",
+        "module top; bus a[2](); mid v(a); endmodule",
+    ));
+    one_error(&design, &["`hidden` is not declared in modport `m`"]);
+    assert_eq!(
+        target(&design, "p[0].x"),
+        interface_member(&design, "bus", "x")
+    );
+
+    for (formal, actual) in [
+        ("interface p", "a.m"),
+        ("interface p[2]", "a.x"),
+        ("interface p[2]", "a.m.x"),
+    ] {
+        let design = resolve(&format!(
+            "interface bus; wire x; modport m(input x); endinterface\nmodule leaf({formal}); endmodule\nmodule top; bus a[2](); leaf u({actual}); endmodule"
+        ));
+        one_error(&design, &["instance array `a` requires an index"]);
+    }
+}
+
+#[test]
 fn an_instance_in_a_generate_block_connects_a_generic_interface_port() {
     let design = resolve(concat!(
         "interface bus_a; logic x; endinterface module leaf(interface ib); assign ib.x = 1; endmodule ",

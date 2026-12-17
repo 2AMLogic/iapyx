@@ -113,6 +113,18 @@ const BUILTIN_METHODS: &[&str] = &[
     "icompare",
 ];
 
+/// Parentheses preserve the path supplied by an interface connection (§25.3).
+fn connection_path(expr: &ast::Expr) -> Option<SyntaxNode> {
+    let mut value = expr.clone();
+    while let ast::Expr::Node(ast::ExprKind::Paren(paren)) = &value {
+        value = paren.inner().and_then(ast::expr_of)?;
+    }
+    match value {
+        ast::Expr::Node(ast::ExprKind::Path(path)) => Some(path.syntax().clone()),
+        _ => None,
+    }
+}
+
 /// Where a hierarchical name has got to.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum Cursor {
@@ -134,6 +146,15 @@ enum Cursor {
     },
     Package(ElementId),
     Builtin,
+}
+
+/// The use of a path determines whether its last name is called, or may
+/// select a modport of a whole interface array (§25.3, §25.5).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathUse {
+    Value,
+    Call,
+    ArrayPort,
 }
 
 /// Where the first name of a hierarchical name got to.
@@ -716,7 +737,7 @@ impl Builder {
             let parsed = path::parse(&pending.node);
             let binding = if parsed.segments.len() > 1 {
                 let Resolved { target, .. } =
-                    self.resolve_path(scope, file, &pending.node, &parsed, false, None);
+                    self.resolve_path(scope, file, &pending.node, &parsed, PathUse::Value, None);
                 match target {
                     Some(Target::Symbol(id)) => Ok(id),
                     Some(Target::Scope(id)) if self.scopes[id].kind == ScopeKind::Class => {
@@ -1123,7 +1144,7 @@ impl Builder {
             // resolve; only the base binding is wanted here.
             let reported = self.diagnostics.len();
             let Resolved { target, .. } =
-                self.resolve_path(scope, file, path.syntax(), &parsed, false, None);
+                self.resolve_path(scope, file, path.syntax(), &parsed, PathUse::Value, None);
             self.diagnostics.truncate(reported);
             let class = match target {
                 Some(Target::Symbol(symbol)) => match self.symbols[symbol].kind {
@@ -1409,7 +1430,7 @@ impl Builder {
                         .flatten()
                         .filter(|&formal| self.is_interface_formal(formal));
                     if let Some(port) = port {
-                        self.check_interface_connection(scope, file, &instance, port);
+                        self.check_interface_connection(scope, file, &instance, port, connection);
                     }
                     continue;
                 }
@@ -1447,7 +1468,7 @@ impl Builder {
                         if generic && connection.child_node(ARG_LIST).is_none() {
                             self.implicit_ports.push(connection.clone());
                         }
-                        self.check_interface_connection(scope, file, &instance, port);
+                        self.check_interface_connection(scope, file, &instance, port, connection);
                     }
                     None => wildcard = Some(connection.clone()),
                 }
@@ -1501,7 +1522,7 @@ impl Builder {
                 };
                 self.connection_reference(scope, file, wildcard.clone(), target);
                 if let Some(port) = interface_port {
-                    self.check_interface_connection(scope, file, &instance, port);
+                    self.check_interface_connection(scope, file, &instance, port, &wildcard);
                 }
             }
         }
@@ -1612,7 +1633,7 @@ impl Builder {
             mut target,
             instance,
             mut sites,
-        } = self.resolve_path(scope, file, &actual, &parsed, false, None);
+        } = self.resolve_path(scope, file, &actual, &parsed, PathUse::Value, None);
         let wrong_kind = match target {
             Some(Target::Symbol(id) | Target::Member(id)) => match &self.symbols[id].kind {
                 SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => None,
@@ -1746,12 +1767,19 @@ impl Builder {
         if self.typed.contains(&node) || node.children().any(|child| self.typed.contains(&child)) {
             return;
         }
+        let usage = if is_call {
+            PathUse::Call
+        } else if self.array_port_actuals.contains(&(file, node.text_range())) {
+            PathUse::ArrayPort
+        } else {
+            PathUse::Value
+        };
         let parsed = path::parse(&node);
         let Resolved {
             target,
             instance,
             sites,
-        } = self.resolve_path(scope, file, &node, &parsed, is_call, None);
+        } = self.resolve_path(scope, file, &node, &parsed, usage, None);
         self.references.push(Reference {
             node,
             scope,
@@ -1768,7 +1796,7 @@ impl Builder {
         file: FileId,
         node: &SyntaxNode,
         parsed: &Path,
-        is_call: bool,
+        usage: PathUse,
         site: Option<InstanceId>,
     ) -> Resolved {
         let mut segments = parsed.segments.iter();
@@ -1824,12 +1852,12 @@ impl Builder {
         match head {
             Head::Lexical(None) => Resolved::single(None, None),
             Head::Lexical(Some(cursor)) => {
-                let (target, instance) = self.follow(cursor, parsed, file, &text, is_call);
+                let (target, instance) = self.follow(cursor, parsed, file, &text, usage);
                 Resolved::single(target, instance)
             }
-            Head::Each(found) => self.follow_each(found, parsed, file, &text, is_call),
+            Head::Each(found) => self.follow_each(found, parsed, file, &text, usage),
             Head::Downward(found) => {
-                let mut resolved = self.follow_each(found, parsed, file, &text, is_call);
+                let mut resolved = self.follow_each(found, parsed, file, &text, usage);
                 // Keep the compact lexical reference when every site found
                 // the same declaration.
                 if resolved
@@ -1851,7 +1879,7 @@ impl Builder {
         parsed: &Path,
         file: FileId,
         text: &str,
-        is_call: bool,
+        usage: PathUse,
     ) -> (Option<Target>, Option<InstanceId>) {
         let mut cursor = Some(head);
         let mut last_instance = None;
@@ -1862,6 +1890,23 @@ impl Builder {
             let segment = &parsed.segments[index];
             let previous = &parsed.segments[index - 1];
             if let Some((range, problem)) = self.indexed(&current, previous, text) {
+                // An array port may take an entire interface array with a
+                // modport specified on the connection (§25.3, §25.5).
+                if usage == PathUse::ArrayPort
+                    && index + 1 == parsed.segments.len()
+                    && parsed.links[index - 1] == Link::Member
+                    && previous.selects.is_empty()
+                    && matches!(current, Cursor::Instance(_) | Cursor::Interface { .. })
+                {
+                    match self.step_member(current, segment, file, text, false) {
+                        view @ Some(Cursor::Modport(..)) => {
+                            cursor = view;
+                            break;
+                        }
+                        None => return (None, last_instance),
+                        _ => {}
+                    }
+                }
                 self.error(file, range, problem);
                 return (None, last_instance);
             }
@@ -1869,7 +1914,7 @@ impl Builder {
                 last_instance = Some(id);
             }
             let link = parsed.links[index - 1];
-            let call = is_call && index == parsed.segments.len() - 1;
+            let call = usage == PathUse::Call && index == parsed.segments.len() - 1;
             cursor = match link {
                 Link::Scope => self.step_scope(current, segment, file, text),
                 Link::Member => self.step_member(current, segment, file, text, call),
@@ -1901,7 +1946,7 @@ impl Builder {
         parsed: &Path,
         file: FileId,
         text: &str,
-        is_call: bool,
+        usage: PathUse,
     ) -> Resolved {
         let total = found.len();
         let mut groups: Vec<(Option<Cursor>, Vec<usize>)> = Vec::new();
@@ -1923,7 +1968,7 @@ impl Builder {
                 continue;
             };
             let before = self.diagnostics.len();
-            let resolved = self.follow(cursor.clone(), parsed, file, text, is_call);
+            let resolved = self.follow(cursor.clone(), parsed, file, text, usage);
             let reported: Vec<super::Diagnostic> = self.diagnostics.drain(before..).collect();
             for &index in &indices {
                 read[index] = Some(resolved);
@@ -1944,7 +1989,7 @@ impl Builder {
             covered.sort_unstable();
             let instances: Vec<InstanceId> = covered.iter().map(|&index| found[index].0).collect();
             let named = format!("{text} {}", self.among(&instances));
-            self.follow(cursor, parsed, file, &named, is_call);
+            self.follow(cursor, parsed, file, &named, usage);
         }
         let (target, instance) = read.first().copied().flatten().unwrap_or((None, None));
         let sites = found
@@ -2049,6 +2094,7 @@ impl Builder {
                 ))
             }
             Cursor::Interface { port, .. } => ("interface port array", self.hierarchy_rank(*port)),
+            Cursor::Modport(..) => ("modport", 0),
             Cursor::Symbol(id) if matches!(self.symbols[*id].kind, SymbolKind::Instance { .. }) => {
                 ("instance array", self.hierarchy_rank(*id))
             }
@@ -2406,15 +2452,8 @@ impl Builder {
         file: FileId,
         expr: &ast::Expr,
     ) -> Connection {
-        let mut value = expr.clone();
-        while let ast::Expr::Node(ast::ExprKind::Paren(paren)) = &value {
-            let Some(inner) = paren.inner().and_then(ast::expr_of) else {
-                break;
-            };
-            value = inner;
-        }
-        if let ast::Expr::Node(ast::ExprKind::Path(path)) = value {
-            return self.actual(port, site, scope, file, path.syntax());
+        if let Some(path) = connection_path(expr) {
+            return self.actual(port, site, scope, file, &path);
         }
         let range = match expr {
             ast::Expr::Node(kind) => kind.syntax().text_range(),
@@ -2442,7 +2481,12 @@ impl Builder {
         // Its own reference reports any name-resolution diagnostics.
         let enclosing = self.instances[site].parent;
         let before = self.diagnostics.len();
-        let resolved = self.resolve_path(scope, file, expr, &parsed, false, enclosing);
+        let usage = if self.hierarchy_rank(port) > 0 {
+            PathUse::ArrayPort
+        } else {
+            PathUse::Value
+        };
+        let resolved = self.resolve_path(scope, file, expr, &parsed, usage, enclosing);
         self.diagnostics.truncate(before);
         let Some(last) = parsed.segments.last() else {
             return Connection::Unresolved;
@@ -2673,7 +2717,7 @@ impl Builder {
                 kind,
             })
         };
-        if self.hierarchy_rank(port) == 0 {
+        if self.hierarchy_rank(port) == 0 || matches!(denoted.cursor, Cursor::Modport(..)) {
             if let Some((at, message)) = self.indexed(&denoted.cursor, last, written) {
                 return wrong(at, ProblemKind::Unindexed(message));
             }
@@ -2731,7 +2775,17 @@ impl Builder {
         file: FileId,
         instance: &SyntaxNode,
         formal: SymbolId,
+        connection: &SyntaxNode,
     ) {
+        if self.hierarchy_rank(self.backing_port(formal)) > 0 {
+            if let Some(path) = ast::PortConnection::from_syntax(connection.clone())
+                .expr()
+                .as_ref()
+                .and_then(connection_path)
+            {
+                self.array_port_actuals.insert((file, path.text_range()));
+            }
+        }
         let sites = self.sites_of_instance(scope, instance);
         let total = sites.len();
         let mut failures: Vec<(Problem, Vec<InstanceId>)> = Vec::new();

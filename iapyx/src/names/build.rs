@@ -6,7 +6,7 @@
 //! scope per design element, subprogram, generate block and named block.
 //! The third resolves names; it is in `resolve`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iapyx_syntax::ast::{
     self, AstNode, ClassDecl, DataType, Description, GenerateBlock, GenerateCase, GenerateFor,
@@ -101,6 +101,9 @@ pub(crate) struct Builder {
     /// interface implicitly (§25.3.3). The instantiation reports them, so
     /// the walk does not read their name again.
     pub(super) implicit_ports: Vec<SyntaxNode>,
+    /// Path expressions wired to interface array ports, for the ordinary
+    /// reference walk that follows the instantiation's connection checks.
+    pub(super) array_port_actuals: HashSet<(FileId, TextRange)>,
 }
 
 /// The body name in an explicit header port of the form `.external(internal)`.
@@ -158,6 +161,7 @@ impl Builder {
             typed: Vec::new(),
             binding_ports: false,
             implicit_ports: Vec::new(),
+            array_port_actuals: HashSet::new(),
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();
