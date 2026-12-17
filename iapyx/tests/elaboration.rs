@@ -1588,6 +1588,38 @@ fn generated_instances_use_their_evaluated_parameters_and_parent_scope() {
     assert_eq!(paths, ["top.g[0]", "top.g[1]"]);
 }
 
+/// A generate block has no module definition, so a net, a variable or an
+/// event it declares is declared at once in the block: no port of a
+/// header that lists names collects it.
+#[test]
+fn a_generate_block_declares_its_nets_variables_and_events_at_once() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  if (1) begin : g\n",
+        "    wire w;\n",
+        "    reg r;\n",
+        "    event e;\n",
+        "    initial @(e) r = w;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let Some(Found::Scope(block)) = design.find("top.g") else {
+        panic!("no generate block: {}", found.render());
+    };
+    for (name, kind) in [
+        ("w", ObjKind::Net(NetType::Wire)),
+        ("r", ObjKind::Var),
+        ("e", ObjKind::Event),
+    ] {
+        let declared = design.object(object(&found, &format!("top.g.{name}")));
+        assert_eq!(declared.kind, kind, "{name}");
+        assert_eq!(declared.scope, block, "{name}");
+        assert!(design.find(&format!("top.{name}")).is_none(), "{name}");
+    }
+}
+
 /// A type parameter, an unpacked array parameter and a `string` parameter
 /// are read into the design: the type parameter names the type of the
 /// declarations that use it, the array holds its elements in order, and the
