@@ -157,6 +157,22 @@ enum PathUse {
     ArrayPort,
 }
 
+/// A missing index leaves a subarray. An excess index has no dimension to select.
+enum IndexProblem {
+    Missing(String),
+    Excess(super::TextRange, String),
+    Range(super::TextRange, String),
+}
+
+impl IndexProblem {
+    fn diagnostic(self, segment: &Segment) -> (super::TextRange, String) {
+        match self {
+            Self::Missing(message) => (segment.node.text_range(), message),
+            Self::Excess(at, message) | Self::Range(at, message) => (at, message),
+        }
+    }
+}
+
 /// Where the first name of a hierarchical name got to.
 #[derive(Clone, Debug)]
 enum Head {
@@ -1889,13 +1905,12 @@ impl Builder {
             };
             let segment = &parsed.segments[index];
             let previous = &parsed.segments[index - 1];
-            if let Some((range, problem)) = self.indexed(&current, previous, text) {
-                // An array port may take an entire interface array with a
-                // modport specified on the connection (§25.3, §25.5).
+            if let Some(problem) = self.indexed(&current, previous, text) {
+                // An array port may take a modport of the remaining subarray (§25.3, §25.5).
                 if usage == PathUse::ArrayPort
                     && index + 1 == parsed.segments.len()
                     && parsed.links[index - 1] == Link::Member
-                    && previous.selects.is_empty()
+                    && matches!(problem, IndexProblem::Missing(_))
                     && matches!(current, Cursor::Instance(_) | Cursor::Interface { .. })
                 {
                     match self.step_member(current, segment, file, text, false) {
@@ -1907,7 +1922,8 @@ impl Builder {
                         _ => {}
                     }
                 }
-                self.error(file, range, problem);
+                let (range, message) = problem.diagnostic(previous);
+                self.error(file, range, message);
                 return (None, last_instance);
             }
             if let Cursor::Instance(id) = current {
@@ -2069,12 +2085,7 @@ impl Builder {
     }
 
     /// The diagnostic for an invalid or missing index before descending.
-    fn indexed(
-        &self,
-        cursor: &Cursor,
-        previous: &Segment,
-        text: &str,
-    ) -> Option<(super::TextRange, String)> {
+    fn indexed(&self, cursor: &Cursor, previous: &Segment, text: &str) -> Option<IndexProblem> {
         let name = &previous.text;
         let selects = &previous.selects;
         let (kind, rank) = match cursor {
@@ -2088,7 +2099,7 @@ impl Builder {
                 ("loop generate block", 1)
             }
             Cursor::Scope(_, _) => {
-                return Some((
+                return Some(IndexProblem::Excess(
                     selects.first()?.text_range(),
                     format!("`{name}` is not a loop generate block and cannot be indexed ({text})"),
                 ))
@@ -2099,39 +2110,43 @@ impl Builder {
                 ("instance array", self.hierarchy_rank(*id))
             }
             Cursor::Package(_) => {
-                return Some((
+                return Some(IndexProblem::Excess(
                     selects.first()?.text_range(),
                     format!("a package cannot be indexed ({text})"),
                 ))
             }
             _ => return None,
         };
-        if selects.len() != rank {
-            let message = if rank == 0 {
-                format!("`{name}` is not an array and cannot be indexed ({text})")
-            } else if rank == 1 && selects.is_empty() {
-                format!("{kind} `{name}` requires an index ({text})")
-            } else {
-                let unit = if rank == 1 { "index" } else { "indices" };
-                format!(
-                    "{kind} `{name}` requires {rank} {unit}, found {} ({text})",
-                    selects.len()
-                )
-            };
-            return Some((
-                selects.get(rank).unwrap_or(&previous.node).text_range(),
-                message,
-            ));
+        if selects.len() <= rank {
+            if let Some(range) = selects.iter().find(|select| {
+                select
+                    .children_with_tokens()
+                    .any(|child| matches!(child.kind(), COLON | PLUS_COLON | DASH_COLON))
+            }) {
+                return Some(IndexProblem::Range(
+                    range.text_range(),
+                    format!("a range select cannot select one element of {kind} `{name}` ({text})"),
+                ));
+            }
+            if selects.len() == rank {
+                return None;
+            }
         }
-        let range = selects.iter().find(|select| {
-            select
-                .children_with_tokens()
-                .any(|child| matches!(child.kind(), COLON | PLUS_COLON | DASH_COLON))
-        })?;
-        Some((
-            range.text_range(),
-            format!("a range select cannot select one element of {kind} `{name}` ({text})"),
-        ))
+        let message = if rank == 0 {
+            format!("`{name}` is not an array and cannot be indexed ({text})")
+        } else if rank == 1 && selects.is_empty() {
+            format!("{kind} `{name}` requires an index ({text})")
+        } else {
+            let unit = if rank == 1 { "index" } else { "indices" };
+            format!(
+                "{kind} `{name}` requires {rank} {unit}, found {} ({text})",
+                selects.len()
+            )
+        };
+        Some(match selects.get(rank) {
+            Some(extra) => IndexProblem::Excess(extra.text_range(), message),
+            None => IndexProblem::Missing(message),
+        })
     }
 
     fn hierarchy_rank(&self, symbol: SymbolId) -> usize {
@@ -2717,8 +2732,11 @@ impl Builder {
                 kind,
             })
         };
-        if self.hierarchy_rank(port) == 0 || matches!(denoted.cursor, Cursor::Modport(..)) {
-            if let Some((at, message)) = self.indexed(&denoted.cursor, last, written) {
+        if let Some(problem) = self.indexed(&denoted.cursor, last, written) {
+            // An array actual may be a subarray or slice, but every supplied
+            // select still needs a dimension on the declaration.
+            if matches!(problem, IndexProblem::Excess(..)) || self.hierarchy_rank(port) == 0 {
+                let (at, message) = problem.diagnostic(last);
                 return wrong(at, ProblemKind::Unindexed(message));
             }
         }

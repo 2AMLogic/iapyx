@@ -2245,6 +2245,58 @@ fn an_interface_instance_array_is_connected_to_an_interface_port_by_its_index() 
 }
 
 #[test]
+fn an_array_port_reports_the_first_excess_index_on_an_interface_actual() {
+    for (instance, actual, error) in [
+        ("a()", "a[0]", "`a` is not an array and cannot be indexed"),
+        (
+            "a[2]()",
+            "a[1][0]",
+            "instance array `a` requires 1 index, found 2",
+        ),
+        (
+            "a[2]()",
+            "a[1][0].m",
+            "instance array `a` requires 1 index, found 2",
+        ),
+    ] {
+        for connection in [actual.to_owned(), format!(".p({actual})")] {
+            let line = format!("module top; bus {instance}; leaf u({connection}); endmodule");
+            let column = line.find("[0]").unwrap() + 1;
+            let design = resolve(&format!(
+                "interface bus; wire x; modport m(input x); endinterface\nmodule leaf(interface p[2]); wire w = p[0].x; endmodule\n{line}"
+            ));
+            one_error(&design, &[&format!("t.sv:3:{column}: error: {error}")]);
+            assert_eq!(reference(&design, "p[0].x").target, None);
+        }
+    }
+}
+
+#[test]
+fn an_array_port_can_select_the_modport_of_an_interface_array_row() {
+    let connect = |dimensions, actual, reads| {
+        resolve(&format!(
+            "interface bus; wire x, hidden; modport m(input x); endinterface\nmodule leaf(interface p[2]); {reads} endmodule\nmodule top; bus a{dimensions}(); leaf u({actual}); endmodule"
+        ))
+    };
+    for actual in ["a[0].m", ".p(a[0].m)"] {
+        let design = connect("[2][2]", actual, "wire w = p[0].x, z = p[1].hidden;");
+        one_error(&design, &["`hidden` is not declared in modport `m`"]);
+        assert_eq!(
+            target(&design, "p[0].x"),
+            interface_member(&design, "bus", "x")
+        );
+    }
+
+    // A range can be the array actual itself. Before a dot, each
+    // select in the instance path must be a single index.
+    clean(&connect("[2]", "a[0:1]", "wire w = p[0].x;"));
+    one_error(
+        &connect("[2][2]", "a[0:1].m", "wire w = p[0].x;"),
+        &["a range select cannot select one element"],
+    );
+}
+
+#[test]
 fn a_select_on_a_modport_is_reported_at_the_select() {
     for (formal, instance, actual) in [
         ("interface p", "a()", "a.m[0]"),

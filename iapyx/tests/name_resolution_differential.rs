@@ -632,6 +632,46 @@ fn interface_ports_agree_with_verilator() {
             ours: &[],
         },
         Port {
+            name: "row_modport_by_position",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(a[0].m); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "row_modport_by_name",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(.p(a[0].m)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "index_on_a_scalar_interface_at_an_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a(); leaf u(a[0]); endmodule\n",
+            ),
+            verilator: "Illegal bit or array select",
+            ours: &["`a` is not an array and cannot be indexed (a[0])"],
+        },
+        Port {
+            name: "excess_index_on_an_interface_array_at_an_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a[0][0])); endmodule\n",
+            ),
+            verilator: "Illegal bit or array select",
+            ours: &["instance array `a` requires 1 index, found 2 (a[0][0])"],
+        },
+        Port {
             name: "index_on_a_modport",
             program: concat!(
                 "interface bus; wire x; modport m(input x); endinterface\n",
