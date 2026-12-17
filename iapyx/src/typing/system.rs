@@ -10,10 +10,9 @@
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
-use iapyx_syntax::SyntaxKind;
-use iapyx_value::{Bit, Sign, Vec4};
+use iapyx_syntax::{Diagnostic, SyntaxKind};
+use iapyx_value::{Sign, Vec4};
 
-use crate::typing::constructs::flag;
 use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
@@ -131,6 +130,82 @@ pub(crate) fn clog2_of(bits: &Vec4) -> Option<i128> {
     Some(high_bit + i128::from(round_up))
 }
 
+/// Single-argument bit-vector queries (IEEE 1800-2017 §20.9).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BitQuery {
+    CountOnes,
+    OneHot,
+    OneHot0,
+    IsUnknown,
+}
+
+impl BitQuery {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "countones" => Some(Self::CountOnes),
+            "onehot" => Some(Self::OneHot),
+            "onehot0" => Some(Self::OneHot0),
+            "isunknown" => Some(Self::IsUnknown),
+            _ => None,
+        }
+    }
+
+    /// These system functions have a bare identifier and no `with` clause
+    /// (IEEE 1800-2017 syntax 20-9).
+    pub(crate) fn validate_call(
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
+        name: &str,
+    ) -> Result<(), Diagnostic> {
+        let node = callee.syntax();
+        if !node.language().is_systemverilog() {
+            return Err(Diagnostic::error(
+                node.text_range(),
+                format!("`{name}` requires SystemVerilog"),
+            ));
+        }
+        if node
+            .descendant_tokens()
+            .filter(|token| !token.is_trivia())
+            .nth(1)
+            .is_some()
+        {
+            return Err(Diagnostic::error(
+                node.text_range(),
+                format!("`{name}` requires a bare system function identifier"),
+            ));
+        }
+        if let Some(clause) =
+            call.and_then(|call| call.syntax().child_node(SyntaxKind::WITH_CLAUSE))
+        {
+            return Err(Diagnostic::error(
+                clause.text_range(),
+                format!("`{name}` does not accept a `with` clause"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn evaluate(self, bits: &Vec4) -> (Vec4, Sign) {
+        // A known one belongs to the one plane alone. Exclude X
+        // (both planes) and Z (neither plane) from the count.
+        let ones = || -> u32 {
+            bits.one_plane()
+                .iter()
+                .zip(bits.zero_plane())
+                .map(|(one, zero)| (one & !zero).count_ones())
+                .sum()
+        };
+        let flag = match self {
+            Self::CountOnes => return (Vec4::from_u64(32, u64::from(ones())), Sign::Signed),
+            Self::OneHot => ones() == 1,
+            Self::OneHot0 => ones() <= 1,
+            Self::IsUnknown => !bits.is_two_state(),
+        };
+        (Vec4::from_u64(1, u64::from(flag)), Sign::Unsigned)
+    }
+}
+
 /// A dimension of a type, for the array query functions.
 #[derive(Clone, Copy, Debug)]
 enum Dimension {
@@ -178,20 +253,32 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
 impl Evaluator<'_> {
     pub(crate) fn system_function(
         &mut self,
-        callee: &str,
-        args: &[ast::Arg],
-        range: TextRange,
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
         want: bool,
     ) -> Evaluated {
-        let name = callee.trim_start_matches('$').to_ascii_lowercase();
+        let written_name = callee.name().unwrap_or_default();
+        let name = written_name.trim_start_matches('$').to_ascii_lowercase();
+        let range = call.map_or_else(
+            || callee.syntax().text_range(),
+            |call| call.syntax().text_range(),
+        );
         if name == "countbits" {
             // A constant function (IEEE 1800-2017 §20.9), not read yet.
             return self.unsupported(range, "`$countbits`");
         }
+        let args = call.map_or_else(Vec::new, Self::arguments);
         if !FUNCTIONS.contains(&name.as_str()) {
-            return self.non_constant_function(&name, args, range, want);
+            return self.non_constant_function(&name, &args, range, want);
         }
-        let result = self.dispatch(&name, args, range, want);
+        let result = if let Some(query) = BitQuery::from_name(&name) {
+            if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
+                return self.error(diagnostic.range, diagnostic.message);
+            }
+            self.bit_query(query, &name, &args, range, want)
+        } else {
+            self.dispatch(&name, &args, range, want)
+        };
         if want {
             result
         } else {
@@ -258,9 +345,6 @@ impl Evaluator<'_> {
             name if is_array_query(name) => self.array_query(name, args, range),
             "itor" | "rtoi" | "bitstoreal" | "realtobits" | "shortrealtobits"
             | "bitstoshortreal" => self.conversion_function(name, args, range, want),
-            "countones" | "onehot" | "onehot0" | "isunknown" => {
-                self.bit_query(name, args, range, want)
-            }
             mathematical => self.math_function(mathematical, args, range, want),
         }
     }
@@ -658,11 +742,10 @@ impl Evaluator<'_> {
         }
     }
 
-    /// `$countones`, `$onehot`, `$onehot0` and `$isunknown` over the bits of
-    /// an integral argument (IEEE 1800-2017 clause 20): a bit that an
-    /// unknown bit leaves undecided is `x`.
+    /// A bit-vector query takes a self-determined integral argument.
     fn bit_query(
         &mut self,
+        query: BitQuery,
         name: &str,
         args: &[ast::Arg],
         range: TextRange,
@@ -674,29 +757,17 @@ impl Evaluator<'_> {
         let Some(bits) = self.integral_argument(name, &evaluated, range) else {
             return Evaluated::error();
         };
-        let result_type = if name == "countones" {
+        let result_type = if query == BitQuery::CountOnes {
             DataType::int()
         } else {
             DataType::logic()
         };
-        let Some(bits) = bits else {
-            return Evaluated::new(result_type, None);
-        };
-        // These count the bits that are one; an `x` or a `z` bit is not one
-        // (IEEE 1800-2017 §20.9). Only `$isunknown` looks at the unknown bits.
-        let (mut ones, mut unknowns) = (0u32, 0u32);
-        for i in 0..bits.width() {
-            match bits.bit(i) {
-                Bit::One => ones += 1,
-                Bit::Zero => {}
-                _ => unknowns += 1,
-            }
-        }
-        match name {
-            "countones" => int(ones as i128),
-            "onehot" => flag(Some(Bit::from_bool(ones == 1))),
-            "onehot0" => flag(Some(Bit::from_bool(ones <= 1))),
-            _ => flag(Some(Bit::from_bool(unknowns > 0))),
-        }
+        Evaluated::new(
+            result_type,
+            bits.map(|bits| {
+                let (bits, sign) = query.evaluate(&bits);
+                Value::Int(bits, sign)
+            }),
+        )
     }
 }
