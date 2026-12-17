@@ -10,8 +10,18 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-17
+
+- **PR #240**: fix(typing): reject a declared packed range wider than a value
+- **Issue #236** (closed): A declared packed range over MAX_WIDTH is not checked, allocating a u32::MAX-bit value
+
 ### 2026-12-16
 
+- **PR #238**: test: drop the unused scope argument of the typing test helpers
+- **PR #234**: refactor: move the expression-node predicate into the syntax crate
+- **PR #215**: feat(typing): read assignment patterns of array and struct constants
+- **Issue #235** (closed): Simplify: typing test helpers expr and expr_sv take an unused scope argument
+- **Issue #233** (closed): Reuse the syntax expression-node filter in elaboration
 - **PR #218**: feat: elaborate type, unpacked array and string parameters
 - **PR #230**: feat: resolve a generic interface port through its connection
 - **PR #231**: test: share simulator discovery between two differential suites
