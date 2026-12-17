@@ -5,7 +5,7 @@ import os
 import sys
 import unittest
 
-from support import REPO, CorpusCase, design, manifest
+from support import REPO, TINY, CorpusCase, design, manifest, recorded
 
 
 class Run(CorpusCase):
@@ -21,6 +21,56 @@ class Run(CorpusCase):
             self.assertEqual(report["tiny"][sim]["status"], "completes")
             self.assertEqual(sorted(report["tiny"][sim]["run"]), ["max", "median", "min"])
         self.assertIn("hello from the testbench", (self.home / "build" / "tiny" / "icarus.log").read_text())
+
+    def test_the_verilog_commands_carry_every_manifest_option_in_order(self):
+        entry = design(
+            paths=["rtl/tiny.v", "tb/tb.v", "inc/defs.vh"],
+            defines=["FEATURE"],
+            includes=["inc"],
+            build_args={"icarus": ["-gno-icarus-misc"], "verilator": ["-Wno-lint"]},
+            plusargs=["+seed=7"],
+        )
+        path = self.fetched(entry, files={**TINY, "inc/defs.vh": "`define FEATURE 1\n"})
+        calls = self.recording()
+        result = self.run_fake(path, "--json", env={"FAKE_SIM_ARGS": str(calls), "IAPYX_CORPUS_JOBS": "3"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)["tiny"]
+        self.assertEqual([report[sim]["status"] for sim in ("icarus", "verilator")], ["completes"] * 2)
+        source, build = self.design_home(), self.home / "build" / "tiny"
+        files = [str(source / "rtl/tiny.v"), str(source / "tb/tb.v")]
+        options = ["-DFEATURE", f"-I{source / 'inc'}"]
+        self.assertEqual(
+            recorded(calls),
+            [
+                [
+                    str(self.sims / "iverilog"),
+                    "-g2012",
+                    "-o",
+                    str(build / "icarus" / "tb.vvp"),
+                    "-s",
+                    "tb",
+                    *options,
+                    "-gno-icarus-misc",
+                    *files,
+                ],
+                [str(self.sims / "vvp"), str(build / "icarus" / "tb.vvp"), "+seed=7"],
+                [
+                    str(self.sims / "verilator"),
+                    "--binary",
+                    "--timing",
+                    "-j",
+                    "3",
+                    "--Mdir",
+                    str(build / "verilator"),
+                    "--top-module",
+                    "tb",
+                    *options,
+                    "-Wno-lint",
+                    *files,
+                ],
+                [str(build / "verilator" / "Vtb")],
+            ],
+        )
 
     def test_only_one_reference_runs_when_asked(self):
         path = self.fetched()
