@@ -4335,6 +4335,34 @@ fn array_type_keys_match_aggregate_elements_as_a_whole() {
     }
 }
 
+/// A default of exactly the type of an unnamed slot initializes the whole
+/// slot, even when a type key matches inside it (IEEE 1800-2017 §10.9.2).
+/// Slang 12.2.0 and Verilator 5.054 read the same values.
+#[test]
+fn an_exactly_typed_default_takes_a_whole_slot_that_a_type_key_reaches_into() {
+    let scope = scope_of_sv(
+        "typedef struct packed { byte h, l; } word_t; localparam word_t W = 16'hbeef; \
+         typedef struct { word_t w; } only_t; \
+         typedef struct { byte tag; word_t w; } both_t; \
+         localparam only_t A = '{byte: 1, default: W}; \
+         localparam both_t B = '{byte: 1, default: W}; \
+         localparam word_t C[2] = '{byte: 1, default: W}; \
+         typedef int row_t[2]; localparam row_t R = '{10, 20}; \
+         localparam row_t D[2] = '{int: 7, default: R};",
+    );
+    for (expr, expected) in [
+        ("A.w", 0xbeef),
+        ("B.tag", 1),
+        ("B.w", 0xbeef),
+        ("C[0]", 0xbeef),
+        ("C[1]", 0xbeef),
+        ("D[0][1]", 20),
+        ("D[1][0]", 10),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+}
+
 #[test]
 fn array_pattern_defaults_cannot_hide_recursive_type_keys() {
     for (declarations, construct) in [
@@ -4344,14 +4372,6 @@ fn array_pattern_defaults_cannot_hide_recursive_type_keys() {
         ),
         (
             "typedef int word_t[1:0]; localparam int R[4:5] = '{10, 20};",
-            "'{int: 7, default: R}",
-        ),
-        (
-            "typedef struct packed { byte h, l; } word_t; localparam word_t W = 16'hbeef;",
-            "'{byte: 1, default: W}",
-        ),
-        (
-            "typedef int word_t[2]; localparam word_t R = '{10, 20};",
             "'{int: 7, default: R}",
         ),
         (
@@ -4832,12 +4852,6 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
         (
             "typedef struct { int x; } A; typedef struct { A a; } B; localparam B S = '{int: 7};",
             "'{int: 7}",
-            "recursive type and default matching",
-        ),
-        (
-            "typedef struct packed { byte h, l; } word_t; localparam word_t W = 16'hbeef; \
-             typedef struct { word_t w; } outer_t; localparam outer_t S = '{byte: 1, default: W};",
-            "'{byte: 1, default: W}",
             "recursive type and default matching",
         ),
         (

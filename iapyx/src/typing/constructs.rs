@@ -530,8 +530,13 @@ impl Evaluator<'_> {
         };
         // Every missing array element has the same type.
         let missing_type = (!missing.is_empty()).then_some(element);
-        if let Err(reported) = self.recursive_matching(node, &keyed, missing_type, accepts_default)
-        {
+        if let Err(reported) = self.recursive_matching(
+            node,
+            &keyed,
+            missing_type,
+            accepts_default,
+            DataType::matches_type,
+        ) {
             return reported;
         }
         let mut values = keyed.values;
@@ -607,9 +612,13 @@ impl Evaluator<'_> {
         }
         let missing = keyed.missing();
         let missing_types = missing.iter().map(|&index| member_type(index));
-        if let Err(reported) =
-            self.recursive_matching(node, &keyed, missing_types, DataType::matches_type)
-        {
+        if let Err(reported) = self.recursive_matching(
+            node,
+            &keyed,
+            missing_types,
+            DataType::matches_type,
+            DataType::matches_type,
+        ) {
             return reported;
         }
         let mut members = keyed.values;
@@ -785,15 +794,17 @@ impl Evaluator<'_> {
 
     /// Reports the pattern when its type keys or its `default` would have
     /// to reach into a slot of one of the missing types (IEEE 1800-2017
-    /// §10.9.2). A default accepted by `accepts_default` initializes the
-    /// whole slot only if no type key matches a subpart of it. `Err` is
-    /// what was reported.
+    /// §10.9.2). A default of exactly the slot's type (`exact`) initializes
+    /// the whole slot even when a type key matches a subpart of it. A default
+    /// that `accepts_default` only by assignment conversion does so only if
+    /// no type key matches a subpart. `Err` is what was reported.
     fn recursive_matching<'t>(
         &mut self,
         node: &SyntaxNode,
         keyed: &Keyed<'_>,
         missing_types: impl IntoIterator<Item = &'t DataType>,
         accepts_default: impl Fn(&DataType, &DataType) -> bool,
+        exact: impl Fn(&DataType, &DataType) -> bool,
     ) -> Result<(), Evaluated> {
         let mut aggregates = missing_types
             .into_iter()
@@ -813,10 +824,11 @@ impl Evaluator<'_> {
             !default_type
                 .as_ref()
                 .is_some_and(|dt| accepts_default(ty, dt))
-                || keyed
-                    .typed
-                    .iter()
-                    .any(|(key, _)| ty.pattern_subpart_matches(key))
+                || (!default_type.as_ref().is_some_and(|dt| exact(ty, dt))
+                    && keyed
+                        .typed
+                        .iter()
+                        .any(|(key, _)| ty.pattern_subpart_matches(key)))
         }) {
             return Err(self.unsupported(
                 node.text_range(),
