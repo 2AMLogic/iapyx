@@ -843,6 +843,7 @@ impl Builder {
             self.unit,
             false,
         ));
+        self.resolve_out_of_block();
         // Finish each package before its consumers. An actual use in its
         // body can make a wildcard candidate eligible for re-export (§26.6).
         let mut package_scopes = vec![Vec::new(); self.elements.len()];
@@ -923,6 +924,187 @@ impl Builder {
                     );
                 }
             }
+        }
+    }
+
+    /// The declarations of methods outside their class, `function C::m` (IEEE
+    /// 1800 §8.24): the class declares the prototype, `extern function int
+    /// m(...)`, and the declaration outside gives the method its body, whose
+    /// names are read in the class, then in the scopes that enclose it. The
+    /// declaration shall follow the class and be in the scope of the class,
+    /// shall match the prototype, and shall be the only one for the method.
+    /// Each it is not is reported at the declaration.
+    fn resolve_out_of_block(&mut self) {
+        for (scope, file, node, kind) in std::mem::take(&mut self.out_of_block) {
+            let Some(name) = node.child_node(NAME) else {
+                continue;
+            };
+            let Some(path) = name.child_node(PATH_EXPR) else {
+                continue;
+            };
+            let parsed = path::parse(&path);
+            if parsed.segments.len() != 2 || parsed.links.first() != Some(&path::Link::Scope) {
+                continue;
+            }
+            let written = parsed.text();
+            let at = path.text_range();
+            let class = &parsed.segments[0].text;
+            let method = &parsed.segments[1].text;
+            let declared = self.scopes[scope].symbols.get(class).copied();
+            let class_element = declared.and_then(|symbol| match self.symbols[symbol].kind {
+                SymbolKind::Element(element) => Some(element),
+                _ => None,
+            });
+            let Some(element) =
+                class_element.filter(|&element| self.elements[element].kind == ElementKind::Class)
+            else {
+                let elsewhere = self
+                    .elements
+                    .iter()
+                    .any(|element| element.kind == ElementKind::Class && &element.name == class);
+                let rule = if elsewhere {
+                    "a declaration outside the class shall be in the scope of the class"
+                } else {
+                    "a declaration outside the class names the class that declares the method"
+                };
+                let what = if elsewhere {
+                    format!("is declared in another scope than the class `{class}`")
+                } else {
+                    format!("names `{class}`, which the scope does not declare as a class")
+                };
+                self.error(file, at, format!("`{written}` {what}: {rule} ({written})"));
+                continue;
+            };
+            let class_file = self.elements[element].file;
+            let class_end = self.elements[element].node.text_range().end;
+            if (class_file, class_end) > (file, node.text_range().start) {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` is declared before the class `{class}`: a declaration outside the class shall follow the class declaration ({written})"
+                    ),
+                );
+                continue;
+            }
+            let class_scope = self.elements[element].scope;
+            let prototype = self.scopes[class_scope].symbols.get(method).copied();
+            let (symbol, prototype_kind) = match prototype
+                .map(|symbol| (symbol, &self.symbols[symbol].kind))
+            {
+                Some((symbol, SymbolKind::Function)) => (symbol, ScopeKind::Function),
+                Some((symbol, SymbolKind::Task)) => (symbol, ScopeKind::Task),
+                _ => {
+                    self.error(
+                        file,
+                        at,
+                        format!(
+                            "`{class}` declares no method `{method}` for the declaration outside the class to give a body ({written})"
+                        ),
+                    );
+                    continue;
+                }
+            };
+            let in_class = self.symbols[symbol].node.clone();
+            if !self.extern_methods.contains(&symbol) {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "the method `{method}` of `{class}` has its body in the class, and `{written}` declares it again ({written})"
+                    ),
+                );
+                continue;
+            }
+            if kind != prototype_kind {
+                let (prototype, written_as) = match kind {
+                    ScopeKind::Task => ("function", "a task"),
+                    _ => ("task", "a function"),
+                };
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "the prototype of `{method}` in `{class}` is a {prototype} and `{written}` {written_as}; the declaration outside the class shall match the prototype ({written})"
+                    ),
+                );
+                continue;
+            }
+            let Some(inner) = self.symbols[symbol].members else {
+                continue;
+            };
+            if let Some((first, first_file)) = self.out_of_block_bodies.get(&inner) {
+                let mut where_ = self.position(*first_file, first.text_range());
+                if *first_file != file {
+                    where_ = format!("{}:{where_}", self.files[*first_file].name);
+                }
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` is declared outside the class again: the first declaration is at {where_} ({written})"
+                    ),
+                );
+                continue;
+            }
+            // "The out-of-block method declaration shall match the prototype
+            // declaration exactly" (§8.24): the arguments, by name and in
+            // number.
+            let arguments = |node: &SyntaxNode| -> Vec<String> {
+                node.child_node(ARG_LIST)
+                    .map(|list| {
+                        list.child_nodes(TF_PORT)
+                            .filter_map(|port| {
+                                ast::TfPort::from_syntax(port).name().map(str::to_owned)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let prototype_arguments = arguments(&in_class);
+            let arguments = arguments(&node);
+            if prototype_arguments.len() != arguments.len() {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` declares {} arguments where the prototype of `{method}` declares {}; the declaration outside the class shall match the prototype ({written})",
+                        arguments.len(),
+                        prototype_arguments.len()
+                    ),
+                );
+                continue;
+            }
+            let other = arguments
+                .iter()
+                .zip(&prototype_arguments)
+                .find(|(given, declared)| given != declared);
+            if let Some((given, declared)) = other {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` declares the argument `{given}` where the prototype of `{method}` declares `{declared}`; the declaration outside the class shall match the prototype ({written})"
+                    ),
+                );
+                continue;
+            }
+            // The body is the body of the prototype: its locals belong to
+            // the scope of the method, whose parent is the class.
+            self.out_of_block_bodies.insert(inner, (node.clone(), file));
+            for item in node.child_nodes(BLOCK_ITEM) {
+                self.declare_item(inner, file, ast::Item::from_node(item));
+            }
+            self.walk_statements(inner, file, &node);
+            // The name of the class is a reference to the class.
+            self.references.push(Reference {
+                node: path.clone(),
+                scope,
+                file,
+                target: declared.map(Target::Symbol),
+                instance: None,
+                sites: Vec::new(),
+            });
         }
     }
 
@@ -1713,6 +1895,10 @@ impl Builder {
             return;
         };
         self.walk(scope, file, &node);
+        // The body of a method written outside its class (§8.24).
+        if let Some((body, _)) = self.out_of_block_bodies.get(&scope).cloned() {
+            self.walk(scope, file, &body);
+        }
     }
 
     /// Resolves every name under `node` as written in `scope`, and does not

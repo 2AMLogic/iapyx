@@ -5339,6 +5339,127 @@ fn a_class_method_is_found_before_its_declaration_in_the_class_body() {
     }
 }
 
+// "An out-of-block method declaration shall be able to access all
+// declarations of the class in which the corresponding prototype is
+// declared"; it "shall be declared in the same scope as the class
+// declaration and shall follow the class declaration", shall match the
+// prototype, and "It shall be an error if more than one out-of-block
+// declaration is provided for a particular extern method" (IEEE 1800
+// §8.24).
+
+#[test]
+fn a_method_declared_outside_its_class_is_read_in_the_class() {
+    let design = resolve(concat!(
+        "parameter W = 4;\n",
+        "class C;\n",
+        "  local int q = W;\n",
+        "  extern function int m(int i, int j = 2);\n",
+        "  int later;\n",
+        "endclass\n",
+        "function int C::m(int i, int j = 2);\n",
+        "  int k = 1;\n",
+        "  return i + j + k + q + later + W;\n",
+        "endfunction\n",
+        "module top; C c; int z = c.m(1); endmodule",
+    ));
+    clean(&design);
+    let class = design.symbols_of(body(&design, "C"));
+    let scope = design.symbol(class["m"]).members.unwrap();
+    let body = design.symbols_of(scope);
+    for (name, declared) in [
+        ("q", class["q"]),
+        ("later", class["later"]),
+        ("i", body["i"]),
+        ("j", body["j"]),
+        ("k", body["k"]),
+    ] {
+        assert_eq!(target(&design, name), Target::Symbol(declared), "{name}");
+    }
+    assert_eq!(
+        nth_reference(&design, "W", 1),
+        Some(Target::Symbol(design.symbols_of(design.unit())["W"]))
+    );
+    // The name of the class is a reference to the class.
+    assert_eq!(
+        reference(&design, "C::m").target,
+        Some(Target::Symbol(design.lookup(design.unit(), "C").unwrap()))
+    );
+    // A task, a method of a nested scope of the body, and a static method
+    // called through its class.
+    let design = resolve(concat!(
+        "class C; extern task t(int i); extern static function int f(int p); endclass\n",
+        "task C::t(int i); begin : b int q = i; end endtask\n",
+        "function int C::f(int p); return p * 2; endfunction\n",
+        "module top; initial begin C c = new; c.t(1); $display(C::f(3)); end endmodule",
+    ));
+    clean(&design);
+    assert!(matches!(target(&design, "c.t"), Target::Member(_)));
+}
+
+#[test]
+fn a_method_declared_outside_its_class_is_checked_against_its_prototype() {
+    for (prototype, outside, message) in [
+        (
+            "extern function int m();",
+            "function int C::none(); return 1; endfunction",
+            "`C` declares no method `none` for the declaration outside the class to give a body (C::none)",
+        ),
+        (
+            "function int m(); return 1; endfunction",
+            "function int C::m(); return 2; endfunction",
+            "the method `m` of `C` has its body in the class, and `C::m` declares it again (C::m)",
+        ),
+        (
+            "extern function int m();",
+            "task C::m(); endtask",
+            "the prototype of `m` in `C` is a function and `C::m` a task; the declaration outside the class shall match the prototype (C::m)",
+        ),
+        (
+            "extern function int m(int i, int j);",
+            "function int C::m(int i, int n); return n; endfunction",
+            "`C::m` declares the argument `n` where the prototype of `m` declares `j`; the declaration outside the class shall match the prototype (C::m)",
+        ),
+        (
+            "extern function int m(int i);",
+            "function int C::m(int i, int j); return j; endfunction",
+            "`C::m` declares 2 arguments where the prototype of `m` declares 1; the declaration outside the class shall match the prototype (C::m)",
+        ),
+        (
+            "extern function int m();",
+            "function int C::m(); return 1; endfunction function int C::m(); return 2; endfunction",
+            "`C::m` is declared outside the class again: the first declaration is at 2:1 (C::m)",
+        ),
+    ] {
+        one_error(
+            &resolve(&format!("class C; {prototype} endclass\n{outside}")),
+            &[&format!("t.sv:2:{}: error: {message}", outside.rfind("C::").unwrap() + 1)],
+        );
+    }
+    // The declaration follows the class, in the scope of the class.
+    one_error(
+        &resolve(concat!(
+            "function int C::m(); return 1; endfunction\n",
+            "class C; extern function int m(); endclass\n",
+        )),
+        &["t.sv:1:14: error: `C::m` is declared before the class `C`: a declaration outside the class shall follow the class declaration (C::m)"],
+    );
+    one_error(
+        &resolve(concat!(
+            "module mod; class C; extern function int m(); endclass endmodule\n",
+            "function int C::m(); return 1; endfunction\n",
+        )),
+        &["t.sv:2:14: error: `C::m` is declared in another scope than the class `C`: a declaration outside the class shall be in the scope of the class (C::m)"],
+    );
+    // The same compilation unit in two files: the body may follow the class
+    // in a later file, and a second one names the file of the first.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog("a.sv", "class C; extern function int m(); endclass\n"),
+        SourceFile::systemverilog("b.sv", "function int C::m(); return 1; endfunction\n"),
+        SourceFile::systemverilog("c.sv", "function int C::m(); return 2; endfunction\n"),
+    ]);
+    one_error(&design, &["c.sv:1:14: error: `C::m` is declared outside the class again: the first declaration is at b.sv:1:1 (C::m)"]);
+}
+
 #[test]
 fn hierarchical_descent_requires_one_single_index_per_dimension() {
     let design = resolve(concat!(

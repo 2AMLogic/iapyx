@@ -2159,6 +2159,79 @@ fn interface_ports_agree_with_verilator() {
     ]);
 }
 
+/// A method declared outside its class (IEEE 1800 §8.24) has no Icarus
+/// Verilog oracle: 13.0 reports `sorry: External methods are not yet
+/// supported` for each form. Verilator 5.050 elaborates the out-of-block
+/// declaration of an extern prototype and refuses a declaration with no
+/// prototype and a second body for a method that has one in the class, as
+/// the resolver does. Only the verdicts are held: each program is the one
+/// the rule test uses.
+#[test]
+fn out_of_block_methods_agree_with_verilator() {
+    let references: Vec<_> = references()
+        .into_iter()
+        .filter(|&(name, _, _)| name != "iverilog")
+        .collect();
+    if references.is_empty() {
+        return;
+    }
+    let programs = [
+        (
+            "extern_prototype_with_its_body_outside_the_class",
+            concat!(
+                "class C; extern function int m(int i); endclass\n",
+                "function int C::m(int i); return i * 2; endfunction\n",
+                "module top; initial begin C c = new; $display(c.m(3)); end endmodule\n",
+            ),
+            true,
+        ),
+        (
+            "body_outside_the_class_with_no_prototype",
+            concat!(
+                "class C; extern function int m(); endclass\n",
+                "function int C::none(); return 1; endfunction\n",
+                "module top; initial begin C c = new; end endmodule\n",
+            ),
+            false,
+        ),
+        (
+            "second_body_outside_the_class",
+            concat!(
+                "class C; function int m(); return 1; endfunction endclass\n",
+                "function int C::m(); return 2; endfunction\n",
+                "module top; initial begin C c = new; end endmodule\n",
+            ),
+            false,
+        ),
+    ];
+    let work = scratch_directory("out-of-block");
+    let mut failures = Vec::new();
+    for (index, (name, program, accepted)) in programs.iter().enumerate() {
+        let source = work.join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        let as_expected = match (&ours, accepted) {
+            (Ok(diagnostics), true) => diagnostics.is_empty(),
+            (Ok(diagnostics), false) => diagnostics.len() == 1 && diagnostics[0].contains("C::"),
+            (Err(_), _) => false,
+        };
+        if !as_expected {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        for (simulator, _, version) in &references {
+            let verdict = verilator(&source);
+            if verdict.is_ok() != *accepted {
+                failures.push(format!(
+                    "case {index} ({name}): {simulator} {version} {verdict:?}"
+                ));
+            }
+        }
+    }
+    fs::remove_dir_all(&work).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Where Verilator 5.054 differs from IEEE 1800-2017 on a generic interface
 /// port, the resolver follows the standard. §25.3.3: "An implicit port
 /// cannot be used to reference a generic interface. A named port shall be
