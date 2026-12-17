@@ -26,6 +26,12 @@
 //! `interface_port_disagreements_with_verilator_follow_the_standard`, the
 //! resolver follows the standard.
 //!
+//! The programs about an ordered connection past the last port of the
+//! header (IEEE 1800 §23.3.2.1) have no interface port, so both references
+//! read them: each refuses every connection past the ports, a blank one
+//! included, and each accepts a connection at an empty slot of a non-ANSI
+//! header, which holds its position.
+//!
 //! The programs are about upward name referencing from an element that is
 //! instantiated more than once (IEEE 1800 §23.8): each instance of `child`
 //! resolves `l.q` through the instances that enclose it, so one name may
@@ -180,6 +186,30 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module top; initial $display(x); int x = 2; endmodule\n",
         ),
     ),
+    // An empty slot of a non-ANSI header holds its position (§23.2.2.1), so
+    // a connection there is not past the ports (§23.3.2.1), and fewer
+    // connections than ports leave the rest unconnected.
+    (
+        "empty_header_slot_keeps_its_position",
+        concat!(
+            "module leaf(, p); input p; endmodule\n",
+            "module top; logic x, y; leaf u(x, y); endmodule\n",
+        ),
+    ),
+    (
+        "fewer_ordered_connections_than_ports",
+        concat!(
+            "module leaf(input logic a, input logic b); endmodule\n",
+            "module top; logic x; leaf u(x); endmodule\n",
+        ),
+    ),
+    (
+        "no_connection_to_an_element_without_ports",
+        concat!(
+            "module leaf; endmodule\n",
+            "module top; leaf u(); leaf v( ); endmodule\n",
+        ),
+    ),
 ];
 
 /// Programs both references refuse, and what name resolution says of each.
@@ -243,6 +273,42 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "`l` is a net and has no member `q` (l.q in the instance `top.b.c`)",
             "`l` is not declared in the instance `top.d.c`: ",
         ],
+    ),
+    // "The port expressions listed for the module instance shall be in the
+    // same order as the ports listed in the module declaration" (§23.3.2.1):
+    // an ordered connection past the last position of the header, an
+    // expression or a blank, has no port to connect to.
+    (
+        "ordered_connection_past_the_ports",
+        concat!(
+            "module leaf(input logic a, input logic b); endmodule\n",
+            "module top; logic x, y; leaf u(x, y, x); endmodule\n",
+        ),
+        &["`leaf` declares 2 ports; ordered connection 3 (`x`) has no port"],
+    ),
+    (
+        "blank_ordered_connection_past_the_ports",
+        concat!(
+            "module leaf(input logic a, input logic b); endmodule\n",
+            "module top; logic x, y; leaf u(x, y, ); endmodule\n",
+        ),
+        &["`leaf` declares 2 ports; ordered connection 3 (blank) has no port"],
+    ),
+    (
+        "ordered_connection_to_an_element_without_ports",
+        concat!(
+            "module leaf; endmodule\n",
+            "module top; logic x; leaf u(x); endmodule\n",
+        ),
+        &["`leaf` declares no ports; ordered connection 1 (`x`) has no port"],
+    ),
+    (
+        "ordered_connection_past_an_empty_header_slot",
+        concat!(
+            "module leaf(, p); input p; endmodule\n",
+            "module top; logic x, y, z; leaf u(x, y, z); endmodule\n",
+        ),
+        &["`leaf` declares 2 ports; ordered connection 3 (`z`) has no port"],
     ),
 ];
 
@@ -543,9 +609,10 @@ fn check_ports(scratch: &str, programs: &[Port<'_>]) {
 /// its connection in each instance of the element that declares it (IEEE
 /// 1800 §25.3.3), as the resolver does, by name as by position (§23.3.2.1).
 /// It also refuses a hierarchical reference that resolves through an
-/// arrayed instance or a generate block, as §25.3 requires. These are the
-/// programs it elaborates and the resolver reports nothing about, and the
-/// programs both refuse.
+/// arrayed instance or a generate block, as §25.3 requires, and an ordered
+/// connection past the last port of the header, which has no port to
+/// connect to (§23.3.2.1). These are the programs it elaborates and the
+/// resolver reports nothing about, and the programs both refuse.
 #[test]
 fn interface_ports_agree_with_verilator() {
     check_ports(
@@ -1218,6 +1285,20 @@ fn interface_ports_agree_with_verilator() {
             ),
             verilator: "Mixing positional and .*/named instantiation connection",
             ours: &["positional and named port connections shall not be mixed in one instantiation of `leaf`"],
+        },
+        // "The port expressions listed for the module instance shall be in
+        // the same order as the ports listed in the module declaration"
+        // (§23.3.2.1): past the last port of the header, a connection has
+        // no port to connect to.
+        Port {
+            name: "ordered_connection_past_the_ports",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib, input logic c); assign ib.x = c; endmodule\n",
+                "module top; logic c; bus_a a(); leaf u(a, c, c); endmodule\n",
+            ),
+            verilator: "Pin not found",
+            ours: &["`leaf` declares 2 ports; ordered connection 3 (`c`) has no port"],
         },
     ]);
 }

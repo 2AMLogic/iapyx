@@ -1385,9 +1385,9 @@ impl Builder {
     /// connections are not mixed in one instantiation, `.*` binds each port
     /// the instantiation does not name to the same name in the instantiating
     /// scope, and an ordered connection reaches the port at its position in
-    /// the header (§23.3.2.1). What is connected to an interface port is
-    /// checked, by name and by position; the compatibility of the other
-    /// ports is not.
+    /// the header (§23.3.2.1), while one past the last position is an
+    /// error. What is connected to an interface port is checked, by name
+    /// and by position; the compatibility of the other ports is not.
     fn check_connections(&mut self, scope: ScopeId, file: FileId, inst: &SyntaxNode) {
         let Some(type_node) = inst.child_node(PATH_EXPR) else {
             return;
@@ -1471,8 +1471,12 @@ impl Builder {
                 if !is_named {
                     // The port an ordered connection reaches is the one at
                     // its position in the header (§23.3.2.1).
-                    let port = self.elements[element]
-                        .port_order
+                    let order = &self.elements[element].port_order;
+                    if position >= order.len() {
+                        self.no_port(file, connection, &type_name, position, order.len());
+                        continue;
+                    }
+                    let port = order
                         .get(position)
                         .copied()
                         .flatten()
@@ -1574,6 +1578,39 @@ impl Builder {
                 }
             }
         }
+    }
+
+    /// An ordered connection past the last position of the header of
+    /// `type_name`: the port expressions listed for an instance are in the
+    /// order of the ports of the declaration (IEEE 1800 §23.3.2.1), so it
+    /// has no port to connect to. Reported at its expression, or at the
+    /// connection when it is blank.
+    fn no_port(
+        &mut self,
+        file: FileId,
+        connection: &SyntaxNode,
+        type_name: &str,
+        position: usize,
+        ports: usize,
+    ) {
+        let port = ast::PortConnection::from_syntax(connection.clone());
+        let (written, at) = match port.expr() {
+            Some(expr) => (format!("`{}`", expr.text()), expr.text_range()),
+            None => ("blank".to_owned(), connection.text_range()),
+        };
+        let declared = match ports {
+            0 => "no ports".to_owned(),
+            1 => "one port".to_owned(),
+            _ => format!("{ports} ports"),
+        };
+        self.error(
+            file,
+            at,
+            format!(
+                "`{type_name}` declares {declared}; ordered connection {} ({written}) has no port",
+                position + 1
+            ),
+        );
     }
 
     /// A named argument `.a(x)` of a call binds `a` to the formal of the
@@ -2632,13 +2669,9 @@ impl Builder {
         if let Some(path) = connection_path(expr) {
             return self.actual(port, site, scope, file, &path);
         }
-        let range = match expr {
-            ast::Expr::Node(kind) => kind.syntax().text_range(),
-            ast::Expr::Str(token) | ast::Expr::Token(token) => token.text_range(),
-        };
         self.other(
             expr.text(),
-            range,
+            expr.text_range(),
             "not an interface instance, a modport or an interface port".to_owned(),
         )
     }
