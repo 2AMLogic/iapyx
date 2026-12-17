@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 
 from support import PROFILE, ROOT_MANIFEST, TINY, CorpusCase, cocotb_design, fake_cocotb, load_profiler, load_script
 
@@ -176,8 +177,14 @@ class BuildCall(CorpusCase):
             "sim": "verilator", "sources": ["a.v"], "includes": [], "defines": {},
             "parameters": {}, "build_args": [], "top": "tb",
         }
+        recipe["includes"] = [None]
         make = build_module.prepare(Runner(), recipe, self.tmp, always=True, waves=False)
         self.assertEqual(calls, [])
+        with self.assertRaises(TypeError):
+            make()
+        self.assertEqual(calls, [])
+        recipe["includes"] = ["inc"]
+        make = build_module.prepare(Runner(), recipe, self.tmp, always=True, waves=False)
         make()
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["build_args"], ["--timing"])

@@ -24,26 +24,34 @@ def prepare(runner, recipe, build_dir, always, waves, sources=(), build_args=())
     """Translate `recipe` into a call of `runner.build` and return it, not yet made.
 
     A caller that times the build prepares first and times the returned call
-    alone. `always` is the runner's rebuild policy and `waves` its wave
+    alone: the sources and build arguments are prepared here, and the
+    includes and the other keywords when the call is made. `always` is the runner's rebuild policy and `waves` its wave
     setting. `sources` and `build_args` follow the recipe's own. The log of
     the build is `BUILD_LOG` in `build_dir`.
     """
     args = list(recipe["build_args"])
     if recipe["sim"] == "verilator" and TIMING not in args:
         args.append(TIMING)
-    call = dict(
-        sources=[Path(s) for s in (*recipe["sources"], *sources)],
-        includes=[Path(i) for i in recipe["includes"]],
-        defines=recipe["defines"],
-        parameters=recipe["parameters"],
-        build_args=[*args, *build_args],
-        hdl_toplevel=recipe["top"],
-        build_dir=build_dir,
-        always=always,
-        waves=waves,
-        log_file=build_dir / BUILD_LOG,
-    )
-    return lambda: runner.build(**call)
+    all_sources = [Path(s) for s in (*recipe["sources"], *sources)]
+    all_args = [*args, *build_args]
+
+    def make():
+        # The includes and the other keywords are read here, inside the
+        # caller's timer and handler, as the inline call read them.
+        return runner.build(
+            sources=all_sources,
+            includes=[Path(i) for i in recipe["includes"]],
+            defines=recipe["defines"],
+            parameters=recipe["parameters"],
+            build_args=all_args,
+            hdl_toplevel=recipe["top"],
+            build_dir=build_dir,
+            always=always,
+            waves=waves,
+            log_file=build_dir / BUILD_LOG,
+        )
+
+    return make
 
 
 def build(runner, recipe, build_dir, always, waves, sources=(), build_args=()):
