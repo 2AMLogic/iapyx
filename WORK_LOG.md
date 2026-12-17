@@ -12,6 +12,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-17
 
+- **PR #298**: fix(names): check the index of an array of interface ports
+- **PR #296**: feat(typing): let type keys and defaults reach into aggregate slots
+- **PR #297**: refactor: move the pin-file line grammar into tools/pinned.py
+- **PR #292**: feat(names): report an instance select out of range
+- **PR #294**: refactor(names): share the scope member lookup of `::` and `.` steps
+- **PR #290**: feat(typing): read nested assignment patterns of aggregate elements
+- **Issue #295** (closed): Share the restricted pin-file reader between oracle and conformance
+- **Issue #291** (closed): Share ordinary scope member lookup between dot and double-colon paths
 - **PR #288**: fix(elab): reject a specparam declared in an interface or a program
 - **PR #289**: fix(elab): read two-state constants as zero past their range
 - **PR #286**: refactor: unify the non-ANSI port deferral rule in one helper
