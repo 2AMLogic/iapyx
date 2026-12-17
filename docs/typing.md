@@ -26,7 +26,7 @@ things from here:
 
 | Layer | Module | What it does |
 |---|---|---|
-| Types | `data_type` | The data types of IEEE 1364-2005 clause 3 and IEEE 1800 clauses 6 and 7: vectors with an element, a signing and packed dimensions; the integer atom types; reals; strings; packed and unpacked structs and unions; packed arrays of packed structs with their dimensions; enums; unpacked arrays with their dimensions. |
+| Types | `data_type` | The data types of IEEE 1364-2005 clause 3 and IEEE 1800 clauses 6 and 7: vectors with an element, a signing and packed dimensions; the integer atom types; reals; strings; packed and unpacked structs and unions; packed arrays with their element types and dimensions; enums; unpacked arrays with their dimensions. |
 | Values | `value` | A constant value: a [`Vec4`](../iapyx-value/src/vec4.rs) of `iapyx-value` with a signedness, a real, a string, or an aggregate of these (the elements of an unpacked array, the members of an unpacked struct); and the conversion an assignment makes to a target's type. |
 | Literals | `literal`, `time` | Number and string literals read from their tokens; time units and the scale of time of a scope. |
 | The walk | `evaluator`, `expr`, `operators`, `constructs` | One recursive walk over an expression that gives its type and, when it is constant, its value; the constructs that are not operators (calls, casts, `inside`, streaming, assignment patterns). |
@@ -101,16 +101,25 @@ element is diagnosed at the whole pattern. The other forms of pattern, and
 a pattern for a value of another type, are reported as unsupported at the
 element that has the form.
 
-A keyed pattern for an unpacked struct gives each `member: value` entry to
-the member its key names, whatever the order of the entries, and a
-`default` entry to every member no entry names. A key is the name of a
-member, read as such and never looked up in the scope; a key that names
-no member is an error at the key, a member named twice at the second key.
-Each value is read in its member's type, so a `default` is read again for
-each type its members declare, and not at all when every member has an
-entry of its own. Of what a pattern writes that is not read or is wrong,
-the form of the keys is checked first, then the form of each value, and
-only then the count of a positional pattern or the entries of a keyed one.
+In a keyed pattern for an unpacked struct, an explicit member name wins.
+Each remaining member takes the value of the last matching type key, or
+the `default` when there is no match (IEEE 1800-2017 §10.9.2). A bare name
+that could name both a member and a typedef selects the member. An unknown
+name and a second explicit entry for the same member are diagnosed at the key.
+
+Type matching follows §6.22.1. For example, `int` matches
+`bit signed [31:0]`, while `bit signed [0:31]` has different bounds.
+`real` and `realtime` match. A typedef preserves the identity of a struct
+or enum, and each separate declaration defines a distinct type. Use a
+typedef to key a signed or dimensioned type, such as
+`typedef logic [3:0] nibble_t;` followed by `'{nibble_t: 5, default: 0}`.
+The evaluator also accepts the bare `string` key used in the §10.9.2 example.
+
+Each selected value is evaluated in its destination type. Members of a
+matching type share the result, and an unused entry is skipped. A default
+of a matching aggregate type initializes the whole member. A pattern that
+requires applying its type or default keys recursively inside a member is
+reported as unsupported at the pattern.
 
 An index of an array constant picks the element at the position the index
 has in the declared range. A member of a struct constant is the value
@@ -157,9 +166,11 @@ A construct iapyx does not read is reported as *unsupported*, apart from
 the errors of the language, with the range of the construct; the
 [coverage table](typing-coverage.md) lists each with a test that proves
 it is reported where it is written. Today those are the assignment
-patterns that are neither positional nor keyed by an index or a member's
-name (a data type as a key, a pattern that mixes values with keys and
-values without, a replication, a nested pattern), patterns and
+patterns that are neither positional nor keyed by an index, a member's
+name or the type of a struct's member (a data type as the key of an entry
+for an array, a pattern that mixes values with keys and
+values without, a replication, a nested pattern), recursive matching inside
+a struct member, patterns and
 constants of dynamic, associative and queue types, an assignment to an
 element of an array in a constant function, the methods of strings and
 enums, `foreach` in a constant function, `type ( ... )` as a data type,

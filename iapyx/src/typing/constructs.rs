@@ -13,7 +13,7 @@ use crate::typing::evaluator::{
 };
 use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
 use crate::typing::literal::MAX_WIDTH;
-use crate::typing::scope::Binding;
+use crate::typing::scope::{identifier_key, Binding};
 use crate::typing::value::Value;
 
 /// A one-bit result: the type of a comparison, a reduction or a logical
@@ -335,8 +335,9 @@ impl Evaluator<'_> {
     /// fixed-size unpacked array the value of each `index: value` entry at
     /// the element the index names and the value of a `default` entry
     /// everywhere else, or an unpacked struct the value of each `member:
-    /// value` entry at the member it names and of a `default` entry at
-    /// every other member; each value is converted to the type the
+    /// value` entry at the member it names, of the last matching type key
+    /// at each member without a name key, and of a `default`
+    /// entry at every other member; each value is converted to the type the
     /// declaration gives it. A pattern for a value of another type, and the
     /// other forms of pattern, are reported as unsupported where they are
     /// written.
@@ -360,7 +361,7 @@ impl Evaluator<'_> {
                         return self.error(node.text_range(), "the array has too many elements");
                     };
                     let element = array.element_type();
-                    match self.keyed_form(&items) {
+                    match self.keyed_form(&items, false) {
                         Err(reported) => reported,
                         Ok(true) => {
                             self.keyed_pattern(pattern, target, *range, &element, &items, want)
@@ -391,7 +392,7 @@ impl Evaluator<'_> {
             DataType::Struct(record) if record.union => {
                 self.unsupported(node.text_range(), "an assignment pattern for a union")
             }
-            DataType::Struct(record) if !record.packed => match self.keyed_form(&items) {
+            DataType::Struct(record) if !record.packed => match self.keyed_form(&items, true) {
                 Err(reported) => reported,
                 Ok(true) => self.member_pattern(pattern, target, record, &items, want),
                 Ok(false) => self.positional_pattern(
@@ -412,18 +413,21 @@ impl Evaluator<'_> {
 
     /// Whether the pattern of `items` is keyed throughout (`Ok(true)`),
     /// positional throughout (`Ok(false)`), or of a form that is not read
-    /// (IEEE 1800-2017 §10.9): a pattern takes one form or the other, and a
-    /// data type as a key is not read. `Err` is what was reported.
-    fn keyed_form(&mut self, items: &[ast::PatternItem]) -> Result<bool, Evaluated> {
+    /// (IEEE 1800-2017 §10.9): a pattern takes one form or the other. A
+    /// data type as a key is a keyed entry where `types` is set, as for an
+    /// unpacked struct, and is a form that is not read elsewhere. `Err` is
+    /// what was reported.
+    fn keyed_form(&mut self, items: &[ast::PatternItem], types: bool) -> Result<bool, Evaluated> {
         let keyed = items
             .first()
             .is_some_and(|item| !matches!(key_of(item), Key::Positional));
         for item in items {
             let construct = match key_of(item) {
-                Key::Type => "a type as the key of an assignment pattern",
+                Key::Type if !types => "a type as the key of an assignment pattern",
                 Key::Positional if keyed => MIXED,
-                Key::Default | Key::Expression(_) if !keyed => MIXED,
-                Key::Positional | Key::Default | Key::Expression(_) => continue,
+                Key::Default | Key::Expression(_) | Key::Type if !keyed => MIXED,
+                Key::Default | Key::Expression(_) | Key::Type => continue,
+                Key::Positional => continue,
             };
             return Err(self.unsupported(item.syntax().text_range(), construct));
         }
@@ -498,7 +502,7 @@ impl Evaluator<'_> {
                     ),
                 ));
             }
-            Ok((position, element))
+            Ok(ResolvedKey::Slot(position, element))
         }) {
             Ok(keyed) => keyed,
             Err(reported) => return reported,
@@ -534,18 +538,10 @@ impl Evaluator<'_> {
         Evaluated::new(target.clone(), values)
     }
 
-    /// A keyed assignment pattern for an unpacked struct (IEEE 1800-2017
-    /// §10.9): a `member: value` entry gives its value to the member its
-    /// key names, and a `default: value` entry to every member no entry
-    /// names. Each value is read in the type of its member, as a positional
-    /// pattern reads it; members of one type take the `default` from one
-    /// reading of it, and a `default` no member takes is not read. A key
-    /// shall be the name of a member of the struct; a member shall be named
-    /// once and a `default` written once. An entry that breaks a rule is an
-    /// error at the entry, at its key, and members that no entry and no
-    /// `default` give a value are an error at the pattern. The entries are
-    /// read by the scan an array's pattern shares, each key resolved to the
-    /// member it names.
+    /// A keyed assignment pattern for an unpacked struct (§10.9.2). Use
+    /// the explicit member name first, then the last matching type key,
+    /// then the default. Each winning expression is read in the destination
+    /// type and shared among the members it initializes.
     fn member_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -555,28 +551,80 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let node = pattern.syntax();
-        let keyed = match self.keyed_entries(pattern, target, items, record.members.len(), want, |this, key, named| {
-            let Some(index) = member_index(record, key) else {
+        let mut keyed = match self.keyed_entries(pattern, target, items, record.members.len(), want, |this, key, named| {
+            if let Some(index) = member_index(record, key) {
+                if named[index] {
+                    return Err(this.error(
+                        key.text_range(),
+                        format!(
+                            "two entries of the assignment pattern give a value to member `{}` of `{target}`",
+                            record.members[index].name
+                        ),
+                    ));
+                }
+                return Ok(ResolvedKey::Slot(index, &record.members[index].ty));
+            }
+            let Some(Binding::Type(ty)) = member_key(key).and_then(|name| this.scope.lookup(&[name])) else {
                 return Err(this.error(
                     key.text_range(),
                     format!("`{}` does not name a member of `{target}`", key.text()),
                 ));
             };
-            if named[index] {
-                return Err(this.error(
-                    key.text_range(),
-                    format!(
-                        "two entries of the assignment pattern give a value to member `{}` of `{target}`",
-                        record.members[index].name
-                    ),
-                ));
-            }
-            Ok((index, &record.members[index].ty))
+            Ok(ResolvedKey::Type(ty))
         }) {
             Ok(keyed) => keyed,
             Err(reported) => return reported,
         };
+        // Walk backwards so only the last matching type key supplies a
+        // value. Evaluate each winning entry once and budget all copies.
+        for (ty, item) in keyed.typed.iter().rev() {
+            let of_type: Vec<usize> = (0..record.members.len())
+                .filter(|&index| !keyed.named[index] && record.members[index].ty.matches_type(ty))
+                .collect();
+            if of_type.is_empty() {
+                continue;
+            }
+            let evaluated = self.pattern_value(item, ty, want);
+            if evaluated.ty == DataType::Error {
+                return evaluated;
+            }
+            for &index in &of_type {
+                keyed.named[index] = true;
+            }
+            if let Some(value) = evaluated.value {
+                keyed.bits +=
+                    value.additional_string_bits(keyed.included_bytes) * of_type.len() as u128;
+                if let Err(message) = checked_total(keyed.bits, "the constant") {
+                    return self.error(node.text_range(), message);
+                }
+                for index in of_type {
+                    keyed.values[index] = Some(value.clone());
+                }
+            }
+        }
         let missing = keyed.missing();
+        // A default whose own type matches an aggregate initializes the
+        // whole member. Otherwise §10.9.2 descends into its subparts.
+        let mut aggregates = missing
+            .iter()
+            .map(|&i| &record.members[i].ty)
+            .filter(|ty| ty.has_pattern_subparts())
+            .peekable();
+        if aggregates.peek().is_some() && (keyed.default.is_some() || !keyed.typed.is_empty()) {
+            let default_type = keyed
+                .default
+                .and_then(|item| item.value())
+                .map(|expr| self.pattern_expr(&expr, SELF, false).ty);
+            if default_type == Some(DataType::Error) {
+                return Self::poison();
+            }
+            if aggregates.any(|ty| !default_type.as_ref().is_some_and(|dt| ty.matches_type(dt))) {
+                return self.unsupported(
+                    node.text_range(),
+                    "recursive type and default matching in an assignment pattern",
+                );
+            }
+        }
         let mut members = keyed.values;
         let mut bits = keyed.bits;
         if let Some(item) = keyed.default {
@@ -586,7 +634,7 @@ impl Evaluator<'_> {
             let mut groups: Vec<(&DataType, Vec<usize>)> = Vec::new();
             for index in missing {
                 let ty = &record.members[index].ty;
-                match groups.iter_mut().find(|(seen, _)| *seen == ty) {
+                match groups.iter_mut().find(|(seen, _)| seen.matches_type(ty)) {
                     Some((_, indices)) => indices.push(index),
                     None => groups.push((ty, vec![index])),
                 }
@@ -627,16 +675,11 @@ impl Evaluator<'_> {
 
     /// Reads the entries of a keyed assignment pattern, `'{ ... }` at
     /// `pattern`, for a value of `target` with `count` slots, in the order
-    /// they are written (IEEE 1800-2017 §10.9), and leaves its `default`
-    /// to the path that reads it. `resolve` gives the slot a key names and
-    /// the type of the value written for it; it reads `named` to refuse a
-    /// slot an earlier entry names, and its `Err` is what it reported at
-    /// the key. A `default` is written once. Each explicit value is read in
-    /// the type of its slot, as a positional pattern reads it, and the
-    /// bytes of its strings are charged to the constant, whose declared
-    /// width is checked before the first entry. `Err` is what was reported,
-    /// at an entry or at the pattern. A slot is known to be named whether
-    /// or not a value is asked for.
+    /// they are written (IEEE 1800-2017 §10.9). `resolve` identifies the
+    /// slot and destination type for an index or member name, or the type
+    /// for a typedef key. Explicit slot values are checked and charged as
+    /// they are read. The default and type-key values are deferred until
+    /// their destinations are known.
     fn keyed_entries<'i, 't>(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -644,11 +687,7 @@ impl Evaluator<'_> {
         items: &'i [ast::PatternItem],
         count: usize,
         want: bool,
-        mut resolve: impl FnMut(
-            &mut Self,
-            &SyntaxNode,
-            &[bool],
-        ) -> Result<(usize, &'t DataType), Evaluated>,
+        mut resolve: impl FnMut(&mut Self, &SyntaxNode, &[bool]) -> Result<ResolvedKey<'t>, Evaluated>,
     ) -> Result<Keyed<'i>, Evaluated> {
         let node = pattern.syntax();
         // A value of another form is reported before an entry is read.
@@ -665,6 +704,7 @@ impl Evaluator<'_> {
             // Only a value asks for the slots to be held.
             values: if want { vec![None; count] } else { Vec::new() },
             default: None,
+            typed: Vec::new(),
             bits,
             // The declared width already reserves one byte for each string.
             included_bytes: usize::from(declared_bits.is_some()),
@@ -680,7 +720,13 @@ impl Evaluator<'_> {
                     }
                 }
                 Key::Expression(key) => {
-                    let (slot, ty) = resolve(self, &key, &keyed.named)?;
+                    let (slot, ty) = match resolve(self, &key, &keyed.named)? {
+                        ResolvedKey::Slot(slot, ty) => (slot, ty),
+                        ResolvedKey::Type(ty) => {
+                            keyed.typed.push((ty, item));
+                            continue;
+                        }
+                    };
                     let evaluated = self.pattern_value(item, ty, want);
                     if evaluated.ty == DataType::Error {
                         return Err(evaluated);
@@ -694,7 +740,14 @@ impl Evaluator<'_> {
                         keyed.values[slot] = Some(value);
                     }
                 }
-                Key::Positional | Key::Type => unreachable!("the form of the pattern was read"),
+                Key::Type => {
+                    let ty = self.type_key(item.syntax(), type_key_range(item));
+                    if ty == DataType::Error {
+                        return Err(Self::poison());
+                    }
+                    keyed.typed.push((ty, item));
+                }
+                Key::Positional => unreachable!("the form of the pattern was read"),
             }
         }
         Ok(keyed)
@@ -769,18 +822,13 @@ impl Evaluator<'_> {
             ast::Expr::Node(kind) => (kind.syntax().text_range(), kind.syntax().text()),
             ast::Expr::Str(token) | ast::Expr::Token(token) => (token.text_range(), token.text()),
         };
-        let ctx = Context::of_target(ty);
-        let evaluated = match &value {
-            ast::Expr::Node(kind) => self.value_of_node(kind.syntax(), ctx, want),
-            ast::Expr::Str(token) => self.string_literal(token, ctx),
-            ast::Expr::Token(token) => self.token(token, ctx),
-        };
+        let evaluated = self.pattern_expr(&value, Context::of_target(ty), want);
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
         // Check enum identity and real-to-string compatibility before
         // conversion erases the source type (§6.19.3, §6.16, §10.8).
-        if (matches!(ty, DataType::Enum(_)) && evaluated.ty != *ty)
+        if (matches!(ty, DataType::Enum(_)) && !ty.matches_type(&evaluated.ty))
             || evaluated.incompatible_aggregate(ty, want)
             || (*ty == DataType::String && evaluated.ty.is_real())
         {
@@ -805,6 +853,14 @@ impl Evaluator<'_> {
             return self.mismatch(range, text, &evaluated.ty, ty);
         }
         Evaluated::new(ty.clone(), Some(converted))
+    }
+
+    fn pattern_expr(&mut self, value: &ast::Expr, ctx: Context, want: bool) -> Evaluated {
+        match value {
+            ast::Expr::Node(kind) => self.value_of_node(kind.syntax(), ctx, want),
+            ast::Expr::Str(token) => self.string_literal(token, ctx),
+            ast::Expr::Token(token) => self.token(token, ctx),
+        }
     }
 
     /// The error of a value that cannot take the type of the element of a
@@ -843,8 +899,26 @@ enum Key {
     Type,
 }
 
-/// What a scan of the entries of a keyed assignment pattern found, before
-/// the pattern's `default` is read.
+/// The range of the key of the entry `item` of an assignment pattern when a
+/// data type of one keyword writes it: what stands before its `:`, without
+/// the value.
+fn type_key_range(item: &ast::PatternItem) -> TextRange {
+    let node = item.syntax();
+    let end = node
+        .children_with_tokens()
+        .take_while(|element| element.kind() != SyntaxKind::COLON)
+        .filter(|element| !element.is_trivia())
+        .last()
+        .map_or(node.text_range().end, |element| element.text_range().end);
+    TextRange::new(node.text_range().start, end)
+}
+
+enum ResolvedKey<'a> {
+    Slot(usize, &'a DataType),
+    Type(DataType),
+}
+
+/// The slots read during the entry scan and the entries to apply afterward.
 struct Keyed<'a> {
     /// Whether each slot is named by an entry, whether or not a value is
     /// asked for.
@@ -853,6 +927,8 @@ struct Keyed<'a> {
     values: Vec<Option<Value>>,
     /// The `default` entry, when the pattern writes one.
     default: Option<&'a ast::PatternItem>,
+    /// Type keys in source order.
+    typed: Vec<(DataType, &'a ast::PatternItem)>,
     /// The bits of the constant so far: its declared width and the bytes of
     /// the strings beyond one that each explicit entry gives.
     bits: u128,
@@ -861,7 +937,7 @@ struct Keyed<'a> {
 }
 
 impl Keyed<'_> {
-    /// The slots no entry names, in order.
+    /// The slots that still need a value, in order.
     fn missing(&self) -> Vec<usize> {
         self.named
             .iter()
@@ -917,11 +993,14 @@ fn value_form(item: &ast::PatternItem) -> Option<(&'static str, TextRange)> {
 /// qualified name or a select names none.
 fn member_index(record: &StructType, key: &SyntaxNode) -> Option<usize> {
     let name = member_key(key)?;
-    record.members.iter().position(|member| member.name == name)
+    let name = identifier_key(name);
+    record
+        .members
+        .iter()
+        .position(|member| identifier_key(&member.name) == name)
 }
 
-/// A bare identifier is interpreted as a member name or an array index by
-/// the target type of its assignment pattern.
+/// A bare identifier can name a struct member, a typedef, or an array index.
 pub(super) fn member_key(key: &SyntaxNode) -> Option<&str> {
     let Unwrapped::Node(inner) = Evaluator::unwrap(key) else {
         return None;

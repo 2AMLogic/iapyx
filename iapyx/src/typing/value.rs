@@ -226,33 +226,25 @@ impl Value {
     /// caller to report.
     pub fn convert_to(&self, target: &DataType) -> Value {
         match target {
-            DataType::Vector(vector) => convert_integral(
-                self,
-                vector.width(),
-                vector.sign,
-                vector.element.is_two_state(),
-            ),
-            DataType::PackedArray(array) => convert_integral(
-                self,
-                array.width(),
-                array.sign,
-                array.element.is_two_state(),
-            ),
-            DataType::Struct(record) => {
-                if !record.packed {
-                    return match self {
-                        Value::Struct(members) if self.fits(target) => Value::Struct(
-                            members
-                                .iter()
-                                .zip(&record.members)
-                                .map(|(value, member)| value.convert_to(&member.ty))
-                                .collect(),
-                        ),
-                        _ => self.clone(),
-                    };
-                }
-                convert_integral(self, record.width(), record.sign, target.is_two_state())
+            DataType::Vector(vector) => {
+                self.convert_integral(vector.width(), vector.sign, target.is_two_state())
             }
+            DataType::PackedArray(array) => {
+                self.convert_integral(array.width(), array.sign, target.is_two_state())
+            }
+            DataType::Struct(record) if record.packed => {
+                self.convert_integral(record.width(), record.sign, target.is_two_state())
+            }
+            DataType::Struct(record) => match self {
+                Value::Struct(members) if self.fits(target) => Value::Struct(
+                    members
+                        .iter()
+                        .zip(record.members.iter())
+                        .map(|(value, member)| value.convert_to(&member.ty))
+                        .collect(),
+                ),
+                _ => self.clone(),
+            },
             DataType::Array(array) => match self {
                 Value::Array(elements) if self.fits(target) => {
                     let element = array.element_type();
@@ -287,6 +279,24 @@ impl Value {
             | DataType::Void
             | DataType::Named(_)
             | DataType::Error => self.clone(),
+        }
+    }
+
+    fn convert_integral(&self, width: u32, sign: Sign, two_state: bool) -> Value {
+        match self {
+            Value::Int(bits, own) => {
+                let mut converted = bits.resized(width, *own);
+                if two_state && !converted.is_two_state() {
+                    converted = collapse_unknown(&converted);
+                }
+                Value::Int(converted, sign)
+            }
+            Value::Real(real) => Value::Int(round_to_bits(*real, width, two_state), sign),
+            Value::Str(bytes) => Value::Int(
+                Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
+                sign,
+            ),
+            Value::Array(_) | Value::Struct(_) => self.clone(),
         }
     }
 
@@ -332,7 +342,7 @@ impl Value {
                         && members.len() == record.members.len()
                         && members
                             .iter()
-                            .zip(&record.members)
+                            .zip(record.members.iter())
                             .all(|(value, member)| value.fits(&member.ty))
                 }
                 _ => false,
@@ -469,29 +479,6 @@ fn collapse_unknown(bits: &Vec4) -> Vec4 {
         }
     }
     converted
-}
-
-/// A value converted to an integral type of `width` bits and `sign`: an
-/// integral value is extended by its own signedness and truncated, a real
-/// is rounded, a string is its bytes, and `x` and `z` become `0` in a
-/// two-state type. An aggregate is returned as it is, for the caller to
-/// report.
-fn convert_integral(value: &Value, width: u32, sign: Sign, two_state: bool) -> Value {
-    match value {
-        Value::Int(bits, own) => {
-            let mut converted = bits.resized(width, *own);
-            if two_state {
-                converted = collapse_unknown(&converted);
-            }
-            Value::Int(converted, sign)
-        }
-        Value::Real(real) => Value::Int(round_to_bits(*real, width, two_state), sign),
-        Value::Str(bytes) => Value::Int(
-            Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
-            sign,
-        ),
-        Value::Array(_) | Value::Struct(_) => value.clone(),
-    }
 }
 
 /// A real as the bits of an integral type: rounded half away from zero
@@ -735,7 +722,7 @@ mod tests {
             packed: false,
             union: false,
             sign: Sign::Unsigned,
-            members: vec![],
+            members: vec![].into(),
         })));
         assert!(!Value::Struct(vec![]).fits(&pair));
         assert_eq!(
@@ -757,7 +744,8 @@ mod tests {
                     ty: DataType::real(),
                     offset: 0,
                 },
-            ],
+            ]
+            .into(),
         });
         let members = Value::Struct(vec![
             Value::int(300, 32, Sign::Signed),

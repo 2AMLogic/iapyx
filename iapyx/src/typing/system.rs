@@ -14,7 +14,7 @@ use iapyx_syntax::SyntaxKind;
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::constructs::flag;
-use crate::typing::data_type::{ArrayDimension, DataType, Range};
+use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
 use crate::typing::value::Value;
@@ -120,9 +120,7 @@ enum Dimension {
 }
 
 /// Unpacked dimensions come first, followed by the packed dimensions of the
-/// element (IEEE 1800-2017 §20.7). An integer atom has an implicit bit range,
-/// and so has a packed struct: after the dimensions of the packed array
-/// written around it.
+/// element (IEEE 1800-2017 §20.7). An integer atom has an implicit bit range.
 fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
     let mut dimensions = Vec::new();
     while let Some(array) = ty.array() {
@@ -137,13 +135,17 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
     while let DataType::Enum(enumeration) = ty {
         ty = &enumeration.base;
     }
-    if let DataType::PackedArray(array) = ty {
-        dimensions.extend(array.dims.iter().copied().map(Dimension::Fixed));
-        ty = &array.element;
+    // Walk each packed dimension down to the struct's implicit bit range.
+    if matches!(ty, DataType::PackedArray(array) if array.has_struct_elements()) {
+        while let DataType::PackedArray(array) = ty {
+            dimensions.extend(array.dims.iter().copied().map(Dimension::Fixed));
+            ty = &array.element;
+        }
     }
     dimensions.extend(ty.packed_dims().iter().copied().map(Dimension::Fixed));
     let implicit_width = match ty {
         DataType::Vector(vector) if vector.element.width() > 1 => Some(vector.element.width()),
+        DataType::PackedArray(array) => Some(array.width()).filter(|&width| width > 1),
         DataType::Struct(record) if record.packed => Some(record.width()),
         _ => None,
     };
@@ -277,14 +279,16 @@ impl Evaluator<'_> {
         } else {
             Sign::Unsigned
         };
-        let Some(ty) = evaluated.ty.signing_cast(sign) else {
-            return self.error(
-                range,
-                format!(
-                    "`${name}` needs an integral argument, and this is a {}",
-                    evaluated.ty
-                ),
-            );
+        let ty = match &evaluated.ty {
+            DataType::Vector(_)
+            | DataType::PackedArray(_)
+            | DataType::Struct(StructType { packed: true, .. }) => evaluated.ty.with_sign(sign),
+            other => {
+                return self.error(
+                    range,
+                    format!("`${name}` needs an integral argument, and this is a {other}"),
+                );
+            }
         };
         let bits = evaluated.value.as_ref().and_then(integral_bits);
         Evaluated::new(ty, bits.map(|bits| Value::Int(bits, sign)))

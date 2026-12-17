@@ -830,6 +830,10 @@ impl Evaluator<'_> {
             return Err(self.error(select.text_range(), format!("`{ty}` has no bits to select")));
         }
         let layout = PackedLayout::of(ty);
+        let struct_array = matches!(
+            layout.element,
+            DataType::Struct(_) | DataType::PackedArray(_)
+        );
         let (lsb, slice) = match (exprs.as_slice(), operator) {
             ([index], None) => match self.index_for(index, want) {
                 Index::Known { number } => (Some(layout.offset(number)), None),
@@ -883,7 +887,7 @@ impl Evaluator<'_> {
                 let plus = kind == SyntaxKind::PLUS_COLON;
                 // A constant base fixes the type bounds of a struct-array slice.
                 // A variable base moves the selected bits within a fixed type.
-                let fixed_base = if matches!(ty, DataType::PackedArray(_)) {
+                let fixed_base = if struct_array {
                     self.constant_slice_base(base)?
                 } else {
                     None
@@ -923,7 +927,7 @@ impl Evaluator<'_> {
         let selected_type = layout.selected(slice);
         // Missing bits of a packed struct array take the selected type's
         // default. Ordinary vector bit- and part-selects keep their X fill.
-        let fill = if matches!(ty, DataType::PackedArray(_)) && selected_type.is_two_state() {
+        let fill = if struct_array && selected_type.is_two_state() {
             Bit::Zero
         } else {
             Bit::X
@@ -987,9 +991,10 @@ impl PackedLayout {
                 }),
                 &vector.dims,
             ),
-            DataType::PackedArray(array) => ((*array.element).clone(), &array.dims),
-            // A scalar, an integer atom, a packed struct or an enum is a
-            // vector of bits `[width-1:0]`.
+            DataType::PackedArray(array) if array.has_struct_elements() => {
+                ((*array.element).clone(), &array.dims)
+            }
+            // Other integral types keep their flat bit-select layout.
             _ => return Self::of_bits(ty),
         };
         let Some((range, rest)) = dims.split_first() else {
