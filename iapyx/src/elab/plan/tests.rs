@@ -1239,6 +1239,58 @@ fn each_integer_type_keyword_gives_its_width_signing_and_state_to_parameters_and
             );
         }
     }
+    // A packed range takes its state from the vector type keyword it
+    // follows.
+    for (keyword, value) in [("bit", "2"), ("logic", "x"), ("reg", "x")] {
+        let design = design(&format!(
+            "module top; localparam {keyword} [1:0] R = 2'b1x; endmodule\n"
+        ));
+        assert!(
+            design.diagnostics.is_empty(),
+            "{keyword}: {}",
+            design.render_diagnostics()
+        );
+        assert_eq!(decimal(&design, "top", "R"), value, "{keyword}");
+    }
+}
+
+#[test]
+fn casts_to_a_signing_a_real_a_string_and_no_integer_type_keep_their_own_paths() {
+    let one = |cast: &str| design(&format!("module top; localparam E = {cast}; endmodule\n"));
+    // A signing, a real and a string each cast a number their own way.
+    for (cast, value) in [
+        ("signed'(3)", "3"),
+        ("unsigned'(-1)", "4294967295"),
+        ("real'(3)", "3"),
+        ("string'(65)", "A"),
+    ] {
+        let design = one(cast);
+        assert_eq!(decimal(&design, "top", "E"), value, "{cast}");
+        assert!(
+            design.diagnostics.is_empty(),
+            "{cast}: {}",
+            design.render_diagnostics()
+        );
+    }
+    // Only a keyword that names an integer type coerces a number through
+    // its element, and it takes a number only: a string stays unread by it.
+    for cast in [
+        "int'(\"ab\")",
+        "real'(\"ab\")",
+        "shortreal'(3)",
+        "realtime'(3)",
+        "event'(3)",
+        "void'(3)",
+        "chandle'(3)",
+    ] {
+        let design = one(cast);
+        assert_eq!(decimal(&design, "top", "E"), "<error>", "{cast}");
+        assert_eq!(
+            design.render_diagnostics(),
+            "top.sv:1:28: error: not supported yet in a constant expression: this cast\n",
+            "{cast}"
+        );
+    }
 }
 
 #[test]
