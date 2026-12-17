@@ -156,6 +156,16 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   not define is reported: Verilator rejects it, and Icarus Verilog drops
   the backslash and prints the character, which is what the design holds
   after the report.
+- **Selects of a constant.** A bit or part select of an integral constant
+  in a constant expression reads the default of the constant's type where
+  it reads outside the declared range, below bit 0 or above the top, and
+  for every bit of an index with an `x` or a `z` (IEEE 1800-2017 §11.5.1,
+  Table 6-7): `0` where the constant is two-state, a `bit` vector or an
+  integer atom type, and `x` where it is four-state. A genvar is an
+  integer, four-state. Icarus Verilog 13.0 reads `x` for a two-state
+  constant too, and Verilator 5.054 stops with an internal error on a
+  constant unknown index; the readings are in
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
 - **Gates.** A gate takes the terminals its type takes (IEEE 1364-2005
   clause 7): `buf` and `not` two or more, `bufif`, `notif`, `nmos`,
   `pmos` and their resistive forms exactly three, `cmos` four, `tran`
@@ -181,7 +191,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   same positions and are converted to the element type. A pattern with
   another number of elements is an error. In a constant expression,
   `[index]` after the parameter's name selects an element, one select per
-  dimension; an index out of range or not known reads unknown. A keyed, a
+  dimension; an index out of range or not known reads the default of the
+  element type, `0` for a two-state element and unknown for a four-state
+  one (IEEE 1800-2017 §11.5.1, Table 6-7). A keyed, a
   default or a replicated element of a pattern, and a pattern for a packed
   parameter, are not read yet. Icarus Verilog 13.0 does not read unpacked
   array parameters, so Verilator 5.054 is the reference for them.

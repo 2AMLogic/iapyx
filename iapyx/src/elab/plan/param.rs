@@ -316,6 +316,17 @@ impl ResolvedType {
         }
     }
 
+    /// Whether the parameter's bits are two-state, and its element's for an
+    /// array: a select of it reads `0` where a four-state type reads `x`
+    /// (IEEE 1800-2017 §11.5.1).
+    pub(crate) fn two_state(&self) -> bool {
+        match self {
+            Self::Integral { two_state, .. } => *two_state,
+            Self::Array { element, .. } => element.two_state(),
+            _ => false,
+        }
+    }
+
     /// The integral type an integer element names: its bits, the signing
     /// its keyword gives them and its state (IEEE 1800 §6.3, §6.11.2). The
     /// `signed` or `unsigned` a declaration writes after the keyword

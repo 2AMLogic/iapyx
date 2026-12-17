@@ -23,11 +23,36 @@ use super::value::Value;
 use crate::typing::literal::digits;
 use crate::typing::system::clog2_of;
 
+/// The constant a name denotes in a scope, with what a select of it reads
+/// of its declared type.
+#[derive(Clone, Debug)]
+pub struct Constant {
+    pub value: Value,
+    /// The declared packed bounds `[msb:lsb]`, when the type declares them.
+    pub range: Option<(i128, i128)>,
+    /// Whether the type is two-state, which an array says of its element:
+    /// a select of it reads `0` where a four-state type reads `x` (IEEE
+    /// 1800-2017 §11.5.1).
+    pub two_state: bool,
+}
+
+impl Constant {
+    /// A loop index variable at one of its iterations: an integer, so
+    /// four-state, with no declared bounds.
+    pub fn index(value: i128) -> Self {
+        Self {
+            value: Value::integer(value),
+            range: None,
+            two_state: false,
+        }
+    }
+}
+
 /// What an expression may ask of the scope it is written in.
 pub trait Constants {
-    /// The constant and its declared packed bounds, when present.
-    /// A name that names nothing is reported and gives `None`.
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)>;
+    /// The constant a name denotes. A name that names nothing is reported
+    /// and gives `None`.
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant>;
 
     /// The parameter a name denotes in this scope, or in the generate blocks
     /// that enclose it, when it is one. Reports nothing, so a name that is
@@ -483,8 +508,12 @@ fn path(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let Some(name) = names[0].first_token_text() else {
         return Value::Error;
     };
-    let (value, range) = match cx.constant(name, node) {
-        Some(value) => value,
+    let Constant {
+        value,
+        range,
+        two_state,
+    } = match cx.constant(name, node) {
+        Some(constant) => constant,
         None => return Value::Error,
     };
     if matches!(value, Value::Error) {
@@ -492,11 +521,11 @@ fn path(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     }
     let selects: Vec<SyntaxNode> = node.child_nodes(SELECT).collect();
     if let Value::Array { .. } = value {
-        return element_select(cx, &value, &selects);
+        return element_select(cx, &value, two_state, &selects);
     }
     match selects.as_slice() {
         [] => value,
-        [select] => part_select(cx, &value, range, select),
+        [select] => part_select(cx, &value, range, two_state, select),
         _ => unsupported(cx, node, "a multi-dimensional select of a constant"),
     }
 }
@@ -504,7 +533,12 @@ fn path(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
 /// `[index]` after an array parameter, one select per dimension. An index
 /// that is not a known integer inside the dimension gives the element's
 /// default value, as a read out of range does.
-fn element_select(cx: &mut impl Constants, array: &Value, selects: &[SyntaxNode]) -> Value {
+fn element_select(
+    cx: &mut impl Constants,
+    array: &Value,
+    two_state: bool,
+    selects: &[SyntaxNode],
+) -> Value {
     let mut current = array;
     for select in selects {
         let Value::Array {
@@ -534,7 +568,7 @@ fn element_select(cx: &mut impl Constants, array: &Value, selects: &[SyntaxNode]
                 .filter(|&offset| offset < elements.len())
         });
         let Some(offset) = inside else {
-            return default_element(cx, select, elements.first());
+            return default_element(cx, select, elements.first(), two_state);
         };
         current = &elements[offset];
     }
@@ -542,11 +576,19 @@ fn element_select(cx: &mut impl Constants, array: &Value, selects: &[SyntaxNode]
 }
 
 /// The value an index that is out of range or not known gives for an
-/// element: unknown, as a bit select out of range gives (IEEE 1364-2005
-/// §5.2.1).
-fn default_element(cx: &mut impl Constants, select: &SyntaxNode, element: Option<&Value>) -> Value {
+/// element: the default of its type, which is `0` for a two-state element
+/// and unknown for a four-state one, as a bit select out of range reads
+/// (IEEE 1800-2017 §11.5.1, Table 6-7).
+fn default_element(
+    cx: &mut impl Constants,
+    select: &SyntaxNode,
+    element: Option<&Value>,
+    two_state: bool,
+) -> Value {
     match element {
-        Some(Value::Int(bits, sign)) => Value::Int(Vec4::unknown(bits.width()), *sign),
+        Some(Value::Int(bits, sign)) => {
+            Value::Int(Vec4::filled(bits.width(), fill(two_state)), *sign)
+        }
         Some(Value::Real(_)) => Value::Real(f64::NAN),
         Some(Value::Str(_)) => Value::Str(Vec::new()),
         _ => unsupported(
@@ -557,11 +599,23 @@ fn default_element(cx: &mut impl Constants, select: &SyntaxNode, element: Option
     }
 }
 
+/// The bit a select of a two-state constant reads where one of a four-state
+/// constant reads `x`: outside the declared range and at an index with an
+/// `x` or a `z` (IEEE 1800-2017 §11.5.1).
+fn fill(two_state: bool) -> Bit {
+    if two_state {
+        Bit::Zero
+    } else {
+        Bit::X
+    }
+}
+
 /// `[msb:lsb]` or `[index]` of an integral constant.
 fn part_select(
     cx: &mut impl Constants,
     value: &Value,
     range: Option<(i128, i128)>,
+    two_state: bool,
     select: &SyntaxNode,
 ) -> Value {
     let Value::Int(bits, _) = value else {
@@ -584,11 +638,12 @@ fn part_select(
     {
         return Value::Error;
     }
-    // A bit select whose index has an `x` or `z` bit reads `x` (IEEE
-    // 1364-2005 §4.2.1); only a range needs known bounds.
+    // A bit select whose index has an `x` or `z` bit reads the default of
+    // the base's bits (IEEE 1800-2017 §11.5.1); only a range needs known
+    // bounds.
     if let (Some(Value::Int(index, _)), None) = (first.as_ref(), second.as_ref()) {
         if !index.is_two_state() {
-            return Value::Int(Vec4::filled(1, Bit::X), Sign::Unsigned);
+            return Value::Int(Vec4::filled(1, fill(two_state)), Sign::Unsigned);
         }
     }
     let as_bound = |value: Option<&Value>| match value {
@@ -623,19 +678,21 @@ fn part_select(
         return unsupported(cx, select, "a select wider than 2^22 bits");
     }
     let width = span as u32 + 1;
-    let selected = if high < 0 || low >= i128::from(bits.width()) {
-        Vec4::filled(width, Bit::X)
-    } else if low >= 0 {
-        bits.part_select(high as u32, low as u32)
-            .expect("ordered, bounded offsets")
+    let top = i128::from(bits.width()) - 1;
+    let selected = if high < 0 || low > top {
+        Vec4::filled(width, fill(two_state))
     } else {
-        let base = Value::integer(low);
-        bits.part_select_indexed(
-            base.bits().expect("integer offset"),
-            Sign::Signed,
-            width,
-            true,
-        )
+        // The bits inside the declared range, padded with the default of
+        // the base's bits below bit 0 and above the top (IEEE 1800-2017
+        // §11.5.1).
+        let (in_low, in_high) = (low.max(0), high.min(top));
+        let parts = [
+            Vec4::filled((high - in_high) as u32, fill(two_state)),
+            bits.part_select(in_high as u32, in_low as u32)
+                .expect("ordered, bounded offsets"),
+            Vec4::filled((in_low - low) as u32, fill(two_state)),
+        ];
+        Vec4::concat(&parts.iter().collect::<Vec<_>>())
     };
     Value::Int(selected, Sign::Unsigned)
 }
@@ -1243,11 +1300,7 @@ mod tests {
     struct Reports(Vec<String>);
 
     impl Constants for Reports {
-        fn constant(
-            &mut self,
-            _name: &str,
-            _at: &SyntaxNode,
-        ) -> Option<(Value, Option<(i128, i128)>)> {
+        fn constant(&mut self, _name: &str, _at: &SyntaxNode) -> Option<Constant> {
             None
         }
 
