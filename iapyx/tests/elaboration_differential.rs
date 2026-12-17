@@ -681,6 +681,17 @@ const VERILATOR_ONLY: &[(&str, &str, &str)] = &[
         "IEEE 1800 §6.16 indexes a string by character. Verilator 5.054 selects top.bytes. Icarus Verilog 13.0 reads bits 0 and 1 and selects top.other.",
     ),
     (
+        "a select after a concatenation or a replication",
+        r#"module top;
+            localparam [7:0] A = 8'h5A, B = 8'hA5;
+            localparam X2 = {A, B}[9:2], X3 = {2{A}}[9:2], X5 = {A, B}[3];
+            localparam NESTED = { {2{A}}[3:0], B[1:0] };
+            if (X2 == 8'b10101001 && X3 == 8'b10010110 && X5 == 1'b0 && NESTED == 6'b101001) begin : selected initial $display("%m"); end
+            else begin : other initial $display("%m"); end
+        endmodule"#,
+        "IEEE 1800-2017 Annex A.8.1 and A.8.4 take one select after a concatenation and after a replication, which reads the operands as one unsigned vector (IEEE 1800 §11.4.12). Verilator 5.054 reads them. Icarus Verilog 13.0 reports a syntax error at each select.",
+    ),
+    (
         "unpacked array and string parameters",
         concat!(
             "module inner #(parameter logic [31:0] p [3:0] = '{1,2,3,4}, parameter string s = \"d\");\n",

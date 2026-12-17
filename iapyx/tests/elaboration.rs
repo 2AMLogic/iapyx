@@ -1967,6 +1967,146 @@ fn an_indexed_part_select_of_a_constant_is_read_from_its_base() {
     }
 }
 
+/// A select after a parenthesized expression, `(A)[3:1]`, is a syntax
+/// error: `primary` ends a parenthesized expression at its closing
+/// parenthesis, and only a name, a concatenation and a replication take a
+/// select (IEEE 1800-2017 Annex A.8.1). Icarus Verilog 13.0 and Verilator
+/// 5.054 report the error at the bracket, as the parser does here in both
+/// languages, and the parameter keeps nothing of the select.
+#[test]
+fn a_select_after_a_parenthesized_expression_is_a_syntax_error() {
+    let text = concat!(
+        "module top;\n",
+        "  localparam [7:0] A = 8'h5A;\n",
+        "  localparam X1 = (A)[3:1];\n",
+        "endmodule\n",
+    );
+    let at = text.find("[3:1]").unwrap();
+    let column = text[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+    let readers: [(Reader, &str); 2] = [(plain, "top.v"), (systemverilog, "top.sv")];
+    for (read, file) in readers {
+        let found = read(text);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("{file}:3:{column}: expected `;`, found `[`")],
+            "{file}:\n{}",
+            found.render()
+        );
+        let (width, value) = match &found.design.object(object(&found, "top.X1")).kind {
+            ObjKind::Param {
+                value: Some(Const::Int { value, .. }),
+                ..
+            } => (value.width(), value.clone()),
+            other => panic!("{file}: `top.X1` is {other:?}"),
+        };
+        assert_eq!((width, value.to_u128()), (8, Some(0x5A)), "{file}");
+    }
+}
+
+/// A bit select, a part select and an indexed part select after a
+/// concatenation or after a replication read the operands as one unsigned
+/// vector (IEEE 1800-2017 Annex A.8.1, A.8.4; §11.4.12), as the same select
+/// reads a constant of a name (§11.5.1): a position outside the vector
+/// reads the default of a four-state type, `x`. The select is read in a
+/// parameter, with the width of the select, in a declaration range, as an
+/// override, in a generate condition and on an operand of another
+/// concatenation. Icarus Verilog 13.0 reports a syntax error at each
+/// select; Verilator 5.054 reads `10101001`, `10010110`, `00101101` and
+/// `0` for X2 to X5, a four-state constant being read as `0` outside its
+/// range. The grammar takes one select, written in the direction of the
+/// vector: Verilator 5.054 rejects a second select and a select of a
+/// replication with a count of zero, and reads `[2:9]` as indices 16:9
+/// (the selection of `[9+:8]`), warning that the range is ascending and out
+/// of range.
+#[test]
+fn a_select_after_a_concatenation_or_a_replication_is_read() {
+    let top = concat!(
+        "module inner #(parameter V = 0); endmodule\n",
+        "module top;\n",
+        "  localparam [7:0] A = 8'h5A, B = 8'hA5;\n",
+        "  localparam X2 = {A, B}[9:2];\n",
+        "  localparam X3 = {2{A}}[9:2];\n",
+        "  localparam X4 = {A, B}[9+:8];\n",
+        "  localparam X5 = {A, B}[3];\n",
+        "  localparam BITS = $bits({A, B}[9:2]);\n",
+        "  localparam NESTED = { {2{A}}[3:0], B[1:0] };\n",
+        "  wire [{A, B}[11:4]:0] w;\n",
+        "  inner #({2{A}}[6:1]) u();\n",
+        "  if ({A, B}[15:12] == 4'b0101) begin : taken end else begin : skipped end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let integer = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param {
+            value: Some(Const::Int { value, .. }),
+            ..
+        } => (value.width(), value.clone()),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    for (path, width, expected) in [
+        ("top.X2", 8, "10101001"),
+        ("top.X3", 8, "10010110"),
+        ("top.X4", 8, "x0101101"),
+        ("top.X5", 1, "0"),
+        ("top.NESTED", 6, "101001"),
+        ("top.u.V", 6, "101101"),
+    ] {
+        assert_eq!(
+            integer(path),
+            (width, Vec4::parse(expected).unwrap()),
+            "{path}"
+        );
+    }
+    assert_eq!(integer("top.BITS").1.to_u128(), Some(8));
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(170, 0)]
+    );
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+
+    for (initializer, reported, what) in [
+        (
+            "{A, B}[9:2][3]",
+            "[3]",
+            "a second select of a concatenation or a replication",
+        ),
+        ("{A, B}[2:9]", "[2:9]", "a reversed select of a constant"),
+        (
+            "{ {0{A}}[3], 4'hF }",
+            "{0{A}}",
+            "a select of a replication with a zero count",
+        ),
+    ] {
+        let text = format!(
+            "module top;\n  localparam [7:0] A = 8'h5A, B = 8'hA5;\n  localparam X = {initializer};\nendmodule\n"
+        );
+        let at = text.find(reported).unwrap();
+        let column = text[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+        let found = systemverilog(&text);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{initializer}: {}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Unsupported, "{initializer}");
+        assert!(
+            diagnostic.message.contains(what),
+            "{initializer}: {}",
+            diagnostic.message
+        );
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {}", diagnostic.message)],
+            "{initializer}"
+        );
+        assert!(!found.design.is_complete(), "{initializer}");
+    }
+}
+
 #[test]
 fn the_top_modules_are_the_modules_nothing_instantiates() {
     let text = concat!(
