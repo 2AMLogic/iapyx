@@ -12,6 +12,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-17
 
+- **PR #278**: docs: record the loop generate block shadowing a constant function
+- **PR #274**: fix(names): compare interface port array dimensions with its actual
+- **PR #272**: refactor: share one by-path module loader across the tools
+- **Issue #262** (closed): Record the reference disagreement for a named loop generate block that shadows a constant function
+- **Issue #271** (closed): Share the by-path Python module loader across the command-line tools
+
 - **PR #266**: fix(typing): keep the element of a packed array of packed structs
 - **PR #267**: feat(elab): elaborate specparams of a module body
 - **PR #270**: refactor: share the $clog2 calculation between typing and elaboration

@@ -25,6 +25,7 @@ use super::{
     path, resolve, Design, Diagnostic, ElementId, FileId, InstanceId, Reference, ScopeId,
     SourceFile, SymbolId, TextRange,
 };
+use crate::elab::plan;
 
 /// A file with its tree.
 #[derive(Debug)]
@@ -107,6 +108,16 @@ pub(crate) struct Builder {
     /// subarray, or of one interface port. Either shall not resolve through
     /// an arrayed instance or a generate block (§25.3).
     pub(super) actual_uses: HashMap<(FileId, TextRange), resolve::PathUse>,
+    /// The elaboration plan of the design, from its top-level elements, when
+    /// name resolution reads it: the generate scopes active in each instance
+    /// (clause 27) and the value of a constant expression written in a
+    /// scope, which the dimensions of an array of interface ports are
+    /// (§23.3.3.5).
+    pub(super) plan: Option<plan::Plan>,
+    /// For each instance, the scopes of the plan that elaborate it, one per
+    /// element of an instance array and per iteration of a loop that repeats
+    /// its declaration.
+    pub(super) instance_scopes: Vec<Vec<plan::ScopeId>>,
 }
 
 /// The body name in an explicit header port of the form `.external(internal)`.
@@ -165,6 +176,8 @@ impl Builder {
             binding_ports: false,
             implicit_ports: Vec::new(),
             actual_uses: HashMap::new(),
+            plan: None,
+            instance_scopes: Vec::new(),
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();

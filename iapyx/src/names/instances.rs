@@ -13,6 +13,11 @@ use crate::elab::{self, plan};
 /// have the same label but have different source ranges.
 #[derive(Default)]
 struct ActiveBody {
+    /// The scopes of the plan that elaborate the instance: one for each
+    /// element of an instance array and for each iteration of a generate loop
+    /// that repeats its declaration. The parameters of a scope give the
+    /// constant expressions written in it their values (§23.3.3.5).
+    scopes: Vec<plan::ScopeId>,
     blocks: HashMap<(ScopeKind, TextRange), String>,
     children: HashMap<TextRange, ActiveBody>,
     incomplete_generates: HashSet<TextRange>,
@@ -39,7 +44,9 @@ impl ActiveBody {
                     self.collect(plan, id);
                 }
                 plan::ScopeKind::Instance { .. } => {
-                    self.children.entry(range).or_default().collect(plan, id);
+                    let body = self.children.entry(range).or_default();
+                    body.scopes.push(id);
+                    body.collect(plan, id);
                 }
                 _ => {}
             }
@@ -82,7 +89,13 @@ impl Builder {
             SymbolKind::Instance { target, .. } if symbol.node.kind() == DECL_ITEM => target,
             _ => None,
         }));
-        let bodies = self.generated_bodies(&defaults);
+        let plan = self.elaborated(&defaults);
+        let bodies = plan
+            .as_ref()
+            .map(|plan| self.generated_bodies(plan, &defaults))
+            .unwrap_or_default();
+        self.plan = plan;
+        self.instance_scopes = vec![Vec::new()];
         self.sites_of = vec![Vec::new(); self.scopes.len()];
         for element in roots {
             let declaration = Declaration {
@@ -103,12 +116,19 @@ impl Builder {
         }
     }
 
-    /// Project elaborated generate scopes onto the static declarations used by
-    /// name resolution. Repeated iterations and instance-array elements share
-    /// a declaration, while separate instantiations keep their own overrides.
-    fn generated_bodies(&self, roots: &BTreeSet<ElementId>) -> BTreeMap<ElementId, ActiveBody> {
-        if self.generate_sources.is_empty() || roots.is_empty() {
-            return BTreeMap::new();
+    /// The elaboration plan of the design, elaborated from the elements
+    /// nothing instantiates. Name resolution reads it for what only
+    /// elaboration knows: which generate scopes are active in each instance
+    /// (IEEE 1800 clause 27), and the value of a constant expression written
+    /// in a scope, which the dimensions of an array of interface ports and
+    /// of the array connected to it are (§23.3.3.5). `None` when the design
+    /// has neither a generate construct nor such an array, and when no
+    /// element is a top to elaborate from.
+    fn elaborated(&self, roots: &BTreeSet<ElementId>) -> Option<plan::Plan> {
+        if roots.is_empty()
+            || (self.generate_sources.is_empty() && !self.declares_interface_port_arrays())
+        {
+            return None;
         }
         let files = self
             .files
@@ -116,27 +136,51 @@ impl Builder {
             .map(|file| elab::SourceFile::new(&file.name, file.parse.clone()))
             .collect();
         let plan = plan::Plan::collect(files);
-        let elements: BTreeMap<_, _> = roots
-            .iter()
-            .map(|&id| (self.elements[id].name.as_str(), id))
-            .collect();
-        let definitions = plan
+        let definitions: Vec<_> = plan
             .definitions
             .iter()
             .enumerate()
-            .filter_map(|(id, def)| {
-                elements
-                    .contains_key(def.name.strip_prefix('\\').unwrap_or(&def.name))
-                    .then_some(id)
-            })
-            .collect::<Vec<_>>();
-        let plan = plan.resolve_roots(&definitions);
+            .filter_map(|(id, definition)| self.root_named(roots, &definition.name).map(|_| id))
+            .collect();
+        Some(plan.resolve_roots(&definitions))
+    }
+
+    /// Whether an element declares an array of interface ports, whose
+    /// dimensions are compared with those of each array connected to it
+    /// (IEEE 1800 §23.3.3.5).
+    fn declares_interface_port_arrays(&self) -> bool {
+        self.symbols.iter().enumerate().any(|(id, symbol)| {
+            matches!(symbol.kind, SymbolKind::InterfacePort { .. }) && self.hierarchy_rank(id) > 0
+        })
+    }
+
+    /// The top-level element a definition of the plan elaborates: its name
+    /// without the escape marker.
+    fn root_named(&self, roots: &BTreeSet<ElementId>, name: &str) -> Option<ElementId> {
+        let name = name.strip_prefix('\\').unwrap_or(name);
+        roots
+            .iter()
+            .copied()
+            .find(|&id| self.elements[id].name == name)
+    }
+
+    /// The active generate scopes of each top-level element's instance, and
+    /// the plan scopes that elaborate each instance below it.
+    fn generated_bodies(
+        &self,
+        plan: &plan::Plan,
+        roots: &BTreeSet<ElementId>,
+    ) -> BTreeMap<ElementId, ActiveBody> {
         let mut bodies = BTreeMap::new();
         for &root in &plan.roots {
-            let name = &plan.scopes[root].name;
-            let element = elements[name.strip_prefix('\\').unwrap_or(name)];
-            let mut body = ActiveBody::default();
-            body.collect(&plan, root);
+            let Some(element) = self.root_named(roots, &plan.scopes[root].name) else {
+                continue;
+            };
+            let mut body = ActiveBody {
+                scopes: vec![root],
+                ..ActiveBody::default()
+            };
+            body.collect(plan, root);
             bodies.insert(element, body);
         }
         bodies
@@ -183,6 +227,11 @@ impl Builder {
             scope,
             array,
         ));
+        // The scopes of the plan that elaborate this instance, one per
+        // element of its array and per iteration of a loop that repeats its
+        // declaration: each reads the constants written in the instance.
+        self.instance_scopes
+            .push(body.map_or_else(Vec::new, |body| body.scopes.clone()));
         if let Some(symbol) = symbol {
             self.instance_children.insert((parent, symbol), id);
         }

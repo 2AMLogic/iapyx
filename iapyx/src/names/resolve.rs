@@ -271,6 +271,13 @@ enum ProblemKind {
     /// interface ports it is connected to; the number that remain after
     /// its single indices.
     Dimensions(usize),
+    /// A dimension of the expression has another size than the dimension
+    /// of the array of interface ports it corresponds to (§23.3.3.5): the
+    /// sizes of the port's dimensions and of the expression's.
+    Size {
+        port: Vec<i128>,
+        actual: Vec<i128>,
+    },
 }
 
 /// The interface view supplied by a connection. Its instance owns any ports
@@ -304,20 +311,151 @@ struct Through {
 }
 
 /// An interface array on the path of the actual of an interface port: how
-/// many unpacked dimensions it has, and how many of them the single indices
-/// of its own name select. A range select keeps its dimension. An array
-/// port takes an actual with as many dimensions as it declares (§25.3).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// many unpacked dimensions it has, how many of them the single indices
+/// written after its name select, and its range selects, each of which
+/// keeps its dimension. An array port takes an actual with as many
+/// dimensions as it declares (§23.3.3.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Array {
     rank: usize,
     selected: usize,
+    ranges: Vec<SyntaxNode>,
 }
 
 impl Array {
     /// The dimensions that remain after the single indices.
-    fn remaining(self) -> usize {
+    fn remaining(&self) -> usize {
         self.rank.saturating_sub(self.selected)
     }
+}
+
+/// Where the actual of an interface port is read and connected: the instance
+/// the expression's path was read in, the instance whose port it connects,
+/// and the scope, in the instance above it, that the connection is written
+/// in.
+#[derive(Clone, Copy)]
+struct At {
+    read_in: Option<InstanceId>,
+    site: InstanceId,
+    scope: ScopeId,
+}
+
+/// The size of an unpacked dimension of a fixed-size array, `[size]` or
+/// `[left:right]` (IEEE 1800 §7.6, A.2.5), as the scope `scope` of the
+/// elaboration plan reads its constant expressions. `None` for a dynamic, an
+/// associative or a queue dimension, and for a bound the scope gives no
+/// integer.
+fn dimension_size(
+    plan: &crate::elab::plan::Plan,
+    scope: crate::elab::plan::ScopeId,
+    dimension: &SyntaxNode,
+) -> Option<i128> {
+    if dimension
+        .children_with_tokens()
+        .any(|child| matches!(child.kind(), DOLLAR | STAR))
+    {
+        return None;
+    }
+    let mut bounds = ast::exprs(dimension);
+    let left = plan.constant(scope, &bounds.next()?)?;
+    let Some(right) = bounds.next() else {
+        return Some(left);
+    };
+    let range = bounds.next().is_none()
+        && dimension
+            .children_with_tokens()
+            .any(|child| child.kind() == COLON);
+    if !range {
+        return None;
+    }
+    let right = plan.constant(scope, &right)?;
+    left.checked_sub(right)?.abs().checked_add(1)
+}
+
+/// The size of a range select on the actual of an interface port,
+/// `[left:right]`, `[base+:width]` or `[base-:width]` (IEEE 1800 §11.5.1),
+/// as the scope `scope` of the elaboration plan reads its constant
+/// expressions.
+fn range_size(
+    plan: &crate::elab::plan::Plan,
+    scope: crate::elab::plan::ScopeId,
+    select: &SyntaxNode,
+) -> Option<i128> {
+    let mut bounds = ast::exprs(select);
+    let first = plan.constant(scope, &bounds.next()?)?;
+    let second = plan.constant(scope, &bounds.next()?)?;
+    if select
+        .children_with_tokens()
+        .any(|child| child.kind() == COLON)
+    {
+        Some(first.checked_sub(second)?.abs().checked_add(1)?)
+    } else {
+        Some(second)
+    }
+}
+
+/// `2 elements`, `2x3 elements`: the size of each dimension of an array.
+fn elements(sizes: &[i128]) -> String {
+    let sizes: Vec<_> = sizes.iter().map(i128::to_string).collect();
+    let sizes = sizes.join("x");
+    if sizes == "1" {
+        "1 element".to_owned()
+    } else {
+        format!("{sizes} elements")
+    }
+}
+
+/// Whether `other` is `scope` itself or one of the scopes of the plan that
+/// enclose it.
+fn within(
+    plan: &crate::elab::plan::Plan,
+    scope: crate::elab::plan::ScopeId,
+    other: crate::elab::plan::ScopeId,
+) -> bool {
+    std::iter::successors(Some(scope), |&id| plan.scopes[id].parent).any(|id| id == other)
+}
+
+/// The scopes of the elaboration plan that give a constant expression its
+/// value at a connection to an array of interface ports: where the port's
+/// dimensions are written, where the connection is, and where the dimensions
+/// of the actual are declared.
+struct Scopes {
+    port: Vec<crate::elab::plan::ScopeId>,
+    connection: Vec<crate::elab::plan::ScopeId>,
+    declared: Vec<crate::elab::plan::ScopeId>,
+}
+
+/// The generate scopes of the plan below the scopes `under`, reached through
+/// generate scopes only, whose construct stands at `construct`: the block a
+/// conditional took there, or the iterations of a loop. A loop that is the
+/// branch of a conditional has a scope for the branch and one per iteration,
+/// all from the construct's node (IEEE 1800 clause 27).
+fn nested_blocks(
+    plan: &crate::elab::plan::Plan,
+    under: &[crate::elab::plan::ScopeId],
+    construct: super::TextRange,
+) -> Vec<crate::elab::plan::ScopeId> {
+    let mut found = Vec::new();
+    let mut stack = under.to_vec();
+    while let Some(id) = stack.pop() {
+        for &child in &plan.scopes[id].children {
+            if !matches!(
+                plan.scopes[child].kind,
+                crate::elab::plan::ScopeKind::Generate { .. }
+            ) {
+                continue;
+            }
+            if plan.scopes[child]
+                .node
+                .as_ref()
+                .is_some_and(|node| node.text_range() == construct)
+            {
+                found.push(child);
+            }
+            stack.push(child);
+        }
+    }
+    found
 }
 
 /// What a path resolved to.
@@ -2128,6 +2266,12 @@ impl Builder {
                 .iter()
                 .filter(|select| !is_range(select))
                 .count(),
+            ranges: segment
+                .selects
+                .iter()
+                .filter(|select| is_range(select))
+                .cloned()
+                .collect(),
         })
     }
 
@@ -2446,12 +2590,20 @@ impl Builder {
         })
     }
 
-    fn hierarchy_rank(&self, symbol: SymbolId) -> usize {
-        let decl = &self.symbols[symbol].node;
-        // Instantiations and interface-typed declarators use different syntax nodes.
-        decl.children()
+    /// The unpacked dimensions a declaration writes, in order: those of an
+    /// instance array, of an array of interface ports or of an array
+    /// variable. Instantiations and interface-typed declarators use different
+    /// syntax nodes.
+    pub(super) fn dimensions_of(&self, symbol: SymbolId) -> Vec<SyntaxNode> {
+        self.symbols[symbol]
+            .node
+            .children()
             .filter(|child| matches!(child.kind(), DIMENSION | UNPACKED_DIMENSION))
-            .count()
+            .collect()
+    }
+
+    pub(super) fn hierarchy_rank(&self, symbol: SymbolId) -> usize {
+        self.dimensions_of(symbol).len()
     }
 
     fn describe_scope(&self, scope: ScopeId) -> String {
@@ -2801,7 +2953,7 @@ impl Builder {
         let Some(last) = parsed.segments.last() else {
             return Connection::Unresolved;
         };
-        self.classify(port, last, &parsed.text(), resolved)
+        self.classify(port, last, &parsed.text(), resolved, site, scope)
     }
 
     /// `.p` or `.*`: the name of the port, read where the instantiation is
@@ -2838,20 +2990,23 @@ impl Builder {
         let mut resolved =
             Resolved::single(Some(Target::Symbol(symbol)), self.instances[site].parent);
         resolved.array = self.array_at(&Cursor::Symbol(symbol), &last);
-        self.classify(port, &last, name, resolved)
+        self.classify(port, &last, name, resolved, site, scope)
     }
 
     /// Whether what the expression connected to `port` gives the port an
     /// interface: `resolved` is what the expression's path resolved to, with
     /// the arrayed instance or the generate block it resolves through and
     /// the interface array it denotes, `last` its last name and `written`
-    /// its text (§25.3).
+    /// its text (§25.3). The port is a port of the instance `site`, and the
+    /// connection is written in the scope `scope` of the instance above it.
     fn classify(
         &mut self,
         port: SymbolId,
         last: &Segment,
         written: &str,
         resolved: Resolved,
+        site: InstanceId,
+        scope: ScopeId,
     ) -> Connection {
         let Resolved {
             target,
@@ -2860,7 +3015,12 @@ impl Builder {
             array,
             ..
         } = resolved;
-        let at = last.node.text_range();
+        let at = At {
+            read_in: owner,
+            site,
+            scope,
+        };
+        let place = last.node.text_range();
         let denoted = match target {
             Some(Target::Instance(id)) => match self.instances[id].element {
                 Some(element) if self.is_interface(element) => Denoted {
@@ -2872,7 +3032,7 @@ impl Builder {
                     what: "an instance",
                     cursor: Cursor::Instance(id),
                 },
-                Some(element) => return self.instance_of(element, written, at),
+                Some(element) => return self.instance_of(element, written, place),
                 None => return Connection::Unresolved,
             },
             Some(Target::Symbol(id)) => {
@@ -2896,7 +3056,7 @@ impl Builder {
                     SymbolKind::Instance {
                         target: Some(element),
                         gate: false,
-                    } => return self.instance_of(*element, written, at),
+                    } => return self.instance_of(*element, written, place),
                     SymbolKind::Instance {
                         target: None,
                         gate: false,
@@ -2938,7 +3098,7 @@ impl Builder {
                     SymbolKind::Element(element) => {
                         return self.other(
                             written,
-                            at,
+                            place,
                             format!(
                                 "the definition of {} `{}`, not an instance of it",
                                 self.elements[*element].kind.as_str(),
@@ -2946,18 +3106,26 @@ impl Builder {
                             ),
                         );
                     }
-                    kind => return self.other(written, at, kind.as_str().to_owned()),
+                    kind => return self.other(written, place, kind.as_str().to_owned()),
                 }
             }
             Some(Target::Scope(scope)) => {
-                return self.other(written, at, self.describe_scope(scope));
+                return self.other(written, place, self.describe_scope(scope));
             }
             Some(Target::Member(_) | Target::Builtin) => {
-                return self.other(written, at, "a member of a value".to_owned());
+                return self.other(written, place, "a member of a value".to_owned());
             }
             None => return Connection::Unresolved,
         };
-        self.suits(port, denoted, last, written, through, array)
+        // The forbidden hop is refused whatever the last name denotes (§25.3).
+        if let Some(through) = through {
+            return Connection::Wrong(Problem {
+                written: written.to_owned(),
+                at: through.at,
+                kind: ProblemKind::Through(through.what),
+            });
+        }
+        self.suits(port, denoted, last, written, array, at)
     }
 
     /// The view exposed by a port at its declaring instance (§25.3, §25.5.3).
@@ -3014,21 +3182,23 @@ impl Builder {
         self.elements[element].kind == ElementKind::Interface
     }
 
-    /// Whether what the expression denotes suits the port `port`: the port
-    /// declares that interface, or, being generic, declares no modport the
-    /// interface lacks (§25.3.3). A hierarchical reference to an interface
-    /// shall not resolve through an arrayed instance or a generate block
-    /// (§25.3). An array is connected by one single index per dimension,
-    /// unless the port is an array of interface ports itself, which takes
-    /// an actual with as many dimensions as it declares.
+    /// Whether what the expression denotes suits the port `port`, which it
+    /// does not resolve through an arrayed instance or a generate block to
+    /// reach (§25.3): the port declares that interface, or, being generic,
+    /// declares no modport the interface lacks (§25.3.3). An array is
+    /// connected by one single index per dimension, unless the port is an
+    /// array of interface ports itself, which takes an actual with as many
+    /// dimensions as it declares, each of the size of the dimension of the
+    /// port it corresponds to (§23.3.3.5). `at` is where the expression was
+    /// read and the port connected.
     fn suits(
         &self,
         port: SymbolId,
         mut denoted: Denoted,
         last: &Segment,
         written: &str,
-        through: Option<Through>,
         array: Option<Array>,
+        at: At,
     ) -> Connection {
         let SymbolKind::InterfacePort {
             interface: declared,
@@ -3045,9 +3215,6 @@ impl Builder {
                 kind,
             })
         };
-        if let Some(through) = through {
-            return wrong(through.at, ProblemKind::Through(through.what));
-        }
         if let Some(problem) = self.indexed(&denoted.cursor, last, written) {
             // An array actual may be a subarray or slice, but every supplied
             // select still needs a dimension on the declaration.
@@ -3076,17 +3243,173 @@ impl Builder {
                 );
             }
         }
-        // An array of interface ports takes an actual with as many
-        // dimensions as it declares (§25.3).
-        if let Some(remaining) = array.map(Array::remaining) {
+        // An array of interface ports takes an actual with as many dimensions
+        // as it declares, each of the size of the dimension of the port it
+        // corresponds to (§23.3.3.5).
+        if let Some(array) = array {
+            let remaining = array.remaining();
             if remaining != self.hierarchy_rank(port) {
                 return wrong(last.node.text_range(), ProblemKind::Dimensions(remaining));
+            }
+            if remaining > 0 {
+                if let Some((port_sizes, actual_sizes)) =
+                    self.different_sizes(port, &denoted.cursor, &array, at)
+                {
+                    return wrong(
+                        last.node.text_range(),
+                        ProblemKind::Size {
+                            port: port_sizes,
+                            actual: actual_sizes,
+                        },
+                    );
+                }
             }
         }
         if modport.is_some() {
             denoted.binding.modport.clone_from(modport);
         }
         Connection::Interface(denoted.binding)
+    }
+
+    /// The sizes of the dimensions of the port and of the actual when a
+    /// dimension of the actual has another size than the dimension of the
+    /// port it corresponds to (IEEE 1800 §23.3.3.5): `cursor` is what the
+    /// actual's path ended at, and `array` the dimensions of the interface
+    /// array on that path with its selects; `at` is where the expression was
+    /// read and the port connected. The dimensions that remain were
+    /// counted to be as many as the port declares. `None` when every
+    /// dimension agrees, and when a size is not read: it is the value of a
+    /// constant expression, which the elaboration plan gives in each scope
+    /// that elaborates the expression in, and nowhere else.
+    ///
+    /// A loop that repeats the instantiation may give the port one size in
+    /// an iteration and another in the next, the actual likewise, so the
+    /// two are read in the scopes the plan elaborates together: the scope of
+    /// the connection and that of the actual's declaration are the ones
+    /// enclosing the scope of the port's instance.
+    fn different_sizes(
+        &self,
+        port: SymbolId,
+        cursor: &Cursor,
+        array: &Array,
+        at: At,
+    ) -> Option<(Vec<i128>, Vec<i128>)> {
+        let plan = self.plan.as_ref()?;
+        let (declared, written_in) = self.declaration_of(cursor, at.read_in)?;
+        let parent = self.instances[at.site].parent?;
+        let scopes = Scopes {
+            port: self.plan_scopes_in(plan, at.site, self.symbols[port].scope),
+            connection: self.plan_scopes_in(plan, parent, at.scope),
+            declared: self.plan_scopes_in(plan, written_in, self.symbols[declared].scope),
+        };
+        if scopes.port.is_empty() || scopes.connection.is_empty() || scopes.declared.is_empty() {
+            return None;
+        }
+        let port_dimensions = self.dimensions_of(port);
+        let dimensions = self.dimensions_of(declared);
+        // A single index consumes a dimension; a range keeps its dimension,
+        // of the size the range selects, which is written at the connection.
+        let unselected = array.selected + array.ranges.len();
+        let mut mismatched = None;
+        for scope in &scopes.port {
+            let port_sizes = port_dimensions
+                .iter()
+                .map(|dimension| dimension_size(plan, *scope, dimension))
+                .collect::<Option<Vec<_>>>()?;
+            let connection = scopes
+                .connection
+                .iter()
+                .copied()
+                .find(|connection| within(plan, *scope, *connection))?;
+            // The declaration is written in the scope that encloses the
+            // connection when the actual is the instantiating element's own,
+            // and in one that the connection's scope encloses when the
+            // actual is declared in an instance below it.
+            let enclosing = scopes.declared.iter().copied().find(|declared| {
+                if written_in == parent {
+                    within(plan, connection, *declared)
+                } else {
+                    within(plan, *declared, connection)
+                }
+            })?;
+            let mut actual = Vec::with_capacity(port_sizes.len());
+            for select in &array.ranges {
+                actual.push(range_size(plan, connection, select));
+            }
+            for dimension in dimensions.iter().skip(unselected) {
+                actual.push(dimension_size(plan, enclosing, dimension));
+            }
+            // A size the plan does not read leaves the comparison to the
+            // elaboration; an iteration that differs is reported.
+            if let Some(actual) = actual.into_iter().collect::<Option<Vec<_>>>() {
+                if actual != port_sizes {
+                    mismatched = mismatched.or(Some((port_sizes, actual)));
+                }
+            }
+        }
+        mismatched
+    }
+
+    /// The declaration whose dimensions give the actual its own, and the
+    /// instance they are written in: an interface instance, or an array a
+    /// modport selects a view of, is declared in the instance above it; an
+    /// interface port is declared in the element of the instance it is read
+    /// in.
+    fn declaration_of(
+        &self,
+        cursor: &Cursor,
+        owner: Option<InstanceId>,
+    ) -> Option<(SymbolId, InstanceId)> {
+        match cursor {
+            Cursor::Instance(id) | Cursor::Modport(_, Some(id)) => {
+                Some((self.instances[*id].symbol?, self.instances[*id].parent?))
+            }
+            Cursor::Interface {
+                port,
+                site: Some(id),
+                ..
+            } => Some((*port, *id)),
+            Cursor::Symbol(id) => Some((*id, owner?)),
+            _ => None,
+        }
+    }
+
+    /// The scopes of the plan where the names scope `scope` is elaborated in
+    /// the instance `instance`: those of the instance when the scope is the
+    /// one of its element, else those of the generate blocks below them
+    /// whose constructs enclose the scope, nested as in the source.
+    fn plan_scopes_in(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        instance: InstanceId,
+        scope: ScopeId,
+    ) -> Vec<crate::elab::plan::ScopeId> {
+        let Some(element) = self.instances[instance].element else {
+            return Vec::new();
+        };
+        // The generate constructs between the element and the scope,
+        // outermost first.
+        let mut constructs = Vec::new();
+        let mut current = scope;
+        while current != self.elements[element].scope {
+            let Some(construct) = self.generate_sources.get(&current) else {
+                return Vec::new();
+            };
+            constructs.push(*construct);
+            let Some(parent) = self.scopes[current].parent else {
+                return Vec::new();
+            };
+            current = parent;
+        }
+        constructs.reverse();
+        let Some(scopes) = self.instance_scopes.get(instance) else {
+            return Vec::new();
+        };
+        let mut scopes = scopes.clone();
+        for construct in constructs {
+            scopes = nested_blocks(plan, &scopes, construct);
+        }
+        scopes
     }
 
     /// The instances of the static tree that the `INSTANCE` node declares.
@@ -3222,6 +3545,15 @@ impl Builder {
                     dimensions(self.hierarchy_rank(port))
                 )
             }
+            ProblemKind::Size {
+                port: port_sizes,
+                actual,
+            } => format!(
+                "`{}` is an array of {}; the port `{name}` of `{owner}` is an array of interface ports with {} ({written})",
+                problem.written,
+                elements(actual),
+                elements(port_sizes)
+            ),
         };
         super::Diagnostic {
             file,
