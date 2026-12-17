@@ -26,9 +26,10 @@
 //! `interface_port_disagreements_with_verilator_follow_the_standard`, the
 //! resolver follows the standard. Among the programs both refuse is an
 //! array of interface ports connected to an actual with another number of
-//! dimensions (§23.3.3.5), or with another size in one of them, and an index
+//! dimensions (§23.3.3.5), or with another size in one of them, an index
 //! of an array of interface ports that selects no element of the dimension
-//! it declares (§23.6).
+//! it declares (§23.6), and an array of interface ports with an unsized
+//! dimension, which has no size to compare (A.2.5).
 //!
 //! The programs about an ordered connection past the last port of the
 //! header (IEEE 1800 §23.3.2.1) have no interface port, so both references
@@ -927,6 +928,20 @@ fn interface_ports_agree_with_verilator() {
             ),
             verilator: "",
             ours: &[],
+        },
+        // An interface port declares unpacked dimensions, each a constant
+        // range or a constant expression (A.2.5), so that each dimension has
+        // a size to compare with the actual (§23.3.3.5). Verilator 5.054
+        // refuses the unsized dimension `[]` as well.
+        Port {
+            name: "unsized_dimension_of_an_interface_port_array",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib[]); wire w = ib[0].x; endmodule\n",
+                "module top; bus_a arr[2](); leaf u(.ib(arr)); endmodule\n",
+            ),
+            verilator: "is not an interface VAR",
+            ours: &["the interface port `ib` of `leaf` declares an unsized dimension `[]`: each dimension of an array of interface ports shall have a size"],
         },
         // An index of an array of interface ports selects an element or names
         // nothing, as an index of an instance array does (§23.6). Verilator

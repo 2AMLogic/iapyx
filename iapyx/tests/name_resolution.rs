@@ -1945,13 +1945,44 @@ fn an_index_of_an_array_of_interface_ports_the_plan_cannot_read_is_not_compared(
              module leaf(interface p[N]); {imported}wire w = p[I].x; endmodule\n{top}"
         )));
     }
-    // A dimension the header leaves unbounded has no bounds to read: its
-    // size is that of the actual, which is compared at the connection.
-    clean(&resolve(concat!(
+}
+
+// An interface port declares `{ unpacked_dimension }` (IEEE 1800 A.1.3), and
+// an unpacked dimension is a constant range or a constant expression (A.2.5);
+// the unsized dimension `[]` is that of a variable. "Each dimension of the
+// port shall have the same size as the corresponding dimension of the array
+// being connected" (§23.3.3.5), which a dimension without a size cannot.
+
+#[test]
+fn an_interface_port_array_declares_the_size_of_each_dimension() {
+    // A generic port array, one that names a modport, and one declared in
+    // the body of a non-ANSI header.
+    for (formal, declared) in [("interface p[]", ""), ("bus.m p[]", ""), ("p", "bus p[]; ")] {
+        one_error_at(
+            &format!(
+                "interface bus; wire x; modport m(input x); endinterface\n\
+                 module leaf({formal}); {declared}wire w = p[0].x; endmodule\n\
+                 module top; bus a[2](); leaf u(.p(a)); endmodule"
+            ),
+            2,
+            "[]",
+            &["error: the interface port `p` of `leaf` declares an unsized dimension `[]`: each dimension of an array of interface ports shall have a size".to_owned()],
+        );
+    }
+    // Of several dimensions, each one without a size is reported.
+    let design = resolve(concat!(
         "interface bus; wire x; endinterface\n",
-        "module leaf(interface p[]); wire w = p[2].x; endmodule\n",
-        "module top; bus a[2](); leaf u(.p(a)); endmodule",
-    )));
+        "module leaf(interface p[2][][2][]); endmodule\n",
+        "module top; bus a[2][2][2][2](); leaf u(.p(a)); endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 2, "{}", design.render());
+    assert!(
+        messages
+            .iter()
+            .all(|message| message.contains("declares an unsized dimension `[]`")),
+        "{messages:?}"
+    );
 }
 
 #[test]
@@ -3618,6 +3649,85 @@ fn a_modport_the_connection_names_restricts_a_generic_interface_port() {
     one_error(
         &design,
         &["`y` is not declared in modport `m` of interface `bus_a`, the port `ib` names (ib.y in the instance `top.u`)"],
+    );
+}
+
+// "If a port connection specifies a modport list name in both the module
+// instance and module header declaration, then the two modport list names
+// shall be identical" (IEEE 1800 §25.5).
+
+#[test]
+fn a_connection_names_the_modport_the_port_names() {
+    let bus = "interface bus; logic x, y; modport m(input x); modport n(input y); endinterface\n";
+    for (formal, connection) in [
+        ("bus.m p", ".p(a.n)"),
+        ("bus.m p", "a.n"),
+        ("interface.m p", ".p(a.n)"),
+    ] {
+        one_error(
+            &resolve(&format!(
+                "{bus}module leaf({formal}); wire w = p.x; endmodule\n\
+                 module top; bus a(); leaf u({connection}); endmodule"
+            )),
+            &["`a.n` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`, and the two shall be identical (a.n)"],
+        );
+    }
+    // The same modport at the connection and in the header, and a connection
+    // that names none, leave the port the modport it declares.
+    for (formal, connection) in [
+        ("bus.m p", ".p(a.m)"),
+        ("bus.m p", "a.m"),
+        ("bus.m p", "a"),
+        ("interface.m p", ".p(a.m)"),
+    ] {
+        let design = resolve(&format!(
+            "{bus}module leaf({formal}); wire w = p.x, z = p.y; endmodule\n\
+             module top; bus a(); leaf u({connection}); endmodule"
+        ));
+        one_error(
+            &design,
+            &["`y` is not declared in modport `m` of interface `bus`, the port `p` names (p.y)"],
+        );
+        assert!(matches!(target(&design, "p.x"), Target::Symbol(_)));
+    }
+    // A port forwarded through a port carries its modport to the connection.
+    for (forwarded, error) in [
+        (
+            "bus.n q",
+            Some("`q` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`, and the two shall be identical (q)"),
+        ),
+        ("bus.m q", None),
+    ] {
+        let design = resolve(&format!(
+            "{bus}module leaf(bus.m p); endmodule\n\
+             module mid({forwarded}); leaf u(.p(q)); endmodule\n\
+             module top; bus a(); mid m(a); endmodule"
+        ));
+        match error {
+            Some(error) => one_error(&design, &[error]),
+            None => clean(&design),
+        }
+    }
+    // A generic port takes the modport of each connection: the instance that
+    // names another than the port's is reported, and the other is not.
+    one_error_at(
+        &format!(
+            "{bus}module leaf(interface.m p); endmodule\n\
+             module top; bus a(); bus b(); leaf u(.p(a.m)); leaf v(.p(b.n)); endmodule"
+        ),
+        3,
+        "n",
+        &["error: `b.n` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`, and the two shall be identical (b.n)".to_owned()],
+    );
+    // The report is at the modport the connection names.
+    one_error_at(
+        &format!(
+            "{bus}module leaf(bus.m p); endmodule\n\
+             module top; bus a(); leaf u(.p(a.n)); endmodule"
+        ),
+        3,
+        "n",
+        &["error: `a.n` specifies modport `n` of interface `bus`".to_owned()],
     );
 }
 

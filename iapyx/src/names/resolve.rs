@@ -382,6 +382,14 @@ enum ProblemKind {
     /// The port names a modport the interface it is connected to does not
     /// declare.
     NoModport(ElementId),
+    /// The connection names a modport other than the one the port names; the
+    /// two shall be identical (§25.5): the interface, the modport the port
+    /// names and the modport the connection names.
+    OtherModport {
+        interface: ElementId,
+        declared: String,
+        named: String,
+    },
     /// The expression is a hierarchical reference that resolves through
     /// what the string names: an arrayed instance or a generate block,
     /// which the actual of an interface port shall not (§25.3).
@@ -457,6 +465,15 @@ struct At {
     read_in: Option<InstanceId>,
     site: InstanceId,
     scope: ScopeId,
+}
+
+/// Whether an unpacked dimension is the unsized `[]`: no range, no size,
+/// and neither `$` nor `*` (IEEE 1800 A.2.5).
+fn is_unsized(dimension: &SyntaxNode) -> bool {
+    !dimension
+        .children_with_tokens()
+        .any(|child| matches!(child.kind(), DOLLAR | STAR))
+        && ast::exprs(dimension).next().is_none()
 }
 
 /// The bounds of an unpacked dimension of a fixed-size array, `[size]` or
@@ -869,12 +886,43 @@ impl Builder {
                 self.finalize_ports(element);
             }
         }
+        self.check_port_dimensions();
         self.resolve_type_members();
         self.resolve_targets();
         self.check_recursion();
         self.build_instances();
         for scope in other {
             self.resolve_names(scope);
+        }
+    }
+
+    /// An interface port declares unpacked dimensions (IEEE 1800 A.1.3),
+    /// each a constant range or a constant expression (A.2.5), so that each
+    /// dimension of the port has a size to compare with the dimension of the
+    /// array connected to it (§23.3.3.5). The unsized dimension `[]`, that of
+    /// a variable, is reported where it is written.
+    fn check_port_dimensions(&mut self) {
+        for symbol in 0..self.symbols.len() {
+            let declaration = &self.symbols[symbol];
+            if !matches!(declaration.kind, SymbolKind::InterfacePort { .. }) {
+                continue;
+            }
+            let file = declaration.file;
+            let port = declaration.name.clone();
+            let owner = self
+                .element_of(declaration.scope)
+                .map_or(String::new(), |element| self.elements[element].name.clone());
+            for dimension in self.dimensions_of(symbol) {
+                if is_unsized(&dimension) {
+                    self.error(
+                        file,
+                        dimension.text_range(),
+                        format!(
+                            "the interface port `{port}` of `{owner}` declares an unsized dimension `[]`: each dimension of an array of interface ports shall have a size"
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -3874,6 +3922,20 @@ impl Builder {
                 }
             }
         }
+        // A connection that names a modport names the one the port names
+        // (§25.5).
+        if let (Some(declared), Some(named)) = (modport, denoted.binding.modport.as_deref()) {
+            if named != declared {
+                return wrong(
+                    last.node.text_range(),
+                    ProblemKind::OtherModport {
+                        interface: denoted.binding.interface,
+                        declared: declared.clone(),
+                        named: named.to_owned(),
+                    },
+                );
+            }
+        }
         if modport.is_some() {
             denoted.binding.modport.clone_from(modport);
         }
@@ -4137,6 +4199,15 @@ impl Builder {
             }
             ProblemKind::NoModport(interface) => format!(
                 "interface `{}` has no modport `{modport}`, which the port `{name}` of `{owner}` names ({written})",
+                self.elements[*interface].name
+            ),
+            ProblemKind::OtherModport {
+                interface,
+                declared,
+                named,
+            } => format!(
+                "`{}` specifies modport `{named}` of interface `{}`; the port `{name}` of `{owner}` specifies modport `{declared}`, and the two shall be identical ({written})",
+                problem.written,
                 self.elements[*interface].name
             ),
             ProblemKind::Through(what) => format!(
