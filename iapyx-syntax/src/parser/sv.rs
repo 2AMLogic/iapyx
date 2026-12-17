@@ -15,7 +15,7 @@ use alloc::format;
 
 use crate::syntax_kind::SyntaxKind::{self, *};
 
-use super::{is_compound_assignment, ExprContext, GenerateContext, Parser};
+use super::{is_compound_assignment, ConcatContext, ExprContext, GenerateContext, Parser};
 
 /// What opens a description at the compilation-unit scope.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -865,7 +865,7 @@ impl<'s> Parser<'s> {
             self.complete(mark);
         } else if self.at(LBRACE) {
             let mark = self.start(PORT);
-            self.concat();
+            self.concat(ConcatContext::Bare);
             self.complete(mark);
         } else if self.at_any(&[IDENT, ESCAPED_IDENT]) {
             let mark = self.start(PORT);
@@ -1780,7 +1780,7 @@ impl<'s> Parser<'s> {
                 if self.at(LBRACE) {
                     // `'{3{1}}`: a replication whose count stands bare.
                     self.open_before(start, REPLICATION);
-                    self.concat();
+                    self.concat(ConcatContext::Bare);
                     self.complete(start);
                 }
             }

@@ -99,7 +99,8 @@ impl Elaborator<'_> {
                     parts.push(self.written(ctx, &written));
                 }
                 let kind = ExprKind::Concat(parts.into_boxed_slice());
-                self.builder.add_expr(Expr { kind, loc })
+                let concat = self.builder.add_expr(Expr { kind, loc });
+                self.selects(ctx, node, concat, loc)
             }
             REPLICATION => self.replication(ctx, node),
             CALL => {
@@ -181,13 +182,14 @@ impl Elaborator<'_> {
         for written in ast::all_exprs(operand.syntax().clone()) {
             parts.push(self.written(ctx, &written));
         }
-        self.builder.add_expr(Expr {
+        let replication = self.builder.add_expr(Expr {
             kind: ExprKind::Replicate {
                 count,
                 parts: parts.into_boxed_slice(),
             },
             loc,
-        })
+        });
+        self.selects(ctx, node, replication, loc)
     }
 
     // ---- names ----------------------------------------------------------
@@ -230,11 +232,20 @@ impl Elaborator<'_> {
         if !self.check_reference_order(object, loc) {
             return self.unread_expr(loc);
         }
-        let mut id = self.builder.add_expr(Expr {
+        let base = self.builder.add_expr(Expr {
             kind: ExprKind::Ref(object),
             loc,
         });
-        for select in path.selects() {
+        self.selects(ctx, node, base, loc)
+    }
+
+    /// The `[ ... ]` after a name, a concatenation or a replication, each a
+    /// select of what precedes it. The operands of a concatenation or of a
+    /// replication are one unsigned vector (IEEE 1800-2017 Annex A.8.1,
+    /// A.8.4; §11.4.12), read as a select reads a name (§11.5.1).
+    fn selects(&mut self, ctx: Ctx, node: &SyntaxNode, base: ExprId, loc: Loc) -> ExprId {
+        let mut id = base;
+        for select in node.child_nodes(SELECT) {
             let select_loc = self.loc(&select);
             let kind = match self.select(ctx, &select, id) {
                 Some(select) => ExprKind::Select { base: id, select },

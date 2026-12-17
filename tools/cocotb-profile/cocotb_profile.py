@@ -16,7 +16,8 @@ clock, and what waveform dumping adds. The results and their method are in
     cocotb_profile.py report <result.json>...              the tables of the document
 
 `run` reads the designs from corpus/manifest.toml through tools/corpus/corpus
-and runs each the way tools/corpus/cocotb_run.py does: built and tested by
+and runs each the way tools/corpus/cocotb_run.py does: built through the one
+cocotb build call both take from tools/cocotb_build.py, and tested by
 cocotb_tools.runner with the entry's recipe, never edited. Two subcommands
 run under the venv's Python, one simulator process each: `build` compiles the
 design once and `test` runs one sample with the profiler's variables set.
@@ -81,6 +82,12 @@ def cocotb_lib(python):
 def corpus_module():
     """tools/corpus/corpus as a module: the manifest, the fetch and the oracle paths."""
     return load_module("iapyx_corpus", CORPUS)
+
+
+def cocotb_build_module():
+    """tools/cocotb_build.py as a module: the cocotb build call that the
+    profiler and tools/corpus/cocotb_run.py share."""
+    return load_module("cocotb_build", HERE.parent / "cocotb_build.py")
 
 
 # ------------------------------------------------------------------ samples
@@ -179,22 +186,10 @@ def load_recipe(path):
 
 
 def build_design(runner, recipe, always):
-    build = Path.cwd()
-    build_args = list(recipe["build_args"])
-    if recipe["sim"] == "verilator" and "--timing" not in build_args:
-        build_args.append("--timing")
-    runner.build(
-        sources=[Path(s) for s in recipe["sources"]],
-        includes=[Path(i) for i in recipe["includes"]],
-        defines=recipe["defines"],
-        parameters=recipe["parameters"],
-        build_args=build_args,
-        hdl_toplevel=recipe["top"],
-        build_dir=build,
-        always=always,
-        waves=recipe["waves"],
-        log_file=build / "build.log",
-    )
+    """Build the recipe's design into the working directory, through the
+    build call tools/corpus/cocotb_run.py makes too. `always` is the
+    runner's rebuild policy: a sample reuses what `build` compiled."""
+    cocotb_build_module().build(runner, recipe, Path.cwd(), always=always, waves=recipe["waves"])
 
 
 def cmd_build(args):
