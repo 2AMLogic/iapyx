@@ -698,7 +698,7 @@ impl Builder {
             let parsed = path::parse(&pending.node);
             let binding = if parsed.segments.len() > 1 {
                 let Resolved { target, .. } =
-                    self.resolve_path(scope, file, &pending.node, &parsed, false);
+                    self.resolve_path(scope, file, &pending.node, &parsed, false, None);
                 match target {
                     Some(Target::Symbol(id)) => Ok(id),
                     Some(Target::Scope(id)) if self.scopes[id].kind == ScopeKind::Class => {
@@ -1099,7 +1099,7 @@ impl Builder {
             // resolve; only the base binding is wanted here.
             let reported = self.diagnostics.len();
             let Resolved { target, .. } =
-                self.resolve_path(scope, file, path.syntax(), &parsed, false);
+                self.resolve_path(scope, file, path.syntax(), &parsed, false, None);
             self.diagnostics.truncate(reported);
             let class = match target {
                 Some(Target::Symbol(symbol)) => match self.symbols[symbol].kind {
@@ -1594,7 +1594,7 @@ impl Builder {
             mut target,
             instance,
             mut sites,
-        } = self.resolve_path(scope, file, &actual, &parsed, false);
+        } = self.resolve_path(scope, file, &actual, &parsed, false, None);
         let wrong_kind = match target {
             Some(Target::Symbol(id) | Target::Member(id)) => match &self.symbols[id].kind {
                 SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => None,
@@ -1733,7 +1733,7 @@ impl Builder {
             target,
             instance,
             sites,
-        } = self.resolve_path(scope, file, &node, &parsed, is_call);
+        } = self.resolve_path(scope, file, &node, &parsed, is_call, None);
         self.references.push(Reference {
             node,
             scope,
@@ -1751,6 +1751,7 @@ impl Builder {
         node: &SyntaxNode,
         parsed: &Path,
         is_call: bool,
+        site: Option<InstanceId>,
     ) -> Resolved {
         let mut segments = parsed.segments.iter();
         let Some(first) = segments.next() else {
@@ -1771,9 +1772,10 @@ impl Builder {
         }
         let text = parsed.text();
         let head = match first.keyword {
-            Some("local") if parsed.links[0] == Link::Scope => {
-                Head::Lexical(Some(Cursor::Scope(scope, self.site(scope))))
-            }
+            Some("local") if parsed.links[0] == Link::Scope => Head::Lexical(Some(Cursor::Scope(
+                scope,
+                site.or_else(|| self.site(scope)),
+            ))),
             Some("this") if parsed.links[0] == Link::Member => {
                 Head::Lexical(self.class_context(scope, file, first, &text, false))
             }
@@ -1800,7 +1802,7 @@ impl Builder {
             _ if parsed.links[0] == Link::Scope => {
                 Head::Lexical(self.scope_link(scope, file, &text, first))
             }
-            _ => self.head(scope, file, &text, first),
+            _ => self.head(scope, file, &text, first, site),
         };
         match head {
             Head::Lexical(None) => Resolved::single(None, None),
@@ -2073,11 +2075,18 @@ impl Builder {
     /// then upward through the enclosing instances (§23.8). A generic
     /// interface port is read in each instance of the element the name is
     /// written in, through the connection of the port there (§25.3.3).
-    fn head(&mut self, scope: ScopeId, file: FileId, text: &str, first: &Segment) -> Head {
+    fn head(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        text: &str,
+        first: &Segment,
+        site: Option<InstanceId>,
+    ) -> Head {
         let found = self.lookup(scope, &first.text, self.used(file, &first.node));
         match found {
             Ok(symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Element(id) if self.elements[id].kind.is_instantiated()) => {
-                Head::Each(self.upward(scope, file, text, first, &Miss::NotFound))
+                Head::Each(self.upward(scope, file, text, first, &Miss::NotFound, site))
             }
             Ok(symbol)
                 if matches!(
@@ -2085,21 +2094,22 @@ impl Builder {
                     SymbolKind::InterfacePort { generic: true, .. }
                 ) =>
             {
-                Head::Each(self.generic_port(scope, file, text, first, symbol))
+                Head::Each(self.generic_port(scope, file, text, first, symbol, site))
             }
             Ok(symbol) => {
+                let site = site.or_else(|| self.site(scope));
                 if let SymbolKind::ConditionalScope(branches) = &self.symbols[symbol].kind {
                     if let Some(branch) =
                         std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
                             .find(|id| branches.contains(id))
                     {
-                        return Head::Lexical(Some(Cursor::Scope(branch, self.site(scope))));
+                        return Head::Lexical(Some(Cursor::Scope(branch, site)));
                     }
                 }
-                Head::Lexical(self.cursor_of(symbol, self.site(scope)))
+                Head::Lexical(self.cursor_of(symbol, site))
             }
             Err(miss @ (Miss::NotFound | Miss::DeclaredLater(_))) => {
-                Head::Each(self.upward(scope, file, text, first, &miss))
+                Head::Each(self.upward(scope, file, text, first, &miss, site))
             }
             Err(miss) => {
                 self.miss(file, &first.node, &first.text, miss);
@@ -2108,11 +2118,17 @@ impl Builder {
         }
     }
 
-    /// The instances in which a name written in `scope` is read: each
-    /// instance of the element the scope belongs to, an instance of an
-    /// inactive generate branch excluded. A name written outside every
-    /// instantiated element is read once, from `$root`.
-    fn reference_sites(&self, scope: ScopeId) -> &[InstanceId] {
+    /// A connection is read in its enclosing instance. Other names are
+    /// read in each active instance of the scope's element, or once from
+    /// `$root` when written outside an instantiated element.
+    fn reference_sites<'a>(
+        &'a self,
+        scope: ScopeId,
+        site: &'a Option<InstanceId>,
+    ) -> &'a [InstanceId] {
+        if site.is_some() {
+            return site.as_slice();
+        }
         match self.element_of(scope) {
             Some(element)
                 if !self.sites_of.is_empty() && self.elements[element].kind.is_instantiated() =>
@@ -2137,11 +2153,12 @@ impl Builder {
         text: &str,
         first: &Segment,
         port: SymbolId,
+        site: Option<InstanceId>,
     ) -> Vec<(InstanceId, Option<Cursor>)> {
         if self.sites_of.is_empty() {
             return Vec::new();
         }
-        let sites = self.reference_sites(scope).to_vec();
+        let sites = self.reference_sites(scope, &site).to_vec();
         let mut found = Vec::with_capacity(sites.len());
         let mut open = Vec::new();
         for site in sites {
@@ -2339,9 +2356,12 @@ impl Builder {
         expr: &SyntaxNode,
     ) -> Connection {
         let parsed = path::parse(expr);
-        // The names of the expression are for its own reference to report.
+        // Read the actual in the instance where this instantiation occurs.
+        // Its own reference reports any name-resolution diagnostics.
+        let enclosing = self.instances[site].parent;
         let before = self.diagnostics.len();
-        let Resolved { target, .. } = self.resolve_path(scope, file, expr, &parsed, false);
+        let Resolved { target, .. } =
+            self.resolve_path(scope, file, expr, &parsed, false, enclosing);
         self.diagnostics.truncate(before);
         let Some(last) = parsed.segments.last() else {
             return Connection::Unresolved;
@@ -2686,9 +2706,10 @@ impl Builder {
         text: &str,
         first: &Segment,
         miss: &Miss,
+        site: Option<InstanceId>,
     ) -> Vec<(InstanceId, Option<Cursor>)> {
         let name = first.text.as_str();
-        let sites = self.reference_sites(scope);
+        let sites = self.reference_sites(scope, &site);
         let found: Vec<(InstanceId, Option<Cursor>)> = sites
             .iter()
             .map(|&site| {

@@ -228,6 +228,7 @@ standard:
 | `assign z = ib.x` in a module under `mid(interface ib)` | An upward name reaches a generic port of an enclosing instance, and has there the interface of its connection (§23.8, §25.3.3). | Reject, cannot find `ib` |
 | `.ib(top.a)` | The actual of an interface port connection may be a hierarchical reference to an interface instance (§25.3). | Reject, `Expected an interface but 'a' is not an interface` |
 | `leaf u(a.m)` with `ib.y` read, `y` outside the modport; the same as `leaf u(.ib(a.m))` | A modport the connection names restricts the members the port reaches (§25.5.3). | Accept |
+| `leaf u(p.m)` inside `mid(interface p)`, with `q.x` read in `leaf(interface q)` | The connected interface in each instance of `mid` supplies `m` (§25.3.3), and `q` reaches the members of that modport (§25.5.3). | Reject at `p.m`, `Expected an interface`, even when the only instance supplies a modport exposing `x`. |
 
 A connection by position is read as one by name. The examples of §25.5.3
 and §25.5.4 connect a modport to a generic interface port that way, and the

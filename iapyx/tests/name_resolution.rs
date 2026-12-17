@@ -1523,6 +1523,77 @@ fn a_generic_interface_port_connected_by_position_has_the_interface_at_its_posit
 }
 
 #[test]
+fn a_forwarded_modport_resolves_in_each_enclosing_instance() {
+    for actual in ["p.m", ".q(p.m)"] {
+        let design = resolve(&format!(
+            "interface bus_a; wire x; modport m(input x); endinterface\n\
+             interface bus_b; wire y; modport m(input y); endinterface\n\
+             module leaf(interface q); wire w = q.x; endmodule\n\
+             module mid(interface p); leaf u({actual}); endmodule\n\
+             module top; bus_a a(); bus_b b(); mid first(a); mid second(b); endmodule",
+        ));
+        one_error(
+            &design,
+            &["t.sv:3:38: error: `x` is not declared in interface `bus_b` (q.x in the instance `top.second.u`)"],
+        );
+        assert_eq!(
+            resolved_in(&design, "q.x"),
+            [
+                (
+                    "top.first.u".to_owned(),
+                    Some(interface_member(&design, "bus_a", "x"))
+                ),
+                ("top.second.u".to_owned(), None),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_forwarded_modport_is_checked_against_a_typed_port_in_each_instance() {
+    let design = resolve(concat!(
+        "interface bus_a; wire x; modport m(input x); endinterface\n",
+        "interface bus_b; wire y; modport m(input y); endinterface\n",
+        "module leaf(bus_a q); endmodule\n",
+        "module mid(interface p); leaf u(p.m); endmodule\n",
+        "module top; bus_a a(); bus_b b(); mid first(a); mid second(b); endmodule",
+    ));
+    one_error(
+        &design,
+        &["`p.m` is a modport of interface `bus_b`; the port `q` of `leaf` is an instance of interface `bus_a` (p.m in the instance `top.second.u`)"],
+    );
+}
+
+#[test]
+fn a_hierarchical_interface_actual_resolves_in_each_enclosing_instance() {
+    let design = resolve(concat!(
+        "interface bus_a; wire x; endinterface\n",
+        "interface bus_b; wire y; endinterface\n",
+        "module holder_a; bus_a a(); endmodule\n",
+        "module holder_b; bus_b a(); endmodule\n",
+        "module leaf(interface q); wire w = q.x; endmodule\n",
+        "module mid; leaf u(holder.a); endmodule\n",
+        "module left; holder_a holder(); mid m(); endmodule\n",
+        "module right; holder_b holder(); mid m(); endmodule\n",
+        "module top; left first(); right second(); endmodule",
+    ));
+    one_error(
+        &design,
+        &["t.sv:5:38: error: `x` is not declared in interface `bus_b` (q.x in the instance `top.second.m.u`)"],
+    );
+    assert_eq!(
+        resolved_in(&design, "q.x"),
+        [
+            (
+                "top.first.m.u".to_owned(),
+                Some(interface_member(&design, "bus_a", "x"))
+            ),
+            ("top.second.m.u".to_owned(), None),
+        ]
+    );
+}
+
+#[test]
 fn the_examples_of_the_standard_connect_a_modport_to_a_generic_port_by_position() {
     // §25.5.3: a modport of an interface instance is connected to a generic
     // interface port by position, and its members are read through it.

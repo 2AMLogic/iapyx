@@ -1084,5 +1084,16 @@ fn interface_port_disagreements_with_verilator_follow_the_standard() {
             verilator: "",
             ours: &["`y` is not declared in modport `m` of interface `bus_a`, the port `ib` names (ib.y)"],
         },
+        Port {
+            name: "modport_forwarded_from_a_generic_interface_port",
+            program: concat!(
+                "interface bus_a; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface q); wire w = q.x; endmodule\n",
+                "module mid(interface p); leaf u(p.m); endmodule\n",
+                "module top; bus_a a(); mid first(a); endmodule\n",
+            ),
+            verilator: "Expected an interface but '' is not an interface",
+            ours: &[],
+        },
     ]);
 }
