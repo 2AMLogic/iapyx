@@ -1172,6 +1172,12 @@ impl Evaluator<'_> {
                 ));
             };
             let values = all_exprs(list.syntax().clone()).count() as u128;
+            if values == 0 {
+                return Err(self.error(
+                    list.syntax().text_range(),
+                    "the repeated list in an assignment pattern shall contain at least one expression",
+                ));
+            }
             let sum = times
                 .checked_mul(values)
                 .and_then(|values| total.checked_add(values));

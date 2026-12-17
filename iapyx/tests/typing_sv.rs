@@ -7741,6 +7741,17 @@ fn replicated_assignment_patterns_report_the_count_before_the_values() {
     }
 }
 
+#[test]
+fn replicated_assignment_patterns_reject_an_empty_list() {
+    for declaration in [
+        "localparam int A[1] = '{2{}, 7};",
+        "localparam int A[1] = '{2{}};",
+        "typedef struct { int a; } s_t; s_t S = '{7, 0{}};",
+    ] {
+        one_error_at(declaration, "{}", "shall contain at least one expression");
+    }
+}
+
 /// The initializer of a variable is typed, not evaluated: a replicated
 /// pattern in one has each copy typed in the type of its element, and its
 /// count and its number of values are checked as a constant's are.
