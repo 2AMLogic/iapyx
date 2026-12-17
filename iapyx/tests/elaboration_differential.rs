@@ -18,7 +18,9 @@
 //! Two sets hold the programs one reference does not read: `ICARUS_ONLY`,
 //! compared with Icarus Verilog, and `VERILATOR_ONLY`, compared with
 //! Verilator. Each program names the disagreement, which is recorded in
-//! `elaboration-coverage.md`.
+//! `elaboration-coverage.md`. A fourth test pins one disagreement on its
+//! own: a parameter that reads a specparam, which Verilator rejects and
+//! Icarus Verilog compiles with a warning, and which elaboration rejects.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -426,6 +428,25 @@ endmodule"#,
         ),
         Language::SystemVerilog,
     ),
+    (
+        "specparams",
+        concat!(
+            "module leaf; specparam t = 7; initial $display(\"%m t=%0d\", t); endmodule\n",
+            "module top;\n",
+            "  specparam \\D = 50, E = \\D * 2;\n",
+            "  specparam [7:0] M = 300;\n",
+            "  specparam T = 1:2:3;\n",
+            "  parameter P = 3;\n",
+            "  function integer width_of_m(); return $bits(M); endfunction\n",
+            "  localparam N = $bits(M), F = width_of_m();\n",
+            "  wire [$bits(M)-1:0] w;\n",
+            "  assign #D w = 1;\n",
+            "  leaf u();\n",
+            "  initial begin #E; $display(\"%m D=%0d E=%0d M=%0d T=%0d P=%0d N=%0d F=%0d\", D, E, M, T, P, N, F); end\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
 ];
 
 /// Programs where iapyx follows Icarus Verilog and Verilator rejects the
@@ -548,6 +569,27 @@ const ICARUS_ONLY: &[(&str, &str, &str)] = &[
             "endmodule\n",
         ),
         "Icarus Verilog 13.0 converts the unknown bits to zero and prints -123; Verilator 5.050 prints X",
+    ),
+    (
+        "a specparam supplies a replication count in a subsequent size query",
+        concat!(
+            "module top;\n",
+            "  specparam [7:0] D=3; specparam N=$bits({D{1'b1}});\n",
+            "  initial $display(\"%m N=%0d\", N);\n",
+            "endmodule\n",
+        ),
+        "IEEE 1800 §6.20.5 allows a subsequent specparam initializer to read D. Icarus returns 3 and Verilator rejects the replication count.",
+    ),
+    (
+        "a specparam in a generate region",
+        concat!(
+            "module top;\n",
+            "  generate specparam d = 5; endgenerate\n",
+            "  parameter p = 3;\n",
+            "  initial $display(\"%m d=%0d p=%0d\", d, p);\n",
+            "endmodule\n",
+        ),
+        "A specparam in a generate region is a specparam of the module, as a parameter of one is; Verilator 5.054 reports a syntax error",
     ),
 ];
 
@@ -692,6 +734,8 @@ const REJECTED: &[&str] = &[
         "  endfunction\n",
         "endmodule\n",
     ),
+    "module top; specparam d = 5; specparam d = 6; endmodule\n",
+    "module top; specparam d = 5; parameter d = 2; endmodule\n",
 ];
 
 /// Programs Icarus Verilog refuses for their syntax and Verilator accepts.
@@ -1001,4 +1045,101 @@ fn a_syntax_error_icarus_verilog_makes_and_verilator_does_not_is_made_here_too()
     }
     fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A specparam gives a delay or a timing check its value, and a parameter
+/// does not take its value from it (IEEE 1800 §6.20.2, §6.20.5). Verilator
+/// 5.054 rejects the read and Icarus Verilog 13.0 compiles the program with
+/// a warning, which is the disagreement `elaboration-coverage.md` records.
+/// Elaboration rejects it where the specparam is read.
+#[test]
+fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
+    let references = references();
+    let work = scratch_directory("specparam");
+    let program = concat!(
+        "module leaf #(parameter n = 1); initial $display(\"%m n=%0d\", n); endmodule\n",
+        "module top;\n",
+        "  specparam delay = 50;\n",
+        "  localparam l = delay;\n",
+        "  leaf #(delay + 2) u();\n",
+        "endmodule\n",
+    );
+    let source = work.join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    let Err(error) = ours(program, Language::SystemVerilog, false) else {
+        panic!("iapyx accepted a program that reads a specparam in a parameter");
+    };
+    for at in [
+        "top.sv:4:18: error: `delay` is a specparam",
+        "top.sv:5:10: error: `delay` is a specparam",
+    ] {
+        assert!(error.contains(at), "{at} is not in:\n{error}");
+    }
+    for (simulator, _path, version) in &references {
+        // What each reference prints for the program, so that a moved pin
+        // which changes either reading makes the record be written again.
+        let (flags, expected): (&[&str], &str) = match *simulator {
+            "iverilog" => (
+                ["-g2012", "-s", "top"].as_slice(),
+                "is being used in a constant expression",
+            ),
+            _ => (
+                [
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+                .as_slice(),
+                "Expecting expression to be constant",
+            ),
+        };
+        let mut command = Command::new(*simulator);
+        command.args(flags);
+        if *simulator == "iverilog" {
+            command.arg("-o").arg(work.join("case0.vvp"));
+        }
+        let ran = command
+            .arg(&source)
+            .output()
+            .map_err(|error| format!("{simulator}: {error}"))
+            .expect("run the reference");
+        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert!(
+            ran.status.success() == (*simulator == "iverilog") && printed.contains(expected),
+            "{simulator} {version} reads the program otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+    fs::remove_dir_all(&work).ok();
+}
+
+/// IEEE 1800 §6.20.5 requires the declaration to precede the reference.
+/// Both reference simulators elaborate this forward reference.
+#[test]
+fn a_forward_specparam_reference_is_rejected_even_when_the_references_accept_it() {
+    let program = concat!(
+        "module top;\n",
+        "  specparam A=D+1, D=2;\n",
+        "  initial $display(\"%m A=%0d\", A);\n",
+        "endmodule\n",
+    );
+    let error = ours(program, Language::SystemVerilog, false).unwrap_err();
+    assert!(
+        error.contains("top.sv:2:15: error: `D` is used before its specparam declaration"),
+        "{error}"
+    );
+    let work = scratch_directory("specparam-order");
+    let source = work.join("top.sv");
+    fs::write(&source, program).unwrap();
+    for (tool, _, _) in references() {
+        let result = if tool == "iverilog" {
+            run_iverilog(&source, &work, 0)
+        } else {
+            run_verilator(&source, &work, 0)
+        };
+        assert_eq!(lines(&result.unwrap()), ["top A=3"], "{tool}");
+    }
+    fs::remove_dir_all(&work).ok();
 }

@@ -825,7 +825,43 @@ impl Elaborator<'_> {
                 &plan::param::ResolvedType::Inferred,
             );
         }
-        for param in &scope.params {
+        // The parameters and the specparams are declared as they are written,
+        // so a name the scope declares twice is reported at its second
+        // declaration.
+        let mut constants: Vec<(Loc, usize, bool)> = scope
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| (self.name_loc(&param.declared.decl), index, false))
+            .chain(
+                scope
+                    .specparams
+                    .iter()
+                    .enumerate()
+                    .map(|(index, specparam)| {
+                        (self.name_loc(&specparam.declared.decl), index, true)
+                    }),
+            )
+            .collect();
+        constants.sort_by_key(|(loc, _, _)| (loc.unit, loc.start));
+        for (_, index, is_specparam) in constants {
+            if is_specparam {
+                let specparam = &scope.specparams[index];
+                let loc = self.name_loc(&specparam.declared.decl);
+                let (value, ty) = self.constant_object(&specparam.value, &specparam.ty, loc);
+                self.declare(Object {
+                    name: specparam.name.clone(),
+                    scope: ctx.scope,
+                    ty,
+                    kind: ObjKind::Specparam { value },
+                    port: None,
+                    implicit: false,
+                    net: None,
+                    loc,
+                });
+                continue;
+            }
+            let param = &scope.params[index];
             let loc = self.name_loc(&param.declared.decl);
             let default = param.declared.default.as_ref().map(|node| self.loc(node));
             self.declare_parameter(
@@ -890,16 +926,34 @@ impl Elaborator<'_> {
 
     /// Declares a parameter with its value. The object's type is the type
     /// the parameter took: a type parameter's object names the type it
-    /// stands for, an array parameter's its dimensions.
+    /// stands for, an array parameter's its dimensions. The value and the
+    /// type come from [`Self::constant_object`], which a specparam shares.
     fn declare_parameter(
         &mut self,
         mut object: Object,
         value: &plan::Value,
         ty: &plan::param::ResolvedType,
     ) {
+        let loc = object.loc;
+        let (value, ty) = self.constant_object(value, ty, loc);
+        object.ty = ty;
+        if let ObjKind::Param { value: slot, .. } = &mut object.kind {
+            *slot = value;
+        }
+        self.declare(object);
+    }
+
+    /// The value a parameter or a specparam takes as the design holds it,
+    /// and the type it took: a type parameter's object names the type it
+    /// stands for, an array parameter's its dimensions.
+    fn constant_object(
+        &mut self,
+        value: &plan::Value,
+        ty: &plan::param::ResolvedType,
+        loc: Loc,
+    ) -> (Option<Const>, TypeId) {
         use iapyx_value::Sign;
         use plan::param::ResolvedType;
-        let loc = object.loc;
         let (value, ty) = match value {
             plan::Value::Int(bits, sign) => {
                 let signed = *sign == Sign::Signed;
@@ -944,11 +998,7 @@ impl Elaborator<'_> {
             }
             plan::Value::Error => (None, self.builder.add_type(Type::ERROR)),
         };
-        object.ty = ty;
-        if let ObjKind::Param { value: slot, .. } = &mut object.kind {
-            *slot = value;
-        }
-        self.declare(object);
+        (value, ty)
     }
 
     /// The type of a design object that has a parameter's type: its
@@ -1063,29 +1113,60 @@ impl Elaborator<'_> {
 
     /// Resolves a name, or reports that nothing declares it.
     pub(crate) fn resolve(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
-        self.lookup(ctx, name).or_else(|| {
+        if let Some(id) = self.lookup(ctx, name) {
+            if self.check_reference_order(id, loc) {
+                return Some(id);
+            }
+        } else {
             self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
-            None
-        })
+        }
+        None
+    }
+
+    fn check_reference_order(&mut self, id: ObjectId, loc: Loc) -> bool {
+        let object = self.design().object(id);
+        if matches!(object.kind, ObjKind::Specparam { .. }) {
+            if let Some(message) = plan::specparam_order_error(&object.name, object.loc, loc) {
+                self.error(Code::Parameter, loc, message);
+                return false;
+            }
+        }
+        true
     }
 
     /// Declares an object, or reports a name declared twice and keeps the
     /// first.
     pub(crate) fn declare(&mut self, object: Object) -> Option<ObjectId> {
         let (scope, loc, name) = (object.scope, object.loc, object.name.clone());
-        if let Some(previous) = self.design().lookup(scope, &name) {
-            let previous = self.design().object(previous).loc;
-            self.report(
-                Diagnostic::error(
-                    Code::Duplicate,
-                    loc,
-                    format!("`{name}` is declared twice in one scope"),
-                )
-                .with_note(previous, "it was declared here".to_owned()),
-            );
+        if let Some(previous) = self.design().lookup(scope, &name).or_else(|| {
+            self.design()
+                .lookup(scope, &plan::simple_name(&name))
+                .filter(|&id| matches!(self.design().object(id).kind, ObjKind::Specparam { .. }))
+        }) {
+            let previous = self.design().object(previous);
+            // Constants are lowered before other objects, even if they appear later.
+            let (loc, first) = if matches!(previous.kind, ObjKind::Specparam { .. })
+                && previous.loc.start > loc.start
+            {
+                (previous.loc, loc)
+            } else {
+                (loc, previous.loc)
+            };
+            self.duplicate_object(&name, loc, first);
             return None;
         }
         Some(self.builder.add_object(object))
+    }
+
+    fn duplicate_object(&mut self, name: &str, loc: Loc, first: Loc) {
+        self.report(
+            Diagnostic::error(
+                Code::Duplicate,
+                loc,
+                format!("`{name}` is declared twice in one scope"),
+            )
+            .with_note(first, "it was declared here".to_owned()),
+        );
     }
 
     /// The object an undeclared name stands for in a port connection or
@@ -1139,6 +1220,41 @@ impl Elaborator<'_> {
         self.lower_expr(ctx, node)
     }
 
+    pub(crate) fn assignment_target(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        implicit: bool,
+    ) -> ExprId {
+        let expr = self.lvalue(ctx, node, implicit);
+        self.check_specparam_target(expr);
+        expr
+    }
+
+    /// Checks the written objects of a target. Select operands can still read specparams.
+    fn check_specparam_target(&mut self, expr: ExprId) -> bool {
+        let mut pending = vec![expr];
+        let mut writable = true;
+        while let Some(id) = pending.pop() {
+            let expr = self.design().expr(id);
+            match &expr.kind {
+                ExprKind::Ref(id) => {
+                    let object = self.design().object(*id);
+                    if matches!(object.kind, ObjKind::Specparam { .. }) {
+                        let message =
+                            format!("`{}` is a specparam and cannot be written", object.name);
+                        self.error(Code::Assignment, expr.loc, message);
+                        writable = false;
+                    }
+                }
+                ExprKind::Select { base, .. } => pending.push(*base),
+                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                _ => {}
+            }
+        }
+        writable
+    }
+
     /// Whether an expression can take a value: a name, a select of one,
     /// or a concatenation of those.
     pub(crate) fn is_lvalue(&self, expr: ExprId) -> bool {
@@ -1190,14 +1306,43 @@ impl Elaborator<'_> {
             Item::Function(_) => self.function_declarations.push(loc),
             Item::Task(_) => self.unsupported(Section::TasksFunctions, loc, "a task declaration"),
             Item::Specify(_) => self.unsupported(Section::Specify, loc, "a specify block"),
-            Item::Specparam(_) => {
-                self.unsupported(Section::Specify, loc, "a specparam declaration")
-            }
+            Item::Specparam(decl) => self.specparam_declaration(ctx, &decl),
             Item::Macro(_) => {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
             }
             Item::Error(_) => {}
             _ => self.unread_item(item, loc),
+        }
+    }
+
+    /// A specparam declaration. An assignment the hierarchy pass read is
+    /// declared with its value before the body is lowered; one it did not
+    /// read is reported where it stands: the pulse limits of a `PATHPULSE$`
+    /// specparam, and a specparam inside a generate block, an interface or a
+    /// program (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5).
+    fn specparam_declaration(&mut self, ctx: Ctx, decl: &ast::SpecparamDecl) {
+        let scope = &self.hierarchy.scopes[ctx.plan_scope];
+        let unread: Vec<(SyntaxNode, bool)> = decl
+            .assignments()
+            .filter(|assign| {
+                !scope
+                    .specparams
+                    .iter()
+                    .any(|specparam| specparam.declared.decl == *assign.syntax())
+            })
+            .map(|assign| (assign.syntax().clone(), assign.pulse_control().is_some()))
+            .collect();
+        let in_generate = matches!(scope.kind, plan::ScopeKind::Generate { .. });
+        for (assign, pulse) in unread {
+            let loc = self.loc(&assign);
+            let what = if pulse {
+                "a `PATHPULSE$` specparam"
+            } else if in_generate {
+                "a specparam declaration inside a generate block"
+            } else {
+                "a specparam declaration in an interface or a program"
+            };
+            self.unsupported(Section::Specify, loc, what);
         }
     }
 

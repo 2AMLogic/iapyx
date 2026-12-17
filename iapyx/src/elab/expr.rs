@@ -165,6 +165,8 @@ impl Elaborator<'_> {
         operands
     }
 
+    // A replication count is a constant expression. Its primary can be a
+    // specparam in a process expression (IEEE 1800 §11.4.12.1 and A.8.4).
     fn replication(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
         let loc = self.loc(node);
         let replication = ast::Replication::from_syntax(node.clone());
@@ -225,6 +227,9 @@ impl Elaborator<'_> {
             }
             return self.unread_expr(loc);
         };
+        if !self.check_reference_order(object, loc) {
+            return self.unread_expr(loc);
+        }
         let mut id = self.builder.add_expr(Expr {
             kind: ExprKind::Ref(object),
             loc,
@@ -246,7 +251,9 @@ impl Elaborator<'_> {
         id
     }
 
-    /// What one `[ ... ]` after a name selects.
+    /// What one `[ ... ]` after a name selects. In a process expression a
+    /// specparam can supply a constant part-select operand or width, or the
+    /// index or base (IEEE 1800 §11.5.1 and A.8.4).
     fn select(&mut self, ctx: Ctx, node: &SyntaxNode, _base: ExprId) -> Option<Select> {
         let bounds: Vec<SyntaxNode> = ast::exprs(node).collect();
         let mut operands = Vec::new();

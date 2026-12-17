@@ -8,7 +8,7 @@ pub mod value;
 mod hierarchy;
 mod timing;
 
-pub(super) use hierarchy::const_fn::call_resolved;
+pub(super) use hierarchy::const_fn::{call_resolved, specparam_bits_resolved};
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -46,6 +46,11 @@ pub struct Definition {
     /// header's first, in the order they are declared. A parameter declared
     /// inside a generate block belongs to the block's scopes instead.
     pub params: Vec<Declared>,
+    /// The specparams of the body of a module, in the order they are
+    /// declared (IEEE 1364-2005 §3.12). No instantiation overrides them.
+    /// A specparam anywhere else is not read, and is reported where it
+    /// stands.
+    pub specparams: Vec<Declared>,
     has_parameter_ports: bool,
     port_names: Vec<String>,
     ports: Option<ast::PortList>,
@@ -102,6 +107,19 @@ pub struct Parameter {
     pub value_loc: Option<crate::design::Loc>,
 }
 
+/// A specparam with its value in one scope (IEEE 1364-2005 §3.12; IEEE 1800
+/// §6.20.5). It gives a delay or a timing check its value; a constant
+/// expression, which gives a parameter, a range bound or a generate
+/// condition a value, does not read it.
+#[derive(Clone, Debug)]
+pub struct Specparam {
+    pub name: String,
+    pub value: Value,
+    /// The specparam's type once its range is read.
+    pub(super) ty: param::ResolvedType,
+    pub(super) declared: Declared,
+}
+
 /// One scope of the hierarchy: a root, an instance, a gate or a generate
 /// block.
 #[derive(Clone, Debug)]
@@ -119,6 +137,9 @@ pub struct Scope {
     /// The parameters and localparams in effect here. An instance holds its
     /// own; a generate block holds those declared inside it.
     pub params: Vec<Parameter>,
+    /// The specparams declared in the scope: those of the module body an
+    /// instance is of.
+    pub specparams: Vec<Specparam>,
     /// The genvars declared directly in this scope.
     pub genvars: Vec<String>,
     /// The processes (`initial`, `always`, `final`) declared directly in
@@ -314,6 +335,7 @@ impl Plan {
                 name,
                 file,
                 params: Vec::new(),
+                specparams: Vec::new(),
                 has_parameter_ports: false,
                 port_names: Vec::new(),
                 ports: None,
@@ -361,13 +383,32 @@ impl Plan {
                     }
                 }
                 for item in body_items(&items) {
-                    if let ast::GenerateKind::Item(Item::Param(decl)) = item {
-                        for mut declared in param::collect(&decl, false) {
-                            // With a parameter port list, a parameter of the body is a
-                            // localparam (IEEE 1800 §6.20.4).
-                            declared.local |= definition.has_parameter_ports;
-                            push_param(&mut design.diagnostics, &mut definition, declared, file);
+                    match item {
+                        ast::GenerateKind::Item(Item::Param(decl)) => {
+                            for mut declared in param::collect(&decl, false) {
+                                // With a parameter port list, a parameter of the body is a
+                                // localparam (IEEE 1800 §6.20.4).
+                                declared.local |= definition.has_parameter_ports;
+                                push_param(
+                                    &mut design.diagnostics,
+                                    &mut definition,
+                                    declared,
+                                    file,
+                                );
+                            }
                         }
+                        // A specparam is read in the body of a module (IEEE
+                        // 1364-2005 §3.12). Elsewhere, in an interface, a
+                        // program or a generate block, it is not read, and
+                        // the lowering reports it where it stands.
+                        ast::GenerateKind::Item(Item::Specparam(decl))
+                            if kind == DefinitionKind::Module =>
+                        {
+                            definition
+                                .specparams
+                                .extend(param::collect_specparam(&decl));
+                        }
+                        _ => {}
                     }
                 }
                 definition.items = items;
@@ -427,6 +468,23 @@ impl Plan {
         while let Some(id) = current {
             if let Some(parameter) = self.scopes[id].params.iter().find(|p| p.name == name) {
                 return Some(parameter);
+            }
+            match self.scopes[id].kind {
+                ScopeKind::Generate { .. } => current = self.scopes[id].parent,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The specparam `name` of `scope`, or of the generate blocks that
+    /// enclose it up to its module instance.
+    #[cfg(test)]
+    pub fn specparam(&self, scope: ScopeId, name: &str) -> Option<&Specparam> {
+        let mut current = Some(scope);
+        while let Some(id) = current {
+            if let Some(specparam) = self.scopes[id].specparams.iter().find(|s| s.name == name) {
+                return Some(specparam);
             }
             match self.scopes[id].kind {
                 ScopeKind::Generate { .. } => current = self.scopes[id].parent,
@@ -569,6 +627,12 @@ fn body_items(items: &[Item]) -> impl Iterator<Item = ast::GenerateKind> + '_ {
 /// The lookup key for an identifier in the hierarchy.
 pub(crate) fn simple_name(text: &str) -> String {
     crate::typing::scope::identifier_key(text).to_owned()
+}
+
+/// IEEE 1800 §6.20.5 requires a module-body specparam to precede its references.
+pub(super) fn specparam_order_error(name: &str, declared: Loc, used: Loc) -> Option<String> {
+    (used.unit == declared.unit && used.start < declared.start)
+        .then(|| format!("`{name}` is used before its specparam declaration"))
 }
 
 fn loc(file: usize, range: TextRange) -> Loc {

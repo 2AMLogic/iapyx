@@ -13,14 +13,15 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 
 use iapyx_syntax::ast::{self, AstNode};
-use iapyx_syntax::{SyntaxKind, SyntaxNode};
+use iapyx_syntax::SyntaxKind::{self, PATH_EXPR, PATH_NAME};
+use iapyx_syntax::{SyntaxNode, TextRange};
 use iapyx_value::Sign;
 
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
 use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
 use crate::elab::decl::inherits_port_type;
 use crate::elab::interface_port;
-use crate::elab::plan::param::ResolvedType;
+use crate::elab::plan::param::{Declared, ResolvedType};
 use crate::elab::plan::{loc, simple_name, Plan, Value};
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
@@ -35,6 +36,12 @@ const GENERATED_FUNCTION: &str =
 pub(super) enum Declaration {
     Index(i128),
     Parameter(usize),
+    /// A specparam of the module body (IEEE 1364-2005 §3.12). It gives a
+    /// delay its value; where a constant expression reads it, it is reported.
+    Specparam {
+        index: usize,
+        declared: Loc,
+    },
     Function {
         function: ast::FunctionDecl,
         in_generate: bool,
@@ -62,15 +69,14 @@ fn named_declarator(node: &SyntaxNode, name: &str) -> Option<ast::DeclItem> {
 
 /// Which block names the process declares in its enclosing scope. Plain
 /// begin/end and control statements can wrap such a block without naming it.
-fn process_declares(process: &SyntaxNode, name: &str) -> bool {
+pub(super) fn process_names(process: &SyntaxNode) -> Vec<SyntaxNode> {
     use SyntaxKind::*;
+    let mut names = Vec::new();
     let mut pending = vec![process.clone()];
     while let Some(node) = pending.pop() {
         if matches!(node.kind(), SEQ_BLOCK | PAR_BLOCK | STMT) {
-            if let Some(label) = node.child_text(NAME) {
-                if simple_name(label) == name {
-                    return true;
-                }
+            if let Some(label) = node.child_node(NAME) {
+                names.push(label);
                 continue;
             }
             if node.child_node(BLOCK_ITEM).is_some() {
@@ -90,12 +96,20 @@ fn process_declares(process: &SyntaxNode, name: &str) -> bool {
             _ => pending.extend(node.children()),
         }
     }
-    false
+    names
 }
 
 fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declaration> {
     let named = |declared: &str| simple_name(declared) == name;
     let node = item.syntax();
+    // A specparam the hierarchy pass did not read, one inside a generate
+    // block, names nothing a constant expression may read.
+    if let Item::Specparam(decl) = item {
+        return decl
+            .assignments()
+            .any(|assign| assign.name().is_some_and(named))
+            .then_some(Declaration::Other);
+    }
     if let Item::Function(function) = item {
         return function
             .name()
@@ -118,7 +132,7 @@ fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declar
         .child_node(SyntaxKind::NAME)
         .and_then(|node| node.first_token_text().map(simple_name))
         .is_some_and(|declared| declared == name)
-        || matches!(item, Item::Process(process) if process_declares(process, name))
+        || matches!(item, Item::Process(process) if process_names(process).iter().any(|node| node.first_token_text().is_some_and(named)))
         || matches!(item, Item::Instantiation(inst) if inst.instances().any(|i| i.name().is_some_and(named)));
     is_named.then_some(Declaration::Other)
 }
@@ -160,7 +174,7 @@ fn generate_item_declaration(
 ) -> Option<Declaration> {
     if let Some(node) = super::generate_construct(item) {
         let mut found = false;
-        super::visit_generate_names(node, &mut |block| found |= simple_name(block) == name);
+        super::visit_generate_names(node, &mut |block, _| found |= simple_name(block) == name);
         return found.then_some(Declaration::Other);
     }
     match item {
@@ -169,21 +183,39 @@ fn generate_item_declaration(
     }
 }
 
+pub(super) fn named_constant<'a>(
+    name: &str,
+    file: usize,
+    mut params: impl Iterator<Item = &'a Declared>,
+    specparams: impl Iterator<Item = &'a Declared>,
+) -> Option<Declaration> {
+    if let Some(index) = params.position(|param| param.name == name) {
+        return Some(Declaration::Parameter(index));
+    }
+    let (index, param) = specparams
+        .enumerate()
+        .find(|(_, param)| param.name == name)?;
+    Some(Declaration::Specparam {
+        index,
+        declared: loc(file, param.decl.text_range()),
+    })
+}
+
 /// Finds the nearest declaration before deciding how a name can be used.
 /// An instance is a lexical boundary even when it is inside a generate block.
 pub(super) fn find_declaration<'a>(
     plan: &Plan,
     mut id: ScopeId,
     name: &str,
-    scope_and_parameter: impl Fn(ScopeId) -> (&'a Scope, Option<usize>),
+    scope_and_constant: impl Fn(ScopeId) -> (&'a Scope, Option<Declaration>),
 ) -> Option<(ScopeId, Declaration)> {
     loop {
-        let (scope, parameter) = scope_and_parameter(id);
+        let (scope, constant) = scope_and_constant(id);
         if let Some(index) = scope.loop_index(name) {
             return Some((id, Declaration::Index(index)));
         }
-        if let Some(parameter) = parameter {
-            return Some((id, Declaration::Parameter(parameter)));
+        if let Some(constant) = constant {
+            return Some((id, constant));
         }
         if let Some(definition) = definition(plan, scope) {
             let definition = &plan.definitions[definition];
@@ -229,6 +261,9 @@ pub(super) fn find_declaration<'a>(
 struct Scopes<'a, 'b> {
     plan: &'a Plan,
     building: Option<&'a RefCell<&'b mut Builder>>,
+    /// Whether the call stands in the expression of a specparam, whose
+    /// arguments may read the other specparams of the scope.
+    in_specparam: bool,
 }
 
 impl Scopes<'_, '_> {
@@ -246,8 +281,13 @@ impl Scopes<'_, '_> {
         } else {
             find_declaration(self.plan, id, name, |id| {
                 let scope = &self.plan.scopes[id];
-                let index = scope.params.iter().position(|param| param.name == name);
-                (scope, index)
+                let constant = named_constant(
+                    name,
+                    scope.file,
+                    scope.params.iter().map(|p| &p.declared),
+                    scope.specparams.iter().map(|p| &p.declared),
+                );
+                (scope, constant)
             })
         }
     }
@@ -261,6 +301,31 @@ impl Scopes<'_, '_> {
         } else {
             let param = &self.plan.scopes[id].params[index];
             binding(&param.value, &param.ty)
+        }
+    }
+
+    /// A specparam's type is visible to queries. Its initializer's value is
+    /// needed for an inferred type or for another specparam's expression.
+    fn specparam(&self, id: ScopeId, index: usize) -> Option<Binding> {
+        let binding_of = |value: &Value, ty: &ResolvedType| {
+            if self.in_specparam {
+                binding(value, ty)
+            } else {
+                parameter_type(value, ty).map(Binding::variable)
+            }
+        };
+        if let Some(builder) = self.building {
+            let mut builder = builder.borrow_mut();
+            let ty = builder.resolve_specparam_type(self.plan, id, index);
+            if !self.in_specparam && !matches!(ty, ResolvedType::Inferred) {
+                return binding_of(&Value::Error, &ty);
+            }
+            builder.resolve_specparam(self.plan, id, index, None);
+            let specparam = &builder.scopes[id].specparams[index];
+            binding_of(specparam.resolved.as_ref()?, &ty)
+        } else {
+            let specparam = &self.plan.scopes[id].specparams[index];
+            binding_of(&specparam.value, &specparam.ty)
         }
     }
 }
@@ -306,14 +371,39 @@ impl ScopeView<'_, '_> {
 }
 
 impl Resolver for ScopeView<'_, '_> {
+    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
+        let name = simple_name(name);
+        let (_, Declaration::Specparam { declared, .. }) =
+            self.scopes.declaration(self.id, &name)?
+        else {
+            return None;
+        };
+        crate::elab::plan::specparam_order_error(&name, declared, loc(self.file, at))
+    }
+
     fn constant_name(&self, name: &str) -> ConstantName {
         match self.scopes.declaration(self.id, &simple_name(name)) {
             Some((_, Declaration::Parameter(_) | Declaration::Index(_))) => {
                 ConstantName::ConstantOrType
             }
+            Some((_, Declaration::Specparam { .. })) if self.scopes.in_specparam => {
+                ConstantName::ConstantOrType
+            }
+            Some((_, Declaration::Specparam { .. })) => ConstantName::Specparam,
             Some((_, Declaration::Object { .. })) => ConstantName::Variable,
             _ => ConstantName::Other,
         }
+    }
+
+    fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
+        Self {
+            scopes: Scopes {
+                in_specparam: false,
+                ..self.scopes
+            },
+            ..*self
+        }
+        .lookup(path)
     }
 
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
@@ -333,6 +423,7 @@ impl Resolver for ScopeView<'_, '_> {
                 ))
             }
             Declaration::Parameter(index) => self.scopes.parameter(id, index),
+            Declaration::Specparam { index, .. } => self.scopes.specparam(id, index),
             Declaration::Function { function, .. } => Some(Binding::Function(function)),
             Declaration::Object { base, declarator } => Some(Binding::variable(self.object_type(
                 id,
@@ -553,6 +644,87 @@ fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
     }
 }
 
+pub(super) fn specparam_bits(
+    cx: &mut Context<'_>,
+    node: &SyntaxNode,
+) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+    let builder = RefCell::new(&mut *cx.builder);
+    bits(
+        Scopes {
+            plan: cx.design,
+            building: Some(&builder),
+            in_specparam: cx.in_specparam,
+        },
+        cx.scope,
+        node,
+    )
+}
+
+pub(in crate::elab) fn specparam_bits_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+    bits(
+        Scopes {
+            plan,
+            building: None,
+            in_specparam: false,
+        },
+        scope,
+        node,
+    )
+}
+
+fn bits(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+    // Expressions without specparams keep the existing evaluator's behavior.
+    let mentions_specparam = std::iter::once(node.clone())
+        .chain(node.descendants())
+        .filter(|path| path.kind() == PATH_EXPR)
+        .filter_map(|path| {
+            let mut names = path.child_nodes(PATH_NAME);
+            let name = names.next()?;
+            names
+                .next()
+                .is_none()
+                .then(|| name.first_token_text().map(simple_name))
+                .flatten()
+        })
+        .any(|name| {
+            matches!(
+                scopes.declaration(id, &name),
+                Some((_, Declaration::Specparam { .. }))
+            )
+        });
+    if !mentions_specparam {
+        return None;
+    }
+    let evaluation = Evaluation::default();
+    let view = ScopeView {
+        scopes,
+        id,
+        file: scopes.with_scope(id, |scope| scope.file),
+        time_scale: TimeScale::DEFAULT,
+        evaluation: &evaluation,
+        declared_in: None,
+    };
+    let mut diagnostics = Diagnostics::new();
+    let ty = Evaluator::new(&view, &mut diagnostics).type_of(node);
+    if let Some(error) = diagnostics.errors().first() {
+        return Some(Err(error.clone()));
+    }
+    Some(crate::typing::bits_of(&ty).ok_or_else(|| {
+        iapyx_syntax::Diagnostic::error(
+            node.text_range(),
+            "`$bits` requires a fixed-size bit-stream type at elaboration",
+        )
+    }))
+}
+
 /// The value of a call, with any diagnostics and the declarations it ran.
 pub(in crate::elab) struct CallResult {
     pub value: Value,
@@ -565,6 +737,7 @@ pub(super) fn call(cx: &mut Context<'_>, node: &SyntaxNode, call: &ast::Call, na
     let scopes = Scopes {
         plan: cx.design,
         building: Some(&builder),
+        in_specparam: cx.in_specparam,
     };
     let result = run(scopes, cx.scope, node, call, name);
     let builder = builder.into_inner();
@@ -584,6 +757,7 @@ pub(in crate::elab) fn call_resolved(
         Scopes {
             plan,
             building: None,
+            in_specparam: false,
         },
         scope,
         node,
@@ -651,7 +825,10 @@ fn run(
     });
     let evaluation = Evaluation::default();
     let declared = ScopeView {
-        scopes,
+        scopes: Scopes {
+            in_specparam: false,
+            ..scopes
+        },
         id: declared_in,
         file,
         time_scale,
@@ -659,6 +836,7 @@ fn run(
         declared_in: None,
     };
     let site = ScopeView {
+        scopes,
         id,
         declared_in: Some(&declared),
         ..declared
