@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-17T20:13:31Z (snapshot; compare against live labels)_
+_Generated: 2026-12-17T23:13:31Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -55,17 +55,16 @@ Issues currently being built (`loom:building`).
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
 - **#277**: Interface connections are not distributed over an array of module instances (§25.3)
-- **#303**: A select after a parenthesized expression, a concatenation or a replication is dropped in a constant expression
-- **#328**: docs: refresh the differential-coverage tally in typing-coverage.md
-- **#329**: A select after a concatenation or a replication is dropped in a process expression
-- **#331**: Share the compound assignment token mapping across parsing and elaboration
+- **#341**: A select after a concatenation reads `x` outside it for two-state operands that are not names of a constant
+- **#346**: A zero-count replication inside a concatenation with other operands is rejected
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#287**: fix(names): distribute interface arrays over arrays of instances *(held)*
-- **#330**: fix(elab): read selects after concatenations in constant expressions
+- **#343**: feat(elab): evaluate $countbits in constant expressions
+- **#344**: feat(typing): read a replication in an assignment pattern
 
 ## Approved (Awaiting Merge)
 
@@ -85,9 +84,8 @@ Issues carrying `loom:curated`.
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes *(curated)*
 - **#277**: Interface connections are not distributed over an array of module instances (§25.3) *(curated)*
-- **#303**: A select after a parenthesized expression, a concatenation or a replication is dropped in a constant expression *(curated)*
-- **#328**: docs: refresh the differential-coverage tally in typing-coverage.md *(curated)*
-- **#329**: A select after a concatenation or a replication is dropped in a process expression *(curated)*
+- **#341**: A select after a concatenation reads `x` outside it for two-state operands that are not names of a constant *(curated)*
+- **#346**: A zero-count replication inside a concatenation with other operands is rejected *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -110,11 +108,11 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 13 |
-| Held, no other bucket | 0 |
-| PRs awaiting review | 2 |
+| In Progress (`loom:building`) | 11 |
+| Held, no other bucket | 2 |
+| PRs awaiting review | 3 |
 | Approved PRs awaiting merge | 4 |
-| Curated | 8 |
+| Curated | 7 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
