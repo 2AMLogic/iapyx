@@ -28,6 +28,9 @@ use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, Sign, Value};
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
 
+#[path = "../../tools/oracle/iverilog.rs"]
+mod oracle_iverilog;
+
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
 
@@ -817,31 +820,7 @@ fn version(binary: &str, arg: &str) -> String {
 }
 
 fn run_iverilog(dir: &Scratch, name: &str, source: &str) -> String {
-    let file = dir.0.join(format!("{name}.v"));
-    fs::write(&file, source).unwrap();
-    let out = Command::new("iverilog")
-        .args(["-g2012", "-o"])
-        .arg(dir.0.join(format!("{name}.vvp")))
-        .arg(&file)
-        .output()
-        .expect("run iverilog");
-    assert!(
-        out.status.success(),
-        "iverilog failed:\n{}\nsource:\n{}",
-        String::from_utf8_lossy(&out.stderr),
-        source.lines().take(400).collect::<Vec<_>>().join("\n")
-    );
-    let out = Command::new("vvp")
-        .arg("-n")
-        .arg(dir.0.join(format!("{name}.vvp")))
-        .output()
-        .expect("run vvp");
-    assert!(
-        out.status.success(),
-        "vvp failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    oracle_iverilog::run(&dir.0, name, source, 400)
 }
 
 fn run_verilator(dir: &Scratch, name: &str, source: &str) -> String {
