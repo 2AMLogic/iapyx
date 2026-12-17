@@ -13,7 +13,7 @@ use crate::typing::evaluator::{
 };
 use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
 use crate::typing::literal::MAX_WIDTH;
-use crate::typing::scope::{identifier_key, Binding};
+use crate::typing::scope::Binding;
 use crate::typing::value::Value;
 
 /// A one-bit result: the type of a comparison, a reduction or a logical
@@ -597,7 +597,7 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         let node = pattern.syntax();
         let mut keyed = match self.keyed_entries(pattern, target, items, record.members.len(), want, |this, key, named| {
-            if let Some(index) = member_index(record, key) {
+            if let Some(index) = member_key(key).and_then(|name| record.member_index(name)) {
                 if named[index] {
                     return Err(this.error(
                         key.text_range(),
@@ -1366,19 +1366,6 @@ fn is_pattern(value: &ast::Expr) -> bool {
         node = inner;
     }
     node.kind() == SyntaxKind::ASSIGN_PATTERN
-}
-
-/// The member a key of an unpacked struct's pattern names: its index in the
-/// declaration, when the key is one name and the struct declares a member
-/// of it (IEEE 1800-2017 §10.9.1). A key that is another expression, a
-/// qualified name or a select names none.
-fn member_index(record: &StructType, key: &SyntaxNode) -> Option<usize> {
-    let name = member_key(key)?;
-    let name = identifier_key(name);
-    record
-        .members
-        .iter()
-        .position(|member| identifier_key(&member.name) == name)
 }
 
 /// A bare identifier can name a struct member, a typedef, or an array index.

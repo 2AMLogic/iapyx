@@ -35,7 +35,7 @@ reported as unsupported where it is written.
 |---|---|---|---|---|---|---|
 | 1364-2005 | §2.5 | Sized and unsized literals: decimal, the four bases, `x` and `z` digits, padding and truncation | done | | `based`, `decimal` | `tests/typing.rs::decimal_literals_are_32_bits_and_signed`, `tests/typing.rs::unsized_based_literals_are_unsigned_and_at_least_32_bits`, `tests/typing.rs::sized_based_literals_pad_and_truncate`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1364-2005 | §2.5.3 | Real literals | done | | `real` | `tests/typing.rs::real_literals` |
-| 1364-2005 | §2.6 | A string literal is an unsigned constant of eight bits a character | done | | `string`, `string_literal` | `tests/typing.rs::string_literals_are_eight_bits_a_character` |
+| 1364-2005 | §2.6 | A string literal is an unsigned constant of eight bits a character, and a literal of zero characters is the one NUL character | done | | `string`, `string_literal` | `tests/typing.rs::string_literals_are_eight_bits_a_character`, `tests/typing.rs::an_empty_string_literal_is_one_nul_character`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1364-2005 | §3.2 to §3.10 | Nets, registers, `integer`, `time`, `real` and `realtime` read from their declarations, with a range and a signing | done | | `type_in`, `bit_width` | `tests/typing.rs::the_helpers_report_what_an_expression_is`, `tests/typing.rs::a_net_keeps_its_range_and_signing`, `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::a_net_keeps_the_data_type_of_its_declaration`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
 | 1364-2005 | §3.10 | Arrays: the element type and the dimensions of a declared array, of a variable as of a parameter; a constant of a fixed-size array, read by index inside the declared range and outside it | done | | `element_count`, `with_dimensions`, `selection` | `tests/typing.rs::a_memory_keeps_its_element_type_and_unpacked_range`, `tests/typing.rs::a_memory_declaration_rejects_indexed_part_selects`, `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions`, `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::an_index_outside_an_array_constant_reads_the_default_value`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1364-2005 | §3.11 | Parameters: typed, untyped, with a range, `signed` with no type; the type is the value's | done | | `parameter`, `signing_only`, `with_sign` | `tests/typing.rs::signed_parameters_and_specparams`, `tests/typing.rs::the_helpers_report_what_an_expression_is` |
@@ -60,7 +60,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §5.8 | Time literals, in the unit of the scope's scale of time and rounded to its precision | done | | `time_literal`, `in_unit` | `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope` |
 | 1800-2017 | §6.3 | The integer atom types `byte`, `shortint`, `int`, `longint`, with their widths and signedness. A two-state type turns `x` and `z` into `0`, including when a select writes part of a two-state local or array element in a constant function. | done | | `type_in`, `convert_to`, `Selection::store` | `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::two_state_types_turn_x_and_z_into_zero`, `tests/typing_sv.rs::packed_writes_to_two_state_locals_convert_unknowns` |
 | 1800-2017 | §6.3.3 | `shortreal`, and the type of an operation over reals | done | | `real_result` | `tests/typing_sv.rs::shortreals`, `tests/typing_sv.rs::shortreal_conversions_keep_binary32_precision_and_type`, `tests/typing.rs::real_operands_make_a_real_result` |
-| 1800-2017 | §6.16 | A string parameter keeps its string. Two strings compare with `==` and `!=`. Assigning a declared `string` to an integral or real target requires an explicit conversion. A real cannot initialize a string implicitly. A string literal can initialize an integral target. | partial | the methods of a string, as `len` | `comparison`, `incompatible_assignment` | `tests/typing_sv.rs::string_parameters`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion` |
+| 1800-2017 | §6.16 | A string parameter keeps its string. Two strings compare with `==` and `!=`. Assigning a declared `string` to an integral or real target requires an explicit conversion. A real cannot initialize a string implicitly. A string literal can initialize an integral target. | partial | the methods of a string, as `len` | `comparison`, `incompatible_assignment` | `tests/typing_sv.rs::string_parameters`, `tests/typing_sv.rs::an_empty_string_literal_stays_empty_where_a_string_is_wanted`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion` |
 | 1800-2017 | §6.18 | Typedefs, with the dimensions after the name | done | | `typedef` | `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
 | 1800-2017 | §6.19 | Enums: the base type, the names and their values, a name as a constant. Assigning a value from outside the enum type requires an explicit cast (§6.19.3). | partial | the methods of an enum value, as `next`; a `range` on an enum name | `enumeration`, `incompatible_assignment` | `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet` |
 | 1800-2017 | §6.20.2 | Unpacked dimensions give an implicitly typed array parameter its target type for a positional pattern | done | | `parameter` | `tests/typing_sv.rs::implicit_array_parameters_give_positional_patterns_a_type` |
@@ -81,7 +81,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §11.4.13 | `inside`, with ranges | done | | `inside` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type; `$countones`, `$onehot`, `$onehot0`, `$isunknown` | done | | `bits_function`, `bit_query` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword` |
-| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return` | partial | `foreach` and an `assignment to a struct member` | `call_function`, `frame` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`, `tests/typing_sv.rs::writes_to_members_of_local_struct_arrays_report_the_member_assignment` |
+| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return`; an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after; an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type | partial | `foreach` | `call_function`, `frame`, `selection_path`, `store`, `member_selection` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`, `tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`, `tests/typing_sv.rs::writes_to_struct_members_report_their_target`, `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`, `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`, `tests/typing_differential.rs::struct_member_assignments_match_both_references` |
 | 1800-2017 | §20.9 | `$countbits` | not started | `$countbits` | | |
 | 1800-2017 | §6.23 | `type ( expression )` as a data type | not started | `type ( expression )` | | |
 | 1800-2017 | §8, §25 | Classes, virtual classes and interfaces as types | not started | `class`, `virtual` interface | | |
@@ -363,6 +363,62 @@ The differential cases use SystemVerilog syntax.
 `tests/typing.rs::a_constant_function_local_keeps_its_unpacked_range`
 checks that a write to a local declared as `integer L[0:2]` produces the
 same value in Verilog-2005 and SystemVerilog.
+
+### An assignment to a member of a struct in a constant function
+
+For `s_t s = '{1, 2, 3}; s.a = v;` in a constant function, where `s_t` is
+an unpacked struct, the member takes the value converted to its type and
+the other members keep theirs; a member of a packed struct is a part select
+of the struct's bits, which a select inside the member writes, and a
+two-state member takes `x` and `z` as zero (IEEE 1364-2005 §5.2.1,
+§10.3.5; IEEE 1800-2017 §6.3.1, §7.2.1, §11.5.1, §13.4). Both references
+read a member of a packed struct: assigned a value, with `++` and `+=`,
+through a bit or part select inside the member, of an element of a packed
+array by a compound assignment, as a whole, with the whole struct assigned
+before or after, and inside a packed struct that is itself a member.
+Verilator 5.054 also reads the unpacked forms:
+several members, a compound assignment and `++`, a member of an element of
+an array by an argument's index, a member nested in a struct, a member
+assigned a whole struct, and a whole struct assigned before or after.
+`tests/typing_differential.rs::struct_member_assignments_match_both_references`
+compares the packed forms with each reference, and the unpacked forms are
+compared with Verilator alone. Where the references do not follow:
+
+- A select inside a member of an unpacked struct, as `s.a[3] = 1'b1`:
+  Verilator 5.054 reports `Select LHS isn't simple variable`, and Icarus
+  Verilog 13.0 reads no unpacked struct. This crate writes the bit.
+- A member of a packed struct that is an element of an unpacked array, as
+  `a[1].x = 4'hF` for `pk_t a[2]`: Verilator 5.054 reports the same
+  `Select LHS isn't simple variable`, and Icarus Verilog 13.0 rejects the
+  assignment (`cannot be implicitly cast to the target type`). This crate
+  writes the member.
+- A member of an element of a packed array that a variable names, as
+  `q[i].x = 4'hF` with `i` an argument: Icarus Verilog 13.0 aborts
+  (`Array index expressions must be constant here`, then an assertion in
+  `collapse_array_indices`). This crate writes the member.
+- An index outside the declared range before the member, as `q[2].x = 4'hF`
+  for `pk_t q[1:0]`: Icarus Verilog 13.0 leaves the value unchanged, as this
+  crate does, and Verilator 5.054 writes into another element (`16'h12F4`
+  for `16'h1234`). The case is not in the differential test.
+- An unknown bit written to a member: Verilator 5.054 prints `X` for the
+  function's result, and Icarus Verilog 13.0 prints a decimal for a struct
+  that still holds an unknown bit (`16` for `pk_t p; p.x = 1;`). A two-state
+  member is not compared either: for `struct packed { logic [3:0] x; bit
+  [3:0] y; }` and `p.y = 4'b1x0z`, Icarus Verilog 13.0 gives `8'h18`, the
+  conversion of the member's type that IEEE 1800-2017 §6.3.1 requires, and
+  Verilator 5.054 prints `X`.
+
+A member of a constant of the enclosing scope is not the function's to
+assign: `S.a = 1` reports `S` as none of the variables a constant function
+assigns, at the left-hand side.
+
+`tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`,
+`tests/typing_sv.rs::writes_to_struct_members_report_their_target` and
+`tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`
+check these against the standard; the last also checks assignment
+compatibility in the member's declared type (§6.16, §6.19.3), for a member
+reached through an index that names no element too, and that a string
+member is counted in the size of its struct.
 
 ### Assignment compatibility in declarations, calls and pattern defaults
 
@@ -655,10 +711,14 @@ compared with Verilator alone.
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-17, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 882 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,497 comparisons with zero mismatches, and the 18
-  calls of `array_element_assignments_match_both_references` 36 more. The
-  command is in [`tools/oracle/README.md`](../tools/oracle/README.md).
+  Across 897 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.054 made 1,518 comparisons with zero mismatches, the 18 calls
+  of `array_element_assignments_match_both_references` 36 more, and the 14
+  calls of `struct_member_assignments_match_both_references` 28 more.
+  `known_expressions_match_both_references` asserts these two totals against
+  this record, so an added case fails the test until the record is made
+  again. The command is in
+  [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table
 

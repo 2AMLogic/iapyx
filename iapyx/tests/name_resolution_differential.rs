@@ -26,9 +26,10 @@
 //! `interface_port_disagreements_with_verilator_follow_the_standard`, the
 //! resolver follows the standard. Among the programs both refuse is an
 //! array of interface ports connected to an actual with another number of
-//! dimensions (§23.3.3.5), or with another size in one of them, and an index
+//! dimensions (§23.3.3.5), or with another size in one of them, an index
 //! of an array of interface ports that selects no element of the dimension
-//! it declares (§23.6).
+//! it declares (§23.6), and an array of interface ports with an unsized
+//! dimension, which has no size to compare (A.2.5).
 //!
 //! The programs about an ordered connection past the last port of the
 //! header (IEEE 1800 §23.3.2.1) have no interface port, so both references
@@ -135,6 +136,25 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module leaf; wire q; endmodule\n",
             "module top; leaf l(); child c[1:0](); endmodule\n",
             "module child; wire z; assign z = l.q; endmodule\n",
+        ),
+    ),
+    // A declaration before the reference hides a wildcard import, and a
+    // call searches the identifiers of the scope to its end, so that no
+    // import is made visible (§26.3).
+    (
+        "declaration_before_the_reference_hides_a_wildcard_import",
+        concat!(
+            "package p; int v = 1; endpackage\n",
+            "module m; import p::*; int v = 2; wire a = v; endmodule\n",
+            "module top; m u(); endmodule\n",
+        ),
+    ),
+    (
+        "call_before_a_local_task_with_a_wildcard_import",
+        concat!(
+            "package p; task v(); endtask endpackage\n",
+            "module m; import p::*; initial v(); task v(); endtask endmodule\n",
+            "module top; m u(); endmodule\n",
         ),
     ),
     (
@@ -690,6 +710,55 @@ fn use_before_declaration_matches_icarus_and_the_standard() {
     fs::remove_dir_all(work).unwrap();
 }
 
+/// "If a wildcard imported symbol is made locally visible in a scope, any
+/// later locally visible declaration of the same name in that scope shall
+/// be illegal" (§26.3). Icarus Verilog 13.0 and the resolver reject the
+/// later declaration. Verilator 5.054 accepts it.
+#[test]
+fn a_declaration_after_a_wildcard_import_matches_icarus_and_differs_from_verilator() {
+    let programs = [
+        concat!(
+            "package p; int v = 1; endpackage\n",
+            "module m; import p::*; wire a = v; int v = 2; wire c = v; endmodule\n",
+            "module top; m u(); endmodule\n",
+        ),
+        concat!(
+            "package a; parameter V=1; endpackage\n",
+            "package p; import a::*; export a::V; parameter V=2; endpackage\n",
+            "module top; localparam R=p::V; endmodule\n",
+        ),
+    ];
+    let work = scratch_directory("wildcard-import-order");
+    let simulators = references();
+    for (index, program) in programs.iter().enumerate() {
+        let ours = ours(program).unwrap();
+        assert_eq!(ours.len(), 1, "{ours:?}");
+        assert!(
+            ours[0].contains("is declared after a reference made it locally visible"),
+            "{ours:?}"
+        );
+        let source = work.join(format!("case{index}.sv"));
+        fs::write(&source, program).unwrap();
+        for (name, _, version) in &simulators {
+            if *name == "iverilog" {
+                let error = iverilog(&source, &work, index)
+                    .expect_err("Icarus Verilog refuses the declaration after the reference");
+                assert!(
+                    error.contains("has already been imported into this scope"),
+                    "{version}: {error}"
+                );
+            } else {
+                verilator(&source).unwrap_or_else(|error| {
+                    panic!(
+                        "Verilator {version} rejected the declaration after the reference: {error}"
+                    )
+                });
+            }
+        }
+    }
+    fs::remove_dir_all(work).unwrap();
+}
+
 /// `$unit::` does not reach a name the compilation unit defines later
 /// (§3.12.1). Both references accept the program, against the clause: Icarus
 /// Verilog reads `$unit::` over the whole compilation unit, and Verilator
@@ -927,6 +996,42 @@ fn interface_ports_agree_with_verilator() {
             ),
             verilator: "",
             ours: &[],
+        },
+        // An interface port declares unpacked dimensions, each a constant
+        // range or a constant expression (A.2.5), so that each dimension has
+        // a size to compare with the actual (§23.3.3.5). Verilator 5.054
+        // refuses the unsized dimension `[]` as well.
+        Port {
+            name: "unsized_dimension_of_an_interface_port_array",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib[]); wire w = ib[0].x; endmodule\n",
+                "module top; bus_a arr[2](); leaf u(.ib(arr)); endmodule\n",
+            ),
+            verilator: "is not an interface VAR",
+            ours: &["the interface port `ib` of `leaf` declares an unsized dimension `[]`: each dimension of an array of interface ports shall have a size"],
+        },
+        Port {
+            name: "class_index_of_an_interface_port_array",
+            program: concat!(
+                "class key_t; endclass\n",
+                "interface bus; endinterface\n",
+                "module leaf(bus p[key_t]); endmodule\n",
+                "module top; bus q[3](); leaf u(q); endmodule\n",
+            ),
+            verilator: "Duplicate declaration of signal: 'p'",
+            ours: &["associative array dimension `[key_t]`"],
+        },
+        Port {
+            name: "qualified_class_index_of_an_interface_port_array",
+            program: concat!(
+                "package pk; class key_t; endclass endpackage\n",
+                "interface bus; endinterface\n",
+                "module leaf(bus p[pk::key_t]); endmodule\n",
+                "module top; bus q[3](); leaf u(q); endmodule\n",
+            ),
+            verilator: "Duplicate declaration of signal: 'p'",
+            ours: &["associative array dimension `[pk::key_t]`"],
         },
         // An index of an array of interface ports selects an element or names
         // nothing, as an index of an instance array does (§23.6). Verilator
@@ -1566,6 +1671,17 @@ fn interface_ports_agree_with_verilator() {
             ours: &[],
         },
         Port {
+            name: "mismatched_modport_forwarded_from_a_typed_port",
+            program: concat!(
+                "interface bus; logic x, y; modport m(input x); modport n(input y); endinterface\n",
+                "module leaf(bus.m p); endmodule\n",
+                "module mid(bus.n q); leaf u(.p(q)); endmodule\n",
+                "module top; bus a(); mid m(a); endmodule\n",
+            ),
+            verilator: "expected 'm' interface modport on pin connection but got 'n' modport",
+            ours: &["`q` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`"],
+        },
+        Port {
             name: "typed_port_through_a_generic_port",
             program: concat!(
                 "interface bus_a; logic x; endinterface\n",
@@ -2090,6 +2206,82 @@ fn interface_ports_agree_with_verilator() {
     ]);
 }
 
+/// Icarus Verilog 13.0 lacks support for external methods (IEEE 1800 §8.24).
+/// Verilator 5.054 and the resolver accept the external definition of an
+/// extern prototype and reject a definition with no matching prototype
+/// or a second body for a method defined in the class.
+#[test]
+fn out_of_block_methods_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let programs: &[(&str, &str, &[&str])] = &[
+        (
+            "extern_prototype_with_its_body_outside_the_class",
+            concat!(
+                "class C; extern function int m(int i); endclass\n",
+                "function int C::m(int i); return i * 2; endfunction\n",
+                "module top; initial begin C c = new; $display(c.m(3)); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "body_outside_the_class_with_no_prototype",
+            concat!(
+                "class C; extern function int m(); endclass\n",
+                "function int C::none(); return 1; endfunction\n",
+                "module top; initial begin C c = new; end endmodule\n",
+            ),
+            &[
+                "extern not found that declares 'none'",
+                "Definition not found for extern prototype 'm'",
+            ],
+        ),
+        (
+            "second_body_outside_the_class",
+            concat!(
+                "class C; function int m(); return 1; endfunction endclass\n",
+                "function int C::m(); return 2; endfunction\n",
+                "module top; initial begin C c = new; end endmodule\n",
+            ),
+            &["Duplicate declaration of function: 'm'"],
+        ),
+    ];
+    let work = scratch_directory("out-of-block");
+    let mut failures = Vec::new();
+    for (index, &(name, program, errors)) in programs.iter().enumerate() {
+        let source = work.join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        let as_expected = match (&ours, errors.is_empty()) {
+            (Ok(diagnostics), true) => diagnostics.is_empty(),
+            (Ok(diagnostics), false) => diagnostics.len() == 1 && diagnostics[0].contains("C::"),
+            (Err(_), _) => false,
+        };
+        if !as_expected {
+            failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
+        }
+        let verdict = verilator(&source);
+        let as_expected = match &verdict {
+            Ok(()) => errors.is_empty(),
+            Err(diagnostics) => {
+                !errors.is_empty() && errors.iter().all(|error| diagnostics.contains(error))
+            }
+        };
+        if !as_expected {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    fs::remove_dir_all(&work).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Where Verilator 5.054 differs from IEEE 1800-2017 on a generic interface
 /// port, the resolver follows the standard. §25.3.3: "An implicit port
 /// cannot be used to reference a generic interface. A named port shall be
@@ -2110,6 +2302,18 @@ fn interface_port_disagreements_with_verilator_follow_the_standard() {
     check_ports(
         "interface-ports-differ",
         &[
+        // A connection and its formal must name the same modport (§25.5).
+        // Verilator accepts a different modport named directly on the instance.
+        Port {
+            name: "mismatched_modport_named_on_the_interface_instance",
+            program: concat!(
+                "interface bus; logic x, y; modport m(input x); modport n(input y); endinterface\n",
+                "module leaf(bus.m p); wire w = p.x; endmodule\n",
+                "module top; bus a(); leaf u(.p(a.n)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &["`a.n` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`"],
+        },
         Port {
             name: "implicit_dot_name_connection",
             program: concat!(

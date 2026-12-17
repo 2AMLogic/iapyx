@@ -38,13 +38,11 @@ pub(crate) struct Path {
 /// identifier it escapes (IEEE 1364-2005 §2.7.1).
 pub(crate) fn identifier(node: &SyntaxNode) -> Option<String> {
     let token = node.first_token()?;
-    Some(
-        token
-            .text()
-            .strip_prefix('\\')
-            .unwrap_or(token.text())
-            .to_owned(),
-    )
+    Some(identifier_text(token.text()).to_owned())
+}
+
+pub(super) fn identifier_text(text: &str) -> &str {
+    text.strip_prefix('\\').unwrap_or(text)
 }
 
 /// Whether the first token of `node` is one of the keywords a name may

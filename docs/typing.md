@@ -146,9 +146,9 @@ value a local of that type starts with in a constant function. An
 aggregate is bounded as a vector is: its values together may hold at most
 2^20 bits. A keyed pattern counts the string bytes in each element before
 copying a default into the array, and in each member before copying a
-default into the struct. An element assignment in a constant function
-checks the size of the resulting array, including strings in nested rows
-and structs.
+default into the struct. An element or member assignment in a constant
+function checks the size of the resulting array or struct, including
+strings in nested rows, structs and members.
 
 A declared type is bounded as a value is. The bits of a type's element
 times every packed dimension written around it, a named type repeated by a
@@ -174,11 +174,13 @@ implement the same trait.
 A constant function is run on a `Resolver` of its own: the arguments and
 the locals, above the scope where the function was declared. The
 arguments are evaluated where the call is written. The body cannot read
-hierarchical names (IEEE 1364-2005 §10.3.5), assigns only its own variables and its
-name, a whole array of theirs or an element of one at the index the declared
-range names, and costs a step of a budget per statement and per pass of a
-loop, so one that never ends is reported. The values it reads are
-evaluated with the same walk as any expression, including nested calls.
+hierarchical names (IEEE 1364-2005 §10.3.5), assigns only its own variables
+and its name (a whole array of theirs or an element of one at the index the
+declared range names, a whole struct or a member of one, a member of a
+packed struct as a part select of its bits), and costs a step of a budget
+per statement and per pass of a loop, so one that never ends is reported.
+The values it reads are evaluated with the same walk as any expression,
+including nested calls.
 An index outside the declared range, or one with an `x` or a `z`, gives no
 element a value (IEEE 1800-2017 §11.5.1).
 
@@ -192,7 +194,7 @@ patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select, a replication), patterns and
 constants of dynamic, associative and queue types, the methods of strings and
-enums, `foreach` and assignments to struct members in constant functions,
+enums, `foreach` in constant functions,
 `type ( ... )` as a data type,
 classes, interfaces, tagged unions, randomize, and any name or type in
 another scope.

@@ -118,6 +118,19 @@ pub(crate) struct Builder {
     /// element of an instance array and per iteration of a loop that repeats
     /// its declaration.
     pub(super) instance_scopes: Vec<Vec<plan::ScopeId>>,
+    /// Lexical uses collected before resolving names in pass order.
+    pub(super) wildcard_uses: Option<Vec<(resolve::Use, resolve::OrderedUse)>>,
+    /// The declarations of methods outside their class, `function C::m`
+    /// (IEEE 1800 §8.24), each with the scope it is written in, its file and
+    /// the kind of subprogram it is, to give its body to the prototype the
+    /// class declares.
+    pub(super) out_of_block: Vec<(ScopeId, FileId, SyntaxNode, ScopeKind)>,
+    /// The scope of each method whose body is written outside its class,
+    /// and that body with its file.
+    pub(super) out_of_block_bodies: BTreeMap<ScopeId, (SyntaxNode, FileId)>,
+    /// The prototypes a class declares with `extern`, whose body a
+    /// declaration outside the class gives (IEEE 1800 §8.24).
+    pub(super) extern_methods: BTreeSet<SymbolId>,
 }
 
 /// The body name in an explicit header port of the form `.external(internal)`.
@@ -178,6 +191,10 @@ impl Builder {
             actual_uses: HashMap::new(),
             plan: None,
             instance_scopes: Vec::new(),
+            wildcard_uses: None,
+            out_of_block: Vec::new(),
+            out_of_block_bodies: BTreeMap::new(),
+            extern_methods: BTreeSet::new(),
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();
@@ -199,6 +216,7 @@ impl Builder {
         for (element, owner, item) in std::mem::take(&mut builder.modport_items) {
             builder.define_modport(element, owner, &item);
         }
+        builder.resolve_out_of_block();
         builder.index_scopes();
         builder.resolve();
         builder.diagnostics.sort_by(|a, b| {
@@ -248,6 +266,8 @@ impl Builder {
             owner: None,
             symbols: BTreeMap::new(),
             wildcard_imports: Vec::new(),
+            explicit_import_sites: BTreeMap::new(),
+            active_wildcards: BTreeMap::new(),
             imported: BTreeMap::new(),
             exports: Vec::new(),
         });
@@ -281,7 +301,7 @@ impl Builder {
         node: SyntaxNode,
         file: FileId,
     ) -> Option<SymbolId> {
-        let name = name.strip_prefix('\\').unwrap_or(name);
+        let name = path::identifier_text(name);
         if name.is_empty() {
             return None;
         }
@@ -811,7 +831,7 @@ impl Builder {
         scope
     }
 
-    fn declare_item(&mut self, scope: ScopeId, file: FileId, item: Item) {
+    pub(super) fn declare_item(&mut self, scope: ScopeId, file: FileId, item: Item) {
         match item {
             Item::Port(port) => {
                 let direction = port
@@ -1269,8 +1289,10 @@ impl Builder {
             return;
         };
         // A method declared outside its class, `function C::m`, is not
-        // declared here: its scope is the class.
+        // declared here: its scope is the class, which declares the
+        // prototype it gives its body to (IEEE 1800 §8.24).
         if name_node.child_node(PATH_EXPR).is_some() {
+            self.out_of_block.push((scope, file, node.clone(), kind));
             return;
         }
         let Some(name) = path::identifier(&name_node) else {
@@ -1334,6 +1356,16 @@ impl Builder {
                             ast::MethodBody::Task(_) => (ScopeKind::Task, SymbolKind::Task),
                         };
                         self.declare_subprogram(scope, file, body.syntax(), kind, symbol_kind);
+                        if method.is_extern() {
+                            let declared = body
+                                .syntax()
+                                .child_node(NAME)
+                                .and_then(|name| path::identifier(&name))
+                                .and_then(|name| self.scopes[scope].symbols.get(&name).copied());
+                            if let Some(symbol) = declared {
+                                self.extern_methods.insert(symbol);
+                            }
+                        }
                     }
                 }
                 ast::ClassItemKind::Property(property) => self.declare_var(scope, file, &property),
@@ -1557,7 +1589,7 @@ impl Builder {
     /// Declares the blocks of the statements under `node`, each in a scope
     /// of its own: a named block is reached by hierarchical name, and what
     /// a block declares is not visible outside it.
-    fn walk_statements(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
+    pub(super) fn walk_statements(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
         for child in node.children() {
             self.statement_node(scope, file, child);
         }

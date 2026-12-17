@@ -12,6 +12,16 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-17
 
+- **PR #326**: feat(typing): assign a member of a struct in a constant function
+- **PR #316**: feat(names): check interface ports, imports and out-of-class methods
+- **PR #325**: fix(typing): read an empty string literal as one NUL character
+- **PR #324**: fix(elab): read an empty or parenthesized string literal in $bits
+- **PR #302**: feat(elab): read indexed part selects in constant expressions
+- **PR #305**: feat(typing): assign an element of an array in a constant function
+- **Issue #323** (closed): typing: $bits("") evaluates to 1 where Icarus Verilog and Verilator give 8
+- **Issue #321** (closed): Elaboration reads $bits("") as 0 bits, and still reports $bits(("A")) as unsupported
+- **Issue #304** (closed): typing: a Verilog-2005 array declaration reads as a scalar
+
 - **PR #320**: fix(elab): read a string literal given to $bits and $clog2
 - **PR #319**: refactor: share the integral assignment conversion of typing and elab
 - **PR #315**: feat(names): compare an index in the loop iteration the path selects

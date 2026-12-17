@@ -283,6 +283,47 @@ fn string_literals_are_eight_bits_a_character() {
     );
 }
 
+/// A string literal of zero characters is the one NUL character: an
+/// unsigned constant of eight bits of zero, alone, in parentheses and in a
+/// concatenation, so `$bits` gives 8 and `$clog2` 0, as both references do
+/// (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9).
+#[test]
+fn an_empty_string_literal_is_one_nul_character() {
+    let scope = scope_of("");
+    assert_eq!(typed(&scope, "\"\""), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(eval(&scope, "\"\""), Value::int(0, 8, Sign::Unsigned));
+    assert_eq!(eval(&scope, "\"\" == 8'd0"), Value::bit(true));
+    assert_eq!(eval(&scope, "\"\" + 8'h01").to_string(), "8'b00000001");
+    assert_eq!(
+        eval_in(&scope, "\"\"", "reg [15:0] s"),
+        Value::int(0, 16, Sign::Unsigned)
+    );
+    assert_eq!(
+        eval_in(&scope, "\"\"", "reg [3:0] n"),
+        Value::int(0, 4, Sign::Unsigned)
+    );
+    let scope = scope_of_sv("");
+    let mut diagnostics = Diagnostics::new();
+    for (text, expected) in [
+        (r#"$bits("")"#, 8),
+        (r#"$bits((""))"#, 8),
+        (r#"$bits({""})"#, 8),
+        (r#"$clog2("")"#, 0),
+        (r#"$bits(("A"))"#, 8),
+    ] {
+        assert_eq!(
+            eval_sv_diags(&scope, text, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "`{text}`"
+        );
+    }
+    assert!(
+        diagnostics.is_empty(),
+        "{}",
+        diagnostics.messages().join("; ")
+    );
+}
+
 // ---- declarations (IEEE 1364-2005 §3.2, §3.3) --------------------------------
 
 /// A net keeps the range and the signing its declaration writes, as a
