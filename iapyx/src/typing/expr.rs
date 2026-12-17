@@ -272,12 +272,8 @@ impl Evaluator<'_> {
             Some(ExprKind::Unary(unary)) => self.unary(&unary, ctx, want),
             Some(ExprKind::Binary(binary)) => self.binary(&binary, ctx, want),
             Some(ExprKind::Conditional(conditional)) => self.conditional(&conditional, ctx, want),
-            Some(ExprKind::Concat(concat)) => {
-                self.concat(concat.syntax(), ctx.zero_replication, want)
-            }
-            Some(ExprKind::Replication(replication)) => {
-                self.replication(&replication, ctx.zero_replication, want)
-            }
+            Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx, want),
+            Some(ExprKind::Replication(replication)) => self.replication(&replication, ctx, want),
             Some(ExprKind::Call(call)) => self.call(&call, want),
             Some(ExprKind::Paren(paren)) => match paren.inner() {
                 Some(inner) => self.eval(&inner, ctx, want),
@@ -788,7 +784,7 @@ impl Evaluator<'_> {
     /// A leaf read in its context: an integral value is extended to the
     /// context's width by the context's sign, and a string becomes its bits
     /// when the context is integral.
-    fn leaf(&mut self, ty: DataType, value: Option<Value>, ctx: Context) -> Evaluated {
+    pub(crate) fn leaf(&mut self, ty: DataType, value: Option<Value>, ctx: Context) -> Evaluated {
         if ty == DataType::Error {
             return Self::poison();
         }
@@ -813,11 +809,11 @@ impl Evaluator<'_> {
         Evaluated::new(ty, value)
     }
 
-    /// One select of a path: `[i]`, `[msb:lsb]`, `[base+:width]` or
-    /// `[base-:width]` (IEEE 1364-2005 §5.2.1; IEEE 1800-2017 §11.5.1), the
-    /// element of an unpacked array that `[i]` names, or the member a name
-    /// after a value selects.
-    fn select(
+    /// One select of a path, of a concatenation or of a replication: `[i]`,
+    /// `[msb:lsb]`, `[base+:width]` or `[base-:width]` (IEEE 1364-2005
+    /// §5.2.1; IEEE 1800-2017 §11.5.1), the element of an unpacked array
+    /// that `[i]` names, or the member a name after a value selects.
+    pub(crate) fn select(
         &mut self,
         ty: &DataType,
         value: Option<Value>,
@@ -1086,7 +1082,11 @@ impl PackedLayout {
     fn of_bits(ty: &DataType) -> Self {
         Self {
             range: Range::new(i128::from(ty.bit_width().unwrap_or(1).max(1)) - 1, 0),
-            element: DataType::logic(),
+            element: if ty.is_two_state() {
+                DataType::bit()
+            } else {
+                DataType::logic()
+            },
             rest: Vec::new(),
             element_width: 1,
             bits: true,

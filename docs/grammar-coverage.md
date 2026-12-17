@@ -87,6 +87,7 @@ totals below disagree with the table.
 | A.8.1 | `inc_or_dec_expression`, prefix and postfix | done | | `operand` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
 | A.8.1 | `assignment_pattern_expression` with its keys: `default`, a type, a member's name, an index, a replication | done | | `assign_pattern` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
 | A.8.1 | `streaming_concatenation` with its slice size and its `with [ range ]` | done | | `stream_concat` | `tests/systemverilog.rs::expressions_of_ieee_1800` |
+| A.8.1, A.8.3 | `concatenation [ [ range_expression ] ]` and `multiple_concatenation [ [ range_expression ] ]`: one select, a child of the node it follows; a second is a syntax error at its bracket. A braced lvalue, a braced list of port references and the inner list in a replication or repeated assignment pattern take no trailing select | done | | `concat`, `at_concat_select` | `tests/systemverilog.rs::a_concatenation_takes_one_select_and_an_lvalue_none` |
 | A.8.1 | A cast, `casting_type '( expression )`, the constant cast `const' ( expression )` included (§6.24) | done | | `cast_from` | `tests/systemverilog.rs::expressions_of_ieee_1800`, `tests/systemverilog.rs::a_const_cast_reads_as_a_cast` |
 | A.8.1 | `new` for a dynamic array and for a class, `tagged` union expressions with a bare, a parenthesized or a pattern payload (§11.9), an assignment within parentheses | done | | `new_expr`, `tagged_expr` | `tests/systemverilog.rs::expressions_of_ieee_1800`, `tests/systemverilog.rs::a_tagged_union_expression_takes_a_bare_payload` |
 | A.8.1 | `this`, `super` and `local::` as the start of a name, with the class member access, the method call and `super.new` they exist for; `new` with a shallow copy `new handle` (§8.11, §8.15, §8.12) | done | | `path_from`, `new_expr` | `tests/systemverilog.rs::expressions_of_ieee_1800`, `tests/systemverilog.rs::classes_and_their_members` |
@@ -95,7 +96,7 @@ totals below disagree with the table.
 
 ## Totals
 
-62 rows: 60 done, 2 partial, 0 not started.
+63 rows: 61 done, 2 partial, 0 not started.
 
 No construct of the verification half is left unread. A covergroup, a
 checker and the direct programming interface are read without a test of the

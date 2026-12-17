@@ -155,6 +155,13 @@ enum GenerateContext {
     Checker,
 }
 
+/// Only a concatenation used as a primary may carry a trailing select (A.8.4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConcatContext {
+    Primary,
+    Bare,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ExprContext {
     Normal,
@@ -1035,7 +1042,7 @@ impl<'s> Parser<'s> {
             self.complete(mark);
         } else if self.at(LBRACE) {
             let mark = self.start(PORT);
-            self.concat();
+            self.concat(ConcatContext::Bare);
             self.complete(mark);
         } else if self.at_any(&[IDENT, ESCAPED_IDENT]) {
             let mark = self.start(PORT);
@@ -3249,7 +3256,7 @@ impl<'s> Parser<'s> {
         if self.is_sv() && self.at_stream_concat() {
             self.stream_concat();
         } else if self.at(LBRACE) {
-            self.concat();
+            self.concat(ConcatContext::Bare);
         } else {
             self.path_from(false, self.is_sv());
         }
@@ -3491,7 +3498,7 @@ impl<'s> Parser<'s> {
                 }
                 self.complete(mark);
             }
-            LBRACE => self.concat(),
+            LBRACE => self.concat(ConcatContext::Primary),
             // `expression` takes an attribute instance only after an
             // operator (A.8.3).
             LPAREN if self.at_attribute() => {
@@ -3671,8 +3678,10 @@ impl<'s> Parser<'s> {
     }
 
     /// `{a, b}` or `{n{a}}`: a concatenation or a replication (§5.1.10,
-    /// §5.1.11), or a streaming concatenation of IEEE 1800 (§11.4.14).
-    fn concat(&mut self) {
+    /// §5.1.11), or a streaming concatenation of IEEE 1800 (§11.4.14). In
+    /// a primary (IEEE 1800 Annex A.8.4) one select may follow the closing
+    /// brace. A replication's inner operand list ends at its own brace.
+    fn concat(&mut self, context: ConcatContext) {
         if self.is_sv() && self.at_stream_concat() {
             self.stream_concat();
             return;
@@ -3697,22 +3706,32 @@ impl<'s> Parser<'s> {
         self.expr();
         if self.at(LBRACE) {
             self.retype(mark, REPLICATION);
-            self.concat();
+            self.concat(ConcatContext::Bare);
         } else {
             while self.eat(COMMA) {
                 self.expr();
             }
         }
-        self.expect(RBRACE);
-        // A part select of the concatenation: `{b, c}[9:6]` (§11.4.12).
-        while self.is_sv()
-            && self.at(LBRACKET)
-            && !(self.assertion_context.is_some() && self.at_sequence_repeat())
-        {
+        let closed = self.expect(RBRACE);
+        // A select of the concatenation: `{b, c}[9:6]`, `{2{b}}[6:3]` (IEEE
+        // 1800 Annex A.8.1, A.8.4; §11.4.12). The production takes one, and a
+        // second is a syntax error at its bracket.
+        if closed && context == ConcatContext::Primary && self.at_concat_select() {
             self.select();
+            if self.at_concat_select() {
+                self.error("a second select after a concatenation or a replication");
+            }
         }
         self.complete(mark);
         self.leave();
+    }
+
+    /// Whether a select of a concatenation follows: a `[` that is not the
+    /// repetition of a sequence expression (§A.2.10, §16.9).
+    fn at_concat_select(&self) -> bool {
+        self.is_sv()
+            && self.at(LBRACKET)
+            && !(self.assertion_context.is_some() && self.at_sequence_repeat())
     }
 
     /// The `( args )` of a call; an empty argument is allowed where the
