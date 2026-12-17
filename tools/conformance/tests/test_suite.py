@@ -161,6 +161,20 @@ class LoadPinTest(unittest.TestCase):
         with self.assertRaisesRegex(self.error, "line 6: duplicate \\[sv-tests\\]"):
             self.load(VALID + "[sv-tests]\n")
 
+    def test_an_unknown_key_is_reported_at_its_line_before_an_unknown_suite_below_it(self):
+        broken = VALID.replace("\nlicence", '\nflags = "-v"\nlicence') + "[ivtest]\n"
+        with self.assertRaisesRegex(self.error, r"line 5: unknown key flags in \[sv-tests\]"):
+            self.load(broken)
+
+    def test_of_two_lines_it_cannot_read_the_first_is_reported(self):
+        with self.assertRaisesRegex(self.error, "line 2: expected"):
+            self.load("[sv-tests]\nrevision = abc\nurl = 1\n")
+
+    def test_a_line_it_cannot_read_is_reported_before_a_duplicate_section_below_it(self):
+        broken = VALID.replace('licence = "ISC"', "licence = ISC") + "[sv-tests]\n"
+        with self.assertRaisesRegex(self.error, "line 5: expected"):
+            self.load(broken)
+
 
 class RealPinTest(unittest.TestCase):
     def test_the_pin_names_a_commit_and_its_archive(self):
