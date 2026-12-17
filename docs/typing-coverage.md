@@ -158,41 +158,43 @@ this crate and in Icarus Verilog 13.0, and `0010` in Verilator 5.054, which
 also warns `SELRANGE`. IEEE 1800-2017 §11.5.1 makes the bits outside the
 declared range `x`, so the crate follows the standard and Icarus Verilog.
 
-### A select past the declared range of a two-state value
+### Out-of-range and unknown selects of packed values
 
-IEEE 1800-2017 §11.5.1 gives a select of a two-state type `0` where it
-gives one of a four-state type `x`: a bit outside the declared range, and
-every bit of an index with an `x` or a `z`. Icarus Verilog 13.0 reads `x`
-for both. Verilator 5.054 agrees with the standard for a `bit` vector;
-past the range of an integer atom type or of a packed array it prints
-another value. It warns `SELRANGE` on each select below but `PA[4]`. For
-`localparam bit [7:0] BB = 8'hA5;`, `localparam byte BY = 8'hA5;`,
-`localparam int IN = 32'h5A5A5A5A;`, `localparam longint LO =
-64'h5A5A5A5A5A5A5A5A;` and `localparam bit [3:0][7:0] PA = 32'h12345678;`:
+IEEE 1800-2017 §11.5.1 fills bits outside the declared range with `0` for
+a two-state base and `x` for a four-state base. If the index contains
+`x` or `z`, the fill applies to every bit of the result. The results
+below use binary displays and the exact `localparam` declarations in the
+[SystemVerilog typing regressions](../iapyx/tests/typing_sv.rs).
 
 | Expression | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
 |---|---|---|---|
-| `BB[9]` | `x` | `0` | `0` |
-| `BB[9:6]` | `xx10` | `0010` | `0010` |
-| `BB[2'bxx]` | `x` | stops with an internal error | `0` |
-| `BY[9]` | `x` | `0` | `0` |
+| `BB[2]`, `BY[7]` | `1` | `1` | `1` |
+| `BB[7:4]` | `1010` | `1010` | `1010` |
+| `BB[9]`, `BB[9:9]`, `BY[9]`, `SH[20]`, `IN[40]` | `x` | `0` | `0` |
+| `BB[9:6]`, `BB[6 +: 4]` | `xx10` | `0010` | `0010` |
+| `LL[9]`, `N[40]`, `T[70]` | `x` | `0` | `x` |
+| `LL[9:6]`, `LL[6 +: 4]` | `xx10` | `0010` | `xx10` |
 | `BY[9:8]` | `xx` | `01` | `00` |
 | `IN[40:33]` | `xxxxxxxx` | `00101101` | `00000000` |
 | `LO[70]` | `x` | `1` | `0` |
-| `PA[4]` | `xxxxxxxx` | `01111000` | `00000000` |
-| `PA[5:3]` | an error at elaboration | `xxxxxxxxxxxxxxxx00010010` | `000000000000000000010010` |
+| `PA[3]` | unsupported parameter | `00010010` | `00010010` |
+| `PA[4]` | unsupported parameter | `01111000` | `00000000` |
+| `PA[5:3]` | unsupported parameter | `xxxxxxxxxxxxxxxx00010010` | `000000000000000000010010` |
+| `PL[4]` | unsupported parameter | `01111000` | `xxxxxxxx` |
+| `B[2]` | unsupported parameter | `0101` | `0000` |
+| `BB[2'bxx]` | `x` | internal error, `toUInt with 4-state 2'bxx` | `0` |
+| `LL[2'bxx]` | `x` | internal error, `toUInt with 4-state 2'bxx` | `x` |
+| `IN[1'bx]` | `x` | internal error, `toUInt with 4-state 1'bx` | `0` |
+| `N[1'bx]` | `x` | internal error, `toUInt with 4-state 1'bx` | `x` |
+| `PA[2'bxx]` | unsupported parameter | `Selection index is constantly unknown or tristated` | `00000000` |
+| `PL[2'bxx]` | unsupported parameter | `Selection index is constantly unknown or tristated` | `xxxxxxxx` |
 
-Verilator stops on a constant unknown index: `Internal Error:
-../V3Number.cpp:1118: toUInt with 4-state 2'bxx` for a vector or an atom
-type, and `Selection index is constantly unknown or tristated` for a packed
-array. Icarus Verilog reports `Index PA[4] is out of range.` for a constant
-select of a packed array, so its `PA[4]` is the reading of a variable
-through a variable index. The crate follows the standard. These reads are
-not in the differential test;
-`tests/typing_sv.rs::two_state_selects_read_zero_outside_the_declared_range`
-and
-`tests/typing_sv.rs::two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range`
-check them against the standard, each beside a four-state control.
+Icarus reports “packed array parameters are not supported yet” for the
+`PA`, `PL`, and `B` declarations. In a separate Icarus probe,
+`bit [3:0][7:0] PA = 32'h12345678;` and `logic [3:0] index = 4;` are
+variables, and `PA[index]` prints `xxxxxxxx`. Verilator warns
+`SELRANGE` for the out-of-range selects except `PA[4]`, `PL[4]`, and
+`B[2]`.
 
 ### A part-select of a packed array of signed structs
 
