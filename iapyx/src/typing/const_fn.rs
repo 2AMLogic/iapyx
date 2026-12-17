@@ -32,20 +32,33 @@ enum Flow {
     Continued,
 }
 
-/// The variables of one call of a constant function.
+/// The bindings of one call of a constant function.
 struct Frame {
     /// The function's name, which holds its result.
     name: String,
-    variables: BTreeMap<String, Binding>,
-    shadowed: Vec<Vec<(String, Option<Binding>)>>,
+    bindings: BTreeMap<String, Local>,
+    shadowed: Vec<Vec<(String, Option<Local>)>>,
 }
 
-/// The scope of a call: the frame's variables, above the scope where the
+enum Local {
+    Variable(Binding),
+    Parameter(Binding),
+}
+
+impl Local {
+    fn binding(&self) -> &Binding {
+        match self {
+            Self::Variable(binding) | Self::Parameter(binding) => binding,
+        }
+    }
+}
+
+/// The scope of a call: the frame's bindings, above the scope where the
 /// function was declared. One name is read in the frame; a path of several names is
 /// not read at all (§10.3.5: no hierarchical reference).
 struct Locals<'a> {
     parent: &'a dyn Resolver,
-    variables: &'a BTreeMap<String, Binding>,
+    bindings: &'a BTreeMap<String, Local>,
     read_values: bool,
 }
 
@@ -54,11 +67,11 @@ impl Resolver for Locals<'_> {
         let [name] = path else {
             return None;
         };
-        match self.variables.get(*name) {
-            Some(Binding::Value { ty, .. }) if !self.read_values => {
+        match self.bindings.get(*name) {
+            Some(Local::Variable(Binding::Value { ty, .. })) if !self.read_values => {
                 Some(Binding::variable(ty.clone()))
             }
-            Some(local) => Some(local.clone()),
+            Some(local) => Some(local.binding().clone()),
             None => self.parent.lookup(path),
         }
     }
@@ -148,11 +161,11 @@ impl Evaluator<'_> {
                 ),
             );
         }
-        let Some(mut frame) = self.frame(function, name, variables, &return_type) else {
-            return Evaluated::new(return_type, None);
-        };
+        // A declaration's initializer can call another constant function too.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
-        let result = frame.run(self, function);
+        let result = self
+            .frame(function, name, variables, &return_type)
+            .and_then(|mut frame| frame.run(self, function));
         self.spendings.calls.set(self.spendings.calls.get() - 1);
         Evaluated::new(return_type, result)
     }
@@ -352,67 +365,108 @@ impl Evaluator<'_> {
         &mut self,
         function: &ast::FunctionDecl,
         name: &str,
-        mut variables: BTreeMap<String, Binding>,
+        variables: BTreeMap<String, Binding>,
         return_type: &DataType,
     ) -> Option<Frame> {
-        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
+        let mut frame = Frame {
+            name: name.to_owned(),
+            bindings: variables
+                .into_iter()
+                .map(|(name, binding)| (name, Local::Variable(binding)))
+                .collect(),
+            shadowed: Vec::new(),
+        };
+        frame.bind(
+            name.to_owned(),
+            Local::Variable(Binding::Value {
+                ty: return_type.clone(),
+                value: Value::initial(return_type),
+            }),
+        );
         let mut initializers = Vec::new();
         for item in function.items() {
-            if let ast::Item::Var(decl) = ast::Item::from_node(item.clone()) {
-                let mut signature = self.in_scope(declaring_scope);
-                let ty = signature
-                    .type_in(decl.syntax())
-                    .unwrap_or_else(DataType::logic);
-                if ty == DataType::Error {
-                    return None;
+            let decl = match ast::Item::from_node(item) {
+                ast::Item::Var(decl) => decl,
+                ast::Item::Param(decl) => {
+                    frame.declare_parameters(self, &decl).ok()?;
+                    continue;
                 }
-                for declared in decl.names() {
-                    let Some(declared_name) = declared.name().map(str::to_owned) else {
-                        continue;
-                    };
-                    let item_type = signature.with_dimensions(&ty, &declared);
-                    // A port declared again in the body, as `input n;
-                    // integer n;`, keeps the value of its argument.
-                    let start = match variables
-                        .get(&declared_name)
-                        .and_then(|binding| binding.value().cloned())
-                    {
-                        Some(value) => Some(value.convert_to(&item_type)),
-                        None => Value::initial(&item_type),
-                    };
-                    variables.insert(
-                        declared_name.clone(),
-                        Binding::Value {
-                            ty: item_type.clone(),
-                            value: start,
-                        },
-                    );
-                    if let Some(init) = declared.value() {
-                        initializers.push((declared_name, item_type, init));
-                    }
+                _ => continue,
+            };
+            let ty = frame
+                .read_declarations(self, |inner| inner.type_in(decl.syntax()))
+                .unwrap_or_else(DataType::logic);
+            if ty == DataType::Error {
+                return None;
+            }
+            for declared in decl.names() {
+                let Some(declared_name) = declared.name().map(str::to_owned) else {
+                    continue;
+                };
+                let item_type =
+                    frame.read_declarations(self, |inner| inner.with_dimensions(&ty, &declared));
+                // A port declared again in the body, as `input n;
+                // integer n;`, keeps the value of its argument.
+                let start = match frame.binding(&declared_name).and_then(Binding::value) {
+                    Some(value) => Some(value.convert_to(&item_type)),
+                    None => Value::initial(&item_type),
+                };
+                frame.bind(
+                    declared_name.clone(),
+                    Local::Variable(Binding::Value {
+                        ty: item_type.clone(),
+                        value: start,
+                    }),
+                );
+                if let Some(init) = declared.value() {
+                    initializers.push((declared_name, item_type, init));
                 }
             }
         }
-        variables.insert(
-            name.to_owned(),
-            Binding::Value {
-                ty: return_type.clone(),
-                value: Value::initial(return_type),
-            },
-        );
-        let mut frame = Frame {
-            name: name.to_owned(),
-            variables,
-            shadowed: Vec::new(),
-        };
-        if frame.initialize(self, initializers).is_err() {
-            return None;
-        }
+        frame.initialize(self, initializers).ok()?;
         Some(frame)
     }
 }
 
 impl Frame {
+    fn binding(&self, name: &str) -> Option<&Binding> {
+        self.bindings.get(name).map(Local::binding)
+    }
+
+    fn bind(&mut self, name: String, local: Local) {
+        let previous = self.bindings.insert(name.clone(), local);
+        if let Some(block) = self.shadowed.last_mut() {
+            block.push((name, previous));
+        }
+    }
+
+    /// Parameters are constants in both views of the frame. Read their
+    /// declarations in order, with the arguments and variables only typed.
+    fn declare_parameters(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        decl: &ast::ParamDecl,
+    ) -> Result<(), ()> {
+        let (signing, written) = self.read_declarations(evaluator, |inner| {
+            let signing = inner.signing_only(decl.syntax());
+            let written = if signing.is_none() {
+                inner.type_in(decl.syntax())
+            } else {
+                None
+            };
+            (signing, written)
+        });
+        for assign in decl.assignments() {
+            let (name, binding) = self
+                .read_declarations(evaluator, |inner| {
+                    inner.parameter(&assign, written.as_ref(), signing)
+                })
+                .ok_or(())?;
+            self.bind(name, Local::Parameter(binding));
+        }
+        Ok(())
+    }
+
     /// Reads the initial values of the frame, each in the frame's own scope.
     fn initialize(
         &mut self,
@@ -422,9 +476,7 @@ impl Frame {
         for (name, ty, expression) in initializers {
             let value = self.read(evaluator, |inner| inner.evaluate(&expression, Some(&ty)));
             let value = value.ok_or(())?;
-            if let Some(Binding::Value { value: slot, .. }) = self.variables.get_mut(&name) {
-                *slot = Some(value);
-            }
+            self.store(&name, &[], value)?;
         }
         Ok(Flow::Next)
     }
@@ -440,7 +492,7 @@ impl Frame {
         let declared_in = evaluator.scope.declaring_scope().unwrap_or(evaluator.scope);
         let locals = Locals {
             parent: declared_in,
-            variables: &self.variables,
+            bindings: &self.bindings,
             read_values: true,
         };
         // A pattern key may use a local's type, but its current value is
@@ -452,6 +504,16 @@ impl Frame {
         let mut inner = evaluator.in_scope(&locals);
         inner.constant_scope = &declarations;
         body(&mut inner)
+    }
+
+    fn read_declarations<T>(
+        &self,
+        evaluator: &mut Evaluator<'_>,
+        body: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T {
+        self.read(evaluator, |inner| {
+            body(&mut inner.in_scope(inner.constant_scope))
+        })
     }
 
     /// The value of an expression of the body, read in the frame's scope,
@@ -490,9 +552,7 @@ impl Frame {
     }
 
     fn result(&self) -> Option<Value> {
-        self.variables
-            .get(&self.name)
-            .and_then(|binding| binding.value().cloned())
+        self.binding(&self.name).and_then(Binding::value).cloned()
     }
 
     /// Spends one step of the budget of the call.
@@ -539,10 +599,10 @@ impl Frame {
         {
             match previous {
                 Some(binding) => {
-                    self.variables.insert(name, binding);
+                    self.bindings.insert(name, binding);
                 }
                 None => {
-                    self.variables.remove(&name);
+                    self.bindings.remove(&name);
                 }
             }
         }
@@ -552,11 +612,14 @@ impl Frame {
     /// Declares what a block item of the body declares, and reads its
     /// initial value.
     fn declare(&mut self, evaluator: &mut Evaluator<'_>, item: &SyntaxNode) -> Ran {
-        let declaration =
-            ast::VarDecl::cast(item.clone()).or_else(|| match ast::Item::from_node(item.clone()) {
-                ast::Item::Var(decl) => Some(decl),
-                _ => None,
-            });
+        let declaration = match ast::Item::from_node(item.clone()) {
+            ast::Item::Var(decl) => Some(decl),
+            ast::Item::Param(decl) => {
+                self.declare_parameters(evaluator, &decl)?;
+                return Ok(Flow::Next);
+            }
+            _ => ast::VarDecl::cast(item.clone()),
+        };
         let Some(decl) = declaration else {
             return fail(
                 evaluator,
@@ -579,17 +642,13 @@ impl Frame {
                 Some(init) => Some(self.value_of(evaluator, &init, Some(&item_type))?),
                 None => Value::initial(&item_type),
             };
-            let previous = self.variables.insert(
-                name.clone(),
-                Binding::Value {
+            self.bind(
+                name,
+                Local::Variable(Binding::Value {
                     ty: item_type,
                     value,
-                },
+                }),
             );
-            self.shadowed
-                .last_mut()
-                .expect("an active scope")
-                .push((name, previous));
         }
         Ok(Flow::Next)
     }
@@ -703,8 +762,7 @@ impl Frame {
             ast::StmtKind::Return(statement) => {
                 if let Some(value) = statement.value() {
                     let ty = self
-                        .variables
-                        .get(&self.name)
+                        .binding(&self.name)
                         .and_then(|binding| binding.ty().cloned())
                         .unwrap_or(DataType::Error);
                     let value = self.value_of(evaluator, &value, Some(&ty))?;
@@ -993,7 +1051,7 @@ impl Frame {
                 "a constant function shall not assign a hierarchical name",
             );
         };
-        if !self.variables.contains_key(name) {
+        if !matches!(self.bindings.get(name), Some(Local::Variable(_))) {
             return report(
                 evaluator,
                 expression.text_range(),
@@ -1058,12 +1116,7 @@ impl Frame {
         name: &str,
         selects: &[SyntaxNode],
     ) -> Result<(DataType, Vec<Selection>), ()> {
-        let mut ty = self
-            .variables
-            .get(name)
-            .and_then(Binding::ty)
-            .ok_or(())?
-            .clone();
+        let mut ty = self.binding(name).and_then(Binding::ty).ok_or(())?.clone();
         let mut path = Vec::new();
         for select in selects {
             match self
@@ -1093,7 +1146,7 @@ impl Frame {
         path: &[Selection],
         range: TextRange,
     ) -> Result<Value, ()> {
-        let Some(mut value) = self.variables.get(name).and_then(Binding::value).cloned() else {
+        let Some(mut value) = self.binding(name).and_then(Binding::value).cloned() else {
             return report(
                 evaluator,
                 range,
@@ -1148,7 +1201,8 @@ impl Frame {
 
     /// Stores the converted value in a whole variable or a packed select.
     fn store(&mut self, name: &str, path: &[Selection], value: Value) -> Ran {
-        let Some(Binding::Value { ty, value: slot }) = self.variables.get_mut(name) else {
+        let Some(Local::Variable(Binding::Value { ty, value: slot })) = self.bindings.get_mut(name)
+        else {
             return Err(());
         };
         if path.is_empty() {

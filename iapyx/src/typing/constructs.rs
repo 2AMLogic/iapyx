@@ -466,30 +466,26 @@ impl Evaluator<'_> {
                 return self.unsupported(at, construct);
             }
         }
-        if let Some(bits) = target.value_bits() {
-            if let Err(message) = checked_total(bits, "the constant") {
-                return self.error(node.text_range(), message);
-            }
+        let declared_bits = target.value_bits();
+        let mut bits = declared_bits.unwrap_or(0);
+        if let Err(message) = checked_total(bits, "the constant") {
+            return self.error(node.text_range(), message);
         }
+        // The declared width already reserves one byte for each string.
+        let included_bytes = usize::from(declared_bits.is_some());
         // Only a value asks for the elements to be held.
         let mut elements: Vec<Option<Value>> = if want { vec![None; count] } else { Vec::new() };
         let mut named = vec![false; count];
-        let (mut default, mut has_default) = (None, false);
+        let mut default = None;
         for item in &items {
             match key_of(item) {
                 Key::Default => {
-                    if has_default {
+                    if default.replace(item).is_some() {
                         return self.error(
                             item.syntax().text_range(),
                             "the assignment pattern has a `default` entry already",
                         );
                     }
-                    has_default = true;
-                    let evaluated = self.pattern_value(item, element, want);
-                    if evaluated.ty == DataType::Error {
-                        return evaluated;
-                    }
-                    default = evaluated.value;
                 }
                 Key::Expression(key) => {
                     let number = match self.pattern_key(&key) {
@@ -526,8 +522,12 @@ impl Evaluator<'_> {
                         return evaluated;
                     }
                     named[position] = true;
-                    if want {
-                        elements[position] = evaluated.value;
+                    if let Some(value) = evaluated.value {
+                        bits += value.additional_string_bits(included_bytes);
+                        if let Err(message) = checked_total(bits, "the constant") {
+                            return self.error(node.text_range(), message);
+                        }
+                        elements[position] = Some(value);
                     }
                 }
                 Key::Positional | Key::Type => unreachable!("the form of the pattern was read"),
@@ -538,15 +538,22 @@ impl Evaluator<'_> {
             .enumerate()
             .filter_map(|(position, named)| (!*named).then_some(position))
             .collect();
-        if !missing.is_empty() {
-            if !has_default {
-                return self.error(node.text_range(), missing_message(&missing, range, target));
+        if let Some(item) = default {
+            let evaluated = self.pattern_value(item, element, want && !missing.is_empty());
+            if evaluated.ty == DataType::Error {
+                return evaluated;
             }
-            if want {
-                for position in &missing {
-                    elements[*position] = default.clone();
+            if let Some(value) = evaluated.value {
+                bits += value.additional_string_bits(included_bytes) * missing.len() as u128;
+                if let Err(message) = checked_total(bits, "the constant") {
+                    return self.error(node.text_range(), message);
+                }
+                for position in missing {
+                    elements[position] = Some(value.clone());
                 }
             }
+        } else if !missing.is_empty() {
+            return self.error(node.text_range(), missing_message(&missing, range, target));
         }
         let values = want.then(|| {
             Value::Array(

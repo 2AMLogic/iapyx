@@ -1651,7 +1651,7 @@ fn keyed_assignment_patterns_of_array_constants() {
 #[test]
 fn a_constant_function_initializes_a_local_array_with_a_keyed_pattern() {
     let scope = scope_of_sv(
-        "localparam N = 1; \
+        "localparam N = 1, P = 0; \
          function automatic int init(input int i); int L[3] = '{0: 5, default: 1}; return L[i]; endfunction \
          function automatic int whole(); int L[3]; L = '{2: 7, 1: 6, default: 1}; \
          return L[0] + 10 * L[1] + 100 * L[2]; endfunction \
@@ -1659,6 +1659,11 @@ fn a_constant_function_initializes_a_local_array_with_a_keyed_pattern() {
          function automatic int step(input int x); return x + 1; endfunction \
          function automatic int by_argument(input int n, input int i); \
          int L[4] = '{N: n, step(N): n + 1, default: 0}; return L[i]; endfunction \
+         function automatic int shadowed_key(input int n); \
+         localparam int P = 1; int L[2] = '{P: n, default: 0}; return L[1]; endfunction \
+         function automatic int block_key(input int n); \
+         int L[2]; begin localparam int P = 0, N = P; L = '{N: n, default: 0}; end \
+         return L[0] * 10 + N; endfunction \
          function automatic int bounds(input int i); int L[3:2] = '{2: 5, default: 7}; return L[i]; endfunction \
          function automatic int outer(); int L[2] = '{N: 9, default: N}; return 10 * L[0] + L[1]; endfunction \
          function automatic int conv(); byte L[2] = '{0: 300, default: -1}; return L[1] * 10 + L[0]; endfunction",
@@ -1673,6 +1678,8 @@ fn a_constant_function_initializes_a_local_array_with_a_keyed_pattern() {
         ("by_argument(5, 1)", 5),
         ("by_argument(5, 2)", 6),
         ("by_argument(5, 0)", 0),
+        ("shadowed_key(7)", 7),
+        ("block_key(7)", 71),
         ("bounds(3)", 7),
         ("bounds(2)", 5),
         ("outer()", 19),
@@ -1680,6 +1687,67 @@ fn a_constant_function_initializes_a_local_array_with_a_keyed_pattern() {
     ] {
         assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
         assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+    }
+}
+
+#[test]
+fn keyed_assignment_pattern_evaluates_a_default_only_if_needed() {
+    let scope = scope_of_sv(
+        "function automatic int countdown(input int n); \
+         if (n == 0) return 0; return countdown(n - 1); endfunction \
+         localparam int A[1] = '{default: countdown(70), 0: 9}; \
+         localparam int B[2] = '{0: 9, default: countdown(3)};",
+    );
+    assert_eq!(eval_sv(&scope, "A[0]").to_i128(), Some(9));
+    assert_eq!(eval_sv(&scope, "B[1]").to_i128(), Some(0));
+}
+
+#[test]
+fn keyed_assignment_pattern_charges_for_expanded_strings() {
+    let bytes = "x".repeat(2048);
+    let scope = scope_of_sv(&format!(
+        "localparam string S = \"{bytes}\"; \
+         localparam string A[64] = '{{default: S}};"
+    ));
+    assert_eq!(eval_sv(&scope, "A[63]").as_str(), Some(bytes.as_str()));
+
+    for (declarations, bits) in [
+        ("localparam string A[65] = '{default: S};", 1_064_960),
+        (
+            "localparam string A[64] = '{0: Longer, default: S};",
+            1_048_584,
+        ),
+        (
+            "localparam string Seed[1] = '{S}; \
+             localparam string A[65][1] = '{default: Seed};",
+            1_064_960,
+        ),
+    ] {
+        let source = format!(
+            "module m; localparam string S = \"{bytes}\", Longer = \"{bytes}x\"; {declarations} endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0]
+                .message
+                .contains(&format!("the constant would be {bits} bits wide")),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert!(scope.get("A").is_none());
     }
 }
 
@@ -1691,6 +1759,11 @@ fn a_constant_function_initializes_a_local_array_with_a_keyed_pattern() {
 #[test]
 fn keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern() {
     for (declarations, reported, message) in [
+        (
+            "localparam string A[1] = '{0: \"a\", default: 1.5};",
+            "1.5",
+            "this element of the assignment pattern has type `string`",
+        ),
         (
             "localparam Z = 0; localparam int A[2] = '{0: 1, 1: 2, Z: 3};",
             "Z",
@@ -1910,6 +1983,29 @@ fn keyed_assignment_patterns_require_constant_indices_inside_functions() {
         assert!(
             errors[0].message.contains("is a variable"),
             "{key}: {}",
+            errors[0].message
+        );
+    }
+    for (body, message) in [
+        (
+            "localparam int P = n; int L[2] = '{P: n, default: 0}; return L[1];",
+            "is a variable",
+        ),
+        (
+            "localparam int P = 1; P = n; return P;",
+            "a constant function shall only assign its own variables",
+        ),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "function automatic int f(input int n); {body} endfunction"
+        ));
+        let mut diagnostics = Diagnostics::new();
+        assert!(eval_sv_diags(&scope, "f(1)", &mut diagnostics).is_none());
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{body}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0].message.contains(message),
+            "{body}: {}",
             errors[0].message
         );
     }
