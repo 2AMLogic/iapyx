@@ -522,19 +522,11 @@ impl Evaluator<'_> {
         // A default can initialize a whole element by assignment conversion,
         // including a packed value or an unpacked row with different bounds.
         let accepts_default = |target: &DataType, source: &DataType| {
-            let convertible = if target.is_integral() {
+            if target.is_integral() {
                 source.is_integral() || source.is_real() || *source == DataType::String
             } else {
                 target.accepts_aggregate_assignment(source)
-            };
-            // A matching default applies to the element itself. Conversion
-            // alone cannot displace a type key that applies inside it.
-            convertible
-                && (target.matches_type(source)
-                    || !keyed
-                        .typed
-                        .iter()
-                        .any(|(key, _)| target.pattern_subpart_matches(key)))
+            }
         };
         // Every missing array element has the same type.
         let missing_type = (!missing.is_empty()).then_some(element);
@@ -793,8 +785,8 @@ impl Evaluator<'_> {
 
     /// Reports the pattern when its type keys or its `default` would have
     /// to reach into a slot of one of the missing types (IEEE 1800-2017
-    /// §10.9.2). A default accepted by `accepts_default` initializes the slot.
-    /// Recursion into the subparts of a slot is unsupported. `Err` is
+    /// §10.9.2). A default accepted by `accepts_default` initializes the
+    /// whole slot only if no type key matches a subpart of it. `Err` is
     /// what was reported.
     fn recursive_matching<'t>(
         &mut self,
@@ -821,6 +813,10 @@ impl Evaluator<'_> {
             !default_type
                 .as_ref()
                 .is_some_and(|dt| accepts_default(ty, dt))
+                || keyed
+                    .typed
+                    .iter()
+                    .any(|(key, _)| ty.pattern_subpart_matches(key))
         }) {
             return Err(self.unsupported(
                 node.text_range(),

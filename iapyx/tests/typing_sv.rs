@@ -4002,7 +4002,7 @@ fn array_pattern_defaults_convert_to_whole_elements() {
          localparam row_t D[2] = '{byte: 7, default: R};
          typedef struct packed { byte h, l; } word_t;
          localparam word_t W = 16'ha55a;
-         localparam word_t E[2] = '{byte: 7, default: W};",
+         localparam word_t E[2] = '{shortint: 7, default: W};",
     );
     for (expression, expected) in [
         ("B[0]", 0xa5),
@@ -4099,6 +4099,14 @@ fn array_pattern_defaults_cannot_hide_recursive_type_keys() {
         ),
         (
             "typedef int word_t[1:0]; localparam int R[4:5] = '{10, 20};",
+            "'{int: 7, default: R}",
+        ),
+        (
+            "typedef struct packed { byte h, l; } word_t; localparam word_t W = 16'hbeef;",
+            "'{byte: 1, default: W}",
+        ),
+        (
+            "typedef int word_t[2]; localparam word_t R = '{10, 20};",
             "'{int: 7, default: R}",
         ),
         (
@@ -4579,6 +4587,12 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
         (
             "typedef struct { int x; } A; typedef struct { A a; } B; localparam B S = '{int: 7};",
             "'{int: 7}",
+            "recursive type and default matching",
+        ),
+        (
+            "typedef struct packed { byte h, l; } word_t; localparam word_t W = 16'hbeef; \
+             typedef struct { word_t w; } outer_t; localparam outer_t S = '{byte: 1, default: W};",
+            "'{byte: 1, default: W}",
             "recursive type and default matching",
         ),
         (

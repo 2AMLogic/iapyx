@@ -284,9 +284,10 @@ IEEE 1800-2017 §10.9.2 gives an explicit member name precedence over every
 type key. An unnamed member takes the last type key that matches under
 §6.22.1, then falls back to `default`. For example,
 `'{int: 1, int: 2, default: 0}` assigns 2 to an `int` member in both iapyx
-and Verilator 5.054. A matching aggregate default initializes a whole member.
-If the pattern requires recursive application of its keys within a member,
-iapyx reports the pattern as unsupported.
+and Verilator 5.054. A matching aggregate default initializes a whole member
+when no type key matches inside it. If the pattern requires recursive
+application of its keys within a member, iapyx reports the pattern as
+unsupported.
 
 In a constant function, a typedef key uses the nearest declaration visible
 at the pattern. For a struct with an `int` and a `byte` member, a local
