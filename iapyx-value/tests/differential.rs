@@ -27,6 +27,8 @@ use iapyx_value::{width, Bit, Sign, Vec4};
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
 
+use oracle_pin::have_reference;
+
 /// Operand widths the generated module declares.
 const WIDTHS: [u32; 16] = [1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 24, 31, 32, 40, 65];
 /// Widest result the module can hold for an assignment-context case.
@@ -470,33 +472,6 @@ fn parse_output(text: &str) -> BTreeMap<usize, String> {
             Some((id, parts.next()?.to_string()))
         })
         .collect()
-}
-
-fn find_tool(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
-}
-
-/// `true` when the reference simulator `name` is on `PATH`; otherwise the
-/// comparisons against it are dropped. With `IAPYX_REQUIRE_ORACLES` set the
-/// test panics instead, since that is where the simulators are guaranteed,
-/// and the one found must report the pinned version.
-fn have_reference(name: &str, needs: &str) -> bool {
-    match find_tool(name) {
-        Some(_) => {
-            oracle_pin::require_pin(name);
-            true
-        }
-        None if env::var_os("IAPYX_REQUIRE_ORACLES").is_some() => {
-            panic!("{name} is not on PATH and IAPYX_REQUIRE_ORACLES is set; {needs}")
-        }
-        None => {
-            eprintln!("SKIP: {name} is not on PATH; {needs}");
-            false
-        }
-    }
 }
 
 fn version(binary: &PathBuf, arg: &str) -> String {
