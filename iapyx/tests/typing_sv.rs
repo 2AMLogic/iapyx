@@ -2465,6 +2465,251 @@ fn keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern() {
     }
 }
 
+/// Of the entries of a keyed pattern that break a rule, the first in the
+/// order they are written is the one reported, for an array and for a
+/// struct alike: the key of an entry is read before its value, and a value
+/// before the next entry.
+#[test]
+fn keyed_assignment_patterns_report_the_first_entry_that_breaks_a_rule() {
+    for (declarations, reported, before, message) in [
+        (
+            "localparam int A[2] = '{0: 1, 0: Z, default: 0};",
+            "0",
+            "{0: 1, ",
+            "two entries of the assignment pattern give a value to element `0` of `int $ [0:1]`",
+        ),
+        (
+            "localparam s_t S = '{a: 1, a: Z, default: 0};",
+            "a",
+            "{a: 1, ",
+            "two entries of the assignment pattern give a value to member `a` of `struct { int a, byte b, logic [7:0] c }`",
+        ),
+        (
+            "localparam int A[2] = '{0: Z, default: 1, default: 2};",
+            "Z",
+            "{0: ",
+            "`Z` is a value of type `int $ [0:1]`, and this element of the assignment pattern has type `int`",
+        ),
+        (
+            "localparam s_t S = '{a: Z, default: 1, default: 2};",
+            "Z",
+            "{a: ",
+            "`Z` is a value of type `int $ [0:1]`, and this element of the assignment pattern has type `int`",
+        ),
+        (
+            "localparam int A[2] = '{default: 1, default: 2, 0: Z};",
+            "default: 2",
+            "{default: 1, ",
+            "the assignment pattern has a `default` entry already",
+        ),
+        (
+            "localparam s_t S = '{default: 1, default: 2, a: Z};",
+            "default: 2",
+            "{default: 1, ",
+            "the assignment pattern has a `default` entry already",
+        ),
+    ] {
+        let source = format!(
+            "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n\
+             localparam int Z[2] = '{{1, 2}};\n{declarations}\nendmodule\n"
+        );
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains(message),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        let start = errors[0].range.start.as_usize();
+        let end = errors[0].range.end.as_usize();
+        assert_eq!(
+            &source[start..end],
+            reported,
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert!(
+            source[..start].ends_with(before),
+            "{declarations}: the entry at `{reported}` does not follow `{before}`"
+        );
+        assert!(scope.get("A").is_none() && scope.get("S").is_none(), "{declarations}");
+    }
+}
+
+/// The bytes of the strings an explicit entry gives a slot are charged as
+/// its value is read, before the next entry is: for an array and for a
+/// struct alike, a constant an entry makes too wide is an error at the
+/// pattern, and a later entry of the wrong type is not reported.
+#[test]
+fn keyed_assignment_patterns_charge_an_entry_before_the_next_is_read() {
+    let bytes = "x".repeat(2048);
+    let strings = (0..64)
+        .map(|index| format!("string m{index}; "))
+        .collect::<String>();
+    for (declarations, reported, message) in [
+        // `Row` holds 2^20 bits of strings, one byte of each included in
+        // its declared width; an entry that gives it to one of two
+        // elements adds 16376 bits for each of its 64 strings.
+        (
+            "localparam a_t A[2] = '{0: Row, 1: 1.5};".to_owned(),
+            "'{0: Row, 1: 1.5}",
+            "the constant would be 1049088 bits wide",
+        ),
+        (
+            "localparam a_t A[2] = '{1: 1.5, 0: Row};".to_owned(),
+            "1.5",
+            "`1.5` is a value of type `real`, and this element of the assignment pattern has type",
+        ),
+        (
+            "typedef struct { a_t r0; a_t r1; } b_t; localparam b_t B = '{r0: Row, r1: 1.5};"
+                .to_owned(),
+            "'{r0: Row, r1: 1.5}",
+            "the constant would be 1049088 bits wide",
+        ),
+        (
+            "typedef struct { a_t r0; a_t r1; } b_t; localparam b_t B = '{r1: 1.5, r0: Row};"
+                .to_owned(),
+            "1.5",
+            "`1.5` is a value of type `real`, and this element of the assignment pattern has type",
+        ),
+    ] {
+        let source = format!(
+            "module m;\nlocalparam string S = \"{bytes}\";\n\
+             typedef struct {{ {strings} }} a_t;\nlocalparam a_t Row = '{{default: S}};\n\
+             {declarations}\nendmodule\n"
+        );
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains(message),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+            reported,
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert!(
+            scope.get("A").is_none() && scope.get("B").is_none(),
+            "{declarations}"
+        );
+    }
+}
+
+/// A `default` that no element takes is typed all the same, for an array;
+/// one that no member takes is not read at all, for a struct.
+#[test]
+fn an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct() {
+    for (declarations, reported, message) in [
+        (
+            "localparam string S[1] = '{0: \"a\", default: 1.5};",
+            "1.5",
+            "`1.5` is a value of type `real`, and this element of the assignment pattern has type `string`",
+        ),
+        (
+            "string V[1] = '{0: \"a\", default: 1.5};",
+            "1.5",
+            "`1.5` is a value of type `real`, and this element of the assignment pattern has type `string`",
+        ),
+        (
+            "localparam int A[1] = '{0: 9, default: Z};",
+            "Z",
+            "`Z` is a value of type `int $ [0:1]`, and this element of the assignment pattern has type `int`",
+        ),
+    ] {
+        let source = format!(
+            "module m;\nlocalparam int Z[2] = '{{1, 2}};\n{declarations}\nendmodule\n"
+        );
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains(message),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert_eq!(
+            &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+            reported,
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    let declarations = "module m;\ntypedef struct { int a; byte b; logic [7:0] c; } s_t;\n\
+                        localparam int Z[2] = '{1, 2};\n\
+                        localparam s_t S = '{a: 1, b: 2, c: 3, default: Z};\n\
+                        s_t V = '{a: 1, b: 2, c: 3, default: Z};\nendmodule\n";
+    let parse = iapyx_syntax::Language::SystemVerilog.parse(declarations);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(
+        diagnostics.messages().is_empty(),
+        "{:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(
+        eval_sv(&scope, "S.a * 100 + S.b * 10 + S.c").to_i128(),
+        Some(123)
+    );
+    assert_eq!(typed_sv(&scope, "V.c"), DataType::vector(8, Sign::Unsigned));
+}
+
 /// Of what a pattern writes that is not read or is wrong, the first of
 /// these is reported: the form of the keys, then the form of a value, and
 /// only then the count of a positional pattern or the entries of a keyed
