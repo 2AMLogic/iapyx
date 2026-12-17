@@ -227,58 +227,24 @@ impl Value {
     pub fn convert_to(&self, target: &DataType) -> Value {
         match target {
             DataType::Vector(vector) => {
-                let width = vector.width();
-                let sign = vector.sign;
-                match self {
-                    Value::Int(bits, own) => {
-                        let mut converted = bits.resized(width, *own);
-                        if vector.element.is_two_state() {
-                            converted = collapse_unknown(&converted);
-                        }
-                        Value::Int(converted, sign)
-                    }
-                    Value::Real(real) => {
-                        Value::Int(round_to_bits(*real, width, target.is_two_state()), sign)
-                    }
-                    Value::Str(bytes) => Value::Int(
-                        Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
-                        sign,
-                    ),
-                    Value::Array(_) | Value::Struct(_) => self.clone(),
-                }
+                self.convert_integral(vector.width(), vector.sign, target.is_two_state())
             }
-            DataType::Struct(record) => {
-                if !record.packed {
-                    return match self {
-                        Value::Struct(members) if self.fits(target) => Value::Struct(
-                            members
-                                .iter()
-                                .zip(record.members.iter())
-                                .map(|(value, member)| value.convert_to(&member.ty))
-                                .collect(),
-                        ),
-                        _ => self.clone(),
-                    };
-                }
-                let (width, sign) = (record.width(), record.sign);
-                match self {
-                    Value::Int(bits, own) => {
-                        let mut converted = bits.resized(width, *own);
-                        if target.is_two_state() && !converted.is_two_state() {
-                            converted = collapse_unknown(&converted);
-                        }
-                        Value::Int(converted, sign)
-                    }
-                    Value::Real(real) => {
-                        Value::Int(round_to_bits(*real, width, target.is_two_state()), sign)
-                    }
-                    Value::Str(bytes) => Value::Int(
-                        Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
-                        sign,
-                    ),
-                    Value::Array(_) | Value::Struct(_) => self.clone(),
-                }
+            DataType::PackedArray(array) => {
+                self.convert_integral(array.width(), array.sign, target.is_two_state())
             }
+            DataType::Struct(record) if record.packed => {
+                self.convert_integral(record.width(), record.sign, target.is_two_state())
+            }
+            DataType::Struct(record) => match self {
+                Value::Struct(members) if self.fits(target) => Value::Struct(
+                    members
+                        .iter()
+                        .zip(record.members.iter())
+                        .map(|(value, member)| value.convert_to(&member.ty))
+                        .collect(),
+                ),
+                _ => self.clone(),
+            },
             DataType::Array(array) => match self {
                 Value::Array(elements) if self.fits(target) => {
                     let element = array.element_type();
@@ -313,6 +279,24 @@ impl Value {
             | DataType::Void
             | DataType::Named(_)
             | DataType::Error => self.clone(),
+        }
+    }
+
+    fn convert_integral(&self, width: u32, sign: Sign, two_state: bool) -> Value {
+        match self {
+            Value::Int(bits, own) => {
+                let mut converted = bits.resized(width, *own);
+                if two_state && !converted.is_two_state() {
+                    converted = collapse_unknown(&converted);
+                }
+                Value::Int(converted, sign)
+            }
+            Value::Real(real) => Value::Int(round_to_bits(*real, width, two_state), sign),
+            Value::Str(bytes) => Value::Int(
+                Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
+                sign,
+            ),
+            Value::Array(_) | Value::Struct(_) => self.clone(),
         }
     }
 

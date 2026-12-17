@@ -2642,6 +2642,45 @@ fn struct_patterns_select_the_last_matching_type_key() {
     }
 }
 
+/// Packed array keys compare the element declaration and the exact bounds,
+/// even when the values have the same packed width (§6.22.1).
+#[test]
+fn struct_pattern_keys_preserve_packed_array_types() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] x; } A; \
+         typedef struct packed { logic [3:0] x; } B; \
+         typedef A [1:0] AA; typedef B [1:0] BB; typedef AA AA_alias; \
+         typedef A [0:1] Ascending; typedef A [3:2] Shifted; \
+         typedef logic [7:0] raw_t; \
+         typedef struct { AA a; BB b; raw_t raw; Ascending asc; Shifted shifted; } Pair; \
+         localparam Pair P = '{AA: 11, AA_alias: 1, BB: 2, raw_t: 3, Ascending: 4, Shifted: 5}; \
+         typedef enum logic [3:0] { Idle } E; typedef E [1:0] EE; \
+         typedef union packed { logic [3:0] x; } U; typedef U [1:0] UU; \
+         typedef struct { EE e; UU u; raw_t raw; } Other; \
+         localparam Other Q = '{EE: 7, UU: 8, raw_t: 9};",
+    );
+    for (expr, expected) in [
+        ("P.a", 1),
+        ("P.b", 2),
+        ("P.raw", 3),
+        ("P.asc", 4),
+        ("P.shifted", 5),
+        ("Q.e", 7),
+        ("Q.u", 8),
+        ("Q.raw", 9),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] x; } A; typedef A [1:0] AA; \
+         typedef AA [2:1] Nested; typedef A [2:1][1:0] Direct; \
+         typedef struct { Nested nested; } Pair; \
+         localparam Pair P = '{Direct: 6};",
+    );
+    assert_eq!(eval_sv(&scope, "P.nested").to_i128(), Some(6));
+}
+
 /// A constant function gives a local struct the same initializer semantics
 /// with a data type as a key: in the initializer of a declaration and in an
 /// assignment of the whole struct. An argument and a constant of the scope

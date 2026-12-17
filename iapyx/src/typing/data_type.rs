@@ -453,11 +453,31 @@ impl ArrayType {
     }
 }
 
+/// A packed array whose elements are packed structs, unions or enums. Its
+/// value is integral, but type matching uses its element and declared ranges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedArrayType {
+    pub element: Box<DataType>,
+    pub dims: Vec<Range>,
+    pub sign: Sign,
+}
+
+impl PackedArrayType {
+    pub fn width(&self) -> u32 {
+        self.dims
+            .iter()
+            .fold(self.element.bit_width().unwrap_or(0), |bits, dim| {
+                bits.saturating_mul(dim.width())
+            })
+    }
+}
+
 /// A data type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataType {
     /// An integral type of one element and packed dimensions.
     Vector(VectorType),
+    PackedArray(PackedArrayType),
     Real(RealType),
     String,
     Chandle,
@@ -519,21 +539,25 @@ impl DataType {
         Self::Real(RealType::Shortreal)
     }
 
-    /// The bits of an integral type: a vector, a packed struct or an enum.
+    /// The bits of an integral type.
     pub fn bit_width(&self) -> Option<u32> {
         match self {
             Self::Vector(vector) => Some(vector.width()),
+            Self::PackedArray(array) => Some(array.width()),
             Self::Struct(record) if record.packed => Some(record.width()),
             Self::Enum(enumeration) => Some(enumeration.width()),
             _ => None,
         }
     }
 
-    /// Whether the type is integral: a vector, a packed struct or an enum.
+    /// Whether the type is integral.
     pub fn is_integral(&self) -> bool {
         matches!(
             self,
-            Self::Vector(_) | Self::Struct(StructType { packed: true, .. }) | Self::Enum(_)
+            Self::Vector(_)
+                | Self::PackedArray(_)
+                | Self::Struct(StructType { packed: true, .. })
+                | Self::Enum(_)
         )
     }
 
@@ -559,6 +583,9 @@ impl DataType {
                     && a.element.is_two_state() == b.element.is_two_state()
                     && a.matching_ranges().eq(b.matching_ranges())
             }
+            (Self::PackedArray(a), Self::PackedArray(b)) => {
+                a.sign == b.sign && a.dims == b.dims && a.element.matches_type(&b.element)
+            }
             (
                 Self::Real(RealType::Real | RealType::Realtime),
                 Self::Real(RealType::Real | RealType::Realtime),
@@ -583,7 +610,7 @@ impl DataType {
     pub(crate) fn has_pattern_subparts(&self) -> bool {
         match self {
             Self::Struct(record) => !record.union,
-            Self::Array(_) => true,
+            Self::Array(_) | Self::PackedArray(_) => true,
             Self::Vector(vector) => vector.matching_ranges().nth(1).is_some(),
             _ => false,
         }
@@ -665,6 +692,7 @@ impl DataType {
     pub fn sign(&self) -> Option<Sign> {
         match self {
             Self::Vector(vector) => Some(vector.sign),
+            Self::PackedArray(array) => Some(array.sign),
             Self::Struct(record) if record.packed => Some(record.sign),
             Self::Enum(enumeration) => Some(enumeration.sign()),
             _ => None,
@@ -676,6 +704,7 @@ impl DataType {
     pub fn is_two_state(&self) -> bool {
         match self {
             Self::Vector(vector) => vector.element.is_two_state(),
+            Self::PackedArray(array) => array.element.is_two_state(),
             Self::Struct(record) if record.packed => {
                 record.members.iter().all(|m| m.ty.is_two_state())
             }
@@ -685,13 +714,16 @@ impl DataType {
         }
     }
 
-    /// The type with another signedness, when it is integral: a vector, a
-    /// packed struct or an enum; any other type as it is.
+    /// The type with another signedness, when it is integral.
     pub fn with_sign(&self, sign: Sign) -> DataType {
         match self {
             Self::Vector(vector) => Self::Vector(VectorType {
                 sign,
                 ..vector.clone()
+            }),
+            Self::PackedArray(array) => Self::PackedArray(PackedArrayType {
+                sign,
+                ..array.clone()
             }),
             Self::Struct(record) if record.packed => Self::Struct(StructType {
                 sign,
@@ -734,6 +766,13 @@ impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Vector(vector) => write!(f, "{vector}"),
+            Self::PackedArray(array) => {
+                write!(f, "{}", array.element)?;
+                for dim in &array.dims {
+                    write!(f, " {dim}")?;
+                }
+                Ok(())
+            }
             Self::Real(real) => write!(f, "{real}"),
             Self::String => write!(f, "string"),
             Self::Chandle => write!(f, "chandle"),
