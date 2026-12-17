@@ -758,25 +758,8 @@ impl<'s> Parser<'s> {
         match self.kind() {
             LBRACE => self.production_item(),
             IDENT | ESCAPED_IDENT
-                if matches!(
-                    self.nth(1),
-                    EQ | LE
-                        | PLUS2
-                        | DASH2
-                        | PLUS_EQ
-                        | DASH_EQ
-                        | STAR_EQ
-                        | SLASH_EQ
-                        | PERCENT_EQ
-                        | AMP_EQ
-                        | PIPE_EQ
-                        | CARET_EQ
-                        | SHL_EQ
-                        | SHR_EQ
-                        | ASHL_EQ
-                        | ASHR_EQ
-                        | LBRACKET
-                ) =>
+                if matches!(self.nth(1), EQ | LE | PLUS2 | DASH2 | LBRACKET)
+                    || is_compound_assignment(self.nth(1)) =>
             {
                 self.statement()
             }

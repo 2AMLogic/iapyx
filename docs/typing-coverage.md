@@ -769,7 +769,10 @@ element of a multidimensional array that a variable index names, so a
   calls of `struct_member_assignments_match_both_references` 28 more, and
   the 18 calls of `foreach_loops_match_both_references` 36 more. The 16
   calls of `foreach_loops_of_several_dimensions_match_verilator` made 16
-  more with Verilator alone. The command is in
+  more with Verilator alone.
+  `known_expressions_match_both_references` asserts the two totals above
+  against this record, so an added case fails the test until the record is
+  made again. The command is in
   [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table

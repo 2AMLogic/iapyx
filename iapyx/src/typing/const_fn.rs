@@ -1233,7 +1233,7 @@ impl Frame {
             .syntax()
             .children_with_tokens()
             .filter_map(|element| element.into_token())
-            .find_map(|token| compound_operator(token.kind()));
+            .find_map(|token| token.kind().compound_assignment_operator());
         let (ty, path) = self.selection_path(evaluator, &name, &steps)?;
         let reaches = path.reaches();
         let new = if let Some(operator) = operator {
@@ -1665,23 +1665,4 @@ fn report<T>(
 ) -> Result<T, ()> {
     evaluator.diags.error(range, message);
     Err(())
-}
-
-/// The binary operator named by a compound assignment token.
-fn compound_operator(kind: SyntaxKind) -> Option<SyntaxKind> {
-    Some(match kind {
-        SyntaxKind::PLUS_EQ => SyntaxKind::PLUS,
-        SyntaxKind::DASH_EQ => SyntaxKind::DASH,
-        SyntaxKind::STAR_EQ => SyntaxKind::STAR,
-        SyntaxKind::SLASH_EQ => SyntaxKind::SLASH,
-        SyntaxKind::PERCENT_EQ => SyntaxKind::PERCENT,
-        SyntaxKind::AMP_EQ => SyntaxKind::AMP,
-        SyntaxKind::PIPE_EQ => SyntaxKind::PIPE,
-        SyntaxKind::CARET_EQ => SyntaxKind::CARET,
-        SyntaxKind::SHL_EQ => SyntaxKind::SHL,
-        SyntaxKind::SHR_EQ => SyntaxKind::SHR,
-        SyntaxKind::ASHL_EQ => SyntaxKind::ASHL,
-        SyntaxKind::ASHR_EQ => SyntaxKind::ASHR,
-        _ => return None,
-    })
 }
