@@ -164,10 +164,10 @@ enum IntegralKind {
 }
 
 impl Prepared {
-    /// Preserve the bytes of a literal when its context expects a string.
+    /// Convert a literal to the value it has in a string context.
     fn literal_as_string(self) -> Self {
         match self {
-            Self::StringLiteral(bytes) => Self::Value(Value::Str(bytes)),
+            Self::StringLiteral(bytes) => Self::Value(Value::string_from_bytes(bytes)),
             other => other,
         }
     }
@@ -1345,13 +1345,14 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         .and_then(|ty| ty.width())
         .map(|bits| u32::try_from(bits).unwrap_or(u32::MAX))
         .or_else(|| integer.as_ref().and_then(param::ResolvedType::width));
-    // Keep the literal's bytes for explicit casts, which handle strings
-    // according to the target type.
-    let value = prepare(cx, &inner).literal_as_string().evaluate(width);
+    let operand = prepare(cx, &inner);
     if let Some(ty) = named {
+        // Convert a literal to the named type just as in a parameter assignment.
+        let value = operand.evaluate(width);
         let resolved = param::ResolvedType::cast_type(cx, node, &ty);
         return param::convert(cx, value, &resolved, node);
     }
+    let value = operand.literal_as_string().evaluate(width);
     match (type_name, value, integer) {
         (_, Value::Error, _) => Value::Error,
         ("signed", Value::Int(bits, _), _) => Value::Int(bits, Sign::Signed),

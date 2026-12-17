@@ -31,6 +31,11 @@ pub enum Value {
 }
 
 impl Value {
+    /// A SystemVerilog string omits zero bytes (IEEE 1800 §6.16).
+    pub(super) fn string_from_bytes(bytes: impl IntoIterator<Item = u8>) -> Self {
+        Self::Str(bytes.into_iter().filter(|&byte| byte != 0).collect())
+    }
+
     /// An unsigned constant of `width` bits.
     #[cfg(test)]
     pub fn uint(width: u32, value: u128) -> Value {

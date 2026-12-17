@@ -1536,6 +1536,42 @@ fn an_indexed_part_select_reads_bytes_from_a_string_parameter() {
 }
 
 #[test]
+fn an_indexed_part_select_uses_the_nonzero_bytes_of_a_string() {
+    let design = design(
+        r#"module top;
+        localparam string S = "other";
+        localparam string DIRECT = "A\000B";
+        localparam string LEFT = 1 ? "A\000B" : S;
+        localparam RIGHT = 0 ? S : "A\000B";
+        localparam CAST = string'("A\000B");
+        localparam [0:127] P = {66'd0, 2'b11, 60'd0};
+        localparam X = P[DIRECT[1]+:2], Y = P[LEFT[1]+:2];
+        localparam Z = P[RIGHT[1]+:2], W = P[CAST[1]+:2];
+        if (X == 2'b11 && Y == 2'b11 && Z == 2'b11 && W == 2'b11) begin : selected end
+        parameter type Word = logic [23:0];
+        localparam PACKED_LITERAL = "A\000B", PACKED_CAST = Word'("A\000B");
+        localparam PACKED_CHOICE = 1 ? "A\000B" : "AB";
+        endmodule"#,
+    );
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for name in ["DIRECT", "LEFT", "RIGHT", "CAST"] {
+        assert_eq!(decimal(&design, "top", name), "AB", "{name}");
+    }
+    assert!(design.find("top.selected").is_some());
+    for name in ["PACKED_LITERAL", "PACKED_CAST", "PACKED_CHOICE"] {
+        assert_eq!(
+            binary(&design, "top", name),
+            "010000010000000001000010",
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn an_indexed_part_select_reports_the_limit_for_oversized_positive_widths() {
     for width in [
         "4194305",

@@ -893,15 +893,11 @@ pub(crate) fn to_string(
     while raw.len() % 8 != 0 {
         raw.insert(0, Bit::Zero);
     }
-    let bytes = raw
-        .chunks(8)
-        .map(|byte| {
-            byte.iter()
-                .fold(0u8, |byte, bit| (byte << 1) | u8::from(*bit == Bit::One))
-        })
-        .filter(|&byte| byte != 0)
-        .collect();
-    Value::Str(bytes)
+    let bytes = raw.chunks(8).map(|byte| {
+        byte.iter()
+            .fold(0u8, |byte, bit| (byte << 1) | u8::from(*bit == Bit::One))
+    });
+    Value::string_from_bytes(bytes)
 }
 
 /// The report of a value of another kind given to a parameter of the kind
