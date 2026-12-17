@@ -12,6 +12,20 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-17
 
+- **PR #266**: fix(typing): keep the element of a packed array of packed structs
+- **PR #267**: feat(elab): elaborate specparams of a module body
+- **PR #270**: refactor: share the $clog2 calculation between typing and elaboration
+- **PR #251**: feat(typing): read type-keyed assignment patterns of struct constants
+- **PR #268**: fix(names): report an ordered connection past the ports
+- **PR #264**: refactor(elab): decode based literals with the shared digit helpers
+- **PR #260**: fix(names): refuse interface actuals via arrays or generate blocks
+- **PR #244**: feat(elab): run constant function calls in constant expressions
+- **PR #259**: test: share the Icarus compile-and-run sequence between suites
+- **Issue #258** (closed): Packed struct arrays return flat bit indices and bounds in constant expressions
+- **Issue #269** (closed): Share the integral $clog2 calculation between elaboration and typing
+- **Issue #263** (closed): Reuse the shared digit helpers in the constant evaluator's based-number decoder
+- **Issue #256** (closed): Share the Icarus compile-and-run sequence between value and typing tests
+
 - **PR #257**: test: share reference discovery between the value and typing suites
 - **PR #254**: refactor(typing): share the entry scan of keyed assignment patterns
 - **PR #252**: refactor: share Verilog command construction in the corpus tool

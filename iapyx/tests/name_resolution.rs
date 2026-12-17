@@ -1958,7 +1958,6 @@ fn a_hierarchical_actual_through_what_is_neither_is_accepted() {
     for (formal, actual) in [
         ("interface p", "a[0].m"),
         ("interface p[2]", "a.m"),
-        ("interface p[2]", ".p(a[0].m)"),
         ("bus_a p", ".p(a[0].m)"),
     ] {
         clean(&resolve(&format!(
@@ -2775,6 +2774,217 @@ fn an_interface_array_can_connect_through_its_modport() {
         ));
         one_error(&design, &["instance array `a` requires an index"]);
     }
+}
+
+#[test]
+fn an_interface_port_array_takes_an_actual_with_as_many_dimensions() {
+    // `@` marks the name the mismatch is reported at.
+    let connect = |formal: &str, instance: &str, actual: &str, named: bool| {
+        let member = if formal.contains("][") {
+            "p[0][1].x"
+        } else {
+            "p[0].x"
+        };
+        let connection = if named {
+            format!(".p({actual})")
+        } else {
+            actual.to_owned()
+        };
+        let line = format!("module top; bus a{instance}(); leaf u({connection}); endmodule",);
+        let column = line.find('@').map_or(0, |at| at + 1);
+        let design = resolve(&format!(
+            "interface bus; wire x; modport m(input x); endinterface\nmodule leaf({formal}); wire w = {member}; endmodule\n{}",
+            line.replace('@', "")
+        ));
+        (column, design)
+    };
+    let dimensions = |count: usize| {
+        if count == 1 {
+            "1 dimension".to_owned()
+        } else {
+            format!("{count} dimensions")
+        }
+    };
+    for (formal, instance, actual, of_actual) in [
+        (
+            "interface p[2]",
+            "[2][2]",
+            "@a",
+            "is an array of 2 dimensions",
+        ),
+        (
+            "interface p[2]",
+            "[2][2][2]",
+            "@a[0]",
+            "is an array of 2 dimensions",
+        ),
+        // A range select keeps its dimension (§25.3).
+        (
+            "interface p[2]",
+            "[2][2]",
+            "@a[0:1]",
+            "is an array of 2 dimensions",
+        ),
+        (
+            "interface p[2]",
+            "[2][2]",
+            "a.@m",
+            "is an array of 2 dimensions",
+        ),
+        (
+            "interface p[2][2]",
+            "[2]",
+            "@a",
+            "is an array of 1 dimension",
+        ),
+        (
+            "interface p[2][2]",
+            "[2][2][2]",
+            "@a[0][1]",
+            "is an array of 1 dimension",
+        ),
+        (
+            "interface p[2][2]",
+            "[2][2][2]",
+            "a[0][1].@m",
+            "is an array of 1 dimension",
+        ),
+        ("interface p[2]", "[2]", "@a[0]", "is not an array"),
+        ("interface p[2]", "[2]", "a[0].@m", "is not an array"),
+    ] {
+        for named in [true, false] {
+            let (column, design) = connect(formal, instance, actual, named);
+            let written = actual.replace('@', "");
+            one_error(
+                &design,
+                &[&format!(
+                    "t.sv:3:{column}: error: `{written}` {of_actual}; the port `p` of `leaf` is an array of {} of interface ports ({written})",
+                    dimensions(formal.matches('[').count())
+                )],
+            );
+        }
+    }
+    for (formal, instance, actual) in [
+        ("interface p[2]", "[2]", "a"),
+        ("interface p[2]", "[2][2]", "a[0]"),
+        ("interface p[2]", "[2][2]", "a[0].m"),
+        ("interface p[2][2]", "[2][2]", "a[0:1]"),
+        ("interface p[2]", "[2]", "a[0:1]"),
+        ("interface p[2]", "[4]", "a[0+:2]"),
+    ] {
+        for named in [true, false] {
+            let (_, design) = connect(formal, instance, actual, named);
+            clean(&design);
+        }
+    }
+}
+
+#[test]
+fn the_dimensions_of_an_array_port_are_compared_for_every_connection() {
+    // `@` marks the name the mismatch is reported at.
+    let connect = |lines: &[&str]| {
+        let columns: Vec<usize> = lines
+            .iter()
+            .map(|line| line.find('@').map_or(0, |at| at + 1))
+            .collect();
+        let program = lines.join("\n").replace('@', "");
+        (columns, resolve(&program))
+    };
+    let (columns, design) = connect(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+        "module top; bus a[2][2](); leaf u(.p(@a)); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: `a` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (a)",
+            columns[2]
+        )],
+    );
+    // A port that declares another interface reports that first.
+    let (columns, design) = connect(&[
+        "interface bus; wire x; endinterface",
+        "interface other; wire x; endinterface",
+        "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+        "module top; other a[2][2](); leaf u(.p(@a)); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:4:{}: error: `a` is an instance of interface `other`; the port `p` of `leaf` is an instance of interface `bus` (a)",
+            columns[3]
+        )],
+    );
+    // An implicit `.name` connection reads the name of the port.
+    let (columns, design) = connect(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+        "module top; bus p[2][2](); leaf u(@.p); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: `p` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (p)",
+            columns[2]
+        )],
+    );
+    let (_, design) = connect(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+        "module top; bus p[2](); leaf u(.p); endmodule",
+    ]);
+    clean(&design);
+    // An interface port array forwarded through a port of the instantiating
+    // element keeps its dimensions.
+    let forwarded = |port: &str, instance: &str| {
+        connect(&[
+            "interface bus; wire x; endinterface",
+            "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+            &format!("module mid(bus q{port}); leaf u(.p(@q)); endmodule"),
+            &format!("module top; bus a{instance}(); mid v(.q(a)); endmodule"),
+        ])
+    };
+    let (columns, design) = forwarded("[2][2]", "[2][2]");
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: `q` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (q)",
+            columns[2]
+        )],
+    );
+    let (_, design) = forwarded("[2]", "[2]");
+    clean(&design);
+    // The instances of an instantiation connected wrongly are named unless
+    // all of them are: `a.m` resolves upward in each instance of `mid`.
+    let (columns, design) = connect(&[
+        "interface bus; wire x; modport m(input x); endinterface",
+        "module leaf(interface p[2]); wire w = p[0].x; endmodule",
+        "module mid; leaf u(.p(a.@m)); endmodule",
+        "module p1; bus a[2](); mid m(); endmodule",
+        "module p2; bus a[2][2](); mid m(); endmodule",
+        "module top; p1 x(); p2 y(); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: `a.m` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (a.m in the instance `top.y.m.u`)",
+            columns[2]
+        )],
+    );
+    // A non-ANSI port declares its dimensions in the body.
+    let (columns, design) = connect(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(p, c); bus p[2]; input c; endmodule",
+        "module top; logic c; bus a[2][2](); leaf u(.p(@a), .c(c)); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: `a` is an array of 2 dimensions; the port `p` of `leaf` is an array of 1 dimension of interface ports (a)",
+            columns[2]
+        )],
+    );
 }
 
 #[test]

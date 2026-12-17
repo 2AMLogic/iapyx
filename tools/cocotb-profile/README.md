@@ -15,6 +15,7 @@ The results, their record and their limits are in
 | `cocotb_profile_hook.py` | the Python half, loaded into the simulator's interpreter: counts and times every crossing into Python |
 | `data/` | the samples the document's tables are computed from |
 | `tests/` | the split's arithmetic, the installer, and the document against `data/`; they need no simulator |
+| `../module_loader.py` | the loader `run` uses to load `tools/corpus/corpus` as a module, by path; [`tools/tests`](../tests) tests it |
 
 ## How it measures
 
