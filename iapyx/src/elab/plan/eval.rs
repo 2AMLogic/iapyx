@@ -37,6 +37,14 @@ pub trait Constants {
         None
     }
 
+    /// Size of a type-only query involving a specparam (IEEE 1800 §20.6.2).
+    fn specparam_bits(
+        &mut self,
+        _node: &SyntaxNode,
+    ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+        None
+    }
+
     /// A call of the function `name` in a constant expression, run on
     /// arguments read in this scope (IEEE 1364-2005 §10.3.5; IEEE 1800
     /// §13.4). `node` is the call. A scope that runs no constant functions
@@ -55,7 +63,11 @@ pub trait Constants {
     }
 
     /// Reports an error at `node`.
-    fn report(&mut self, node: &SyntaxNode, message: String);
+    fn report(&mut self, node: &SyntaxNode, message: String) {
+        self.report_range(node.text_range(), message);
+    }
+
+    fn report_range(&mut self, range: TextRange, message: String);
 
     fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
         self.unsupported(node, what);
@@ -1171,6 +1183,17 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let Some(argument) = argument.node() else {
         return Value::Error;
     };
+    if name == "$bits" {
+        if let Some(bits) = cx.specparam_bits(argument) {
+            return match bits {
+                Ok(width) => Value::integer(i128::from(width)),
+                Err(diagnostic) => {
+                    cx.report_range(diagnostic.range, diagnostic.message);
+                    Value::Error
+                }
+            };
+        }
+    }
     let value = eval(cx, argument);
     match value {
         Value::Error => Value::Error,
@@ -1228,7 +1251,7 @@ mod tests {
             None
         }
 
-        fn report(&mut self, _node: &SyntaxNode, message: String) {
+        fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {
             self.0.push(message);
         }
     }

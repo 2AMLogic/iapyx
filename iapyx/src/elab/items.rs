@@ -28,7 +28,7 @@ impl Elaborator<'_> {
             else {
                 continue;
             };
-            let lhs = self.lvalue(ctx, &target, true);
+            let lhs = self.assignment_target(ctx, &target, true);
             let rhs = match ast::exprs(&pair).next() {
                 Some(rhs) => self.lower_expr(ctx, &rhs),
                 None => {
@@ -196,7 +196,13 @@ impl Elaborator<'_> {
                 let expr = connection
                     .expr()
                     .and_then(|written| written.node().cloned())
-                    .map(|target| self.lvalue(ctx, &target, true));
+                    .map(|target| {
+                        let expr = self.lvalue(ctx, &target, true);
+                        if index == 0 {
+                            self.check_specparam_target(expr);
+                        }
+                        expr
+                    });
                 Connection {
                     port: Some(index as u32),
                     expr,
@@ -321,7 +327,7 @@ impl Elaborator<'_> {
                     // `.name` stands for `.name(name)`; `.name()` connects
                     // nothing.
                     let name = connection.name().unwrap_or_default();
-                    match self.resolve(ctx, name, loc) {
+                    match self.resolve(ctx, name, self.name_loc(node)) {
                         Some(object) => Some(self.builder.add_expr(Expr {
                             kind: ExprKind::Ref(object),
                             loc,
@@ -332,7 +338,7 @@ impl Elaborator<'_> {
                 None => None,
             };
             if let Some(expr) = expr {
-                if driven && !self.is_lvalue(expr) {
+                if driven && self.check_specparam_target(expr) && !self.is_lvalue(expr) {
                     let name = ports[index].name.clone();
                     let text = self.design().expr_text(expr);
                     let at = self.design().expr(expr).loc;
@@ -356,6 +362,9 @@ impl Elaborator<'_> {
                         kind: ExprKind::Ref(object),
                         loc,
                     });
+                    if port.direction.is_some_and(Direction::is_driven) {
+                        self.check_specparam_target(expr);
+                    }
                     found[index] = Some(expr);
                     located[index] = Some(loc);
                 }
@@ -541,7 +550,19 @@ impl Elaborator<'_> {
             };
             let output = index < outputs;
             let expr = self.lvalue(ctx, &target, true);
-            if output && !self.is_lvalue(expr) {
+            let driven = match kind {
+                GateKind::Buf | GateKind::Not => index + 1 < count,
+                GateKind::Pullup | GateKind::Pulldown => true,
+                GateKind::Tran
+                | GateKind::Tranif0
+                | GateKind::Tranif1
+                | GateKind::Rtran
+                | GateKind::Rtranif0
+                | GateKind::Rtranif1 => index < 2,
+                _ => output,
+            };
+            let writable = !driven || self.check_specparam_target(expr);
+            if output && writable && !self.is_lvalue(expr) {
                 let text = self.design().expr_text(expr);
                 self.error(
                     Code::Connection,

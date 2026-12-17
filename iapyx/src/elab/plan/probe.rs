@@ -4,7 +4,7 @@
 //! A probe is a `$display` whose format holds `%m` (IEEE 1364-2005 §17.1.1.2),
 //! text, and `%0d` for the arguments that follow. Elaboration evaluates each
 //! argument in the scope the process stands in, so a probe prints the path of
-//! its scope and the parameters it names, `top.u0 P=7`.
+//! its scope and the parameters and the specparams it names, `top.u0 P=7`.
 
 use iapyx_syntax::ast::AstNode;
 use iapyx_syntax::SyntaxKind::CALL;
@@ -144,16 +144,35 @@ impl Probe<'_> {
 
 impl Probe<'_> {
     /// The constant a name denotes in the scope, or in the generate blocks
-    /// that enclose it: a loop index at its iteration, or a parameter.
-    fn find(&self, name: &str) -> Option<(Value, Option<(i128, i128)>)> {
+    /// that enclose it: a loop index at its iteration, a parameter, or a
+    /// specparam, which a process expression may read.
+    fn find(
+        &mut self,
+        name: &str,
+        at: Option<&SyntaxNode>,
+    ) -> Option<(Value, Option<(i128, i128)>)> {
+        let name = super::simple_name(name);
         let mut current = Some(self.scope);
         while let Some(id) = current {
             let scope = &self.design.scopes[id];
-            if let Some(value) = scope.loop_index(name) {
+            if let Some(value) = scope.loop_index(&name) {
                 return Some((Value::integer(value), None));
             }
             if let Some(parameter) = scope.params.iter().find(|p| p.name == name) {
                 return Some((parameter.value.clone(), parameter.packed_range));
+            }
+            if let Some(specparam) = scope.specparams.iter().find(|s| s.name == name) {
+                if let Some(at) = at {
+                    if let Some(error) = super::specparam_order_error(
+                        &name,
+                        super::loc(scope.file, specparam.declared.decl.text_range()),
+                        super::loc(self.design.scopes[self.scope].file, at.text_range()),
+                    ) {
+                        self.errors.push(error);
+                        return Some((Value::Error, None));
+                    }
+                }
+                return Some((specparam.value.clone(), specparam.ty.range()));
             }
             if !matches!(scope.kind, ScopeKind::Generate { .. }) {
                 break;
@@ -166,12 +185,12 @@ impl Probe<'_> {
 
 impl Constants for Probe<'_> {
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
-        let found = self.find(name);
+        let found = self.find(name, Some(at));
         if found.is_none() {
             self.report(
                 at,
                 format!(
-                    "`{name}` does not name a parameter of `{}`",
+                    "`{name}` does not name a parameter or a specparam of `{}`",
                     self.design.path(self.scope)
                 ),
             );
@@ -180,10 +199,10 @@ impl Constants for Probe<'_> {
     }
 
     fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.find(name).map(|(value, _)| value)
+        self.find(name, None).map(|(value, _)| value)
     }
 
-    fn report(&mut self, _node: &SyntaxNode, message: String) {
+    fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {
         self.errors.push(message);
     }
 }

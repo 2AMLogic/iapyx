@@ -1248,8 +1248,8 @@ fn iapyx_diagnostics_are_a_rejection_unless_one_names_an_unsupported_construct()
     use iapyx::design::{Loc, Section};
 
     let loc = Loc::new(0, 0, 1);
-    let unsupported = Diagnostic::unsupported(Section::Specify, loc, "a specparam declaration");
-    let error = Diagnostic::error(Code::Undeclared, loc, "`delay` does not name a parameter");
+    let unsupported = Diagnostic::unsupported(Section::Specify, loc, "a specify block");
+    let error = Diagnostic::error(Code::Parameter, loc, "`delay` is a specparam");
     let warning = Diagnostic {
         severity: Severity::Warning,
         ..error.clone()
@@ -1289,10 +1289,11 @@ fn the_record_is_read_from_its_table() {
          | Test | Expects | iapyx | Icarus Verilog {icarus} | Verilator {verilator} | iapyx's first diagnostic | Not elaborated |\n\
          |---|---|---|---|---|---|---|\n\
          | `chapter-6/6.20.2--parameter.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |\n\
-         | `chapter-6/6.20.5--specparam_inv.sv` | reject | `unsupported` | `elaborated` | `rejected` | a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet | a specparam declaration outside a specify block |\n"
+         | `chapter-6/6.20.5--specparam_inv.sv` | reject | `rejected` | `elaborated` | `rejected` | `delay` is a specparam: its value is unavailable in this constant expression | — |\n\
+         | `chapter-6/6.20.6--const.sv` | accept | `unsupported` | `elaborated` | `elaborated` | a class declaration (IEEE 1800 clause 8) is not elaborated yet | class and an interface class |\n"
     );
     let rows = rows(&record(&doc));
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].path, "chapter-6/6.20.2--parameter.sv");
     assert_eq!(rows[0].expects, Expect::Accept);
     assert_eq!(rows[0].states, [State::Elaborated; 3]);
@@ -1302,16 +1303,24 @@ fn the_record_is_read_from_its_table() {
     assert_eq!(rows[1].expects, Expect::Reject);
     assert_eq!(
         rows[1].states,
-        [State::Unsupported, State::Elaborated, State::Rejected]
+        [State::Rejected, State::Elaborated, State::Rejected]
     );
     assert_eq!(
         rows[1].diagnostic,
-        "a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet"
+        "delay is a specparam: its value is unavailable in this constant expression"
+    );
+    assert_eq!(rows[1].coverage, "");
+    assert_eq!(rows[2].path, "chapter-6/6.20.6--const.sv");
+    assert_eq!(rows[2].expects, Expect::Accept);
+    assert_eq!(
+        rows[2].states,
+        [State::Unsupported, State::Elaborated, State::Elaborated]
     );
     assert_eq!(
-        rows[1].coverage,
-        "a specparam declaration outside a specify block"
+        rows[2].diagnostic,
+        "a class declaration (IEEE 1800 clause 8) is not elaborated yet"
     );
+    assert_eq!(rows[2].coverage, "class and an interface class");
     let other = doc.replace(&format!("Icarus Verilog {icarus}"), "Icarus Verilog 12.0");
     assert!(
         std::panic::catch_unwind(|| record(&other)).is_err(),
@@ -1339,11 +1348,11 @@ fn an_unsupported_record_row_requires_a_coverage_reference() {
 fn a_diagnostic_line_is_split_into_its_file_and_its_message() {
     assert_eq!(
         located(
-            "chapter-6/6.20.5--specparam.sv:16:2: error: a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet"
+            "chapter-6/6.20.5--specparam_inv.sv:19:16: error: `delay` is a specparam: its value is unavailable in this constant expression"
         ),
         Some((
-            "chapter-6/6.20.5--specparam.sv",
-            "a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet"
+            "chapter-6/6.20.5--specparam_inv.sv",
+            "`delay` is a specparam: its value is unavailable in this constant expression"
         ))
     );
     assert_eq!(
