@@ -7700,6 +7700,16 @@ fn replicated_assignment_patterns_report_the_count_before_the_values() {
             "'{2{1, 2, 3}}",
             "the assignment pattern has 6 values, and `struct { int a, byte b }` has 2 members",
         ),
+        (
+            "localparam int A[4] = '{2{2{1}}};",
+            "2{2{1}}",
+            "shall repeat a braced list of values",
+        ),
+        (
+            "int V[4] = '{2{2{1}}};",
+            "2{2{1}}",
+            "shall repeat a braced list of values",
+        ),
         ("localparam int A[2] = '{2{missing}};", "missing", "`missing`"),
         (
             "localparam string SV = \"ab\"; localparam int A[2] = '{2{SV}};",

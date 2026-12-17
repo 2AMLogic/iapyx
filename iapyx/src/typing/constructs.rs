@@ -1164,9 +1164,13 @@ impl Evaluator<'_> {
                 continue;
             };
             let times = self.replication_count(&replication)?;
-            let list = replication
-                .operand()
-                .expect("a replication of a pattern has its list");
+            let Some(list) = replication.operand() else {
+                // `N{M{...}}` repeats a replication, not a list of values.
+                return Err(self.error(
+                    item.syntax().text_range(),
+                    "a replication in an assignment pattern shall repeat a braced list of values",
+                ));
+            };
             let values = all_exprs(list.syntax().clone()).count() as u128;
             let sum = times
                 .checked_mul(values)
@@ -1212,9 +1216,11 @@ impl Evaluator<'_> {
             match times {
                 None => placed.push(Placed::Entry(item)),
                 Some(times) => {
-                    let list = repetition(item)
-                        .and_then(|replication| replication.operand())
-                        .expect("the replication was read");
+                    // The operand was read above, so a missing one is an error there.
+                    let Some(list) = repetition(item).and_then(|replication| replication.operand())
+                    else {
+                        continue;
+                    };
                     for _ in 0..*times {
                         placed.extend(all_exprs(list.syntax().clone()).map(Placed::Copy));
                     }
@@ -1493,7 +1499,10 @@ enum Placed<'i> {
 /// count and the list it repeats. A replicated concatenation, `{N { ... }}`,
 /// is a value of its own: the braces of its list stand directly inside it,
 /// where the count of a replicated entry stands directly inside the
-/// pattern's braces.
+/// pattern's braces. A replication written without braces of its own whose
+/// repeated list is itself a replication, `N { M { ... } }`, is also one
+/// here, and has no list of values to repeat: it has no operand, and the
+/// caller reports it.
 fn repetition(item: &ast::PatternItem) -> Option<ast::Replication> {
     let value = item.value()?;
     let inner = value.node()?;
