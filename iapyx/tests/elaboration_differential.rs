@@ -478,6 +478,16 @@ endmodule"#,
         ),
         Language::SystemVerilog,
     ),
+    (
+        "a string literal given to $bits and $clog2",
+        r#"module top;
+  localparam W = $bits("A"), C = $clog2("A"), WIDE = $bits("AB"), LOG = $clog2("AB");
+  if (W == 8 && C == 7 && WIDE == 16 && LOG == 15) begin : expected initial $display("%m"); end
+  else begin : unexpected initial $display("%m"); end
+  initial $display("%m %0d %0d %0d %0d", W, C, WIDE, LOG);
+endmodule"#,
+        Language::SystemVerilog,
+    ),
 ];
 
 /// Programs where iapyx follows Icarus Verilog and Verilator rejects the

@@ -1433,21 +1433,40 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
             &format!("`{name}` with another number of arguments than one"),
         );
     };
-    let Some(argument) = argument.node() else {
-        return Value::Error;
-    };
-    if name == "$bits" {
-        if let Some(bits) = cx.specparam_bits(argument) {
-            return match bits {
-                Ok(width) => Value::integer(i128::from(width)),
-                Err(diagnostic) => {
-                    cx.report_range(diagnostic.range, diagnostic.message);
-                    Value::Error
+    // The argument's node, where an error in its value is reported, and its
+    // value. A string literal is a lone token, read as the unsigned
+    // constant of eight bits a character it stands for (IEEE 1364-2005
+    // §2.6.1; IEEE 1800-2017 §5.9); that constant is always integral, so
+    // nothing is reported at it and the call stands for it. Any other lone
+    // token is reported.
+    let (argument, value) = match argument.node() {
+        Some(argument) => {
+            if name == "$bits" {
+                if let Some(bits) = cx.specparam_bits(argument) {
+                    return match bits {
+                        Ok(width) => Value::integer(i128::from(width)),
+                        Err(diagnostic) => {
+                            cx.report_range(diagnostic.range, diagnostic.message);
+                            Value::Error
+                        }
+                    };
                 }
-            };
+            }
+            (argument, eval(cx, argument))
         }
-    }
-    let value = eval(cx, argument);
+        None => {
+            let Some(token) = argument.string() else {
+                return unsupported(cx, node, "a lone token in a constant expression");
+            };
+            (
+                node,
+                Value::Int(
+                    crate::typing::Value::byte_string_bits(&unescape(token.text())),
+                    Sign::Unsigned,
+                ),
+            )
+        }
+    };
     match value {
         Value::Error => Value::Error,
         _ if name == "$clog2" => match value {
