@@ -40,7 +40,7 @@ impl Evaluator<'_> {
         };
         if callee.is_system() {
             let name = callee.name().unwrap_or_default().to_owned();
-            let args = self.arguments(call);
+            let args = Self::arguments(call);
             return self.system_function(&name, &args, node.text_range(), want);
         }
         let segments: Vec<String> = callee.segments().collect();
@@ -87,7 +87,7 @@ impl Evaluator<'_> {
     }
 
     /// The arguments of a call, as written.
-    pub(crate) fn arguments(&mut self, call: &ast::Call) -> Vec<ast::Arg> {
+    pub(crate) fn arguments(call: &ast::Call) -> Vec<ast::Arg> {
         call.args()
             .map(|args| args.args().collect())
             .unwrap_or_default()
@@ -564,8 +564,7 @@ impl Evaluator<'_> {
                 }
                 return Ok(ResolvedKey::Slot(index, &record.members[index].ty));
             }
-            let Some(Binding::Type(ty)) = bare_name(key)
-                .as_deref()
+            let Some(Binding::Type(ty)) = member_key(key)
                 .and_then(|name| this.scope.lookup(&[name]))
             else {
                 return Err(this.error(
@@ -990,10 +989,17 @@ fn value_form(item: &ast::PatternItem) -> Option<(&'static str, TextRange)> {
     }
 }
 
-/// The one name a key of an entry of an assignment pattern is written as,
-/// when it is a plain name: not a qualified name, a select or another
-/// expression (IEEE 1800-2017 §10.9.1).
-fn bare_name(key: &SyntaxNode) -> Option<String> {
+/// The member a key of an unpacked struct's pattern names: its index in the
+/// declaration, when the key is one name and the struct declares a member
+/// of it (IEEE 1800-2017 §10.9.1). A key that is another expression, a
+/// qualified name or a select names none.
+fn member_index(record: &StructType, key: &SyntaxNode) -> Option<usize> {
+    let name = member_key(key)?;
+    record.members.iter().position(|member| member.name == name)
+}
+
+/// A bare identifier can name a struct member, a typedef, or an array index.
+pub(super) fn member_key(key: &SyntaxNode) -> Option<&str> {
     let Unwrapped::Node(inner) = Evaluator::unwrap(key) else {
         return None;
     };
@@ -1006,20 +1012,7 @@ fn bare_name(key: &SyntaxNode) -> Option<String> {
     if names.next().is_some() || path.selects().next().is_some() {
         return None;
     }
-    Some(
-        path.syntax()
-            .text_at(name.first_token()?.text_range())
-            .to_owned(),
-    )
-}
-
-/// The member a key of an unpacked struct's pattern names: its index in the
-/// declaration, when the key is one name and the struct declares a member
-/// of it (IEEE 1800-2017 §10.9.1). A key that is another expression, a
-/// qualified name or a select names none.
-fn member_index(record: &StructType, key: &SyntaxNode) -> Option<usize> {
-    let name = bare_name(key)?;
-    record.members.iter().position(|member| member.name == name)
+    Some(key.text_at(name.first_token()?.text_range()))
 }
 
 /// The error of a keyed assignment pattern that gives no value to the

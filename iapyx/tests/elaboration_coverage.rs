@@ -100,7 +100,12 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "typing",
-            UNREAD("module top; parameter W = constant_function(4); endmodule\n"),
+            UNREAD(concat!(
+                "module top;\n",
+                "  localparam [7:0] V = 8'hA5;\n",
+                "  localparam [1:0] W = V[2 +: 2];\n",
+                "endmodule\n",
+            )),
         ),
         (
             "system_calls",

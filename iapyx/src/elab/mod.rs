@@ -26,7 +26,7 @@ pub use plan::{eval, param, value};
 
 use std::collections::HashMap;
 
-use iapyx_syntax::ast::{self, AstNode, Item, ModuleDecl, TimeunitDecl};
+use iapyx_syntax::ast::{self, AstNode, Item, ModuleDecl};
 use iapyx_syntax::{
     Parse,
     SyntaxKind::{self, *},
@@ -36,8 +36,8 @@ use iapyx_syntax::{
 use crate::design::{
     Builder, Code, Const, Def, DefId, DefKind, Diagnostic, Dim, Direction, Element, ExprId,
     ExprKind, GateKind, Instance, InstanceId, Loc, NetType, ObjKind, Object, ObjectId, Param,
-    ParameterOrigin, Port, Scale, Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId,
-    TimeScale, Type, TypeId,
+    ParameterOrigin, Port, Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId, Type,
+    TypeId,
 };
 
 /// One parsed compilation unit and the information needed to locate its text.
@@ -110,6 +110,7 @@ impl Elaborated {
 pub(crate) struct Ctx {
     pub instance: InstanceId,
     pub scope: ScopeId,
+    plan_scope: plan::ScopeId,
 }
 
 /// The state of the directives that apply where a construct stands.
@@ -118,7 +119,6 @@ struct Directives {
     /// What an implicit net is declared as; `None` after
     /// `` `default_nettype none ``.
     default_nettype: Option<NetType>,
-    time_scale: Option<TimeScale>,
 }
 
 impl Default for Directives {
@@ -126,7 +126,6 @@ impl Default for Directives {
     fn default() -> Self {
         Directives {
             default_nettype: Some(NetType::Wire),
-            time_scale: None,
         }
     }
 }
@@ -134,10 +133,10 @@ impl Default for Directives {
 #[derive(Default)]
 struct UnitDirectives {
     changes: Vec<(u32, Directives)>,
-    time_scale: Option<TimeScale>,
 }
 
-pub(crate) struct Elaborator {
+pub(crate) struct Elaborator<'a> {
+    hierarchy: &'a plan::Plan,
     builder: Builder,
     /// The unit every location of this text is in.
     unit: u32,
@@ -160,6 +159,10 @@ pub(crate) struct Elaborator {
     /// The diagnostics already reported, by severity, code, position and
     /// message.
     reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
+    /// The function declarations a constant expression ran; their bodies
+    /// were read as constant functions.
+    constant_functions: std::collections::HashSet<Loc>,
+    function_declarations: Vec<Loc>,
 }
 
 /// Elaborates parsed compilation units into a syntax-free design.
@@ -170,7 +173,9 @@ pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
         sources.add(file.source());
     }
     let hierarchy = plan::build(files, top);
+    let constant_functions = hierarchy.constant_functions.clone();
     let mut elaborator = Elaborator {
+        hierarchy: &hierarchy,
         builder: Builder::new(sources),
         unit: 0,
         diagnostics: Vec::new(),
@@ -183,8 +188,10 @@ pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
         port_data: HashMap::new(),
         blocks: Vec::new(),
         reported: std::collections::HashSet::new(),
+        constant_functions,
+        function_declarations: Vec::new(),
     };
-    elaborator.run(&hierarchy);
+    elaborator.run();
     Elaborated {
         design: elaborator.builder.finish(),
         diagnostics: elaborator.diagnostics,
@@ -205,8 +212,9 @@ pub mod probe {
     }
 }
 
-impl Elaborator {
-    fn run(&mut self, hierarchy: &plan::Plan) {
+impl Elaborator<'_> {
+    fn run(&mut self) {
+        let hierarchy = self.hierarchy;
         self.add_gates();
         for (unit, file) in hierarchy.files.iter().enumerate() {
             self.unit = unit as u32;
@@ -246,6 +254,12 @@ impl Elaborator {
         }
         for &root in &hierarchy.roots {
             self.lower_scope(hierarchy, root, None);
+        }
+        // A later instance can be the first to use a function in a bound.
+        for loc in std::mem::take(&mut self.function_declarations) {
+            if !self.constant_functions.contains(&loc) {
+                self.unsupported(Section::TasksFunctions, loc, "a function declaration");
+            }
         }
     }
 
@@ -338,8 +352,7 @@ impl Elaborator {
 
     // ---- the directives -------------------------------------------------
 
-    /// Records the `` `default_nettype `` and `` `timescale `` directives
-    /// of the text, by position (IEEE 1364-2005 clause 19).
+    /// Records the `` `default_nettype `` directive by position (IEEE 1364-2005 clause 19).
     fn collect_directives(&mut self, root: &SyntaxNode) {
         let mut state = Directives::default();
         for token in root.descendant_tokens() {
@@ -369,21 +382,6 @@ impl Elaborator {
                             "`default_nettype` names no net type".to_owned(),
                         );
                     }
-                },
-                Some("`timescale") => match words.get(1..).map(|parts| parts.join(" ")) {
-                    Some(text) => match parse_time_scale(&text) {
-                        Some(found) => state.time_scale = Some(found),
-                        None => self.error(
-                            Code::TimeScale,
-                            loc,
-                            format!("`timescale` reads `{text}`, which is not a time unit with an optional precision"),
-                        ),
-                    },
-                    None => self.error(
-                        Code::TimeScale,
-                        loc,
-                        "`timescale` gives no time unit".to_owned(),
-                    ),
                 },
                 _ => {}
             }
@@ -668,56 +666,13 @@ impl Elaborator {
             .collect()
     }
 
-    /// An item of the compilation unit, outside every description. A time
-    /// unit it declares holds for the modules that declare none (IEEE
-    /// 1800 §3.14.2).
+    /// An item of the compilation unit, outside every description.
     fn unit_item(&mut self, item: Item) {
         let loc = self.loc(item.syntax());
         match item {
-            Item::Timeunit(decl) => {
-                self.unit_directives.time_scale =
-                    self.apply_time_decl(self.unit_directives.time_scale, &decl)
-            }
-            Item::Error(_) => {}
+            Item::Timeunit(_) | Item::Error(_) => {}
             _ => self.unread_item(item, loc),
         }
-    }
-
-    fn apply_time_decl(
-        &mut self,
-        fallback: Option<TimeScale>,
-        decl: &TimeunitDecl,
-    ) -> Option<TimeScale> {
-        let mut read = |text: &str| {
-            let scale = Scale::parse(text);
-            if scale.is_none() {
-                self.error(
-                    Code::TimeScale,
-                    self.word_loc(decl.syntax()),
-                    format!("`{text}` does not read as a time unit"),
-                );
-            }
-            scale
-        };
-        let Some(first) = read(decl.unit().unwrap_or_default()) else {
-            return fallback;
-        };
-        let mut scale = fallback.unwrap_or(TimeScale {
-            unit: first,
-            precision: first,
-        });
-        if decl.keyword() == Some("timeunit") {
-            scale.unit = first;
-            if let Some(text) = decl.precision() {
-                let Some(precision) = read(text) else {
-                    return fallback;
-                };
-                scale.precision = precision;
-            }
-        } else {
-            scale.precision = first;
-        }
-        Some(scale)
     }
 
     // ---- the instance tree ----------------------------------------------
@@ -743,6 +698,7 @@ impl Elaborator {
                     Ctx {
                         instance: parent.instance,
                         scope: block,
+                        plan_scope: id,
                     },
                     None,
                 )
@@ -819,10 +775,13 @@ impl Elaborator {
                 let ctx = Ctx {
                     instance,
                     scope: own_scope,
+                    plan_scope: id,
                 };
                 self.builder.set_scope(instance, own_scope);
-                let scale = self.time_scale_of(&module);
-                self.builder.set_time_scale(instance, scale);
+                self.builder.set_time_scale(instance, definition.time_scale);
+                for diagnostic in &definition.time_diagnostics {
+                    self.report(diagnostic.clone());
+                }
                 (ctx, Some(def))
             }
         };
@@ -1062,31 +1021,6 @@ impl Elaborator {
         }
     }
 
-    /// The time scale a module's delays are read in: what `` `timescale ``
-    /// and the compilation unit give, with the module's own `timeunit`
-    /// and `timeprecision` over them (IEEE 1364-2005 clause 19; IEEE 1800
-    /// §3.14.2).
-    fn time_scale_of(&mut self, module: &ModuleDecl) -> Option<TimeScale> {
-        let start = module.syntax().text_range().start.as_u32();
-        let mut scale = self
-            .directives_at(start)
-            .time_scale
-            .or(self.units[self.unit as usize].time_scale);
-        for decl in module.timeunits() {
-            scale = self.apply_time_decl(scale, &decl);
-        }
-        scale.map(|scale| {
-            if scale.precision.femtoseconds() > scale.unit.femtoseconds() {
-                TimeScale {
-                    unit: scale.unit,
-                    precision: scale.unit,
-                }
-            } else {
-                scale
-            }
-        })
-    }
-
     // ---- names ----------------------------------------------------------
 
     /// The object a scope, or one that encloses it, declares under a
@@ -1253,9 +1187,7 @@ impl Elaborator {
             | Item::Generate(_)
             | Item::GenerateConstruct(_)
             | Item::Genvar(_) => {}
-            Item::Function(_) => {
-                self.unsupported(Section::TasksFunctions, loc, "a function declaration")
-            }
+            Item::Function(_) => self.function_declarations.push(loc),
             Item::Task(_) => self.unsupported(Section::TasksFunctions, loc, "a task declaration"),
             Item::Specify(_) => self.unsupported(Section::Specify, loc, "a specify block"),
             Item::Specparam(_) => {
@@ -1424,16 +1356,4 @@ fn strip_comments(text: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// The scales a `` `timescale `` directive names: the unit, and the
-/// precision when it gives one.
-pub(crate) fn parse_time_scale(text: &str) -> Option<TimeScale> {
-    let (unit, precision) = match text.split_once('/') {
-        Some((unit, precision)) => (unit, Some(precision)),
-        None => (text, None),
-    };
-    let unit = Scale::parse(unit)?;
-    let precision = precision.map_or(Some(unit), Scale::parse)?;
-    Some(TimeScale { unit, precision })
 }

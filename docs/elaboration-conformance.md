@@ -52,7 +52,7 @@ the construct has not found the error.
 
 ## The record
 
-Observed on 2026-12-16 with suite revision `ba024934` and the pinned
+Observed on 2026-12-17 with suite revision `ba024934` and the pinned
 references. The sixth column is the first diagnostic iapyx prints for the
 test, without its location. The seventh names, in the words of the coverage
 table of [`elaboration-coverage.md`](elaboration-coverage.md), the construct
@@ -60,7 +60,7 @@ that is not elaborated.
 
 | Test | Expects | iapyx | Icarus Verilog 13.0 | Verilator 5.054 | iapyx's first diagnostic | Not elaborated |
 |---|---|---|---|---|---|---|
-| `chapter-13/13.4.3--const-function.sv` | accept | `unsupported` | `elaborated` | `elaborated` | a call to the function `fun` in a constant expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet | Constant function calls |
+| `chapter-13/13.4.3--const-function.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
 | `chapter-6/6.20.2--parameter.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
 | `chapter-6/6.20.2--parameter_aggregate.sv` | accept | `elaborated` | `unsupported` | `elaborated` | — | — |
 | `chapter-6/6.20.2--parameter_dep.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |
@@ -77,22 +77,22 @@ that is not elaborated.
 | `chapter-6/6.20.5--specparam_inv.sv` | reject | `unsupported` | `elaborated` | `rejected` | a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet | a specparam declaration outside a specify block |
 | `chapter-6/6.20.6--const.sv` | accept | `unsupported` | `elaborated` | `elaborated` | a class declaration (IEEE 1800 clause 8) is not elaborated yet | class and an interface class |
 
-16 tests: iapyx elaborates 12 and reports 4 as unsupported; Icarus Verilog
+16 tests: iapyx elaborates 13 and reports 3 as unsupported; Icarus Verilog
 13.0 elaborates 15 and reports 1 as unsupported; Verilator 5.054 elaborates
-15 and rejects 1. The suite's expectations are met for 12 tests by iapyx, for
+15 and rejects 1. The suite's expectations are met for 13 tests by iapyx, for
 14 by Icarus Verilog 13.0 and for 16 by Verilator 5.054.
 
-- Twelve tests of §6.20.2, §6.20.3 and §6.20.4 elaborate: a value parameter
+- Thirteen tests elaborate: the constant function call of §13.4.3, and twelve
+  tests of §6.20.2, §6.20.3 and §6.20.4: a value parameter
   with its default, one whose value depends on another, one in the header's
   `#( ... )`, a sized literal and a real; an unpacked array parameter given
   an assignment pattern; a type parameter with its default type; a local
   parameter of an implicit, `int`, `logic` or `int unsigned` type, and one
   of an implicit and one of a `string` type, each given a string literal.
-- Four are reported `unsupported`, each naming its construct at its source
-  location: a constant function call (§13.4.3) and a specparam declaration
-  in both tests of §6.20.5. In `6.20.6--const.sv`,
-  iapyx reports the class declaration first, then the `const` variable,
-  its type and its `new` expression.
+- Three are reported `unsupported`, each naming its construct at its source
+  location: a specparam declaration in both tests of §6.20.5 and, in
+  `6.20.6--const.sv`, the class declaration first, then the `const`
+  variable, its type and its `new` expression.
 - `chapter-6/6.20.5--specparam_inv.sv` is the test the suite expects to be
   rejected. Verilator rejects it and Icarus Verilog accepts it with a warning.
   iapyx reports the specparam declaration as unsupported, which does not meet

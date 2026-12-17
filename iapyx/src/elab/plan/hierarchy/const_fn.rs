@@ -1,0 +1,724 @@
+//! A constant function called where a parameter, a range bound or a
+//! generate condition is evaluated (IEEE 1364-2005 §10.3.5; IEEE 1800
+//! §13.4).
+//!
+//! The function runs through the typing layer's evaluator. Its arguments
+//! are read in the scope the call is written in, and the names of its body
+//! in the scope the function was declared in, each for the instance at
+//! hand: a parameter the body reads is resolved when it is read, so it
+//! takes the value this instance gives it, and a cycle through the call is
+//! reported as one.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+
+use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::{SyntaxKind, SyntaxNode};
+use iapyx_value::Sign;
+
+use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
+use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
+use crate::elab::decl::inherits_port_type;
+use crate::elab::interface_port;
+use crate::elab::plan::param::ResolvedType;
+use crate::elab::plan::{loc, simple_name, Plan, Value};
+use crate::typing::data_type::{
+    ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
+};
+use crate::typing::scope::{Binding, ConstantName, Resolver};
+use crate::typing::time::{Measure, TimeScale, TimeUnit};
+use crate::typing::{Diagnostics, Evaluator, Value as Typed};
+
+const GENERATED_FUNCTION: &str =
+    "a constant function may not be declared inside a generate block (IEEE 1800 §13.4.3)";
+
+pub(super) enum Declaration {
+    Index(i128),
+    Parameter(usize),
+    Function {
+        function: ast::FunctionDecl,
+        in_generate: bool,
+    },
+    Object {
+        base: SyntaxNode,
+        declarator: ast::DeclItem,
+    },
+    Other,
+}
+
+fn definition(plan: &Plan, scope: &Scope) -> Option<usize> {
+    match scope.kind {
+        ScopeKind::Top => plan.definition(&scope.name),
+        ScopeKind::Instance { definition } => Some(definition),
+        _ => None,
+    }
+}
+
+fn named_declarator(node: &SyntaxNode, name: &str) -> Option<ast::DeclItem> {
+    node.child_nodes(SyntaxKind::DECL_ITEM)
+        .filter_map(ast::DeclItem::cast)
+        .find(|item| item.name().is_some_and(|text| simple_name(text) == name))
+}
+
+/// Which block names the process declares in its enclosing scope. Plain
+/// begin/end and control statements can wrap such a block without naming it.
+fn process_declares(process: &SyntaxNode, name: &str) -> bool {
+    use SyntaxKind::*;
+    let mut pending = vec![process.clone()];
+    while let Some(node) = pending.pop() {
+        if matches!(node.kind(), SEQ_BLOCK | PAR_BLOCK | STMT) {
+            if let Some(label) = node.child_text(NAME) {
+                if simple_name(label) == name {
+                    return true;
+                }
+                continue;
+            }
+            if node.child_node(BLOCK_ITEM).is_some() {
+                continue;
+            }
+        }
+        match node.kind() {
+            FOREACH_STMT => continue,
+            FOR_STMT
+                if node
+                    .child_node(FOR_SPEC)
+                    .is_some_and(|spec| spec.child_node(VAR_DECL).is_some()) =>
+            {
+                continue
+            }
+            EXPR | LVALUE | ATTRIBUTE => continue,
+            _ => pending.extend(node.children()),
+        }
+    }
+    false
+}
+
+fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declaration> {
+    let named = |declared: &str| simple_name(declared) == name;
+    let node = item.syntax();
+    if let Item::Function(function) = item {
+        return function
+            .name()
+            .filter(|name| named(name))
+            .map(|_| Declaration::Function {
+                function: function.clone(),
+                in_generate,
+            });
+    }
+    if let Some(declarator) = named_declarator(node, name) {
+        return Some(match item {
+            Item::Net(_) | Item::Var(_) | Item::Port(_) => Declaration::Object {
+                base: node.clone(),
+                declarator,
+            },
+            _ => Declaration::Other,
+        });
+    }
+    let is_named = node
+        .child_node(SyntaxKind::NAME)
+        .and_then(|node| node.first_token_text().map(simple_name))
+        .is_some_and(|declared| declared == name)
+        || matches!(item, Item::Process(process) if process_declares(process, name))
+        || matches!(item, Item::Instantiation(inst) if inst.instances().any(|i| i.name().is_some_and(named)));
+    is_named.then_some(Declaration::Other)
+}
+
+fn header_declaration(ports: &ast::PortList, name: &str) -> Option<Declaration> {
+    let mut previous: Option<SyntaxNode> = None;
+    for node in ports.ports() {
+        if let Some(port) = ast::PortDecl::cast(node.clone()) {
+            let declarator = named_declarator(&node, name);
+            if interface_port(&port) {
+                if declarator.is_some() {
+                    return Some(Declaration::Other);
+                }
+                continue;
+            }
+            let base = if inherits_port_type(&node) {
+                previous.unwrap_or(node)
+            } else {
+                node
+            };
+            if let Some(declarator) = declarator {
+                return Some(Declaration::Object { base, declarator });
+            }
+            previous = Some(base);
+        } else if ast::Port::cast(node)
+            .and_then(|port| port.name().map(simple_name))
+            .is_some_and(|declared| declared == name)
+        {
+            return Some(Declaration::Other);
+        }
+    }
+    None
+}
+
+fn generate_item_declaration(
+    item: &GenerateKind,
+    name: &str,
+    in_generate: bool,
+) -> Option<Declaration> {
+    if let Some(node) = super::generate_construct(item) {
+        let mut found = false;
+        super::visit_generate_names(node, &mut |block| found |= simple_name(block) == name);
+        return found.then_some(Declaration::Other);
+    }
+    match item {
+        GenerateKind::Item(item) => item_declaration(item, name, in_generate),
+        _ => None,
+    }
+}
+
+/// Finds the nearest declaration before deciding how a name can be used.
+/// An instance is a lexical boundary even when it is inside a generate block.
+pub(super) fn find_declaration<'a>(
+    plan: &Plan,
+    mut id: ScopeId,
+    name: &str,
+    scope_and_parameter: impl Fn(ScopeId) -> (&'a Scope, Option<usize>),
+) -> Option<(ScopeId, Declaration)> {
+    loop {
+        let (scope, parameter) = scope_and_parameter(id);
+        if let Some(index) = scope.loop_index(name) {
+            return Some((id, Declaration::Index(index)));
+        }
+        if let Some(parameter) = parameter {
+            return Some((id, Declaration::Parameter(parameter)));
+        }
+        if let Some(definition) = definition(plan, scope) {
+            let definition = &plan.definitions[definition];
+            let mut items = super::super::body_items(&definition.items);
+            let declared = items.find_map(|item| generate_item_declaration(&item, name, false));
+            // A non-ANSI port can have a separate net or variable declaration
+            // that supplies its data type, as in `output q; integer q;`.
+            let data = match &declared {
+                Some(Declaration::Object { base, .. }) if base.kind() == SyntaxKind::PORT_DECL => {
+                    items.find_map(|item| match item {
+                        GenerateKind::Item(item @ (Item::Net(_) | Item::Var(_))) => {
+                            item_declaration(&item, name, false)
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            };
+            let declared = data.or(declared);
+            return declared
+                .or_else(|| {
+                    definition
+                        .ports
+                        .as_ref()
+                        .and_then(|ports| header_declaration(ports, name))
+                })
+                .map(|declared| (id, declared));
+        }
+        if let Some(declared) = scope
+            .items
+            .iter()
+            .find_map(|item| generate_item_declaration(item, name, true))
+        {
+            return Some((id, declared));
+        }
+        id = scope.lexical_parent()?;
+    }
+}
+
+/// Parameter values are resolved lazily during hierarchy construction and
+/// are already available when lowering declaration bounds.
+#[derive(Clone, Copy)]
+struct Scopes<'a, 'b> {
+    plan: &'a Plan,
+    building: Option<&'a RefCell<&'b mut Builder>>,
+}
+
+impl Scopes<'_, '_> {
+    fn with_scope<T>(&self, id: ScopeId, read: impl FnOnce(&Scope) -> T) -> T {
+        if let Some(builder) = self.building {
+            read(&builder.borrow().scopes[id].scope)
+        } else {
+            read(&self.plan.scopes[id])
+        }
+    }
+
+    fn declaration(&self, id: ScopeId, name: &str) -> Option<(ScopeId, Declaration)> {
+        if let Some(builder) = self.building {
+            builder.borrow().declaration(self.plan, id, name)
+        } else {
+            find_declaration(self.plan, id, name, |id| {
+                let scope = &self.plan.scopes[id];
+                let index = scope.params.iter().position(|param| param.name == name);
+                (scope, index)
+            })
+        }
+    }
+
+    fn parameter(&self, id: ScopeId, index: usize) -> Option<Binding> {
+        if let Some(builder) = self.building {
+            let mut builder = builder.borrow_mut();
+            builder.resolve(self.plan, id, index, None);
+            let param = &builder.scopes[id].params[index];
+            binding(param.resolved.as_ref()?, &param.ty)
+        } else {
+            let param = &self.plan.scopes[id].params[index];
+            binding(&param.value, &param.ty)
+        }
+    }
+}
+
+#[derive(Default)]
+struct Evaluation {
+    ran: RefCell<HashSet<Loc>>,
+    typing_declarations: RefCell<Vec<(ScopeId, String)>>,
+}
+
+/// Reads a scope of the hierarchy through the typing layer's resolver.
+struct ScopeView<'a, 'b> {
+    scopes: Scopes<'a, 'b>,
+    id: ScopeId,
+    file: usize,
+    time_scale: TimeScale,
+    evaluation: &'a Evaluation,
+    declared_in: Option<&'a ScopeView<'a, 'b>>,
+}
+
+impl ScopeView<'_, '_> {
+    fn object_type(
+        &self,
+        id: ScopeId,
+        name: String,
+        base: &SyntaxNode,
+        declarator: &ast::DeclItem,
+    ) -> DataType {
+        let key = (id, name);
+        if self.evaluation.typing_declarations.borrow().contains(&key) {
+            return DataType::Error;
+        }
+        self.evaluation.typing_declarations.borrow_mut().push(key);
+        // Both packed and unpacked bounds are lexical to the declaration.
+        let owner = ScopeView { id, ..*self };
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::new(&owner, &mut diagnostics);
+        let ty = evaluator.type_in(base).unwrap_or_else(DataType::logic);
+        let ty = evaluator.with_dimensions(&ty, declarator);
+        self.evaluation.typing_declarations.borrow_mut().pop();
+        ty
+    }
+}
+
+impl Resolver for ScopeView<'_, '_> {
+    fn constant_name(&self, name: &str) -> ConstantName {
+        match self.scopes.declaration(self.id, &simple_name(name)) {
+            Some((_, Declaration::Parameter(_) | Declaration::Index(_))) => {
+                ConstantName::ConstantOrType
+            }
+            Some((_, Declaration::Object { .. })) => ConstantName::Variable,
+            _ => ConstantName::Other,
+        }
+    }
+
+    fn lookup(&self, path: &[&str]) -> Option<Binding> {
+        let [name] = path else {
+            return None;
+        };
+        let name = simple_name(name);
+        let (id, declared) = self.scopes.declaration(self.id, &name)?;
+        match declared {
+            Declaration::Index(value) => {
+                let Value::Int(bits, sign) = Value::integer(value) else {
+                    return None;
+                };
+                Some(Binding::constant(
+                    DataType::vector(bits.width(), sign),
+                    Typed::Int(bits, sign),
+                ))
+            }
+            Declaration::Parameter(index) => self.scopes.parameter(id, index),
+            Declaration::Function { function, .. } => Some(Binding::Function(function)),
+            Declaration::Object { base, declarator } => Some(Binding::variable(self.object_type(
+                id,
+                name,
+                &base,
+                &declarator,
+            ))),
+            Declaration::Other => Some(Binding::variable(DataType::Error)),
+        }
+    }
+
+    fn function(&self, path: &[&str]) -> Option<ast::FunctionDecl> {
+        let [name] = path else {
+            return None;
+        };
+        match self.scopes.declaration(self.id, &simple_name(name))? {
+            (_, Declaration::Function { function, .. }) => Some(function),
+            _ => None,
+        }
+    }
+
+    fn declaring_scope(&self) -> Option<&dyn Resolver> {
+        self.declared_in.map(|scope| scope as &dyn Resolver)
+    }
+
+    fn enter_constant_function(&self, function: &ast::FunctionDecl) -> Result<(), &'static str> {
+        if function.name().is_some_and(|name| {
+            matches!(
+                self.scopes.declaration(self.id, &simple_name(name)),
+                Some((
+                    _,
+                    Declaration::Function {
+                        in_generate: true,
+                        ..
+                    }
+                ))
+            )
+        }) {
+            return Err(GENERATED_FUNCTION);
+        }
+        self.evaluation
+            .ran
+            .borrow_mut()
+            .insert(loc(self.file, function.syntax().text_range()));
+        Ok(())
+    }
+
+    fn time_scale(&self) -> TimeScale {
+        self.time_scale
+    }
+}
+
+/// The element of an integral type of the design.
+fn element_of(element: Element) -> ElementType {
+    match element {
+        Element::Logic => ElementType::Logic,
+        Element::Bit => ElementType::Bit,
+        Element::Integer => ElementType::Integer,
+        Element::Time => ElementType::Time,
+        Element::Byte => ElementType::Byte,
+        Element::ShortInt => ElementType::Shortint,
+        Element::Int => ElementType::Int,
+        Element::LongInt => ElementType::Longint,
+        Element::Real
+        | Element::ShortReal
+        | Element::RealTime
+        | Element::String
+        | Element::Event
+        | Element::Error => {
+            unreachable!("an integral element")
+        }
+    }
+}
+
+fn range_of(left: i64, right: i64) -> Range {
+    Range::new(i128::from(left), i128::from(right))
+}
+
+/// A type of the design as typing reads it: the value of a type parameter.
+fn data_type(ty: &Type) -> DataType {
+    let base = match ty.element {
+        Element::Real => DataType::real(),
+        Element::ShortReal => DataType::shortreal(),
+        Element::RealTime => DataType::realtime(),
+        Element::String => DataType::String,
+        Element::Event => DataType::Event,
+        Element::Error => DataType::Error,
+        element => DataType::Vector(VectorType {
+            element: element_of(element),
+            sign: if ty.signed {
+                Sign::Signed
+            } else {
+                Sign::Unsigned
+            },
+            dims: ty
+                .packed
+                .iter()
+                .map(|dim| range_of(dim.left, dim.right))
+                .collect(),
+        }),
+    };
+    if ty.unpacked.is_empty() {
+        base
+    } else {
+        DataType::Array(ArrayType {
+            element: Box::new(base),
+            dims: ty
+                .unpacked
+                .iter()
+                .map(|dim| ArrayDimension::Fixed(range_of(dim.left, dim.right)))
+                .collect(),
+        })
+    }
+}
+
+/// The type a parameter took in the instance, as typing reads it.
+fn parameter_type(value: &Value, ty: &ResolvedType) -> Option<DataType> {
+    Some(match ty {
+        ResolvedType::Integral {
+            sign,
+            range,
+            element,
+            ..
+        } => DataType::Vector(VectorType {
+            element: element_of(*element),
+            sign: *sign,
+            dims: range
+                .iter()
+                .map(|&(left, right)| Range::new(left, right))
+                .collect(),
+        }),
+        ResolvedType::Signing(sign) => match value {
+            Value::Int(bits, _) => DataType::vector(bits.width(), *sign),
+            _ => return None,
+        },
+        ResolvedType::Real => DataType::real(),
+        ResolvedType::String => DataType::String,
+        ResolvedType::Array {
+            left,
+            right,
+            element,
+        } => {
+            let Value::Array { elements, .. } = value else {
+                return None;
+            };
+            DataType::Array(ArrayType {
+                element: Box::new(parameter_type(elements.first()?, element)?),
+                dims: vec![ArrayDimension::Fixed(Range::new(*left, *right))],
+            })
+        }
+        ResolvedType::Inferred => match value {
+            Value::Int(bits, sign) => DataType::vector(bits.width(), *sign),
+            Value::Real(_) => DataType::real(),
+            Value::Str(_) => DataType::String,
+            Value::Array { .. } | Value::Type(_) | Value::Error => return None,
+        },
+        ResolvedType::Type | ResolvedType::Error => return None,
+    })
+}
+
+/// A value of elaboration as typing holds it.
+fn typed_value(value: &Value) -> Option<Typed> {
+    match value {
+        Value::Int(bits, sign) => Some(Typed::Int(bits.clone(), *sign)),
+        Value::Real(real) => Some(Typed::Real(*real)),
+        Value::Str(bytes) => Some(Typed::Str(bytes.clone())),
+        Value::Array { elements, .. } => Some(Typed::Array(
+            elements.iter().map(typed_value).collect::<Option<_>>()?,
+        )),
+        Value::Type(_) | Value::Error => None,
+    }
+}
+
+/// A parameter of the instance as typing reads it. `None` for one whose
+/// value could not be evaluated: its own diagnostic stands.
+fn binding(value: &Value, ty: &ResolvedType) -> Option<Binding> {
+    if let Value::Type(ty) = value {
+        return Some(Binding::Type(data_type(ty)));
+    }
+    Some(Binding::constant(
+        parameter_type(value, ty)?,
+        typed_value(value)?,
+    ))
+}
+
+/// A value typing computed as elaboration holds it.
+fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
+    match value {
+        Typed::Int(bits, sign) => Ok(Value::Int(bits, sign)),
+        Typed::Real(real) => Ok(Value::Real(real)),
+        Typed::Str(bytes) => Ok(Value::Str(bytes)),
+        Typed::Array(parts) => {
+            let DataType::Array(array) = ty else {
+                return Err("an array a constant function gave without an array type");
+            };
+            let [ArrayDimension::Fixed(range), rest @ ..] = array.dims.as_slice() else {
+                return Err("a dynamic array a constant function gave");
+            };
+            let element = if rest.is_empty() {
+                (*array.element).clone()
+            } else {
+                DataType::Array(ArrayType {
+                    element: array.element.clone(),
+                    dims: rest.to_vec(),
+                })
+            };
+            let elements = parts
+                .into_iter()
+                .map(|part| value_of(&element, part))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Value::Array {
+                left: range.left,
+                right: range.right,
+                elements,
+            })
+        }
+        Typed::Struct(_) => Err("a struct a constant function gave"),
+    }
+}
+
+/// The value of a call, with any diagnostics and the declarations it ran.
+pub(in crate::elab) struct CallResult {
+    pub value: Value,
+    pub diagnostics: Vec<Diagnostic>,
+    pub ran: HashSet<Loc>,
+}
+
+pub(super) fn call(cx: &mut Context<'_>, node: &SyntaxNode, call: &ast::Call, name: &str) -> Value {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes {
+        plan: cx.design,
+        building: Some(&builder),
+    };
+    let result = run(scopes, cx.scope, node, call, name);
+    let builder = builder.into_inner();
+    builder.diagnostics.extend(result.diagnostics);
+    builder.ran.extend(result.ran);
+    result.value
+}
+
+pub(in crate::elab) fn call_resolved(
+    plan: &Plan,
+    scope: ScopeId,
+    node: &SyntaxNode,
+    call: &ast::Call,
+    name: &str,
+) -> CallResult {
+    run(
+        Scopes {
+            plan,
+            building: None,
+        },
+        scope,
+        node,
+        call,
+        name,
+    )
+}
+
+fn run(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+    call: &ast::Call,
+    name: &str,
+) -> CallResult {
+    let name = simple_name(name);
+    let file = scopes.with_scope(id, |scope| scope.file);
+    let location = loc(file, node.text_range());
+    let error = |message| CallResult {
+        value: Value::Error,
+        diagnostics: vec![Diagnostic::error(Code::Parameter, location, message)],
+        ran: HashSet::new(),
+    };
+    let (declared_in, function) = match scopes.declaration(id, &name) {
+        Some((
+            id,
+            Declaration::Function {
+                function,
+                in_generate: false,
+            },
+        )) => (id, function),
+        Some((
+            _,
+            Declaration::Function {
+                in_generate: true, ..
+            },
+        )) => {
+            return error("a constant function may not be declared inside a generate block (IEEE 1800 §13.4.3)".to_owned());
+        }
+        Some(_) => {
+            return error(format!(
+                "`{name}` names a declaration that is not a function"
+            ))
+        }
+        None => {
+            return error(format!(
+                "`{name}` does not name a function declared in this scope"
+            ))
+        }
+    };
+    let time_scale = scopes.with_scope(declared_in, |scope| {
+        definition(scopes.plan, scope)
+            .and_then(|definition| scopes.plan.definitions[definition].time_scale)
+            .map(|scale| {
+                let measure = |scale: crate::design::Scale| Measure {
+                    magnitude: u32::from(scale.magnitude),
+                    unit: TimeUnit::from_name(scale.unit.name()).expect("a design time unit"),
+                };
+                TimeScale {
+                    unit: measure(scale.unit),
+                    precision: measure(scale.precision),
+                }
+            })
+            .unwrap_or(TimeScale::DEFAULT)
+    });
+    let evaluation = Evaluation::default();
+    let declared = ScopeView {
+        scopes,
+        id: declared_in,
+        file,
+        time_scale,
+        evaluation: &evaluation,
+        declared_in: None,
+    };
+    let site = ScopeView {
+        id,
+        declared_in: Some(&declared),
+        ..declared
+    };
+    let mut diagnostics = Diagnostics::new();
+    let evaluated = Evaluator::new(&site, &mut diagnostics).call_function(call, &function, true);
+    let mut reported: Vec<_> = diagnostics
+        .errors()
+        .iter()
+        .map(|diagnostic| {
+            Diagnostic::error(
+                Code::Parameter,
+                loc(file, diagnostic.range),
+                diagnostic.message.clone(),
+            )
+        })
+        .collect();
+    reported.extend(
+        diagnostics
+            .unsupported_constructs()
+            .iter()
+            .map(|diagnostic| {
+                let what = diagnostic
+                    .message
+                    .strip_suffix(" is not supported yet")
+                    .unwrap_or(&diagnostic.message);
+                Diagnostic::error(
+                    Code::Unsupported,
+                    loc(file, diagnostic.range),
+                    format!("not supported yet in a constant expression: {what}"),
+                )
+                .in_section(Section::Typing)
+            }),
+    );
+    let value = match evaluated.value {
+        Some(value) => value_of(&evaluated.ty, value).unwrap_or_else(|what| {
+            reported.push(
+                Diagnostic::error(
+                    Code::Unsupported,
+                    location,
+                    format!("not supported yet in a constant expression: {what}"),
+                )
+                .in_section(Section::Typing),
+            );
+            Value::Error
+        }),
+        None => {
+            if !diagnostics.has_errors() {
+                reported.push(Diagnostic::error(
+                    Code::Parameter,
+                    location,
+                    format!("the call of `{name}` gave no value"),
+                ));
+            }
+            Value::Error
+        }
+    };
+    CallResult {
+        value,
+        diagnostics: reported,
+        ran: evaluation.ran.into_inner(),
+    }
+}
