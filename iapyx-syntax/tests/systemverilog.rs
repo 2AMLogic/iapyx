@@ -470,6 +470,41 @@ fn the_tokens_ieee_1800_adds() {
 }
 
 #[test]
+fn compound_assignment_tokens_name_their_binary_operators() {
+    // IEEE 1800-2017 §11.4.1: each compound assignment `op=` assigns the
+    // result of the binary operator `op`, the four shift assignments
+    // included.
+    for (text, operator) in [
+        ("+=", PLUS),
+        ("-=", DASH),
+        ("*=", STAR),
+        ("/=", SLASH),
+        ("%=", PERCENT),
+        ("&=", AMP),
+        ("|=", PIPE),
+        ("^=", CARET),
+        ("<<=", SHL),
+        (">>=", SHR),
+        ("<<<=", ASHL),
+        (">>>=", ASHR),
+    ] {
+        let [kind] = sv_kinds(text)[..] else {
+            panic!("`{text}` is not one token");
+        };
+        assert_eq!(
+            kind.compound_assignment_operator(),
+            Some(operator),
+            "{text}"
+        );
+    }
+    // A plain assignment, an increment and a decrement name no binary
+    // operator.
+    for kind in [EQ, PLUS2, DASH2] {
+        assert_eq!(kind.compound_assignment_operator(), None, "{kind:?}");
+    }
+}
+
+#[test]
 fn begin_keywords_switches_the_keyword_set() {
     // `begin_keywords "1364-2001"` (§22.14): inside, the words IEEE 1800
     // reserves are identifiers again; `end_keywords` restores the set.
@@ -3493,6 +3528,25 @@ fn a_bare_randsequence_block_leaves_the_next_production_intact() {
             .collect();
         assert_eq!(names, ["p", "second"]);
         assert_eq!(parsed.syntax().text(), source);
+    }
+}
+
+#[test]
+fn a_branch_of_an_if_in_a_production_starts_a_compound_assignment() {
+    // IEEE 1800-2017 §18.17: as the references read it, a branch of an `if`
+    // in a production is a statement when it starts one, and a compound
+    // assignment starts one as a plain assignment does (§11.4.1).
+    for statement in ["x += 1", "x >>>= 2", "x <<= 2", "x = 1"] {
+        let parsed = ok(&format!(
+            "module m;\n  int x;\n  initial randsequence (p)\n    p : if (x) {statement}; else p;\n  endsequence\nendmodule\n"
+        ));
+        let assigns: Vec<_> = parsed
+            .syntax()
+            .descendants()
+            .filter(|inner| inner.kind() == BLOCKING_ASSIGN)
+            .map(|inner| inner.text().to_string())
+            .collect();
+        assert_eq!(assigns, [format!("{statement};")]);
     }
 }
 

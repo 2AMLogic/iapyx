@@ -989,20 +989,8 @@ pub(super) fn compound_assignment(
     lhs: Value,
     rhs: Value,
 ) -> Value {
-    let op = match op {
-        PLUS_EQ => PLUS,
-        DASH_EQ => DASH,
-        STAR_EQ => STAR,
-        SLASH_EQ => SLASH,
-        PERCENT_EQ => PERCENT,
-        AMP_EQ => AMP,
-        PIPE_EQ => PIPE,
-        CARET_EQ => CARET,
-        SHL_EQ => SHL,
-        SHR_EQ => SHR,
-        ASHL_EQ => ASHL,
-        ASHR_EQ => ASHR,
-        _ => return unsupported(cx, node, "this loop generate step"),
+    let Some(op) = op.compound_assignment_operator() else {
+        return unsupported(cx, node, "this loop generate step");
     };
     binary_value(cx, node, op, lhs, rhs)
 }
