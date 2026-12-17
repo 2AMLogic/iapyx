@@ -240,9 +240,14 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   reads of the specparam value. The hierarchy evaluator also rejects
   direct reads in generate conditions. Assignments, driven connections
   and parameter overrides cannot change a specparam.
-  A specparam in a generate region belongs to the enclosing module.
-  `PATHPULSE$` and specparams in specify blocks, generate blocks,
-  interfaces or programs receive unsupported diagnostics.
+  A specparam in a generate region belongs to the enclosing module, as a
+  parameter of one does. A specparam inside a generate block is an error at
+  its declaration, reported once with its definition wherever the block is
+  written, in a branch no instance takes too: a specparam is declared in
+  the body of a module or in a specify block, and both references refuse
+  it there.
+  `PATHPULSE$` and specparams in specify blocks, interfaces or programs
+  receive unsupported diagnostics.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over

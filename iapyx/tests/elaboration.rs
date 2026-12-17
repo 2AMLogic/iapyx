@@ -2489,9 +2489,11 @@ fn a_cycle_among_specparams_and_a_repeated_name_are_reported() {
 
 /// A specparam declaration elaboration does not read is reported where it
 /// stands, under its section: the pulse limits of a `PATHPULSE$` specparam,
-/// which both references accept and no path here reads, and a specparam
-/// inside a generate block, an interface or a program, which Verilator 5.054
-/// refuses and Icarus Verilog 13.0 refuses outside a program.
+/// which both references accept and no path here reads, and a specparam in
+/// an interface or a program, which Verilator 5.054 refuses and Icarus
+/// Verilog 13.0 refuses in an interface. A specparam inside a generate
+/// block is an error of the design, not an unread construct:
+/// `a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement`.
 #[test]
 fn a_specparam_that_is_not_read_is_reported_where_it_stands() {
     let unread = |what: &str| {
@@ -2514,17 +2516,6 @@ fn a_specparam_that_is_not_read_is_reported_where_it_stands() {
                 format!("top.sv:2:23: {}", unread("a `PATHPULSE$` specparam")),
                 format!("top.sv:3:13: {}", unread("a `PATHPULSE$` specparam")),
             ],
-        ),
-        (
-            concat!(
-                "module top;\n",
-                "  if (1) begin : g specparam d = 7; wire w; end\n",
-                "endmodule\n",
-            ),
-            vec![format!(
-                "top.sv:2:30: {}",
-                unread("a specparam declaration inside a generate block")
-            )],
         ),
         (
             concat!(
@@ -2569,6 +2560,162 @@ fn a_specparam_that_is_not_read_is_reported_where_it_stands() {
             found.render()
         );
         assert!(!found.design.is_complete(), "{program}");
+    }
+}
+
+/// A specparam is declared in the body of a module or in a specify block
+/// (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and no item of a generate
+/// block is one. A specparam inside a conditional, a case or a loop
+/// generate block, a loop nested in a conditional included, is an error at
+/// its declaration in both languages, as Icarus Verilog 13.0 and Verilator
+/// 5.054 refuse it, and so is one in a branch or a module no instance
+/// reaches. It is not a construct elaboration has yet to read: the
+/// specparam of the module body in the same design is declared with its
+/// value and read by the delay, a generate block that declares none reports
+/// nothing, and a specparam written directly in a generate region is a
+/// specparam of the module, as before.
+#[test]
+fn a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement() {
+    const RULE: &str = "a specparam may not be declared inside a generate block: a specparam is \
+                        declared in the body of a module or in a specify block \
+                        (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5)";
+    // A program without its `@`, and the `line:column` where the `@` stood.
+    fn unmark(program: &str) -> (String, String) {
+        let at = program.find('@').unwrap();
+        let line = program[..at].matches('\n').count() + 1;
+        let column = at - program[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        (program.replace('@', ""), format!("{line}:{column}"))
+    }
+    // Verilog-2005 writes a generate construct inside a generate region and
+    // declares its genvar before the loop; IEEE 1800 lets a construct stand
+    // in the body too.
+    for (file, read, region) in [
+        (
+            "top.v",
+            plain as fn(&str) -> Elaborated,
+            ("  generate\n", "  endgenerate\n"),
+        ),
+        ("top.sv", systemverilog, ("", "")),
+    ] {
+        for block in [
+            "    if (1) begin : g specparam @d = 7; wire w; end\n",
+            "    case (1) 1: begin : c specparam @d = 7; wire w; end default: begin wire v; end endcase\n",
+            "    genvar i; for (i = 0; i < 2; i = i + 1) begin : l specparam @d = 7; wire w; end\n",
+            "    genvar i; if (1) begin : g for (i = 0; i < 1; i = i + 1) begin : l specparam @d = 7; wire w; end end\n",
+        ] {
+            let (program, at) = unmark(&format!(
+                concat!(
+                    "module top;\n",
+                    "  specparam rise = 1;\n",
+                    "{}{}    if (1) begin : h wire v; end\n{}",
+                    "  wire w;\n",
+                    "  assign #rise w = 1;\n",
+                    "endmodule\n",
+                ),
+                region.0,
+                block,
+                region.1,
+            ));
+            let found = read(&program);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!("{file}:{at}: {RULE}")],
+                "{program}\n{}",
+                found.render()
+            );
+            assert_eq!(found.diagnostics.len(), 1, "{program}\n{}", found.render());
+            let diagnostic = &found.diagnostics[0];
+            assert_eq!(diagnostic.code, Code::Parameter, "{program}");
+            assert_eq!(diagnostic.section, Some(Section::Specify), "{program}");
+            assert!(found.unsupported().next().is_none(), "{program}\n{}", found.render());
+            assert!(found.has_errors(), "{program}");
+            // The control: the specparam of the module body is declared
+            // with its value, and the delay of the assignment reads it.
+            match &found.design.object(object(&found, "top.rise")).kind {
+                ObjKind::Specparam { value } => {
+                    assert_eq!(value, &Some(Const::int(1, 32, true)), "{program}")
+                }
+                kind => panic!("`rise` is {kind:?}, not a specparam"),
+            }
+            let delays: Vec<iapyx::design::Delay> = found
+                .design
+                .processes_of(instance(&found, "top"))
+                .filter_map(|process| match &found.design.process(process).kind {
+                    ProcessKind::Continuous {
+                        delay: Some(delay),
+                        ..
+                    } => Some(delay.clone()),
+                    _ => None,
+                })
+                .collect();
+            let [delay] = delays.as_slice() else {
+                panic!("one continuous assignment with a delay:\n{}", found.render())
+            };
+            let [value] = delay.values.as_ref() else {
+                panic!("one delay value: {delay:?}")
+            };
+            assert_eq!(refers(&found, *value), "rise", "{program}");
+            // A generate block that declares no specparam is unchanged.
+            assert!(
+                matches!(found.design.find("top.h"), Some(Found::Scope(_))),
+                "{program}\n{}",
+                found.render()
+            );
+        }
+    }
+    // The rule is about where the specparam is written, whichever branch an
+    // instance takes: an untaken branch, an arm no selector picks, a loop
+    // that runs no iteration and a module no instance reaches are refused
+    // as well.
+    for program in [
+        concat!(
+            "module top;\n",
+            "  if (1) begin : t wire w; end else begin : e specparam @d = 7; end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  case (1) 1: begin : c wire w; end default: begin specparam @d = 7; end endcase\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module top;\n",
+            "  genvar i; for (i = 0; i < 0; i = i + 1) begin : l specparam @d = 7; end\n",
+            "endmodule\n",
+        ),
+        concat!(
+            "module leaf; if (1) begin : g specparam @d = 7; end endmodule\n",
+            "module top; if (0) begin : h leaf u(); end endmodule\n",
+        ),
+    ] {
+        let (program, at) = unmark(program);
+        let found = systemverilog(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:{at}: {RULE}")],
+            "{program}\n{}",
+            found.render()
+        );
+        assert_eq!(found.diagnostics.len(), 1, "{program}\n{}", found.render());
+        assert_eq!(found.diagnostics[0].code, Code::Parameter, "{program}");
+    }
+    // A specparam in a bare generate region belongs to the module, as a
+    // parameter of one does; Icarus Verilog 13.0 reads it and Verilator
+    // 5.054 reports a syntax error (`elaboration_differential.rs`).
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  generate specparam d = 5; endgenerate\n",
+        "  wire w;\n",
+        "  assign #d w = 1;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    match &found.design.object(object(&found, "top.d")).kind {
+        ObjKind::Specparam { value } => {
+            assert_eq!(value, &Some(Const::int(5, 32, true)), "{}", found.render())
+        }
+        kind => panic!("`d` is {kind:?}, not a specparam"),
     }
 }
 

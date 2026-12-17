@@ -21,6 +21,8 @@
 //! `elaboration-coverage.md`. A fourth test pins one disagreement on its
 //! own: a parameter that reads a specparam, which Verilator rejects and
 //! Icarus Verilog compiles with a warning, and which elaboration rejects.
+//! A fifth pins a specparam inside a generate block, which both references
+//! refuse and elaboration rejects at the declaration.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -1113,6 +1115,155 @@ fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
         );
     }
     fs::remove_dir_all(&work).ok();
+}
+
+/// A specparam is declared in the body of a module or in a specify block
+/// (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and no item of a generate
+/// block is one. Icarus Verilog 13.0 and Verilator 5.054 each refuse a
+/// specparam inside a conditional, a case and a loop generate block, a loop
+/// nested in a conditional included, in IEEE 1800 and in a Verilog-2005
+/// generate region, in a branch no instance takes and in a module no
+/// instance reaches too, and elaboration refuses it at the declaration, in
+/// a design whose module body declares a specparam too.
+#[test]
+fn a_specparam_inside_a_generate_block_is_rejected_as_the_references_reject_it() {
+    const RULE: &str = "a specparam may not be declared inside a generate block";
+    let references = references();
+    let work = scratch_directory("specparam-generate");
+    let mut failures = Vec::new();
+    // Each program with `@` marking the name of the specparam of its
+    // generate block, and the language it is read as.
+    let programs = [
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  if (1) begin : g specparam @e = 7; wire w; end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  case (1) 1: begin : c specparam @e = 7; wire w; end default: begin wire v; end endcase\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : l specparam @e = 7; wire w; end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  if (1) begin : g for (genvar i = 0; i < 1; i = i + 1) begin : l specparam @e = 7; wire w; end end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  generate\n",
+                "    if (1) begin : g specparam @e = 7; wire w; end\n",
+                "  endgenerate\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  if (1) begin : t wire w; end else begin : e specparam @e = 7; end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module leaf; if (1) begin : g specparam @e = 7; end endmodule\n",
+                "module top; if (0) begin : h leaf u(); end endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+    ];
+    for (index, (marked, language)) in programs.into_iter().enumerate() {
+        // The line and the column of the specparam's name, which `@` marks.
+        let at = marked.find('@').unwrap();
+        let line = marked[..at].matches('\n').count() + 1;
+        let column = at - marked[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        let program = marked.replace('@', "");
+        let source = work.join(format!(
+            "case{index}.{}",
+            if language == Language::Verilog2005 {
+                "v"
+            } else {
+                "sv"
+            }
+        ));
+        fs::write(&source, &program).expect("the source");
+        match ours(&program, language, false) {
+            Err(error) if error.contains(&format!("top.sv:{line}:{column}: error: {RULE}")) => {}
+            Err(error) => failures.push(format!(
+                "generate-block specparam case {index}: iapyx reports otherwise than the placement rule: {error}"
+            )),
+            Ok(lines) => failures.push(format!(
+                "generate-block specparam case {index}: iapyx accepted the program: {lines:?}"
+            )),
+        }
+        for (simulator, _path, version) in &references {
+            // What each reference prints for the program, so that a moved pin
+            // which changes either reading makes the record be written again.
+            let (flags, expected): (&[&str], &str) = match *simulator {
+                "iverilog" => (
+                    ["-g2012", "-s", "top"].as_slice(),
+                    "specparam declaration is not allowed in generate block.",
+                ),
+                _ => (
+                    [
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ]
+                    .as_slice(),
+                    "syntax error, unexpected specparam",
+                ),
+            };
+            let mut command = Command::new(*simulator);
+            command.args(flags);
+            if *simulator == "iverilog" {
+                command.arg("-o").arg(work.join(format!("case{index}.vvp")));
+            }
+            let ran = command
+                .arg(&source)
+                .output()
+                .map_err(|error| format!("{simulator}: {error}"))
+                .expect("run the reference");
+            let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+            if ran.status.success() || !printed.contains(expected) {
+                failures.push(format!(
+                    "generate-block specparam case {index}: {simulator} {version} reads the program \
+                     otherwise than docs/elaboration-coverage.md records, which expects `{expected}`; \
+                     make the record again: {printed}"
+                ));
+            }
+        }
+    }
+    fs::remove_dir_all(&work).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// IEEE 1800 §6.20.5 requires the declaration to precede the reference.
