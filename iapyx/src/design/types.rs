@@ -377,6 +377,21 @@ impl TimeUnit {
         }
     }
 
+    /// The unit a time literal, a `timescale` directive or a `timeunit`
+    /// declaration writes: `s`, `ms`, `us`, `ns`, `ps` or `fs`, in lower
+    /// case only.
+    pub(crate) fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "s" => TimeUnit::S,
+            "ms" => TimeUnit::Ms,
+            "us" => TimeUnit::Us,
+            "ns" => TimeUnit::Ns,
+            "ps" => TimeUnit::Ps,
+            "fs" => TimeUnit::Fs,
+            _ => return None,
+        })
+    }
+
     /// The unit's power of ten: `-9` for `ns`.
     pub fn exponent(self) -> i32 {
         match self {
@@ -409,15 +424,7 @@ impl Scale {
             "100" => 100,
             _ => return None,
         };
-        let unit = match text[digits.len()..].trim() {
-            "s" => TimeUnit::S,
-            "ms" => TimeUnit::Ms,
-            "us" => TimeUnit::Us,
-            "ns" => TimeUnit::Ns,
-            "ps" => TimeUnit::Ps,
-            "fs" => TimeUnit::Fs,
-            _ => return None,
-        };
+        let unit = TimeUnit::parse(text[digits.len()..].trim())?;
         Some(Scale { magnitude, unit })
     }
 
@@ -520,5 +527,26 @@ mod tests {
         assert_eq!(Scale::parse("2ns"), None);
         assert_eq!(Scale::parse("1nsx"), None);
         assert_eq!(Scale::parse("ns"), None);
+        assert_eq!(Scale::parse("1NS"), None);
+    }
+
+    #[test]
+    fn a_time_unit_reads_in_lower_case_only() {
+        let units = [
+            ("s", TimeUnit::S),
+            ("ms", TimeUnit::Ms),
+            ("us", TimeUnit::Us),
+            ("ns", TimeUnit::Ns),
+            ("ps", TimeUnit::Ps),
+            ("fs", TimeUnit::Fs),
+        ];
+        for (name, unit) in units {
+            assert_eq!(TimeUnit::parse(name), Some(unit));
+            assert_eq!(unit.name(), name);
+            assert_eq!(TimeUnit::parse(&name.to_ascii_uppercase()), None);
+        }
+        for unknown in ["", "n", "sec", "ys", "nS", "ns "] {
+            assert_eq!(TimeUnit::parse(unknown), None);
+        }
     }
 }
