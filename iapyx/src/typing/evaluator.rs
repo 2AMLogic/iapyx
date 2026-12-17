@@ -147,6 +147,14 @@ impl Evaluated {
         {
             return true;
         }
+        // A chandle, an event or a void takes only its own type, with or
+        // without a value (IEEE 1800-2017 §6.14).
+        if matches!(target, DataType::Chandle | DataType::Event | DataType::Void)
+            && !matches!(self.ty, DataType::Named(_))
+            && self.ty != *target
+        {
+            return true;
+        }
         if (target.is_aggregate() || self.ty.is_aggregate())
             && !target.accepts_aggregate_assignment(&self.ty)
         {

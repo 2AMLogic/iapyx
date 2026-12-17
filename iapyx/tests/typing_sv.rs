@@ -2393,6 +2393,7 @@ fn array_element_writes_check_assignment_compatibility_even_when_the_index_misse
         ("real", "= s", "real"),
         ("shortreal", "= s", "shortreal"),
         ("realtime", "= s", "realtime"),
+        ("chandle", "= 5", "chandle"),
     ] {
         let scope = scope_of_sv(&format!(
             "{enums} function automatic int f(input logic [31:0] i); string s = \"12\"; \

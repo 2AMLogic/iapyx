@@ -1176,14 +1176,6 @@ impl Evaluator<'_> {
         if evaluated.incompatible_assignment(ty, want) {
             return self.mismatch(range, text, &evaluated.ty, ty);
         }
-        // A chandle, an event or a void takes only its own type, with or
-        // without a value (IEEE 1800-2017 §6.14).
-        if matches!(ty, DataType::Chandle | DataType::Event | DataType::Void)
-            && !matches!(evaluated.ty, DataType::Named(_))
-            && evaluated.ty != *ty
-        {
-            return self.mismatch(range, text, &evaluated.ty, ty);
-        }
         if !want {
             return Evaluated::new(ty.clone(), None);
         }
