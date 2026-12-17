@@ -2015,7 +2015,9 @@ fn a_select_after_a_parenthesized_expression_is_a_syntax_error() {
 /// `0` for X2 to X5, a four-state constant being read as `0` outside its
 /// range. The grammar takes one select, written in the direction of the
 /// vector: Verilator 5.054 rejects a second select and a select of a
-/// replication with a count of zero, and reads a reversed one as `[9:2]`.
+/// replication with a count of zero, and reads a reversed one upward from
+/// the left bound, as indices 16:9 (the selection of `[9+:8]`), warning that
+/// the range is ascending and out of range.
 #[test]
 fn a_select_after_a_concatenation_or_a_replication_is_read() {
     let top = concat!(
