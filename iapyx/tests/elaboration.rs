@@ -5155,7 +5155,37 @@ endmodule"#,
 }
 
 #[test]
-fn bit_vector_queries_report_bad_operands_and_arity_at_the_source() {
+fn bit_vector_queries_require_systemverilog() {
+    for (name, expected, width, signed) in [
+        ("$countones", 2, 32, true),
+        ("$onehot", 0, 1, false),
+        ("$onehot0", 0, 1, false),
+        ("$isunknown", 0, 1, false),
+    ] {
+        let text = format!("module top; localparam Q = {name}(3); endmodule");
+        let verilog = plain(&text);
+        let [diagnostic] = verilog.diagnostics.as_slice() else {
+            panic!("{name}: {}", verilog.render());
+        };
+        assert_eq!(diagnostic.code, Code::Parameter);
+        assert!(diagnostic.message.contains("requires SystemVerilog"));
+        assert_eq!(
+            verilog.design.sources().text(diagnostic.loc.unwrap()),
+            Some(name)
+        );
+
+        let sv = systemverilog(&text);
+        assert!(sv.diagnostics.is_empty(), "{}", sv.render());
+        assert_eq!(
+            top_parameter(&sv, "Q"),
+            Some(Const::int(expected, width, signed)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn bit_vector_queries_report_invalid_calls_at_the_source() {
     for (call, at, reason) in [
         ("$countones(0.5)", "0.5", "requires a bit-stream expression"),
         ("$countones(int)", "int", "requires a bit-stream expression"),
@@ -5163,6 +5193,21 @@ fn bit_vector_queries_report_bad_operands_and_arity_at_the_source() {
         ("$onehot(1, 2)", "$onehot(1, 2)", "takes one argument"),
         ("$onehot0(,1)", "$onehot0(,1)", "takes one argument"),
         ("$onehot0(1,)", "$onehot0(1,)", "takes one argument"),
+        (
+            "$countones.foo(3)",
+            "$countones.foo",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$countones[0](3)",
+            "$countones[0]",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$countones(3) with (item == 1)",
+            "with (item == 1)",
+            "does not accept a `with` clause",
+        ),
     ] {
         let found = systemverilog(&format!("module top; localparam Q = {call}; endmodule"));
         let [diagnostic] = found.diagnostics.as_slice() else {

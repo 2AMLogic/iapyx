@@ -1521,6 +1521,10 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         return cx.constant_function(node, &call, name);
     }
     if let Some(query) = name.strip_prefix('$').and_then(BitQuery::from_name) {
+        if let Err(diagnostic) = BitQuery::validate_call(&callee, Some(&call), name) {
+            cx.report_range(diagnostic.range, diagnostic.message);
+            return Value::Error;
+        }
         return bit_query(cx, &call, name, query);
     }
     let arguments: Vec<_> = call

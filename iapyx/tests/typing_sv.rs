@@ -6726,6 +6726,33 @@ fn bit_query_functions() {
     assert_eq!(eval_sv(&scope, "$isunknown(4'b1z01)"), bit_value(true));
 }
 
+#[test]
+fn bit_query_typing_reports_invalid_calls() {
+    let scope = scope_of_sv("");
+    for (expression, reason) in [
+        (
+            "$onehot.member(1)",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$onehot[0](1)",
+            "requires a bare system function identifier",
+        ),
+        ("$onehot(1) with (item)", "does not accept a `with` clause"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|msg| msg.contains(reason)),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
 // ---- operators of IEEE 1800 (§11.4) -----------------------------------------------
 
 /// The logical implication `->` and the equivalence `<->` give one bit from

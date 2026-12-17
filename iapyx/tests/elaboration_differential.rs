@@ -693,6 +693,14 @@ endmodule"#,
 /// program or produces a different value.
 const VERILATOR_ONLY: &[(&str, &str, &str)] = &[
     (
+        "a string literal given to $countones",
+        r#"module top;
+  localparam N = $countones("A");
+  initial $display("%m N=%0d", N);
+endmodule"#,
+        "Icarus Verilog 13.0 rejects the string literal; Verilator 5.054 counts its two set bits (IEEE 1800 §5.9 and §20.9).",
+    ),
+    (
         "a string subscript supplies the base of an indexed part select",
         r#"module top;
             localparam string S = "AB";

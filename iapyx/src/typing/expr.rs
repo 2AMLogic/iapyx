@@ -226,8 +226,7 @@ impl Evaluator<'_> {
         match ast::expr_kind(node.clone()) {
             Some(ExprKind::Number(number)) => self.number(&number, ctx),
             Some(ExprKind::Path(path)) if path.is_system() => {
-                let name = path.name().unwrap_or_default().to_owned();
-                self.system_function(&name, &[], path.syntax().text_range(), want)
+                self.system_function(&path, None, want)
             }
             Some(ExprKind::Path(path)) => self.path(&path, ctx, want),
             Some(ExprKind::Unary(unary)) => self.unary(&unary, ctx, want),

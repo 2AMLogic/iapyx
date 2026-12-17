@@ -10,7 +10,7 @@
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
-use iapyx_syntax::SyntaxKind;
+use iapyx_syntax::{Diagnostic, SyntaxKind};
 use iapyx_value::{Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
@@ -150,6 +150,42 @@ impl BitQuery {
         }
     }
 
+    /// These system functions have a bare identifier and no `with` clause
+    /// (IEEE 1800-2017 syntax 20-9).
+    pub(crate) fn validate_call(
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
+        name: &str,
+    ) -> Result<(), Diagnostic> {
+        let node = callee.syntax();
+        if !node.language().is_systemverilog() {
+            return Err(Diagnostic::error(
+                node.text_range(),
+                format!("`{name}` requires SystemVerilog"),
+            ));
+        }
+        if node
+            .descendant_tokens()
+            .filter(|token| !token.is_trivia())
+            .nth(1)
+            .is_some()
+        {
+            return Err(Diagnostic::error(
+                node.text_range(),
+                format!("`{name}` requires a bare system function identifier"),
+            ));
+        }
+        if let Some(clause) =
+            call.and_then(|call| call.syntax().child_node(SyntaxKind::WITH_CLAUSE))
+        {
+            return Err(Diagnostic::error(
+                clause.text_range(),
+                format!("`{name}` does not accept a `with` clause"),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn evaluate(self, bits: &Vec4) -> (Vec4, Sign) {
         // A known one belongs to the one plane alone. Exclude X
         // (both planes) and Z (neither plane) from the count.
@@ -217,20 +253,32 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
 impl Evaluator<'_> {
     pub(crate) fn system_function(
         &mut self,
-        callee: &str,
-        args: &[ast::Arg],
-        range: TextRange,
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
         want: bool,
     ) -> Evaluated {
-        let name = callee.trim_start_matches('$').to_ascii_lowercase();
+        let written_name = callee.name().unwrap_or_default();
+        let name = written_name.trim_start_matches('$').to_ascii_lowercase();
+        let range = call.map_or_else(
+            || callee.syntax().text_range(),
+            |call| call.syntax().text_range(),
+        );
         if name == "countbits" {
             // A constant function (IEEE 1800-2017 §20.9), not read yet.
             return self.unsupported(range, "`$countbits`");
         }
+        let args = call.map_or_else(Vec::new, Self::arguments);
         if !FUNCTIONS.contains(&name.as_str()) {
-            return self.non_constant_function(&name, args, range, want);
+            return self.non_constant_function(&name, &args, range, want);
         }
-        let result = self.dispatch(&name, args, range, want);
+        let result = if let Some(query) = BitQuery::from_name(&name) {
+            if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
+                return self.error(diagnostic.range, diagnostic.message);
+            }
+            self.bit_query(query, &name, &args, range, want)
+        } else {
+            self.dispatch(&name, &args, range, want)
+        };
         if want {
             result
         } else {
@@ -290,9 +338,6 @@ impl Evaluator<'_> {
         range: TextRange,
         want: bool,
     ) -> Evaluated {
-        if let Some(query) = BitQuery::from_name(name) {
-            return self.bit_query(query, name, args, range, want);
-        }
         match name {
             "signed" | "unsigned" => self.sign_function(name, args, range, want),
             "bits" => self.bits_function(args, range),
