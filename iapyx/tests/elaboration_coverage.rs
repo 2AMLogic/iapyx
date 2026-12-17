@@ -99,10 +99,10 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "typing",
-            UNREAD(concat!(
+            SV_UNREAD(concat!(
                 "module top;\n",
                 "  localparam [7:0] V = 8'hA5;\n",
-                "  localparam [1:0] W = V[2 +: 2];\n",
+                "  localparam N = $countones(V);\n",
                 "endmodule\n",
             )),
         ),
