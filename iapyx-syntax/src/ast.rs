@@ -1165,7 +1165,7 @@ impl ModuleHeader {
 }
 
 impl PortList {
-    /// The ports of the list: names and declarations.
+    /// The ports of the list, including empty slots in a non-ANSI header.
     pub fn ports(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
         self.0
             .children()
@@ -1504,11 +1504,9 @@ impl PortConnections {
 }
 
 impl PortConnection {
-    /// Whether the connection is named, `.name(expr)`.
+    /// Whether the connection starts with a dot after any attributes.
     pub fn is_named(&self) -> bool {
-        self.0
-            .first_token()
-            .is_some_and(|token| token.kind() == DOT)
+        has_direct_token(&self.0, DOT)
     }
 
     /// Whether this is the wildcard connection `.*`.

@@ -779,6 +779,36 @@ fn interface_ports_agree_with_verilator() {
             ours: &[],
         },
         Port {
+            name: "parenthesized_interface_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); wire w = ib.x; endmodule\n",
+                "module top; bus_a a(); leaf u((a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "parenthesized_modport_connected_by_position",
+            program: concat!(
+                "interface bus_a; logic x; modport m (input x); endinterface\n",
+                "module leaf(interface ib); wire w = ib.x; endmodule\n",
+                "module top; bus_a a(); leaf u((a.m)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "parenthesized_interface_connected_by_name",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); wire w = ib.x; endmodule\n",
+                "module top; bus_a a(); leaf u(.ib((a))); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
             name: "position_after_a_data_port",
             program: concat!(
                 "interface bus_a; logic x; endinterface\n",

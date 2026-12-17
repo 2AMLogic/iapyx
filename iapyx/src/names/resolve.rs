@@ -1350,7 +1350,8 @@ impl Builder {
             }
         }
         for instance in inst.child_nodes(INSTANCE) {
-            let Some(connections) = instance.child_node(PORT_CONNECTIONS) else {
+            let Some(connections) = ast::Instance::from_syntax(instance.clone()).connections()
+            else {
                 continue;
             };
             let mut named = BTreeSet::new();
@@ -1360,11 +1361,10 @@ impl Builder {
             // written in the other form is reported.
             let mut by_name: Option<bool> = None;
             let mut mixed = false;
-            for (position, connection) in connections.child_nodes(PORT_CONNECTION).enumerate() {
-                let dot = connection
-                    .children_with_tokens()
-                    .any(|element| element.kind() == DOT);
-                if by_name.is_some_and(|first| first != dot) && !mixed {
+            for (position, connection) in connections.connections().enumerate() {
+                let is_named = connection.is_named();
+                let connection = connection.syntax();
+                if by_name.is_some_and(|first| first != is_named) && !mixed {
                     mixed = true;
                     self.error(
                         file,
@@ -1374,8 +1374,8 @@ impl Builder {
                         ),
                     );
                 }
-                by_name.get_or_insert(dot);
-                if !dot {
+                by_name.get_or_insert(is_named);
+                if !is_named {
                     // The port an ordered connection reaches is the one at
                     // its position in the header (§23.3.2.1).
                     let port = self.elements[element]
@@ -1428,7 +1428,7 @@ impl Builder {
                         }
                         self.check_interface_connection(file, &instance, port);
                     }
-                    None => wildcard = Some(connection),
+                    None => wildcard = Some(connection.clone()),
                 }
             }
             let Some(wildcard) = wildcard else {
@@ -1635,9 +1635,7 @@ impl Builder {
     /// A bare `.x` connection reads `x` in the instantiating scope (IEEE 1800
     /// §23.3.2.3); `.x()` is explicitly open and `.x(expr)` is walked as written.
     fn implicit_connection(&mut self, scope: ScopeId, file: FileId, connection: &SyntaxNode) {
-        let bare = connection
-            .children_with_tokens()
-            .any(|element| element.kind() == DOT)
+        let bare = ast::PortConnection::from_syntax(connection.clone()).is_named()
             && connection.child_node(ARG_LIST).is_none();
         let Some(name) = connection.child_node(NAME).filter(|_| bare) else {
             self.walk(scope, file, connection);
@@ -2264,19 +2262,16 @@ impl Builder {
             .and_then(|i| i.connections())
         {
             for (index, connection) in connections.connections().enumerate() {
-                let node = connection.syntax();
                 if connection.is_wildcard() {
-                    wildcard = Some(node.clone());
-                } else if connection.is_named()
-                    && node
-                        .child_node(NAME)
-                        .and_then(|name| path::identifier(&name))
-                        .as_deref()
-                        == Some(name.as_str())
-                {
-                    named = Some(node.clone());
-                    break;
-                } else if !connection.is_named() && Some(index) == position {
+                    wildcard = Some(connection);
+                } else if connection.is_named() {
+                    let formal = connection.syntax().child_node(NAME);
+                    if formal.as_ref().and_then(path::identifier).as_deref() == Some(name.as_str())
+                    {
+                        named = Some(connection);
+                        break;
+                    }
+                } else if Some(index) == position {
                     ordered = Some(connection);
                 }
             }
@@ -2284,54 +2279,53 @@ impl Builder {
         let open = Connection::Open { port, site };
         let file = self.symbols[declaration].file;
         let scope = self.instances[site].scope;
-        let Some(connection) = named else {
-            return match (ordered, wildcard) {
-                // An expression at the position of the port, read as a named
-                // connection's is.
-                (Some(connection), _) if connection.expr().is_some() => {
-                    self.expression(port, site, scope, file, connection.syntax())
-                }
-                // A blank one leaves the port unconnected, an attribute
-                // instance written in it notwithstanding.
-                (Some(_), _) => open,
-                (None, Some(connection)) => self.implicit(port, site, scope, &connection),
-                (None, None) => open,
+        let Some(connection) = named.or(ordered) else {
+            return match wildcard {
+                Some(connection) => self.implicit(port, site, scope, connection.syntax()),
+                None => open,
             };
         };
         // `.p` reads the name of the port.
-        let Some(args) = connection.child_node(ARG_LIST) else {
-            return self.implicit(port, site, scope, &connection);
-        };
-        // `.p()` is open.
-        let Some(arg) = args.child_node(ARG) else {
+        if connection.is_named() && connection.syntax().child_node(ARG_LIST).is_none() {
+            return self.implicit(port, site, scope, connection.syntax());
+        }
+        // `.p()` and blank ordered connections leave the port open.
+        let Some(expr) = connection.expr() else {
             return open;
         };
-        self.expression(port, site, scope, file, &arg)
+        self.expression(port, site, scope, file, expr)
     }
 
     /// The interface the expression gives the port, read where the
-    /// instantiation is written: `.p(expr)`, or the expression at the
-    /// position of the port. `holder` is the node written around the
-    /// expression.
+    /// instantiation is written. Parentheses preserve what the expression
+    /// denotes for the interface connection (IEEE 1800 §25.3).
     fn expression(
         &mut self,
         port: SymbolId,
         site: InstanceId,
         scope: ScopeId,
         file: FileId,
-        holder: &SyntaxNode,
+        expr: ast::Expr,
     ) -> Connection {
-        let Some(expr) = holder
-            .child_node(EXPR)
-            .and_then(|expr| expr.child_node(PATH_EXPR))
-        else {
-            return self.other(
-                holder.text(),
-                holder.text_range(),
-                "not an interface instance, a modport or an interface port".to_owned(),
-            );
+        let mut value = expr.clone();
+        while let ast::Expr::Node(ast::ExprKind::Paren(paren)) = &value {
+            let Some(inner) = paren.inner().and_then(ast::expr_of) else {
+                break;
+            };
+            value = inner;
+        }
+        if let ast::Expr::Node(ast::ExprKind::Path(path)) = value {
+            return self.actual(port, site, scope, file, path.syntax());
+        }
+        let range = match &expr {
+            ast::Expr::Node(kind) => kind.syntax().text_range(),
+            ast::Expr::Str(token) | ast::Expr::Token(token) => token.text_range(),
         };
-        self.actual(port, site, scope, file, &expr)
+        self.other(
+            expr.text(),
+            range,
+            "not an interface instance, a modport or an interface port".to_owned(),
+        )
     }
 
     /// `.p(expr)`: the interface the expression names, read where the

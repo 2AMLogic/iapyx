@@ -452,9 +452,8 @@ impl Builder {
 
     /// Index the names available for named connections after non-ANSI body
     /// declarations are known, with the order of the header, which an
-    /// ordered connection connects by (IEEE 1800 §23.3.2.1). An unnamed
-    /// select or concatenation is positional only: it holds its position in
-    /// the list and names no port.
+    /// ordered connection connects by (IEEE 1800 §23.3.2.1). An empty slot,
+    /// unnamed select or concatenation holds its position and names no port.
     fn index_ports(
         &mut self,
         element: ElementId,

@@ -982,10 +982,20 @@ impl<'s> Parser<'s> {
         self.expect(LPAREN);
         let mut sv_ansi = false;
         let mut verilog_ports = VerilogPorts::NonAnsi;
-        while !self.at_any(&[RPAREN, EOF]) {
+        let mut after_comma = false;
+        let mut empty_slot = None;
+        while !self.at(EOF) {
+            let non_ansi = !sv_ansi && verilog_ports == VerilogPorts::NonAnsi;
+            if self.at(RPAREN) && (!after_comma || !non_ansi) {
+                break;
+            }
             let before = self.raw();
             self.reset_suppress();
-            if self.is_sv() {
+            if non_ansi && self.at_any(&[COMMA, RPAREN]) {
+                empty_slot.get_or_insert(self.range());
+                let slot = self.start(PORT);
+                self.complete(slot);
+            } else if self.is_sv() {
                 self.sv_port_or_decl(&mut sv_ansi);
             } else {
                 self.port_or_decl(&mut verilog_ports);
@@ -993,6 +1003,11 @@ impl<'s> Parser<'s> {
             if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
+            after_comma = true;
+        }
+        if let Some(slot) = empty_slot.filter(|_| sv_ansi || verilog_ports != VerilogPorts::NonAnsi)
+        {
+            self.error_at(slot, "an empty port is only allowed in a non-ANSI header");
         }
         self.expect(RPAREN);
         self.complete(mark);

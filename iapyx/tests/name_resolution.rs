@@ -1668,6 +1668,79 @@ fn an_expression_that_is_not_an_interface_cannot_be_connected_by_position() {
 }
 
 #[test]
+fn attributed_named_connections_bind_to_the_named_interface_ports() {
+    let design = resolve(concat!(
+        "interface bus_a; logic x; endinterface\n",
+        "interface bus_b; logic y; endinterface\n",
+        "module leaf(bus_a p, bus_b q); wire x = p.x, y = q.y; endmodule\n",
+        "module top; bus_a a(); bus_b b(); leaf u((* keep *) .\\q (b), (* keep *) .p(a)); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn empty_non_ansi_header_ports_keep_their_positions() {
+    for (header, declarations, actuals, column, expected) in [
+        (",p", "", ",w", 11, vec![None, Some("p")]),
+        (
+            "c,,p,",
+            "input c;",
+            "1'b0,,w,",
+            16,
+            vec![Some("c"), None, Some("p"), None],
+        ),
+    ] {
+        let source = format!(
+            "interface bus; endinterface\nmodule leaf({header}); {declarations} bus p; endmodule\n\
+             module top; wire w;\n  leaf u({actuals});\nendmodule"
+        );
+        let parsed = iapyx_syntax::parse_systemverilog(&source);
+        assert!(parsed.is_ok(), "{}", parsed.render("t.sv"));
+
+        let design = resolve(&source);
+        let ports = &design.element_by_id(element(&design, "leaf")).port_order;
+        assert_eq!(
+            ports
+                .iter()
+                .map(|port| port.map(|id| design.symbol(id).name.as_str()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        one_error(&design, &[&format!("t.sv:4:{column}: error: `w` is a net; the port `p` of `leaf` is an interface port (w)")]);
+    }
+}
+
+#[test]
+fn an_attributed_positional_connection_reports_the_invalid_expression() {
+    let design = resolve(concat!(
+        "module leaf(interface p); endmodule\n",
+        "module top;\n  leaf u((* keep *) 42);\nendmodule",
+    ));
+    assert_eq!(rendered(&design), [
+        "t.sv:3:21: error: `42` is not an interface instance, a modport or an interface port; the port `p` of `leaf` is an interface port (42)",
+    ]);
+}
+
+#[test]
+fn parentheses_preserve_the_interface_actual() {
+    for connection in ["(a)", "((a.m))", ".p((a))", ".p((a.m))"] {
+        let design = resolve(&format!(
+            "interface bus; logic x; modport m (input x); endinterface\n\
+             module leaf(interface p); wire x = p.x; endmodule\n\
+             module top; bus a(); leaf u({connection}); endmodule"
+        ));
+        clean(&design);
+    }
+
+    let design = resolve(concat!(
+        "interface bus; logic x, y; modport m (input x); endinterface\n",
+        "module leaf(interface p); wire y = p.y; endmodule\n",
+        "module top; bus a(); leaf u((a.m)); endmodule",
+    ));
+    one_error(&design, &["`y`", "modport `m`"]);
+}
+
+#[test]
 fn positional_and_named_port_connections_are_not_mixed_in_one_instantiation() {
     // "Positional and named module port connections shall not be mixed in
     // the same module instantiation" (§23.3.2): the first connection written
