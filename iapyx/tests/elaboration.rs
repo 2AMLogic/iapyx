@@ -5018,6 +5018,122 @@ fn a_lone_keyword_token_given_to_bits_is_reported() {
     );
 }
 
+/// The value of a parameter of `top`: `None` when elaboration left it
+/// unread.
+fn top_parameter(found: &Elaborated, name: &str) -> Option<Const> {
+    let ObjKind::Param { value, .. } = &found
+        .design
+        .object(object(found, &format!("top.{name}")))
+        .kind
+    else {
+        panic!("top.{name} is not a parameter");
+    };
+    value.clone()
+}
+
+/// A string literal of zero characters given to `$bits` or `$clog2` is the
+/// one NUL character, eight bits of zero (IEEE 1364-2005 §2.6.1; IEEE
+/// 1800-2017 §5.9): `$bits` gives 8 and `$clog2` 0, as both references
+/// give them, so a generate condition does not read 0. Where the literal
+/// is a string, it stays a string of zero bytes.
+#[test]
+fn an_empty_string_literal_given_to_bits_or_clog2_is_one_nul_character() {
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  localparam W = $bits(\"\"), C = $clog2(\"\");\n",
+        "  if (W == 8 && C == 0) begin : expected leaf u(); end\n",
+        "  else begin : unexpected leaf v(); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "W"),
+        Some(Const::int(8, 32, true)),
+        "top.W"
+    );
+    assert_eq!(
+        top_parameter(&found, "C"),
+        Some(Const::int(0, 32, true)),
+        "top.C"
+    );
+    instance(&found, "top.expected.u");
+    assert!(
+        found.design.find("top.unexpected").is_none(),
+        "{}",
+        found.render()
+    );
+
+    let found = systemverilog("module top; localparam string S = \"\"; endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "S"), Some(Const::Str(Vec::new())));
+}
+
+/// A string literal in parentheses is read by `$bits` and `$clog2` as the
+/// literal alone is: the unsigned constant it stands for, eight bits a
+/// character (IEEE 1364-2005 §2.6.1, §17.11; IEEE 1800-2017 §5.9, §20.6.2).
+#[test]
+fn a_string_literal_in_parentheses_given_to_bits_or_clog2_is_read_as_an_unsigned_constant() {
+    let found = systemverilog(concat!(
+        "module leaf; endmodule\n",
+        "module top;\n",
+        "  localparam W = $bits((\"A\")), C = $clog2((\"A\"));\n",
+        "  localparam WIDE = $bits(((\"AB\"))), LOG = $clog2(((\"AB\")));\n",
+        "  localparam EMPTY = $bits((\"\")), EMPTY_LOG = $clog2((\"\"));\n",
+        "  if (W == 8 && C == 7 && WIDE == 16 && LOG == 15 && EMPTY == 8 && EMPTY_LOG == 0)\n",
+        "    begin : expected leaf u(); end\n",
+        "  else begin : unexpected leaf v(); end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("W", 8),
+        ("C", 7),
+        ("WIDE", 16),
+        ("LOG", 15),
+        ("EMPTY", 8),
+        ("EMPTY_LOG", 0),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected, 32, true)),
+            "top.{name}"
+        );
+    }
+    instance(&found, "top.expected.u");
+    assert!(
+        found.design.find("top.unexpected").is_none(),
+        "{}",
+        found.render()
+    );
+}
+
+/// A parameter of the string type given to `$bits` or `$clog2` is not a
+/// string literal and is reported, as before: Icarus Verilog 13.0 reads 8
+/// bits for an empty one where Verilator reads 0, and reads `$clog2` of a
+/// `string` where Verilator refuses it, so elaboration stands with
+/// neither.
+#[test]
+fn a_string_parameter_given_to_bits_or_clog2_is_reported() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  parameter string S = \"AB\", T = \"\";\n",
+        "  localparam W = $bits(S), C = $clog2(S), EMPTY = $bits(T);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:3:24: `$bits` of an expression whose type is not known yet (IEEE 1364-2005 \
+             §5.4; IEEE 1800 clause 11) is not elaborated yet",
+            "top.sv:3:39: `$clog2` of a nonnumeric value (IEEE 1364-2005 §5.4; IEEE 1800 clause \
+             11) is not elaborated yet",
+            "top.sv:3:57: `$bits` of an expression whose type is not known yet (IEEE 1364-2005 \
+             §5.4; IEEE 1800 clause 11) is not elaborated yet",
+        ]
+    );
+}
+
 #[test]
 fn signing_alone_declares_one_bit_array_elements() {
     use iapyx::design::{Dim, Type};
