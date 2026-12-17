@@ -1365,6 +1365,15 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
             "a program",
             None,
         ),
+        (
+            concat!(
+                "module top;\n",
+                "  program p; specparam @d = 1; endprogram\n",
+                "endmodule\n",
+            ),
+            "a program",
+            None,
+        ),
     ];
     for (index, (marked, kind, icarus)) in programs.into_iter().enumerate() {
         // The line and the column of the specparam's name, which `@` marks.

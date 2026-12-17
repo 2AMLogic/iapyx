@@ -2601,6 +2601,31 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement(
         ),
         (
             concat!(
+                "extern program p();\n",
+                "program p(); specparam @d = 1; endprogram\n",
+                "module top; endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "module top; specparam legal = 1;\n",
+                "  program p; specparam @d = 1; endprogram\n",
+                "endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "interface itf;\n",
+                "  program p; generate specparam @d = 1; endgenerate endprogram\n",
+                "endinterface\n",
+                "module top; endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
                 "interface itf; specparam @d = 5, @e = 6; specparam @f = 7; endinterface\n",
                 "module top; itf i(); endmodule\n",
             ),
@@ -2652,6 +2677,11 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement(
             .map(|(at, _)| format!("top.sv:{at}: {}", rule(kind)))
             .collect();
         let found = systemverilog(&program);
+        assert!(
+            found.diagnostics.iter().all(|d| d.code != Code::Syntax),
+            "{program}\n{}",
+            found.render()
+        );
         let errors = problems(&found, Severity::Error);
         let mine: Vec<&String> = errors
             .iter()
@@ -2731,21 +2761,28 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement(
     // the generate block's error, once, as it is in a module.
     let (program, marks) = unmark(concat!(
         "interface itf; if (1) begin : g specparam @d = 7; wire w; end endinterface\n",
-        "module top; itf i(); endmodule\n",
+        "module top; itf i();\n",
+        "  program p; if (0) begin : g specparam @e = 7; end endprogram\n",
+        "endmodule\n",
     ));
     let found = systemverilog(&program);
+    let generate_errors: Vec<_> = marks
+        .iter()
+        .map(|(position, _)| {
+            format!(
+                "top.sv:{position}: a specparam may not be declared inside a generate block: a \
+                 specparam is declared in the body of a module or in a specify block \
+                 (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5)"
+            )
+        })
+        .collect();
     assert_eq!(
         problems(&found, Severity::Error)
             .iter()
             .filter(|error| error.contains("a specparam may not be declared"))
             .cloned()
             .collect::<Vec<_>>(),
-        [format!(
-            "top.sv:{}: a specparam may not be declared inside a generate block: a specparam \
-             is declared in the body of a module or in a specify block \
-             (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5)",
-            marks[0].0
-        )],
+        generate_errors,
         "{program}\n{}",
         found.render()
     );

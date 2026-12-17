@@ -229,6 +229,7 @@ impl Elaborator<'_> {
                 self.report(diagnostic);
             }
             self.collect_directives(&root);
+            self.check_specparam_placement(&root);
             self.collect_definitions(&root);
             self.units.push(std::mem::take(&mut self.unit_directives));
         }
@@ -487,13 +488,11 @@ impl Elaborator<'_> {
         }
         let ports = self.header_ports(&module);
         let params = self.header_params(&module);
-        // A specparam is declared in the body of a module or in a specify
-        // block, and no item of an interface or of a program is one.
-        let (kind, outside) = match node.kind() {
-            INTERFACE_DECL => (DefKind::Interface, Some("an interface")),
-            PROGRAM_DECL => (DefKind::Program, Some("a program")),
-            _ if module.keyword() == Some("macromodule") => (DefKind::Macromodule, None),
-            _ => (DefKind::Module, None),
+        let kind = match node.kind() {
+            INTERFACE_DECL => DefKind::Interface,
+            PROGRAM_DECL => DefKind::Program,
+            _ if module.keyword() == Some("macromodule") => DefKind::Macromodule,
+            _ => DefKind::Module,
         };
         let def = self.builder.add_def(Def {
             name: name.to_owned(),
@@ -504,10 +503,23 @@ impl Elaborator<'_> {
         });
         self.defs.insert(name.to_owned(), def);
         self.modules.push(Some(module));
-        let definition = ModuleDecl::from_syntax(node);
-        self.specparams_in_generate_blocks(&definition);
-        if let Some(outside) = outside {
-            self.specparams_in_interface_or_program(&definition, outside);
+    }
+
+    /// Check each written body, including nested declarations and bodies
+    /// whose name was already registered by an extern declaration.
+    fn check_specparam_placement(&mut self, root: &SyntaxNode) {
+        for node in root.descendants() {
+            let outside = match node.kind() {
+                MODULE_DECL => None,
+                INTERFACE_DECL => Some("an interface"),
+                PROGRAM_DECL => Some("a program"),
+                _ => continue,
+            };
+            let definition = ModuleDecl::from_syntax(node);
+            self.specparams_in_generate_blocks(&definition);
+            if let Some(outside) = outside {
+                self.specparams_in_interface_or_program(&definition, outside);
+            }
         }
     }
 
@@ -1408,9 +1420,9 @@ impl Elaborator<'_> {
     /// declared with its value before the body is lowered. One it did not
     /// read is reported where it stands: inside a generate block, or in an
     /// interface or a program, it is an error of the design, not a gap. A
-    /// specparam is declared in the body of a module or in a specify block,
-    /// and both references refuse the other placements. The definition
-    /// reported each already, so the same report here leaves one
+    /// specparam is declared in the body of a module or in a specify block.
+    /// Icarus also accepts one in a program, where we follow Verilator.
+    /// The definition reported each already, so the same report here leaves one
     /// diagnostic. The pulse limits of a `PATHPULSE$` specparam are not read
     /// yet (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5).
     fn specparam_declaration(&mut self, ctx: Ctx, decl: &ast::SpecparamDecl) {
