@@ -1144,6 +1144,28 @@ fn interface_ports_agree_with_verilator() {
             ours: &["`h.a` resolves through the arrayed instance `h`"],
         },
         Port {
+            name: "gate_connected_to_an_unused_interface_port",
+            program: concat!(
+                "module holder; wire y, x; buf b(y,x); endmodule\n",
+                "module leaf(interface p); endmodule\n",
+                "module top; holder h[2](); leaf u(h.b); endmodule\n",
+            ),
+            verilator: "Can't find definition of 'b'",
+            ours: &["`h.b` is a gate instance; the port `p` of `leaf` is an interface port"],
+        },
+        Port {
+            name: "nested_generate_in_an_array_of_interfaces",
+            program: concat!(
+                "interface bus; endinterface\n",
+                "interface wrapper; if (1) begin : inner bus a(); end endinterface\n",
+                "module leaf(interface q); endmodule\n",
+                "module top; if (1) begin : outer wrapper h[2](); end\n",
+                "leaf u(outer.h.inner.a); endmodule\n",
+            ),
+            verilator: "Expected an interface but 'a' is not an interface",
+            ours: &["`outer.h.inner.a` resolves through the generate block `outer`"],
+        },
+        Port {
             name: "hierarchical_actual_through_a_generate_block",
             program: concat!(
                 "interface bus_a; logic x; endinterface\n",

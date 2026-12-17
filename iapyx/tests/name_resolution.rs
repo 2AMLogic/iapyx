@@ -2003,6 +2003,26 @@ fn what_is_not_an_interface_keeps_its_diagnostic_through_an_arrayed_instance() {
 }
 
 #[test]
+fn a_gate_connected_to_an_unused_interface_port_is_reported_at_the_gate() {
+    for actual in ["h.b", "h[0].b"] {
+        for connection in [actual.to_owned(), format!(".p({actual})")] {
+            one_error_at(
+                &format!(
+                    "module holder; wire y, x; buf b(y,x); endmodule\n\
+                     module leaf(interface p); endmodule\n\
+                     module top; holder h[2](); leaf u({connection}); endmodule"
+                ),
+                3,
+                "b)",
+                &[format!(
+                    "`{actual}` is a gate instance; the port `p` of `leaf` is an interface port"
+                )],
+            );
+        }
+    }
+}
+
+#[test]
 fn renamed_interface_ports_check_their_external_connections() {
     let leaf = "interface bus; wire x,y; modport m(input y); endinterface\n\
                 module leaf(.external(p)); bus p; wire y=p.x; endmodule\n";
@@ -4112,5 +4132,36 @@ fn an_unindexed_array_keeps_the_first_forbidden_hop_to_a_nested_interface() {
             "{top}: {}",
             rendered[0]
         );
+    }
+}
+
+#[test]
+fn a_path_through_an_interface_array_reports_the_first_generate_block() {
+    for (wrapper, member) in [
+        ("if (1) begin : inner bus a(); end", "inner.a"),
+        ("", "p"),
+        ("wire x; modport m(input x);", "m"),
+    ] {
+        for array in ["h", "h[0]"] {
+            let actual = format!("outer.{array}.{member}");
+            let program = format!(
+                "interface bus; endinterface\n\
+                 interface wrapper(bus p); {wrapper} endinterface\n\
+                 module leaf(interface q); endmodule\n\
+                 module top; bus b(); if (1) begin : outer wrapper h[2](b); end\n\
+                 leaf u({actual}); endmodule"
+            );
+            one_error_at(
+                &program,
+                5,
+                "outer",
+                &[resolves_through(
+                    &actual,
+                    "generate block `outer`",
+                    "q",
+                    "leaf",
+                )],
+            );
+        }
     }
 }

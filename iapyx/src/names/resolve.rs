@@ -2050,9 +2050,8 @@ impl Builder {
     /// the path is read. An actual of an interface port that resolves
     /// through `cursor` is illegal whatever index is written (§25.3): the
     /// path is read on to what it refers to, and the connection is refused
-    /// there. An interface instance array is read as written, unless the path
-    /// descends into an interface it contains: an array port may take the
-    /// whole array.
+    /// there. Reading a data member of an interface instance array still
+    /// requires an index.
     fn index_reported(
         &self,
         cursor: &Cursor,
@@ -2060,21 +2059,27 @@ impl Builder {
         through: Option<&Through>,
         problem: &IndexProblem,
     ) -> bool {
-        through.is_none()
-            || !matches!(problem, IndexProblem::Missing(_))
-            || (self.interface_array(cursor)
-                && !self
-                    .instance_element(cursor)
-                    .is_some_and(|element| self.names_instance(element, next)))
-    }
-
-    /// Whether `segment` names an instance the interface `element` contains:
-    /// the reference descends into it, so a forbidden hop already passed
-    /// stays the one reported (§25.3).
-    fn names_instance(&self, element: ElementId, segment: &Segment) -> bool {
-        matches!(
-            self.scopes[self.elements[element].scope].symbols.get(&segment.text),
-            Some(&symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Instance { .. })
+        if through.is_none() || !matches!(problem, IndexProblem::Missing(_)) {
+            return true;
+        }
+        let Some(interface) = self
+            .instance_element(cursor)
+            .filter(|&id| self.is_interface(id))
+        else {
+            return false;
+        };
+        // A data member needs an element of the array. For a path into the
+        // hierarchy or to a modport, keep the first forbidden hop (§25.3).
+        let members = &self.scopes[self.elements[interface].scope].symbols;
+        !matches!(
+            members.get(&next.text).map(|&id| &self.symbols[id].kind),
+            Some(
+                SymbolKind::Instance { .. }
+                    | SymbolKind::InterfacePort { .. }
+                    | SymbolKind::Scope
+                    | SymbolKind::ConditionalScope(_)
+                    | SymbolKind::Modport
+            )
         )
     }
 
@@ -2100,20 +2105,6 @@ impl Builder {
                 self.scopes[self.elements[element].scope].symbols.get(&segment.text),
                 Some(&symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Modport)
             )
-    }
-
-    /// Whether the cursor is an instance array of an interface, whose whole
-    /// array an array of interface ports takes.
-    fn interface_array(&self, cursor: &Cursor) -> bool {
-        let arrayed = match cursor {
-            Cursor::Instance(id) => self.instances[*id].array,
-            Cursor::Symbol(id) => self.hierarchy_rank(*id) > 0,
-            _ => false,
-        };
-        arrayed
-            && self
-                .instance_element(cursor)
-                .is_some_and(|element| self.is_interface(element))
     }
 
     /// Reads the names after the first from what each instance found. The
@@ -2778,9 +2769,12 @@ impl Builder {
                     },
                     SymbolKind::Instance {
                         target: Some(element),
-                        ..
+                        gate: false,
                     } => return self.instance_of(*element, written, at),
-                    SymbolKind::Instance { target: None, .. } => return Connection::Unresolved,
+                    SymbolKind::Instance {
+                        target: None,
+                        gate: false,
+                    } => return Connection::Unresolved,
                     SymbolKind::Modport => {
                         let Some(interface) = self.scopes[self.symbols[id].scope].element else {
                             return Connection::Unresolved;

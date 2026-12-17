@@ -200,6 +200,8 @@ Verilator agrees with the resolver on these probes:
 | `leaf(bus_a p)` wired to an instance of `bus_b`, or to `wire w` | A port that declares an interface takes that interface only (§25.3). | Reject |
 | `.ib(h[0].a)` and `leaf u(h[0].a)`, with `holder h[2]()` | A hierarchical reference shall not resolve through an arrayed instance, whichever index selects its element (§25.3). | Reject, `Expected an interface but '' is not an interface` |
 | `.ib(h.a)`, with `holder h[2]()` | The same, without an index. | Reject, `Expected an interface but 'a' is not an interface` |
+| `leaf u(h.b)`, with primitive gate `b` inside `holder h[2]()` | A gate cannot supply an interface, even when the receiving port is unused (§25.3). | Reject at `b`. |
+| `leaf u(outer.h.inner.a)`, with an interface instance in a generate block inside interface array `h` | The resolver reports the first generate block, `outer` (§25.3). | Reject at `a`. |
 | `.ib(g.a)`, `g` a conditional generate block | A hierarchical reference shall not resolve through a generate block (§25.3). | Reject, `Expected an interface but 'a' is not an interface` |
 | `.ib(blk[0].a)`, `blk` a loop generate block | The same, for a loop generate block (§25.3). | Reject, `Expected an interface but '' is not an interface` |
 | `.q(ib)` to `leaf(bus_a q)` in `mid(interface ib)`, `mid` wired to `bus_a` and to `bus_b` | Each instance of the instantiation is checked against the interface the port declares. | Reject |
@@ -245,6 +247,7 @@ standard:
 | `mid child(a.m)` with `mid(bus p)` forwarding `p` to `leaf(interface q)` | The child sees the members of `m`, including an exported alias such as `q.sense` (§25.3, §25.5.3, §25.5.4). | Reports an internal fault on the alias probe. |
 | `.p(h[0].a)`, `h[0].a` and `.p(h.a)`, with `holder h[2]()` | A hierarchical reference shall not resolve through an arrayed instance, whichever index selects its element, for a port that declares its interface as for a generic one (§25.3). | Accept `.p(h[0].a)` and `h[0].a`; `.p(h.a)` is refused, `Can't find definition of 'h'` |
 | `.p(g.a)`, `g` a conditional generate block | A hierarchical reference shall not resolve through a generate block (§25.3). | Accept |
+| `outer.h.p`, with interface port `p` of interface instance array `h` | The resolver reports the first generate block, `outer` (§25.3). | Internal fault in Verilator 5.054. The resolver test checks the diagnostic location. |
 
 A connection by position is read as one by name. The examples of §25.5.3
 and §25.5.4 connect a modport to a generic interface port that way, and the
