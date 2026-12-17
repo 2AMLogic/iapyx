@@ -18,12 +18,15 @@
 //! missing simulator fail the test and requires the version `pins.toml`
 //! pins. The simulator versions are printed so a recorded run names them.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+use common::read;
 use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, Sign, Value};
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
@@ -1503,5 +1506,33 @@ fn known_expressions_match_both_references() {
         mismatches.is_empty(),
         "{} mismatches against the known-value references",
         mismatches.len()
+    );
+    let doc = "docs/typing-coverage.md";
+    let document = read(doc).replace('\n', " ");
+    let recorded = |what: &str| -> usize {
+        let at = document
+            .find(what)
+            .unwrap_or_else(|| panic!("{doc} does not say `{what}`"));
+        document[..at]
+            .trim_end()
+            .chars()
+            .rev()
+            .take_while(|character| character.is_ascii_digit() || *character == ',')
+            .collect::<String>()
+            .chars()
+            .rev()
+            .filter(|character| *character != ',')
+            .collect::<String>()
+            .parse()
+            .expect("a number")
+    };
+    assert_eq!(
+        (distinct, comparisons),
+        (
+            recorded(" distinct known-value expressions"),
+            recorded(" comparisons with zero mismatches"),
+        ),
+        "{doc} records the distinct known-value expressions and the comparisons \
+         otherwise than this run makes them; make the record again"
     );
 }
