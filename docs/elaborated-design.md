@@ -156,19 +156,20 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   not define is reported: Verilator rejects it, and Icarus Verilog drops
   the backslash and prints the character, which is what the design holds
   after the report.
-- **Selects of a constant.** A bit or part select of an integral constant
-  in a constant expression reads the default of the constant's type where
-  it reads outside the declared range, below bit 0 or above the top, and
-  for every bit of an index with an `x` or a `z` (IEEE 1800-2017 §11.5.1,
-  Table 6-7): `0` where the constant is two-state, a `bit` vector or an
-  integer atom type, and `x` where it is four-state. A genvar is an
-  integer, four-state. A select after a concatenation or a replication
-  reads the same of the operands' vector (§11.4.12), which is two-state
-  while every operand is a two-state constant: `0` outside it then, and
-  `x` as soon as one operand is four-state or is not the name of a
-  constant. Icarus Verilog 13.0 reads `x` for a two-state
-  constant too, and Verilator 5.054 stops with an internal error on a
-  constant unknown index; the readings are in
+- **Selects of a constant.** An out-of-range bit-select or one with an
+  `x` or `z` in its index reads `0` for a two-state constant and `x` for
+  a four-state constant (IEEE 1800-2017 §11.5.1). A genvar is four-state.
+  For a part-select, §11.5.1 specifies `x` for out-of-range bits. iapyx
+  reads those bits as `0` in a two-state result, consistent with §6.11.2.
+  A concatenation joins bits into an unsigned packed vector, and a
+  replication repeats its contents (§11.4.12, §11.4.12.1, §11.8.1).
+  §11.3.4 describes the possible result values. iapyx interprets the
+  vector's type as two-state when every operand is two-state and four-state
+  when any operand is four-state. Here the evaluator recognizes named
+  constants, including in parentheses, and treats other operands as
+  four-state. Icarus Verilog 13.0 reads `x` for an out-of-range select of
+  a two-state named constant too, and Verilator 5.054 stops with an internal
+  error on a constant unknown index. The readings are in
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
 - **Gates.** A gate takes the terminals its type takes (IEEE 1364-2005
   clause 7): `buf` and `not` two or more, `bufif`, `notif`, `nmos`,

@@ -1253,9 +1253,10 @@ fn read_operand(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
     }
 }
 
-/// A concatenation is of the type of its operands: two-state while every
-/// operand is, four-state as soon as one is (IEEE 1800-2017 §11.4.12;
-/// §6.11.2).
+/// IEEE 1800-2017 §11.4.12 joins the bits and §11.8.1 makes the vector
+/// unsigned. §11.3.4 describes result values. iapyx interprets the vector
+/// as two-state when every operand has a two-state type, so even a known
+/// value from a four-state operand makes the vector four-state.
 fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let mut parts: Vec<Vec4> = Vec::new();
     let mut two_state = true;
@@ -1305,13 +1306,11 @@ fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     }
 }
 
-/// The one select a concatenation and a replication take, `{a, b}[i]` and
-/// `{n{a}}[i]` (IEEE 1800-2017 Annex A.8.1, A.8.4): the operands give an
-/// unsigned vector (§11.4.12), which the select reads as it reads a
-/// constant of a name (§11.5.1): the default of a two-state type, `0`,
-/// outside the vector when every operand is two-state, and the default of
-/// a four-state one, `x`, otherwise. A second select is in no production
-/// and is reported where it stands.
+/// Apply the single select allowed after a concatenation or replication
+/// (IEEE 1800-2017 Annex A.8.1, A.8.4). §11.5.1 specifies `0` or `x` for
+/// an invalid bit-select according to the vector's type. For a part-select,
+/// iapyx represents the specified out-of-range `x` as `0` in a two-state
+/// result (§6.11.2).
 fn selected(
     cx: &mut impl Constants,
     bits: Vec4,

@@ -723,7 +723,7 @@ endmodule"#,
                 && X6 == 8'b00101101 && X7 == 8'b00101101) begin : selected initial $display("%m"); end
             else begin : other initial $display("%m"); end
         endmodule"#,
-        "IEEE 1800-2017 Annex A.8.1 and A.8.4 take one select after a concatenation and after a replication, which reads the operands as one unsigned vector (IEEE 1800 §11.4.12). Verilator 5.054 reads them, and `0` above the top of `[9+:8]` over two-state constants, as here (IEEE 1800-2017 §11.5.1, Table 6-7). Icarus Verilog 13.0 reports a syntax error at each select.",
+        "IEEE 1800-2017 Annex A.8.1 and A.8.4 take one select after a concatenation and after a replication, which reads the operands as one unsigned vector (IEEE 1800 §11.4.12). Verilator 5.054 and iapyx both read `0` for the out-of-range bit of `[9+:8]` over two-state constants. Icarus Verilog 13.0 reports a syntax error at each select.",
     ),
     (
         "unpacked array and string parameters",

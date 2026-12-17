@@ -2107,16 +2107,13 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
     }
 }
 
-/// A select after a concatenation or after a replication reads the operands
-/// as one vector of their type: two-state when every operand is a two-state
-/// constant (IEEE 1800-2017 §11.4.12; §6.11.2). A select reads the default
-/// of that type outside the vector, `0` for a two-state one (§11.5.1,
-/// Table 6-7). One four-state operand makes the vector four-state, which
-/// reads `x` as before. An operand's type is read where the operand names a
-/// constant, alone or in parentheses; a literal operand is read as
-/// four-state until its type is read. Icarus Verilog 13.0 reports a syntax
-/// error at each select; Verilator 5.054 holds no `x` and reads
-/// `00101101` for `[9+:8]` over either kind of operand.
+/// A, B and C contain only known bits. Under iapyx's interpretation of
+/// IEEE 1800-2017 §11.3.4 and §11.4.12, `{A,B}` and `{2{A}}` are two-state,
+/// while C's declared logic type makes both `{A,C}` and `{C,A}` four-state.
+/// Selecting bit 16 distinguishes the types because §11.5.1 gives an
+/// invalid bit-select `0` or `x`. For `[9+:8]` iapyx reads the out-of-range
+/// bit as `0` in the two-state result and `x` in the mixed result. L1 exercises the
+/// four-state fallback for operands other than named constants.
 #[test]
 fn a_select_after_a_concatenation_of_two_state_constants_reads_zero_outside_it() {
     let top = concat!(
