@@ -2,10 +2,11 @@
 """Run one cocotb bench of the corpus through cocotb_tools.runner.
 
 Reads the recipe tools/corpus/corpus wrote, builds the design with the
-simulator the recipe names, runs the test module unchanged and prints one
-JSON record: the build time, the simulation times, the counts results.xml
-reports and the simulator's log. The bench is never edited; only the
-environment around it is set.
+simulator the recipe names, through the build call of tools/cocotb_build.py
+that tools/cocotb-profile makes too, runs the test module unchanged and
+prints one JSON record: the build time, the simulation times, the counts
+results.xml reports and the simulator's log. The bench is never edited; only
+the environment around it is set.
 
 With "dump": true in the recipe the run also writes dump.vcd into the build
 directory. Verilator: the runner's waves option builds the model with
@@ -28,7 +29,23 @@ import time
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
-BUILD_LOG = "build.log"
+HERE = Path(__file__).resolve().parent
+
+sys.path.insert(0, str(HERE.parent))
+
+from module_loader import load_module  # noqa: E402
+
+sys.path.pop(0)
+
+
+def cocotb_build_module():
+    """tools/cocotb_build.py, loaded as a module: the cocotb build call that
+    this runner and the profiler share."""
+    return load_module("cocotb_build", HERE.parent / "cocotb_build.py")
+
+
+COCOTB_BUILD = cocotb_build_module()
+
 SIM_LOG = "simulator.log"
 RESULTS = "results.xml"
 DUMP_FILE = "dump.vcd"
@@ -63,11 +80,8 @@ def main():
     dump = bool(recipe.get("dump"))
     cocotb_tools.runner.MAX_PARALLEL_BUILD_JOBS = recipe["jobs"]
     runner = cocotb_tools.runner.get_runner(sim)
-    build_args = list(recipe["build_args"])
-    if sim == "verilator" and "--timing" not in build_args:
-        build_args.append("--timing")
-    sources = [Path(s) for s in recipe["sources"]]
     waves = dump and sim == "verilator"
+    sources, build_args = [], []
     if dump and sim == "icarus":
         root = build / DUMP_ROOT
         root.write_text(
@@ -78,24 +92,15 @@ def main():
         os.environ["SIM_CMD_SUFFIX"] = "-vcd"
     start = time.monotonic()
     try:
-        runner.build(
-            sources=sources,
-            includes=[Path(i) for i in recipe["includes"]],
-            defines=recipe["defines"],
-            parameters=recipe["parameters"],
-            build_args=build_args,
-            hdl_toplevel=recipe["top"],
-            build_dir=build,
-            always=True,
-            waves=waves,
-            log_file=build / BUILD_LOG,
+        COCOTB_BUILD.build(
+            runner, recipe, build, always=True, waves=waves, sources=sources, build_args=build_args
         )
     except Exception as err:
         report(
             build_seconds=time.monotonic() - start,
             code=None,
             error=str(err),
-            log=read(build / BUILD_LOG),
+            log=read(build / COCOTB_BUILD.BUILD_LOG),
         )
         return
     build_seconds = time.monotonic() - start
