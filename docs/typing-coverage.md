@@ -80,7 +80,8 @@ reported as unsupported where it is written.
 | 1800-2017 | §11.4.11 | A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition | partial | `an ambiguous condition with unpacked branches` in constant evaluation | `conditional` | `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns` |
 | 1800-2017 | §11.4.13 | `inside`, with ranges | done | | `inside` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1800-2017 | §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type; `$countones`, `$onehot`, `$onehot0`, `$isunknown`; `$countbits` with the control bits `'0`, `'1`, `'x` and `'z`, a control expression read by its least significant bit, and an `int` for the count | done | | `bits_function`, `bit_query`, `countbits` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names`, `tests/typing_sv.rs::countbits_typing_reports_invalid_calls`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | The one select after a concatenation and after a replication: a bit select, a part select and an indexed part select of the operands as one unsigned vector, unsigned and of the select's width, extended to its context as a leaf; a position outside the vector, and every position of an unknown index, reads `0` when every operand is two-state and `x` otherwise | done | | `concat`, `replication`, `selected` | `tests/typing_sv.rs::a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector`, `tests/typing_sv.rs::concatenation_selects_preserve_the_state_type_of_the_operands`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type; `$countones`, `$onehot`, `$onehot0`, `$isunknown`; `$countbits` with the control bits `'0`, `'1`, `'x` and `'z`, a control expression read by its least significant bit, and an `int` for the count | done | | `bits_function`, `bit_query`, `countbits` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names`, `tests/typing_sv.rs::countbits_typing_reports_invalid_calls`, `tests/typing_sv.rs::countbits_typing_checks_every_control`, `tests/typing_sv.rs::countbits_typing_reads_a_string_literal_control_both_ways`, `tests/typing_sv.rs::countbits_typing_matches_the_name_as_written`, `tests/typing_sv.rs::countbits_typing_reports_an_unpacked_operand_as_unsupported`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return`; an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after; an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type; a `foreach`: each loop variable takes, in nested loops, the indices of one dimension of an array the function names, from the left bound of its range to its right bound, over a fixed-size unpacked array of one or more dimensions, over an argument, over a constant of the scope, over a member of a struct or an element of an array a path names, and over the packed dimensions of an integral value, an integer atom type having the implicit range of its width and an enum the range of its base; an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, a loop variable is an `int` of its loop alone and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second | partial | a `foreach` over a dynamic array, a queue or an associative array | `call_function`, `frame`, `selection_path`, `store`, `member_selection`, `foreach_loop`, `foreach_level`, `foreach_dimensions` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`, `tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`, `tests/typing_sv.rs::writes_to_struct_members_report_their_target`, `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`, `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`, `tests/typing_differential.rs::struct_member_assignments_match_both_references`, `tests/typing_sv.rs::a_constant_function_iterates_with_foreach`, `tests/typing_differential.rs::foreach_loops_match_both_references`, `tests/typing_differential.rs::foreach_loops_of_several_dimensions_match_verilator` |
 | 1800-2017 | §6.23 | `type ( expression )` as a data type | not started | `type ( expression )` | | |
 | 1800-2017 | §8, §25 | Classes, virtual classes and interfaces as types | not started | `class`, `virtual` interface | | |
@@ -89,7 +90,7 @@ reported as unsupported where it is written.
 
 ## Totals
 
-53 rows: 41 done, 7 partial, 5 not started.
+54 rows: 42 done, 7 partial, 5 not started.
 
 ## Reference disagreements
 
@@ -194,6 +195,41 @@ Icarus reports “packed array parameters are not supported yet” for the
 variables, and `PA[index]` prints `xxxxxxxx`. Verilator warns
 `SELRANGE` for the out-of-range selects except `PA[4]`, `PL[4]`, and
 `B[2]`.
+
+### A select after a concatenation or a replication
+
+IEEE 1800-2017 Annex A.8.1 lets one select follow a concatenation and a
+multiple concatenation. §11.4.12 makes the operands one unsigned vector and
+§11.5.1 reads the select from it as from a vector, with the default of the
+type where it reaches outside. Concatenating only two-state operands produces
+a two-state vector, so an out-of-range bit reads `0`. Any four-state operand
+makes it read `x`. Replication preserves the state type of the operand list.
+Icarus Verilog 13.0 reports a syntax error at every such select, and Verilator
+5.054 reads it in the language of IEEE 1364-2005 as well, whose Annex A.8.1
+takes none. The differential cases for these selects are compared with
+Verilator alone in `tests/typing_differential.rs`. For `localparam [7:0] u8 = 8'hA5;` and
+`localparam [3:0] u4 = 4'h3;`, so that `{u8, u4}` is `1010_0101_0011`:
+
+| Expression | Verilator 5.054 | This crate |
+|---|---|---|
+| `{u8, u4}[7:4]`, `{u8, u4}[11:8]`, `{u8, u4}[5]`, `{u8, u4}[7]` | `0101`, `1010`, `0`, `0` | the same |
+| `{2{u4}}[6:3]`, `{x4, u4}[6:3]` of `4'b1x01 x4` | `0110`, `x010` | the same |
+| `{u8, u4}[9+:4]`, which names bit 12 | `0101`; warns `SELRANGE` | `x101` |
+| `{u8, u4}[12]`, `{u8, u4}[13:11]` | `0`, `001`; warns `SELRANGE` | `x`, `xx1` |
+| `{u8, u4}[0-:4]`, `{u8, u4}[-2+:4]`, which reach below bit 0 | `xxxx`, `xxxx` | `1xxx`, `11xx` |
+| `{u8, u4}[-1]` | `x` | `x` |
+| `{u8, u4}[1'bx]`, `{u8, u4}[1'bx+:4]` | internal error, `toUInt with 4-state 1'bx` | `x`, `xxxx` |
+
+For `localparam bit [3:0] A = 0, B = 0;`, both this crate and Verilator
+give `{A,B}[7:4]` and `{2{A}}[7:4]` the type `bit [3:0]`, and both
+`[8]` reads give zero. Replacing `B` with a four-state `logic [3:0]`
+changes the concatenation's part-select type to `logic [3:0]`.
+
+For the four-state cases in the table, Verilator warns `SELRANGE` when
+a select reaches above the vector and can give a different value. Measured
+on 2026-12-17. The same select in a constant expression of elaboration is
+read by the elaborator's own evaluator, which
+[elaboration-coverage.md](elaboration-coverage.md) records.
 
 ### A part-select of a packed array of signed structs
 
@@ -735,6 +771,8 @@ Verilator 5.054 accepts the same program with `--lint-only`.
 
 Checked against Verilator alone, because Icarus Verilog refuses them or
 stops on them: `inside`, the streaming concatenation, `<->`, `const'`, a
+select after a concatenation or a replication, whose bracket it reports as
+a syntax error, a
 member of a struct parameter in a constant expression, the dimension
 argument of an array query on a variable, a cast to an enum type (it
 aborts), and a power whose two operands are one bit wide or whose exponent
@@ -762,8 +800,8 @@ element of a multidimensional array that a variable index names, so a
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-17, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 900 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,524 comparisons with zero mismatches, the 18 calls
+  Across 917 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.054 made 1,541 comparisons with zero mismatches, the 18 calls
   of `array_element_assignments_match_both_references` 36 more, the 14
   calls of `struct_member_assignments_match_both_references` 28 more, and
   the 18 calls of `foreach_loops_match_both_references` 36 more. The 16

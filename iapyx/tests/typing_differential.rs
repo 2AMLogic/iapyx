@@ -349,6 +349,25 @@ fn systemverilog_cases() -> Vec<Case> {
         "$clog2(\"\")",
         "(\"\")",
         "$bits((\"A\"))",
+        // A select after a concatenation or after a replication reads the
+        // operands as one unsigned vector (IEEE 1800-2017 Annex A.8.1).
+        "{u8, u12}[9:2]",
+        "{2{u8}}[12:5]",
+        "{bit8, bit8}[16]",
+        "{2{bit8}}[16]",
+        "{2{{u8, u4}[3:0]}}",
+        "{u8, u4}[3:0]",
+        "{u8, u12}[9-:8]",
+        "{u12, u4}[11:4]",
+        "{s8, u12}[12+:4]",
+        "{ {u8, u12}[9:2], 1'b1 }",
+        "{ {2{u4}}[3:0], u8 }",
+        "{u8, u12}[9:2] + u8",
+        "{i, u8}[15:8]",
+        "{b8, u8}[15:8]",
+        "{lg, u8}[71:64]",
+        "$bits({u8, u12}[9:2])",
+        "$bits({2{u8}}[12:5])",
         // Cases the review of the first typing increment found wrong.
         "A8[15]",
         "B8[0:3]",
@@ -653,8 +672,10 @@ fn systemverilog_cases() -> Vec<Case> {
 
 /// Cases checked against Verilator alone. Icarus Verilog 13.0 rejects
 /// `inside`, streaming concatenations, `<->`, `const'` and array queries
-/// on type keywords. In constant expressions it also rejects members of
-/// struct parameters and explicit dimensions on array variable queries. It
+/// on type keywords, and every select written after a closing brace, which
+/// IEEE 1800 Annex A.8.1 takes. In constant expressions it also rejects
+/// members of struct parameters and explicit dimensions on array variable
+/// queries. It
 /// refuses a parameter of an unpacked array or struct type, it misreads a
 /// parameter of a packed array of packed structs (`P[1]` prints `0001` for
 /// `16'hA55A`), and on a member of an element of one it aborts; it aborts on
@@ -674,6 +695,7 @@ fn verilator_only(case: &Case) -> bool {
         || matches!(case.text.as_str(), "$size(int)" | "$dimensions(int)")
         || case.text.contains("(pk, ")
         || case.text.contains("M2")
+        || case.text.contains("}[")
         || reads_struct_array(case)
         || reads_element_array(case)
         || reads_aggregate(case)
