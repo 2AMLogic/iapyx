@@ -821,7 +821,7 @@ fn a_location_resolves_through_an_include_and_a_macro_expansion() {
 fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
     let found = preprocessed(
         &[
-            ("defs.vh", "`define LIMIT localparam L = f(2);\n"),
+            ("defs.vh", "`define LIMIT localparam L = $ln(2);\n"),
             (
                 "top.v",
                 "`include \"defs.vh\"\nmodule top;\n  `LIMIT\nendmodule\n",
@@ -832,7 +832,7 @@ fn a_diagnostic_inside_a_macro_expansion_names_the_use_and_the_definition() {
     let diagnostics = lines(&found);
     assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
     assert!(diagnostics[0].starts_with("defs.vh:1:"));
-    assert!(diagnostics[0].contains("a call to the function"));
+    assert!(diagnostics[0].contains("the system function `$ln`"));
     assert_eq!(
         diagnostics[1],
         "top.v:3:3: note: in this expansion of macro `LIMIT`"
@@ -2073,6 +2073,188 @@ fn a_specparam_declaration_is_reported_where_it_stands() {
     assert!(matches!(
         &found.design.object(object(&found, "top.p")).kind,
         ObjKind::Param { value: Some(value), .. } if value == &Const::int(3, 32, true)
+    ));
+}
+
+/// A constant function runs where a constant expression calls it, with the
+/// parameters of the instance: its arguments are read where the call is
+/// written, and the names of its body where the function was declared
+/// (IEEE 1364-2005 §10.3.5; IEEE 1800 §13.4).
+#[test]
+fn a_constant_function_runs_with_the_parameters_of_each_instance() {
+    let top = concat!(
+        "module leaf #(parameter W = 4, localparam N = width(W), localparam M = twice(N)) ();\n",
+        "  function integer width(input integer w);\n",
+        "    integer bits;\n",
+        "    begin\n",
+        "      bits = 0;\n",
+        "      while (w > 0) begin w = w / 2; bits = bits + 1; end\n",
+        "      width = bits;\n",
+        "    end\n",
+        "  endfunction\n",
+        "  function integer twice(input integer v);\n",
+        "    twice = v * 2 + BIAS;\n",
+        "  endfunction\n",
+        "  localparam BIAS = 1;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter K = 9;\n",
+        "  function integer twice(input integer v);\n",
+        "    twice = v * 2;\n",
+        "  endfunction\n",
+        "  parameter P = 1;\n",
+        "  function integer add(input integer a, input integer b);\n",
+        "    add = a + b + P;\n",
+        "  endfunction\n",
+        "  localparam K2 = 3;\n",
+        "  if (P) begin : blk\n",
+        "    localparam L = 4;\n",
+        "    localparam R = add(L, K2);\n",
+        "  end\n",
+        "  leaf a();\n",
+        "  leaf #(twice(K)) b();\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let value = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    let integer = |n: u64| Some(Const::int(n, 32, true));
+    // The default: `width(4)` makes three bits, and `twice(3)` seven.
+    assert_eq!(value("top.a.N"), integer(3));
+    assert_eq!(value("top.a.M"), integer(7));
+    // The override is `top`'s `twice`, read with `K`: eighteen, of which
+    // `width` makes five bits; `twice(5)` is `leaf`'s, with `leaf`'s `BIAS`.
+    assert_eq!(value("top.b.W"), integer(18));
+    assert_eq!(value("top.b.N"), integer(5));
+    assert_eq!(value("top.b.M"), integer(11));
+    // Inside a generate block the arguments read the block's own `L`, and
+    // the body's free names the module's `P`.
+    assert_eq!(value("top.blk.R"), integer(8));
+}
+
+/// What a constant call, the function or its body gets wrong is reported
+/// where it stands, and the design is not complete (IEEE 1364-2005
+/// §10.3.5; IEEE 1800 §13.4).
+#[test]
+fn an_invalid_constant_function_call_is_reported_where_it_stands() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam a = timed(3);\n",
+        "  localparam b = missing(1);\n",
+        "  localparam c = timed(1, 2);\n",
+        "  localparam d = timed;\n",
+        "  localparam e = hier(1);\n",
+        "  localparam f = u.timed(1);\n",
+        "  reg r;\n",
+        "  function [7:0] timed;\n",
+        "    input [7:0] x;\n",
+        "    begin #1 timed = x; end\n",
+        "  endfunction\n",
+        "  function [7:0] hier;\n",
+        "    input [7:0] x;\n",
+        "    begin hier = top.r; end\n",
+        "  endfunction\n",
+        "  leaf u();\n",
+        "endmodule\n",
+        "module leaf; endmodule\n",
+    ));
+    let errors = problems(&found, Severity::Error);
+    assert!(
+        has(
+            &errors,
+            "top.sv:3:18: `missing` does not name a function declared in this scope"
+        ),
+        "{}",
+        found.render()
+    );
+    assert!(
+        has(&errors, "top.sv:4:18: `timed` takes at most 1 argument"),
+        "{}",
+        found.render()
+    );
+    assert!(
+        has(
+            &errors,
+            "top.sv:5:18: `timed` names a function: call it with parentheses"
+        ),
+        "{}",
+        found.render()
+    );
+    assert!(
+        has(
+            &errors,
+            "top.sv:11:11: a timing control in a constant function"
+        ),
+        "{}",
+        found.render()
+    );
+    assert!(
+        has(
+            &errors,
+            "top.sv:15:18: a constant function shall not read a hierarchical name"
+        ),
+        "{}",
+        found.render()
+    );
+    assert!(
+        has(
+            &errors,
+            "top.sv:7:18: a call through a hierarchical name (`u`) in a constant expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
+        ),
+        "{}",
+        found.render()
+    );
+    assert_eq!(errors.len(), 6, "{}", found.render());
+    assert!(!found.design.is_complete());
+    for parameter in ["a", "b", "c", "d", "e", "f"] {
+        assert!(
+            matches!(
+                &found
+                    .design
+                    .object(object(&found, &format!("top.{parameter}")))
+                    .kind,
+                ObjKind::Param { value: None, .. }
+            ),
+            "`{parameter}` takes no value from a call that failed"
+        );
+    }
+}
+
+/// A function no constant expression called is reported as unread, and one
+/// a constant expression called is not: its body was read as it ran.
+#[test]
+fn a_function_is_read_where_a_constant_expression_calls_it() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam a = used(3);\n",
+        "  function int used(input int v);\n",
+        "    return v + 1;\n",
+        "  endfunction\n",
+        "  function int unused(input int v);\n",
+        "    return v - 1;\n",
+        "  endfunction\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!(
+            "top.sv:6:3: a function declaration ({}) is not elaborated yet",
+            Section::TasksFunctions.citation()
+        )],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        found.unsupported().collect::<Vec<_>>(),
+        [Section::TasksFunctions]
+    );
+    assert!(matches!(
+        &found.design.object(object(&found, "top.a")).kind,
+        ObjKind::Param { value: Some(value), .. } if value == &Const::int(4, 32, true)
     ));
 }
 

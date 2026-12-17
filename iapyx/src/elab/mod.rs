@@ -160,6 +160,9 @@ pub(crate) struct Elaborator {
     /// The diagnostics already reported, by severity, code, position and
     /// message.
     reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
+    /// The function declarations a constant expression ran; their bodies
+    /// were read as constant functions.
+    constant_functions: Vec<SyntaxNode>,
 }
 
 /// Elaborates parsed compilation units into a syntax-free design.
@@ -170,6 +173,7 @@ pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
         sources.add(file.source());
     }
     let hierarchy = plan::build(files, top);
+    let constant_functions = hierarchy.constant_functions.clone();
     let mut elaborator = Elaborator {
         builder: Builder::new(sources),
         unit: 0,
@@ -183,6 +187,7 @@ pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
         port_data: HashMap::new(),
         blocks: Vec::new(),
         reported: std::collections::HashSet::new(),
+        constant_functions,
     };
     elaborator.run(&hierarchy);
     Elaborated {
@@ -1255,6 +1260,9 @@ impl Elaborator {
             | Item::Generate(_)
             | Item::GenerateConstruct(_)
             | Item::Genvar(_) => {}
+            // A function a constant expression ran was read as a constant
+            // function; its declaration is not reported again.
+            Item::Function(function) if self.constant_functions.contains(function.syntax()) => {}
             Item::Function(_) => {
                 self.unsupported(Section::TasksFunctions, loc, "a function declaration")
             }

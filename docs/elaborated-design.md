@@ -190,6 +190,19 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (IEEE 1364-2005 §2.6.1), and to a real parameter that value as a real.
   Icarus Verilog 13.0 rejects an integer given to a `string` parameter;
   Verilator 5.054 takes its bytes, as elaboration does.
+- **Constant functions.** A function called in a constant expression runs
+  on its arguments, read where the call is written, and the free names of
+  its body are read where the function was declared, each in the instance
+  at hand (IEEE 1364-2005 §10.3.5; IEEE 1800 §13.4): a parameter the body
+  reads takes the value the instance gives it, and a cycle through the call
+  is reported. A function a constant expression called is read; one no
+  constant expression called, a task and a call of either outside a
+  constant expression are reported as unread. A timing control, a
+  nonblocking assignment or a hierarchical name in the body is an error
+  where it stands, as both references report each. Icarus Verilog 13.0
+  also rejects a constant function that reads a parameter declared after
+  the function; Verilator 5.054 and iapyx read it, as they read a
+  parameter declared after the expression that uses it.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over
@@ -207,7 +220,7 @@ section of the language it belongs to. It renders as a compiler prints
 it, with a note per macro expansion:
 
 ```
-defs.vh:1:30: error: a call to the function `f` (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet
+defs.vh:1:30: error: the system function `$ln` (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet
 top.v:3:3: note: in this expansion of macro `LIMIT`
 defs.vh:1:9: note: macro `LIMIT` defined here
 ```

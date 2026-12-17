@@ -109,9 +109,12 @@ for: a type, a value and its type (a parameter's value is a constant, a
 variable's is not), or a function. `MapScope` answers from a table of
 single names, which the tests use and which a flat scope is: a module's
 own parameters in order, a constant function's locals above the scope it
-was called in, a package's items. The scope tree of a design (packages,
-hierarchy, generate scopes) is name resolution's work and will implement
-the same trait.
+was called in, a package's items. Elaboration's hierarchy pass answers it
+for a scope of the instance tree, with the parameters the instance gives
+its module and the functions it declares, so that a constant function
+called there runs with them. The rest of the scope tree of a design, its
+packages and its named blocks, is name resolution's work and will
+implement the same trait.
 
 A constant function is run on a `Resolver` of its own: the arguments and
 the locals, above the scope of the call. It may read nothing in another

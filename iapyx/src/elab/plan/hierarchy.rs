@@ -1,6 +1,10 @@
 //! The walk that builds the hierarchy: the instances of each body with
 //! their parameters, the generate constructs of each body as scopes, and the
 //! `defparam` overrides (IEEE 1364-2005 clause 12; IEEE 1800 clause 27).
+//! A constant function called where a parameter, a range bound or a
+//! generate condition is evaluated runs in `const_fn`.
+
+mod const_fn;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -196,6 +200,7 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         applied: HashSet::new(),
         applying: false,
         depth: 0,
+        ran: Vec::new(),
     };
     builder.pass(design, roots);
     if !builder.defparams.is_empty() {
@@ -259,6 +264,7 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         })
         .collect();
     design.roots = builder.roots;
+    design.constant_functions = builder.ran;
     design.diagnostics.extend(builder.diagnostics);
 }
 
@@ -285,6 +291,14 @@ fn lvalue_name(node: &SyntaxNode) -> Option<String> {
     names[0].first_token_text().map(str::to_owned)
 }
 
+/// What a name denotes in a scope and the generate blocks around it.
+enum Found {
+    /// A loop index at its iteration (IEEE 1800 §27.4).
+    Index(i128),
+    /// A parameter, resolved first: its value and its type.
+    Parameter(Value, ResolvedType),
+}
+
 struct Context<'a> {
     builder: &'a mut Builder,
     design: &'a super::Plan,
@@ -300,34 +314,12 @@ impl Context<'_> {
         name: &str,
         at: Option<&SyntaxNode>,
     ) -> Option<(Value, Option<(i128, i128)>)> {
-        let mut current = Some(self.scope);
-        while let Some(id) = current {
-            let state = &self.builder.scopes[id];
-            let genvar = state.scope.loop_index(name);
-            let index = state
-                .params
-                .iter()
-                .position(|param| param.declared.name == name);
-            let is_generate = matches!(state.scope.kind, ScopeKind::Generate { .. });
-            let parent = state.scope.parent;
-            if let Some(value) = genvar {
-                return Some((Value::integer(value), None));
-            }
-            if let Some(index) = index {
-                self.builder.resolve(self.design, id, index, at);
-                let param = &self.builder.scopes[id].params[index];
-                return param
-                    .resolved
-                    .clone()
-                    .map(|value| (value, param.ty.range()));
-            }
-            if is_generate {
-                current = parent;
-            } else {
-                break;
-            }
-        }
-        None
+        self.builder
+            .find_constant(self.design, self.scope, name, at)
+            .map(|found| match found {
+                Found::Index(value) => (Value::integer(value), None),
+                Found::Parameter(value, ty) => (value, ty.range()),
+            })
     }
 }
 
@@ -335,18 +327,27 @@ impl Constants for Context<'_> {
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
         let found = self.find(name, Some(at));
         if found.is_none() {
-            self.report(
-                at,
-                format!(
-                    "`{name}` does not name a parameter or a loop index variable in this scope"
-                ),
-            );
+            let named = super::simple_name(name);
+            let message = if self
+                .builder
+                .function(self.design, self.scope, &named)
+                .is_some()
+            {
+                format!("`{name}` names a function: call it with parentheses")
+            } else {
+                format!("`{name}` does not name a parameter or a loop index variable in this scope")
+            };
+            self.report(at, message);
         }
         found
     }
 
     fn lookup(&mut self, name: &str) -> Option<Value> {
         self.find(name, None).map(|(value, _)| value)
+    }
+
+    fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Value {
+        const_fn::call(self, node, call, name)
     }
 
     fn report(&mut self, node: &SyntaxNode, message: String) {
@@ -392,9 +393,101 @@ struct Builder {
     /// Whether defparams are applied rather than collected: the second pass.
     applying: bool,
     depth: usize,
+    /// The functions a constant expression ran, so that elaboration reads
+    /// a function declaration it called and reports one it did not.
+    ran: Vec<SyntaxNode>,
 }
 
 impl Builder {
+    /// The constant a name denotes in the scope, or in the generate blocks
+    /// that enclose it up to its module instance: a loop index at its
+    /// iteration, or a parameter, resolved first. `at` is where the name is
+    /// read, for the report of a cycle (IEEE 1364-2005 §12.2.2).
+    fn find_constant(
+        &mut self,
+        design: &super::Plan,
+        scope: ScopeId,
+        name: &str,
+        at: Option<&SyntaxNode>,
+    ) -> Option<Found> {
+        let mut current = Some(scope);
+        while let Some(id) = current {
+            let state = &self.scopes[id];
+            let index = state
+                .params
+                .iter()
+                .position(|param| param.declared.name == name);
+            let is_generate = matches!(state.scope.kind, ScopeKind::Generate { .. });
+            let parent = state.scope.parent;
+            if let Some(value) = state.scope.loop_index(name) {
+                return Some(Found::Index(value));
+            }
+            if let Some(index) = index {
+                self.resolve(design, id, index, at);
+                let param = &self.scopes[id].params[index];
+                return param
+                    .resolved
+                    .clone()
+                    .map(|value| Found::Parameter(value, param.ty.clone()));
+            }
+            if is_generate {
+                current = parent;
+            } else {
+                break;
+            }
+        }
+        None
+    }
+
+    /// The function `name` declares in the scope or in the generate blocks
+    /// around it, with the scope it is declared in (IEEE 1364-2005 §10.3.5:
+    /// a constant function is local to the module that calls it).
+    fn function(
+        &self,
+        design: &super::Plan,
+        scope: ScopeId,
+        name: &str,
+    ) -> Option<(ast::FunctionDecl, ScopeId)> {
+        let is_named = |function: &ast::FunctionDecl| {
+            function
+                .name()
+                .is_some_and(|declared| super::simple_name(declared) == name)
+        };
+        let mut current = Some(scope);
+        while let Some(id) = current {
+            let state = &self.scopes[id];
+            match &state.scope.kind {
+                ScopeKind::Generate { .. } => {
+                    let found = state.scope.items.iter().find_map(|item| match item {
+                        GenerateKind::Item(Item::Function(function)) if is_named(function) => {
+                            Some(function)
+                        }
+                        _ => None,
+                    });
+                    if let Some(function) = found {
+                        return Some((function.clone(), id));
+                    }
+                    current = state.scope.parent;
+                }
+                kind => {
+                    let definition = match kind {
+                        ScopeKind::Top => design.definition(&state.scope.name)?,
+                        ScopeKind::Instance { definition } => *definition,
+                        _ => return None,
+                    };
+                    let function = design.definitions[definition].items.iter().find_map(
+                        |item| match item {
+                            Item::Function(function) if is_named(function) => Some(function),
+                            _ => None,
+                        },
+                    )?;
+                    return Some((function.clone(), id));
+                }
+            }
+        }
+        None
+    }
+
     fn pass(&mut self, design: &super::Plan, roots: &[usize]) {
         self.scopes.clear();
         self.roots.clear();

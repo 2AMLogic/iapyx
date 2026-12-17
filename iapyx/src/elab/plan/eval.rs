@@ -7,9 +7,11 @@
 //! concatenation elements and shift counts, keep their own type.
 //!
 //! What a name means is left to [`Constants`]: the scope the expression is
-//! written in answers for a simple identifier. Anything else the tree may
-//! hold, a hierarchical name, a constant function call or a construct of a
-//! later stage, is reported where it stands and gives [`Value::Error`].
+//! written in answers for a simple identifier, and runs a call of a constant
+//! function with the arguments read here and the names of the body read
+//! where the function was declared (IEEE 1364-2005 §10.3.5). Anything else
+//! the tree may hold, a hierarchical name or a construct of a later stage,
+//! is reported where it stands and gives [`Value::Error`].
 
 use iapyx_syntax::ast::{AstNode, BinaryExpr, ConditionalExpr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
@@ -32,6 +34,23 @@ pub trait Constants {
     fn lookup(&mut self, name: &str) -> Option<Value> {
         let _ = name;
         None
+    }
+
+    /// A call of the function `name` in a constant expression, run on
+    /// arguments read in this scope (IEEE 1364-2005 §10.3.5; IEEE 1800
+    /// §13.4). `node` is the call. A scope that runs no constant functions
+    /// reports the call and gives [`Value::Error`].
+    fn constant_function(
+        &mut self,
+        node: &SyntaxNode,
+        _call: &iapyx_syntax::ast::Call,
+        name: &str,
+    ) -> Value {
+        self.unsupported(
+            node,
+            &format!("a call to the function `{name}` in a constant expression"),
+        );
+        Value::Error
     }
 
     /// Reports an error at `node`.
@@ -1189,11 +1208,14 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         return Value::Error;
     };
     if !callee.is_system() {
-        return unsupported(
-            cx,
-            node,
-            &format!("a call to the function `{name}` in a constant expression"),
-        );
+        if callee.segments().count() != 1 {
+            return unsupported(
+                cx,
+                node,
+                &format!("a call through a hierarchical name (`{name}`) in a constant expression"),
+            );
+        }
+        return cx.constant_function(node, &call, name);
     }
     let arguments: Vec<_> = call
         .args()

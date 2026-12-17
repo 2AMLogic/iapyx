@@ -196,6 +196,10 @@ pub struct Plan {
     pub scopes: Vec<Scope>,
     pub roots: Vec<ScopeId>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The function declarations a constant expression ran as constant
+    /// functions (IEEE 1364-2005 §10.3.5). A function no constant expression
+    /// called is not read for its body, and elaboration reports it.
+    pub constant_functions: Vec<iapyx_syntax::SyntaxNode>,
 }
 
 /// Parses nothing and elaborates everything: the definitions of `files`, and
@@ -222,6 +226,7 @@ impl Plan {
             scopes: Vec::new(),
             roots: Vec::new(),
             diagnostics: Vec::new(),
+            constant_functions: Vec::new(),
         };
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         let mut unsupported: Vec<(usize, TextRange, String)> = Vec::new();
