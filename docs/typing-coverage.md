@@ -47,7 +47,7 @@ reported as unsupported where it is written.
 | 1364-2005 | §5.1.8 | Shift operators, `>>>` by the signedness of the whole expression | done | | `shift` | `tests/typing.rs::a_shift_is_as_wide_as_its_left_operand`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression` |
 | 1364-2005 | §5.1.9 | The conditional operator: the wider branch, an unknown condition | done | | `conditional` | `tests/typing.rs::a_conditional_is_as_wide_as_its_wider_branch`, `tests/typing.rs::an_unknown_condition_merges_the_branches` |
 | 1364-2005 | §5.1.10, §5.1.11 | Concatenation and replication | done | | `concat`, `replication` | `tests/typing.rs::a_concatenation_sums_its_operands`, `tests/typing.rs::a_replication_multiplies_its_concatenation` |
-| 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant` |
+| 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant`, `tests/typing_sv.rs::two_state_selects_read_zero_outside_the_declared_range`, `tests/typing_sv.rs::two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range` |
 | 1364-2005 | §5.4.1 | Expression bit lengths (Table 5-22): the context-determined and self-determined operands, the width of each operator | done | | `type_of`, `eval` | `tests/typing.rs::arithmetic_takes_the_widest_operand_and_the_assignment_truncates`, `tests/typing.rs::a_wider_target_widens_the_expression_before_it_is_evaluated`, `tests/typing.rs::a_shift_amount_is_self_determined_and_its_left_operand_takes_the_context`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended` |
 | 1364-2005 | §5.5.2 | `$signed` and `$unsigned` | done | | `sign_function` | `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign` |
@@ -157,6 +157,44 @@ For `localparam logic [7:0] V = 8'b10100101;`, `V[9:6]` is `xx10` in
 this crate and in Icarus Verilog 13.0, and `0010` in Verilator 5.054, which
 also warns `SELRANGE`. IEEE 1800-2017 §11.5.1 makes the bits outside the
 declared range `x`, so the crate follows the standard and Icarus Verilog.
+
+### Out-of-range and unknown selects of packed values
+
+IEEE 1800-2017 §11.5.1 fills bits outside the declared range with `0` for
+a two-state base and `x` for a four-state base. If the index contains
+`x` or `z`, the fill applies to every bit of the result. The results
+below use binary displays and the exact `localparam` declarations in the
+[SystemVerilog typing regressions](../iapyx/tests/typing_sv.rs).
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `BB[2]`, `BY[7]` | `1` | `1` | `1` |
+| `BB[7:4]` | `1010` | `1010` | `1010` |
+| `BB[9]`, `BB[9:9]`, `BY[9]`, `SH[20]`, `IN[40]` | `x` | `0` | `0` |
+| `BB[9:6]`, `BB[6 +: 4]` | `xx10` | `0010` | `0010` |
+| `LL[9]`, `N[40]`, `T[70]` | `x` | `0` | `x` |
+| `LL[9:6]`, `LL[6 +: 4]` | `xx10` | `0010` | `xx10` |
+| `BY[9:8]` | `xx` | `01` | `00` |
+| `IN[40:33]` | `xxxxxxxx` | `00101101` | `00000000` |
+| `LO[70]` | `x` | `1` | `0` |
+| `PA[3]` | unsupported parameter | `00010010` | `00010010` |
+| `PA[4]` | unsupported parameter | `01111000` | `00000000` |
+| `PA[5:3]` | unsupported parameter | `xxxxxxxxxxxxxxxx00010010` | `000000000000000000010010` |
+| `PL[4]` | unsupported parameter | `01111000` | `xxxxxxxx` |
+| `B[2]` | unsupported parameter | `0101` | `0000` |
+| `BB[2'bxx]` | `x` | internal error, `toUInt with 4-state 2'bxx` | `0` |
+| `LL[2'bxx]` | `x` | internal error, `toUInt with 4-state 2'bxx` | `x` |
+| `IN[1'bx]` | `x` | internal error, `toUInt with 4-state 1'bx` | `0` |
+| `N[1'bx]` | `x` | internal error, `toUInt with 4-state 1'bx` | `x` |
+| `PA[2'bxx]` | unsupported parameter | `Selection index is constantly unknown or tristated` | `00000000` |
+| `PL[2'bxx]` | unsupported parameter | `Selection index is constantly unknown or tristated` | `xxxxxxxx` |
+
+Icarus reports “packed array parameters are not supported yet” for the
+`PA`, `PL`, and `B` declarations. In a separate Icarus probe,
+`bit [3:0][7:0] PA = 32'h12345678;` and `logic [3:0] index = 4;` are
+variables, and `PA[index]` prints `xxxxxxxx`. Verilator warns
+`SELRANGE` for the out-of-range selects except `PA[4]`, `PL[4]`, and
+`B[2]`.
 
 ### A part-select of a packed array of signed structs
 

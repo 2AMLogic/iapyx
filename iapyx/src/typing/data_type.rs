@@ -463,17 +463,6 @@ pub struct PackedArrayType {
 }
 
 impl PackedArrayType {
-    /// Whether the array's innermost element is a packed struct: its
-    /// missing bits take the selected type's default, where every other
-    /// select fills with `x`.
-    pub(crate) fn has_struct_elements(&self) -> bool {
-        let mut element = self.element.as_ref();
-        while let DataType::PackedArray(inner) = element {
-            element = &inner.element;
-        }
-        matches!(element, DataType::Struct(record) if record.packed && !record.union)
-    }
-
     /// A scalar bit or logic typedef may carry its own signing. One packed
     /// dimension over that scalar is a simple bit vector (§6.11.1).
     fn scalar_bit_element(&self) -> Option<ElementType> {

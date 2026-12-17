@@ -981,6 +981,71 @@ fn packed_struct_array_missing_bits_take_the_selected_type_default() {
     }
 }
 
+/// A select of a two-state vector reads `0` for a bit outside the declared
+/// range and for an unknown index; one of a four-state vector reads `x`
+/// (IEEE 1800-2017 §11.5.1).
+#[test]
+fn two_state_selects_read_zero_outside_the_declared_range() {
+    let scope = scope_of_sv("localparam bit [7:0] BB = 8'hA5; localparam logic [7:0] LL = 8'hA5;");
+    for (expression, expected) in [
+        ("BB[2]", "1'b1"),
+        ("BB[7:4]", "4'b1010"),
+        ("BB[9]", "1'b0"),
+        ("BB[9:9]", "1'b0"),
+        ("BB[9:6]", "4'b0010"),
+        ("BB[6 +: 4]", "4'b0010"),
+        ("BB[2'bxx]", "1'b0"),
+        ("LL[9]", "1'bx"),
+        ("LL[9:6]", "4'bxx10"),
+        ("LL[6 +: 4]", "4'bxx10"),
+        ("LL[2'bxx]", "1'bx"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
+/// The same fill reads `0` in the two-state integer atom types and in a
+/// packed array of a two-state element, and `x` in a four-state one
+/// (IEEE 1800-2017 §11.5.1).
+#[test]
+fn two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range() {
+    let scope = scope_of_sv(
+        "localparam byte BY = 8'hA5; localparam shortint SH = 16'hA5A5; \
+         localparam int IN = 32'h5A5A5A5A; localparam longint LO = 64'h5A5A5A5A5A5A5A5A; \
+         localparam integer N = 32'd1; localparam time T = 64'd1; \
+         localparam bit [3:0][7:0] PA = 32'h12345678; localparam logic [3:0][7:0] PL = 32'h12345678;",
+    );
+    for (expression, expected) in [
+        ("BY[7]", "1'b1"),
+        ("BY[9]", "1'b0"),
+        ("BY[9:8]", "2'b00"),
+        ("SH[20]", "1'b0"),
+        ("IN[40]", "1'b0"),
+        ("IN[40:33]", "8'b00000000"),
+        ("IN[1'bx]", "1'b0"),
+        ("LO[70]", "1'b0"),
+        ("N[40]", "1'bx"),
+        ("N[1'bx]", "1'bx"),
+        ("T[70]", "1'bx"),
+        ("PA[3]", "8'b00010010"),
+        ("PA[4]", "8'b00000000"),
+        ("PA[5:3]", "24'b000000000000000000010010"),
+        ("PA[2'bxx]", "8'b00000000"),
+        ("PL[4]", "8'bxxxxxxxx"),
+        ("PL[2'bxx]", "8'bxxxxxxxx"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
 #[test]
 fn packed_struct_array_slice_queries_propagate_evaluation_limits() {
     let scope = scope_of_sv(
@@ -1352,7 +1417,7 @@ fn packed_arrays_of_other_elements_keep_their_element_and_bounds() {
     // A vector of plain bits still reads as it did.
     assert_eq!(eval_sv(&scope, "M[1]").to_string(), "4'b1010");
     assert_eq!(eval_sv(&scope, "M[1:0]").to_string(), "8'b10100101");
-    assert_eq!(eval_sv(&scope, "B[2]").to_string(), "4'bxxxx");
+    assert_eq!(eval_sv(&scope, "B[2]").to_string(), "4'b0000");
 }
 
 /// A struct or union that is not packed is an aggregate: it has no bits, and
