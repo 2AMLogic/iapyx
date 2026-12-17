@@ -243,8 +243,10 @@ impl<'a> Evaluator<'a> {
     }
 
     /// An assignment pattern at the top of `expr`, through any grouping
-    /// parentheses, typed by `target` (IEEE 1800-2017 §10.9).
-    fn assignment_pattern(
+    /// parentheses, typed by `target` (IEEE 1800-2017 §10.9): at the top
+    /// of an initializer, or as the value of an entry of another pattern.
+    /// `None` when `expr` is no pattern.
+    pub(crate) fn assignment_pattern(
         &mut self,
         expr: &SyntaxNode,
         target: Option<&DataType>,
