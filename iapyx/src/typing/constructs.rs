@@ -2,7 +2,7 @@
 //! `inside` operator, the streaming concatenation and the assignment
 //! patterns, and how each reports what iapyx does not read yet.
 
-use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::ast::{self, all_exprs, AstNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
@@ -331,7 +331,8 @@ impl Evaluator<'_> {
     /// member an entry of a pattern gives a value to (IEEE 1800-2017 §10.9).
     /// A positional
     /// pattern gives a fixed-size unpacked array or an unpacked struct one
-    /// value per element or member, in order, and a keyed pattern a
+    /// value per element or member, in order, a replication `N { ... }`
+    /// giving the values of its list `N` times over, and a keyed pattern a
     /// fixed-size unpacked array the value of each `index: value` entry at
     /// the element the index names, of the last matching `type: value`
     /// entry at every other element and the value of a `default` entry
@@ -432,15 +433,6 @@ impl Evaluator<'_> {
             }
         }
         Ok(keyed)
-    }
-
-    /// The first value of the entries that is a replication, a form that
-    /// is not read, reported as unsupported where it is written (IEEE
-    /// 1800-2017 §10.9). A pattern of its own is read with the type of the
-    /// element it is written for.
-    fn unread_value(&mut self, items: &[ast::PatternItem]) -> Option<Evaluated> {
-        let (construct, at) = items.iter().find_map(|item| value_form(item))?;
-        Some(self.unsupported(at, construct))
     }
 
     /// A keyed assignment pattern for a fixed-size unpacked array (IEEE
@@ -703,10 +695,6 @@ impl Evaluator<'_> {
         mut resolve: impl FnMut(&mut Self, &SyntaxNode, &[bool]) -> Result<ResolvedKey<'t>, Evaluated>,
     ) -> Result<Keyed<'i>, Evaluated> {
         let node = pattern.syntax();
-        // A value of another form is reported before an entry is read.
-        if let Some(reported) = self.unread_value(items) {
-            return Err(reported);
-        }
         let declared_bits = target.value_bits();
         let bits = declared_bits.unwrap_or(0);
         if let Err(message) = checked_total(bits, "the constant") {
@@ -1085,6 +1073,13 @@ impl Evaluator<'_> {
         )
     }
 
+    /// A positional assignment pattern at `pattern` for a value of
+    /// `target` with `count` elements or members: one value per element or
+    /// member from `items`, in order, each typed as `parts` gives it (IEEE
+    /// 1800-2017 §10.9). A replication `N { value, ... }` gives the values
+    /// of its list `N` times over, where it stands. Each value is read once
+    /// for each type it gives a value to, as a keyed pattern reads an
+    /// entry, and every copy is charged.
     fn positional_pattern<'a>(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -1095,23 +1090,10 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let node = pattern.syntax();
-        let members = matches!(target, DataType::Struct(_));
-        // A value of another form is reported before the count is read.
-        if let Some(reported) = self.unread_value(items) {
-            return reported;
-        }
-        if items.len() as u128 != count {
-            let values = items.len();
-            return self.error(
-                node.text_range(),
-                format!(
-                    "the assignment pattern has {values} value{}, and `{target}` has {} {}",
-                    if values == 1 { "" } else { "s" },
-                    count,
-                    if members { "members" } else { "elements" },
-                ),
-            );
-        }
+        let placed = match self.placed_values(node, target, items, count) {
+            Ok(placed) => placed,
+            Err(reported) => return reported,
+        };
         let declared_bits = target.value_bits();
         let mut bits = declared_bits.unwrap_or(0);
         if let Err(message) = checked_total(bits, "the constant") {
@@ -1119,9 +1101,16 @@ impl Evaluator<'_> {
         }
         // The declared width already reserves one byte for each string.
         let included_bytes = usize::from(declared_bits.is_some());
+        let mut copies = EntryCache::default();
         let mut values = Vec::new();
-        for (item, part) in items.iter().zip(parts) {
-            let value = self.pattern_value(item, part, want);
+        for (placed, part) in placed.iter().zip(parts) {
+            let value = match placed {
+                Placed::Entry(item) => self.pattern_value(item, part, want),
+                Placed::Copy(value) => match copies.copy(self, value, part, want) {
+                    Ok(value) => value,
+                    Err(reported) => return reported,
+                },
+            };
             if value.ty == DataType::Error {
                 return value;
             }
@@ -1136,12 +1125,125 @@ impl Evaluator<'_> {
         let values = want.then_some(values);
         Evaluated::new(
             target.clone(),
-            if members {
+            if matches!(target, DataType::Struct(_)) {
                 values.map(Value::Struct)
             } else {
                 values.map(Value::Array)
             },
         )
+    }
+
+    /// The values of the positional assignment pattern at `node`, of
+    /// `items`, for a value of `target` with `count` elements or members,
+    /// each with the entry it is written in: the entries in order, and a
+    /// replication as many copies of each value of its list as its count
+    /// (IEEE 1800-2017 §10.9). The counts are read before any value is,
+    /// each as the count of a replicated concatenation is (§11.4.12): a
+    /// constant, known, nonnegative integer, and one that is not is an
+    /// error at the count. A count of zero gives no value where another
+    /// entry gives one, and is an error at the replication otherwise. A
+    /// pattern with other than `count` values is an error at the pattern.
+    /// `Err` is what was reported.
+    fn placed_values<'i>(
+        &mut self,
+        node: &SyntaxNode,
+        target: &DataType,
+        items: &'i [ast::PatternItem],
+        count: u128,
+    ) -> Result<Vec<Placed<'i>>, Evaluated> {
+        // The values are placed only once the pattern is known to have as
+        // many as the target has slots: a replication may name more than
+        // could be held.
+        let mut counts: Vec<Option<u128>> = Vec::with_capacity(items.len());
+        let mut total: u128 = 0;
+        let mut zero: Option<&SyntaxNode> = None;
+        for item in items {
+            let Some(replication) = repetition(item) else {
+                counts.push(None);
+                total = total.saturating_add(1);
+                continue;
+            };
+            let times = self.replication_count(&replication)?;
+            let list = replication
+                .operand()
+                .expect("a replication of a pattern has its list");
+            let values = all_exprs(list.syntax().clone()).count() as u128;
+            let sum = times
+                .checked_mul(values)
+                .and_then(|values| total.checked_add(values));
+            let Some(sum) = sum else {
+                return Err(self.error(
+                    item.syntax().text_range(),
+                    "the replication in the assignment pattern has too many values",
+                ));
+            };
+            total = sum;
+            if times == 0 && zero.is_none() {
+                zero = Some(item.syntax());
+            }
+            counts.push(Some(times));
+        }
+        if let Some(at) = zero.filter(|_| total == 0) {
+            return Err(self.error(at.text_range(), "a replication count shall be positive"));
+        }
+        if total != count {
+            let values = total;
+            let members = matches!(target, DataType::Struct(_));
+            return Err(self.error(
+                node.text_range(),
+                format!(
+                    "the assignment pattern has {values} value{}, and `{target}` has {} {}",
+                    if values == 1 { "" } else { "s" },
+                    count,
+                    if members { "members" } else { "elements" },
+                ),
+            ));
+        }
+        // Every value is held, so the count is bounded as the bits of a
+        // constant are.
+        if count > u128::from(MAX_WIDTH) {
+            return Err(self.error(
+                node.text_range(),
+                "the assignment pattern has too many values",
+            ));
+        }
+        let mut placed = Vec::new();
+        for (item, times) in items.iter().zip(&counts) {
+            match times {
+                None => placed.push(Placed::Entry(item)),
+                Some(times) => {
+                    let list = repetition(item)
+                        .and_then(|replication| replication.operand())
+                        .expect("the replication was read");
+                    for _ in 0..*times {
+                        placed.extend(all_exprs(list.syntax().clone()).map(Placed::Copy));
+                    }
+                }
+            }
+        }
+        Ok(placed)
+    }
+
+    /// The count of a replication of an assignment pattern (IEEE 1800-2017
+    /// §10.9), read as the count of a replicated concatenation is
+    /// (§11.4.12): a constant, known, nonnegative integer. `Err` is what
+    /// was reported, at the count.
+    fn replication_count(&mut self, replication: &ast::Replication) -> Result<u128, Evaluated> {
+        let node = replication.syntax();
+        let Some(count) = replication.count() else {
+            return Err(self.error(node.text_range(), "the replication has no count"));
+        };
+        match self.index(&count) {
+            Index::Known { number, .. } if number >= 0 => Ok(number as u128),
+            Index::Known { .. } => Err(self.error(
+                count.text_range(),
+                "a replication count shall not be negative",
+            )),
+            Index::Unknown => {
+                Err(self.error(count.text_range(), "a replication count shall be constant"))
+            }
+            Index::Broken => Err(Self::poison()),
+        }
     }
 
     /// One value of an assignment pattern, positional or keyed, read in
@@ -1156,6 +1258,15 @@ impl Evaluator<'_> {
                 "an element of an assignment pattern has no value",
             );
         };
+        self.value_for(&value, ty, want)
+    }
+
+    /// One value of an assignment pattern, the value of an entry or one of
+    /// the list of a replication, read in the type `ty` of the element or
+    /// the member it is written for. A pattern of its own is typed by that
+    /// element or member and gives it a value part by part (IEEE 1800-2017
+    /// §10.9.2).
+    fn value_for(&mut self, value: &ast::Expr, ty: &DataType, want: bool) -> Evaluated {
         if let Some(inner) = value.node() {
             if let Some(evaluated) = self.assignment_pattern(inner, Some(ty), want) {
                 return evaluated;
@@ -1163,11 +1274,11 @@ impl Evaluator<'_> {
         }
         // A value that cannot take its type is reported at the value alone,
         // not at a key written before it.
-        let (range, text) = match &value {
+        let (range, text) = match value {
             ast::Expr::Node(kind) => (kind.syntax().text_range(), kind.syntax().text()),
             ast::Expr::Str(token) | ast::Expr::Token(token) => (token.text_range(), token.text()),
         };
-        let evaluated = self.pattern_expr(&value, Context::of_target(ty), want);
+        let evaluated = self.pattern_expr(value, Context::of_target(ty), want);
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
@@ -1250,13 +1361,47 @@ enum ResolvedKey<'a> {
     Type(DataType),
 }
 
-/// Converted values of winning entries, shared by all slots of one pattern.
+/// Converted values of winning entries, shared by all slots of one pattern,
+/// and of the values of the lists of replications, shared by their copies.
 #[derive(Default)]
 struct EntryCache<'i> {
     entries: Vec<(&'i ast::PatternItem, Evaluated)>,
+    /// The values of the lists of replications, by where each is written.
+    copies: Vec<(TextRange, Evaluated)>,
 }
 
 impl<'i> EntryCache<'i> {
+    /// The value of `value`, of the list of a replication, read in the
+    /// type `ty` of the element or member its copy gives a value to: once
+    /// for each such type, and shared by every copy of that type. `Err` is
+    /// what was reported.
+    fn copy(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        value: &ast::Expr,
+        ty: &DataType,
+        want: bool,
+    ) -> Result<Evaluated, Evaluated> {
+        let at = value.text_range();
+        let index = self
+            .copies
+            .iter()
+            .position(|(seen, evaluated)| *seen == at && evaluated.ty.matches_type(ty));
+        let index = match index {
+            Some(index) => index,
+            None => {
+                let evaluated = evaluator.value_for(value, ty, want);
+                if evaluated.ty == DataType::Error {
+                    return Err(evaluated);
+                }
+                let index = self.copies.len();
+                self.copies.push((at, evaluated));
+                index
+            }
+        };
+        Ok(self.copies[index].1.clone())
+    }
+
     fn read(
         &mut self,
         evaluator: &mut Evaluator<'_>,
@@ -1334,20 +1479,29 @@ fn key_of(item: &ast::PatternItem) -> Key {
     }
 }
 
-/// The form of the value of an element of an assignment pattern that is
-/// not read, when it is one: a replication (IEEE 1800-2017 §10.9), and
-/// where it is written. A pattern of its own is read in the type of the
-/// element it is written for.
-fn value_form(item: &ast::PatternItem) -> Option<(&'static str, TextRange)> {
+/// A value of a positional assignment pattern, with the entry it is
+/// written in.
+enum Placed<'i> {
+    /// The value of an entry.
+    Entry(&'i ast::PatternItem),
+    /// A value of the list of a replication, one of the copies it gives.
+    Copy(ast::Expr),
+}
+
+/// The replication of the entry `item` of a positional assignment pattern,
+/// `N { value, ... }` (IEEE 1800-2017 §10.9), when the entry is one: its
+/// count and the list it repeats. A replicated concatenation, `{N { ... }}`,
+/// is a value of its own: the braces of its list stand directly inside it,
+/// where the count of a replicated entry stands directly inside the
+/// pattern's braces.
+fn repetition(item: &ast::PatternItem) -> Option<ast::Replication> {
     let value = item.value()?;
     let inner = value.node()?;
-    // A replicated concatenation has its own outer braces. The count
-    // in a replicated pattern stands directly inside the pattern's braces.
     (inner.kind() == SyntaxKind::REPLICATION
         && !inner
             .children_with_tokens()
             .any(|child| child.kind() == SyntaxKind::LBRACE))
-    .then(|| ("a replication in an assignment pattern", inner.text_range()))
+    .then(|| ast::Replication::from_syntax(inner.clone()))
 }
 
 /// Whether the value of an entry of an assignment pattern is a pattern of

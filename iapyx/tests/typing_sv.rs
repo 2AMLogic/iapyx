@@ -6574,9 +6574,10 @@ fn an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct() {
 }
 
 /// Of what a pattern writes that is not read or is wrong, the first of
-/// these is reported: the form of the keys, then the form of a value, then
-/// the count of a positional pattern or the entries of a keyed one, and only
-/// then a pattern of its own, in the order its entries are written.
+/// these is reported: the form of the keys, then the count of a positional
+/// pattern, the count of each of its replications first, or the entries of a
+/// keyed one, and only then a pattern of its own, in the order its entries
+/// are written.
 #[test]
 fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
     for (declarations, construct, message) in [
@@ -6602,13 +6603,8 @@ fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
         ),
         (
             "localparam int A[2] = '{2{1}, '{3, 4}};",
-            "2{1}",
-            "a replication in an assignment pattern",
-        ),
-        (
-            "localparam int A[2][2] = '{'{2{1}}, '{3, 4}};",
-            "2{1}",
-            "a replication in an assignment pattern",
+            "'{2{1}, '{3, 4}}",
+            "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
         ),
         (
             "localparam int A[2] = '{int: '{1}, default: 0};",
@@ -6976,7 +6972,7 @@ fn nested_assignment_patterns_of_struct_constants() {
 /// an error at the value, as they are at the top of an initializer (IEEE
 /// 1800-2017 §10.9). A pattern written for an element of a type a pattern
 /// does not initialize is unsupported where it is written, and so is a
-/// replication, a pattern that mixes values with keys and values without,
+/// pattern that mixes values with keys and values without,
 /// or a pattern for a packed struct. A `default` that is a pattern is read
 /// in the type of each member it fills.
 #[test]
@@ -7055,12 +7051,6 @@ fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
             "'{3}",
             "unsupported",
             "an assignment pattern for a value of type `int`",
-        ),
-        (
-            "localparam int A[2][2] = '{'{2{1}}, '{3, 4}};",
-            "2{1}",
-            "unsupported",
-            "a replication in an assignment pattern",
         ),
         (
             "localparam int A[2][2] = '{'{0: 1, 2}, '{3, 4}};",
@@ -7254,14 +7244,530 @@ fn nested_assignment_patterns_are_bounded_in_depth() {
     assert_eq!(eval_sv(&wide, &second).to_i128(), Some(2));
 }
 
+/// The declarations of a module body, and the diagnostics reading them
+/// reports: one error, at `construct`, whose message contains `message`.
+fn one_error_at(declarations: &str, construct: &str, message: &str) {
+    let source = format!("module m;\n{declarations}\nendmodule\n");
+    let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+    assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert_eq!(
+        diagnostics.errors().len(),
+        1,
+        "{declarations}: {:?}",
+        diagnostics.messages()
+    );
+    let error = &diagnostics.errors()[0];
+    assert!(
+        error.message.contains(message),
+        "{declarations}: {}",
+        error.message
+    );
+    assert_eq!(
+        &source[error.range.start.as_usize()..error.range.end.as_usize()],
+        construct,
+        "{declarations}: the error is not at `{construct}`"
+    );
+}
+
+/// A replication in a positional assignment pattern, `N { value, ... }`,
+/// gives a fixed-size unpacked array the values of its list `N` times over,
+/// where it stands among the other values of the pattern (IEEE 1800-2017
+/// §10.9). Each copy takes the conversion of the element type, the count is
+/// a constant expression read where it is written, a count of zero gives no
+/// value where another entry gives one, and a replicated concatenation is a
+/// value of its own.
+#[test]
+fn replicated_assignment_patterns_of_array_constants() {
+    let scope = scope_of_sv(
+        "localparam int A[4] = '{2{1, 2}}; localparam int B[3] = '{3{7}}; \
+         localparam int C[6] = '{2{1, 2, 3}}; localparam int D[5] = '{2{1, 2}, 9}; \
+         localparam int E[5] = '{1, 2{1, 2}}; localparam int F[4] = '{2{1}, 3, 4}; \
+         localparam int G[4] = '{3, 2{1}, 4}; localparam N = 2; \
+         localparam int H[4] = '{N{1, 2}}; localparam int I[4] = '{(N * 2){1}}; \
+         localparam int J[3] = '{(N - 1){1, 2, 3}}; \
+         localparam int O[1:0] = '{2{3}}; localparam int P[-1:-2] = '{2{3}}; \
+         localparam byte Z[4] = '{2{300, -1}}; localparam logic [3:0] AL[4] = '{2{9, '1}}; \
+         localparam int unsigned W[2] = '{2{-1}}; localparam string S[2] = '{2{\"ab\"}}; \
+         localparam real R[2] = '{2{1.5}}; localparam bit [3:0] K[2] = '{2{4'b1x01}}; \
+         localparam int SL[2] = '{2{\"A\"}}; \
+         localparam logic [3:0] X[2] = '{2{4'b1x01}}; localparam int Q[2] = '{2{{2{1'b1}}}}; \
+         localparam int Y[2] = '{0{1}, 5, 6}; localparam int T[2] = '{ 2 { 1 } }; \
+         localparam int U = A[0] + A[3];",
+    );
+    for (expression, expected) in [
+        ("A[0]", 1),
+        ("A[1]", 2),
+        ("A[2]", 1),
+        ("A[3]", 2),
+        ("B[0]", 7),
+        ("B[2]", 7),
+        ("C[0]", 1),
+        ("C[2]", 3),
+        ("C[3]", 1),
+        ("C[5]", 3),
+        ("D[0]", 1),
+        ("D[3]", 2),
+        ("D[4]", 9),
+        ("E[0]", 1),
+        ("E[1]", 1),
+        ("E[2]", 2),
+        ("E[3]", 1),
+        ("E[4]", 2),
+        ("F[0]", 1),
+        ("F[1]", 1),
+        ("F[2]", 3),
+        ("F[3]", 4),
+        ("G[0]", 3),
+        ("G[1]", 1),
+        ("G[2]", 1),
+        ("G[3]", 4),
+        ("H[0]", 1),
+        ("H[3]", 2),
+        ("I[0]", 1),
+        ("I[3]", 1),
+        ("J[0]", 1),
+        ("J[1]", 2),
+        ("J[2]", 3),
+        ("O[1]", 3),
+        ("O[0]", 3),
+        ("P[-1]", 3),
+        ("P[-2]", 3),
+        ("Z[0]", 44),
+        ("Z[1]", -1),
+        ("Z[2]", 44),
+        ("Z[3]", -1),
+        ("AL[0]", 9),
+        ("AL[1]", 15),
+        ("AL[3]", 15),
+        ("Q[0]", 3),
+        ("Q[1]", 3),
+        ("Y[0]", 5),
+        ("Y[1]", 6),
+        ("SL[0]", 65),
+        ("SL[1]", 65),
+        ("T[0]", 1),
+        ("T[1]", 1),
+        ("U", 3),
+        ("$size(A)", 4),
+        ("$size(C)", 6),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "W[1]").to_u128(), Some(u32::MAX as u128));
+    assert_eq!(eval_sv(&scope, "S[0]").as_str(), Some("ab"));
+    assert_eq!(eval_sv(&scope, "S[1]").as_str(), Some("ab"));
+    assert_eq!(eval_sv(&scope, "R[1]"), Value::real(1.5));
+    assert_eq!(eval_sv(&scope, "K[1]").to_string(), "4'b1001");
+    assert_eq!(eval_sv(&scope, "X[1]").to_string(), "4'b1x01");
+    // An aggregate prints the pattern that writes its value, expanded.
+    let (one, two) = (
+        Value::int(1, 32, Sign::Signed),
+        Value::int(2, 32, Sign::Signed),
+    );
+    assert_eq!(
+        eval_sv(&scope, "A").to_string(),
+        format!("'{{{one}, {two}, {one}, {two}}}")
+    );
+    assert_eq!(typed_sv(&scope, "G[2]"), DataType::int());
+    assert_eq!(
+        typed_sv(&scope, "AL[3]"),
+        DataType::vector(4, Sign::Unsigned)
+    );
+}
+
+/// A replication gives an unpacked struct its members the values of its
+/// list `N` times over, each in the type of the member it lands on, and an
+/// element of an array, or a member that is an aggregate, a pattern of its
+/// own `N` times over (IEEE 1800-2017 §10.9, §10.9.2).
+#[test]
+fn replicated_assignment_patterns_of_struct_constants() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } s_t; \
+         typedef struct { int a; byte b; int c; byte d; } q_t; \
+         typedef struct { int a; int b[2]; } u_t; \
+         localparam s_t S = '{2{5}}; localparam s_t T = '{2{300}}; \
+         localparam q_t Q = '{2{5, 6}}; localparam q_t V = '{2{1}, 2{2}}; \
+         localparam q_t W = '{2{1}, 3, 4}; \
+         localparam s_t M[2] = '{2{'{5, 6}}}; localparam s_t N[3] = '{'{1, 2}, 2{'{3, 4}}}; \
+         localparam int R[2][2] = '{2{'{3, 4}}}; \
+         localparam int X[3][2] = '{2{'{1, 2}}, '{3, 4}}; \
+         localparam int Y[2][2] = '{'{2{1}}, '{3, 4}}; \
+         localparam u_t U = '{1, '{2{3}}}; localparam u_t Z[2] = '{2{'{1, '{2{3}}}}};",
+    );
+    for (expression, expected) in [
+        ("S.a", 5),
+        ("S.b", 5),
+        ("T.a", 300),
+        ("T.b", 44),
+        ("Q.a", 5),
+        ("Q.b", 6),
+        ("Q.c", 5),
+        ("Q.d", 6),
+        ("V.a", 1),
+        ("V.b", 1),
+        ("V.c", 2),
+        ("V.d", 2),
+        ("W.a", 1),
+        ("W.b", 1),
+        ("W.c", 3),
+        ("W.d", 4),
+        ("M[0].a", 5),
+        ("M[1].b", 6),
+        ("N[0].a", 1),
+        ("N[1].a", 3),
+        ("N[2].b", 4),
+        ("R[0][0]", 3),
+        ("R[0][1]", 4),
+        ("R[1][0]", 3),
+        ("R[1][1]", 4),
+        ("X[0][1]", 2),
+        ("X[1][0]", 1),
+        ("X[2][1]", 4),
+        ("Y[0][0]", 1),
+        ("Y[0][1]", 1),
+        ("Y[1][0]", 3),
+        ("Y[1][1]", 4),
+        ("U.a", 1),
+        ("U.b[0]", 3),
+        ("U.b[1]", 3),
+        ("Z[1].a", 1),
+        ("Z[1].b[1]", 3),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    let (three, four) = (
+        Value::int(3, 32, Sign::Signed),
+        Value::int(4, 32, Sign::Signed),
+    );
+    assert_eq!(
+        eval_sv(&scope, "R").to_string(),
+        format!("'{{'{{{three}, {four}}}, '{{{three}, {four}}}}}")
+    );
+    assert_eq!(
+        typed_sv(&scope, "Q.d"),
+        vector(ElementType::Byte, Sign::Signed, &[])
+    );
+}
+
+/// A local of a constant function takes its value from a replicated
+/// pattern, with a count that is a literal, an argument or a local read
+/// where the declaration stands, and its elements are assigned afterwards
+/// as any other's are (IEEE 1800-2017 §10.9, §13.4).
+#[test]
+fn a_constant_function_initializes_a_local_array_with_a_replicated_pattern() {
+    let scope = scope_of_sv(
+        "function automatic int f(); int L[4] = '{2{1, 2}}; \
+         return L[0] * 1000 + L[1] * 100 + L[2] * 10 + L[3]; endfunction \
+         function automatic int g(input int n); int L[4] = '{n{1}}; \
+         return L[0] * 1000 + L[1] * 100 + L[2] * 10 + L[3]; endfunction \
+         function automatic int h(); int m = 2; int L[4] = '{m{1, 2}}; \
+         return L[0] * 1000 + L[1] * 100 + L[2] * 10 + L[3]; endfunction \
+         function automatic int k(); typedef struct { int a; byte b; int c; byte d; } s_t; s_t S = '{2{5, 6}}; \
+         return S.a * 1000 + S.b * 100 + S.c * 10 + S.d; endfunction \
+         function automatic int p(); int L[2][2] = '{2{'{3, 4}}}; \
+         return L[0][0] * 1000 + L[0][1] * 100 + L[1][0] * 10 + L[1][1]; endfunction \
+         function automatic int q(); int L[4] = '{2{1, 2}}; L[2] = 7; return L[2] * 10 + L[3]; endfunction \
+         function automatic int r(input int n); int L[4] = '{n{1, 2}}; \
+         return L[0] * 1000 + L[1] * 100 + L[2] * 10 + L[3]; endfunction \
+         localparam int A = f(), H = h(), K = k(), P = p(), Q = q();",
+    );
+    for (expression, expected) in [
+        ("A", 1212),
+        ("H", 1212),
+        ("K", 5656),
+        ("P", 3434),
+        ("Q", 72),
+        ("g(4)", 1111),
+        ("r(2)", 1212),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    for (expression, message) in [
+        ("g(3)", "the assignment pattern has 3 values, and"),
+        ("g(0)", "a replication count shall be positive"),
+        ("r(-1)", "a replication count shall not be negative"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, expression, &mut diagnostics).is_none(),
+            "{expression}"
+        );
+        assert_eq!(diagnostics.messages().len(), 1, "{expression}");
+        assert!(
+            diagnostics.messages()[0].contains(message),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+/// The count of a replication is read before any value of the pattern is:
+/// one that is negative, unknown, not an integer or not a constant is an
+/// error at the count (IEEE 1800-2017 §10.9), and one that is zero is an
+/// error at the replication unless another entry gives a value. A pattern
+/// whose values, with every replication expanded, are not as many as the
+/// target has elements or members is an error at the pattern, reported
+/// before a value is read. A value is read once, however many copies take
+/// it, so the error it reports is reported once.
+#[test]
+fn replicated_assignment_patterns_report_the_count_before_the_values() {
+    for (declarations, construct, message) in [
+        (
+            "localparam int A[2] = '{-1{1}};",
+            "-1",
+            "a replication count shall not be negative",
+        ),
+        (
+            "localparam int A[2] = '{4'bx{1}};",
+            "4'bx",
+            "a replication count shall be constant",
+        ),
+        (
+            "localparam int A[2] = '{2.5{1}};",
+            "2.5",
+            "`real` is not an integer",
+        ),
+        (
+            "localparam int A[2] = '{0{1}};",
+            "0{1}",
+            "a replication count shall be positive",
+        ),
+        (
+            "localparam int A[2] = '{0{1}, 0{2}};",
+            "0{1}",
+            "a replication count shall be positive",
+        ),
+        (
+            "localparam int A[2] = '{3{1}};",
+            "'{3{1}}",
+            "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
+        ),
+        (
+            "localparam int A[4] = '{2{1}};",
+            "'{2{1}}",
+            "the assignment pattern has 2 values, and `int $ [0:3]` has 4 elements",
+        ),
+        (
+            "localparam int A[2] = '{2{1, 2}};",
+            "'{2{1, 2}}",
+            "the assignment pattern has 4 values, and `int $ [0:1]` has 2 elements",
+        ),
+        (
+            "localparam int A[2][2] = '{2{3, 4}};",
+            "'{2{3, 4}}",
+            "the assignment pattern has 4 values, and `int $ [0:1] [0:1]` has 2 elements",
+        ),
+        (
+            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{2{1, 2, 3}};",
+            "'{2{1, 2, 3}}",
+            "the assignment pattern has 6 values, and `struct { int a, byte b }` has 2 members",
+        ),
+        ("localparam int A[2] = '{2{missing}};", "missing", "`missing`"),
+        (
+            "localparam string SV = \"ab\"; localparam int A[2] = '{2{SV}};",
+            "SV",
+            "`SV` is a value of type `string`, and this element of the assignment pattern has type `int`",
+        ),
+        (
+            "localparam int A[2] = '{2{missing}, -1{1}};",
+            "-1",
+            "a replication count shall not be negative",
+        ),
+        (
+            "localparam int A[2] = '{3{missing}};",
+            "'{3{missing}}",
+            "the assignment pattern has 3 values",
+        ),
+        (
+            "localparam logic [127:0] M = {1'b0, {127{1'b1}}}; localparam int A[2] = '{M{1, 2, 3}};",
+            "M{1, 2, 3}",
+            "the replication in the assignment pattern has too many values",
+        ),
+        (
+            "localparam logic [127:0] M = {1'b0, {127{1'b1}}}; localparam int A[2] = '{M{1, 2}};",
+            "'{M{1, 2}}",
+            "the assignment pattern has 340282366920938463463374607431768211454 values",
+        ),
+    ] {
+        one_error_at(declarations, construct, message);
+    }
+}
+
+/// The initializer of a variable is typed, not evaluated: a replicated
+/// pattern in one has each copy typed in the type of its element, and its
+/// count and its number of values are checked as a constant's are.
+#[test]
+fn replicated_assignment_patterns_type_the_initializers_of_variables() {
+    let scope = scope_of_sv(
+        "int V[4] = '{2{1, 2}}; byte W[2] = '{2{300}}; int X[2] = '{0{1}, 5, 6}; int k; \
+         int U[4] = '{4{k}};",
+    );
+    assert_eq!(typed_sv(&scope, "V[3]"), DataType::int());
+    assert_eq!(
+        typed_sv(&scope, "W[1]"),
+        vector(ElementType::Byte, Sign::Signed, &[])
+    );
+    assert_eq!(typed_sv(&scope, "X[1]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "U[2]"), DataType::int());
+    for (declaration, construct, message) in [
+        (
+            "int W[3] = '{2{1, 2}};",
+            "'{2{1, 2}}",
+            "the assignment pattern has 4 values, and `int $ [0:2]` has 3 elements",
+        ),
+        (
+            "localparam string SV = \"ab\"; int X[2] = '{2{SV}};",
+            "SV",
+            "is a value of type `string`, and this element of the assignment pattern has type `int`",
+        ),
+        (
+            "int Y[2] = '{0{1}};",
+            "0{1}",
+            "a replication count shall be positive",
+        ),
+        (
+            "int Z[2] = '{-2{1}};",
+            "-2",
+            "a replication count shall not be negative",
+        ),
+    ] {
+        one_error_at(declaration, construct, message);
+    }
+}
+
+/// Every copy of a replicated string is charged before any is made, as
+/// each element of a positional pattern is (IEEE 1800-2017 §10.9).
+#[test]
+fn replicated_assignment_patterns_charge_each_copy() {
+    // Four strings of 32 KiB each fill the 2^20-bit budget; one byte more
+    // in two of them is past it.
+    let bytes = "x".repeat(32 * 1024);
+    let scope = scope_of_sv(&format!(
+        "localparam string S = \"{bytes}\", T = \"{bytes}x\"; string A[4];"
+    ));
+    let target = typed_sv(&scope, "A");
+    for (pattern, fits) in [("'{2{S, S}}", true), ("'{2{S, T}}", false)] {
+        let node = expr_sv(pattern);
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+        assert_eq!(
+            evaluator.evaluate(&node, Some(&target)).is_some(),
+            fits,
+            "{pattern}"
+        );
+        assert_eq!(
+            diagnostics.messages(),
+            if fits {
+                Vec::new()
+            } else {
+                vec![
+                    "the constant would be 1048592 bits wide: the widest a value may be is 1048576"
+                        .to_owned(),
+                ]
+            },
+            "{pattern}"
+        );
+    }
+}
+
+/// A value of the list of a replication is read once for each type its
+/// copies give a value to: a constant function it calls runs once, however
+/// many copies take its value.
+#[test]
+fn replicated_assignment_patterns_read_a_value_once() {
+    let scope = scope_of_sv(
+        "function automatic int busy(); int s = 0; for (int i = 0; i < 50; i++) s += i; return s; endfunction \
+         localparam int A[8] = '{8{busy()}};",
+    );
+    // The smallest step budget one call of the function fits in.
+    let call = expr_sv("busy()");
+    let one = (1..)
+        .find(|max_steps| {
+            let mut diagnostics = Diagnostics::new();
+            let options = Options {
+                max_steps: *max_steps,
+                ..Options::default()
+            };
+            let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
+            evaluator.evaluate(&call, None).is_some()
+        })
+        .expect("the call ends");
+    let node = expr_sv("'{8{busy()}}");
+    let target = scope.get("A").unwrap().ty().unwrap().clone();
+    let options = Options {
+        max_steps: one,
+        ..Options::default()
+    };
+    let mut diagnostics = Diagnostics::new();
+    let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
+    assert_eq!(
+        evaluator.evaluate(&node, Some(&target)),
+        Some(eval_sv(&scope, "A")),
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
+/// A pattern that is a value of a replicated list is one level of nesting,
+/// as a pattern written in an entry is.
+#[test]
+fn replicated_assignment_patterns_count_a_nested_pattern_as_a_level() {
+    let scope = scope_of_sv("typedef int v_t[2]; typedef v_t w_t[2]; v_t V; w_t W;");
+    let target = scope.get("W").unwrap().ty().unwrap().clone();
+    let node = expr_sv("'{2{'{1, 2}}}");
+    let evaluate = |max_depth: u32, diagnostics: &mut Diagnostics| {
+        let options = Options {
+            max_depth,
+            ..Options::default()
+        };
+        let mut evaluator = Evaluator::with_options(&scope, diagnostics, options);
+        evaluator.evaluate(&node, Some(&target))
+    };
+    assert!(evaluate(3, &mut Diagnostics::new()).is_some());
+    let mut diagnostics = Diagnostics::new();
+    assert!(evaluate(2, &mut diagnostics).is_none());
+    assert_eq!(
+        diagnostics.messages().len(),
+        1,
+        "{:?}",
+        diagnostics.messages()
+    );
+    assert!(
+        diagnostics.messages()[0].contains("nests deeper than 2 levels"),
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
 /// The other forms of assignment pattern are not read yet: one that mixes
 /// values with no key and keyed entries, a type key written with a select,
-/// a replication, a pattern for a value of another type, and a pattern with
-/// no type from its context. Each is reported as unsupported where it is
-/// written.
+/// a pattern for a value of another type, and a pattern with no type from
+/// its context. Each is reported as unsupported where it is written.
 #[test]
 fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
     for (declarations, construct, message) in [
+        (
+            "localparam int A[4] = '{2{1, 2}, default: 0};",
+            "default: 0",
+            "an assignment pattern that mixes values with no key and entries with a key",
+        ),
         (
             "localparam int A[2] = '{1, default: 0};",
             "default: 0",
@@ -7291,11 +7797,6 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
             "typedef int T; localparam int A[2] = '{T[1:0]: 1, default: 0};",
             "T[1:0]",
             "a type as the key of an assignment pattern, written with a select or a qualifier",
-        ),
-        (
-            "localparam int A[4] = '{2{1, 2}};",
-            "2{1, 2}",
-            "a replication in an assignment pattern",
         ),
         (
             "localparam int A[] = '{1, 2};",
