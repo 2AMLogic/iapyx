@@ -40,7 +40,12 @@
 //! interface port either. Both references refuse an index of an instance
 //! array or of a loop generate block that selects no element, in each
 //! instance and iteration in which it does so, and accept every index that
-//! selects one. Icarus Verilog reports the name it cannot bind in that
+//! selects one. An index of a loop generate block names one iteration of it,
+//! and an array the loop repeats with another extent in each iteration is
+//! the one that iteration declares (§27.4): both refuse an index past it,
+//! from outside the loop, from inside another iteration, through another
+//! instance, and for a loop within a loop. Icarus Verilog reports the name
+//! it cannot bind in that
 //! instance, `Unable to bind ... in `top.m2'`; Verilator 5.054 reports the
 //! index, `Can't find definition of 'u[2]'`; the resolver reports the index
 //! too, naming the instance when the others do not fail, and the generate
@@ -264,6 +269,41 @@ const ACCEPTED: &[(&str, &str)] = &[
             "for (genvar i = 0; i < 2; i++) begin : g wire y = u[i].z; end endmodule\n",
         ),
     ),
+    // An index after an index of a loop generate block selects from what
+    // that iteration declares (§23.6, §27.4).
+    (
+        "instance_array_in_a_loop_indexed_from_outside",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top;\n",
+            "  for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
+            "  wire y = g[2].u[1].z;\n",
+            "  wire w = g[1].u[0].z;\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "explicit_generate_index_from_inside_the_loop",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top;\n",
+            "  for (genvar i = 1; i <= 2; i++) begin : g child u[i-1:0]();\n",
+            "    wire y = top.g[2].u[1].z;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+    ),
+    (
+        "instance_array_sized_by_the_iteration_through_an_instance",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module holder #(parameter N = 1); child u[N-1:0](); endmodule\n",
+            "module top;\n",
+            "  for (genvar i = 1; i <= 2; i++) begin : g holder #(.N(i)) m(); end\n",
+            "  wire y = g[2].m.u[1].z;\n",
+            "endmodule\n",
+        ),
+    ),
 ];
 
 /// Programs both references refuse, and what name resolution says of each.
@@ -435,6 +475,58 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
         &[
             "index 2 of instance array `u` is out of range: its elements are indexed from 0 to 1 (u[i+2].z in the generate block `top.g[0]`)",
         ],
+    ),
+    // An index of a loop generate block names one iteration of it, and what
+    // the path reads after it is what that iteration declares (§23.6,
+    // §27.4): an array the loop repeats with another extent in each
+    // iteration.
+    (
+        "instance_array_in_a_loop_out_of_range_from_outside",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top;\n",
+            "  for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
+            "  wire y = g[2].u[1].z;\n",
+            "  wire w = g[1].u[1].z;\n",
+            "endmodule\n",
+        ),
+        &["index 1 of instance array `u` is out of range: its elements are indexed 0 (g[1].u[1].z)"],
+    ),
+    (
+        "instance_array_in_a_loop_out_of_range_from_inside_the_loop",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top;\n",
+            "  for (genvar i = 1; i <= 2; i++) begin : g child u[i-1:0]();\n",
+            "    wire y = top.g[1].u[1].z;\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        &["index 1 of instance array `u` is out of range: its elements are indexed 0 (top.g[1].u[1].z in the generate block `top.g[1]`)"],
+    ),
+    (
+        "loop_block_in_a_loop_out_of_range_from_outside",
+        concat!(
+            "module top;\n",
+            "  for (genvar i = 0; i < 2; i++) begin : g\n",
+            "    for (genvar j = 0; j < i + 1; j++) begin : h wire x; end\n",
+            "  end\n",
+            "  wire y = g[0].h[1].x;\n",
+            "  wire w = g[1].h[0].x;\n",
+            "endmodule\n",
+        ),
+        &["index 1 of loop generate block `h` is out of range: its blocks are indexed 0 (g[0].h[1].x)"],
+    ),
+    (
+        "instance_array_in_a_loop_out_of_range_through_another_instance",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module mid #(parameter N = 2);\n",
+            "  for (genvar i = 1; i <= N; i++) begin : g child u[i-1:0](); end\n",
+            "endmodule\n",
+            "module top; mid #(.N(3)) m(); wire y = m.g[3].u[2].z; wire w = m.g[1].u[1].z; endmodule\n",
+        ),
+        &["index 1 of instance array `u` is out of range: its elements are indexed 0 (m.g[1].u[1].z)"],
     ),
 ];
 
@@ -743,8 +835,10 @@ fn check_ports(scratch: &str, programs: &[Port<'_>]) {
 /// expression in the instance (§23.3.3.5). It refuses an index of an array
 /// of interface ports that selects no element of the dimension the port
 /// declares, in each instance and iteration in which it does so, as §23.6
-/// requires. These are the programs it elaborates and the resolver reports
-/// nothing about, and the programs both refuse.
+/// requires, and after an index of a loop generate block, from the extent
+/// that iteration gives the port (§27.4). These are the programs it
+/// elaborates and the resolver reports nothing about, and the programs both
+/// refuse.
 #[test]
 fn interface_ports_agree_with_verilator() {
     check_ports(
@@ -1959,6 +2053,39 @@ fn interface_ports_agree_with_verilator() {
             ),
             verilator: "Pin not found",
             ours: &["`leaf` declares 2 ports; ordered connection 3 (`c`) has no port"],
+        },
+        // An index after an index of a loop generate block selects from
+        // what that iteration declares (§23.6, §27.4): here an array of
+        // interface ports whose extent is a parameter the iteration's
+        // instantiation overrides.
+        Port {
+            name: "port_array_index_in_the_iteration_the_path_selects",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter W = 1) (interface p[W]); endmodule\n",
+                "module top;\n",
+                "  bus a[2]();\n",
+                "  for (genvar i = 1; i <= 2; i++) begin : g leaf #(.W(i)) m(.p(a[i-1:0])); end\n",
+                "  wire y = g[2].m.p[1].x;\n",
+                "  wire w = g[1].m.p[0].x;\n",
+                "endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "port_array_index_out_of_range_in_the_iteration_the_path_selects",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter W = 1) (interface p[W]); endmodule\n",
+                "module top;\n",
+                "  bus a[2]();\n",
+                "  for (genvar i = 1; i <= 2; i++) begin : g leaf #(.W(i)) m(.p(a[i-1:0])); end\n",
+                "  wire y = g[1].m.p[1].x;\n",
+                "endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 1 outside 0:0 (IEEE 1800-2023 23.6)",
+            ours: &["index 1 of interface port array `p` is out of range: its elements are indexed 0 (g[1].m.p[1].x)"],
         },
     ]);
 }
