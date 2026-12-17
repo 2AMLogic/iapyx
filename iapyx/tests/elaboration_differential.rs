@@ -715,12 +715,15 @@ endmodule"#,
         "a select after a concatenation or a replication",
         r#"module top;
             localparam [7:0] A = 8'h5A, B = 8'hA5;
+            localparam bit [7:0] T = 8'h5A, U = 8'hA5;
             localparam X2 = {A, B}[9:2], X3 = {2{A}}[9:2], X5 = {A, B}[3];
             localparam NESTED = { {2{A}}[3:0], B[1:0] };
-            if (X2 == 8'b10101001 && X3 == 8'b10010110 && X5 == 1'b0 && NESTED == 6'b101001) begin : selected initial $display("%m"); end
+            localparam X6 = {T, U}[9+:8], X7 = {2{T}}[9+:8];
+            if (X2 == 8'b10101001 && X3 == 8'b10010110 && X5 == 1'b0 && NESTED == 6'b101001
+                && X6 == 8'b00101101 && X7 == 8'b00101101) begin : selected initial $display("%m"); end
             else begin : other initial $display("%m"); end
         endmodule"#,
-        "IEEE 1800-2017 Annex A.8.1 and A.8.4 take one select after a concatenation and after a replication, which reads the operands as one unsigned vector (IEEE 1800 §11.4.12). Verilator 5.054 reads them. Icarus Verilog 13.0 reports a syntax error at each select.",
+        "IEEE 1800-2017 Annex A.8.1 and A.8.4 take one select after a concatenation and after a replication, which reads the operands as one unsigned vector (IEEE 1800 §11.4.12). Verilator 5.054 and iapyx both read `0` for the out-of-range bit of `[9+:8]` over two-state constants. Icarus Verilog 13.0 reports a syntax error at each select.",
     ),
     (
         "unpacked array and string parameters",
