@@ -712,12 +712,10 @@ fn use_before_declaration_matches_icarus_and_the_standard() {
 
 /// "If a wildcard imported symbol is made locally visible in a scope, any
 /// later locally visible declaration of the same name in that scope shall
-/// be illegal" (§26.3). Icarus Verilog 13.0 refuses the later declaration,
-/// as the resolver does. Verilator 5.050 accepts the program, reading the
-/// name as visible in its whole scope; its verdict is not held here until
-/// the pinned build has been run on it.
+/// be illegal" (§26.3). Icarus Verilog 13.0 and the resolver reject the
+/// later declaration. Verilator 5.054 accepts it.
 #[test]
-fn a_declaration_after_a_wildcard_import_matches_icarus_and_the_standard() {
+fn a_declaration_after_a_wildcard_import_matches_icarus_and_differs_from_verilator() {
     let program = concat!(
         "package p; int v = 1; endpackage\n",
         "module m; import p::*; wire a = v; int v = 2; wire c = v; endmodule\n",
@@ -740,6 +738,10 @@ fn a_declaration_after_a_wildcard_import_matches_icarus_and_the_standard() {
                 error.contains("has already been imported into this scope"),
                 "{version}: {error}"
             );
+        } else {
+            verilator(&source).unwrap_or_else(|error| {
+                panic!("Verilator {version} rejected the declaration after the reference: {error}")
+            });
         }
     }
     fs::remove_dir_all(work).unwrap();
@@ -1635,6 +1637,17 @@ fn interface_ports_agree_with_verilator() {
             ours: &[],
         },
         Port {
+            name: "mismatched_modport_forwarded_from_a_typed_port",
+            program: concat!(
+                "interface bus; logic x, y; modport m(input x); modport n(input y); endinterface\n",
+                "module leaf(bus.m p); endmodule\n",
+                "module mid(bus.n q); leaf u(.p(q)); endmodule\n",
+                "module top; bus a(); mid m(a); endmodule\n",
+            ),
+            verilator: "expected 'm' interface modport on pin connection but got 'n' modport",
+            ours: &["`q` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`"],
+        },
+        Port {
             name: "typed_port_through_a_generic_port",
             program: concat!(
                 "interface bus_a; logic x; endinterface\n",
@@ -2159,23 +2172,19 @@ fn interface_ports_agree_with_verilator() {
     ]);
 }
 
-/// A method declared outside its class (IEEE 1800 §8.24) has no Icarus
-/// Verilog oracle: 13.0 reports `sorry: External methods are not yet
-/// supported` for each form. Verilator 5.050 elaborates the out-of-block
-/// declaration of an extern prototype and refuses a declaration with no
-/// prototype and a second body for a method that has one in the class, as
-/// the resolver does. Only the verdicts are held: each program is the one
-/// the rule test uses.
+/// Icarus Verilog 13.0 lacks support for external methods (IEEE 1800 §8.24).
+/// Verilator 5.054 and the resolver accept the external definition of an
+/// extern prototype and reject a definition with no matching prototype
+/// or a second body for a method defined in the class.
 #[test]
 fn out_of_block_methods_agree_with_verilator() {
-    let references: Vec<_> = references()
+    let Some((_, _, version)) = references()
         .into_iter()
-        .filter(|&(name, _, _)| name != "iverilog")
-        .collect();
-    if references.is_empty() {
+        .find(|(name, _, _)| *name == "verilator")
+    else {
         return;
-    }
-    let programs = [
+    };
+    let programs: &[(&str, &str, &[&str])] = &[
         (
             "extern_prototype_with_its_body_outside_the_class",
             concat!(
@@ -2183,7 +2192,7 @@ fn out_of_block_methods_agree_with_verilator() {
                 "function int C::m(int i); return i * 2; endfunction\n",
                 "module top; initial begin C c = new; $display(c.m(3)); end endmodule\n",
             ),
-            true,
+            &[],
         ),
         (
             "body_outside_the_class_with_no_prototype",
@@ -2192,7 +2201,10 @@ fn out_of_block_methods_agree_with_verilator() {
                 "function int C::none(); return 1; endfunction\n",
                 "module top; initial begin C c = new; end endmodule\n",
             ),
-            false,
+            &[
+                "extern not found that declares 'none'",
+                "Definition not found for extern prototype 'm'",
+            ],
         ),
         (
             "second_body_outside_the_class",
@@ -2201,17 +2213,17 @@ fn out_of_block_methods_agree_with_verilator() {
                 "function int C::m(); return 2; endfunction\n",
                 "module top; initial begin C c = new; end endmodule\n",
             ),
-            false,
+            &["Duplicate declaration of function: 'm'"],
         ),
     ];
     let work = scratch_directory("out-of-block");
     let mut failures = Vec::new();
-    for (index, (name, program, accepted)) in programs.iter().enumerate() {
+    for (index, &(name, program, errors)) in programs.iter().enumerate() {
         let source = work.join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
         let ours = ours(program);
         eprintln!("case {index} ({name}): {ours:?}");
-        let as_expected = match (&ours, accepted) {
+        let as_expected = match (&ours, errors.is_empty()) {
             (Ok(diagnostics), true) => diagnostics.is_empty(),
             (Ok(diagnostics), false) => diagnostics.len() == 1 && diagnostics[0].contains("C::"),
             (Err(_), _) => false,
@@ -2219,13 +2231,17 @@ fn out_of_block_methods_agree_with_verilator() {
         if !as_expected {
             failures.push(format!("case {index} ({name}): iapyx {ours:?}"));
         }
-        for (simulator, _, version) in &references {
-            let verdict = verilator(&source);
-            if verdict.is_ok() != *accepted {
-                failures.push(format!(
-                    "case {index} ({name}): {simulator} {version} {verdict:?}"
-                ));
+        let verdict = verilator(&source);
+        let as_expected = match &verdict {
+            Ok(()) => errors.is_empty(),
+            Err(diagnostics) => {
+                !errors.is_empty() && errors.iter().all(|error| diagnostics.contains(error))
             }
+        };
+        if !as_expected {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
         }
     }
     fs::remove_dir_all(&work).ok();
@@ -2252,6 +2268,18 @@ fn interface_port_disagreements_with_verilator_follow_the_standard() {
     check_ports(
         "interface-ports-differ",
         &[
+        // A connection and its formal must name the same modport (§25.5).
+        // Verilator accepts a different modport named directly on the instance.
+        Port {
+            name: "mismatched_modport_named_on_the_interface_instance",
+            program: concat!(
+                "interface bus; logic x, y; modport m(input x); modport n(input y); endinterface\n",
+                "module leaf(bus.m p); wire w = p.x; endmodule\n",
+                "module top; bus a(); leaf u(.p(a.n)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &["`a.n` specifies modport `n` of interface `bus`; the port `p` of `leaf` specifies modport `m`"],
+        },
         Port {
             name: "implicit_dot_name_connection",
             program: concat!(

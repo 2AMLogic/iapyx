@@ -61,8 +61,8 @@ nothing, or the totals below disagree with the table.
 
 Each probe uses a module named `top`. Icarus Verilog ran with
 `-g2012 -tnull -s top` and Verilator with `--lint-only --top-module top`.
-In the last four probes, package `p` declares parameter `V` and `top` reads
-`q::V`. The expected bindings follow §§26.3 and 26.6 of
+In the four probes involving package `q`, package `p` declares parameter
+`V` and `top` reads `q::V`. The expected bindings follow §§26.3 and 26.6 of
 [IEEE 1800-2017](https://fpga.mit.edu/6205/_static/F23/documentation/1800-2017.pdf).
 
 | Probe | IEEE 1800-2017 | Icarus 13.0 | Verilator 5.054 |
@@ -72,15 +72,15 @@ In the last four probes, package `p` declares parameter `V` and `top` reads
 | `q` imports and exports `p::V` | Accept | Reject | Accept |
 | `q` imports and exports `p::*` and uses `V` in a local parameter | Accept | Reject | Accept |
 | `q` imports and exports `p::*` and never uses `V` | Reject | Reject | Accept |
-| `m` imports `p::*`, reads `v`, then declares `int v;` | "If a wildcard imported symbol is made locally visible in a scope, any later locally visible declaration of the same name in that scope shall be illegal" (§26.3). | Reject, `has already been imported into this scope from package 'p'` | Accept, 5.050 |
-| The same with `int v;` before the reference | The declaration hides the wildcard import (§26.3). | Accept | Accept, 5.050 |
-| `m` imports `p::*`, calls `v();`, then declares `task v` | A call searches the locally visible identifiers to the end of the scope, so no import is made visible (§26.3). | Accept | Accept, 5.050 |
+| `m` imports `p::*`, reads `v`, then declares `int v;` | "If a wildcard imported symbol is made locally visible in a scope, any later locally visible declaration of the same name in that scope shall be illegal" (§26.3). | Reject, `has already been imported into this scope from package 'p'` | Accept |
+| The same with `int v;` before the reference | The declaration hides the wildcard import (§26.3). | Accept | Accept |
+| `m` imports `p::*`, calls `v();`, then declares `task v` | A call searches the locally visible identifiers to the end of the scope, so no import is made visible (§26.3). | Accept | Accept |
 
-The last three probes each also instantiate `m` as `top.u`. Icarus Verilog
-13.0 ran as above; for them Verilator ran as the 5.050 build at hand, not
-the pinned 5.054 build, which was not run on them.
-`iapyx/tests/name_resolution_differential.rs` holds Icarus Verilog to its
-refusal of the first and both references to the two others.
+The last three probes instantiate `m` as `top.u` and run Verilator with
+`--timing -Wno-fatal`. Verilator 5.054 accepts all three, including the
+later declaration that §26.3 prohibits. The resolver agrees with Icarus
+Verilog 13.0 on all three. The name resolution differential suite checks
+both simulators' verdicts.
 
 ## Modport and aggregate probes
 
@@ -311,9 +311,12 @@ It accepts each of these, as the resolver does:
 A connection that names a modport names the one the port declares (§25.5):
 `.p(a.n)` for `bus.m p` is reported at `n`, for a port forwarded through a
 port as for a generic one, and `.p(a.m)` and `.p(a)` are read through `m`.
-Verilator does not compare the two: 5.050, the build at hand for that
-probe, accepts the program, and the pinned 5.054 build was not run on it,
-so the rule test covers it and it is no differential probe.
+Verilator 5.054 accepts a direct connection to `a.n`, by name or by
+position on the typed port and by name on a generic `interface.m p`.
+It rejects `.p(q)` forwarded from `bus.n q` to `bus.m p` with
+`Port connection 'p' expected 'm' interface modport on pin connection but got 'n' modport.`
+The differential suite checks the direct named connection to the typed
+port and the forwarded connection. The resolver rejects both under §25.5.
 
 Verilator 5.054 compares the size of each dimension as well, and the
 resolver does (§23.3.3.5): each dimension of the port has the size of the
@@ -528,18 +531,20 @@ known dimension of `p[2][pk::N]` and `p[pk::N][2]`.
 
 ## Class probes against the pinned simulators
 
-A method declared outside its class (§8.24) has one probe for each
-verdict. `class C; extern function int m(int i); endclass` with
-`function int C::m(int i); return i * 2; endfunction` elaborates in
-Verilator 5.050 and the resolver reports nothing. Verilator 5.050 refuses
-`function int C::none(...)` with `extern not found that declares 'none'`
-and `Definition not found for extern prototype 'm'`, and a body outside the
-class for a method that has one in it, `Duplicate declaration of function:
-'m'`; the resolver refuses both too. Icarus Verilog 13.0 reads no external
-method: each of the three is `sorry: External methods are not yet
-supported`, so it is no oracle for them. The pinned 5.054 build of Verilator
-was not at hand; `out_of_block_methods_agree_with_verilator` holds it to the
-verdicts 5.050 gave.
+The resolver and Verilator 5.054 agree on three probes for methods defined
+outside their class (§8.24). Verilator runs with
+`--lint-only --timing -Wno-fatal --top-module top`.
+
+| Probe | Verilator 5.054 |
+|---|---|
+| `class C; extern function int m(int i); endclass` with `function int C::m(int i); return i * 2; endfunction` | Accept, with an `IMPLICITSTATIC` warning for the local variable in the testbench |
+| `function int C::none()` with an extern prototype for `m` | Reject, `extern not found that declares 'none'` and `Definition not found for extern prototype 'm'` |
+| A second body `function int C::m()` for a method already defined in the class | Reject, `Duplicate declaration of function: 'm'`, `extern not found that declares 'm'` and `Duplicate declaration of member name: 'm'` |
+
+Icarus Verilog 13.0 reports `sorry: External methods are not yet supported`
+for the two probes with an extern prototype and a syntax error for the
+second body. `out_of_block_methods_agree_with_verilator` checks the
+resolver's and Verilator's verdicts and the main rejection diagnostics.
 
 ## How the table is kept true
 
