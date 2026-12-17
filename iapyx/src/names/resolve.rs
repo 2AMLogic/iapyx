@@ -4204,6 +4204,35 @@ impl Builder {
         }
     }
 
+    fn scope_member(
+        &mut self,
+        scope: ScopeId,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+    ) -> Option<SymbolId> {
+        let found = self.scopes[scope]
+            .symbols
+            .get(&segment.text)
+            .copied()
+            .or_else(|| {
+                (self.scopes[scope].kind == ScopeKind::Class)
+                    .then(|| self.scopes[scope].element)
+                    .flatten()
+                    .and_then(|element| self.tables().class_member(element, &segment.text))
+            });
+        let Some(found) = found else {
+            let where_ = self.describe_scope(scope);
+            self.error(
+                file,
+                segment.node.text_range(),
+                format!("`{}` is not declared in {where_} ({text})", segment.text),
+            );
+            return None;
+        };
+        Some(found)
+    }
+
     fn step_scope(
         &mut self,
         cursor: Cursor,
@@ -4237,33 +4266,11 @@ impl Builder {
                 }
             }
             Cursor::Scope(scope, instance) => {
-                let found = self.scopes[scope]
-                    .symbols
-                    .get(&segment.text)
-                    .copied()
-                    .or_else(|| {
-                        (self.scopes[scope].kind == ScopeKind::Class)
-                            .then(|| self.scopes[scope].element)
-                            .flatten()
-                            .and_then(|element| self.tables().class_member(element, &segment.text))
-                    });
-                match found {
-                    Some(symbol) => {
-                        if self.scopes[scope].kind == ScopeKind::Enum {
-                            Some(Cursor::Member(symbol))
-                        } else {
-                            self.cursor_of(symbol, instance)
-                        }
-                    }
-                    None => {
-                        let where_ = self.describe_scope(scope);
-                        self.error(
-                            file,
-                            segment.node.text_range(),
-                            format!("`{}` is not declared in {where_} ({text})", segment.text),
-                        );
-                        None
-                    }
+                let symbol = self.scope_member(scope, segment, file, text)?;
+                if self.scopes[scope].kind == ScopeKind::Enum {
+                    Some(Cursor::Member(symbol))
+                } else {
+                    self.cursor_of(symbol, instance)
                 }
             }
             Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) => {
@@ -4328,30 +4335,9 @@ impl Builder {
         is_call: bool,
     ) -> Option<Cursor> {
         match cursor {
-            Cursor::Scope(scope, instance) => {
-                let found = self.scopes[scope]
-                    .symbols
-                    .get(&segment.text)
-                    .copied()
-                    .or_else(|| {
-                        (self.scopes[scope].kind == ScopeKind::Class)
-                            .then(|| self.scopes[scope].element)
-                            .flatten()
-                            .and_then(|element| self.tables().class_member(element, &segment.text))
-                    });
-                match found {
-                    Some(symbol) => self.cursor_of(symbol, instance),
-                    None => {
-                        let where_ = self.describe_scope(scope);
-                        self.error(
-                            file,
-                            segment.node.text_range(),
-                            format!("`{}` is not declared in {where_} ({text})", segment.text),
-                        );
-                        None
-                    }
-                }
-            }
+            Cursor::Scope(scope, instance) => self
+                .scope_member(scope, segment, file, text)
+                .and_then(|symbol| self.cursor_of(symbol, instance)),
             Cursor::Instance(ROOT) => match self.children_of_root(&segment.text) {
                 Some(child) => Some(Cursor::Instance(child)),
                 None => {

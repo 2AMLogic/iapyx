@@ -126,7 +126,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 26] = [
+const PROBES: [Probe; 25] = [
     Probe {
         section: "§20.9",
         construct: "$countbits",
@@ -176,11 +176,6 @@ const PROBES: [Probe; 26] = [
         section: "§10.9",
         construct: "replication",
         source: "localparam int A[4] = '{2{1, 2}};",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "nested",
-        source: "localparam int A[2][2] = '{'{1, 2}, '{3, 4}};",
     },
     Probe {
         section: "§10.9",

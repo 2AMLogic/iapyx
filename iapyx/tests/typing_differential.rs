@@ -571,6 +571,44 @@ fn systemverilog_cases() -> Vec<Case> {
         "$size(QATI)",
         "$dimensions(QATI)",
         "$size(QATI, 2)",
+        // Elements and members that a nested assignment pattern gives their
+        // values, and constant functions that initialize a local with one
+        // (IEEE 1800-2017 §10.9.2).
+        "AGN2[0][1]",
+        "AGN2[1][0]",
+        "AGN2[1][1] + AGN2[0][0]",
+        "AGN3[0].a",
+        "AGN3[0].c",
+        "AGN3[1].b",
+        "AGN3[1].c",
+        "AGN4[0][0]",
+        "AGN4[0][1]",
+        "AGN4[1][0]",
+        "AGN4[1][1]",
+        "AGN5.a",
+        "AGN5.b[0]",
+        "AGN5.b[1]",
+        "AGN6.b[1]",
+        "AGN7.b[0]",
+        "AGN7.b[1]",
+        "AGN8.s.c",
+        "AGN8.x",
+        "AGN9.x",
+        "AGN9.s.a",
+        "AGN9.s.c",
+        "AGNB[0][0]",
+        "AGNB[0][1]",
+        "AGNC[3][5]",
+        "AGNC[4][6]",
+        "AGNF(0)",
+        "AGNF(1)",
+        "AGNG()",
+        "AGNH()",
+        "AGNK(1)",
+        "$size(AGN2, 2)",
+        "$left(AGNC, 2)",
+        "$right(AGNC, 1)",
+        "$bits(AGN8)",
     ];
     texts
         .iter()
@@ -628,8 +666,8 @@ fn reads_aggregate(case: &Case) -> bool {
     case.text.contains("AG")
 }
 
-/// Constants of unpacked array and struct types, written with positional
-/// and keyed assignment patterns (IEEE 1800-2017 §10.9), and constant
+/// Constants of unpacked array and struct types, written with positional,
+/// keyed and nested assignment patterns (IEEE 1800-2017 §10.9), and constant
 /// functions that read an element of one or initialize a local aggregate
 /// with a pattern. Icarus Verilog 13.0 refuses the declarations (`sorry:
 /// unpacked array parameters are not supported yet`), so they are written
@@ -666,7 +704,21 @@ const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t
     function automatic int AGH(input int i); return AGA[i] * 10 + AGB[i]; endfunction \
     function automatic int AGP(input logic [3:0] a[3:0], input int k); return a[k]; endfunction \
     localparam int AG_INDEX = 1; \
-    function automatic int AGF(input int i); int L[3] = '{AG_INDEX: i + 5, default: 1}; return L[i]; endfunction";
+    function automatic int AGF(input int i); int L[3] = '{AG_INDEX: i + 5, default: 1}; return L[i]; endfunction \
+    localparam int AGN2[2][2] = '{'{1, 2}, '{3, 4}}; \
+    localparam agg_t AGN3[2] = '{'{1, 2, 8'hAA}, '{3, 4, 8'hBB}}; \
+    localparam int AGN4[2][2] = '{1: '{3, 4}, 0: '{1, 2}, default: '{9, 8}}; \
+    typedef struct { int a; int b[2]; } agg_q_t; localparam agg_q_t AGN5 = '{1, '{2, 3}}; \
+    localparam agg_q_t AGN6 = '{b: '{2, 3}, a: 1}; localparam agg_q_t AGN7 = '{a: 1, b: '{0: 2, default: 3}}; \
+    typedef struct { agg_t s; int x; } agg_p_t; localparam agg_p_t AGN8 = '{x: 1, default: '{2, 3, 8'h44}}; \
+    localparam agg_p_t AGN9 = '{int: 7, default: '{6, 7, 8'h88}}; \
+    localparam byte AGNB[2][2] = '{'{300, -1}, '{2, 3}}; \
+    localparam int AGNC[3:4][5:6] = '{'{1, 2}, '{3, 4}}; \
+    function automatic int AGNF(input int i); int L[2][2] = '{'{1, 2}, '{3, 4}}; return L[i][i]; endfunction \
+    function automatic int AGNG(); agg_q_t L = '{1, '{2, 3}}; return L.a * 10 + L.b[1]; endfunction \
+    function automatic int AGNH(); int L[2][2]; L = '{'{1, 2}, '{3, 4}}; return L[1][0]; endfunction \
+    function automatic int AGNK(input int i); agg_p_t L = '{x: 9, default: '{i, i + 1, i + 2}}; \
+    return L.s.a * 100 + L.s.b * 10 + L.x; endfunction";
 
 const SV_DECLARATIONS: &str = "typedef logic [7:0] byte_t; typedef logic [1:0][3:0] nib_t; \
     typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t; \
