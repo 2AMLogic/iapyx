@@ -8,7 +8,7 @@ use iapyx_syntax::SyntaxNode;
 use iapyx_value::{Bit, Sign, Vec4};
 
 use super::eval::{self, Constants};
-use super::hierarchy::{is_expression, MAX_ELEMENTS};
+use super::hierarchy::MAX_ELEMENTS;
 use super::value::Value;
 use crate::design::{Dim, Element, Type};
 
@@ -218,7 +218,7 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
         return ParamType::Unsupported("a multidimensional packed parameter");
     }
     if let Some(range) = decl.range() {
-        let mut bounds = range.children().filter(is_expression);
+        let mut bounds = iapyx_syntax::ast::exprs(&range);
         if let (Some(msb), Some(lsb)) = (bounds.next(), bounds.next()) {
             return ParamType::Range {
                 msb,

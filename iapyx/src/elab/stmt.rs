@@ -250,7 +250,7 @@ impl Elaborator {
                 match child {
                     SyntaxElement::Token(token) if token.kind() == SEMI => clause += 1,
                     SyntaxElement::Node(child) => {
-                        if clause == 1 && cond.is_none() && super::expr::is_expression(&child) {
+                        if clause == 1 && cond.is_none() && ast::is_expr(&child) {
                             cond = Some(self.lower_expr(ctx, &child));
                         } else if child.kind() == BLOCKING_ASSIGN && clause == 0 && init.is_none() {
                             init = Some(self.assignment(ctx, &child, true));

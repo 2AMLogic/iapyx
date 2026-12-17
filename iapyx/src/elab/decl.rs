@@ -12,7 +12,6 @@ use iapyx_syntax::SyntaxElement::{Node, Token};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
 
-use super::expr::expression_children;
 use super::plan::{eval, Value};
 use super::{direction_of, element_of, interface_port, net_type, Ctx, DefId, Elaborator};
 use crate::design::{
@@ -154,7 +153,7 @@ impl Elaborator {
             // and driving it would override a connected actual.
             if direction == Some(Direction::Input) {
                 for item in node.child_nodes(DECL_ITEM) {
-                    if expression_children(&item).is_empty() {
+                    if ast::exprs(&item).next().is_none() {
                         continue;
                     }
                     let loc = self.loc(&item);

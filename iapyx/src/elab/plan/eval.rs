@@ -267,11 +267,6 @@ fn eval_leaf(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     }
 }
 
-/// Whether a child of a node is an operand.
-fn is_expression(node: &SyntaxNode) -> bool {
-    node.kind() == EXPR || iapyx_syntax::ast::expr_kind(node.clone()).is_some()
-}
-
 fn unsupported(cx: &mut impl Constants, node: &SyntaxNode, what: &str) -> Value {
     cx.unsupported(node, what);
     Value::Error
@@ -585,7 +580,7 @@ fn part_select(
     {
         return unsupported(cx, select, "an indexed part select of a constant");
     }
-    let bounds: Vec<SyntaxNode> = select.children().filter(is_expression).collect();
+    let bounds: Vec<SyntaxNode> = iapyx_syntax::ast::exprs(select).collect();
     let first = bounds.first().map(|bound| eval(cx, bound));
     let second = bounds.get(1).map(|bound| eval(cx, bound));
     if [&first, &second]
@@ -984,7 +979,7 @@ fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
 
 fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let mut parts: Vec<Vec4> = Vec::new();
-    for operand in node.children().filter(is_expression) {
+    for operand in iapyx_syntax::ast::exprs(node) {
         if operand.kind() == REPLICATION {
             match replication(cx, &operand) {
                 Ok(Some(bits)) => {
@@ -1060,7 +1055,7 @@ fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<Vec4
         return Err(Value::Error);
     };
     let mut parts: Vec<Vec4> = Vec::new();
-    for operand in inner.children().filter(is_expression) {
+    for operand in iapyx_syntax::ast::exprs(&inner) {
         match eval(cx, &operand) {
             Value::Int(bits, _) => parts.push(bits),
             Value::Real(_) | Value::Str(_) => {

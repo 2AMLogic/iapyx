@@ -5,7 +5,6 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::{self, *};
 use iapyx_syntax::SyntaxNode;
 
-use super::expr::expression_children;
 use super::{Ctx, DefId, Elaborator};
 use crate::design::{
     Assign, Charge, Code, Connection, Construct, DefKind, Direction, Drive, Expr, ExprId, ExprKind,
@@ -30,8 +29,8 @@ impl Elaborator {
                 continue;
             };
             let lhs = self.lvalue(ctx, &target, true);
-            let rhs = match expression_children(&pair).first() {
-                Some(rhs) => self.lower_expr(ctx, rhs),
+            let rhs = match ast::exprs(&pair).next() {
+                Some(rhs) => self.lower_expr(ctx, &rhs),
                 None => {
                     self.unsupported(
                         Section::ContinuousAssign,
@@ -63,7 +62,7 @@ impl Elaborator {
     /// (docs/specs/scheduling.md §S4).
     pub(crate) fn declaration_assignments(&mut self, ctx: Ctx, node: &SyntaxNode, variable: bool) {
         for item in node.child_nodes(DECL_ITEM) {
-            let Some(value) = expression_children(&item).first().cloned() else {
+            let Some(value) = ast::exprs(&item).next() else {
                 continue;
             };
             let Some(name) = item.child_node(NAME) else {
@@ -222,7 +221,7 @@ impl Elaborator {
             // the child's parameter, and no expression is lowered here.
             let expression = value
                 .child_node(DATA_TYPE)
-                .or_else(|| expression_children(&value).first().cloned())
+                .or_else(|| ast::exprs(&value).next())
                 .or_else(|| {
                     value
                         .child_node(ARG_LIST)

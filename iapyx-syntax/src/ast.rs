@@ -551,10 +551,15 @@ pub fn expr_kind(node: SyntaxNode) -> Option<ExprKind> {
     })
 }
 
+/// Whether a node is an expression: an `EXPR`, or one of the nodes the
+/// parser builds for an operator, a literal or a name.
+pub fn is_expr(node: &SyntaxNode) -> bool {
+    node.kind() == EXPR || expr_kind(node.clone()).is_some()
+}
+
 /// The expression nodes that are the direct children of a node.
 pub fn exprs(node: &SyntaxNode) -> impl Iterator<Item = SyntaxNode> + use<> {
-    node.children()
-        .filter(|child| child.kind() == EXPR || expr_kind(child.clone()).is_some())
+    node.children().filter(is_expr)
 }
 
 /// The first expression among a node's direct children, a string

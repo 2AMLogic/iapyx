@@ -262,11 +262,6 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
     design.diagnostics.extend(builder.diagnostics);
 }
 
-/// Whether a child of a node is an operand.
-pub(super) fn is_expression(node: &SyntaxNode) -> bool {
-    node.kind() == EXPR || ast::expr_kind(node.clone()).is_some()
-}
-
 /// The name an instantiation names: the last segment of its target.
 fn instantiation_target(inst: &ast::Instantiation) -> Option<String> {
     let names: Vec<SyntaxNode> = inst
@@ -1533,16 +1528,11 @@ impl Builder {
             let data_type = value.child_node(DATA_TYPE).or_else(|| {
                 let argument = value.child_node(ARG_LIST)?.child_node(ARG)?;
                 let data_type = argument.child_node(DATA_TYPE)?;
-                crate::elab::expr::expression_children(&argument)
-                    .is_empty()
-                    .then_some(data_type)
+                ast::exprs(&argument).next().is_none().then_some(data_type)
             });
             let found = match data_type {
                 Some(node) => Some(GivenValue::Type(node)),
-                None => value
-                    .descendants()
-                    .find(is_expression)
-                    .map(GivenValue::Expr),
+                None => value.descendants().find(ast::is_expr).map(GivenValue::Expr),
             };
             match found {
                 Some(found) => overrides.push(Override {
@@ -1600,7 +1590,7 @@ impl Builder {
             );
             return;
         }
-        let mut bounds = array.children().filter(is_expression);
+        let mut bounds = ast::exprs(&array);
         let left = bounds.next().map(|bound| {
             let mut cx = Context {
                 builder: self,
@@ -1724,7 +1714,7 @@ impl Builder {
                 }
                 SELECT => {
                     let current = segments.last_mut()?;
-                    let indexes: Vec<SyntaxNode> = child.children().filter(is_expression).collect();
+                    let indexes: Vec<SyntaxNode> = ast::exprs(&child).collect();
                     let [index] = indexes.as_slice() else {
                         self.defparam_diagnostics.push(
                             Diagnostic::error(
@@ -1794,7 +1784,7 @@ impl Builder {
                 ));
                 continue;
             };
-            let Some(value_node) = item.children().find(is_expression) else {
+            let Some(value_node) = ast::exprs(&item).next() else {
                 continue;
             };
             let Some(segments) = self.defparam_segments(design, scope, &path) else {
