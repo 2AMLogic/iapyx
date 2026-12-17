@@ -1,7 +1,9 @@
-//! The pin check of the reference simulators, shared by the differential
-//! tests: `iapyx-value/tests/differential.rs`,
+//! The pin check of the reference simulators, and the discovery of them on
+//! `PATH` that the value and typing differential tests share.
+//! `iapyx-value/tests/differential.rs`,
 //! `iapyx-preproc/tests/differential.rs`,
-//! `iapyx/tests/typing_differential.rs` and
+//! `iapyx/tests/differential_common/mod.rs`, `iapyx/tests/typing_differential.rs`,
+//! `iapyx/tests/elaboration_conformance.rs` and
 //! `iapyx-syntax/tests/conformance.rs` include this file with `#[path]`.
 //!
 //! Each including test crate compiles its own copy, so `CARGO_MANIFEST_DIR`
@@ -11,6 +13,7 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 
 /// The version `tools/oracle/pins.toml` pins for a simulator: the quoted
@@ -94,4 +97,32 @@ pub fn check_pin(name: &str, program: &OsStr) {
         "{name} ({shown}) reports {reported}; tools/oracle/pins.toml pins {pinned}. \
          Put the pinned wrappers first on PATH (tools/oracle/README.md)"
     );
+}
+
+fn find_tool(name: &str) -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+/// `true` when the reference simulator `name` is on `PATH`; otherwise the
+/// comparisons against it are dropped. With `IAPYX_REQUIRE_ORACLES` set the
+/// test panics instead, since that is where the simulators are guaranteed,
+/// and the one found must report the pinned version.
+#[allow(dead_code)] // the other including tests take what they find or select their own binary
+pub fn have_reference(name: &str, needs: &str) -> bool {
+    match find_tool(name) {
+        Some(_) => {
+            require_pin(name);
+            true
+        }
+        None if env::var_os("IAPYX_REQUIRE_ORACLES").is_some() => {
+            panic!("{name} is not on PATH and IAPYX_REQUIRE_ORACLES is set; {needs}")
+        }
+        None => {
+            eprintln!("SKIP: {name} is not on PATH; {needs}");
+            false
+        }
+    }
 }

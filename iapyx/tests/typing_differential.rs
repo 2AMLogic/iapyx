@@ -31,6 +31,8 @@ use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
 
+use oracle_pin::have_reference;
+
 /// A deterministic generator so a failing run can be repeated.
 struct Rng(u64);
 
@@ -794,32 +796,6 @@ impl Drop for Scratch {
             let _ = fs::remove_dir_all(&self.0);
         } else {
             eprintln!("keeping {}", self.0.display());
-        }
-    }
-}
-
-fn find_tool(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
-}
-
-/// `true` when the reference simulator `name` is on `PATH`; otherwise the
-/// comparisons against it are dropped. With `IAPYX_REQUIRE_ORACLES` set the
-/// test panics instead, and the one found must report the pinned version.
-fn have_reference(name: &str, needs: &str) -> bool {
-    match find_tool(name) {
-        Some(_) => {
-            oracle_pin::require_pin(name);
-            true
-        }
-        None if env::var_os("IAPYX_REQUIRE_ORACLES").is_some() => {
-            panic!("{name} is not on PATH and IAPYX_REQUIRE_ORACLES is set; {needs}")
-        }
-        None => {
-            eprintln!("SKIP: {name} is not on PATH; {needs}");
-            false
         }
     }
 }
