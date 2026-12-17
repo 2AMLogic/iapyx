@@ -466,6 +466,11 @@ impl Evaluator<'_> {
 
     /// One dimension after a declared name (§7.4.2, §7.5, §7.8, §7.10).
     fn array_dimension(&mut self, dimension: &SyntaxNode) -> Option<ArrayDimension> {
+        // Read as Verilog-2005, the range of a memory after its name is a
+        // `SELECT` node, and is fixed (IEEE 1364-2005 §3.10).
+        if dimension.kind() == SyntaxKind::SELECT {
+            return self.range_of(dimension).map(ArrayDimension::Fixed);
+        }
         let dimension = ast::UnpackedDimension::cast(dimension.clone())?;
         if dimension.is_unbounded() {
             return Some(ArrayDimension::Dynamic);
@@ -776,20 +781,20 @@ impl Evaluator<'_> {
     /// A type with the unpacked dimensions a declared name adds, the first
     /// written the outermost.
     pub(crate) fn with_dimensions(&mut self, ty: &DataType, item: &ast::DeclItem) -> DataType {
-        self.with_unpackaged(ty.clone(), item.dimensions())
+        self.with_unpackaged(ty.clone(), item.unpacked_dimensions())
     }
 
     fn with_unpackaged(
         &mut self,
         ty: DataType,
-        dimensions: impl Iterator<Item = ast::UnpackedDimension>,
+        dimensions: impl Iterator<Item = SyntaxNode>,
     ) -> DataType {
         if ty == DataType::Error {
             return ty;
         }
         let mut dims = Vec::new();
         for dimension in dimensions {
-            match self.array_dimension(dimension.syntax()) {
+            match self.array_dimension(&dimension) {
                 Some(dimension) => dims.push(dimension),
                 None => return DataType::Error,
             }
@@ -843,10 +848,7 @@ impl Evaluator<'_> {
         }
         // The unpacked dimensions after the name make the parameter an
         // array (IEEE 1800-2017 §A.2.1.1, §7.4.2).
-        let mut dimensions = node
-            .child_nodes(SyntaxKind::UNPACKED_DIMENSION)
-            .filter_map(ast::UnpackedDimension::cast)
-            .peekable();
+        let mut dimensions = node.child_nodes(SyntaxKind::UNPACKED_DIMENSION).peekable();
         let element = match written {
             Some(ty) => ty.clone(),
             // The dimensions make an implicit array type with logic
@@ -1111,7 +1113,10 @@ impl Evaluator<'_> {
         let node = decl.syntax();
         let name = name_of(node)?;
         let ty = self.type_in(node).unwrap_or(DataType::Error);
-        Some((name, self.with_unpackaged(ty, decl.dimensions())))
+        let dimensions = decl
+            .dimensions()
+            .map(|dimension| dimension.syntax().clone());
+        Some((name, self.with_unpackaged(ty, dimensions)))
     }
 }
 
