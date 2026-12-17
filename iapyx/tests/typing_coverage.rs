@@ -95,7 +95,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 23] = [
+const PROBES: [Probe; 26] = [
     Probe {
         section: "§20.9",
         construct: "$countbits",
@@ -175,6 +175,24 @@ const PROBES: [Probe; 23] = [
         section: "§7.5, §7.8, §7.10",
         construct: "new",
         source: "int d[] = new[3];",
+    },
+    Probe {
+        section: "§7.5, §7.8, §7.10",
+        construct: "a dynamic array element",
+        source: "function automatic int f(); int d[]; d[0] = 5; return 1; endfunction \
+                 localparam P = f();",
+    },
+    Probe {
+        section: "§7.5, §7.8, §7.10",
+        construct: "an associative array element",
+        source: "function automatic int f(); int a[string]; a[\"k\"] = 5; return 1; endfunction \
+                 localparam P = f();",
+    },
+    Probe {
+        section: "§7.5, §7.8, §7.10",
+        construct: "a queue element",
+        source: "function automatic int f(); int q[$]; q[0] = 5; return 1; endfunction \
+                 localparam P = f();",
     },
     Probe {
         section: "§13.4",

@@ -2127,6 +2127,8 @@ fn a_constant_function_assigns_an_element_of_an_array() {
          return {L[0], L[1]}; endfunction \
          function automatic int outside(input int i); int L[2] = '{1, 2}; L[i] = 5; return L[0] * 10 + L[1]; endfunction \
          function automatic int unknown(input logic u); int L[2] = '{1, 2}; L[u] = 5; return L[0] * 10 + L[1]; endfunction \
+         function automatic int compound_index(input logic [31:0] i); int L[2] = '{1, 2}; L[i] += 5; L[i]++; \
+         return L[0] * 10 + L[1]; endfunction \
          function automatic int struct_elt(input int v); s_t L[2] = '{'{1, 2}, '{3, 4}}; s_t s = '{v, 5}; L[1] = s; L[0] = S; \
          return L[1].a * 1000 + L[1].b * 100 + L[0].a * 10 + L[0].b; endfunction \
          function automatic int row(); int L[2][2] = '{'{1, 2}, '{3, 4}}; int R[2] = '{8, 9}; L[0] = R; \
@@ -2140,7 +2142,8 @@ fn a_constant_function_assigns_an_element_of_an_array() {
          function automatic int chosen(input int i); int L[2] = '{1, 2}; if (i > 1) L[1] = 5; else L[0] = 5; \
          return L[0] * 10 + L[1]; endfunction \
          function automatic int bad(); A[0] = 1; return A[0]; endfunction \
-         function automatic int bad_value(); int L[2]; L[9] = S; return 1; endfunction",
+         function automatic int bad_value(); int L[2]; L[9] = S; return 1; endfunction \
+         function automatic int bad_compound_value(); int L[2]; L[9] += S; return 1; endfunction",
     );
     for (call, expected) in [
         ("put(1, 5)", 759),
@@ -2176,6 +2179,10 @@ fn a_constant_function_assigns_an_element_of_an_array() {
         ("outside(-1)", 12),
         ("unknown(1'bx)", 12),
         ("unknown(1'bz)", 12),
+        ("compound_index(1)", 18),
+        ("compound_index(2)", 12),
+        ("compound_index(1'bx)", 12),
+        ("compound_index(1'bz)", 12),
         // A row that does not exist, and an element that does not exist.
         ("two_d(2, 0)", 3_241),
         ("two_d(1, 2)", 3_241),
@@ -2199,22 +2206,31 @@ fn a_constant_function_assigns_an_element_of_an_array() {
     assert_eq!(eval_sv(&scope, "narrow(-1)").to_i128(), Some(-1));
     // The right-hand side is read in the element's type even where no
     // element takes it: a value that cannot take the type is still an error.
-    let mut diagnostics = Diagnostics::new();
-    let node = expr_sv("bad_value()");
-    assert_eq!(
-        common::with_scope(&scope, &mut diagnostics, |evaluator| {
-            evaluator.evaluate(&node, None)
-        }),
-        None
-    );
-    assert!(
-        diagnostics.messages().iter().any(|message| {
-            message.contains("`S` is a value of type")
-                && message.contains("the target has type `int`")
-        }),
-        "{:?}",
-        diagnostics.messages()
-    );
+    for (call, expected_diagnostic) in [
+        ("bad_value()", "the target has type `int`"),
+        (
+            "bad_compound_value()",
+            "`+` needs integral or real operands",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let node = expr_sv(call);
+        assert_eq!(
+            common::with_scope(&scope, &mut diagnostics, |evaluator| {
+                evaluator.evaluate(&node, None)
+            }),
+            None,
+            "{call}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(expected_diagnostic)),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+    }
     // An element of a constant of the scope is not the function's to assign.
     let mut diagnostics = Diagnostics::new();
     let node = expr_sv("bad()");

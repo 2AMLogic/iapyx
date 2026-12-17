@@ -17,7 +17,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::DataType;
+use crate::typing::data_type::{ArrayDimension, DataType};
 use crate::typing::declaration::bind_typedef;
 use crate::typing::evaluator::{Context, Evaluated, Evaluator};
 use crate::typing::expr::{integral_bits, signs_together, Selected, Selection};
@@ -1088,17 +1088,20 @@ impl Frame {
             .filter_map(|element| element.into_token())
             .find_map(|token| compound_operator(token.kind()));
         let (ty, path) = self.selection_path(evaluator, &name, &selects)?;
-        // An index outside the declared range, or one with an `x` or a `z`,
-        // gives no element a value. The right-hand side is still read in the
-        // type of the element, and the array keeps its values.
-        if !path.reaches() {
-            if operator.is_none() {
-                self.value_of(evaluator, &value, Some(&ty))?;
-            }
-            return Ok(Flow::Next);
-        }
+        let reaches = path.reaches();
         let new = if let Some(operator) = operator {
-            let current = self.selected_value(evaluator, &name, &path, range)?;
+            let current = if reaches {
+                self.selected_value(evaluator, &name, &path, range)?
+            } else if let Some(default) = Value::initial(&ty) {
+                // An invalid array index reads the element type's default.
+                default
+            } else {
+                return fail(
+                    evaluator,
+                    lvalue.syntax().text_range(),
+                    "the left-hand side of the assignment is not a value",
+                );
+            };
             let rhs = SyntaxElement::Node(value);
             self.read(evaluator, |inner| {
                 inner.assignment_operator(
@@ -1112,7 +1115,12 @@ impl Frame {
         } else {
             self.value_of(evaluator, &value, Some(&ty))?
         };
-        self.store(&name, &path, &ty, new)
+        // Evaluate the right-hand side even when no element takes the result.
+        if reaches {
+            self.store(&name, &path, &ty, new)
+        } else {
+            Ok(Flow::Next)
+        }
     }
 
     /// Resolve each select once, using the type the selects before it give:
@@ -1128,6 +1136,16 @@ impl Frame {
         let mut ty = self.binding(name).and_then(Binding::ty).ok_or(())?.clone();
         let mut path = Target::default();
         for select in selects {
+            if ty
+                .array()
+                .is_some_and(|array| !matches!(array.dims.first(), Some(ArrayDimension::Fixed(_))))
+            {
+                evaluator.diags.unsupported(
+                    select.text_range(),
+                    format!("an element write to the non-fixed array `{name}` of type `{ty}` in a constant function"),
+                );
+                return Err(());
+            }
             match self
                 .read(evaluator, |inner| inner.selection(&ty, select, true))
                 .map_err(|_| ())?
