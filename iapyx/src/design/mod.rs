@@ -258,9 +258,9 @@ impl GateKind {
 /// A port of a definition, as its header lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Port {
+    /// Empty for a blank slot in a non-ANSI header.
     pub name: String,
-    /// `None` when no declaration of the module gives the port a
-    /// direction, which elaboration reports.
+    /// `None` for a blank slot or a port with no direction declaration.
     pub direction: Option<Direction>,
     pub loc: Loc,
 }

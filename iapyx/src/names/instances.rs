@@ -183,6 +183,9 @@ impl Builder {
             scope,
             array,
         ));
+        if let Some(symbol) = symbol {
+            self.instance_children.insert((parent, symbol), id);
+        }
         path.push(element);
         let scopes = self.elements[element].scopes.clone();
         for scope in scopes {

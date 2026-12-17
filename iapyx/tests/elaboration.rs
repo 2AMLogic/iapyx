@@ -2477,6 +2477,30 @@ endmodule
 }
 
 #[test]
+fn empty_non_ansi_header_slots_preserve_the_elaborated_wiring() {
+    let source = concat!(
+        "module leaf(,p,,q,); input p,q; endmodule\n",
+        "module top; wire a,b; leaf u(,a); leaf v(,b,,a,); endmodule\n",
+    );
+    for found in [plain(source), systemverilog(source)] {
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        for (path, p, q) in [("top.u", "a", None), ("top.v", "b", Some("a"))] {
+            let child = found.design.instance(instance(&found, path));
+            let ports = &found.design.def(child.def).ports;
+            let expected = [("", None), ("p", Some(p)), ("", None), ("q", q), ("", None)];
+            assert_eq!(child.connections.len(), expected.len());
+            for (connection, (formal, actual)) in child.connections.iter().zip(expected) {
+                assert_eq!(ports[connection.port.unwrap() as usize].name, formal);
+                assert_eq!(
+                    connection.expr.map(|id| refers(&found, id)).as_deref(),
+                    actual
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn empty_connections_and_multiplication_keep_their_port_slots() {
     let found = systemverilog(concat!(
         "module child(input a, b, c); endmodule\n",

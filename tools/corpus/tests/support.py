@@ -139,6 +139,8 @@ archive = FIXTURE.archive
 design = FIXTURE.design
 manifest = FIXTURE.manifest
 fake_simulators = FIXTURE.fake_simulators
+recording_simulators = FIXTURE.recording_simulators
+recorded = FIXTURE.recorded
 
 
 def corpus(home, *arguments, env=None, sim_bin=None):
@@ -184,6 +186,11 @@ class CorpusCase(unittest.TestCase):
 
     def design_home(self, name="tiny"):
         return self.home / "designs" / name
+
+    def recording(self):
+        """The fake simulators replaced by recorders; the file their calls land in."""
+        self.sims = recording_simulators(self.tmp / "record")
+        return self.tmp / "calls.jsonl"
 
     def fetched(self, entry=None, files=None, name="tiny"):
         """Write a manifest with one fetched design whose archive exists."""

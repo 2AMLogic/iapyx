@@ -93,12 +93,16 @@ fn sources() -> Vec<PathBuf> {
     found
 }
 
-/// Whether a function of this name is defined in the typing module.
+/// Whether a function of this name is defined in the typing module, with
+/// generic parameters or without.
 fn function_defined(name: &str) -> bool {
-    let needle = format!("fn {name}(");
+    let needles = [format!("fn {name}("), format!("fn {name}<")];
     sources().iter().any(|path| {
         fs::read_to_string(path)
-            .map(|text| text.lines().any(|line| line.contains(&needle)))
+            .map(|text| {
+                text.lines()
+                    .any(|line| needles.iter().any(|needle| line.contains(needle)))
+            })
             .unwrap_or(false)
     })
 }
