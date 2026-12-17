@@ -5315,6 +5315,30 @@ fn lexical_class_lookup_checks_base_classes_before_enclosing_scopes() {
     }
 }
 
+// A method of a class is a task or a function, which may be referenced
+// before its declaration (IEEE 1800 §13.7, §23.8.1), in the class body.
+
+#[test]
+fn a_class_method_is_found_before_its_declaration_in_the_class_body() {
+    let design = resolve(concat!(
+        "class C; int w;\n",
+        "  function void a(); b(); this.b(); endfunction\n",
+        "  function void c(int p = q()); endfunction\n",
+        "  function void b(); endfunction function int q(); return 1; endfunction\n",
+        "endclass\n",
+        "module top; C c; initial c.a(); endmodule",
+    ));
+    clean(&design);
+    let class = design.symbols_of(body(&design, "C"));
+    for (name, method) in [("b", "b"), ("this.b", "b"), ("q", "q")] {
+        assert_eq!(
+            target(&design, name),
+            Target::Symbol(class[method]),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn hierarchical_descent_requires_one_single_index_per_dimension() {
     let design = resolve(concat!(
