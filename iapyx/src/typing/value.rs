@@ -284,13 +284,7 @@ impl Value {
 
     fn convert_integral(&self, width: u32, sign: Sign, two_state: bool) -> Value {
         match self {
-            Value::Int(bits, own) => {
-                let mut converted = bits.resized(width, *own);
-                if two_state && !converted.is_two_state() {
-                    converted = collapse_unknown(&converted);
-                }
-                Value::Int(converted, sign)
-            }
+            Value::Int(bits, own) => Value::Int(convert_bits(bits, width, *own, two_state), sign),
             Value::Real(real) => Value::Int(round_to_bits(*real, width, two_state), sign),
             Value::Str(bytes) => Value::Int(
                 Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
@@ -469,6 +463,19 @@ fn unsigned_real(bits: &Vec4) -> f64 {
     significand as f64 * 2f64.powi(discarded as i32)
 }
 
+/// The bits of an integral value as a type `width` bits wide takes them
+/// (IEEE 1364-2005 §5.4, §5.5.1): extended or truncated as `sign`, the
+/// value's own signedness, says, then with every `x` and `z` made `0` for a
+/// two-state type (IEEE 1800-2017 §6.3.2). The caller attaches the
+/// signedness of the type.
+pub(crate) fn convert_bits(bits: &Vec4, width: u32, sign: Sign, two_state: bool) -> Vec4 {
+    let mut converted = bits.resized(width, sign);
+    if two_state && !converted.is_two_state() {
+        converted = collapse_unknown(&converted);
+    }
+    converted
+}
+
 /// Every `x` and `z` of a two-state conversion becomes `0` (IEEE 1800-2017
 /// §6.3.2: a two-state type holds no other value).
 fn collapse_unknown(bits: &Vec4) -> Vec4 {
@@ -553,7 +560,7 @@ impl core::fmt::Display for Value {
 
 #[cfg(test)]
 mod tests {
-    use super::Value;
+    use super::{convert_bits, Value};
     use crate::typing::data_type::{DataType, RealType};
     use iapyx_value::{Bit, Sign};
 
@@ -663,6 +670,25 @@ mod tests {
             Value::real(0.1).convert_to(&single).as_real(),
             Some(0.1f32 as f64)
         );
+    }
+
+    #[test]
+    fn converted_bits_follow_the_value_sign_and_the_two_state_rule() {
+        let value = Value::from_bits(iapyx_value::Vec4::parse("1x01").unwrap(), Sign::Signed);
+        let bits = value.bits().unwrap();
+        assert_eq!(
+            convert_bits(bits, 8, Sign::Signed, false).to_string(),
+            "11111x01"
+        );
+        assert_eq!(
+            convert_bits(bits, 8, Sign::Signed, true).to_string(),
+            "11111001"
+        );
+        assert_eq!(
+            convert_bits(bits, 8, Sign::Unsigned, true).to_string(),
+            "00001001"
+        );
+        assert_eq!(convert_bits(bits, 3, Sign::Signed, true).to_string(), "001");
     }
 
     #[test]
