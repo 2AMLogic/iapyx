@@ -39,6 +39,22 @@ fn specparam_decimal(design: &Plan, path: &str, name: &str) -> String {
         .format_decimal()
 }
 
+/// The bits of an integral parameter, its most significant bit first, as
+/// `%b` prints them.
+fn binary(design: &Plan, path: &str, name: &str) -> String {
+    let scope = design
+        .find(path)
+        .unwrap_or_else(|| panic!("no scope `{path}` in {:?}", paths(design)));
+    match &design
+        .parameter(scope, name)
+        .unwrap_or_else(|| panic!("no parameter `{name}` in `{path}`"))
+        .value
+    {
+        Value::Int(bits, _) => bits.to_string(),
+        value => panic!("`{name}` in `{path}` is {value:?}"),
+    }
+}
+
 /// A specparam takes its value from its expression, in the range its
 /// declaration writes or in the type of the value, in each instance of its
 /// module. It reads the parameters of its scope, its other specparams and a
@@ -1309,6 +1325,9 @@ fn generate_case_matches_strings_and_nested_probes_see_the_loop_index() {
     let design = design(concat!(
         "module top;\n",
         "  localparam MODE = \"fast\";\n",
+        "  localparam string TYPED = \"fast\";\n",
+        "  case (TYPED) \"fast\": begin : typed_selector end endcase\n",
+        "  case (\"fast\") TYPED: begin : typed_item end endcase\n",
         "  case (MODE)\n",
         "    \"slow\", \"fast\": begin : chosen\n",
         "      for (genvar i = 0; i < 2; i++) begin : g\n",
@@ -1325,9 +1344,40 @@ fn generate_case_matches_strings_and_nested_probes_see_the_loop_index() {
         design.render_diagnostics()
     );
     assert!(design.find("top.unused").is_none());
+    assert!(design.find("top.typed_selector").is_some());
+    assert!(design.find("top.typed_item").is_some());
     assert_eq!(
         design.probe_lines().unwrap(),
         ["top.chosen.g[0].sub 0", "top.chosen.g[1].sub 1"]
+    );
+}
+
+#[test]
+fn generate_case_treats_unknown_bits_as_a_nonmatch_in_a_string_comparison() {
+    let design = design(
+        r#"
+        module top;
+          localparam string S = "AB";
+          localparam P = 16'hzz42;
+          case (S)
+            16'hxx42: begin : unknown_item initial $display("%m"); end
+            "AB": begin : matching_string initial $display("%m"); end
+          endcase
+          case (P)
+            S: begin : string_item initial $display("%m"); end
+            16'hzz42: begin : matching_integral initial $display("%m"); end
+          endcase
+        endmodule
+    "#,
+    );
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(
+        design.probe_lines().unwrap(),
+        ["top.matching_string", "top.matching_integral"]
     );
 }
 
@@ -1350,6 +1400,365 @@ fn a_probe_reads_a_select_of_a_two_state_parameter_as_zero_outside_its_range() {
         design.render_diagnostics()
     );
     assert_eq!(design.probe_lines().unwrap(), ["top 0 0 0 x x 2"]);
+}
+
+/// An indexed part select of a constant, `[base+:width]` and `[base-:width]`,
+/// reads the `width` indices from `base` upward or downward as the part
+/// select that names them in the declared direction, of a vector declared
+/// descending, ascending or across zero. Outside the declared range, and at
+/// every index of a base with an `x` or a `z`, it reads the default of the
+/// base's bits (IEEE 1364-2005 §5.2.1; IEEE 1800-2017 §11.5.1). The bits are
+/// the ones Icarus Verilog 13.0 prints for each select of a four-state
+/// constant and for each select inside the range of a two-state one.
+#[test]
+fn an_indexed_part_select_of_a_constant_reads_from_its_base_in_either_direction() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam [15:0] P = 16'hABCD;\n",
+        "  localparam [1:4] ASC = 4'b1010;\n",
+        "  localparam [1:-2] NEG = 4'b0010;\n",
+        "  localparam [7:0] U = 8'b0000_1x00;\n",
+        "  localparam bit [7:0] T = 8'hA5;\n",
+        "  localparam logic [7:0] L = 8'hA5;\n",
+        "  localparam UP = P[9+:6], DOWN = P[9-:6];\n",
+        "  localparam AUP = ASC[2+:2], ADOWN = ASC[3-:2], AOUT = ASC[0+:2];\n",
+        "  localparam NUP = NEG[-1+:2], NDOWN = NEG[1-:3];\n",
+        "  localparam SUM = P[1+1+:2+2], SIGNED = P[32'sd7-:2], ONE = P[3+:1];\n",
+        "  localparam ABOVE = P[12+:8], BELOW = P[1-:4], NEGATIVE = P[-2+:4];\n",
+        "  localparam UNKNOWN = P[2'bx+:2], TRISTATE = P[1'bz-:4], USEL = U[1+:4];\n",
+        "  localparam TWO_UP = T[2+:4], TWO_DOWN = T[3-:4], TWO_BELOW = T[0-:3];\n",
+        "  localparam FOUR_BELOW = L[0-:3];\n",
+        "  initial $display(\"%m %0d %0d %0d %0d %0d\", P[15-:8], T[7-:4], P[9+:6], ASC[2+:2], NEG[1-:3]);\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, expected) in [
+        ("UP", "010101"),
+        ("DOWN", "111100"),
+        ("AUP", "01"),
+        ("ADOWN", "01"),
+        ("AOUT", "x1"),
+        ("NUP", "01"),
+        ("NDOWN", "001"),
+        ("SUM", "0011"),
+        ("SIGNED", "11"),
+        ("ONE", "1"),
+        ("ABOVE", "xxxx1010"),
+        ("BELOW", "01xx"),
+        ("NEGATIVE", "01xx"),
+        ("UNKNOWN", "xx"),
+        ("TRISTATE", "xxxx"),
+        ("USEL", "01x0"),
+        ("TWO_UP", "1001"),
+        ("TWO_DOWN", "0101"),
+        ("TWO_BELOW", "100"),
+        ("FOUR_BELOW", "1xx"),
+    ] {
+        assert_eq!(binary(&design, "top", name), expected, "{name}");
+    }
+    // A process reads the same select through the design.
+    assert_eq!(design.probe_lines().unwrap(), ["top 171 10 21 1 1"]);
+}
+
+#[test]
+fn an_indexed_part_select_uses_wide_integer_operands() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam [3:0] P = 4'b1010;\n",
+        "  localparam [1:-2] NEG = 4'b0010;\n",
+        "  localparam BASE = P[256'd1+:2], WIDTH = P[1+:256'd2];\n",
+        "  localparam SIGNED = NEG[-193'sd1+:129'sd2];\n",
+        "  localparam OUTSIDE = P[256'h100000000000000000000000000000001+:2];\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, expected) in [
+        ("BASE", "01"),
+        ("WIDTH", "01"),
+        ("SIGNED", "01"),
+        ("OUTSIDE", "xx"),
+    ] {
+        assert_eq!(binary(&design, "top", name), expected, "{name}");
+    }
+}
+
+#[test]
+fn an_indexed_part_select_packs_string_literals_in_its_base_and_width() {
+    let source = r#"module top;
+        localparam [71:0] MASK = {5'b0, 2'b10, {65{1'b1}}};
+        localparam BASE = MASK["A"+:2], WIDTH = MASK[0+:"A"];
+        localparam NEXT = MASK[(("A")+1)+:2], PAIR = MASK[0+:(("A")-63)];
+        localparam [16'h4142:16'h4141] LETTERS = 2'b10;
+        localparam MULTIBYTE = LETTERS[("AB")-:2];
+        endmodule"#;
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let design = elaborate(vec![SourceFile::new("top.v", language.parse(source))], None);
+        assert!(
+            design.diagnostics.is_empty(),
+            "{}",
+            design.render_diagnostics()
+        );
+        assert_eq!(binary(&design, "top", "BASE"), "10");
+        assert_eq!(binary(&design, "top", "WIDTH"), "1".repeat(65));
+        assert_eq!(binary(&design, "top", "MULTIBYTE"), "10");
+        assert_eq!(binary(&design, "top", "NEXT"), "01");
+        assert_eq!(binary(&design, "top", "PAIR"), "11");
+    }
+}
+
+#[test]
+fn an_indexed_part_select_reads_a_named_character_constant() {
+    let source = r#"module top;
+        localparam C = "A";
+        localparam [71:0] MASK = {5'b0, 2'b10, {65{1'b1}}};
+        localparam BASE = MASK[C+:2], WIDTH = MASK[0+:C];
+        localparam BYTEVAL = C[0+:8];
+        localparam NEXT = MASK[(C + 1)+:2];
+        endmodule"#;
+    for language in [Language::Verilog2005, Language::SystemVerilog] {
+        let files = vec![SourceFile::new("top.v", language.parse(source))];
+        let design = elaborate(files, None);
+        assert!(
+            design.diagnostics.is_empty(),
+            "{}",
+            design.render_diagnostics()
+        );
+        assert_eq!(binary(&design, "top", "BASE"), "10");
+        assert_eq!(binary(&design, "top", "WIDTH"), "1".repeat(65));
+        assert_eq!(binary(&design, "top", "BYTEVAL"), "01000001");
+        assert_eq!(binary(&design, "top", "NEXT"), "01");
+    }
+}
+
+#[test]
+fn an_indexed_part_select_reads_bytes_from_a_string_parameter() {
+    let design = design(
+        r#"module top;
+        localparam string S = "AB";
+        localparam [0:127] P = {65'd0, 3'b101, 60'd0};
+        localparam X = P[S[0]+:2], Y = P[S[1]+:2];
+        localparam MISSING = S[2], WIDE_INDEX = S[256'd1];
+        localparam ALIAS = 1 ? "AB" : S;
+        localparam BY_WIDTH = P[65+:(ALIAS[1] - 64)];
+        if (X == 2'b10) begin : first end
+        if (Y == 2'b01) begin : second end
+        endmodule"#,
+    );
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert!(design.find("top.first").is_some());
+    assert!(design.find("top.second").is_some());
+    assert_eq!(binary(&design, "top", "MISSING"), "00000000");
+    assert_eq!(binary(&design, "top", "WIDE_INDEX"), "01000010");
+    assert_eq!(binary(&design, "top", "BY_WIDTH"), "10");
+}
+
+#[test]
+fn an_indexed_part_select_uses_the_nonzero_bytes_of_a_string() {
+    let design = design(
+        r#"module top;
+        localparam string S = "other";
+        localparam string DIRECT = "A\000B";
+        localparam string LEFT = 1 ? "A\000B" : S;
+        localparam RIGHT = 0 ? S : "A\000B";
+        localparam CAST = string'("A\000B");
+        localparam [0:127] P = {66'd0, 2'b11, 60'd0};
+        localparam X = P[DIRECT[1]+:2], Y = P[LEFT[1]+:2];
+        localparam Z = P[RIGHT[1]+:2], W = P[CAST[1]+:2];
+        if (X == 2'b11 && Y == 2'b11 && Z == 2'b11 && W == 2'b11) begin : selected end
+        parameter type Word = logic [23:0];
+        localparam PACKED_LITERAL = "A\000B", PACKED_CAST = Word'("A\000B");
+        localparam PACKED_CHOICE = 1 ? "A\000B" : "AB";
+        endmodule"#,
+    );
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for name in ["DIRECT", "LEFT", "RIGHT", "CAST"] {
+        assert_eq!(decimal(&design, "top", name), "AB", "{name}");
+    }
+    assert!(design.find("top.selected").is_some());
+    for name in ["PACKED_LITERAL", "PACKED_CAST", "PACKED_CHOICE"] {
+        assert_eq!(
+            binary(&design, "top", name),
+            "010000010000000001000010",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_conditional_with_a_string_arm_indexes_bytes_whichever_arm_is_chosen() {
+    let design = design(
+        r#"module leaf; endmodule
+        module top;
+        localparam string S = "AB";
+        localparam T = 1 ? {"A","B"} : S;
+        localparam U = 0 ? {"A","B"} : S;
+        localparam V = 1 ? S : {"A","B"};
+        localparam W = 0 ? S : {"A","B"};
+        localparam Q = 1 ? "AB" : S;
+        localparam [0:127] P = {66'd0, 2'b11, 60'd0};
+        localparam A = P[T[1]+:2], B = P[U[1]+:2], C = P[V[1]+:2];
+        localparam D = P[W[1]+:2], E = P[Q[1]+:2];
+        if (A == 2'b11 && B == 2'b11 && C == 2'b11 && D == 2'b11 && E == 2'b11)
+          begin : equal leaf ok(); end
+        else begin : different leaf bad(); end
+        endmodule"#,
+    );
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert!(design.find("top.equal").is_some());
+    for name in ["T", "U", "V", "W", "Q"] {
+        assert_eq!(decimal(&design, "top", name), "AB", "{name}");
+    }
+}
+
+#[test]
+fn a_known_string_conditional_ignores_unknown_bits_in_the_unused_arm() {
+    let design = design(
+        r#"module top;
+        localparam string S = "AB";
+        localparam T = 1 ? S : 16'hxx42, U = 0 ? 16'hzz42 : S;
+        localparam [0:127] P = {66'd0, 2'b11, 60'd0};
+        localparam X = P[T[1]+:2], Y = P[U[1]+:2];
+        endmodule"#,
+    );
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for name in ["T", "U"] {
+        assert_eq!(decimal(&design, "top", name), "AB", "{name}");
+    }
+    for name in ["X", "Y"] {
+        assert_eq!(binary(&design, "top", name), "11", "{name}");
+    }
+}
+
+#[test]
+fn an_indexed_part_select_reports_the_limit_for_oversized_positive_widths() {
+    for width in [
+        "4194305",
+        "128'h80000000000000000000000000000000",
+        "256'sd1 << 200",
+    ] {
+        let design = design(&format!(
+            "module top;\n  localparam [3:0] P = 4'hf;\n  localparam X = P[0+:{width}];\nendmodule\n"
+        ));
+        assert_eq!(
+            design.render_diagnostics(),
+            "top.sv:3:19: error: not supported yet in a constant expression: a select wider than 2^22 bits\n",
+            "{width}"
+        );
+    }
+}
+
+#[test]
+fn an_indexed_part_select_keeps_its_width_at_overflowing_endpoints() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam [3:0] P = 4'b1010;\n",
+        "  localparam MAXIMUM = 128'sh7fffffffffffffffffffffffffffffff;\n",
+        "  localparam MINIMUM = 128'sh80000000000000000000000000000000;\n",
+        "  localparam [MAXIMUM:MAXIMUM - 128'sd1] HIGH_EDGE = 2'b10;\n",
+        "  localparam [MINIMUM:MINIMUM + 128'sd1] LOW_EDGE = 2'b10;\n",
+        "  localparam UP = P[MAXIMUM+:4], DOWN = P[MINIMUM-:4];\n",
+        "  localparam OVERLAP_UP = HIGH_EDGE[MAXIMUM+:4];\n",
+        "  localparam OVERLAP_DOWN = LOW_EDGE[MINIMUM-:4];\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(binary(&design, "top", "UP"), "xxxx");
+    assert_eq!(binary(&design, "top", "DOWN"), "xxxx");
+    assert_eq!(binary(&design, "top", "OVERLAP_UP"), "xxx1");
+    assert_eq!(binary(&design, "top", "OVERLAP_DOWN"), "xxx1");
+}
+
+#[test]
+fn an_indexed_part_select_accepts_the_same_maximum_width_as_a_fixed_select() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam [1:0] P = 2'b11;\n",
+        "  localparam INDEXED = P[0+:4194304], FIXED = P[4194303:0];\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    let indexed = &design.parameter(design.roots[0], "INDEXED").unwrap().value;
+    let fixed = &design.parameter(design.roots[0], "FIXED").unwrap().value;
+    assert_eq!(indexed.bits().unwrap().width(), 1 << 22);
+    assert_eq!(indexed, fixed);
+}
+
+/// The width of an indexed part select shall be a positive constant integer
+/// and its base a constant integer (IEEE 1800-2017 §11.5.1). A width that is
+/// zero, negative, unknown or not an integer is an error at the width, and a
+/// real base an error at the base. Both references reject zero, unknown
+/// and nonintegral widths and a real base. Only Verilator 5.054 rejects the
+/// negative width.
+#[test]
+fn an_indexed_part_select_with_an_invalid_width_or_base_is_reported_where_it_is_written() {
+    for (select, column) in [
+        ("P[2+:0]", 23),
+        ("P[2-:0]", 23),
+        ("P[2+:1-2]", 23),
+        ("P[2+:2'bx]", 23),
+        ("P[2+:1.5]", 23),
+        ("P[2+:(0)]", 23),
+    ] {
+        let design = design(&format!(
+            "module top;\n  localparam [15:0] P = 16'hABCD;\n  localparam X = {select};\nendmodule\n"
+        ));
+        assert_eq!(
+            design.render_diagnostics(),
+            format!(
+                "top.sv:3:{column}: error: the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)\n"
+            ),
+            "{select}"
+        );
+        assert_eq!(
+            design.parameter(design.roots[0], "X").unwrap().value,
+            Value::Error,
+            "{select}"
+        );
+    }
+    for (select, column) in [("P[2.0+:2]", 20), ("P[1.5-:2]", 20)] {
+        let design = design(&format!(
+            "module top;\n  localparam [15:0] P = 16'hABCD;\n  localparam X = {select};\nendmodule\n"
+        ));
+        assert_eq!(
+            design.render_diagnostics(),
+            format!(
+                "top.sv:3:{column}: error: the base of an indexed part select shall be a constant integer (IEEE 1800 §11.5.1)\n"
+            ),
+            "{select}"
+        );
+    }
 }
 
 #[test]
