@@ -2088,6 +2088,37 @@ fn a_constant_function_reads_an_element_of_an_array() {
     );
 }
 
+/// The containing variable's type governs writes through a packed select
+/// (IEEE 1800-2017 §6.3.1, §6.8). Compare inside the function so converting its
+/// return value cannot hide an unknown bit.
+#[test]
+fn packed_writes_to_two_state_locals_convert_unknowns() {
+    for (ty, initial, select, value, expected) in [
+        ("int", "32'h2f", "[3]", "1'bx", "32'h27"),
+        ("int", "32'h2f", "[3:0]", "4'bx1z1", "32'h25"),
+        ("byte", "8'h2f", "[2]", "1'bz", "8'h2b"),
+        ("byte", "8'h2f", "[0 +: 4]", "4'bz1x1", "8'h25"),
+        ("bit", "1'b1", "[0]", "1'bx", "1'b0"),
+        ("bit", "1'b1", "[0:0]", "1'bz", "1'b0"),
+        ("logic [7:0]", "8'h2f", "[3:0]", "4'bx1z1", "8'b0010x1z1"),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "function automatic bit scalar(); {ty} v = {initial}; \
+             v{select} = {value}; return v === {expected}; endfunction \
+             function automatic bit array_element(); {ty} a[2] = '{{{initial}, {initial}}}; \
+             a[1]{select} = {value}; \
+             return (a[0] === {initial}) && (a[1] === {expected}); endfunction",
+        ));
+        for call in ["scalar()", "array_element()"] {
+            assert_eq!(
+                eval_sv(&scope, call).to_u128(),
+                Some(1),
+                "{ty}{select} = {value} in {call}"
+            );
+        }
+    }
+}
+
 /// A constant function assigns an element of one of its arrays: the element
 /// the index names in the declared range takes the value, converted to the
 /// element type, and the other elements keep theirs. A select inside the

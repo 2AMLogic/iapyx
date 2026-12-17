@@ -58,7 +58,7 @@ reported as unsupported where it is written.
 | 1364-2005 | §4 | What a constant expression may hold; a variable is not a constant | done | | `path` | `tests/typing.rs::a_variable_is_not_a_constant`, `tests/typing.rs::a_non_constant_system_function_is_an_error` |
 | 1800-2017 | §5.7.1 | The unbased unsized literals `'0`, `'1`, `'x`, `'z` | done | | `unbased` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context` |
 | 1800-2017 | §5.8 | Time literals, in the unit of the scope's scale of time and rounded to its precision | done | | `time_literal`, `in_unit` | `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope` |
-| 1800-2017 | §6.3 | The integer atom types `byte`, `shortint`, `int`, `longint`, with their widths and signedness; a two-state type turns `x` and `z` into `0` | done | | `type_in`, `convert_to` | `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::two_state_types_turn_x_and_z_into_zero` |
+| 1800-2017 | §6.3 | The integer atom types `byte`, `shortint`, `int`, `longint`, with their widths and signedness. A two-state type turns `x` and `z` into `0`, including when a select writes part of a two-state local or array element in a constant function. | done | | `type_in`, `convert_to`, `Selection::store` | `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::two_state_types_turn_x_and_z_into_zero`, `tests/typing_sv.rs::packed_writes_to_two_state_locals_convert_unknowns` |
 | 1800-2017 | §6.3.3 | `shortreal`, and the type of an operation over reals | done | | `real_result` | `tests/typing_sv.rs::shortreals`, `tests/typing_sv.rs::shortreal_conversions_keep_binary32_precision_and_type`, `tests/typing.rs::real_operands_make_a_real_result` |
 | 1800-2017 | §6.16 | A string parameter keeps its string; two strings compare with `==` and `!=` | partial | the methods of a string, as `len` | `comparison` | `tests/typing_sv.rs::string_parameters` |
 | 1800-2017 | §6.18 | Typedefs, with the dimensions after the name | done | | `typedef` | `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
@@ -81,7 +81,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §11.4.13 | `inside`, with ranges | done | | `inside` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type; `$countones`, `$onehot`, `$onehot0`, `$isunknown` | done | | `bits_function`, `bit_query` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword` |
-| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return` | partial | `foreach` | `call_function`, `frame` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits` |
+| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return` | partial | `foreach` and an `assignment to a struct member` | `call_function`, `frame` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits` |
 | 1800-2017 | §20.9 | `$countbits` | not started | `$countbits` | | |
 | 1800-2017 | §6.23 | `type ( expression )` as a data type | not started | `type ( expression )` | | |
 | 1800-2017 | §8, §25 | Classes, virtual classes and interfaces as types | not started | `class`, `virtual` interface | | |
@@ -337,6 +337,16 @@ That test and the differential cases are written in the notation of IEEE
 node, which the typing of this crate does not read as a dimension: so
 `integer L[0:2]` in the body of a Verilog-2005 function is typed as a
 scalar, where both references read an array (#304).
+
+### Packed writes to two-state locals in constant functions
+
+With `int v = 0`, writing `1'bx` to `v[3]` or `4'bx1z1` to `v[3:0]`
+leaves `$isunknown(v)` at `0` in Icarus Verilog 13.0 and at `1` in
+Verilator 5.054. IEEE 1800-2017 §6.3.1 and §6.8 require conversion of `x`
+and `z` to zero in a two-state destination.
+`tests/typing_sv.rs::packed_writes_to_two_state_locals_convert_unknowns`
+checks bit and part selects of two-state scalars and fixed-size array
+elements, alongside a four-state case that keeps the unknown bits.
 
 ### An assignment pattern of the wrong count
 

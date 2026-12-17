@@ -190,7 +190,8 @@ patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select, a replication), patterns and
 constants of dynamic, associative and queue types, the methods of strings and
-enums, `foreach` in a constant function, `type ( ... )` as a data type,
+enums, `foreach` and assignments to struct members in constant functions,
+`type ( ... )` as a data type,
 classes, interfaces, tagged unions, randomize, and any name or type in
 another scope.
 

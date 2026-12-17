@@ -95,7 +95,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 26] = [
+const PROBES: [Probe; 27] = [
     Probe {
         section: "§20.9",
         construct: "$countbits",
@@ -200,6 +200,13 @@ const PROBES: [Probe; 26] = [
         source: "function integer f; input integer x; integer a [0:2]; integer s; \
                  begin s = 0; foreach (a[i]) s = s + 1; f = s; end endfunction \
                  localparam P = f(1);",
+    },
+    Probe {
+        section: "§13.4",
+        construct: "assignment to a struct member",
+        source: "typedef struct { int x; int y; } pair_t; \
+                 function automatic int f(); pair_t p = '{1, 2}; p.x = 5; return p.x; endfunction \
+                 localparam P = f();",
     },
     Probe {
         section: "§6.23",

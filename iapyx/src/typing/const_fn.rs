@@ -400,9 +400,7 @@ impl Evaluator<'_> {
                 if let Some(init) = declared.value() {
                     // A later declaration can shadow a name used in this initializer.
                     let value = frame.value_of(self, &init, Some(&item_type)).ok()?;
-                    frame
-                        .store(declared_name, &Target::default(), &item_type, value)
-                        .ok()?;
+                    frame.store(declared_name, &Target::default(), value).ok()?;
                 }
             }
         }
@@ -766,7 +764,7 @@ impl Frame {
                         .unwrap_or(DataType::Error);
                     let value = self.value_of(evaluator, &value, Some(&ty))?;
                     let name = self.name.clone();
-                    self.store(&name, &Target::default(), &ty, value)?;
+                    self.store(&name, &Target::default(), value)?;
                 }
                 Ok(Flow::Returned)
             }
@@ -1046,12 +1044,28 @@ impl Frame {
             return Err(());
         };
         let segments: Vec<String> = path.segments().collect();
-        let [name] = segments.as_slice() else {
-            return report(
-                evaluator,
-                expression.text_range(),
-                "a constant function shall not assign a hierarchical name",
-            );
+        let name = match segments.as_slice() {
+            [name] => name,
+            [base, member, ..]
+                if self
+                    .binding(base)
+                    .and_then(Binding::ty)
+                    .and_then(|ty| ty.member(member))
+                    .is_some() =>
+            {
+                evaluator.diags.unsupported(
+                    expression.text_range(),
+                    "an assignment to a struct member in a constant function",
+                );
+                return Err(());
+            }
+            _ => {
+                return report(
+                    evaluator,
+                    expression.text_range(),
+                    "a constant function shall not assign a hierarchical name",
+                );
+            }
         };
         if !matches!(
             self.bindings.get(identifier_key(name)),
@@ -1117,7 +1131,7 @@ impl Frame {
         };
         // Evaluate the right-hand side even when no element takes the result.
         if reaches {
-            self.store(&name, &path, &ty, new)
+            self.store(&name, &path, new)
         } else {
             Ok(Flow::Next)
         }
@@ -1151,6 +1165,9 @@ impl Frame {
                 .map_err(|_| ())?
             {
                 Selected::Bits(selection, selected_type) => {
+                    if path.bits.is_empty() {
+                        path.packed_base_is_two_state = ty.is_two_state();
+                    }
                     path.bits.push(selection);
                     ty = selected_type;
                 }
@@ -1229,12 +1246,12 @@ impl Frame {
                 &ty,
             )
             .ok_or(())?;
-        self.store(&name, &path, &ty, new)
+        self.store(&name, &path, new)
     }
 
     /// Stores the converted value in a whole variable, in the element of one
     /// of its arrays the selects name, or in the packed select of one.
-    fn store(&mut self, name: &str, path: &Target, ty: &DataType, value: Value) -> Ran {
+    fn store(&mut self, name: &str, path: &Target, value: Value) -> Ran {
         let Some(Local::Variable(binding) | Local::FunctionResult(binding)) =
             self.bindings.get_mut(identifier_key(name))
         else {
@@ -1251,7 +1268,12 @@ impl Frame {
                 let Some(Value::Int(base, _)) = slot else {
                     return Err(());
                 };
-                Selection::store(&path.bits, base, value.bits().ok_or(())?, ty.is_two_state());
+                Selection::store(
+                    &path.bits,
+                    base,
+                    value.bits().ok_or(())?,
+                    path.packed_base_is_two_state,
+                );
             }
             return Ok(Flow::Next);
         }
@@ -1275,7 +1297,12 @@ impl Frame {
             let Value::Int(base, _) = current else {
                 return Err(());
             };
-            Selection::store(&path.bits, base, value.bits().ok_or(())?, ty.is_two_state());
+            Selection::store(
+                &path.bits,
+                base,
+                value.bits().ok_or(())?,
+                path.packed_base_is_two_state,
+            );
         }
         Ok(Flow::Next)
     }
@@ -1291,6 +1318,9 @@ impl Frame {
 struct Target {
     elements: Vec<Option<usize>>,
     bits: Vec<Selection>,
+    /// Whether the variable or array element that contains the selected bits
+    /// converts `x` and `z` to zero on assignment (IEEE 1800-2017 §6.3.1).
+    packed_base_is_two_state: bool,
 }
 
 impl Target {
