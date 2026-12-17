@@ -5115,6 +5115,94 @@ fn top_parameter(found: &Elaborated, name: &str) -> Option<Const> {
     value.clone()
 }
 
+#[test]
+fn bit_vector_queries_preserve_their_result_width_and_inspect_all_bits() {
+    let found = systemverilog(
+        r#"module leaf; endmodule
+module top;
+  localparam [129:0] V = {1'b1, 125'b0, 4'bxz01};
+  localparam N = $countones(V), CHAR = $countones(("A")), BYTE = $countones("A");
+  localparam ONE = $onehot(V), ONE_X = $onehot(4'b0xz1);
+  localparam NONE = $onehot(4'b0xxz), ZERO_OK = $onehot0(4'b0xxz);
+  localparam MANY = $onehot0(V), XZ = $isunknown(V), KNOWN = $isunknown(-1);
+  if ($onehot(N)) begin : selected leaf child(); end
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["N", "CHAR", "BYTE"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(2, 32, true)),
+            "{name}"
+        );
+    }
+    for (name, expected) in [
+        ("ONE", 0),
+        ("ONE_X", 1),
+        ("NONE", 0),
+        ("ZERO_OK", 1),
+        ("MANY", 0),
+        ("XZ", 1),
+        ("KNOWN", 0),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected, 1, false)),
+            "{name}"
+        );
+    }
+    instance(&found, "top.selected.child");
+}
+
+#[test]
+fn bit_vector_queries_report_bad_operands_and_arity_at_the_source() {
+    for (call, at, reason) in [
+        ("$countones(0.5)", "0.5", "requires a bit-stream expression"),
+        ("$countones(int)", "int", "requires a bit-stream expression"),
+        ("$isunknown()", "$isunknown()", "takes one argument"),
+        ("$onehot(1, 2)", "$onehot(1, 2)", "takes one argument"),
+        ("$onehot0(,1)", "$onehot0(,1)", "takes one argument"),
+        ("$onehot0(1,)", "$onehot0(1,)", "takes one argument"),
+    ] {
+        let found = systemverilog(&format!("module top; localparam Q = {call}; endmodule"));
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{call}: {}", found.render());
+        };
+        assert_eq!(
+            diagnostic.code,
+            Code::Parameter,
+            "{call}: {}",
+            found.render()
+        );
+        assert!(diagnostic.message.contains(reason), "{}", found.render());
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some(at)
+        );
+    }
+
+    let found = systemverilog(
+        r#"module top;
+  localparam string S = "A";
+  localparam int A[2] = '{1, 2};
+  localparam X = $isunknown(S), N = $countones(A);
+endmodule"#,
+    );
+    let unsupported: Vec<_> = found
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+            found
+                .design
+                .sources()
+                .text(diagnostic.loc.unwrap())
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(unsupported, ["S", "A"]);
+}
+
 /// A string literal of zero characters given to `$bits` or `$clog2` is the
 /// one NUL character, eight bits of zero (IEEE 1364-2005 §2.6.1; IEEE
 /// 1800-2017 §5.9): `$bits` gives 8 and `$clog2` 0, as both references

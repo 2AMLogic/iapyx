@@ -491,11 +491,34 @@ endmodule"#,
 endmodule"#,
         Language::SystemVerilog,
     ),
+    (
+        "bit-vector queries of an overridden parameter",
+        r#"module leaf #(parameter [129:0] V = 0);
+  localparam N = $countones(V), O = $onehot(V), Z = $onehot0(V), X = $isunknown(V);
+  initial $display("%m N=%0d O=%0d Z=%0d X=%0d", N, O, Z, X);
+  if ($onehot(V)) begin : one initial $display("%m"); end
+endmodule
+module top;
+  leaf a();
+  leaf #({1'b1, 129'b0}) b();
+  leaf #({1'b1, 125'b0, 4'b1001}) c();
+endmodule"#,
+        Language::SystemVerilog,
+    ),
 ];
 
 /// Programs where iapyx follows Icarus Verilog and Verilator rejects the
 /// program or prints different values.
 const ICARUS_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "bit-vector queries of a four-state parameter",
+        r#"module top;
+  localparam V = 4'bxz10;
+  localparam N = $countones(V), O = $onehot(V), Z = $onehot0(V), X = $isunknown(V);
+  initial $display("%m N=%0d O=%0d Z=%0d X=%0d", N, O, Z, X);
+endmodule"#,
+        "Verilator 5.054 prints x for N, O and Z. IEEE 1800 §20.9 counts only bits equal to one.",
+    ),
     (
         "implicit generate names collide with declarations",
         concat!(

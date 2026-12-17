@@ -21,7 +21,7 @@ use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 use super::param;
 use super::value::Value;
 use crate::typing::literal::digits;
-use crate::typing::system::clog2_of;
+use crate::typing::system::{clog2_of, BitQuery};
 
 /// The constant a name denotes in a scope, with what a select of it reads
 /// of its declared type.
@@ -1443,6 +1443,65 @@ fn string_constant(mut bytes: Vec<u8>) -> Value {
     Value::Int(bits, Sign::Unsigned)
 }
 
+fn bit_query(
+    cx: &mut impl Constants,
+    call: &iapyx_syntax::ast::Call,
+    name: &str,
+    query: BitQuery,
+) -> Value {
+    let argument = call.args().and_then(|list| {
+        // A comma also counts when one of its arguments is omitted.
+        if list
+            .syntax()
+            .children_with_tokens()
+            .any(|item| item.kind() == COMMA)
+        {
+            return None;
+        }
+        list.args().next()
+    });
+    let Some(argument) = argument else {
+        return invalid(cx, call.syntax(), &format!("`{name}` takes one argument"));
+    };
+    if argument.name().is_some() {
+        return unsupported(
+            cx,
+            argument.syntax(),
+            &format!("a named argument to `{name}`"),
+        );
+    }
+    let expression = argument.expr();
+    let (at, value) = match &expression {
+        Some(Expr::Node(kind)) => (kind.syntax(), eval(cx, kind.syntax())),
+        Some(Expr::Str(token)) => (
+            argument.syntax(),
+            Value::Int(packed_string(&unescape(token.text())), Sign::Unsigned),
+        ),
+        _ => {
+            return invalid(
+                cx,
+                argument.syntax(),
+                &format!("`{name}` requires a bit-stream expression"),
+            )
+        }
+    };
+    match value {
+        Value::Int(bits, _) => {
+            let (bits, sign) = query.evaluate(&bits);
+            Value::Int(bits, sign)
+        }
+        Value::Error => Value::Error,
+        Value::Array { .. } | Value::Str(_) => {
+            unsupported(cx, at, &format!("`{name}` of an unpacked value"))
+        }
+        Value::Real(_) | Value::Type(_) => invalid(
+            cx,
+            at,
+            &format!("`{name}` requires a bit-stream expression"),
+        ),
+    }
+}
+
 fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let call = iapyx_syntax::ast::Call::from_syntax(node.clone());
     let Some(callee) = call.callee() else {
@@ -1460,6 +1519,9 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
             );
         }
         return cx.constant_function(node, &call, name);
+    }
+    if let Some(query) = name.strip_prefix('$').and_then(BitQuery::from_name) {
+        return bit_query(cx, &call, name, query);
     }
     let arguments: Vec<_> = call
         .args()

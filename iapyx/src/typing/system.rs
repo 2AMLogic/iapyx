@@ -11,9 +11,8 @@
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::SyntaxKind;
-use iapyx_value::{Bit, Sign, Vec4};
+use iapyx_value::{Sign, Vec4};
 
-use crate::typing::constructs::flag;
 use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
@@ -129,6 +128,46 @@ pub(crate) fn clog2_of(bits: &Vec4) -> Option<i128> {
     let high_bit = index as i128 * 64 + i128::from(lane.ilog2());
     let round_up = !lane.is_power_of_two() || lanes[..index].iter().any(|&lower| lower != 0);
     Some(high_bit + i128::from(round_up))
+}
+
+/// Single-argument bit-vector queries (IEEE 1800-2017 §20.9).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BitQuery {
+    CountOnes,
+    OneHot,
+    OneHot0,
+    IsUnknown,
+}
+
+impl BitQuery {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "countones" => Some(Self::CountOnes),
+            "onehot" => Some(Self::OneHot),
+            "onehot0" => Some(Self::OneHot0),
+            "isunknown" => Some(Self::IsUnknown),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn evaluate(self, bits: &Vec4) -> (Vec4, Sign) {
+        // A known one belongs to the one plane alone. Exclude X
+        // (both planes) and Z (neither plane) from the count.
+        let ones = || -> u32 {
+            bits.one_plane()
+                .iter()
+                .zip(bits.zero_plane())
+                .map(|(one, zero)| (one & !zero).count_ones())
+                .sum()
+        };
+        let flag = match self {
+            Self::CountOnes => return (Vec4::from_u64(32, u64::from(ones())), Sign::Signed),
+            Self::OneHot => ones() == 1,
+            Self::OneHot0 => ones() <= 1,
+            Self::IsUnknown => !bits.is_two_state(),
+        };
+        (Vec4::from_u64(1, u64::from(flag)), Sign::Unsigned)
+    }
 }
 
 /// A dimension of a type, for the array query functions.
@@ -251,6 +290,9 @@ impl Evaluator<'_> {
         range: TextRange,
         want: bool,
     ) -> Evaluated {
+        if let Some(query) = BitQuery::from_name(name) {
+            return self.bit_query(query, name, args, range, want);
+        }
         match name {
             "signed" | "unsigned" => self.sign_function(name, args, range, want),
             "bits" => self.bits_function(args, range),
@@ -258,9 +300,6 @@ impl Evaluator<'_> {
             name if is_array_query(name) => self.array_query(name, args, range),
             "itor" | "rtoi" | "bitstoreal" | "realtobits" | "shortrealtobits"
             | "bitstoshortreal" => self.conversion_function(name, args, range, want),
-            "countones" | "onehot" | "onehot0" | "isunknown" => {
-                self.bit_query(name, args, range, want)
-            }
             mathematical => self.math_function(mathematical, args, range, want),
         }
     }
@@ -658,11 +697,10 @@ impl Evaluator<'_> {
         }
     }
 
-    /// `$countones`, `$onehot`, `$onehot0` and `$isunknown` over the bits of
-    /// an integral argument (IEEE 1800-2017 clause 20): a bit that an
-    /// unknown bit leaves undecided is `x`.
+    /// A bit-vector query takes a self-determined integral argument.
     fn bit_query(
         &mut self,
+        query: BitQuery,
         name: &str,
         args: &[ast::Arg],
         range: TextRange,
@@ -674,29 +712,17 @@ impl Evaluator<'_> {
         let Some(bits) = self.integral_argument(name, &evaluated, range) else {
             return Evaluated::error();
         };
-        let result_type = if name == "countones" {
+        let result_type = if query == BitQuery::CountOnes {
             DataType::int()
         } else {
             DataType::logic()
         };
-        let Some(bits) = bits else {
-            return Evaluated::new(result_type, None);
-        };
-        // These count the bits that are one; an `x` or a `z` bit is not one
-        // (IEEE 1800-2017 §20.9). Only `$isunknown` looks at the unknown bits.
-        let (mut ones, mut unknowns) = (0u32, 0u32);
-        for i in 0..bits.width() {
-            match bits.bit(i) {
-                Bit::One => ones += 1,
-                Bit::Zero => {}
-                _ => unknowns += 1,
-            }
-        }
-        match name {
-            "countones" => int(ones as i128),
-            "onehot" => flag(Some(Bit::from_bool(ones == 1))),
-            "onehot0" => flag(Some(Bit::from_bool(ones <= 1))),
-            _ => flag(Some(Bit::from_bool(unknowns > 0))),
-        }
+        Evaluated::new(
+            result_type,
+            bits.map(|bits| {
+                let (bits, sign) = query.evaluate(&bits);
+                Value::Int(bits, sign)
+            }),
+        )
     }
 }
