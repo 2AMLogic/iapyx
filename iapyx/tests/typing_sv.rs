@@ -73,6 +73,19 @@ fn integer_atom_types_have_their_widths_and_signs() {
     );
 }
 
+#[test]
+fn variable_qualifiers_preserve_the_declared_type() {
+    let scope = scope_of_sv(
+        "var static logic [7:0] V; const var static bit signed [3:0] C = 0; var implicit_v;",
+    );
+    assert_eq!(typed_sv(&scope, "V"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(
+        typed_sv(&scope, "C"),
+        vector(ElementType::Bit, Sign::Signed, &[Range::new(3, 0)])
+    );
+    assert_eq!(typed_sv(&scope, "implicit_v"), DataType::logic());
+}
+
 /// A net has the data type its declaration writes after the net type: the
 /// element type, the signing and the packed dimensions, through
 /// `type_of_declaration` and in its binding (IEEE 1800-2017 clause 6). A
@@ -178,6 +191,18 @@ fn a_packed_range_wider_than_the_widest_value_is_reported_not_allocated() {
             "localparam logic [1048577:0] A = 1, B = 2;",
         ),
         (sv, "logic [1048577:0] V;", &["V"], "logic [1048577:0] V;"),
+        (
+            sv,
+            "var static logic [1048576:0] V;",
+            &["V"],
+            "var static logic [1048576:0] V;",
+        ),
+        (
+            sv,
+            "specparam [1048576:0] A = 1, B = A + 1;",
+            &["A", "B"],
+            "specparam [1048576:0] A = 1, B = A + 1;",
+        ),
         (sv, "wire [1048577:0] W;", &["W"], "wire [1048577:0] W;"),
         (
             sv,
@@ -203,6 +228,12 @@ fn a_packed_range_wider_than_the_widest_value_is_reported_not_allocated() {
             "typedef logic [1048577:0] T; T V;",
             &["V"],
             "typedef logic [1048577:0] T;",
+        ),
+        (
+            sv,
+            "typedef logic [1048576:0] T [2]; T V;",
+            &["V"],
+            "typedef logic [1048576:0] T [2];",
         ),
         (
             sv,
@@ -264,11 +295,7 @@ fn a_packed_range_wider_than_the_widest_value_is_reported_not_allocated() {
         let [error] = diagnostics.errors() else {
             panic!("{declarations}: {:?}", diagnostics.all())
         };
-        assert!(
-            error.message.contains(wide),
-            "{declarations}: {}",
-            error.message
-        );
+        assert_eq!(error.message, wide, "{declarations}");
         assert_eq!(
             &parse.source()[error.range.start.as_usize()..error.range.end.as_usize()],
             declared,

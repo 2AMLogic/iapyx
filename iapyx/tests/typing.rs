@@ -1306,13 +1306,13 @@ fn the_helpers_report_what_an_expression_is() {
 }
 
 /// A parameter declared `signed` with no type has the type of its value,
-/// signed (§3.11); a `specparam` is a constant of the type of its value
-/// (§3.12).
+/// signed (§3.11). A specparam takes its declared range, or the type of
+/// its initializer when the declaration omits the range (§3.12).
 #[test]
 fn signed_parameters_and_specparams() {
     let scope = scope_of(
         "localparam signed s4 = -4'sd3, s8 = -8'sd100; parameter U = 8'd7; \
-         specparam t_rise = 1.5, t_fall = 3;",
+         specparam t_rise = 1.5, t_fall = 3; specparam [7:0] A = 257, B = A - 2;",
     );
     assert_eq!(typed(&scope, "s4"), DataType::vector(4, Sign::Signed));
     assert_eq!(typed(&scope, "s8"), DataType::vector(8, Sign::Signed));
@@ -1325,6 +1325,10 @@ fn signed_parameters_and_specparams() {
     assert_eq!(eval(&scope, "t_rise"), Value::Real(1.5));
     assert_eq!(typed(&scope, "t_fall"), DataType::vector(32, Sign::Signed));
     assert_eq!(eval(&scope, "t_rise * 2"), Value::Real(3.0));
+    for (name, expected) in [("A", 1), ("B", 255)] {
+        assert_eq!(typed(&scope, name), DataType::vector(8, Sign::Unsigned));
+        assert_eq!(eval(&scope, name), Value::int(expected, 8, Sign::Unsigned));
+    }
     // A `PATHPULSE$` specparam is not read yet, and says so where it is.
     use iapyx_syntax::ast::AstNode;
     let tree = iapyx_syntax::parse("module m; specparam PATHPULSE$ = (1, 2); endmodule");

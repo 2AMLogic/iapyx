@@ -66,6 +66,8 @@ fn is_declaration_keyword(kind: SyntaxKind) -> bool {
             | SyntaxKind::KW_typedef
             | SyntaxKind::KW_type
             | SyntaxKind::KW_local
+            | SyntaxKind::KW_const
+            | SyntaxKind::KW_var
             | SyntaxKind::KW_automatic
             | SyntaxKind::KW_static
     )
@@ -273,10 +275,7 @@ impl Evaluator<'_> {
             SyntaxKind::KW_signed => parts.signing = Some(Sign::Signed),
             SyntaxKind::KW_unsigned => parts.signing = Some(Sign::Unsigned),
             SyntaxKind::KW_void => parts.void = true,
-            SyntaxKind::KW_const
-            | SyntaxKind::KW_var
-            | SyntaxKind::KW_vectored
-            | SyntaxKind::KW_scalared => {}
+            SyntaxKind::KW_vectored | SyntaxKind::KW_scalared => {}
             _ if keyword.is_net_type() => {}
             _ => return TypeStep::End,
         }
@@ -317,7 +316,7 @@ impl Evaluator<'_> {
                 range,
             )
         };
-        if !parts.unpacked.is_empty() {
+        if ty != DataType::Error && !parts.unpacked.is_empty() {
             ty = DataType::Array(ArrayType {
                 element: Box::new(ty),
                 dims: parts.unpacked,
@@ -742,14 +741,17 @@ impl Evaluator<'_> {
     /// A type with the unpacked dimensions a declared name adds, the first
     /// written the outermost.
     pub(crate) fn with_dimensions(&mut self, ty: &DataType, item: &ast::DeclItem) -> DataType {
-        self.with_unpackaged(ty, item.dimensions())
+        self.with_unpackaged(ty.clone(), item.dimensions())
     }
 
     fn with_unpackaged(
         &mut self,
-        ty: &DataType,
+        ty: DataType,
         dimensions: impl Iterator<Item = ast::UnpackedDimension>,
     ) -> DataType {
+        if ty == DataType::Error {
+            return ty;
+        }
         let mut dims = Vec::new();
         for dimension in dimensions {
             match self.array_dimension(dimension.syntax()) {
@@ -758,10 +760,10 @@ impl Evaluator<'_> {
             }
         }
         if dims.is_empty() {
-            return ty.clone();
+            return ty;
         }
         DataType::Array(ArrayType {
-            element: Box::new(ty.clone()),
+            element: Box::new(ty),
             dims,
         })
     }
@@ -828,10 +830,7 @@ impl Evaluator<'_> {
                 }
             }
         };
-        if element == DataType::Error {
-            return None;
-        }
-        let ty = self.with_unpackaged(&element, dimensions);
+        let ty = self.with_unpackaged(element, dimensions);
         if ty == DataType::Error {
             return None;
         }
@@ -839,11 +838,18 @@ impl Evaluator<'_> {
         Some((name, Binding::constant(ty, value)))
     }
 
-    /// What one assignment of a `specparam` declaration declares: the name,
-    /// and the type and value of its constant expression (IEEE 1364-2005
-    /// §3.12). A `PATHPULSE$` specparam is not read yet. `None` when the
-    /// value is not a constant.
+    /// Reads one specparam assignment using its initializer's type (IEEE
+    /// 1364-2005 §3.12). [`MapScope::add_item`] also accounts for a range
+    /// on the enclosing declaration.
     pub fn specparam(&mut self, assign: &ast::SpecparamAssign) -> Option<(String, Binding)> {
+        self.specparam_with_type(assign, None)
+    }
+
+    fn specparam_with_type(
+        &mut self,
+        assign: &ast::SpecparamAssign,
+        written: Option<&DataType>,
+    ) -> Option<(String, Binding)> {
         let node = assign.syntax();
         let name = name_of(node)?;
         if assign.pulse_control().is_some() {
@@ -851,7 +857,7 @@ impl Evaluator<'_> {
             return Some((name, Binding::variable(DataType::Error)));
         }
         let value = assign.value()?;
-        let ty = self.type_of(&value);
+        let ty = written.cloned().unwrap_or_else(|| self.type_of(&value));
         let value = self.evaluate(&value, Some(&ty));
         Some((name, Binding::constant(ty, value?)))
     }
@@ -947,8 +953,14 @@ impl MapScope {
                 }
             }
             ast::Item::Specparam(decl) => {
+                let written = Evaluator::new(self, diags).type_in(decl.syntax());
+                if written == Some(DataType::Error) {
+                    return;
+                }
                 for assign in decl.assignments() {
-                    if let Some((name, binding)) = Evaluator::new(self, diags).specparam(&assign) {
+                    if let Some((name, binding)) =
+                        Evaluator::new(self, diags).specparam_with_type(&assign, written.as_ref())
+                    {
                         self.insert(&name, binding);
                     }
                 }
@@ -1055,22 +1067,7 @@ impl Evaluator<'_> {
     fn typedef(&mut self, decl: &ast::TypedefDecl) -> Option<(String, DataType)> {
         let node = decl.syntax();
         let name = name_of(node)?;
-        let Some(mut ty) = self.type_in(node) else {
-            return Some((name, DataType::Error));
-        };
-        let mut dims = Vec::new();
-        for dimension in decl.dimensions() {
-            match self.array_dimension(dimension.syntax()) {
-                Some(dimension) => dims.push(dimension),
-                None => return Some((name, DataType::Error)),
-            }
-        }
-        if !dims.is_empty() {
-            ty = DataType::Array(ArrayType {
-                element: Box::new(ty),
-                dims,
-            });
-        }
-        Some((name, ty))
+        let ty = self.type_in(node).unwrap_or(DataType::Error);
+        Some((name, self.with_unpackaged(ty, decl.dimensions())))
     }
 }
