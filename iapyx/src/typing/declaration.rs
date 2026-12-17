@@ -14,7 +14,7 @@ use crate::typing::data_type::{
     StructType, VectorType,
 };
 use crate::typing::diagnostics::Diagnostics;
-use crate::typing::evaluator::{checked_width, Context, Evaluator};
+use crate::typing::evaluator::{checked_repeat, checked_total, Context, Evaluator};
 use crate::typing::expr::Index;
 use crate::typing::scope::{Binding, MapScope, Resolver};
 use crate::typing::time::TimeScale;
@@ -299,7 +299,7 @@ impl Evaluator<'_> {
                     let mut dims = std::mem::take(&mut parts.dims);
                     dims.extend(vector.dims);
                     vector.dims = dims;
-                    DataType::Vector(vector)
+                    self.packed_vector(vector, range)
                 }
                 other => other,
             }
@@ -308,11 +308,14 @@ impl Evaluator<'_> {
         } else {
             // A range or a signing with no type keyword: an implicit vector
             // of `logic` (IEEE 1364-2005 §3.2, §3.11).
-            DataType::Vector(VectorType {
-                element: ElementType::Logic,
-                sign: parts.signing.unwrap_or_default(),
-                dims: parts.dims,
-            })
+            self.packed_vector(
+                VectorType {
+                    element: ElementType::Logic,
+                    sign: parts.signing.unwrap_or_default(),
+                    dims: parts.dims,
+                },
+                range,
+            )
         };
         if !parts.unpacked.is_empty() {
             ty = DataType::Array(ArrayType {
@@ -323,9 +326,21 @@ impl Evaluator<'_> {
         ty
     }
 
+    /// A vector of one element and the packed dimensions written around it:
+    /// an error when its bits are more than a value may hold, as a type
+    /// repeated by [`resign`](Self::resign) is.
+    fn packed_vector(&mut self, vector: VectorType, range: TextRange) -> DataType {
+        if checked_repeat(vector.element.width(), &vector.dims).is_some() {
+            DataType::Vector(vector)
+        } else {
+            self.error(range, "the type is too wide").ty
+        }
+    }
+
     /// A struct, a union, an enum or a named type with the signing and the
     /// packed dimensions written outside it: `T [3:0]` is a vector of as
-    /// many of the type's bits as the dimensions hold.
+    /// many of the type's bits as the dimensions hold, and an error when
+    /// that is more than a value may hold.
     fn resign(
         &mut self,
         ty: DataType,
@@ -346,10 +361,10 @@ impl Evaluator<'_> {
             }
             return ty;
         };
-        let total = dims
-            .iter()
-            .fold(width, |bits, dim| bits.saturating_mul(dim.width()));
-        if total == width && dims.is_empty() {
+        let Some(total) = checked_repeat(width, dims) else {
+            return self.error(range, "the type is too wide").ty;
+        };
+        if dims.is_empty() {
             return match (signing, ty) {
                 (Some(sign), DataType::Vector(vector)) => {
                     DataType::Vector(VectorType { sign, ..vector })
@@ -360,9 +375,6 @@ impl Evaluator<'_> {
                 (_, other) => other,
             };
         }
-        let Ok(total) = checked_width(total, "the type") else {
-            return self.error(range, "the type is too wide").ty;
-        };
         DataType::vector(
             total,
             signing.unwrap_or_else(|| ty.sign().unwrap_or_default()),
@@ -574,6 +586,12 @@ impl Evaluator<'_> {
             }
         }
         if packed && !union {
+            let bits = members.iter().try_fold(0u128, |bits, member| {
+                bits.checked_add(u128::from(member.ty.bit_width()?))
+            });
+            if !bits.is_some_and(|bits| checked_total(bits, "the type").is_ok()) {
+                return self.error(node.text_range(), "the type is too wide").ty;
+            }
             // Offsets were counted from the first member; they count from
             // bit 0, which the last member holds.
             let total = offset;
@@ -599,6 +617,7 @@ impl Evaluator<'_> {
         };
         let base = match enumeration.base_type() {
             Some(base) => match self.type_in(base.syntax()) {
+                Some(ty) if ty == DataType::Error => return ty,
                 Some(ty) if ty.is_integral() => ty,
                 Some(ty) => {
                     return self
@@ -876,6 +895,7 @@ impl Evaluator<'_> {
     pub fn function_return_type(&mut self, function: &ast::FunctionDecl) -> DataType {
         match self.type_in(function.syntax()) {
             None => DataType::logic(),
+            Some(ty) if ty == DataType::Error => ty,
             Some(ty) if ty.is_integral() || ty.is_real() || ty == DataType::Void => ty,
             Some(ty) => {
                 self.error(
