@@ -3745,7 +3745,7 @@ fn local_bindings_hide_a_constant_function_in_declarations_and_statements() {
             diagnostics
                 .messages()
                 .iter()
-                .any(|message| message.contains("`f` is a value of type")),
+                .any(|message| message.contains("`f` names a declaration that is not a function")),
             "{call}: {:?}",
             diagnostics.messages()
         );

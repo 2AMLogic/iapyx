@@ -2400,16 +2400,108 @@ endmodule"
 }
 
 #[test]
+fn names_and_call_signatures_are_checked_in_untaken_branches() {
+    for (expr, column, message) in [
+        ("missing", 21, "`missing` is not a name"),
+        ("missing(x)", 21, "`missing` is not a function"),
+        ("Q(x)", 21, "`Q` names a declaration that is not a function"),
+        ("id(x, x)", 21, "`id` takes at most 1 argument"),
+        ("id(.typo(x))", 24, "`id` has no argument named `typo`"),
+        ("id(.v())", 21, "the argument `v` of `id` has no default"),
+        ("$bits(missing)", 27, "`missing` is not a name"),
+        ("$bits(id(x, x))", 27, "`id` takes at most 1 argument"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  localparam Q = 3;
+  function automatic int id(input int v); return v; endfunction
+  function automatic int f(input int x);
+    if (x == 0) f = {expr}; else f = x;
+  endfunction
+  localparam N = f(4), GOOD = id(2);
+endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(errors.len(), 1, "{expr}: {}", found.render());
+        assert!(
+            errors[0].starts_with(&format!("top.sv:5:{column}: {message}")),
+            "{expr}: {}",
+            found.render()
+        );
+        assert!(matches!(
+            &found.design.object(object(&found, "top.N")).kind,
+            ObjKind::Param { value: None, .. }
+        ));
+    }
+}
+
+#[test]
+fn disable_exits_the_named_block_of_a_constant_function() {
+    let found = systemverilog(
+        "module top;
+  function automatic int f(input int x);
+    begin : work
+      f = x;
+      repeat (1) begin : inner
+        if (x == 0) disable work;
+        if (x == 1) disable work.inner;
+        f += 1;
+      end
+      f += 1;
+    end
+    f += 10;
+  endfunction
+  localparam A = f(4), B = f(0), C = f(1);
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [("top.A", 16), ("top.B", 10), ("top.C", 12)] {
+        assert!(matches!(&found.design.object(object(&found, name)).kind,
+            ObjKind::Param { value: Some(value), .. } if *value == Const::int(expected, 32, true)));
+    }
+}
+
+#[test]
+fn disabling_a_function_is_rejected_even_on_an_untaken_path() {
+    for argument in [0, 4] {
+        let found = systemverilog(&format!(
+            "module top;
+  function automatic int f(input int x);
+    begin : work
+      if (x == 0) disable f;
+      f = x + 1;
+    end
+  endfunction
+  localparam N = f({argument});
+endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(
+            errors,
+            ["top.sv:4:19: `disable` in a constant function must target an enclosing named block"],
+            "{}",
+            found.render()
+        );
+        assert!(matches!(
+            &found.design.object(object(&found, "top.N")).kind,
+            ObjKind::Param { value: None, .. }
+        ));
+    }
+}
+
+#[test]
 fn checking_untaken_paths_respects_local_scopes_and_does_not_evaluate_them() {
     let found = systemverilog(
         "module top;
   integer v;
-  function automatic int f(input int x);
+  function automatic int f(input int x = N);
     if (x == 0) begin : unused
       int v = 3;
       for (int i = 0; i < x; i++) v += i;
       return v + N;
     end
+    if (x == 1) return f(.x(N));
+    if (x == 2) return f();
     return x + $bits(v);
   endfunction
   localparam N = f(4);

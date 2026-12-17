@@ -40,7 +40,7 @@ impl Evaluator<'_> {
         };
         if callee.is_system() {
             let name = callee.name().unwrap_or_default().to_owned();
-            let args = self.arguments(call);
+            let args = Self::arguments(call);
             return self.system_function(&name, &args, node.text_range(), want);
         }
         let segments: Vec<String> = callee.segments().collect();
@@ -87,7 +87,7 @@ impl Evaluator<'_> {
     }
 
     /// The arguments of a call, as written.
-    pub(crate) fn arguments(&mut self, call: &ast::Call) -> Vec<ast::Arg> {
+    pub(crate) fn arguments(call: &ast::Call) -> Vec<ast::Arg> {
         call.args()
             .map(|args| args.args().collect())
             .unwrap_or_default()

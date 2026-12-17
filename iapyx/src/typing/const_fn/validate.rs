@@ -1,5 +1,7 @@
 //! Declaration checks that apply even when a constant call skips a statement.
 
+use std::collections::HashMap;
+
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxKind::*, SyntaxNode};
@@ -8,19 +10,41 @@ use crate::typing::scope::{ConstantName, Resolver};
 
 type Error = (TextRange, String);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Local {
+    Variable,
+    Parameter,
+    FunctionResult,
+    Block(TextRange),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Type,
+    Write,
+}
+
 enum Visit {
-    Node(SyntaxNode),
-    Declare { name: String, writable: bool },
+    Node(SyntaxNode, Access),
+    Declare(String, Local),
     LeaveScope(usize),
 }
 
-pub(super) fn body(function: &ast::FunctionDecl, scope: &dyn Resolver) -> Result<(), Error> {
+/// Each disable statement and the enclosing block it exits.
+pub(super) type DisableTargets = HashMap<TextRange, TextRange>;
+
+pub(super) fn body(
+    function: &ast::FunctionDecl,
+    scope: &dyn Resolver,
+) -> Result<DisableTargets, Error> {
+    let mut disable_targets = DisableTargets::new();
     let mut locals: Vec<_> = function
         .ports()
-        .filter_map(|port| port.name().map(|s| (s.to_owned(), true)))
+        .filter_map(|port| port.name().map(|s| (s.to_owned(), Local::Variable)))
         .collect();
     if let Some(name) = function.name() {
-        locals.push((name.to_owned(), true));
+        locals.push((name.to_owned(), Local::FunctionResult));
     }
     // Walk in declaration order, including both arms of a branch. Keep the
     // traversal off the call stack for long expressions.
@@ -28,14 +52,14 @@ pub(super) fn body(function: &ast::FunctionDecl, scope: &dyn Resolver) -> Result
         .syntax()
         .children()
         .filter(|n| matches!(n.kind(), BLOCK_ITEM | STMT))
-        .map(Visit::Node)
+        .map(|node| Visit::Node(node, Access::Read))
         .collect();
     pending.reverse();
     while let Some(visit) = pending.pop() {
-        let node = match visit {
-            Visit::Node(node) => node,
-            Visit::Declare { name, writable } => {
-                locals.push((name, writable));
+        let (node, access) = match visit {
+            Visit::Node(node, access) => (node, access),
+            Visit::Declare(name, kind) => {
+                locals.push((name, kind));
                 continue;
             }
             Visit::LeaveScope(count) => {
@@ -50,7 +74,6 @@ pub(super) fn body(function: &ast::FunctionDecl, scope: &dyn Resolver) -> Result
             WAIT_STMT | WAIT_ORDER_STMT => Some("a wait in a constant function"),
             NONBLOCKING_ASSIGN => Some("a nonblocking assignment in a constant function"),
             PAR_BLOCK => Some("a parallel block in a constant function"),
-            DISABLE_STMT => Some("`disable` in a constant function"),
             EVENT_TRIGGER => Some("an event trigger in a constant function"),
             PROCD_ASSIGN => Some("a procedural continuous assignment in a constant function"),
             _ => None,
@@ -59,19 +82,47 @@ pub(super) fn body(function: &ast::FunctionDecl, scope: &dyn Resolver) -> Result
             return Err((node.text_range(), message.into()));
         }
         match node.kind() {
-            SEQ_BLOCK | FOR_STMT | FOREACH_STMT => pending.push(Visit::LeaveScope(locals.len())),
+            SEQ_BLOCK => {
+                pending.push(Visit::LeaveScope(locals.len()));
+                if let Some(name) = node.child_text(NAME) {
+                    locals.push((name.to_owned(), Local::Block(node.text_range())));
+                }
+            }
+            FOR_STMT | FOREACH_STMT => pending.push(Visit::LeaveScope(locals.len())),
+            DISABLE_STMT => {
+                let statement = ast::DisableStmt::from_syntax(node);
+                let range = statement.syntax().text_range();
+                let block = statement
+                    .target()
+                    .and_then(|path| disable_target(&path, &locals))
+                    .ok_or_else(|| {
+                        (
+                            range,
+                            "`disable` in a constant function must target an enclosing named block"
+                                .to_owned(),
+                        )
+                    })?;
+                disable_targets.insert(range, block);
+                continue;
+            }
             TF_PORT | ATTRIBUTE => continue,
-            PATH_EXPR => check_path(&node, false, &locals, scope)?,
+            PATH_EXPR => check_path(&node, access, &locals, scope)?,
             LVALUE => {
                 if let Some(path) = node.child_node(PATH_EXPR) {
-                    check_path(&path, true, &locals, scope)?;
+                    check_path(&path, Access::Write, &locals, scope)?;
                 }
             }
             _ => {}
         }
         let start = pending.len();
         match node.kind() {
-            CALL => call_children(ast::Call::from_syntax(node), &locals, scope, &mut pending)?,
+            CALL => call_children(
+                ast::Call::from_syntax(node),
+                access,
+                &locals,
+                scope,
+                &mut pending,
+            )?,
             PATTERN_ITEM => {
                 // The target type decides whether a bare key reads an index
                 // or names a struct member. Leave that key to pattern typing.
@@ -83,7 +134,7 @@ pub(super) fn body(function: &ast::FunctionDecl, scope: &dyn Resolver) -> Result
                     item.syntax()
                         .children()
                         .filter(|child| Some(child) != member.as_ref())
-                        .map(Visit::Node),
+                        .map(|node| Visit::Node(node, access)),
                 );
             }
             _ => {
@@ -93,78 +144,230 @@ pub(super) fn body(function: &ast::FunctionDecl, scope: &dyn Resolver) -> Result
                         (VAR_DECL, DECL_ITEM) | (PARAM_DECL, PARAM_ASSIGN)
                     ) {
                         if let Some(name) = child.child_text(NAME) {
-                            pending.push(Visit::Declare {
-                                name: name.to_owned(),
-                                writable: node.kind() == VAR_DECL,
-                            });
+                            let kind = if node.kind() == VAR_DECL {
+                                Local::Variable
+                            } else {
+                                Local::Parameter
+                            };
+                            pending.push(Visit::Declare(name.to_owned(), kind));
                         }
                     }
-                    pending.push(Visit::Node(child));
+                    pending.push(Visit::Node(child, access));
                 }
             }
         }
         pending[start..].reverse();
     }
-    Ok(())
+    Ok(disable_targets)
+}
+
+/// Resolve the first name lexically. Any remaining names must descend
+/// through named blocks enclosing this statement in the same function.
+fn disable_target(path: &ast::PathExpr, locals: &[(String, Local)]) -> Option<TextRange> {
+    let mut segments = path.segments();
+    let first = segments.next()?;
+    let same_name = |left: &str, right: &str| {
+        left.strip_prefix('\\').unwrap_or(left) == right.strip_prefix('\\').unwrap_or(right)
+    };
+    let index = locals
+        .iter()
+        .rposition(|(name, _)| same_name(name, &first))?;
+    let Local::Block(mut target) = locals[index].1 else {
+        return None;
+    };
+    let mut nested = locals[index + 1..]
+        .iter()
+        .filter_map(|(name, local)| match local {
+            Local::Block(range) => Some((name, *range)),
+            _ => None,
+        });
+    for segment in segments {
+        let (name, range) = nested.next()?;
+        if !same_name(name, &segment) {
+            return None;
+        }
+        target = range;
+    }
+    Some(target)
+}
+
+fn local(locals: &[(String, Local)], name: &str) -> Option<Local> {
+    locals
+        .iter()
+        .rev()
+        .find(|(bound, _)| bound == name)
+        .map(|(_, kind)| *kind)
 }
 
 fn call_children(
     call: ast::Call,
-    locals: &[(String, bool)],
+    access: Access,
+    locals: &[(String, Local)],
     scope: &dyn Resolver,
     pending: &mut Vec<Visit>,
 ) -> Result<(), Error> {
-    if let Some(callee) = call.callee() {
-        if callee.segments().nth(1).is_some() {
-            check_path(callee.syntax(), false, locals, scope)?;
+    let Some(callee) = call.callee() else {
+        return Ok(());
+    };
+    let name = callee.name().unwrap_or_default();
+    let args = super::Evaluator::arguments(&call);
+    if callee.segments().nth(1).is_some() {
+        check_path(callee.syntax(), access, locals, scope)?;
+    } else if !callee.is_system() {
+        let binding = local(locals, name);
+        let function = match binding {
+            None | Some(Local::FunctionResult) => scope.function(&[name]),
+            Some(_) => None,
         }
-        let type_query = callee
-            .name()
-            .and_then(|name| name.strip_prefix('$'))
-            .is_some_and(|name| {
-                let name = name.to_ascii_lowercase();
-                name == "bits" || crate::typing::system::is_array_query(&name)
-            });
-        if let Some(args) = call.args() {
-            pending.extend(
-                args.args()
-                    .skip(usize::from(type_query))
-                    .map(|arg| Visit::Node(arg.syntax().clone())),
-            );
-        }
+        .ok_or_else(|| {
+            let message = if binding.is_some() || scope.constant_name(name) != ConstantName::Other {
+                format!("`{name}` names a declaration that is not a function")
+            } else {
+                format!("`{name}` is not a function this scope knows")
+            };
+            (callee.syntax().text_range(), message)
+        })?;
+        let ports: Vec<_> = function.ports().collect();
+        match_arguments(name, &ports, &args, call.syntax().text_range())?;
+    }
+
+    let type_query = callee.is_system()
+        && name.strip_prefix('$').is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name == "bits" || crate::typing::system::is_array_query(&name)
+        });
+    for (index, arg) in args.into_iter().enumerate() {
+        let operand = if type_query && index == 0 {
+            Access::Type
+        } else {
+            access
+        };
+        pending.push(Visit::Node(arg.syntax().clone(), operand));
     }
     Ok(())
 }
 
 fn check_path(
     node: &SyntaxNode,
-    write: bool,
-    locals: &[(String, bool)],
+    access: Access,
+    locals: &[(String, Local)],
     scope: &dyn Resolver,
 ) -> Result<(), Error> {
     let Some(name) = node.child_text(PATH_NAME) else {
         return Ok(());
     };
-    let local = locals.iter().rev().find(|(local, _)| local == name);
+    let local = local(locals, name);
     let hierarchical = node.child_nodes(PATH_NAME).nth(1).is_some();
-    let message = if write {
+    let message = if access == Access::Write {
         if hierarchical && local.is_none() {
             "a constant function shall not assign a hierarchical name".into()
-        } else if !local.is_some_and(|(_, writable)| *writable) {
+        } else if !matches!(local, Some(Local::Variable | Local::FunctionResult)) {
             super::invalid_target(name)
         } else {
             return Ok(());
         }
+    } else if matches!(local, Some(Local::Block(_))) {
+        format!("`{name}` names a block, not a value")
     } else if local.is_some() {
         return Ok(());
     } else {
         match scope.constant_name(name) {
-            ConstantName::Variable => crate::typing::expr::variable_read(name),
+            ConstantName::Variable if access == Access::Read => {
+                crate::typing::expr::variable_read(name)
+            }
             ConstantName::Other if hierarchical => {
                 "a constant function shall not read a hierarchical name".into()
             }
+            ConstantName::Other if scope.function(&[name]).is_some() => {
+                format!("`{name}` names a function: call it with parentheses")
+            }
+            ConstantName::Other => format!("`{name}` is not a name this scope knows"),
             _ => return Ok(()),
         }
     };
     Err((node.text_range(), message))
+}
+
+/// Place actual arguments in declaration order. An empty slot may
+/// use the corresponding formal's default when the call is bound.
+pub(super) fn match_arguments<'a>(
+    name: &str,
+    ports: &[ast::TfPort],
+    args: &'a [ast::Arg],
+    range: TextRange,
+) -> Result<Vec<Option<&'a ast::Arg>>, Error> {
+    let required = ports
+        .iter()
+        .filter(|port| port.default_value().is_none())
+        .count();
+    let arguments = |count: usize| {
+        if required == ports.len() {
+            format!("{count} argument{}", if count == 1 { "" } else { "s" })
+        } else {
+            format!("{required} to {count} arguments")
+        }
+    };
+    if args.len() < required || args.len() > ports.len() {
+        return Err((
+            range,
+            if args.len() > ports.len() {
+                format!(
+                    "`{name}` takes at most {} argument{}",
+                    ports.len(),
+                    if ports.len() == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "`{name}` takes {}, not {}",
+                    arguments(ports.len()),
+                    args.len()
+                )
+            },
+        ));
+    }
+    let mut actuals = vec![None; ports.len()];
+    let mut named = false;
+    for (index, argument) in args.iter().enumerate() {
+        let index = if let Some(port_name) = argument.name() {
+            named = true;
+            let Some(index) = ports.iter().position(|port| port.name() == Some(port_name)) else {
+                return Err((
+                    argument.syntax().text_range(),
+                    format!("`{name}` has no argument named `{port_name}`"),
+                ));
+            };
+            index
+        } else if named {
+            return Err((
+                argument.syntax().text_range(),
+                "a positional argument cannot follow a named argument".into(),
+            ));
+        } else {
+            index
+        };
+        if actuals[index].replace(argument).is_some() {
+            return Err((
+                argument.syntax().text_range(),
+                format!(
+                    "the argument `{}` of `{name}` is supplied twice",
+                    ports[index].name().unwrap_or_default()
+                ),
+            ));
+        }
+    }
+    for (port, actual) in ports.iter().zip(&mut actuals) {
+        *actual = actual.filter(|argument| match argument.expr() {
+            None => false,
+            Some(ast::Expr::Node(ast::ExprKind::Paren(paren))) => paren.inner().is_some(),
+            Some(_) => true,
+        });
+        if actual.is_none() && port.default_value().is_none() {
+            let port_name = port.name().unwrap_or_default();
+            return Err((
+                range,
+                format!("the argument `{port_name}` of `{name}` has no default value"),
+            ));
+        }
+    }
+    Ok(actuals)
 }

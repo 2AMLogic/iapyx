@@ -366,6 +366,23 @@ endmodule"#,
         Language::SystemVerilog,
     ),
     (
+        "a constant function exits its named block",
+        concat!(
+            "module top;\n",
+            "  function automatic integer f(input integer x);\n",
+            "    begin : work\n",
+            "      f = x;\n",
+            "      if (x == 0) disable work;\n",
+            "      f = x + 1;\n",
+            "    end\n",
+            "  endfunction\n",
+            "  localparam A = f(4), B = f(0);\n",
+            "  initial $display(\"%m A=%0d B=%0d\", A, B);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
         "constant function arguments query complete declaration types",
         concat!(
             "module legacy(q);\n",

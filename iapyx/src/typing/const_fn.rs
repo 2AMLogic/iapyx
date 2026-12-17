@@ -32,6 +32,7 @@ enum Flow {
     Returned,
     Broken,
     Continued,
+    Disabled(TextRange),
 }
 
 /// The bindings of one call of a constant function.
@@ -40,6 +41,7 @@ struct Frame {
     name: String,
     bindings: BTreeMap<String, Local>,
     shadowed: Vec<Vec<(String, Option<Local>)>>,
+    disable_targets: validate::DisableTargets,
 }
 
 enum Local {
@@ -161,7 +163,7 @@ impl Evaluator<'_> {
         let Some(name) = function.name() else {
             return self.error(node.text_range(), "the function has no name");
         };
-        let args = self.arguments(call);
+        let args = Self::arguments(call);
         let Some(variables) = self.bind_arguments(function, name, &args, node.text_range(), want)
         else {
             return Self::poison();
@@ -192,13 +194,14 @@ impl Evaluator<'_> {
                 );
             }
         }
-        if let Err((range, message)) = validate::body(function, declaring_scope) {
-            return self.error(range, message);
-        }
+        let disable_targets = match validate::body(function, declaring_scope) {
+            Ok(targets) => targets,
+            Err((range, message)) => return self.error(range, message),
+        };
         // A declaration's initializer can call another constant function too.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
         let result = self
-            .frame(function, name, variables, &return_type)
+            .frame(function, name, variables, &return_type, disable_targets)
             .and_then(|mut frame| frame.run(self, function));
         self.spendings.calls.set(self.spendings.calls.get() - 1);
         Evaluated::new(return_type, result)
@@ -215,7 +218,9 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Option<BTreeMap<String, Binding>> {
         let ports: Vec<ast::TfPort> = function.ports().collect();
-        let actuals = self.match_arguments(name, &ports, args, range)?;
+        let actuals = validate::match_arguments(name, &ports, args, range)
+            .map_err(|(range, message)| self.diags.error(range, message))
+            .ok()?;
         let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
         let mut variables = BTreeMap::new();
         // What the body declares, by name: a port with no type of its own
@@ -239,7 +244,7 @@ impl Evaluator<'_> {
         // A port with no type of its own has the type of the port before it,
         // as `input int a, b` makes `b` an `int` too (IEEE 1800-2017 §13.3).
         let mut previous = DataType::logic();
-        for (port, actual) in ports.iter().zip(actuals) {
+        for (port, supplied) in ports.iter().zip(actuals) {
             let Some(port_name) = port.name().map(str::to_owned) else {
                 continue;
             };
@@ -270,23 +275,12 @@ impl Evaluator<'_> {
                 return None;
             }
             let ctx = Context::of_target(&port_type);
-            let supplied = actual.filter(|argument| match argument.expr() {
-                None => false,
-                Some(ast::Expr::Node(ast::ExprKind::Paren(paren))) => paren.inner().is_some(),
-                Some(_) => true,
-            });
             let supplied_range = supplied.map_or(range, |argument| argument.syntax().text_range());
             let evaluated = if let Some(argument) = supplied {
                 self.argument(argument, ctx, want)
-            } else if let Some(default) = port.default_value() {
-                self.in_scope(declaring_scope)
-                    .value_of_node(&default, ctx, want)
             } else {
-                self.diags.error(
-                    range,
-                    format!("the argument `{port_name}` of `{name}` has no default value"),
-                );
-                return None;
+                self.in_scope(declaring_scope)
+                    .value_of_node(&port.default_value()?, ctx, want)
             };
             if evaluated.ty == DataType::Error {
                 return None;
@@ -320,82 +314,6 @@ impl Evaluator<'_> {
         Some(variables)
     }
 
-    /// Place actual arguments in declaration order. An empty slot may
-    /// use the corresponding formal's default when the call is bound.
-    fn match_arguments<'a>(
-        &mut self,
-        name: &str,
-        ports: &[ast::TfPort],
-        args: &'a [ast::Arg],
-        range: TextRange,
-    ) -> Option<Vec<Option<&'a ast::Arg>>> {
-        let required = ports
-            .iter()
-            .filter(|port| port.default_value().is_none())
-            .count();
-        let arguments = |count: usize| {
-            if required == ports.len() {
-                format!("{count} argument{}", if count == 1 { "" } else { "s" })
-            } else {
-                format!("{required} to {count} arguments")
-            }
-        };
-        if args.len() < required || args.len() > ports.len() {
-            self.diags.error(
-                range,
-                if args.len() > ports.len() {
-                    format!(
-                        "`{name}` takes at most {} argument{}",
-                        ports.len(),
-                        if ports.len() == 1 { "" } else { "s" }
-                    )
-                } else {
-                    format!(
-                        "`{name}` takes {}, not {}",
-                        arguments(ports.len()),
-                        args.len()
-                    )
-                },
-            );
-            return None;
-        }
-        let mut actuals = vec![None; ports.len()];
-        let mut named = false;
-        for (index, argument) in args.iter().enumerate() {
-            let index = if let Some(port_name) = argument.name() {
-                named = true;
-                let Some(index) = ports.iter().position(|port| port.name() == Some(port_name))
-                else {
-                    self.diags.error(
-                        argument.syntax().text_range(),
-                        format!("`{name}` has no argument named `{port_name}`"),
-                    );
-                    return None;
-                };
-                index
-            } else if named {
-                self.diags.error(
-                    argument.syntax().text_range(),
-                    "a positional argument cannot follow a named argument",
-                );
-                return None;
-            } else {
-                index
-            };
-            if actuals[index].replace(argument).is_some() {
-                self.diags.error(
-                    argument.syntax().text_range(),
-                    format!(
-                        "the argument `{}` of `{name}` is supplied twice",
-                        ports[index].name().unwrap_or_default()
-                    ),
-                );
-                return None;
-            }
-        }
-        Some(actuals)
-    }
-
     /// Initialize the locals and the implicit result after the arguments bind.
     fn frame(
         &mut self,
@@ -403,6 +321,7 @@ impl Evaluator<'_> {
         name: &str,
         variables: BTreeMap<String, Binding>,
         return_type: &DataType,
+        disable_targets: validate::DisableTargets,
     ) -> Option<Frame> {
         let mut frame = Frame {
             name: name.to_owned(),
@@ -411,6 +330,7 @@ impl Evaluator<'_> {
                 .map(|(name, binding)| (name, Local::Variable(binding)))
                 .collect(),
             shadowed: Vec::new(),
+            disable_targets,
         };
         frame.bind(
             name.to_owned(),
@@ -693,6 +613,7 @@ impl Frame {
                 for inner in block.statements() {
                     match frame.execute(evaluator, &inner)? {
                         Flow::Next => {}
+                        Flow::Disabled(target) if block.syntax().text_range() == target => break,
                         other => return Ok(other),
                     }
                 }
@@ -729,7 +650,7 @@ impl Frame {
                     self.step(evaluator, range)?;
                     match self.body(evaluator, statement.body())? {
                         Flow::Broken => break Ok(Flow::Next),
-                        Flow::Returned => break Ok(Flow::Returned),
+                        exit @ (Flow::Returned | Flow::Disabled(_)) => break Ok(exit),
                         Flow::Next | Flow::Continued => {}
                     }
                 }
@@ -738,7 +659,7 @@ impl Frame {
                 self.step(evaluator, range)?;
                 match self.body(evaluator, statement.body())? {
                     Flow::Broken => break Ok(Flow::Next),
-                    Flow::Returned => break Ok(Flow::Returned),
+                    exit @ (Flow::Returned | Flow::Disabled(_)) => break Ok(exit),
                     Flow::Next | Flow::Continued => {}
                 }
                 let Some(condition) = statement.condition() else {
@@ -765,7 +686,7 @@ impl Frame {
                     self.step(evaluator, range)?;
                     match self.body(evaluator, statement.body())? {
                         Flow::Broken => break,
-                        Flow::Returned => return Ok(Flow::Returned),
+                        exit @ (Flow::Returned | Flow::Disabled(_)) => return Ok(exit),
                         Flow::Next | Flow::Continued => {}
                     }
                 }
@@ -775,8 +696,8 @@ impl Frame {
                 self.step(evaluator, range)?;
                 match self.body(evaluator, statement.body())? {
                     Flow::Broken => break Ok(Flow::Next),
-                    Flow::Returned => return Ok(Flow::Returned),
-                    _ => {}
+                    exit @ (Flow::Returned | Flow::Disabled(_)) => return Ok(exit),
+                    Flow::Next | Flow::Continued => {}
                 }
             },
             ast::StmtKind::Blocking(assignment) => self.assign(evaluator, assignment, range),
@@ -811,7 +732,10 @@ impl Frame {
             ast::StmtKind::Wait(_) | ast::StmtKind::WaitOrder(_) => {
                 fail(evaluator, range, "a wait in a constant function")
             }
-            ast::StmtKind::Disable(_) => fail(evaluator, range, "`disable` in a constant function"),
+            ast::StmtKind::Disable(statement) => {
+                let target = self.disable_targets[&statement.syntax().text_range()];
+                Ok(Flow::Disabled(target))
+            }
             ast::StmtKind::Trigger(_) => {
                 fail(evaluator, range, "an event trigger in a constant function")
             }
@@ -902,7 +826,7 @@ impl Frame {
             self.step(evaluator, range)?;
             match self.body(evaluator, statement.body())? {
                 Flow::Broken => break,
-                Flow::Returned => return Ok(Flow::Returned),
+                exit @ (Flow::Returned | Flow::Disabled(_)) => return Ok(exit),
                 Flow::Next | Flow::Continued => {}
             }
             for step in &steps {
