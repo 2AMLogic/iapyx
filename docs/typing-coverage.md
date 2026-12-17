@@ -711,11 +711,14 @@ compared with Verilator alone.
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-17, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 891 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,506 comparisons with zero mismatches, the 18 calls
+  Across 897 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.054 made 1,518 comparisons with zero mismatches, the 18 calls
   of `array_element_assignments_match_both_references` 36 more, and the 14
-  calls of `struct_member_assignments_match_both_references` 28 more. The
-  command is in [`tools/oracle/README.md`](../tools/oracle/README.md).
+  calls of `struct_member_assignments_match_both_references` 28 more.
+  `known_expressions_match_both_references` asserts these two totals against
+  this record, so an added case fails the test until the record is made
+  again. The command is in
+  [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table
 
