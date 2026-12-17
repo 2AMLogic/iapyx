@@ -2733,6 +2733,38 @@ fn struct_pattern_defaults_initialize_vectors_of_signed_scalar_bits() {
 }
 
 #[test]
+fn struct_pattern_keys_compare_escaped_and_plain_identifiers_as_one_name() {
+    // An escaped member name is the member a plain key names, not a type.
+    let scope = scope_of_sv(
+        "typedef int word_t; typedef struct { int \\word_t ; int other; } pair_t; \
+         localparam pair_t P = '{word_t: 1, default: 2};",
+    );
+    assert_eq!(eval_sv(&scope, "P.other").to_i128(), Some(2));
+    // An escaped key names the same member as the plain spelling.
+    let scope = scope_of_sv(
+        "typedef struct { int word; int other; } pair_t; \
+         localparam pair_t P = '{\\word : 1, default: 2};",
+    );
+    assert_eq!(eval_sv(&scope, "P.word").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "P.other").to_i128(), Some(2));
+    // An escaped key still names a typedef declared with a plain name, and a
+    // plain key a typedef declared with an escaped name.
+    for (typedef, member) in [
+        ("typedef int word_t;", "word_t"),
+        ("typedef int \\word_t ;", "\\word_t "),
+    ] {
+        for key in ["\\word_t ", "word_t"] {
+            let scope = scope_of_sv(&format!(
+                "{typedef} typedef struct {{ {member} a; byte b; }} pair_t; \
+                 localparam pair_t P = '{{{key}: 1, default: 2}};"
+            ));
+            assert_eq!(eval_sv(&scope, "P.a").to_i128(), Some(1), "{typedef} {key}");
+            assert_eq!(eval_sv(&scope, "P.b").to_i128(), Some(2), "{typedef} {key}");
+        }
+    }
+}
+
+#[test]
 fn struct_pattern_keys_match_predefined_integers_to_vectors_of_signed_scalar_bits() {
     let scope = scope_of_sv(
         "typedef logic signed sbit_t; typedef sbit_t [63:0] word_t; \
