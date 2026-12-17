@@ -1331,6 +1331,27 @@ fn generate_case_matches_strings_and_nested_probes_see_the_loop_index() {
     );
 }
 
+/// A probe reads a select of a two-state parameter as `0` outside the range
+/// and at an unknown index, and an element of a two-state array read out of
+/// range as `0`; a four-state parameter reads `x` (IEEE 1800-2017 §11.5.1).
+#[test]
+fn a_probe_reads_a_select_of_a_two_state_parameter_as_zero_outside_its_range() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam bit [7:0] BB = 8'hA5;\n",
+        "  localparam logic [7:0] LL = 8'hA5;\n",
+        "  localparam int A[2] = '{1, 2};\n",
+        "  initial $display(\"%m %0d %0d %0d %0d %0d %0d\", BB[9], BB[2'bxx], A[2], LL[9], LL[2'bxx], A[1]);\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(design.probe_lines().unwrap(), ["top 0 0 0 x x 2"]);
+}
+
 #[test]
 fn multidimensional_packed_parameters_report_their_source_location() {
     let design = design(concat!(

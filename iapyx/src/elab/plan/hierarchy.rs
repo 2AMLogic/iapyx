@@ -13,7 +13,7 @@ use iapyx_syntax::syntax_kind::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
 use iapyx_value::{width::expression_sign, Bit};
 
-use super::eval::{self, Constants};
+use super::eval::{self, Constant, Constants};
 use super::param::{self, Declared, ParamType, ResolvedType};
 use super::value::Value;
 use super::{
@@ -352,20 +352,21 @@ impl Context<'_> {
     /// that enclose it up to its module instance: a loop index at its
     /// iteration, a parameter, resolved first, or, in the expression of a
     /// specparam, another specparam.
-    fn find(
-        &mut self,
-        name: &str,
-        at: Option<&SyntaxNode>,
-    ) -> Option<(Value, Option<(i128, i128)>)> {
+    fn find(&mut self, name: &str, at: Option<&SyntaxNode>) -> Option<Constant> {
         use const_fn::Declaration;
         let name = super::simple_name(name);
         let declared = self.builder.declaration(self.design, self.scope, &name);
         let error = match declared {
-            Some((_, Declaration::Index(value))) => return Some((Value::integer(value), None)),
+            Some((_, Declaration::Index(value))) => return Some(Constant::index(value)),
             Some((id, Declaration::Parameter(index))) => {
                 self.builder.resolve(self.design, id, index, at);
                 let param = &self.builder.scopes[id].params[index];
-                return Some((param.resolved.clone()?, param.ty.range()));
+                let ty = &param.ty;
+                return Some(Constant {
+                    value: param.resolved.clone()?,
+                    range: ty.range(),
+                    two_state: ty.two_state(),
+                });
             }
             Some((id, Declaration::Specparam { index, declared })) => {
                 let at = at?;
@@ -379,7 +380,12 @@ impl Context<'_> {
                     self.builder
                         .resolve_specparam(self.design, id, index, Some(at));
                     let specparam = &self.builder.scopes[id].specparams[index];
-                    return Some((specparam.resolved.clone()?, specparam.ty.as_ref()?.range()));
+                    let ty = specparam.ty.as_ref()?;
+                    return Some(Constant {
+                        value: specparam.resolved.clone()?,
+                        range: ty.range(),
+                        two_state: ty.two_state(),
+                    });
                 } else {
                     crate::typing::specparam_read(&name)
                 }
@@ -399,12 +405,12 @@ impl Context<'_> {
 }
 
 impl Constants for Context<'_> {
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant> {
         self.find(name, Some(at))
     }
 
     fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.find(name, None).map(|(value, _)| value)
+        self.find(name, None).map(|constant| constant.value)
     }
 
     fn specparam_bits(

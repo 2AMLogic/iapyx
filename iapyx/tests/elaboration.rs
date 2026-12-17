@@ -14,6 +14,7 @@ use iapyx::design::{
 use iapyx::elab::{elaborate, Elaborated, SourceFile};
 use iapyx_preproc::{preprocess_with, Loader, Options as Preprocess, Preprocessed};
 use iapyx_syntax::{parse, Language};
+use iapyx_value::{Bit, Vec4};
 
 /// Elaborates text read as Verilog-2005 from one file.
 fn plain(text: &str) -> Elaborated {
@@ -1587,6 +1588,38 @@ fn generated_instances_use_their_evaluated_parameters_and_parent_scope() {
     assert_eq!(paths, ["top.g[0]", "top.g[1]"]);
 }
 
+/// A generate block has no module definition, so a net, a variable or an
+/// event it declares is declared at once in the block: no port of a
+/// header that lists names collects it.
+#[test]
+fn a_generate_block_declares_its_nets_variables_and_events_at_once() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  if (1) begin : g\n",
+        "    wire w;\n",
+        "    reg r;\n",
+        "    event e;\n",
+        "    initial @(e) r = w;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let design = &found.design;
+    let Some(Found::Scope(block)) = design.find("top.g") else {
+        panic!("no generate block: {}", found.render());
+    };
+    for (name, kind) in [
+        ("w", ObjKind::Net(NetType::Wire)),
+        ("r", ObjKind::Var),
+        ("e", ObjKind::Event),
+    ] {
+        let declared = design.object(object(&found, &format!("top.g.{name}")));
+        assert_eq!(declared.kind, kind, "{name}");
+        assert_eq!(declared.scope, block, "{name}");
+        assert!(design.find(&format!("top.{name}")).is_none(), "{name}");
+    }
+}
+
 /// A type parameter, an unpacked array parameter and a `string` parameter
 /// are read into the design: the type parameter names the type of the
 /// declarations that use it, the array holds its elements in order, and the
@@ -1718,6 +1751,72 @@ fn type_array_and_string_parameters_are_read_into_the_design() {
     };
     assert_eq!(design.object_path(source), "top.U");
     assert!(written("top.n").is_empty());
+}
+
+/// A select of a two-state constant reads `0` where one of a four-state
+/// constant reads `x`: a bit past the declared range, a part of it, inside
+/// or beyond either end of it, an index with an `x` or a `z`, and an
+/// element of an array read out of range, which gives the default of the
+/// element type (IEEE 1800-2017 §11.5.1).
+#[test]
+fn a_select_of_a_two_state_constant_past_its_range_reads_zero() {
+    let top = concat!(
+        "module top;\n",
+        "  localparam bit [7:0] BB = 8'hA5;\n",
+        "  localparam logic [7:0] LL = 8'hA5;\n",
+        "  localparam int IN = 32'h5A5A5A5A;\n",
+        "  localparam integer N = 32'd1;\n",
+        "  localparam int A[2] = '{1, 2};\n",
+        "  localparam logic [31:0] L[2] = '{1, 2};\n",
+        "  localparam P1 = BB[9];\n",
+        "  localparam P2 = BB[9:6];\n",
+        "  localparam P3 = BB[3:-2];\n",
+        "  localparam P4 = IN[40];\n",
+        "  localparam P5 = N[40];\n",
+        "  localparam P6 = A[2];\n",
+        "  localparam P7 = BB[2'bxx];\n",
+        "  localparam Q1 = LL[9];\n",
+        "  localparam Q2 = LL[9:6];\n",
+        "  localparam Q3 = LL[3:-2];\n",
+        "  localparam Q6 = L[2];\n",
+        "  localparam Q7 = LL[2'bxx];\n",
+        "  wire [BB[9]:0] w;\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let bits = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param {
+            value: Some(Const::Int { value, .. }),
+            ..
+        } => value.clone(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    for (path, expected) in [
+        ("top.P1", "0"),
+        ("top.P2", "0010"),
+        ("top.P3", "010100"),
+        ("top.P4", "0"),
+        ("top.P5", "x"),
+        ("top.P7", "0"),
+        ("top.Q1", "x"),
+        ("top.Q2", "xx10"),
+        ("top.Q3", "0101xx"),
+        ("top.Q7", "x"),
+    ] {
+        assert_eq!(bits(path), Vec4::parse(expected).unwrap(), "{path}");
+    }
+    assert_eq!(bits("top.P6"), Vec4::filled(32, Bit::Zero));
+    assert_eq!(bits("top.Q6"), Vec4::filled(32, Bit::X));
+    // A declaration range reads the same select through the design.
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(0, 0)]
+    );
 }
 
 #[test]
