@@ -126,6 +126,19 @@ impl Value {
         std::str::from_utf8(self.as_bytes()?).ok()
     }
 
+    /// The string payload beyond the bytes per string already counted by
+    /// the caller's width estimate, including strings in aggregate members.
+    pub(crate) fn additional_string_bits(&self, included_bytes: usize) -> u128 {
+        match self {
+            Value::Str(bytes) => bytes.len().saturating_sub(included_bytes) as u128 * 8,
+            Value::Array(parts) | Value::Struct(parts) => parts
+                .iter()
+                .map(|part| part.additional_string_bits(included_bytes))
+                .sum(),
+            Value::Int(_, _) | Value::Real(_) => 0,
+        }
+    }
+
     /// Whether the value is not known: an integral value with an `x` or a
     /// `z`, a real that is NaN, or an aggregate with a part that is not
     /// known.
