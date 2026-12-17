@@ -154,6 +154,13 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
     while let DataType::Enum(enumeration) = ty {
         ty = &enumeration.base;
     }
+    // Walk each packed dimension down to the struct's implicit bit range.
+    if matches!(ty, DataType::PackedArray(array) if array.has_struct_elements()) {
+        while let DataType::PackedArray(array) = ty {
+            dimensions.extend(array.dims.iter().copied().map(Dimension::Fixed));
+            ty = &array.element;
+        }
+    }
     dimensions.extend(ty.packed_dims().iter().copied().map(Dimension::Fixed));
     let implicit_width = match ty {
         DataType::Vector(vector) if vector.element.width() > 1 => Some(vector.element.width()),
@@ -206,23 +213,27 @@ impl Evaluator<'_> {
         range: TextRange,
         want: bool,
     ) -> Evaluated {
-        if want {
-            return self.error(
-                range,
-                format!("`${name}` is not a constant system function"),
-            );
-        }
         let ty = match name {
-            "time" => DataType::time(),
-            "realtime" => DataType::realtime(),
-            "stime" | "urandom" | "urandom_range" => DataType::vector(32, Sign::Unsigned),
+            "time" => Some(DataType::time()),
+            "realtime" => Some(DataType::realtime()),
+            "stime" | "urandom" | "urandom_range" => Some(DataType::vector(32, Sign::Unsigned)),
             "random" | "fopen" | "feof" | "fgetc" | "ferror" | "fscanf" | "sscanf"
             | "test$plusargs" | "value$plusargs" | "dist_uniform" | "dist_normal"
             | "dist_exponential" | "dist_poisson" | "dist_chi_square" | "dist_t"
-            | "dist_erlang" => DataType::int(),
-            _ => {
-                return self.unsupported(range, format!("the system function `${name}`"));
+            | "dist_erlang" => Some(DataType::int()),
+            _ => None,
+        };
+        if want {
+            let message = format!("`${name}` is not a constant system function");
+            if self.probing_slice_base && ty.is_some() {
+                self.diags.runtime_value_error(range, message);
+            } else {
+                self.diags.error(range, message);
             }
+            return Evaluated::error();
+        }
+        let Some(ty) = ty else {
+            return self.unsupported(range, format!("the system function `${name}`"));
         };
         for arg in args {
             if self.type_or_expression(arg).ty == DataType::Error {

@@ -157,6 +157,9 @@ pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
     /// The same lexical scope with only declaration-time values visible.
     pub(crate) constant_scope: &'a dyn Resolver,
+    /// A runtime system call can supply a variable slice base. A called
+    /// function checks its own declarations and body in a fresh scope.
+    pub(super) probing_slice_base: bool,
     pub(crate) diags: &'a mut Diagnostics,
     pub(crate) spendings: Rc<Spendings>,
     pub(crate) options: Options,
@@ -177,6 +180,7 @@ impl<'a> Evaluator<'a> {
         Self {
             scope,
             constant_scope: scope,
+            probing_slice_base: false,
             diags,
             spendings: Rc::new(Spendings::default()),
             options,
@@ -282,6 +286,7 @@ impl<'a> Evaluator<'a> {
         Evaluator {
             scope,
             constant_scope: scope,
+            probing_slice_base: false,
             diags: self.diags,
             spendings: Rc::clone(&self.spendings),
             options: self.options,

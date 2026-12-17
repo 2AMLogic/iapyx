@@ -182,6 +182,7 @@ impl Evaluator<'_> {
             return Evaluated::new(return_type, None);
         }
         if self.spendings.calls.get() >= self.options.max_call_depth {
+            self.diags.evaluation_limited = true;
             return self.error(
                 node.text_range(),
                 format!(
@@ -206,7 +207,11 @@ impl Evaluator<'_> {
         }
         let disable_targets = match validate::body(function, declaring_scope) {
             Ok(targets) => targets,
-            Err((range, message)) => return self.error(range, message),
+            Err(validate::BodyError::Invalid(range, message)) => return self.error(range, message),
+            Err(validate::BodyError::VariableRead(range, message)) => {
+                self.diags.runtime_value_error(range, message);
+                return Self::poison();
+            }
         };
         // A declaration's initializer can call another constant function too.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
@@ -546,6 +551,7 @@ impl Frame {
         let steps = evaluator.spendings.steps.get() + 1;
         evaluator.spendings.steps.set(steps);
         if steps > evaluator.options.max_steps {
+            evaluator.diags.evaluation_limited = true;
             fail(
                 evaluator,
                 range,
@@ -1114,9 +1120,9 @@ impl Frame {
                 .read(evaluator, |inner| inner.selection(&ty, select, true))
                 .map_err(|_| ())?
             {
-                Selected::Bits(selection, width) => {
+                Selected::Bits(selection, selected_type) => {
                     path.push(selection);
-                    ty = Evaluator::selected_type(&ty, width);
+                    ty = selected_type;
                 }
                 Selected::Element(_) => {
                     evaluator.diags.unsupported(
@@ -1146,7 +1152,7 @@ impl Frame {
         };
         for selection in path {
             let bits = value.bits().ok_or(())?;
-            value = Value::Int(selection.of(bits), Sign::Unsigned);
+            value = selection.read(bits);
         }
         Ok(value)
     }
