@@ -1127,7 +1127,7 @@ impl Elaborator<'_> {
         let object = self.design().object(id);
         if matches!(object.kind, ObjKind::Specparam { .. }) {
             if let Some(message) = plan::specparam_order_error(&object.name, object.loc, loc) {
-                self.error(Code::Undeclared, loc, message);
+                self.error(Code::Parameter, loc, message);
                 return false;
             }
         }

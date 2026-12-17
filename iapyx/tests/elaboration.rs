@@ -2241,6 +2241,10 @@ fn module_body_specparams_must_precede_their_uses() {
         "initial $display(@D); specparam D=2;",
         "initial #@D $display(1); specparam D=2;",
         "wire w; assign #@D w=1; specparam D=2;",
+        "wire #@D w; specparam D=2;",
+        "wire w; not #(@D) gate1(w, 1'b0); specparam D=2;",
+        "leaf #(@D) u(); specparam D=2;",
+        "leaf u(.@D); specparam D=2;",
         "if (1) begin wire w; assign #@D w=1; end specparam D=2;",
         "localparam N = $bits(1'b0 + @D); specparam [7:0] D=2;",
         "wire [$bits(@D)-1:0] w; specparam [7:0] D=2;",
@@ -2249,7 +2253,10 @@ fn module_body_specparams_must_precede_their_uses() {
         "function integer f(input integer x); return x; endfunction localparam K=f(0); specparam A=f(@D); specparam D=2;",
     ] {
         let column = statement.find('@').unwrap() + 1;
-        let program = format!("module top;\n{}\nendmodule", statement.replace('@', ""));
+        let program = format!(
+            "module top;\n{}\nendmodule\nmodule leaf #(parameter K=1)(input wire D); endmodule",
+            statement.replace('@', "")
+        );
         let found = systemverilog(&program);
         assert_eq!(
             problems(&found, Severity::Error),

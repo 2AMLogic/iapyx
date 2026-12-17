@@ -327,7 +327,7 @@ impl Elaborator<'_> {
                     // `.name` stands for `.name(name)`; `.name()` connects
                     // nothing.
                     let name = connection.name().unwrap_or_default();
-                    match self.resolve(ctx, name, loc) {
+                    match self.resolve(ctx, name, self.name_loc(node)) {
                         Some(object) => Some(self.builder.add_expr(Expr {
                             kind: ExprKind::Ref(object),
                             loc,
