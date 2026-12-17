@@ -937,6 +937,50 @@ fn interface_ports_agree_with_verilator() {
             ours: &["index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (p[i+2].x in the generate block `top.u.g[0]`)"],
         },
         Port {
+            name: "forwarding_a_port_subarray",
+            program: concat!(
+                "interface bus; wire x; modport mp(input x); endinterface\n",
+                "module leaf(bus p[3]); wire z = p[0].x; endmodule\n",
+                "module mid(bus q[2][3]); leaf plain(.p(q[1])); leaf view(.p(q[1].mp)); endmodule\n",
+                "module top; bus a[2][3](); mid m(.q(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "index_of_a_forwarded_port_subarray_out_of_range",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[3]); wire z = p[0].x; endmodule\n",
+                "module mid(bus q[2][3]); leaf u(.p(q[2])); endmodule\n",
+                "module top; bus a[2][3](); mid m(.q(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `q` is out of range: its elements are indexed from 0 to 1 (q[2])"],
+        },
+        Port {
+            name: "index_of_a_forwarded_port_subarray_modport_out_of_range",
+            program: concat!(
+                "interface bus; wire x; modport mp(input x); endinterface\n",
+                "module leaf(bus p[3]); wire z = p[0].x; endmodule\n",
+                "module mid(bus q[2][3]); leaf u(.p(q[2].mp)); endmodule\n",
+                "module top; bus a[2][3](); mid m(.q(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `q` is out of range: its elements are indexed from 0 to 1 (q[2].mp)"],
+        },
+        Port {
+            name: "index_of_a_known_dimension_next_to_a_package_bound",
+            program: concat!(
+                "package pk; parameter N=3; endpackage\n",
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2][pk::N]); wire z = p[2][0].x; endmodule\n",
+                "module top; bus a[2][3](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (p[2][0].x)"],
+        },
+        Port {
             name: "modport_of_an_array_element",
             program: concat!(
                 "interface bus; wire x; modport m(input x); endinterface\n",

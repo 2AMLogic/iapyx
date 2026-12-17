@@ -308,8 +308,8 @@ enum Head {
     /// upward search (§23.8) or through a generic interface port (§25.3.3):
     /// what each instance found, in the order of the instance tree.
     Each(Vec<(InstanceId, Option<Cursor>)>),
-    /// A lexical path descending from several instances. Its target is
-    /// usually shared, but a port along the path may have different bindings.
+    /// A lexical path read in several instances. Its target can vary with
+    /// a port binding or with the value of an index.
     Downward(Vec<(InstanceId, Option<Cursor>)>),
 }
 
@@ -618,6 +618,14 @@ impl Resolved {
             through: None,
             array: None,
         }
+    }
+
+    /// A lexical reference needs site records only when its targets differ.
+    fn compact_sites(mut self) -> Self {
+        if self.sites.iter().all(|site| site.target == self.target) {
+            self.sites.clear();
+        }
+        self
     }
 }
 
@@ -2217,49 +2225,39 @@ impl Builder {
                             .cursor_of(symbol, site)
                             .and_then(|cursor| self.array_at(&cursor, first));
                         let mut resolved = Resolved::single(Some(Target::Symbol(symbol)), site);
-                        resolved.array = array;
-                        // The array may be the last name of a hierarchical
-                        // reference, as the actual of an interface port is:
-                        // an instance select selects an element of it (§23.6).
-                        if !first.selects.is_empty() {
+                        let sites = self.reference_sites(scope, &site);
+                        if !first.selects.is_empty() && !sites.is_empty() {
                             let text = parsed.text();
-                            // Each reading instance pairs the declaration it
-                            // reaches with the index it reads (§23.6).
-                            let outside = self
-                                .reference_sites(scope, &site)
-                                .to_vec()
-                                .into_iter()
-                                .find_map(|reading| {
-                                    // A local loop name denotes the loop in each
-                                    // reading instance. An instance array needs a
-                                    // concrete instance cursor for its declaration.
-                                    let cursor_site = match self.symbols[symbol].kind {
-                                        SymbolKind::Instance { .. } => Some(reading),
-                                        _ => site,
+                            let found = sites
+                                .iter()
+                                .map(|&reading| {
+                                    let cursor = self
+                                        .cursor_of(symbol, Some(reading))
+                                        .unwrap_or(Cursor::Symbol(symbol));
+                                    (reading, Some(cursor))
+                                })
+                                .collect();
+                            resolved = self
+                                .follow_each(found, &text, true, |this, cursor, text, sites| {
+                                    let read_in = ReadIn {
+                                        scope,
+                                        sites,
+                                        pinned: false,
                                     };
-                                    self.cursor_of(symbol, cursor_site)
-                                        .filter(|cursor| {
-                                            self.indexed(cursor, first, &text).is_none()
-                                        })
-                                        .and_then(|cursor| {
-                                            self.outside(
-                                                &cursor,
-                                                first,
-                                                &text,
-                                                ReadIn {
-                                                    scope,
-                                                    sites: std::slice::from_ref(&reading),
-                                                    pinned: false,
-                                                },
-                                            )
-                                        })
-                                });
-                            if let Some(problem) = outside {
-                                let (range, message) = problem.diagnostic(first);
-                                self.error(file, range, message);
-                                return Resolved::single(None, None);
-                            }
+                                    match this.outside_last(&cursor, first, text, usage, read_in) {
+                                        Some(problem) => {
+                                            let (range, message) = problem.diagnostic(first);
+                                            this.error(file, range, message);
+                                            Resolved::single(None, None)
+                                        }
+                                        None => {
+                                            Resolved::single(Some(Target::Symbol(symbol)), site)
+                                        }
+                                    }
+                                })
+                                .compact_sites();
                         }
+                        resolved.array = resolved.target.and(array);
                         resolved
                     }
                     Err(miss) => {
@@ -2278,7 +2276,7 @@ impl Builder {
             sites: &sites,
             pinned: false,
         };
-        let head = match first.keyword {
+        let mut head = match first.keyword {
             Some("local") if parsed.links[0] == Link::Scope => {
                 self.downward(scope, site, |site| Some(Cursor::Scope(scope, site)))
             }
@@ -2310,23 +2308,40 @@ impl Builder {
             }
             _ => self.head(scope, file, &text, first, site),
         };
+        // Even readers that reach the same declaration can supply different
+        // indices. Keep their results separate until the diagnostics are
+        // combined.
+        let indexed = parsed
+            .segments
+            .iter()
+            .any(|segment| !segment.selects.is_empty());
+        if indexed && sites.len() > 1 {
+            if let Head::Lexical(Some(cursor)) = &head {
+                head = Head::Downward(
+                    sites
+                        .iter()
+                        .map(|&site| (site, Some(cursor.clone())))
+                        .collect(),
+                );
+            }
+        }
+        let read = |this: &mut Self, cursor, text: &str, sites: &[InstanceId]| {
+            this.follow(
+                cursor,
+                parsed,
+                file,
+                text,
+                usage,
+                ReadIn { sites, ..read_in },
+            )
+        };
         match head {
             Head::Lexical(None) => Resolved::single(None, None),
-            Head::Lexical(Some(cursor)) => self.follow(cursor, parsed, file, &text, usage, read_in),
-            Head::Each(found) => self.follow_each(found, parsed, file, &text, usage, read_in),
-            Head::Downward(found) => {
-                let mut resolved = self.follow_each(found, parsed, file, &text, usage, read_in);
-                // Keep the compact lexical reference when every site found
-                // the same declaration.
-                if resolved
-                    .sites
-                    .iter()
-                    .all(|site| site.target == resolved.target)
-                {
-                    resolved.sites.clear();
-                }
-                resolved
-            }
+            Head::Lexical(Some(cursor)) => read(self, cursor, &text, &sites),
+            Head::Each(found) => self.follow_each(found, &text, indexed, read),
+            Head::Downward(found) => self
+                .follow_each(found, &text, indexed, read)
+                .compact_sites(),
         }
     }
 
@@ -2371,8 +2386,13 @@ impl Builder {
                     && matches!(problem, IndexProblem::Missing(_))
                     && matches!(current, Cursor::Instance(_) | Cursor::Interface { .. })
                 {
-                    match self.step_member(current, segment, file, text, false) {
+                    match self.step_member(current.clone(), segment, file, text, false) {
                         view @ Some(Cursor::Modport(..)) => {
+                            if let Some(problem) = self.outside(&current, previous, text, read_in) {
+                                let (range, message) = problem.diagnostic(previous);
+                                self.error(file, range, message);
+                                return Resolved::single(None, last_instance);
+                            }
                             cursor = view;
                             break;
                         }
@@ -2408,15 +2428,12 @@ impl Builder {
                 Link::Member => self.step_member(current, segment, file, text, call),
             };
         }
-        // The last name's own index selects an element too (§23.6); a range
-        // or a missing index of an array port is left to its connection.
+        // The last name's own index selects an element too (§23.6).
         if let Some((current, last)) = cursor.as_ref().zip(parsed.segments.last()) {
-            if parsed.segments.len() > 1 && self.indexed(current, last, text).is_none() {
-                if let Some(problem) = self.outside(current, last, text, read_in) {
-                    let (range, message) = problem.diagnostic(last);
-                    self.error(file, range, message);
-                    return Resolved::single(None, last_instance);
-                }
+            if let Some(problem) = self.outside_last(current, last, text, usage, read_in) {
+                let (range, message) = problem.diagnostic(last);
+                self.error(file, range, message);
+                return Resolved::single(None, last_instance);
             }
         }
         let target = cursor.as_ref().map(|cursor| match cursor {
@@ -2602,37 +2619,21 @@ impl Builder {
             )
     }
 
-    /// Reads the names after the first from what each instance found. The
-    /// instances that found the same thing are read together, once; a
-    /// diagnostic of some of the instances and not all names them. `read_in`
-    /// is where the name is written; each group reads it in its own instances.
+    /// Reads the path from what each instance found. Readers with the same
+    /// cursor can share a result when they supply no indices. A diagnostic
+    /// shared by only some of the readers names those instances.
     fn follow_each(
         &mut self,
         found: Vec<(InstanceId, Option<Cursor>)>,
-        parsed: &Path,
-        file: FileId,
         text: &str,
-        usage: PathUse,
-        read_in: ReadIn<'_>,
+        indexed: bool,
+        resolve: impl Fn(&mut Self, Cursor, &str, &[InstanceId]) -> Resolved,
     ) -> Resolved {
         let total = found.len();
         let mut groups: Vec<(Option<Cursor>, Vec<usize>)> = Vec::new();
         let mut by_cursor = HashMap::new();
         for (index, (site, cursor)) in found.iter().enumerate() {
-            // A generic interface port is read in each instance through the
-            // connection there, so the instances one connection unites are
-            // read together. An array of them is declared with dimensions of
-            // its own in each instance (§23.6), and each instance is read on
-            // its own.
-            let own = matches!(
-                cursor,
-                Some(Cursor::Interface {
-                    port,
-                    site: None,
-                    ..
-                }) if self.hierarchy_rank(*port) > 0
-            )
-            .then_some(*site);
+            let own = indexed.then_some(*site);
             let group = by_cursor.entry((cursor.clone(), own)).or_insert_with(|| {
                 groups.push((cursor.clone(), Vec::new()));
                 groups.len() - 1
@@ -2652,11 +2653,6 @@ impl Builder {
             };
             // The instances this group reads the name in.
             let sites: Vec<InstanceId> = indices.iter().map(|&index| found[index].0).collect();
-            let read_in = ReadIn {
-                scope: read_in.scope,
-                sites: &sites,
-                ..read_in
-            };
             let before = self.diagnostics.len();
             let Resolved {
                 target,
@@ -2664,7 +2660,7 @@ impl Builder {
                 through: found,
                 array: found_array,
                 ..
-            } = self.follow(cursor.clone(), parsed, file, text, usage, read_in);
+            } = resolve(self, cursor.clone(), text, &sites);
             let reported: Vec<super::Diagnostic> = self.diagnostics.drain(before..).collect();
             for &index in &indices {
                 read[index] = Some((target, instance));
@@ -2701,18 +2697,7 @@ impl Builder {
             covered.sort_unstable();
             let instances: Vec<InstanceId> = covered.iter().map(|&index| found[index].0).collect();
             let named = format!("{text} {}", self.among(&instances));
-            self.follow(
-                cursor,
-                parsed,
-                file,
-                &named,
-                usage,
-                ReadIn {
-                    scope: read_in.scope,
-                    sites: &sites,
-                    ..read_in
-                },
-            );
+            resolve(self, cursor, &named, &sites);
         }
         let (target, instance) = read.first().copied().flatten().unwrap_or((None, None));
         let sites = found
@@ -2854,6 +2839,28 @@ impl Builder {
         })
     }
 
+    /// At the end of an array-port actual, a single index can select a
+    /// subarray and a range can keep its dimension (§25.3).
+    fn outside_last(
+        &self,
+        cursor: &Cursor,
+        last: &Segment,
+        text: &str,
+        usage: PathUse,
+        read_in: ReadIn<'_>,
+    ) -> Option<IndexProblem> {
+        if last.selects.is_empty() {
+            return None;
+        }
+        match self.indexed(cursor, last, text) {
+            None => {}
+            Some(IndexProblem::Missing(_) | IndexProblem::Range(..))
+                if usage == PathUse::ArrayPort => {}
+            Some(_) => return None,
+        }
+        self.outside(cursor, last, text, read_in)
+    }
+
     /// The instance select of the name `previous`, when one of its indices
     /// selects no element of what `cursor` denotes: an index of an instance
     /// array or of an array of interface ports that is not one of the legal
@@ -2917,12 +2924,12 @@ impl Builder {
             let declared = self.declared_in(plan, &selected, site);
             let mut failure = None;
             for reference in self.plan_scopes_in(plan, site, read_in.scope) {
-                let Some(legal) =
-                    self.legal_values(plan, &selected, &declared, reference, read_in.pinned)
-                else {
-                    continue;
-                };
+                let legal =
+                    self.legal_values(plan, &selected, &declared, reference, read_in.pinned);
                 for (values, select) in legal.iter().zip(&previous.selects) {
+                    let Some(values) = values.as_ref().filter(|_| !is_range(select)) else {
+                        continue;
+                    };
                     let Some(index) = ast::exprs(select).next() else {
                         continue;
                     };
@@ -3022,10 +3029,10 @@ impl Builder {
     /// written in the scope `reference` of the plan, among the scopes
     /// `declared` that elaborate its declaration: one per dimension of an
     /// instance array or of an array of interface ports, or the values the
-    /// genvar of a loop generate block assumed. `None` when the plan does
-    /// not determine them: a bound it cannot read, a loop it could not run,
-    /// or an array that differs between the scopes a name written outside
-    /// them reaches.
+    /// genvar of a loop generate block assumed. An array dimension has no
+    /// values when its bounds are unavailable or differ across the scopes
+    /// reached by the name. A loop has no result when the plan cannot run
+    /// it or the scopes disagree on the values its genvar assumed.
     fn legal_values(
         &self,
         plan: &crate::elab::plan::Plan,
@@ -3033,7 +3040,7 @@ impl Builder {
         declared: &[crate::elab::plan::ScopeId],
         reference: crate::elab::plan::ScopeId,
         pinned: bool,
-    ) -> Option<Vec<Values>> {
+    ) -> Vec<Option<Values>> {
         // The scopes that enclose the one the name is written in give the
         // values there. When none does, the name is written outside what it
         // selects, which must be the same in every scope.
@@ -3047,29 +3054,21 @@ impl Builder {
         } else {
             inner.as_slice()
         };
-        let (&first, rest) = scopes.split_first()?;
+        let Some((&first, rest)) = scopes.split_first() else {
+            return Vec::new();
+        };
         // The legal index values of each dimension of an array, as every one
         // of the scopes reads its constant expressions.
         let array = |dimensions: &[SyntaxNode]| {
-            let bounds = |scope| -> Option<Vec<(i128, i128)>> {
-                dimensions
-                    .iter()
-                    .map(|dimension| dimension_range(plan, scope, dimension))
-                    .collect()
-            };
-            let first = bounds(first)?;
-            if rest
+            dimensions
                 .iter()
-                .any(|scope| bounds(*scope).as_ref() != Some(&first))
-            {
-                return None;
-            }
-            Some(
-                first
-                    .into_iter()
-                    .map(|(low, high)| Values::Between(low, high))
-                    .collect(),
-            )
+                .map(|dimension| {
+                    let (low, high) = dimension_range(plan, first, dimension)?;
+                    rest.iter()
+                        .all(|&scope| dimension_range(plan, scope, dimension) == Some((low, high)))
+                        .then_some(Values::Between(low, high))
+                })
+                .collect()
         };
         match selected {
             Selected::Array { dimensions, .. } => array(dimensions),
@@ -3083,7 +3082,7 @@ impl Builder {
                         .iter()
                         .any(|range| construct.start <= range.start && range.end <= construct.end)
                     {
-                        return None;
+                        return Vec::new();
                     }
                     let mut indices: Vec<i128> = nested_blocks(plan, &[scope], *construct)
                         .iter()
@@ -3093,11 +3092,11 @@ impl Builder {
                     match &first {
                         None => first = Some(indices),
                         // Another set of index values in another scope.
-                        Some(set) if *set != indices => return None,
+                        Some(set) if *set != indices => return Vec::new(),
                         _ => {}
                     }
                 }
-                first.map(|values| vec![Values::Assumed(values)])
+                first.map_or_else(Vec::new, |values| vec![Some(Values::Assumed(values))])
             }
         }
     }

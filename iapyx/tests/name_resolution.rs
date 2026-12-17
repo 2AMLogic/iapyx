@@ -1585,6 +1585,123 @@ fn an_index_of_an_array_of_interface_ports_is_compared_in_each_instance_and_iter
 }
 
 #[test]
+fn an_array_port_actual_checks_the_indices_that_select_a_subarray() {
+    for (actual, local) in [("q", true), ("q.mp", true), ("m.q", false)] {
+        let program = |index| {
+            let path = actual.replacen('q', &format!("q[{index}]"), 1);
+            let leaf = format!("leaf u(.p({path}));");
+            let (inside, outside) = if local {
+                (leaf.as_str(), "")
+            } else {
+                ("", leaf.as_str())
+            };
+            format!(
+                concat!(
+                    "interface bus; wire x; modport mp(input x); endinterface\n",
+                    "module leaf(bus p[3]); wire z = p[0].x; endmodule\n",
+                    "module mid(bus q[2][3]); {} endmodule\n",
+                    "module top; bus a[2][3](); mid m(.q(a)); {} endmodule",
+                ),
+                inside, outside
+            )
+        };
+        let path = actual.replacen('q', "q[2]", 1);
+        one_error_at(
+            &program(2),
+            if local { 3 } else { 4 },
+            if actual == "q.mp" { "[2].mp" } else { "[2])" },
+            &[selects_nothing(
+                "2",
+                "interface port array `q`",
+                "its elements are indexed from 0 to 1",
+                &path,
+            )],
+        );
+        clean(&resolve(&program(1)));
+    }
+}
+
+#[test]
+fn an_interface_port_array_reference_keeps_the_target_in_each_valid_instance() {
+    let check = |design: &Design, path, parent, target| {
+        let bad = format!("{parent}.bad");
+        assert_eq!(
+            resolved_in(design, path),
+            [
+                (bad.clone(), None),
+                (format!("{parent}.good"), Some(target))
+            ],
+            "{path}: {}",
+            design.render()
+        );
+        assert_eq!(reference(design, path).target, None);
+        one_error(
+            design,
+            &[&selects_nothing(
+                "2",
+                "interface port array `q`",
+                "its elements are indexed from 0 to 1",
+                &format!("{path} in the instance `{bad}`"),
+            )],
+        );
+    };
+    for path in ["q[I].x", "top.m.q[I].x", "$root.top.m.q[I].x"] {
+        let design = resolve(&format!(
+            "interface bus; wire x; endinterface\n\
+             module child #(parameter I=0); wire z = {path}; endmodule\n\
+             module mid(bus q[2]); child #(2) bad(); child #(1) good(); endmodule\n\
+             module top; bus a[2](); mid m(.q(a)); endmodule"
+        ));
+        check(
+            &design,
+            path,
+            "top.m",
+            interface_member(&design, "bus", "x"),
+        );
+    }
+    let design = resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus b); wire z = b.x; endmodule\n",
+        "module mid #(parameter I=0)(bus q[2]); leaf u(.b(q[I])); endmodule\n",
+        "module top; bus a[2](); mid #(2) bad(.q(a)); mid #(1) good(.q(a)); endmodule",
+    ));
+    let port = Target::Symbol(design.symbols_of(body(&design, "mid"))["q"]);
+    check(&design, "q[I]", "top", port);
+}
+
+#[test]
+fn an_interface_port_array_checks_known_bounds_in_each_dimension() {
+    for (formal, actual, invalid, at, valid) in [
+        ("[2][pk::N]", "[2][3]", "p[2][0].x", "[2][0]", "p[1][0].x"),
+        ("[pk::N][2]", "[3][2]", "p[0][2].x", "[2].x", "p[0][1].x"),
+    ] {
+        let program = |path| {
+            format!(
+                concat!(
+                    "package pk; parameter N=3; endpackage\n",
+                    "interface bus; wire x; endinterface\n",
+                    "module leaf(interface p{}); wire w = {}; endmodule\n",
+                    "module top; bus a{}(); leaf u(.p(a)); endmodule",
+                ),
+                formal, path, actual
+            )
+        };
+        one_error_at(
+            &program(invalid),
+            3,
+            at,
+            &[selects_nothing(
+                "2",
+                "interface port array `p`",
+                "its elements are indexed from 0 to 1",
+                invalid,
+            )],
+        );
+        clean(&resolve(&program(valid)));
+    }
+}
+
+#[test]
 fn an_index_of_an_array_of_interface_ports_the_plan_cannot_read_is_not_compared() {
     // The value of the index and the bounds of the dimension come from the
     // elaboration plan, which reads the parameters of an instance and not
