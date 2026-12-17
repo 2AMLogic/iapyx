@@ -12,6 +12,17 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-17
 
+- **PR #257**: test: share reference discovery between the value and typing suites
+- **PR #254**: refactor(typing): share the entry scan of keyed assignment patterns
+- **PR #252**: refactor: share Verilog command construction in the corpus tool
+- **PR #247**: feat(typing): read keyed assignment patterns of struct constants
+- **PR #246**: refactor(elab): give parameters and casts the element's integer type
+- **PR #242**: feat(typing): read keyed assignment patterns of array constants
+- **PR #241**: feat: give an interface port its connection by position
+- **Issue #255** (closed): Share reference discovery across the value and typing differential suites
+- **Issue #250** (closed): Share explicit keyed assignment-pattern evaluation for arrays and structs
+- **Issue #248** (closed): Share Verilog simulator command construction between corpus run and compare
+- **Issue #245** (closed): Reuse elaboration's integer element metadata for parameters and casts
 - **PR #240**: fix(typing): reject a declared packed range wider than a value
 - **Issue #236** (closed): A declared packed range over MAX_WIDTH is not checked, allocating a u32::MAX-bit value
 
