@@ -597,8 +597,14 @@ impl Evaluator<'_> {
         Evaluated::new(DataType::realtime(), Some(Value::Real(value)))
     }
 
+    /// A string literal: an unsigned constant of eight bits a character,
+    /// and the one NUL character, eight bits of zero, for a literal of zero
+    /// characters (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9).
     pub(crate) fn string_literal(&mut self, token: &SyntaxToken, ctx: Context) -> Evaluated {
-        let bytes = literal::string(token.text());
+        let mut bytes = literal::string(token.text());
+        if bytes.is_empty() {
+            bytes.push(0);
+        }
         let max_bytes = (literal::MAX_WIDTH / 8) as usize;
         if bytes.len() > max_bytes {
             return self.error(token.text_range(), "a string literal is too long");

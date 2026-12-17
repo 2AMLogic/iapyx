@@ -433,6 +433,30 @@ fn time_literals_are_in_the_unit_of_the_scope() {
     assert_eq!(eval_sv(&scope, "P").to_u128(), Some(1));
 }
 
+// ---- string literals (§5.9) --------------------------------------------------------
+
+/// A string literal of zero characters is the one NUL character as an
+/// integral constant (`tests/typing.rs`), and stays a string of zero bytes
+/// where a string is wanted: a parameter of the `string` type, an element
+/// of a pattern of strings and a cast to `string` (IEEE 1800-2017 §5.9,
+/// §6.16, §6.24, §10.9).
+#[test]
+fn an_empty_string_literal_stays_empty_where_a_string_is_wanted() {
+    let scope = scope_of_sv(
+        "localparam string S = \"\"; localparam string T[2] = '{\"\", \"ab\"}; \
+         localparam string C = string'(\"\"); localparam string N = \"ab\";",
+    );
+    assert_eq!(typed_sv(&scope, "S"), DataType::String);
+    assert_eq!(eval_sv(&scope, "S"), Value::Str(Vec::new()));
+    assert_eq!(eval_sv(&scope, "C"), Value::Str(Vec::new()));
+    assert_eq!(eval_sv(&scope, "T[0]"), Value::Str(Vec::new()));
+    assert_eq!(eval_sv(&scope, "T[1]").as_str(), Some("ab"));
+    assert_eq!(eval_sv(&scope, "T").to_string(), "'{\"\", \"ab\"}");
+    assert_eq!(eval_sv(&scope, "S == \"\""), Value::bit(true));
+    assert_eq!(eval_sv(&scope, "N == \"\""), Value::bit(false));
+    assert_eq!(eval_sv(&scope, "S == N"), Value::bit(false));
+}
+
 // ---- casts (§6.24; Table 11-21) ---------------------------------------------------
 
 /// A cast converts the self-determined value to the type it names: a size is
