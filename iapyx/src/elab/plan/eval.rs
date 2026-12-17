@@ -124,7 +124,16 @@ pub(super) fn eval_condition(
     cx: &mut impl Constants,
     node: &SyntaxNode,
 ) -> Result<Option<bool>, TextRange> {
-    match eval(cx, node) {
+    eval_condition_typed(cx, node).map(|(truth, _)| truth)
+}
+
+/// [`eval_condition`], with whether the condition has a two-state type.
+fn eval_condition_typed(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+) -> Result<(Option<bool>, bool), TextRange> {
+    let (value, two_state) = eval_typed(cx, node);
+    match value {
         Value::Type(_) => cx.report(
             node,
             "a type parameter cannot be used as a condition".to_owned(),
@@ -134,7 +143,7 @@ pub(super) fn eval_condition(
             "an unpacked array cannot be used as a condition".to_owned(),
         ),
         Value::Error => {}
-        value => return Ok(value.truth()),
+        value => return Ok((value.truth(), two_state)),
     }
     Err(node.text_range())
 }
@@ -598,7 +607,10 @@ fn path(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
                 [] => value,
                 [select] => match &value {
                     Value::Int(bits, _) => part_select(cx, bits, range, two_state, select),
-                    Value::Str(bytes) => string_index(cx, bytes, select),
+                    Value::Str(bytes) => {
+                        // A character of a string is a two-state byte.
+                        return (string_index(cx, bytes, select), true);
+                    }
                     _ => unsupported(cx, select, "a select of a value that is not an integer"),
                 },
                 _ => unsupported(cx, node, "a multi-dimensional select of a constant"),
@@ -1187,7 +1199,7 @@ fn real_comparison(truth: bool) -> Value {
 
 /// `c ? a : b` (IEEE 1364-2005 §5.1.9): the result is as wide as the wider
 /// branch, and an ambiguous condition merges the branches bit by bit. The
-/// branches give the result its type, so it is two-state when each branch is.
+/// result is two-state when the condition and each branch are.
 fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> (Prepared, bool) {
     let conditional = ConditionalExpr::from_syntax(node.clone());
     let (Some(condition), Some(then), Some(otherwise)) = (
@@ -1204,15 +1216,15 @@ fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> (Prepared, bool) {
             false,
         );
     };
-    let truth = eval_condition(cx, &condition);
+    let truth = eval_condition_typed(cx, &condition);
     let (then, then_two_state) = prepare(cx, &then);
     let (otherwise, otherwise_two_state) = prepare(cx, &otherwise);
-    let Ok(truth) = truth else {
+    let Ok((truth, condition_two_state)) = truth else {
         return (Prepared::Value(Value::Error), false);
     };
     (
         conditional_branches(cx, node, truth, then, otherwise),
-        then_two_state && otherwise_two_state,
+        condition_two_state && then_two_state && otherwise_two_state,
     )
 }
 
