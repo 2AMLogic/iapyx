@@ -18,6 +18,8 @@ use iapyx_value::Sign;
 
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
 use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
+use crate::elab::decl::inherits_port_type;
+use crate::elab::interface_port;
 use crate::elab::plan::param::ResolvedType;
 use crate::elab::plan::{loc, simple_name, Plan, Value};
 use crate::typing::data_type::{
@@ -37,7 +39,11 @@ pub(super) enum Declaration {
         function: ast::FunctionDecl,
         in_generate: bool,
     },
-    Other(Option<SyntaxNode>),
+    Object {
+        base: SyntaxNode,
+        declarator: ast::DeclItem,
+    },
+    Other,
 }
 
 fn definition(plan: &Plan, scope: &Scope) -> Option<usize> {
@@ -46,6 +52,12 @@ fn definition(plan: &Plan, scope: &Scope) -> Option<usize> {
         ScopeKind::Instance { definition } => Some(definition),
         _ => None,
     }
+}
+
+fn named_declarator(node: &SyntaxNode, name: &str) -> Option<ast::DeclItem> {
+    node.child_nodes(SyntaxKind::DECL_ITEM)
+        .filter_map(ast::DeclItem::cast)
+        .find(|item| item.name().is_some_and(|text| simple_name(text) == name))
 }
 
 fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declaration> {
@@ -60,19 +72,51 @@ fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declar
                 in_generate,
             });
     }
+    if let Some(declarator) = named_declarator(node, name) {
+        return Some(match item {
+            Item::Net(_) | Item::Var(_) | Item::Port(_) => Declaration::Object {
+                base: node.clone(),
+                declarator,
+            },
+            _ => Declaration::Other,
+        });
+    }
     let is_named = node
         .child_node(SyntaxKind::NAME)
         .and_then(|node| node.first_token_text().map(simple_name))
         .is_some_and(|declared| declared == name)
-        || node
-            .child_nodes(SyntaxKind::DECL_ITEM)
-            .filter_map(ast::DeclItem::cast)
-            .any(|decl| decl.name().is_some_and(named))
         || matches!(item, Item::Instantiation(inst) if inst.instances().any(|i| i.name().is_some_and(named)));
-    is_named.then(|| match item {
-        Item::Net(_) | Item::Var(_) | Item::Port(_) => Declaration::Other(Some(node.clone())),
-        _ => Declaration::Other(None),
-    })
+    is_named.then_some(Declaration::Other)
+}
+
+fn header_declaration(ports: &ast::PortList, name: &str) -> Option<Declaration> {
+    let mut previous: Option<SyntaxNode> = None;
+    for node in ports.ports() {
+        if let Some(port) = ast::PortDecl::cast(node.clone()) {
+            let declarator = named_declarator(&node, name);
+            if interface_port(&port) {
+                if declarator.is_some() {
+                    return Some(Declaration::Other);
+                }
+                continue;
+            }
+            let base = if inherits_port_type(&node) {
+                previous.unwrap_or(node)
+            } else {
+                node
+            };
+            if let Some(declarator) = declarator {
+                return Some(Declaration::Object { base, declarator });
+            }
+            previous = Some(base);
+        } else if ast::Port::cast(node)
+            .and_then(|port| port.name().map(simple_name))
+            .is_some_and(|declared| declared == name)
+        {
+            return Some(Declaration::Other);
+        }
+    }
+    None
 }
 
 fn generate_item_declaration(
@@ -104,15 +148,28 @@ pub(super) fn find_declaration<'a>(
         }
         if let Some(definition) = definition(plan, scope) {
             let definition = &plan.definitions[definition];
-            let declared = super::super::body_items(&definition.items)
-                .find_map(|item| generate_item_declaration(&item, name, false));
+            let mut items = super::super::body_items(&definition.items);
+            let declared = items.find_map(|item| generate_item_declaration(&item, name, false));
+            // A non-ANSI port can have a separate net or variable declaration
+            // that supplies its data type, as in `output q; integer q;`.
+            let data = match &declared {
+                Some(Declaration::Object { base, .. }) if base.kind() == SyntaxKind::PORT_DECL => {
+                    items.find_map(|item| match item {
+                        GenerateKind::Item(item @ (Item::Net(_) | Item::Var(_))) => {
+                            item_declaration(&item, name, false)
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            };
+            let declared = data.or(declared);
             return declared
                 .or_else(|| {
                     definition
-                        .port_names
-                        .iter()
-                        .any(|port| simple_name(port) == name)
-                        .then_some(Declaration::Other(None))
+                        .ports
+                        .as_ref()
+                        .and_then(|ports| header_declaration(ports, name))
                 })
                 .map(|declared| (id, declared));
         }
@@ -172,7 +229,7 @@ impl Scopes<'_, '_> {
 #[derive(Default)]
 struct Evaluation {
     ran: RefCell<HashSet<Loc>>,
-    typing_declarations: RefCell<Vec<SyntaxNode>>,
+    typing_declarations: RefCell<Vec<(ScopeId, String)>>,
 }
 
 /// Reads a scope of the hierarchy through the typing layer's resolver.
@@ -185,12 +242,37 @@ struct ScopeView<'a, 'b> {
     declared_in: Option<&'a ScopeView<'a, 'b>>,
 }
 
+impl ScopeView<'_, '_> {
+    fn object_type(
+        &self,
+        id: ScopeId,
+        name: String,
+        base: &SyntaxNode,
+        declarator: &ast::DeclItem,
+    ) -> DataType {
+        let key = (id, name);
+        if self.evaluation.typing_declarations.borrow().contains(&key) {
+            return DataType::Error;
+        }
+        self.evaluation.typing_declarations.borrow_mut().push(key);
+        // Both packed and unpacked bounds are lexical to the declaration.
+        let owner = ScopeView { id, ..*self };
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::new(&owner, &mut diagnostics);
+        let ty = evaluator.type_in(base).unwrap_or_else(DataType::logic);
+        let ty = evaluator.with_dimensions(&ty, declarator);
+        self.evaluation.typing_declarations.borrow_mut().pop();
+        ty
+    }
+}
+
 impl Resolver for ScopeView<'_, '_> {
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         let [name] = path else {
             return None;
         };
-        let (id, declared) = self.scopes.declaration(self.id, &simple_name(name))?;
+        let name = simple_name(name);
+        let (id, declared) = self.scopes.declaration(self.id, &name)?;
         match declared {
             Declaration::Index(value) => {
                 let Value::Int(bits, sign) = Value::integer(value) else {
@@ -203,22 +285,13 @@ impl Resolver for ScopeView<'_, '_> {
             }
             Declaration::Parameter(index) => self.scopes.parameter(id, index),
             Declaration::Function { function, .. } => Some(Binding::Function(function)),
-            Declaration::Other(node) => {
-                let ty = node.and_then(|node| {
-                    if self.evaluation.typing_declarations.borrow().contains(&node) {
-                        return None;
-                    }
-                    self.evaluation
-                        .typing_declarations
-                        .borrow_mut()
-                        .push(node.clone());
-                    let mut diagnostics = Diagnostics::new();
-                    let ty = Evaluator::new(self, &mut diagnostics).type_in(&node);
-                    self.evaluation.typing_declarations.borrow_mut().pop();
-                    ty.filter(|ty| *ty != DataType::Error)
-                });
-                Some(Binding::variable(ty.unwrap_or(DataType::Error)))
-            }
+            Declaration::Object { base, declarator } => Some(Binding::variable(self.object_type(
+                id,
+                name,
+                &base,
+                &declarator,
+            ))),
+            Declaration::Other => Some(Binding::variable(DataType::Error)),
         }
     }
 

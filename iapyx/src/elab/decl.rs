@@ -58,6 +58,12 @@ struct Scan {
     qualifiers: Vec<&'static str>,
 }
 
+/// A bare ANSI declarator inherits the preceding port's base type.
+pub(super) fn inherits_port_type(node: &SyntaxNode) -> bool {
+    node.children_with_tokens()
+        .all(|part| part.is_trivia() || part.kind() == DECL_ITEM)
+}
+
 impl Elaborator<'_> {
     /// Declares what a module's header declares: its parameters and, for
     /// a header of port declarations, its ports. A port that inherits the
@@ -126,10 +132,7 @@ impl Elaborator<'_> {
                 continue;
             }
             direction = decl.direction().and_then(direction_of).or(direction);
-            let bare = node
-                .children_with_tokens()
-                .all(|part| part.is_trivia() || part.kind() == DECL_ITEM);
-            let view = if bare {
+            let view = if inherits_port_type(&node) {
                 inherited
                     .clone()
                     .unwrap_or_else(|| self.port_view(ctx, &node, direction))

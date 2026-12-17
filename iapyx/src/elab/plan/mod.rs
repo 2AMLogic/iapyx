@@ -48,6 +48,7 @@ pub struct Definition {
     pub params: Vec<Declared>,
     has_parameter_ports: bool,
     port_names: Vec<String>,
+    ports: Option<ast::PortList>,
     /// The items of the body, in order.
     pub items: Vec<Item>,
     pub(super) time_scale: Option<TimeScale>,
@@ -315,6 +316,7 @@ impl Plan {
                 params: Vec::new(),
                 has_parameter_ports: false,
                 port_names: Vec::new(),
+                ports: None,
                 items: Vec::new(),
                 time_scale: None,
                 time_diagnostics: Vec::new(),
@@ -342,7 +344,8 @@ impl Plan {
                             push_param(&mut design.diagnostics, &mut definition, declared, file);
                         }
                     }
-                    if let Some(ports) = header.ports() {
+                    definition.ports = header.ports();
+                    if let Some(ports) = &definition.ports {
                         for port in ports.ports() {
                             if let Some(name) = ast::Port::cast(port.clone())
                                 .and_then(|port| port.name().map(str::to_owned))

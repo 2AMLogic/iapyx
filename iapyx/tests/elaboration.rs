@@ -2279,6 +2279,73 @@ fn declaration_bounds_use_constant_functions_in_the_owning_instance() {
 }
 
 #[test]
+fn constant_function_arguments_see_complete_types_in_the_declaration_scope() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter W = 8)(input logic [W-1:0] port_a, port_b,\n",
+        "  input logic scalar_port, input logic [3:0] port_array [0:1], port_tail);\n",
+        "  function integer id(input integer v); id = v; endfunction\n",
+        "  logic [W-1:0] bus;\n",
+        "  logic [7:0] first, var_array [0:1];\n",
+        "  wire [W-1:0] net_array [2], next_net;\n",
+        "  wire scalar;\n",
+        "  if (1) begin : gen\n",
+        "    localparam DEPTH = 2;\n",
+        "    logic [W-1:0] nested [0:DEPTH-1];\n",
+        "    if (1) begin : inner\n",
+        "      localparam W = 3, DEPTH = 4;\n",
+        "      localparam BUS = id($bits(bus)), NESTED = id($bits(nested));\n",
+        "      localparam VAR_ARRAY = id($bits(var_array)), NET_ARRAY = id($bits(net_array));\n",
+        "      localparam FIRST = id($bits(first)), NEXT_NET = id($bits(next_net));\n",
+        "      localparam SCALAR = id($bits(scalar));\n",
+        "      localparam PORT_A = id($bits(port_a)), PORT_B = id($bits(port_b));\n",
+        "      localparam SCALAR_PORT = id($bits(scalar_port));\n",
+        "      localparam PORT_ARRAY = id($bits(port_array)), PORT_TAIL = id($bits(port_tail));\n",
+        "      wire [id($bits(bus))-1:0] sized;\n",
+        "    end\n",
+        "  end\n",
+        "endmodule\n",
+        "module top;\n",
+        "  leaf a();\n",
+        "  leaf #(5) b();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for (instance, width) in [("a", 8), ("b", 5)] {
+        let scope = format!("top.{instance}.gen.inner");
+        for (name, bits) in [
+            ("BUS", width),
+            ("NESTED", 2 * width),
+            ("VAR_ARRAY", 16),
+            ("NET_ARRAY", 2 * width),
+            ("FIRST", 8),
+            ("NEXT_NET", width),
+            ("SCALAR", 1),
+            ("PORT_A", width),
+            ("PORT_B", width),
+            ("SCALAR_PORT", 1),
+            ("PORT_ARRAY", 8),
+            ("PORT_TAIL", 4),
+        ] {
+            let param = object(&found, &format!("{scope}.{name}"));
+            assert!(
+                matches!(
+                    &found.design.object(param).kind,
+                    ObjKind::Param { value: Some(value), .. } if value == &Const::int(bits, 32, true)
+                ),
+                "{scope}.{name}: {}",
+                found.render()
+            );
+        }
+        let sized = object(&found, &format!("{scope}.sized"));
+        assert_eq!(
+            found.design.r#type(found.design.object(sized).ty).width(),
+            Some(width)
+        );
+    }
+}
+
+#[test]
 fn constant_functions_use_the_effective_time_scale_of_their_module() {
     let found = systemverilog(concat!(
         "timeunit 1ns/1ps;\n",
