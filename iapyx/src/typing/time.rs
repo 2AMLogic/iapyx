@@ -19,15 +19,15 @@ impl TimeUnit {
     /// The unit a time literal or a `timescale` writes: `s`, `ms`, `us`,
     /// `ns`, `ps` or `fs`, in either case.
     pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name.to_ascii_lowercase().as_str() {
-            "s" => Self::SECOND,
-            "ms" => Self::MILLISECOND,
-            "us" => Self::MICROSECOND,
-            "ns" => Self::NANOSECOND,
-            "ps" => Self::PICOSECOND,
-            "fs" => Self::FEMTOSECOND,
-            _ => return None,
-        })
+        Some(Self::from_design(crate::design::TimeUnit::parse(
+            &name.to_ascii_lowercase(),
+        )?))
+    }
+
+    /// A unit of the design as a unit of typing: the same power of ten of a
+    /// second.
+    pub(crate) fn from_design(unit: crate::design::TimeUnit) -> Self {
+        Self(unit.exponent() as i8)
     }
 
     /// The unit as a time literal spells it.
@@ -208,6 +208,7 @@ impl fmt::Display for TimeScale {
 #[cfg(test)]
 mod tests {
     use super::{Measure, TimeScale, TimeUnit};
+    use crate::design::TimeUnit as DesignUnit;
 
     #[test]
     fn a_time_literal_is_scaled_to_the_precision() {
@@ -250,5 +251,44 @@ mod tests {
         assert_eq!(TimeUnit::from_name("ys"), None);
         assert_eq!(TimeUnit::SECOND.exponent(), 0);
         assert!(TimeUnit::FEMTOSECOND < TimeUnit::PICOSECOND);
+    }
+
+    #[test]
+    fn a_unit_name_reads_in_either_case() {
+        let units = [
+            ("s", TimeUnit::SECOND),
+            ("ms", TimeUnit::MILLISECOND),
+            ("us", TimeUnit::MICROSECOND),
+            ("ns", TimeUnit::NANOSECOND),
+            ("ps", TimeUnit::PICOSECOND),
+            ("fs", TimeUnit::FEMTOSECOND),
+        ];
+        for (name, unit) in units {
+            let capitalized = format!("{}{}", name[..1].to_ascii_uppercase(), &name[1..]);
+            assert_eq!(TimeUnit::from_name(name), Some(unit));
+            assert_eq!(TimeUnit::from_name(&name.to_ascii_uppercase()), Some(unit));
+            assert_eq!(TimeUnit::from_name(&capitalized), Some(unit));
+            assert_eq!(unit.name(), name);
+        }
+        for unknown in ["", "n", "sec", "ys", "YS", "ns "] {
+            assert_eq!(TimeUnit::from_name(unknown), None);
+        }
+    }
+
+    #[test]
+    fn a_design_unit_keeps_its_exponent() {
+        let units = [
+            (DesignUnit::S, TimeUnit::SECOND),
+            (DesignUnit::Ms, TimeUnit::MILLISECOND),
+            (DesignUnit::Us, TimeUnit::MICROSECOND),
+            (DesignUnit::Ns, TimeUnit::NANOSECOND),
+            (DesignUnit::Ps, TimeUnit::PICOSECOND),
+            (DesignUnit::Fs, TimeUnit::FEMTOSECOND),
+        ];
+        for (design, unit) in units {
+            assert_eq!(TimeUnit::from_design(design), unit);
+            assert_eq!(unit.exponent(), design.exponent());
+            assert_eq!(unit.name(), design.name());
+        }
     }
 }
