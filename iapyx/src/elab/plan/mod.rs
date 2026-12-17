@@ -173,6 +173,12 @@ impl Scope {
             _ => None,
         }
     }
+
+    /// The index of the scope in the array of instances or of generate
+    /// blocks it is an element of (IEEE 1800 §23.6, §27.4).
+    pub(crate) fn index(&self) -> Option<i128> {
+        self.segment.index
+    }
 }
 
 /// One component of a path. An index is distinct from brackets in an escaped

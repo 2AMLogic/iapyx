@@ -34,6 +34,16 @@
 //! included, and each accepts a connection at an empty slot of a non-ANSI
 //! header, which holds its position.
 //!
+//! The programs with an instance select (IEEE 1800 §23.6, §27.4) have no
+//! interface port either. Both references refuse an index of an instance
+//! array or of a loop generate block that selects no element, in each
+//! instance and iteration in which it does so, and accept every index that
+//! selects one. Icarus Verilog reports the name it cannot bind in that
+//! instance, `Unable to bind ... in `top.m2'`; Verilator 5.054 reports the
+//! index, `Can't find definition of 'u[2]'`; the resolver reports the index
+//! too, naming the instance when the others do not fail, and the generate
+//! block of the first iteration that fails.
+//!
 //! The programs are about upward name referencing from an element that is
 //! instantiated more than once (IEEE 1800 §23.8): each instance of `child`
 //! resolves `l.q` through the instances that enclose it, so one name may
@@ -212,6 +222,39 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module top; leaf u(); leaf v( ); endmodule\n",
         ),
     ),
+    // "The expression shall evaluate to one of the legal index values of the
+    // array" (§23.6): each instance select here selects an element, by a
+    // literal, by a parameter and by the genvar of a loop the name is in.
+    (
+        "instance_selects_in_range",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module sub; wire y = top.c[2].z; endmodule\n",
+            "module top; parameter I = 1; child u[1:0](), c[0:2](), g[2](); sub s();\n",
+            "wire a = u[1].z; wire b = u[I].z; wire d = c[0].z; wire e = g[0].z; wire h = u[I-1].z; endmodule\n",
+        ),
+    ),
+    // "The index values in this array are the values assumed by the genvar
+    // during elaboration" (§27.4): a loop need not count from zero up by
+    // one.
+    (
+        "loop_generate_block_selects_in_range",
+        concat!(
+            "module top;\n",
+            "for (genvar i = 0; i < 2; i++) begin : b wire x; end\n",
+            "for (genvar i = 1; i < 6; i = i + 2) begin : s wire x; end\n",
+            "for (genvar i = 2; i > 0; i = i - 1) begin : d wire x; end\n",
+            "initial $display(b[0].x, b[1].x, s[1].x, s[5].x, d[1].x, d[2].x); endmodule\n",
+        ),
+    ),
+    (
+        "instance_select_by_the_genvar",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top; child u[1:0]();\n",
+            "for (genvar i = 0; i < 2; i++) begin : g wire y = u[i].z; end endmodule\n",
+        ),
+    ),
 ];
 
 /// Programs both references refuse, and what name resolution says of each.
@@ -311,6 +354,68 @@ const REJECTED: &[(&str, &str, &[&str])] = &[
             "module top; logic x, y, z; leaf u(x, y, z); endmodule\n",
         ),
         &["`leaf` declares 2 ports; ordered connection 3 (`z`) has no port"],
+    ),
+    // "The expression shall evaluate to one of the legal index values of the
+    // array" (§23.6): an instance select that selects nothing names no
+    // element. Each reference refuses it where it binds the name; the
+    // resolver reports the index.
+    (
+        "instance_select_out_of_range",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top; child u[1:0](); wire y = u[2].z; endmodule\n",
+        ),
+        &["index 2 of instance array `u` is out of range: its elements are indexed from 0 to 1 (u[2].z)"],
+    ),
+    (
+        "instance_select_by_a_parameter_and_below_zero",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top; parameter I = 3; child c[0:2](); wire y = c[I].z; wire v = c[-1].z; endmodule\n",
+        ),
+        &[
+            "index 3 of instance array `c` is out of range: its elements are indexed from 0 to 2 (c[I].z)",
+            "index -1 of instance array `c` is out of range: its elements are indexed from 0 to 2 (c[-1].z)",
+        ],
+    ),
+    (
+        "instance_select_out_of_range_in_one_instance",
+        concat!(
+            "module mid #(parameter N = 2); child u[1:0](); wire y = u[N].z; endmodule\n",
+            "module top; mid #(.N(1)) m1(); mid #(.N(2)) m2(); endmodule\n",
+            "module child; wire z; endmodule\n",
+        ),
+        &[
+            "index 2 of instance array `u` is out of range: its elements are indexed from 0 to 1 (u[N].z in the instance `top.m2`)",
+        ],
+    ),
+    // The index values of a loop generate block are those its genvar
+    // assumed, none when the loop ran no iteration (§27.4).
+    (
+        "loop_generate_block_select_out_of_range",
+        concat!(
+            "module top;\n",
+            "for (genvar i = 0; i < 2; i++) begin : b wire x; end\n",
+            "for (genvar i = 1; i < 6; i = i + 2) begin : s wire x; end\n",
+            "for (genvar i = 0; i < 0; i++) begin : n wire x; end\n",
+            "initial $display(b[5].x, s[2].x, n[0].x); endmodule\n",
+        ),
+        &[
+            "index 5 of loop generate block `b` is out of range: its blocks are indexed from 0 to 1 (b[5].x)",
+            "index 2 of loop generate block `s` is out of range: its blocks are indexed 1, 3, 5 (s[2].x)",
+            "index 0 of loop generate block `n` is out of range: the loop ran no iteration (n[0].x)",
+        ],
+    ),
+    (
+        "instance_select_out_of_range_in_each_iteration",
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top; child u[1:0]();\n",
+            "for (genvar i = 0; i < 2; i++) begin : g wire y = u[i].z; wire w = u[i+2].z; end endmodule\n",
+        ),
+        &[
+            "index 2 of instance array `u` is out of range: its elements are indexed from 0 to 1 (u[i+2].z in the generate block `top.g[0]`)",
+        ],
     ),
 ];
 
@@ -665,6 +770,38 @@ fn interface_ports_agree_with_verilator() {
             ),
             verilator: "",
             ours: &[],
+        },
+        // An instance select of an interface array at a port is one anywhere
+        // else: it selects an element or names nothing (§23.6).
+        Port {
+            name: "element_of_an_interface_array_at_a_typed_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus ib); wire w = ib.x; endmodule\n",
+                "module top; bus a[1:0](); leaf u(.ib(a[1])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_select_out_of_range_at_a_generic_port",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a arr[2](); leaf u(.ib(arr[2])); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of instance array `arr` is out of range: its elements are indexed from 0 to 1 (arr[2])"],
+        },
+        Port {
+            name: "instance_select_out_of_range_by_position",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module leaf(interface ib); assign ib.x = 1; endmodule\n",
+                "module top; bus_a arr[2](); leaf u(arr[2]); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of instance array `arr` is out of range: its elements are indexed from 0 to 1 (arr[2])"],
         },
         Port {
             name: "array_of_interface_ports_takes_an_instance_array",

@@ -52,6 +52,13 @@ fn one_error_at(program: &str, line: usize, at: &str, expected: &[String]) {
     one_error(&resolve(program), &fragments);
 }
 
+/// The diagnostic of an instance select that selects nothing (IEEE 1800
+/// §23.6): the index `index` of `what`, whose legal index values are
+/// `values`, in the hierarchical name `text`.
+fn selects_nothing(index: &str, what: &str, values: &str, text: &str) -> String {
+    format!("index {index} of {what} is out of range: {values} ({text})")
+}
+
 /// The first name of the design written as `text`.
 fn reference<'a>(design: &'a Design, text: &str) -> &'a iapyx::names::Reference {
     design
@@ -964,6 +971,333 @@ fn a_generate_block_without_iterations_cannot_be_indexed() {
         &design,
         &["`c` is not a loop generate block and cannot be indexed (c[0].x)"],
     );
+}
+
+// "The expression shall evaluate to one of the legal index values of the
+// array" (IEEE 1800 §23.6): an instance select of an instance array or of a
+// loop generate block that selects nothing is reported at the index.
+
+#[test]
+fn an_instance_select_out_of_range_is_reported_at_the_index() {
+    one_error_at(
+        "module child; wire z; endmodule\nmodule top; child u[1:0](); wire y = u[2].z; endmodule",
+        2,
+        "[2]",
+        &[selects_nothing(
+            "2",
+            "instance array `u`",
+            "its elements are indexed from 0 to 1",
+            "u[2].z",
+        )],
+    );
+    // A size counts from zero and a range from either bound. Of several
+    // indices, the first that selects nothing is reported, and only it.
+    let design = resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module top; child u[2](); child c[0:2](); child g[1:0][2:0]();\n",
+        "wire a = u[1].z; wire b = c[2].z; wire d = g[1][2].z;\n",
+        "wire e = u[2].z; wire f = u[-1].z; wire h = c[3].z; wire i = c[-1].z;\n",
+        "wire j = g[2][0].z; wire k = g[1][3].z; endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 6, "{}", design.render());
+    for (path, array, range) in [
+        ("u[2].z", "u", "from 0 to 1"),
+        ("u[-1].z", "u", "from 0 to 1"),
+        ("c[3].z", "c", "from 0 to 2"),
+        ("c[-1].z", "c", "from 0 to 2"),
+        ("g[2][0].z", "g", "from 0 to 1"),
+        ("g[1][3].z", "g", "from 0 to 2"),
+    ] {
+        assert!(
+            messages.iter().any(|message| {
+                message.ends_with(&format!("({path})"))
+                    && message.contains(&format!(
+                        "of instance array `{array}` is out of range: its elements are indexed {range}"
+                    ))
+            }),
+            "{path}: {messages:?}"
+        );
+        assert_eq!(reference(&design, path).target, None, "{path}");
+    }
+    for path in ["u[1].z", "c[2].z", "g[1][2].z"] {
+        assert!(matches!(target(&design, path), Target::Symbol(_)), "{path}");
+    }
+}
+
+#[test]
+fn an_instance_select_is_compared_wherever_the_hierarchy_is_entered() {
+    // An interface instance array is an array of instances too.
+    one_error(
+        &resolve(
+            "interface bus; wire x; endinterface module top; bus a[1:0](); wire y = a[3].x; endmodule",
+        ),
+        &[selects_nothing("3", "instance array `a`", "its elements are indexed from 0 to 1", "a[3].x").as_str()],
+    );
+    // The index is read where the hierarchical name is written, so it is
+    // compared in each instance that reads it: through an instance above,
+    // from `$root`, and from a sub-instance.
+    let design = resolve(concat!(
+        "module child; wire z; endmodule module sub; wire y = top.u[2].z; endmodule\n",
+        "module top; child u[1:0](); sub s(); wire y = u[2].z; wire w = $root.top.u[2].z;\n",
+        "initial begin : blk $display(u[2].z); end endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 4, "{}", design.render());
+    for (path, count) in [("top.u[2].z", 1), ("u[2].z", 2), ("$root.top.u[2].z", 1)] {
+        let expected = selects_nothing(
+            "2",
+            "instance array `u`",
+            "its elements are indexed from 0 to 1",
+            path,
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.ends_with(&expected))
+                .count(),
+            count,
+            "{path}: {messages:?}"
+        );
+    }
+    // The array may be the last name of a hierarchical reference, as the
+    // actual of an interface port is: the index selects an element there
+    // too. A range on an array port selects a subarray and is not an
+    // instance select.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface module leaf(bus ib); wire w = ib.x; endmodule\n",
+            "module top; bus a[1:0](); leaf u(.ib(a[2])); endmodule",
+        )),
+        &[selects_nothing(
+            "2",
+            "instance array `a`",
+            "its elements are indexed from 0 to 1",
+            "a[2]",
+        )
+        .as_str()],
+    );
+    one_error(
+        &resolve("module child; wire z; endmodule module top; child u[1:0](); initial $display(u[2]); endmodule"),
+        &[selects_nothing("2", "instance array `u`", "its elements are indexed from 0 to 1", "u[2]").as_str()],
+    );
+    clean(&resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus ib, bus p[2]); wire w = ib.x + p[0].x; endmodule\n",
+        "module top; bus a[2](); leaf u(.ib(a[1]), .p(a[0:1])); endmodule",
+    )));
+}
+
+#[test]
+fn an_instance_select_is_compared_in_each_instance() {
+    // A parameter gives the index in one instance a value the array has
+    // no element at, and another instance the index of its last element.
+    let design = resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module mid #(parameter N = 1); child u[1:0](); wire y = u[N].z; endmodule\n",
+        "module top; mid #(.N(1)) m1(); mid #(.N(2)) m2(); endmodule",
+    ));
+    one_error(
+        &design,
+        &[selects_nothing(
+            "2",
+            "instance array `u`",
+            "its elements are indexed from 0 to 1",
+            "u[N].z in the instance `top.m2`",
+        )
+        .as_str()],
+    );
+    // The size of the array is read in its own instance as well.
+    let design = resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module mid #(parameter W = 2); child u[W-1:0](); wire y = u[1].z; endmodule\n",
+        "module top; mid #(.W(2)) m1(); mid #(.W(1)) m2(); endmodule",
+    ));
+    one_error(
+        &design,
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "u[1].z in the instance `top.m2`",
+        )
+        .as_str()],
+    );
+    // No instance is named when every one fails.
+    let design = resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module mid #(parameter W = 1); child u[W-1:0](); wire y = u[1].z; endmodule\n",
+        "module top; mid #(.W(1)) m1(); mid #(.W(1)) m2(); endmodule",
+    ));
+    one_error(
+        &design,
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "u[1].z",
+        )
+        .as_str()],
+    );
+}
+
+#[test]
+fn an_instance_select_inside_a_generate_loop_is_compared_in_each_iteration() {
+    // The genvar gives the index another value in each iteration; the
+    // first iteration whose index selects nothing is named.
+    let design = resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module top; child u[1:0](); child v[3:0]();\n",
+        "for (genvar i = 0; i < 2; i++) begin : g wire y = u[i].z; wire w = u[i+2].z; end\n",
+        "for (genvar i = 0; i < 3; i++) begin : h wire y = v[i+2].z; end\n",
+        "endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 2, "{}", design.render());
+    for (path, array, index, range, block) in [
+        ("u[i+2].z", "u", 2, "from 0 to 1", "top.g[0]"),
+        ("v[i+2].z", "v", 4, "from 0 to 3", "top.h[2]"),
+    ] {
+        assert!(
+            messages.iter().any(|message| {
+                message.ends_with(&format!("({path} in the generate block `{block}`)"))
+                    && message.contains(&format!(
+                        "index {index} of instance array `{array}` is out of range: its elements are indexed {range}"
+                    ))
+            }),
+            "{path}: {messages:?}"
+        );
+    }
+    assert!(matches!(target(&design, "u[i].z"), Target::Symbol(_)));
+}
+
+#[test]
+fn an_instance_array_declared_in_a_generate_loop_is_compared_with_its_own_sizes() {
+    // The bounds of the array take the genvar, so each iteration declares
+    // an array of another size; a reference in that iteration is compared
+    // with the array that iteration declares.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module top; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); wire y = u[i].z; end endmodule",
+        )),
+        &[selects_nothing("1", "instance array `u`", "its elements are indexed 0", "u[i].z in the generate block `top.g[1]`").as_str()],
+    );
+    // From outside the loop the path reaches every iteration's array at
+    // once, so an index is not compared with sizes that differ by iteration.
+    clean(&resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module top; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
+        "wire y = g[2].u[1].z; wire w = g[1].u[1].z; endmodule",
+    )));
+    // An array of one size in every iteration is compared from outside too.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module top; for (genvar i = 0; i < 2; i++) begin : g child u[1:0](); end\n",
+            "wire y = g[1].u[0].z; wire w = g[0].u[2].z; endmodule",
+        )),
+        &[selects_nothing(
+            "2",
+            "instance array `u`",
+            "its elements are indexed from 0 to 1",
+            "g[0].u[2].z",
+        )
+        .as_str()],
+    );
+}
+
+#[test]
+fn an_index_of_a_loop_generate_block_out_of_range_is_reported_at_the_index() {
+    // "The index values in this array are the values assumed by the genvar
+    // during elaboration" (§27.4), which need not be contiguous.
+    one_error_at(
+        "module top; for (genvar i = 0; i < 2; i++) begin : b wire x; end\ninitial $display(b[1].x, b[0].x, b[5].x); endmodule",
+        2,
+        "[5]",
+        &[selects_nothing("5", "loop generate block `b`", "its blocks are indexed from 0 to 1", "b[5].x")],
+    );
+    one_error(
+        &resolve(
+            "module top; for (genvar i = 1; i < 6; i = i + 2) begin : b wire x; end initial $display(b[4].x, b[3].x); endmodule",
+        ),
+        &[selects_nothing("4", "loop generate block `b`", "its blocks are indexed 1, 3, 5", "b[4].x").as_str()],
+    );
+    one_error(
+        &resolve(
+            "module top; for (genvar i = 2; i > 0; i = i - 1) begin : b wire x; end initial $display(b[0].x, b[2].x); endmodule",
+        ),
+        &[selects_nothing("0", "loop generate block `b`", "its blocks are indexed from 1 to 2", "b[0].x").as_str()],
+    );
+    // The array is declared even when the loop ran no iteration (§27.4).
+    one_error(
+        &resolve(
+            "module top; for (genvar i = 0; i < 0; i++) begin : b wire x; end initial $display(b[0].x); endmodule",
+        ),
+        &[selects_nothing("0", "loop generate block `b`", "the loop ran no iteration", "b[0].x").as_str()],
+    );
+}
+
+#[test]
+fn an_index_of_a_loop_generate_block_is_compared_in_each_instance_and_iteration() {
+    let design = resolve(concat!(
+        "module mid #(parameter N = 2); for (genvar i = 0; i < N; i++) begin : b wire x; end\n",
+        "initial $display(b[1].x); endmodule\n",
+        "module top; mid #(.N(2)) m1(); mid #(.N(1)) m2(); endmodule",
+    ));
+    one_error(
+        &design,
+        &[selects_nothing(
+            "1",
+            "loop generate block `b`",
+            "its blocks are indexed 0",
+            "b[1].x in the instance `top.m2`",
+        )
+        .as_str()],
+    );
+    // An inner loop runs another number of iterations in each iteration of
+    // the outer one; a reference in that iteration is compared with its own.
+    one_error(
+        &resolve(concat!(
+            "module top;\n",
+            "for (genvar i = 0; i < 2; i++) begin : g\n",
+            "  for (genvar j = 0; j < i + 1; j++) begin : h wire x; end\n",
+            "  wire y = h[1].x; end\n",
+            "endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "loop generate block `h`",
+            "its blocks are indexed 0",
+            "h[1].x in the generate block `top.g[0]`",
+        )
+        .as_str()],
+    );
+    // From outside the loops the block has one set of index values in one
+    // iteration and another in the next, so the index is not compared.
+    clean(&resolve(concat!(
+        "module top;\n",
+        "for (genvar i = 0; i < 2; i++) begin : g\n",
+        "  for (genvar j = 0; j < i + 1; j++) begin : h wire x; end end\n",
+        "wire y = g[0].h[1].x; wire w = g[1].h[0].x; endmodule",
+    )));
+}
+
+#[test]
+fn an_index_the_elaboration_plan_cannot_read_is_not_compared() {
+    // The value of an index and the extent of what it selects come from
+    // the elaboration plan, which reads the parameters of an instance and
+    // not those of a package.
+    clean(&resolve(concat!(
+        "package pkg; parameter N = 2, I = 1; endpackage\n",
+        "module top; import pkg::*; child u[N-1:0](); wire y = u[I].z; wire w = u[5].z; endmodule\n",
+        "module child; wire z; endmodule",
+    )));
+    // An index that is not a constant expression gives the plan no value
+    // either; the references refuse it, and no rule here reports it.
+    clean(&resolve(
+        "module child; wire z; endmodule module top; child u[1:0](); int r; wire y = u[r].z; endmodule",
+    ));
 }
 
 #[test]
