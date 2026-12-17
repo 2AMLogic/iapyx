@@ -707,8 +707,15 @@ fn declared_before(t: &Tables, scope: ScopeId, symbol: SymbolId, used: Option<Us
     let ordered = match &declaration.kind {
         SymbolKind::Net | SymbolKind::Var | SymbolKind::Port { .. } => true,
         SymbolKind::Function | SymbolKind::Task => false,
-        SymbolKind::Element(element) => {
-            t.scopes[scope].kind == ScopeKind::Unit && !global(*element)
+        SymbolKind::Element(element) if t.scopes[scope].kind == ScopeKind::Unit => {
+            !global(*element)
+        }
+        // A class declared in a module or package hides a wildcard name like
+        // a typedef does (§26.3, §8.2).
+        SymbolKind::Element(element) if t.elements[*element].kind == ElementKind::Class => {
+            t.scopes[scope].wildcard_imports.iter().any(|import| {
+                wildcard_candidate(t, import, &declaration.name, Some(used)).is_some()
+            })
         }
         _ if t.scopes[scope].kind == ScopeKind::Unit => true,
         // §26.3 searches for a locally visible declaration at the reference.
@@ -1046,6 +1053,20 @@ impl Builder {
     /// array connected to it (§23.3.3.5). Variable dimensions are reported
     /// where they are written.
     fn check_port_dimensions(&mut self) {
+        // Classifying a dimension resolves its name as the walk does; what
+        // that activates is the walk's to record, so it is put back.
+        let active: Vec<_> = self
+            .scopes
+            .iter()
+            .map(|scope| scope.active_wildcards.clone())
+            .collect();
+        self.check_port_dimensions_in();
+        for (scope, active) in self.scopes.iter_mut().zip(active) {
+            scope.active_wildcards = active;
+        }
+    }
+
+    fn check_port_dimensions_in(&mut self) {
         for symbol in 0..self.symbols.len() {
             let declaration = &self.symbols[symbol];
             if !matches!(declaration.kind, SymbolKind::InterfacePort { .. }) {
@@ -1067,7 +1088,7 @@ impl Builder {
                     "an associative array"
                 } else if dimension.is_queue() {
                     "a queue"
-                } else if self.names_type(declaration_scope, &dimension) {
+                } else if self.names_type(declaration_scope, file, &dimension) {
                     "an associative array"
                 } else {
                     continue;
@@ -1087,8 +1108,15 @@ impl Builder {
 
     /// Whether the one expression of a dimension is the name of a type, the
     /// index type of an associative array (§7.8): `[index_t]` after
-    /// `typedef int index_t;`, while a parameter in brackets is a size.
-    fn names_type(&self, scope: ScopeId, dimension: &ast::UnpackedDimension) -> bool {
+    /// `typedef int index_t;`, `[pk::index_t]` or a type parameter, while a
+    /// parameter in brackets is a size. The full path is resolved where it
+    /// is written, so an import or declaration that follows it is not seen.
+    fn names_type(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        dimension: &ast::UnpackedDimension,
+    ) -> bool {
         let Some(size) = dimension.size() else {
             return false;
         };
@@ -1104,12 +1132,18 @@ impl Builder {
             return false;
         };
         let parsed = path::parse(&path);
-        let [segment] = parsed.segments.as_slice() else {
-            return false;
-        };
-        lookup(&self.tables(), scope, &segment.text, None).is_ok_and(|(symbol, _)| {
-            matches!(self.symbols[symbol].kind, SymbolKind::Typedef { .. })
-        })
+        let reported = self.diagnostics.len();
+        let resolved = self.resolve_path(scope, file, &path, &parsed, PathUse::Value, None);
+        // The walk reports what does not resolve; only the kind is wanted.
+        self.diagnostics.truncate(reported);
+        matches!(
+            resolved.target,
+            Some(Target::Symbol(symbol) | Target::Member(symbol))
+                if matches!(
+                    self.symbols[symbol].kind,
+                    SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. }
+                )
+        )
     }
 
     /// The declarations of methods outside their class, `function C::m` (IEEE
@@ -1313,6 +1347,24 @@ impl Builder {
                 || (!scope.wildcard_imports.is_empty() && !scope.explicit_import_sites.is_empty())
         }) {
             return;
+        }
+        // A name in a derived class reads the members of its base before the
+        // enclosing scopes (§8.15), so bind the bases first, or a reference
+        // the base satisfies would be taken to use a wildcard import. The
+        // pass only sets `base`; its diagnostics and activations are dropped
+        // and made again, with the bases bound, by the walk after this one.
+        let reported = self.diagnostics.len();
+        let active: Vec<_> = self
+            .scopes
+            .iter()
+            .map(|scope| scope.active_wildcards.clone())
+            .collect();
+        for &scope in scopes {
+            self.resolve_base(scope);
+        }
+        self.diagnostics.truncate(reported);
+        for (scope, active) in self.scopes.iter_mut().zip(active) {
+            scope.active_wildcards = active;
         }
         self.wildcard_uses = Some(Vec::new());
         for &scope in scopes {

@@ -893,6 +893,114 @@ fn an_inherited_member_does_not_activate_a_wildcard_import() {
     );
 }
 
+#[test]
+fn an_unrelated_module_does_not_change_the_wildcard_use_of_a_derived_class() {
+    let element = concat!(
+        "package a; int v; endpackage\n",
+        "package b; int unrelated; endpackage\n",
+        "module top;\n",
+        "  import a::*;\n",
+        "  class Base; int v; endclass\n",
+        "  class D extends Base; function int f(); return v; endfunction endclass\n",
+        "  int v;\n",
+        "endmodule\n",
+    );
+    let alone = resolve(element);
+    clean(&alone);
+    let with = resolve(&format!(
+        "{element}module unrelated; import a::*; import b::*; endmodule"
+    ));
+    clean(&with);
+    for design in [&alone, &with] {
+        let base = design
+            .elements()
+            .iter()
+            .find(|element| element.name == "Base")
+            .unwrap()
+            .scope;
+        assert_eq!(
+            target(design, "v"),
+            Target::Symbol(design.symbols_of(base)["v"])
+        );
+    }
+}
+
+#[test]
+fn a_later_class_declaration_conflicts_with_an_activated_wildcard_class() {
+    let module = concat!(
+        "package a; class C; int x; endclass endpackage\n",
+        "module top;\n",
+        "  import a::*;\n",
+        "  C obj;\n",
+        "  class C; int y; endclass\n",
+        "  int z = obj.x;\n",
+        "endmodule",
+    );
+    one_error(
+        &resolve(module),
+        &[
+            "t.sv:5:3:",
+            "locally visible from package `a`",
+            "the reference is at 4:3",
+        ],
+    );
+    let package = concat!(
+        "package a; class C; int x; endclass endpackage\n",
+        "package p;\n",
+        "  import a::*;\n",
+        "  C obj;\n",
+        "  class C; int y; endclass\n",
+        "endpackage",
+    );
+    one_error(
+        &resolve(package),
+        &[
+            "t.sv:5:3:",
+            "locally visible from package `a`",
+            "the reference is at 4:3",
+        ],
+    );
+}
+
+#[test]
+fn an_interface_port_dimension_is_classified_by_the_name_it_resolves_to() {
+    let program = |declarations: &str, header: &str, body: &str| {
+        format!(
+            "interface bus; endinterface\n\
+             {declarations}\n\
+             module leaf{header}; {body} endmodule\n\
+             module top; bus q[3](); leaf u(.p(q)); endmodule"
+        )
+    };
+    // A typedef of a package and a type parameter are index types.
+    one_error_at(
+        &program(
+            "package pk; typedef int index_t; endpackage",
+            "(bus p[pk::index_t])",
+            "",
+        ),
+        3,
+        "[pk::index_t]",
+        &["associative array dimension `[pk::index_t]`".to_owned()],
+    );
+    one_error_at(
+        &program("", " #(parameter type T = int) (bus p[T])", ""),
+        3,
+        "[T]",
+        &["associative array dimension `[T]`".to_owned()],
+    );
+    // A parameter of a package, or a unit parameter that a later import of
+    // a typedef of the same name does not hide, is a size.
+    let unit = "package pk; typedef int N; endpackage\nparameter N = 3;";
+    clean(&resolve(&program(unit, "(bus p[N])", "import pk::*;")));
+    clean(&resolve(&program(unit, "(bus p[N])", "import pk::N;")));
+    clean(&resolve(&program(
+        "package pk; parameter M = 3; endpackage",
+        "(bus p[pk::M])",
+        "",
+    )));
+}
+
 // ---- hierarchical names (§25.3, §25.4)
 
 #[test]
