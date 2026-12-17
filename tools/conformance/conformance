@@ -12,8 +12,6 @@ clause. See README.md.
 import argparse
 import concurrent.futures
 import datetime
-import importlib.machinery
-import importlib.util
 import json
 import os
 import platform
@@ -89,6 +87,12 @@ PROBE = {
     "work": "/probe",
 }
 
+sys.path.insert(0, str(HERE.parent))
+
+from module_loader import load_module  # noqa: E402
+
+sys.path.pop(0)
+
 
 class ConformanceError(Exception):
     def __init__(self, code, message):
@@ -104,11 +108,7 @@ def note(message):
 def pinned_module():
     """tools/pinned.py, loaded as a module: the pinned-archive fetch and
     extract every fetching tool shares."""
-    loader = importlib.machinery.SourceFileLoader("pinned", str(HERE.parent / "pinned.py"))
-    spec = importlib.util.spec_from_loader("pinned", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return load_module("pinned", HERE.parent / "pinned.py")
 
 
 PINNED = pinned_module()

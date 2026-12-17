@@ -23,8 +23,6 @@ design once and `test` runs one sample with the profiler's variables set.
 """
 
 import argparse
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
@@ -46,6 +44,12 @@ CLASSES = ("kernel_ns", "calls_in_ns", "callbacks_out_ns", "python_ns")
 SPLITS = (*CLASSES, "python_all_ns", "python_first_ns", "span_ns", "startup_ns", "teardown_ns", "calls_in", "callbacks_out", "into_python")
 EXIT_RUN = 1
 EXIT_USAGE = 2
+
+sys.path.insert(0, str(HERE.parent))
+
+from module_loader import load_module  # noqa: E402
+
+sys.path.pop(0)
 
 
 def note(message):
@@ -76,11 +80,7 @@ def cocotb_lib(python):
 
 def corpus_module():
     """tools/corpus/corpus as a module: the manifest, the fetch and the oracle paths."""
-    loader = importlib.machinery.SourceFileLoader("iapyx_corpus", str(CORPUS))
-    spec = importlib.util.spec_from_loader("iapyx_corpus", loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return load_module("iapyx_corpus", CORPUS)
 
 
 # ------------------------------------------------------------------ samples
