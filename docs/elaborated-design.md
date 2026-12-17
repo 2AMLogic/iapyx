@@ -199,7 +199,8 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   constant expression called, a task and a call of either outside a
   constant expression are reported as unread. A timing control, a
   nonblocking assignment or a hierarchical name in the body is an error
-  where it stands, as both references report each. Icarus Verilog 13.0
+  where it stands, as both references report each, and so is a read of a
+  variable of the module. Icarus Verilog 13.0
   also rejects a constant function that reads a parameter declared after
   the function; Verilator 5.054 and iapyx read it, as they read a
   parameter declared after the expression that uses it.

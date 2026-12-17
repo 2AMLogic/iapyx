@@ -2136,6 +2136,61 @@ fn a_constant_function_runs_with_the_parameters_of_each_instance() {
     assert_eq!(value("top.blk.R"), integer(8));
 }
 
+/// A constant function is called wherever a constant is needed: by a
+/// `defparam`, inside a generate block, on an array and a real argument, and
+/// recursively; a function declared in a generate block is seen there.
+#[test]
+fn a_constant_function_runs_from_a_defparam_inside_a_block_and_on_an_array() {
+    let found = systemverilog(concat!(
+        "module leaf #(parameter P = 1, localparam Q = P * 2) ();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter P = 1;\n",
+        "  parameter logic [7:0] A [3:0] = '{1, 2, 3, 4};\n",
+        "  localparam S = total(A);\n",
+        "  localparam real R = half(3.0);\n",
+        "  localparam F = fact(5);\n",
+        "  function integer total(input logic [7:0] v [3:0]);\n",
+        "    integer i, t;\n",
+        "    begin t = 0; for (i = 0; i < 4; i = i + 1) t = t + v[i]; total = t; end\n",
+        "  endfunction\n",
+        "  function real half(input real x);\n",
+        "    half = x / 2.0;\n",
+        "  endfunction\n",
+        "  function integer fact(input integer n);\n",
+        "    if (n <= 1) fact = 1; else fact = n * fact(n - 1);\n",
+        "  endfunction\n",
+        "  function integer twice(input integer v);\n",
+        "    twice = v * 2;\n",
+        "  endfunction\n",
+        "  if (P) begin : blk\n",
+        "    localparam K = 3;\n",
+        "    function integer add(input integer a, input integer b);\n",
+        "      add = a + b + K;\n",
+        "    endfunction\n",
+        "    localparam B = add(1, 2);\n",
+        "  end\n",
+        "  leaf u();\n",
+        "  defparam u.P = twice(5);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let value = |path: &str| match &design.object(object(&found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    assert_eq!(value("top.S"), Some(Const::int(10, 32, true)));
+    assert_eq!(value("top.R"), Some(Const::Real(1.5)));
+    assert_eq!(value("top.F"), Some(Const::int(120, 32, true)));
+    assert_eq!(value("top.blk.B"), Some(Const::int(6, 32, true)));
+    assert_eq!(value("top.u.P"), Some(Const::int(10, 32, true)));
+    assert_eq!(value("top.u.Q"), Some(Const::int(20, 32, true)));
+    // The verdict is both pinned references' on 2026-12-17: each prints
+    // the same values for the program run as a simulation.
+}
+
 /// What a constant call, the function or its body gets wrong is reported
 /// where it stands, and the design is not complete (IEEE 1364-2005
 /// §10.3.5; IEEE 1800 §13.4).
@@ -2149,7 +2204,12 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
         "  localparam d = timed;\n",
         "  localparam e = hier(1);\n",
         "  localparam f = u.timed(1);\n",
-        "  reg r;\n",
+        "  localparam g = reads(1);\n",
+        "  reg [7:0] r;\n",
+        "  function [7:0] reads;\n",
+        "    input [7:0] x;\n",
+        "    begin reads = r + x; end\n",
+        "  endfunction\n",
         "  function [7:0] timed;\n",
         "    input [7:0] x;\n",
         "    begin #1 timed = x; end\n",
@@ -2187,7 +2247,7 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
     assert!(
         has(
             &errors,
-            "top.sv:11:11: a timing control in a constant function"
+            "top.sv:16:11: a timing control in a constant function"
         ),
         "{}",
         found.render()
@@ -2195,7 +2255,7 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
     assert!(
         has(
             &errors,
-            "top.sv:15:18: a constant function shall not read a hierarchical name"
+            "top.sv:20:18: a constant function shall not read a hierarchical name"
         ),
         "{}",
         found.render()
@@ -2208,9 +2268,17 @@ fn an_invalid_constant_function_call_is_reported_where_it_stands() {
         "{}",
         found.render()
     );
-    assert_eq!(errors.len(), 6, "{}", found.render());
+    assert!(
+        has(
+            &errors,
+            "top.sv:12:19: `r` is a variable: a constant expression may only read parameters, localparams, specparams, genvars and the members of enums"
+        ),
+        "{}",
+        found.render()
+    );
+    assert_eq!(errors.len(), 7, "{}", found.render());
     assert!(!found.design.is_complete());
-    for parameter in ["a", "b", "c", "d", "e", "f"] {
+    for parameter in ["a", "b", "c", "d", "e", "f", "g"] {
         assert!(
             matches!(
                 &found

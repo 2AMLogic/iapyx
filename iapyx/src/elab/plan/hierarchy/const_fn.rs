@@ -14,11 +14,11 @@ use std::rc::Rc;
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
-use iapyx_syntax::SyntaxNode;
+use iapyx_syntax::{SyntaxKind, SyntaxNode};
 use iapyx_value::Sign;
 
 use super::super::eval::Constants;
-use super::{super::loc, Builder, Context, Found, ScopeId};
+use super::{super::loc, Builder, Context, Found, GenerateKind, Item, ScopeId, ScopeKind};
 use crate::design::{Code, Diagnostic, Element, Section, Type};
 use crate::elab::plan::param::ResolvedType;
 use crate::elab::plan::value::Value;
@@ -46,12 +46,12 @@ impl Resolver for ScopeView<'_> {
             return None;
         };
         let name = super::super::simple_name(name);
-        match self
+        let found = self
             .builder
             .borrow_mut()
-            .find_constant(self.design, self.scope, &name, None)?
-        {
-            Found::Index(value) => {
+            .find_constant(self.design, self.scope, &name, None);
+        match found {
+            Some(Found::Index(value)) => {
                 let Value::Int(bits, sign) = Value::integer(value) else {
                     return None;
                 };
@@ -60,7 +60,8 @@ impl Resolver for ScopeView<'_> {
                     Typed::Int(bits, sign),
                 ))
             }
-            Found::Parameter(value, ty) => binding(&value, &ty),
+            Some(Found::Parameter(value, ty)) => binding(&value, &ty),
+            None => self.variable(&name),
         }
     }
 
@@ -78,6 +79,76 @@ impl Resolver for ScopeView<'_> {
         self.declared_in
             .as_deref()
             .map(|scope| scope as &dyn Resolver)
+    }
+}
+
+impl ScopeView<'_> {
+    /// A net or a variable the scope, or the generate blocks around it up
+    /// to its module instance, declares. It holds no constant, so the
+    /// typing layer reports a read of it in the body of the function.
+    fn variable(&self, name: &str) -> Option<Binding> {
+        let declares = |node: &SyntaxNode| {
+            node.child_nodes(SyntaxKind::DECL_ITEM)
+                .filter_map(ast::DeclItem::cast)
+                .any(|declared| {
+                    declared
+                        .name()
+                        .is_some_and(|declared| super::super::simple_name(declared) == name)
+                })
+        };
+        let mut current = Some(self.scope);
+        let mut found = None;
+        while let Some(id) = current {
+            let state = &self.builder.borrow().scopes[id];
+            let (items, walk_up): (Vec<SyntaxNode>, bool) = match &state.scope.kind {
+                ScopeKind::Generate { .. } => (
+                    state
+                        .scope
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            GenerateKind::Item(Item::Var(decl)) => Some(decl.syntax().clone()),
+                            GenerateKind::Item(Item::Net(decl)) => Some(decl.syntax().clone()),
+                            GenerateKind::Item(Item::Port(decl)) => Some(decl.syntax().clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    true,
+                ),
+                kind => {
+                    let definition = match kind {
+                        ScopeKind::Top => self.design.definition(&state.scope.name)?,
+                        ScopeKind::Instance { definition } => *definition,
+                        _ => return None,
+                    };
+                    (
+                        self.design.definitions[definition]
+                            .items
+                            .iter()
+                            .filter_map(|item| match item {
+                                Item::Var(_) | Item::Net(_) | Item::Port(_) => {
+                                    Some(item.syntax().clone())
+                                }
+                                _ => None,
+                            })
+                            .collect(),
+                        false,
+                    )
+                }
+            };
+            found = items.into_iter().find(|node| declares(node));
+            if found.is_some() || !walk_up {
+                break;
+            }
+            current = state.scope.parent;
+        }
+        let node = found?;
+        let mut diagnostics = Diagnostics::new();
+        let ty = Evaluator::new(self, &mut diagnostics)
+            .type_in(&node)
+            .filter(|ty| *ty != DataType::Error)
+            .unwrap_or(DataType::logic());
+        Some(Binding::variable(ty))
     }
 }
 
