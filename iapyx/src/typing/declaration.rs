@@ -14,7 +14,7 @@ use crate::typing::data_type::{
     StructType, VectorType,
 };
 use crate::typing::diagnostics::Diagnostics;
-use crate::typing::evaluator::{checked_width, Context, Evaluator};
+use crate::typing::evaluator::{checked_repeat, checked_total, Context, Evaluator};
 use crate::typing::expr::Index;
 use crate::typing::scope::{Binding, MapScope, Resolver};
 use crate::typing::time::TimeScale;
@@ -66,6 +66,8 @@ fn is_declaration_keyword(kind: SyntaxKind) -> bool {
             | SyntaxKind::KW_typedef
             | SyntaxKind::KW_type
             | SyntaxKind::KW_local
+            | SyntaxKind::KW_const
+            | SyntaxKind::KW_var
             | SyntaxKind::KW_automatic
             | SyntaxKind::KW_static
     )
@@ -273,10 +275,7 @@ impl Evaluator<'_> {
             SyntaxKind::KW_signed => parts.signing = Some(Sign::Signed),
             SyntaxKind::KW_unsigned => parts.signing = Some(Sign::Unsigned),
             SyntaxKind::KW_void => parts.void = true,
-            SyntaxKind::KW_const
-            | SyntaxKind::KW_var
-            | SyntaxKind::KW_vectored
-            | SyntaxKind::KW_scalared => {}
+            SyntaxKind::KW_vectored | SyntaxKind::KW_scalared => {}
             _ if keyword.is_net_type() => {}
             _ => return TypeStep::End,
         }
@@ -299,7 +298,7 @@ impl Evaluator<'_> {
                     let mut dims = std::mem::take(&mut parts.dims);
                     dims.extend(vector.dims);
                     vector.dims = dims;
-                    DataType::Vector(vector)
+                    self.packed_vector(vector, range)
                 }
                 other => other,
             }
@@ -308,13 +307,16 @@ impl Evaluator<'_> {
         } else {
             // A range or a signing with no type keyword: an implicit vector
             // of `logic` (IEEE 1364-2005 §3.2, §3.11).
-            DataType::Vector(VectorType {
-                element: ElementType::Logic,
-                sign: parts.signing.unwrap_or_default(),
-                dims: parts.dims,
-            })
+            self.packed_vector(
+                VectorType {
+                    element: ElementType::Logic,
+                    sign: parts.signing.unwrap_or_default(),
+                    dims: parts.dims,
+                },
+                range,
+            )
         };
-        if !parts.unpacked.is_empty() {
+        if ty != DataType::Error && !parts.unpacked.is_empty() {
             ty = DataType::Array(ArrayType {
                 element: Box::new(ty),
                 dims: parts.unpacked,
@@ -323,9 +325,21 @@ impl Evaluator<'_> {
         ty
     }
 
+    /// A vector of one element and the packed dimensions written around it:
+    /// an error when its bits are more than a value may hold, as a type
+    /// repeated by [`resign`](Self::resign) is.
+    fn packed_vector(&mut self, vector: VectorType, range: TextRange) -> DataType {
+        if checked_repeat(vector.element.width(), &vector.dims).is_some() {
+            DataType::Vector(vector)
+        } else {
+            self.error(range, "the type is too wide").ty
+        }
+    }
+
     /// A struct, a union, an enum or a named type with the signing and the
     /// packed dimensions written outside it: `T [3:0]` is a vector of as
-    /// many of the type's bits as the dimensions hold.
+    /// many of the type's bits as the dimensions hold, and an error when
+    /// that is more than a value may hold.
     fn resign(
         &mut self,
         ty: DataType,
@@ -346,10 +360,10 @@ impl Evaluator<'_> {
             }
             return ty;
         };
-        let total = dims
-            .iter()
-            .fold(width, |bits, dim| bits.saturating_mul(dim.width()));
-        if total == width && dims.is_empty() {
+        let Some(total) = checked_repeat(width, dims) else {
+            return self.error(range, "the type is too wide").ty;
+        };
+        if dims.is_empty() {
             return match (signing, ty) {
                 (Some(sign), DataType::Vector(vector)) => {
                     DataType::Vector(VectorType { sign, ..vector })
@@ -360,9 +374,6 @@ impl Evaluator<'_> {
                 (_, other) => other,
             };
         }
-        let Ok(total) = checked_width(total, "the type") else {
-            return self.error(range, "the type is too wide").ty;
-        };
         DataType::vector(
             total,
             signing.unwrap_or_else(|| ty.sign().unwrap_or_default()),
@@ -574,6 +585,12 @@ impl Evaluator<'_> {
             }
         }
         if packed && !union {
+            let bits = members.iter().try_fold(0u128, |bits, member| {
+                bits.checked_add(u128::from(member.ty.bit_width()?))
+            });
+            if !bits.is_some_and(|bits| checked_total(bits, "the type").is_ok()) {
+                return self.error(node.text_range(), "the type is too wide").ty;
+            }
             // Offsets were counted from the first member; they count from
             // bit 0, which the last member holds.
             let total = offset;
@@ -599,6 +616,7 @@ impl Evaluator<'_> {
         };
         let base = match enumeration.base_type() {
             Some(base) => match self.type_in(base.syntax()) {
+                Some(ty) if ty == DataType::Error => return ty,
                 Some(ty) if ty.is_integral() => ty,
                 Some(ty) => {
                     return self
@@ -723,14 +741,17 @@ impl Evaluator<'_> {
     /// A type with the unpacked dimensions a declared name adds, the first
     /// written the outermost.
     pub(crate) fn with_dimensions(&mut self, ty: &DataType, item: &ast::DeclItem) -> DataType {
-        self.with_unpackaged(ty, item.dimensions())
+        self.with_unpackaged(ty.clone(), item.dimensions())
     }
 
     fn with_unpackaged(
         &mut self,
-        ty: &DataType,
+        ty: DataType,
         dimensions: impl Iterator<Item = ast::UnpackedDimension>,
     ) -> DataType {
+        if ty == DataType::Error {
+            return ty;
+        }
         let mut dims = Vec::new();
         for dimension in dimensions {
             match self.array_dimension(dimension.syntax()) {
@@ -739,10 +760,10 @@ impl Evaluator<'_> {
             }
         }
         if dims.is_empty() {
-            return ty.clone();
+            return ty;
         }
         DataType::Array(ArrayType {
-            element: Box::new(ty.clone()),
+            element: Box::new(ty),
             dims,
         })
     }
@@ -809,10 +830,7 @@ impl Evaluator<'_> {
                 }
             }
         };
-        if element == DataType::Error {
-            return None;
-        }
-        let ty = self.with_unpackaged(&element, dimensions);
+        let ty = self.with_unpackaged(element, dimensions);
         if ty == DataType::Error {
             return None;
         }
@@ -820,11 +838,18 @@ impl Evaluator<'_> {
         Some((name, Binding::constant(ty, value)))
     }
 
-    /// What one assignment of a `specparam` declaration declares: the name,
-    /// and the type and value of its constant expression (IEEE 1364-2005
-    /// §3.12). A `PATHPULSE$` specparam is not read yet. `None` when the
-    /// value is not a constant.
+    /// Reads one specparam assignment using its initializer's type (IEEE
+    /// 1364-2005 §3.12). [`MapScope::add_item`] also accounts for a range
+    /// on the enclosing declaration.
     pub fn specparam(&mut self, assign: &ast::SpecparamAssign) -> Option<(String, Binding)> {
+        self.specparam_with_type(assign, None)
+    }
+
+    fn specparam_with_type(
+        &mut self,
+        assign: &ast::SpecparamAssign,
+        written: Option<&DataType>,
+    ) -> Option<(String, Binding)> {
         let node = assign.syntax();
         let name = name_of(node)?;
         if assign.pulse_control().is_some() {
@@ -832,7 +857,7 @@ impl Evaluator<'_> {
             return Some((name, Binding::variable(DataType::Error)));
         }
         let value = assign.value()?;
-        let ty = self.type_of(&value);
+        let ty = written.cloned().unwrap_or_else(|| self.type_of(&value));
         let value = self.evaluate(&value, Some(&ty));
         Some((name, Binding::constant(ty, value?)))
     }
@@ -876,6 +901,7 @@ impl Evaluator<'_> {
     pub fn function_return_type(&mut self, function: &ast::FunctionDecl) -> DataType {
         match self.type_in(function.syntax()) {
             None => DataType::logic(),
+            Some(ty) if ty == DataType::Error => ty,
             Some(ty) if ty.is_integral() || ty.is_real() || ty == DataType::Void => ty,
             Some(ty) => {
                 self.error(
@@ -927,8 +953,14 @@ impl MapScope {
                 }
             }
             ast::Item::Specparam(decl) => {
+                let written = Evaluator::new(self, diags).type_in(decl.syntax());
+                if written == Some(DataType::Error) {
+                    return;
+                }
                 for assign in decl.assignments() {
-                    if let Some((name, binding)) = Evaluator::new(self, diags).specparam(&assign) {
+                    if let Some((name, binding)) =
+                        Evaluator::new(self, diags).specparam_with_type(&assign, written.as_ref())
+                    {
                         self.insert(&name, binding);
                     }
                 }
@@ -1035,22 +1067,7 @@ impl Evaluator<'_> {
     fn typedef(&mut self, decl: &ast::TypedefDecl) -> Option<(String, DataType)> {
         let node = decl.syntax();
         let name = name_of(node)?;
-        let Some(mut ty) = self.type_in(node) else {
-            return Some((name, DataType::Error));
-        };
-        let mut dims = Vec::new();
-        for dimension in decl.dimensions() {
-            match self.array_dimension(dimension.syntax()) {
-                Some(dimension) => dims.push(dimension),
-                None => return Some((name, DataType::Error)),
-            }
-        }
-        if !dims.is_empty() {
-            ty = DataType::Array(ArrayType {
-                element: Box::new(ty),
-                dims,
-            });
-        }
-        Some((name, ty))
+        let ty = self.type_in(node).unwrap_or(DataType::Error);
+        Some((name, self.with_unpackaged(ty, decl.dimensions())))
     }
 }
