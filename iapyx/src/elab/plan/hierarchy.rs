@@ -17,7 +17,7 @@ use super::eval::{self, Constants};
 use super::param::{self, Declared, ParamType, ResolvedType};
 use super::value::Value;
 use super::{
-    loc, render_path, Code, DefinitionKind, Diagnostic, GenerateConstruct, Origin, Parameter,
+    loc, render_path, Code, DefinitionKind, Diagnostic, GenerateConstruct, Loc, Origin, Parameter,
     Scope, ScopeId, ScopeKind, ScopeSegment, Section,
 };
 
@@ -44,6 +44,10 @@ struct ParamState {
     /// Set while the parameter's own expression is being evaluated, to see a
     /// cycle (IEEE 1364-2005 §12.2.2).
     resolving: bool,
+    /// Calls needed to produce the cached value and type in the first pass.
+    ran: HashSet<Loc>,
+    /// The subset needed when a defparam reads only the target's type.
+    type_calls: Vec<Loc>,
 }
 
 impl ParamState {
@@ -56,6 +60,8 @@ impl ParamState {
             origin_node: None,
             resolved: None,
             resolving: false,
+            ran: HashSet::new(),
+            type_calls: Vec::new(),
         }
     }
 }
@@ -99,6 +105,8 @@ struct ScopeState {
 /// A `defparam` item as it was read in the first pass: its target, relative
 /// to the scope it stands in, and its value.
 struct Defparam {
+    /// Calls used by the target indices and the value, retained if applied.
+    ran: HashSet<Loc>,
     scope: ScopeId,
     segments: Vec<ScopeSegment>,
     expr: SyntaxNode,
@@ -206,6 +214,7 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
     if !builder.defparams.is_empty() {
         builder.resolve_defparams(design);
         builder.diagnostics.clear();
+        builder.ran.clear();
         builder.applying = true;
         builder.pass(design, roots);
         let applied = builder.applied.clone();
@@ -395,7 +404,7 @@ struct Builder {
     depth: usize,
     /// The functions a constant expression ran, so that elaboration reads
     /// a function declaration it called and reports one it did not.
-    ran: HashSet<crate::design::Loc>,
+    ran: HashSet<Loc>,
 }
 
 impl Builder {
@@ -521,6 +530,13 @@ impl Builder {
         self.scopes[scope].scope.file
     }
 
+    /// Isolate calls made by one computation, including its parameter reads.
+    fn collect_calls<T>(&mut self, evaluate: impl FnOnce(&mut Self) -> T) -> (T, HashSet<Loc>) {
+        let outer = std::mem::take(&mut self.ran);
+        let result = evaluate(self);
+        (result, std::mem::replace(&mut self.ran, outer))
+    }
+
     fn resolve(
         &mut self,
         design: &super::Plan,
@@ -528,9 +544,25 @@ impl Builder {
         index: usize,
         at: Option<&SyntaxNode>,
     ) {
-        if self.scopes[scope].params[index].resolved.is_some() {
-            return;
+        if self.scopes[scope].params[index].resolved.is_none() {
+            if self.applying {
+                self.resolve_parameter(design, scope, index, at);
+            } else {
+                let (_, ran) = self
+                    .collect_calls(|builder| builder.resolve_parameter(design, scope, index, at));
+                self.scopes[scope].params[index].ran = ran;
+            }
         }
+        self.ran.extend(&self.scopes[scope].params[index].ran);
+    }
+
+    fn resolve_parameter(
+        &mut self,
+        design: &super::Plan,
+        scope: ScopeId,
+        index: usize,
+        at: Option<&SyntaxNode>,
+    ) {
         let name = self.scopes[scope].params[index].declared.name.clone();
         if self.scopes[scope].params[index].resolving {
             let at = at
@@ -563,6 +595,12 @@ impl Builder {
             scope,
         };
         let ty = param::resolve_type(&mut cx, &ty, &decl);
+        if !cx.builder.applying {
+            // resolve() isolated this parameter's calls. Only its type has been read so far.
+            cx.builder.scopes[scope].params[index]
+                .type_calls
+                .extend(&cx.builder.ran);
+        }
         let of = (name.as_str(), module.as_str());
 
         // An override is read where the instantiation is, a default where the
@@ -823,6 +861,7 @@ impl Builder {
                 param.given = Some(Given::Defparam(value.clone()));
                 param.origin = Origin::Defparam;
                 let defparam = &self.defparams[*index];
+                self.ran.extend(&defparam.ran);
                 param.origin_node = Some((defparam.expr.clone(), defparam.file));
             }
         }
@@ -838,7 +877,9 @@ impl Builder {
             if let Some(node) = generate_construct(item) {
                 // Alternatives of a single conditional may use the same name.
                 let mut names = BTreeSet::new();
-                reserve_generate_names(node, &mut names);
+                visit_generate_names(node, &mut |name| {
+                    names.insert(name.to_owned());
+                });
                 for name in names {
                     if !self.reserve_scope_name(scope, &mut scope_names, &name, node) {
                         duplicates.insert(node.text_range());
@@ -1835,10 +1876,13 @@ impl Builder {
             let Some(value_node) = ast::exprs(&item).next() else {
                 continue;
             };
-            let Some(segments) = self.defparam_segments(design, scope, &path) else {
+            let (segments, ran) =
+                self.collect_calls(|builder| builder.defparam_segments(design, scope, &path));
+            let Some(segments) = segments else {
                 continue;
             };
             self.defparams.push(Defparam {
+                ran,
                 scope,
                 segments,
                 expr: value_node,
@@ -1862,8 +1906,8 @@ impl Builder {
     fn resolve_defparams(&mut self, design: &super::Plan) {
         let mut found: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
         let mut diagnostics = Vec::new();
-        let defparams = std::mem::take(&mut self.defparams);
-        for (index, defparam) in defparams.iter().enumerate() {
+        let mut defparams = std::mem::take(&mut self.defparams);
+        for (index, defparam) in defparams.iter_mut().enumerate() {
             let Some((parameter, parents)) = defparam.segments.split_last() else {
                 continue;
             };
@@ -1960,22 +2004,28 @@ impl Builder {
                 .params
                 .iter()
                 .find(|param| param.declared.name == *last)
-                .map(|param| param.ty.clone());
+                .map(|param| {
+                    defparam.ran.extend(&param.type_calls);
+                    param.ty.clone()
+                });
             let before = self.diagnostics.len();
-            let mut cx = Context {
-                builder: self,
-                design,
-                scope: defparam.scope,
-            };
-            let value = match ty {
-                Some(ty) => param::evaluate_defparam(
-                    &mut cx,
-                    &defparam.expr,
-                    &ty,
-                    (last.as_str(), module.name.as_str()),
-                ),
-                None => eval::eval(&mut cx, &defparam.expr),
-            };
+            let (value, ran) = self.collect_calls(|builder| {
+                let mut cx = Context {
+                    builder,
+                    design,
+                    scope: defparam.scope,
+                };
+                match ty {
+                    Some(ty) => param::evaluate_defparam(
+                        &mut cx,
+                        &defparam.expr,
+                        &ty,
+                        (last.as_str(), module.name.as_str()),
+                    ),
+                    None => eval::eval(&mut cx, &defparam.expr),
+                }
+            });
+            defparam.ran.extend(ran);
             diagnostics.extend(self.diagnostics.drain(before..));
             if !matches!(value, Value::Error) {
                 self.defparam_targets
@@ -2005,16 +2055,22 @@ fn generate_construct(item: &GenerateKind) -> Option<&SyntaxNode> {
 
 // Explicit block names are reserved even when their branch is not selected.
 // Stop at the block boundary because declarations beyond it have another scope.
-fn reserve_generate_names(node: &SyntaxNode, names: &mut BTreeSet<String>) {
+fn visit_generate_names(node: &SyntaxNode, visit: &mut impl FnMut(&str)) {
     match node.kind() {
-        GENERATE_BLOCK => names.extend(
-            ast::GenerateBlock::from_syntax(node.clone())
-                .name()
-                .map(str::to_owned),
-        ),
-        GENERATE_IF | GENERATE_CASE | GENERATE_FOR | GENERATE_ITEM | CASE_ITEM | CASE_DEFAULT => {
-            for child in node.children() {
-                reserve_generate_names(&child, names);
+        GENERATE_BLOCK => {
+            if let Some(name) = ast::GenerateBlock::from_syntax(node.clone()).name() {
+                visit(name);
+            }
+        }
+        GENERATE_FOR => {
+            if let Some(block) = node.child_node(GENERATE_BLOCK) {
+                visit_generate_names(&block, visit);
+            }
+        }
+        GENERATE_IF | GENERATE_CASE | GENERATE_ITEM | CASE_ITEM | CASE_DEFAULT => {
+            // A loop directly under a conditional belongs to an implicit block.
+            for child in node.children().filter(|child| child.kind() != GENERATE_FOR) {
+                visit_generate_names(&child, visit);
             }
         }
         _ => {}

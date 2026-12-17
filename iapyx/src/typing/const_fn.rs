@@ -179,6 +179,30 @@ impl Evaluator<'_> {
         if let Err(message) = self.scope.enter_constant_function(function) {
             return self.error(node.text_range(), message);
         }
+        // Omitted directions default to input or inherit the preceding port.
+        // The first non-input direction must therefore be explicit.
+        for port in function.ports() {
+            if let Some(direction) = port.direction().filter(|&direction| direction != "input") {
+                let port_name = port.name().unwrap_or_default();
+                return self.error(
+                    port.syntax().text_range(),
+                    format!("constant function `{name}` requires input ports (`{port_name}` is `{direction}`)"),
+                );
+            }
+        }
+        // Timing controls are forbidden even in branches these arguments skip.
+        for node in function.syntax().descendants() {
+            let message = match node.kind() {
+                SyntaxKind::DELAY_CONTROL | SyntaxKind::EVENT_CONTROL | SyntaxKind::CYCLE_DELAY => {
+                    "a timing control in a constant function"
+                }
+                SyntaxKind::WAIT_STMT | SyntaxKind::WAIT_ORDER_STMT => {
+                    "a wait in a constant function"
+                }
+                _ => continue,
+            };
+            return self.error(node.text_range(), message);
+        }
         // A declaration's initializer can call another constant function too.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
         let result = self

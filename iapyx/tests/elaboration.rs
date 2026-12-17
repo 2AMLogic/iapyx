@@ -2249,6 +2249,179 @@ fn a_constant_call_respects_shadowing_in_arguments_and_callees() {
 }
 
 #[test]
+fn named_generate_blocks_shadow_constant_functions_in_their_enclosing_scope() {
+    for block in [
+        "if (1) begin : width wire q; end",
+        "case (1) 1: begin : width wire q; end endcase",
+        "for (genvar i = 0; i < 1; i++) begin : width wire q; end",
+        "if (0) begin : other end else if (1) begin : width wire q; end",
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  function int width(input int x); return x; endfunction
+  localparam Good = width(9);
+  if (1) begin : outer
+    localparam W = width(7);
+    {block}
+  end
+endmodule"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            ["top.sv:5:20: `width` names a declaration that is not a function"],
+            "{block}: {}",
+            found.render()
+        );
+        assert!(matches!(
+            &found.design.object(object(&found, "top.outer.W")).kind,
+            ObjKind::Param { value: None, .. }
+        ));
+    }
+    // A block one level deeper belongs to that child, so width() remains visible.
+    let found = systemverilog(
+        "module top;
+  function int width(input int x); return x; endfunction
+  if (1) begin : outer
+    if (1) for (genvar i = 0; i < 1; i++) begin : width wire q; end
+    localparam W = width(7);
+  end
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(matches!(
+        &found.design.object(object(&found, "top.outer.W")).kind,
+        ObjKind::Param { value: Some(value), .. } if *value == Const::int(7, 32, true)
+    ));
+}
+
+#[test]
+fn timing_controls_in_untaken_function_statements_are_reported_at_the_control() {
+    for (statement, column, what) in [
+        ("#1 f = 4;", 17, "timing control"),
+        ("@(x) f = 4;", 17, "timing control"),
+        ("##1 f = 4;", 17, "timing control"),
+        ("f = #1 4;", 21, "timing control"),
+        ("wait (x) f = 4;", 17, "wait"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+  function automatic int f(input int x);
+    if (x == 0) {statement} else f = x;
+  endfunction
+  localparam W = f(7);
+endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        assert_eq!(
+            errors,
+            [format!(
+                "top.sv:3:{column}: a {what} in a constant function"
+            )],
+            "{statement}: {}",
+            found.render()
+        );
+        assert!(matches!(
+            &found.design.object(object(&found, "top.W")).kind,
+            ObjKind::Param { value: None, .. }
+        ));
+    }
+}
+
+#[test]
+fn constant_calls_require_input_ports_including_in_nested_calls() {
+    for direction in ["output", "inout", "ref", "input"] {
+        let found = systemverilog(&format!(
+            "module top;
+  function automatic int f(int a, {direction} int x, y);
+    return a + x + y;
+  endfunction
+  function automatic int wrap(); return f(1, 2, 3); endfunction
+  localparam Direct = f(1, 2, 3), Nested = wrap();
+endmodule"
+        ));
+        let errors = problems(&found, Severity::Error);
+        if direction == "input" {
+            assert!(errors.is_empty(), "{}", found.render());
+        } else {
+            let expected = format!(
+                "top.sv:2:35: constant function `f` requires input ports (`x` is `{direction}`)"
+            );
+            assert!(has(&errors, &expected), "{}", found.render());
+        }
+        for name in ["top.Direct", "top.Nested"] {
+            let expected = (direction == "input").then(|| Const::int(6, 32, true));
+            assert!(
+                matches!(
+                    &found.design.object(object(&found, name)).kind,
+                    ObjKind::Param { value, .. } if *value == expected
+                ),
+                "{direction} {name}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+#[test]
+fn parameter_overrides_agree_on_functions_used_in_the_final_hierarchy() {
+    for instance in [
+        "leaf #(.ENABLE(0)) inst();",
+        "leaf inst(); defparam inst.ENABLE = 0;",
+    ] {
+        let found = systemverilog(&format!(
+            "module leaf #(parameter ENABLE = 1);
+  function int unused(input int x); #1 unused = x; endfunction
+  if (ENABLE) begin : blk localparam W = unused(1); end
+endmodule
+module top; {instance} endmodule"
+        ));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!(
+                "top.sv:2:3: a function declaration ({}) is not elaborated yet",
+                Section::TasksFunctions.citation()
+            )],
+            "{instance}: {}",
+            found.render()
+        );
+        assert!(found.design.find("top.inst.blk").is_none());
+    }
+}
+
+#[test]
+fn effective_defparams_keep_the_functions_used_to_resolve_them() {
+    let found = systemverilog(
+        "module leaf #(parameter W = width(), parameter [W-1:0] P = 0);
+  function int width(); return 4; endfunction
+endmodule
+module top #(parameter ORIGINAL = seed());
+  function int seed(); return 2; endfunction
+  function int idx(); return 1; endfunction
+  function int scale(input int n); return 3*n; endfunction
+  function int superseded(); return 4; endfunction
+  leaf inst[1:0]();
+  defparam inst[1].W = 8, inst[0].W = 8;
+  defparam inst[1].P = superseded();
+  defparam inst[idx()].P = scale(ORIGINAL);
+  defparam ORIGINAL = 0;
+endmodule",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!(
+            "top.sv:8:3: a function declaration ({}) is not elaborated yet",
+            Section::TasksFunctions.citation()
+        )],
+        "{}",
+        found.render()
+    );
+    assert!(matches!(
+        &found.design.object(object(&found, "top.inst[1].P")).kind,
+        ObjKind::Param { value: Some(value), .. } if value == &Const::int(6, 8, false)
+    ));
+}
+
+#[test]
 fn declaration_bounds_use_constant_functions_in_the_owning_instance() {
     let found = systemverilog(concat!(
         "module leaf #(parameter W = 0);\n",

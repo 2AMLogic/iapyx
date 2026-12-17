@@ -124,6 +124,11 @@ fn generate_item_declaration(
     name: &str,
     in_generate: bool,
 ) -> Option<Declaration> {
+    if let Some(node) = super::generate_construct(item) {
+        let mut found = false;
+        super::visit_generate_names(node, &mut |block| found |= simple_name(block) == name);
+        return found.then_some(Declaration::Other);
+    }
     match item {
         GenerateKind::Item(item) => item_declaration(item, name, in_generate),
         _ => None,
