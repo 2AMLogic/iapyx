@@ -4584,6 +4584,108 @@ fn type_keys_and_defaults_reach_into_unnamed_struct_members() {
     }
 }
 
+#[test]
+fn recursive_pattern_defaults_check_distinct_enum_declarations_in_either_order() {
+    for fields in ["first_t a; second_t b;", "second_t b; first_t a;"] {
+        let source = format!(
+            "module m;
+             typedef enum {{ Idle }} first_t;
+             localparam first_t C = Idle;
+             function automatic int f();
+               typedef enum {{ Idle }} second_t;
+               typedef struct {{ {fields} }} pair_t;
+               typedef struct {{ pair_t pair; }} wrapper_t;
+               wrapper_t w = '{{default: C}};
+               return w.pair.b;
+             endfunction
+             localparam int R = f();
+             endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{fields}: {:?}", diagnostics.messages());
+        let error = &errors[0];
+        assert!(error
+            .message
+            .contains("this element of the assignment pattern has type"));
+        assert_eq!(error.range.start.as_usize(), source.find("C}").unwrap());
+        assert_eq!(
+            &source[error.range.start.as_usize()..error.range.end.as_usize()],
+            "C"
+        );
+    }
+}
+
+#[test]
+fn recursive_pattern_entries_share_one_call_across_direct_and_nested_members() {
+    let scope = scope_of_sv(
+        "function automatic int f(); return 7; endfunction
+         typedef struct { int x, y; } pair_t;
+         struct { pair_t pair; int z; } target;",
+    );
+    let target = typed_sv(&scope, "target");
+    let seven = Value::int(7, 32, Sign::Signed);
+    let expected = Value::Struct(vec![
+        Value::Struct(vec![seven.clone(), seven.clone()]),
+        seven,
+    ]);
+    for pattern in ["'{int: f()}", "'{default: f()}"] {
+        let mut diagnostics = Diagnostics::new();
+        let options = Options {
+            max_steps: 1,
+            ..Options::default()
+        };
+        let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
+        let value = evaluator.evaluate(&expr_sv(pattern), Some(&target));
+        assert_eq!(
+            value.as_ref(),
+            Some(&expected),
+            "{pattern}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+#[test]
+fn recursive_pattern_entries_charge_each_direct_and_nested_string_copy() {
+    let bytes = "x".repeat(43_691);
+    let scope = scope_of_sv(&format!(
+        "localparam string S = \"{bytes}\"; struct {{ string nested[2]; string direct; }} target;"
+    ));
+    let target = typed_sv(&scope, "target");
+    for pattern in ["'{default: S}", "'{string: S}"] {
+        let expr = expr_sv(pattern);
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+        assert_eq!(evaluator.evaluate(&expr, Some(&target)), None, "{pattern}");
+        assert_eq!(
+            diagnostics.messages(),
+            ["the constant would be 1048584 bits wide: the widest a value may be is 1048576"],
+            "{pattern}"
+        );
+        assert_eq!(diagnostics.errors()[0].range, expr.text_range());
+    }
+}
+
+#[test]
+fn recursive_pattern_type_keys_use_the_indexed_sign_of_integer_atoms() {
+    let scope = scope_of_sv(
+        "typedef int unsigned u;
+         localparam int [1:0] A[1] = '{int: 1, u: 2};
+         localparam int [1:0][1:0] B[1] = '{int: 1, u: 2};",
+    );
+    for element in ["A[0][0]", "B[0][0][0]"] {
+        assert_eq!(typed_sv(&scope, element).sign(), Some(Sign::Unsigned));
+        assert_eq!(eval_sv(&scope, element).to_i128(), Some(2), "{element}");
+    }
+}
+
 /// A type key and a `default` reach into an unnamed aggregate slot of a
 /// local of a constant function as they do in a local parameter.
 #[test]

@@ -551,16 +551,18 @@ impl Evaluator<'_> {
         if let Some(item) = keyed.default {
             // A default that reached into the elements was typed as it was
             // applied; nothing else is read for it when no element is left.
-            let read = !(reached && missing.is_empty());
-            let evaluated = if read {
-                self.pattern_value(item, element, want && !missing.is_empty())
+            let value = if reached && missing.is_empty() {
+                None
             } else {
-                Evaluated::new(element.clone(), None)
+                match keyed
+                    .cache
+                    .read(self, item, element, want && !missing.is_empty())
+                {
+                    Ok(value) => value,
+                    Err(reported) => return reported,
+                }
             };
-            if evaluated.ty == DataType::Error {
-                return evaluated;
-            }
-            if let Some(value) = evaluated.value {
+            if let Some(value) = value {
                 bits += value.additional_string_bits(keyed.included_bytes) * missing.len() as u128;
                 if let Err(message) = checked_total(bits, "the constant") {
                     return self.error(node.text_range(), message);
@@ -654,14 +656,14 @@ impl Evaluator<'_> {
             }
             let mut given = Vec::new();
             for (ty, indices) in &groups {
-                let evaluated = self.pattern_value(item, ty, want);
-                if evaluated.ty == DataType::Error {
-                    return evaluated;
-                }
-                if let Some(value) = evaluated.value {
-                    bits +=
-                        value.additional_string_bits(keyed.included_bytes) * indices.len() as u128;
-                    given.push((indices, value));
+                match keyed.cache.read(self, item, ty, want) {
+                    Ok(Some(value)) => {
+                        bits += value.additional_string_bits(keyed.included_bytes)
+                            * indices.len() as u128;
+                        given.push((indices, value.clone()));
+                    }
+                    Ok(None) => {}
+                    Err(reported) => return reported,
                 }
             }
             if let Err(message) = checked_total(bits, "the constant") {
@@ -718,6 +720,7 @@ impl Evaluator<'_> {
             values: if want { vec![None; count] } else { Vec::new() },
             default: None,
             typed: Vec::new(),
+            cache: EntryCache::default(),
             target: target.clone(),
             bits,
             // The declared width already reserves one byte for each string.
@@ -789,14 +792,11 @@ impl Evaluator<'_> {
             if of_type.is_empty() {
                 continue;
             }
-            let evaluated = self.pattern_value(item, ty, want);
-            if evaluated.ty == DataType::Error {
-                return Err(evaluated);
-            }
+            let value = keyed.cache.read(self, item, ty, want)?;
             for &slot in &of_type {
                 keyed.named[slot] = true;
             }
-            if let Some(value) = evaluated.value {
+            if let Some(value) = value {
                 keyed.bits +=
                     value.additional_string_bits(keyed.included_bytes) * of_type.len() as u128;
                 if let Err(message) = checked_total(keyed.bits, "the constant") {
@@ -860,7 +860,7 @@ impl Evaluator<'_> {
             default,
             bits: keyed.bits,
             included_bytes: keyed.included_bytes,
-            read: Vec::new(),
+            cache: &mut keyed.cache,
         };
         let mut rest = Vec::new();
         let mut filled = Vec::new();
@@ -1032,28 +1032,14 @@ impl Evaluator<'_> {
         keys: &mut Keys<'_, 'i>,
         want: bool,
     ) -> Result<Option<Value>, Evaluated> {
-        let value = match keys
-            .read
-            .iter()
-            .find(|(read, at, _)| std::ptr::eq(*read, item) && at == ty)
-        {
-            Some((_, _, value)) => value.clone(),
-            None => {
-                let evaluated = self.pattern_value(item, ty, want);
-                if evaluated.ty == DataType::Error {
-                    return Err(evaluated);
-                }
-                keys.read.push((item, ty.clone(), evaluated.value.clone()));
-                evaluated.value
-            }
-        };
-        if let Some(value) = &value {
+        let value = keys.cache.read(self, item, ty, want)?;
+        if let Some(value) = value {
             keys.bits += value.additional_string_bits(keys.included_bytes);
             if let Err(message) = checked_total(keys.bits, "the constant") {
                 return Err(self.error(node.text_range(), message));
             }
         }
-        Ok(value)
+        Ok(value.cloned())
     }
 
     /// The error of a pattern without a `default` for the slot `slot`, of
@@ -1279,6 +1265,39 @@ enum ResolvedKey<'a> {
     Type(DataType),
 }
 
+/// Converted values of winning entries, shared by all slots of one pattern.
+#[derive(Default)]
+struct EntryCache<'i> {
+    entries: Vec<(&'i ast::PatternItem, Evaluated)>,
+}
+
+impl<'i> EntryCache<'i> {
+    fn read(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        item: &'i ast::PatternItem,
+        ty: &DataType,
+        want: bool,
+    ) -> Result<Option<&Value>, Evaluated> {
+        let index = self.entries.iter().position(|(entry, evaluated)| {
+            std::ptr::eq(*entry, item) && evaluated.ty.matches_type(ty)
+        });
+        let index = match index {
+            Some(index) => index,
+            None => {
+                let evaluated = evaluator.pattern_value(item, ty, want);
+                if evaluated.ty == DataType::Error {
+                    return Err(evaluated);
+                }
+                let index = self.entries.len();
+                self.entries.push((item, evaluated));
+                index
+            }
+        };
+        Ok(self.entries[index].1.value.as_ref())
+    }
+}
+
 /// The slots read during the entry scan and the entries to apply afterward.
 struct Keyed<'a> {
     /// Whether each slot is named by an entry, whether or not a value is
@@ -1290,6 +1309,7 @@ struct Keyed<'a> {
     default: Option<&'a ast::PatternItem>,
     /// Type keys in source order.
     typed: Vec<(DataType, &'a ast::PatternItem)>,
+    cache: EntryCache<'a>,
     /// The type the pattern gives a value to.
     target: DataType,
     /// The bits of the constant so far: its declared width and the bytes of
@@ -1438,8 +1458,7 @@ struct Keys<'k, 'i> {
     bits: u128,
     /// The bytes of each string its declared width already counts.
     included_bytes: usize,
-    /// Each entry read once for a destination of each type.
-    read: Vec<(&'i ast::PatternItem, DataType, Option<Value>)>,
+    cache: &'k mut EntryCache<'i>,
 }
 
 impl Keys<'_, '_> {

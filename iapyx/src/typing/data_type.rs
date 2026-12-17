@@ -220,17 +220,12 @@ impl VectorType {
             .chain((width > 1).then(|| Range::new(i128::from(width) - 1, 0)))
     }
 
-    /// The type of one element of the outermost dimension. A select of
-    /// several packed dimensions is unsigned (IEEE 1800-2017 §11.5.1); the
-    /// element left once one dimension remains keeps the declared signing.
+    /// The type of one index into a vector's outermost packed dimension.
+    /// Like a vector index in an expression, the result is unsigned (§11.5.1).
     pub(crate) fn row(&self) -> DataType {
         DataType::Vector(Self {
             element: self.element,
-            sign: if self.dims.len() > 1 {
-                Sign::Unsigned
-            } else {
-                self.sign
-            },
+            sign: Sign::Unsigned,
             dims: self.dims[1..].to_vec(),
         })
     }
