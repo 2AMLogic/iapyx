@@ -1124,19 +1124,24 @@ fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
         ));
     };
     let truth = eval_condition(cx, &condition);
-    // A string arm makes the whole conditional a string: the other arm, a
-    // literal or any integral value, is converted so the selected value has
-    // one type whichever way the condition falls (IEEE 1800 §6.16).
-    let (then, otherwise) = match (prepare(cx, &then), prepare(cx, &otherwise)) {
-        (s @ Prepared::Value(Value::Str(_)), other) => (s, string_arm(cx, node, other)),
-        (other, s @ Prepared::Value(Value::Str(_))) => (string_arm(cx, node, other), s),
+    let then = prepare(cx, &then);
+    let otherwise = prepare(cx, &otherwise);
+    let Ok(truth) = truth else {
+        return Prepared::Value(Value::Error);
+    };
+    // A string arm sets the result type (IEEE 1800 §6.16). Convert the
+    // other arm only if it can contribute to the value of the conditional.
+    let (then, otherwise) = match (then, otherwise) {
+        (s @ Prepared::Value(Value::Str(_)), other) if truth != Some(true) => {
+            (s, string_arm(cx, node, other))
+        }
+        (other, s @ Prepared::Value(Value::Str(_))) if truth != Some(false) => {
+            (string_arm(cx, node, other), s)
+        }
         arms => arms,
     };
     let then = then.into_integral();
     let otherwise = otherwise.into_integral();
-    let Ok(truth) = truth else {
-        return Prepared::Value(Value::Error);
-    };
     if matches!(then, Err(Value::Error)) || matches!(otherwise, Err(Value::Error)) {
         return Prepared::Value(Value::Error);
     }
