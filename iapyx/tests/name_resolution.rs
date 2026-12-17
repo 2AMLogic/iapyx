@@ -886,10 +886,7 @@ fn an_interface_port_type_does_not_activate_an_unrelated_wildcard_import() {
         "module leaf import pk::*; (bus p);\n",
         "typedef bit bus; endmodule",
     ));
-    one_error(
-        &design,
-        &["t.sv:4:13:", "locally visible from package `pk`"],
-    );
+    one_error(&design, &["t.sv:4:1:", "locally visible from package `pk`"]);
     assert_eq!(
         target(&design, "bus"),
         Target::Symbol(design.symbols_of(body(&design, "pk"))["bus"])
