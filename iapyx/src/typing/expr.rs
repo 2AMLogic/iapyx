@@ -132,6 +132,9 @@ pub(crate) enum Selected {
     /// An element of an unpacked array, at its position in the declared
     /// range; `None` for an index outside the range or one that is not known.
     Element(Option<usize>),
+    /// A member of an unpacked struct, at its index among the declared
+    /// members.
+    Member(usize, DataType),
 }
 
 /// Where a packed selection reads or writes, and how to read its bits.
@@ -150,6 +153,19 @@ impl Selection {
             return None;
         }
         u32::try_from(self.lsb?.checked_add(i128::from(bit))?).ok()
+    }
+
+    /// The bits of a member of a packed struct: the member's width at the
+    /// member's offset from the least significant bit of the struct (IEEE
+    /// 1800-2017 §7.2.1). A read outside the base yields `0` where the
+    /// member is two-state, else `x`.
+    pub(crate) fn member(offset: u32, ty: &DataType, two_state: bool) -> Self {
+        Self {
+            lsb: Some(i128::from(offset)),
+            width: ty.bit_width().unwrap_or(0),
+            sign: ty.sign().unwrap_or_default(),
+            fill: if two_state { Bit::Zero } else { Bit::X },
+        }
     }
 
     pub(crate) fn read(&self, base: &Vec4) -> Value {
@@ -680,11 +696,7 @@ impl Evaluator<'_> {
             .filter(|child| matches!(child.kind(), SyntaxKind::PATH_NAME | SyntaxKind::SELECT))
             .skip(rest);
         for child in suffix {
-            let selected = if child.kind() == SyntaxKind::SELECT {
-                self.select(&ty, value, &child, want)
-            } else {
-                self.select_member(&ty, value, &child)
-            };
+            let selected = self.select(&ty, value, &child, want);
             if selected.ty == DataType::Error {
                 return selected;
             }
@@ -694,17 +706,20 @@ impl Evaluator<'_> {
         self.leaf(ty, value, ctx)
     }
 
-    fn select_member(
+    /// What a name after a value of type `ty` selects (IEEE 1800-2017 §6.7,
+    /// §7.2.1): the bits of a member of a packed struct, at the member's
+    /// offset, or a member of an unpacked struct, at its index. `Err`
+    /// carries the error a select reports: the methods of a string, an
+    /// enum, a real or an array are not read yet, and a value of another
+    /// type has no members.
+    pub(crate) fn member_selection(
         &mut self,
         ty: &DataType,
-        value: Option<Value>,
         node: &SyntaxNode,
-    ) -> Evaluated {
+    ) -> Result<Selected, Evaluated> {
         let segment = node.first_token_text().unwrap_or_default();
         let DataType::Struct(record) = ty else {
-            // The methods of a string, an enum, a real or an array are
-            // not read yet; a name after a value of such a type is one.
-            return match ty {
+            return Err(match ty {
                 DataType::String
                 | DataType::Enum(_)
                 | DataType::Real(_)
@@ -718,7 +733,7 @@ impl Evaluator<'_> {
                     node.text_range(),
                     format!("`{ty}` has no member `{segment}`"),
                 ),
-            };
+            });
         };
         let Some((index, member)) = record
             .members
@@ -726,24 +741,19 @@ impl Evaluator<'_> {
             .enumerate()
             .find(|(_, member)| member.name == segment)
         else {
-            return self.error(
+            return Err(self.error(
                 node.text_range(),
                 format!("`{ty}` has no member `{segment}`"),
-            );
+            ));
         };
         let member_type = member.ty.clone();
-        let (offset, width) = (member.offset, member.ty.bit_width().unwrap_or(0));
-        let value = match value {
-            Some(Value::Int(bits, _)) if member_type.bit_width().is_some() => Some(Value::Int(
-                bits.part_select(offset + width - 1, offset)
-                    .unwrap_or_else(|| Vec4::unknown(width)),
-                member_type.sign().unwrap_or(Sign::Unsigned),
-            )),
-            // A member of an unpacked struct is a value of its own.
-            Some(Value::Struct(members)) => members.into_iter().nth(index),
-            _ => None,
-        };
-        Evaluated::new(member_type, value)
+        if record.packed {
+            let selection =
+                Selection::member(member.offset, &member_type, member_type.is_two_state());
+            Ok(Selected::Bits(selection, member_type))
+        } else {
+            Ok(Selected::Member(index, member_type))
+        }
     }
 
     /// A leaf read in its context: an integral value is extended to the
@@ -775,8 +785,9 @@ impl Evaluator<'_> {
     }
 
     /// One select of a path: `[i]`, `[msb:lsb]`, `[base+:width]` or
-    /// `[base-:width]` (IEEE 1364-2005 §5.2.1; IEEE 1800-2017 §11.5.1), or
-    /// the element of an unpacked array that `[i]` names.
+    /// `[base-:width]` (IEEE 1364-2005 §5.2.1; IEEE 1800-2017 §11.5.1), the
+    /// element of an unpacked array that `[i]` names, or the member a name
+    /// after a value selects.
     fn select(
         &mut self,
         ty: &DataType,
@@ -784,7 +795,12 @@ impl Evaluator<'_> {
         select: &SyntaxNode,
         want: bool,
     ) -> Evaluated {
-        match self.selection(ty, select, want) {
+        let selected = if select.kind() == SyntaxKind::PATH_NAME {
+            self.member_selection(ty, select)
+        } else {
+            self.selection(ty, select, want)
+        };
+        match selected {
             Ok(Selected::Bits(selection, ty)) => {
                 let selected = value
                     .as_ref()
@@ -806,7 +822,15 @@ impl Evaluator<'_> {
                 };
                 Evaluated::new(element, selected)
             }
-            Err(selected) => selected,
+            // A member of an unpacked struct is a value of its own.
+            Ok(Selected::Member(index, ty)) => Evaluated::new(
+                ty,
+                match value {
+                    Some(Value::Struct(members)) => members.into_iter().nth(index),
+                    _ => None,
+                },
+            ),
+            Err(reported) => reported,
         }
     }
 

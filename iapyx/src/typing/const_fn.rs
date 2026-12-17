@@ -1041,7 +1041,8 @@ impl Frame {
         }
     }
 
-    /// The variable an assignment assigns, and the selects it names in it.
+    /// The variable an assignment assigns, and the selects and member names
+    /// it names in it, in source order.
     fn target(
         &self,
         evaluator: &mut Evaluator<'_>,
@@ -1064,20 +1065,15 @@ impl Frame {
         let segments: Vec<String> = path.segments().collect();
         let name = match segments.as_slice() {
             [name] => name,
+            // A member of a local, as `s.x`, or of an element of one, as
+            // `a[0].x`, is assigned through the local.
             [base, _, ..]
                 if matches!(
                     self.bindings.get(identifier_key(base)),
                     Some(Local::Variable(..) | Local::FunctionResult(..))
                 ) =>
             {
-                // Resolve selects and members in source order, as for a read of a[0].x.
-                if self.read(evaluator, |inner| inner.type_of(&expression)) != DataType::Error {
-                    evaluator.diags.unsupported(
-                        expression.text_range(),
-                        "an assignment to a struct member in a constant function",
-                    );
-                }
-                return Err(());
+                base
             }
             _ => {
                 return report(
@@ -1093,7 +1089,14 @@ impl Frame {
         ) {
             return report(evaluator, expression.text_range(), invalid_target(name));
         }
-        Ok((name.clone(), path.selects().collect()))
+        // The selects and member names after the variable's own name.
+        let steps = path
+            .syntax()
+            .children()
+            .filter(|child| matches!(child.kind(), SyntaxKind::SELECT | SyntaxKind::PATH_NAME))
+            .skip(1)
+            .collect();
+        Ok((name.clone(), steps))
     }
 
     fn assign(
@@ -1115,13 +1118,13 @@ impl Frame {
                 "a timing control on an assignment in a constant function",
             );
         }
-        let (name, selects) = self.target(evaluator, &lvalue)?;
+        let (name, steps) = self.target(evaluator, &lvalue)?;
         let operator = assignment
             .syntax()
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .find_map(|token| compound_operator(token.kind()));
-        let (ty, path) = self.selection_path(evaluator, &name, &selects)?;
+        let (ty, path) = self.selection_path(evaluator, &name, &steps)?;
         let reaches = path.reaches();
         let new = if let Some(operator) = operator {
             let current = if reaches {
@@ -1158,43 +1161,65 @@ impl Frame {
         }
     }
 
-    /// Resolve each select once, using the type the selects before it give:
-    /// an element of an unpacked array, then the bits of an integral value.
-    /// An index outside the declared range, or one with an `x` or a `z`,
-    /// names no element, and the target reaches none.
+    /// Resolve each select and each member name once, using the type the
+    /// ones before it give: an element of an unpacked array, a member of a
+    /// struct, then the bits of the integral value they lead to. A member of
+    /// a packed struct is a part select of its bits. An index outside the
+    /// declared range, or one with an `x` or a `z`, names no element, and
+    /// the target reaches none.
     fn selection_path(
         &self,
         evaluator: &mut Evaluator<'_>,
         name: &str,
-        selects: &[SyntaxNode],
+        steps: &[SyntaxNode],
     ) -> Result<(DataType, Target), ()> {
         let mut ty = self.binding(name).and_then(Binding::ty).ok_or(())?.clone();
         let mut path = Target::default();
-        for select in selects {
-            if ty
-                .array()
-                .is_some_and(|array| !matches!(array.dims.first(), Some(ArrayDimension::Fixed(_))))
+        for step in steps {
+            let member = step.kind() == SyntaxKind::PATH_NAME;
+            if !member
+                && ty.array().is_some_and(|array| {
+                    !matches!(array.dims.first(), Some(ArrayDimension::Fixed(_)))
+                })
             {
                 evaluator.diags.unsupported(
-                    select.text_range(),
+                    step.text_range(),
                     format!("an element write to the non-fixed array `{name}` of type `{ty}` in a constant function"),
                 );
                 return Err(());
             }
-            match self
-                .read(evaluator, |inner| inner.selection(&ty, select, true))
-                .map_err(|_| ())?
-            {
+            let selected = self
+                .read(evaluator, |inner| {
+                    if member {
+                        inner.member_selection(&ty, step)
+                    } else {
+                        inner.selection(&ty, step, true)
+                    }
+                })
+                .map_err(|_| ())?;
+            match selected {
                 Selected::Bits(selection, selected_type) => {
                     if path.bits.is_empty() {
-                        path.packed_base_is_two_state = ty.is_two_state();
+                        // What holds the selected bits converts `x` and `z`
+                        // to zero where it is two-state: the variable or
+                        // element a select names, or the member of a packed
+                        // struct (IEEE 1800-2017 §6.3.1).
+                        path.packed_base_is_two_state = if member {
+                            selected_type.is_two_state()
+                        } else {
+                            ty.is_two_state()
+                        };
                     }
                     path.bits.push(selection);
                     ty = selected_type;
                 }
                 Selected::Element(position) => {
-                    path.elements.push(position);
+                    path.parts.push(Part::Element(position));
                     ty = ty.array().expect("an array").element_type();
+                }
+                Selected::Member(index, member_type) => {
+                    path.parts.push(Part::Member(index));
+                    ty = member_type;
                 }
             }
         }
@@ -1215,12 +1240,14 @@ impl Frame {
                 "the left-hand side of the assignment is not a value",
             );
         };
-        for position in &path.elements {
-            let position = position.expect("selected_value requires a reachable target");
-            let Value::Array(elements) = value else {
-                return Err(());
+        for part in &path.parts {
+            value = match (part, value) {
+                (Part::Element(Some(position)), Value::Array(elements)) => {
+                    elements.get(*position).ok_or(())?
+                }
+                (Part::Member(index), Value::Struct(members)) => members.get(*index).ok_or(())?,
+                _ => return Err(()),
             };
-            value = elements.get(position).ok_or(())?;
         }
         let mut value = value.clone();
         for selection in &path.bits {
@@ -1254,8 +1281,8 @@ impl Frame {
         kind: SyntaxKind,
         range: TextRange,
     ) -> Ran {
-        let (name, selects) = self.target(evaluator, lvalue)?;
-        let (ty, path) = self.selection_path(evaluator, &name, &selects)?;
+        let (name, steps) = self.target(evaluator, lvalue)?;
+        let (ty, path) = self.selection_path(evaluator, &name, &steps)?;
         let reaches = path.reaches();
         // A missing element still has a type for the operator to check.
         let selected = reaches
@@ -1283,7 +1310,8 @@ impl Frame {
     }
 
     /// Stores the converted value in a whole variable, in the element of one
-    /// of its arrays the selects name, or in the packed select of one.
+    /// of its arrays or the member of one of its structs that the selects
+    /// and member names reach, or in the packed select of one.
     fn store(
         &mut self,
         evaluator: &mut Evaluator<'_>,
@@ -1300,7 +1328,7 @@ impl Frame {
         let Binding::Value { ty, value: slot } = binding else {
             return Err(());
         };
-        if path.elements.is_empty() {
+        if path.parts.is_empty() {
             // The variable itself, whole or in the bits the selects name.
             if path.bits.is_empty() {
                 *size = None;
@@ -1318,18 +1346,23 @@ impl Frame {
             }
             return Ok(Flow::Next);
         }
-        // An element of one of the variable's arrays. The callers return
+        // A part of one of the variable's aggregates. The callers return
         // before a target that reaches no element is stored.
         let Some(mut current) = slot.as_mut() else {
+            let aggregate = if ty.array().is_some() {
+                "array"
+            } else {
+                "struct"
+            };
             let message = if let Some(width) = ty
                 .value_bits()
                 .filter(|&width| width > u128::from(MAX_WIDTH))
             {
                 format!(
-                        "the array `{name}` needs {width} bits, exceeding the constant value limit of {MAX_WIDTH} bits"
-                    )
+                    "the {aggregate} `{name}` needs {width} bits, exceeding the constant value limit of {MAX_WIDTH} bits"
+                )
             } else {
-                format!("the array `{name}` has no constant value to update")
+                format!("the {aggregate} `{name}` has no constant value to update")
             };
             return fail(evaluator, range, message);
         };
@@ -1338,14 +1371,18 @@ impl Frame {
         if size.is_none() && matches!(value, Value::Str(_) | Value::Array(_) | Value::Struct(_)) {
             *size = Some(AggregateSize::of(ty, current));
         }
-        for position in &path.elements {
-            let Some(position) = position else {
-                return Ok(Flow::Next);
+        for part in &path.parts {
+            current = match (part, current) {
+                // An index that names no element gives nothing a value.
+                (Part::Element(None), _) => return Ok(Flow::Next),
+                (Part::Element(Some(position)), Value::Array(elements)) => {
+                    elements.get_mut(*position).ok_or(())?
+                }
+                (Part::Member(index), Value::Struct(members)) => {
+                    members.get_mut(*index).ok_or(())?
+                }
+                _ => return Err(()),
             };
-            let Value::Array(elements) = current else {
-                return Err(());
-            };
-            current = elements.get_mut(*position).ok_or(())?;
         }
         if path.bits.is_empty() {
             if let Some(size) = size {
@@ -1396,24 +1433,39 @@ impl AggregateSize {
 }
 
 /// The selects of the left-hand side of an assignment in a constant
-/// function: the elements of the unpacked arrays it descends through, each
-/// at its position in the declared range, then the bits of the integral
-/// value they lead to. An element that is `None` names no element: an
-/// index outside the declared range, or one with an `x` or a `z`, gives no
-/// element a value (IEEE 1800-2017 §11.5.1).
+/// function: the elements of the unpacked arrays and the members of the
+/// unpacked structs it descends through, in source order, then the bits of
+/// the integral value they lead to. An element that is `None` names no
+/// element: an index outside the declared range, or one with an `x` or a
+/// `z`, gives no element a value (IEEE 1800-2017 §11.5.1).
 #[derive(Default)]
 struct Target {
-    elements: Vec<Option<usize>>,
+    parts: Vec<Part>,
     bits: Vec<Selection>,
-    /// Whether the variable or array element that contains the selected bits
-    /// converts `x` and `z` to zero on assignment (IEEE 1800-2017 §6.3.1).
+    /// Whether what holds the selected bits converts `x` and `z` to zero on
+    /// assignment: the variable, the array element, or the member of a
+    /// packed struct (IEEE 1800-2017 §6.3.1).
     packed_base_is_two_state: bool,
 }
 
+/// A step of the left-hand side of an assignment through an aggregate value
+/// of a constant function.
+enum Part {
+    /// An element of an unpacked array at its position in the declared
+    /// range; `None` where an index names no element.
+    Element(Option<usize>),
+    /// A member of an unpacked struct at its index among the declared
+    /// members.
+    Member(usize),
+}
+
 impl Target {
-    /// Whether every select names an element or bits of the variable.
+    /// Whether every select names an element, a member or bits of the
+    /// variable.
     fn reaches(&self) -> bool {
-        self.elements.iter().all(Option::is_some)
+        self.parts
+            .iter()
+            .all(|part| !matches!(part, Part::Element(None)))
     }
 }
 
