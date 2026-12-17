@@ -207,6 +207,13 @@ enum Selected {
         declared: (InstanceId, ScopeId),
         dimensions: Vec<SyntaxNode>,
     },
+    /// An array of interface ports and the instance the path reached, if it
+    /// reached one: the port is declared in the element of the instance it
+    /// is read in, with the dimensions the declaration writes.
+    Port {
+        port: SymbolId,
+        instance: Option<InstanceId>,
+    },
     /// The loop generate construct, its enclosing lexical scope, and the
     /// instance the path reached, if the path resolved to one.
     Loop {
@@ -2611,8 +2618,22 @@ impl Builder {
         let total = found.len();
         let mut groups: Vec<(Option<Cursor>, Vec<usize>)> = Vec::new();
         let mut by_cursor = HashMap::new();
-        for (index, (_, cursor)) in found.iter().enumerate() {
-            let group = by_cursor.entry(cursor).or_insert_with(|| {
+        for (index, (site, cursor)) in found.iter().enumerate() {
+            // A generic interface port is read in each instance through the
+            // connection there, so the instances one connection unites are
+            // read together. An array of them is declared with dimensions of
+            // its own in each instance (§23.6), and each instance is read on
+            // its own.
+            let own = matches!(
+                cursor,
+                Some(Cursor::Interface {
+                    port,
+                    site: None,
+                    ..
+                }) if self.hierarchy_rank(*port) > 0
+            )
+            .then_some(*site);
+            let group = by_cursor.entry((cursor.clone(), own)).or_insert_with(|| {
                 groups.push((cursor.clone(), Vec::new()));
                 groups.len() - 1
             });
@@ -2835,15 +2856,16 @@ impl Builder {
 
     /// The instance select of the name `previous`, when one of its indices
     /// selects no element of what `cursor` denotes: an index of an instance
-    /// array that is not one of the legal index values of the dimension it
-    /// selects, or of a loop generate block that is not a value its genvar
-    /// assumed (IEEE 1800 §23.6, §27.4). An index is a constant expression a
-    /// hierarchical name reads where it is written, so it is compared in
-    /// each instance that reads the name and, within a generate loop, in
-    /// each iteration; the first index that selects nothing is reported,
-    /// once in each instance. `None` when every index selects an element,
-    /// when the name has no index, and when the elaboration plan gives no
-    /// value to an index or to the extent of what it selects.
+    /// array or of an array of interface ports that is not one of the legal
+    /// index values of the dimension it selects, or of a loop generate block
+    /// that is not a value its genvar assumed (IEEE 1800 §23.6, §27.4). An
+    /// index is a constant expression a hierarchical name reads where it is
+    /// written, so it is compared in each instance that reads the name and,
+    /// within a generate loop, in each iteration; the first index that
+    /// selects nothing is reported, once in each instance. `None` when every
+    /// index selects an element, when the name has no index, and when the
+    /// elaboration plan gives no value to an index or to the extent of what
+    /// it selects.
     fn outside(
         &self,
         cursor: &Cursor,
@@ -2868,6 +2890,15 @@ impl Builder {
                     },
                 )
             }
+            // An array of interface ports, declared in the element of the
+            // instance it is read in.
+            Cursor::Interface { port, site, .. } => (
+                "interface port array",
+                Selected::Port {
+                    port: *port,
+                    instance: *site,
+                },
+            ),
             Cursor::Scope(scope, instance)
                 if self.scopes[*scope].kind == ScopeKind::GenerateLoop =>
             {
@@ -2961,8 +2992,9 @@ impl Builder {
 
     /// The plan scopes that elaborate the declaration in the instance the
     /// path reached. A lexical loop name without a bound instance uses the
-    /// reading instance `site`. There is one scope per iteration when an
-    /// enclosing generate loop repeats the declaration.
+    /// reading instance `site`, as an interface port does, which is declared
+    /// in the element of each instance that reads it. There is one scope per
+    /// iteration when an enclosing generate loop repeats the declaration.
     fn declared_in(
         &self,
         plan: &crate::elab::plan::Plan,
@@ -2974,6 +3006,9 @@ impl Builder {
                 declared: (instance, scope),
                 ..
             } => (*instance, *scope),
+            Selected::Port { port, instance } => {
+                (instance.unwrap_or(site), self.symbols[*port].scope)
+            }
             Selected::Loop {
                 enclosing,
                 instance,
@@ -2986,10 +3021,11 @@ impl Builder {
     /// The legal index values of what `selected` is, for a hierarchical name
     /// written in the scope `reference` of the plan, among the scopes
     /// `declared` that elaborate its declaration: one per dimension of an
-    /// instance array, or the values the genvar of a loop generate block
-    /// assumed. `None` when the plan does not determine them: a bound it
-    /// cannot read, a loop it could not run, or an array that differs
-    /// between the scopes a name written outside them reaches.
+    /// instance array or of an array of interface ports, or the values the
+    /// genvar of a loop generate block assumed. `None` when the plan does
+    /// not determine them: a bound it cannot read, a loop it could not run,
+    /// or an array that differs between the scopes a name written outside
+    /// them reaches.
     fn legal_values(
         &self,
         plan: &crate::elab::plan::Plan,
@@ -3012,28 +3048,32 @@ impl Builder {
             inner.as_slice()
         };
         let (&first, rest) = scopes.split_first()?;
-        match selected {
-            Selected::Array { dimensions, .. } => {
-                let bounds = |scope| -> Option<Vec<(i128, i128)>> {
-                    dimensions
-                        .iter()
-                        .map(|dimension| dimension_range(plan, scope, dimension))
-                        .collect()
-                };
-                let first = bounds(first)?;
-                if rest
+        // The legal index values of each dimension of an array, as every one
+        // of the scopes reads its constant expressions.
+        let array = |dimensions: &[SyntaxNode]| {
+            let bounds = |scope| -> Option<Vec<(i128, i128)>> {
+                dimensions
                     .iter()
-                    .any(|scope| bounds(*scope).as_ref() != Some(&first))
-                {
-                    return None;
-                }
-                Some(
-                    first
-                        .into_iter()
-                        .map(|(low, high)| Values::Between(low, high))
-                        .collect(),
-                )
+                    .map(|dimension| dimension_range(plan, scope, dimension))
+                    .collect()
+            };
+            let first = bounds(first)?;
+            if rest
+                .iter()
+                .any(|scope| bounds(*scope).as_ref() != Some(&first))
+            {
+                return None;
             }
+            Some(
+                first
+                    .into_iter()
+                    .map(|(low, high)| Values::Between(low, high))
+                    .collect(),
+            )
+        };
+        match selected {
+            Selected::Array { dimensions, .. } => array(dimensions),
+            Selected::Port { port, .. } => array(&self.dimensions_of(*port)),
             Selected::Loop { construct, .. } => {
                 let mut first: Option<Vec<i128>> = None;
                 for &scope in scopes {

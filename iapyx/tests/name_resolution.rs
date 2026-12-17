@@ -1370,6 +1370,251 @@ fn the_last_index_of_a_dotted_name_is_compared() {
     )));
 }
 
+// An array of interface ports is indexed as an instance array is: "The
+// expression shall evaluate to one of the legal index values of the array"
+// (IEEE 1800 §23.6), and the legal index values of a port array are those of
+// the dimensions its declaration writes.
+
+#[test]
+fn an_index_of_an_array_of_interface_ports_is_compared_with_its_dimension() {
+    // A generic port array, one that declares its interface, and one declared
+    // in the body of a non-ANSI header.
+    for (formal, declared) in [
+        ("interface p[2]", ""),
+        ("bus p[2]", ""),
+        ("p", "bus p[2]; "),
+    ] {
+        one_error_at(
+            &format!(
+                "interface bus; wire x; endinterface\nmodule leaf({formal}); {declared}wire w = p[2].x; endmodule\nmodule top; bus a[2](); leaf u(.p(a)); endmodule"
+            ),
+            2,
+            "[2].x",
+            &[selects_nothing(
+                "2",
+                "interface port array `p`",
+                "its elements are indexed from 0 to 1",
+                "p[2].x",
+            )],
+        );
+    }
+    clean(&resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(interface p[2], bus q[2]); wire w = p[1].x + p[0].x + q[1].x; endmodule\n",
+        "module top; bus a[2](); leaf u(.p(a), .q(a)); endmodule",
+    )));
+    // A size counts from zero and a range from either bound. Of several
+    // indices, the first that selects nothing is reported, and only it.
+    let design = resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(interface p[0:2], interface q[2][3]);\n",
+        "wire a = p[2].x; wire b = p[3].x; wire c = p[-1].x;\n",
+        "wire d = q[1][2].x; wire e = q[2][0].x; wire f = q[1][3].x; endmodule\n",
+        "module top; bus a[3](); bus b[2][3](); leaf u(.p(a), .q(b)); endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 4, "{}", design.render());
+    for (path, index, range) in [
+        ("p[3].x", "3", "from 0 to 2"),
+        ("p[-1].x", "-1", "from 0 to 2"),
+        ("q[2][0].x", "2", "from 0 to 1"),
+        ("q[1][3].x", "3", "from 0 to 2"),
+    ] {
+        let array = &path[..1];
+        assert!(
+            messages.iter().any(|message| {
+                message.ends_with(&format!("({path})"))
+                    && message.contains(&format!(
+                        "index {index} of interface port array `{array}` is out of range: its elements are indexed {range}"
+                    ))
+            }),
+            "{path}: {messages:?}"
+        );
+        assert_eq!(reference(&design, path).target, None, "{path}");
+    }
+    for path in ["p[2].x", "q[1][2].x"] {
+        assert!(matches!(target(&design, path), Target::Symbol(_)), "{path}");
+    }
+    // An index that selects an element reads the member in the interface.
+    let design = resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus p[2]); wire w = p[1].x; endmodule\n",
+        "module top; bus a[2](); leaf u(.p(a)); endmodule",
+    ));
+    assert_eq!(
+        target(&design, "p[1].x"),
+        Target::Symbol(design.symbols_of(body(&design, "bus"))["x"])
+    );
+}
+
+#[test]
+fn an_index_of_an_array_of_interface_ports_is_compared_wherever_the_hierarchy_is_entered() {
+    // The index is read where the hierarchical name is written: through the
+    // instance above, from `$root`, from a sub-instance, and in a named block.
+    let design = resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus p[2]); endmodule module sub; wire z = top.u.p[2].x; endmodule\n",
+        "module top; bus a[2](); leaf u(.p(a)); sub s(); wire y = u.p[2].x; wire w = $root.top.u.p[2].x;\n",
+        "initial begin : blk $display(u.p[2].x); end endmodule",
+    ));
+    let messages = rendered(&design);
+    assert_eq!(messages.len(), 4, "{}", design.render());
+    for (path, count) in [
+        ("top.u.p[2].x", 1),
+        ("u.p[2].x", 2),
+        ("$root.top.u.p[2].x", 1),
+    ] {
+        let expected = selects_nothing(
+            "2",
+            "interface port array `p`",
+            "its elements are indexed from 0 to 1",
+            path,
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.ends_with(&expected))
+                .count(),
+            count,
+            "{path}: {messages:?}"
+        );
+    }
+    // An upward name reaches the port array of an enclosing instance.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module mid(bus q[2]); child c(); endmodule module child; wire z = q[2].x; endmodule\n",
+            "module top; bus a[2](); mid m(.q(a)); endmodule",
+        )),
+        &[selects_nothing(
+            "2",
+            "interface port array `q`",
+            "its elements are indexed from 0 to 1",
+            "q[2].x",
+        )
+        .as_str()],
+    );
+    // The array may be the last name of a hierarchical reference, as the
+    // actual of an interface port is.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module leaf(bus b); wire z = b.x; endmodule\n",
+            "module mid(bus q[2]); leaf u(.b(q[2])); endmodule\n",
+            "module top; bus a[2](); mid m(.q(a)); endmodule",
+        )),
+        &[selects_nothing(
+            "2",
+            "interface port array `q`",
+            "its elements are indexed from 0 to 1",
+            "q[2]",
+        )
+        .as_str()],
+    );
+}
+
+#[test]
+fn an_index_of_an_array_of_interface_ports_is_compared_in_each_instance_and_iteration() {
+    // A parameter gives the port one size in an instance and another in the
+    // next; the index is compared with the size of each.
+    for formal in ["interface p[N]", "bus p[N]"] {
+        one_error(
+            &resolve(&format!(concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter N = 2)({}); wire w = p[2].x; endmodule\n",
+                "module top; bus a[2](); bus b[3](); leaf #(.N(2)) m1(.p(a)); leaf #(.N(3)) m2(.p(b)); endmodule",
+            ), formal)),
+            &[selects_nothing(
+                "2",
+                "interface port array `p`",
+                "its elements are indexed from 0 to 1",
+                "p[2].x in the instance `top.m1`",
+            )
+            .as_str()],
+        );
+    }
+    // No instance is named when every one fails.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module leaf(interface p[2]); wire w = p[2].x; endmodule\n",
+            "module top; bus a[2](); bus b[2](); leaf m1(.p(a)); leaf m2(.p(b)); endmodule",
+        )),
+        &[selects_nothing(
+            "2",
+            "interface port array `p`",
+            "its elements are indexed from 0 to 1",
+            "p[2].x",
+        )
+        .as_str()],
+    );
+    // The instance is named though one interface instance array supplies
+    // both connections: a subarray of it and the whole of it.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module leaf #(parameter N = 2)(interface p[N]); wire w = p[2].x; endmodule\n",
+            "module top; bus a[3](); leaf #(.N(2)) m1(.p(a[1:0])); leaf #(.N(3)) m2(.p(a)); endmodule",
+        )),
+        &[selects_nothing(
+            "2",
+            "interface port array `p`",
+            "its elements are indexed from 0 to 1",
+            "p[2].x in the instance `top.m1`",
+        )
+        .as_str()],
+    );
+    // The genvar gives the index another value in each iteration of a loop
+    // the name is written in; the first iteration that selects nothing is
+    // named.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module leaf(interface p[2]);\n",
+            "for (genvar i = 0; i < 2; i++) begin : g wire w = p[i+2].x; end endmodule\n",
+            "module top; bus a[2](); leaf u(.p(a)); endmodule",
+        )),
+        &[selects_nothing(
+            "2",
+            "interface port array `p`",
+            "its elements are indexed from 0 to 1",
+            "p[i+2].x in the generate block `top.u.g[0]`",
+        )
+        .as_str()],
+    );
+}
+
+#[test]
+fn an_index_of_an_array_of_interface_ports_the_plan_cannot_read_is_not_compared() {
+    // The value of the index and the bounds of the dimension come from the
+    // elaboration plan, which reads the parameters of an instance and not
+    // those of a package or of `$unit`.
+    for (prefix, imported, top) in [
+        (
+            "package pkg; parameter I = 2, N = 2; endpackage\n",
+            "import pkg::*; ",
+            "module top; bus a[2](); leaf u(.p(a)); endmodule",
+        ),
+        (
+            "parameter I = 2, N = 2;\n",
+            "",
+            "module top; bus a[2](); leaf u(.p(a)); endmodule",
+        ),
+    ] {
+        clean(&resolve(&format!(
+            "interface bus; wire x; endinterface\n{prefix}\
+             module leaf(interface p[N]); {imported}wire w = p[I].x; endmodule\n{top}"
+        )));
+    }
+    // A dimension the header leaves unbounded has no bounds to read: its
+    // size is that of the actual, which is compared at the connection.
+    clean(&resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(interface p[]); wire w = p[2].x; endmodule\n",
+        "module top; bus a[2](); leaf u(.p(a)); endmodule",
+    )));
+}
+
 #[test]
 fn a_name_inside_a_generate_block_is_reached_through_the_block() {
     let design =

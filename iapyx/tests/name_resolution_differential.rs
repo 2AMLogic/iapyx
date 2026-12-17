@@ -26,7 +26,9 @@
 //! `interface_port_disagreements_with_verilator_follow_the_standard`, the
 //! resolver follows the standard. Among the programs both refuse is an
 //! array of interface ports connected to an actual with another number of
-//! dimensions (§23.3.3.5), or with another size in one of them.
+//! dimensions (§23.3.3.5), or with another size in one of them, and an index
+//! of an array of interface ports that selects no element of the dimension
+//! it declares (§23.6).
 //!
 //! The programs about an ordered connection past the last port of the
 //! header (IEEE 1800 §23.3.2.1) have no interface port, so both references
@@ -738,9 +740,11 @@ fn check_ports(scratch: &str, programs: &[Port<'_>]) {
 /// connect to (§23.3.2.1). It compares the dimensions of an array of
 /// interface ports with those of its actual as the resolver does (§25.3),
 /// and the size of each of them, which is the value of a dimension
-/// expression in the instance (§23.3.3.5). These are the programs it
-/// elaborates and the resolver reports nothing about, and the programs both
-/// refuse.
+/// expression in the instance (§23.3.3.5). It refuses an index of an array
+/// of interface ports that selects no element of the dimension the port
+/// declares, in each instance and iteration in which it does so, as §23.6
+/// requires. These are the programs it elaborates and the resolver reports
+/// nothing about, and the programs both refuse.
 #[test]
 fn interface_ports_agree_with_verilator() {
     check_ports(
@@ -829,6 +833,108 @@ fn interface_ports_agree_with_verilator() {
             ),
             verilator: "",
             ours: &[],
+        },
+        // An index of an array of interface ports selects an element or names
+        // nothing, as an index of an instance array does (§23.6). Verilator
+        // 5.054 compares it with the dimension the declaration writes, for a
+        // generic port array as for one that declares its interface.
+        Port {
+            name: "each_index_of_a_port_array_that_selects_an_element",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x + p[1].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "index_of_a_generic_port_array_out_of_range",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[2].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (p[2].x)"],
+        },
+        Port {
+            name: "index_of_a_port_array_with_a_range_dimension",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[0:2]); wire w = p[3].x; endmodule\n",
+                "module top; bus a[3](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 3 outside 2:0",
+            ours: &["index 3 of interface port array `p` is out of range: its elements are indexed from 0 to 2 (p[3].x)"],
+        },
+        Port {
+            name: "each_index_of_a_multidimensional_port_array_out_of_range",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2][3]); wire w = p[2][0].x; wire v = p[1][3].x; endmodule\n",
+                "module top; bus a[2][3](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &[
+                "index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (p[2][0].x)",
+                "index 3 of interface port array `p` is out of range: its elements are indexed from 0 to 2 (p[1][3].x)",
+            ],
+        },
+        Port {
+            name: "index_of_a_typed_port_array_out_of_range",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[2].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Can't find definition of 'p[2]'",
+            ours: &["index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (p[2].x)"],
+        },
+        Port {
+            name: "index_of_a_port_array_through_an_instance",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a)); wire y = u.p[2].x; endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (u.p[2].x)"],
+        },
+        Port {
+            name: "index_of_a_port_array_as_an_actual",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus b); wire z = b.x; endmodule\n",
+                "module mid(interface q[2]); leaf u(.b(q[2])); endmodule\n",
+                "module top; bus a[2](); mid m(.q(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `q` is out of range: its elements are indexed from 0 to 1 (q[2])"],
+        },
+        Port {
+            name: "index_of_a_port_array_in_each_instance",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter N = 2)(interface p[N]); wire w = p[2].x; endmodule\n",
+                "module top; bus a[2](); bus b[3](); leaf #(.N(2)) m1(.p(a)); leaf #(.N(3)) m2(.p(b)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (p[2].x in the instance `top.m1`)"],
+        },
+        // Verilator 5.054 reports each iteration that selects nothing; the
+        // resolver the first.
+        Port {
+            name: "index_of_a_port_array_inside_a_generate_loop",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]);\n",
+                "  for (genvar i = 0; i < 2; i++) begin : g wire w = p[i+2].x; end\n",
+                "endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Selection index out of range of interface array: 2 outside 1:0",
+            ours: &["index 2 of interface port array `p` is out of range: its elements are indexed from 0 to 1 (p[i+2].x in the generate block `top.u.g[0]`)"],
         },
         Port {
             name: "modport_of_an_array_element",
