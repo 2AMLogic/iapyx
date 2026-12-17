@@ -332,6 +332,13 @@ compared with Verilator alone. Where the references do not follow:
 `tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`
 checks these against the standard.
 
+A local declared `const int a[2] = '{10, 20};` can be read after
+initialization. IEEE 1800-2017 §6.20.6 prohibits a subsequent write to
+`a[0]`. Icarus Verilog 13.0 diagnoses the write and separately rejects
+the array initializer pattern during constant evaluation. Verilator 5.054
+accepts the write with `--lint-only`. This crate diagnoses the write at
+`a[0]`.
+
 An enum element requires a value of the same enum type or an explicit cast
 (IEEE 1800-2017 §6.19.3). Both references reject an integer literal or a
 member of another enum and accept a member of the destination enum.

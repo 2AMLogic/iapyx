@@ -1405,10 +1405,7 @@ impl VarDecl {
 
     /// Whether the declaration is `const` (IEEE 1800 §6.20.6).
     pub fn is_const(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| !matches!(token.kind(), DECL_ITEM | DATA_TYPE))
-            .any(|token| token.kind() == KW_const)
+        has_direct_token(&self.0, KW_const)
     }
 
     /// Whether the declaration is of a variable, `var` (IEEE 1800 §6.3).

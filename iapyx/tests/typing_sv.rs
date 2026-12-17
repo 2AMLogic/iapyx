@@ -2378,6 +2378,69 @@ fn writes_to_members_of_local_struct_arrays_report_the_member_assignment() {
 }
 
 #[test]
+fn constant_function_locals_declared_const_reject_writes_at_the_lvalue() {
+    let decl = "const int a[2] = '{10, 20};";
+    for (statement, target) in [
+        ("a[0] = 7;", "a[0]"),
+        ("a[0] += 7;", "a[0]"),
+        ("a[0]++;", "a[0]"),
+        ("a[2] = 7;", "a[2]"),
+        ("if (0) a[0]--;", "a[0]"),
+        ("a = '{0, 0};", "a"),
+    ] {
+        for (open, close) in [("", ""), ("begin", "end")] {
+            let source = format!(
+                "module m; function automatic int f(); {open} {decl} {statement} \
+                 return a[0]; {close} endfunction localparam int P = f(); endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for item in common::module_items(&parse) {
+                scope.add_item(&item, &mut diagnostics);
+            }
+            assert!(
+                scope.get("P").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {:?}", diagnostics.all());
+            };
+            assert_eq!(error.message, "cannot assign to const variable `a`");
+            let (start, end) = error.range.as_usize();
+            assert_eq!(
+                start,
+                source.find(statement).unwrap() + statement.find(target).unwrap()
+            );
+            assert_eq!(&source[start..end], target);
+        }
+    }
+
+    let scope = scope_of_sv(
+        "function automatic int read_only(); const int a[2] = '{10, 20}; \
+           return a[0]; endfunction \
+         function automatic int writable(); int a[2] = '{const'(10), 20}; \
+           a[0] = 7; return a[0]; endfunction \
+         function automatic int shadowed(); const int a = 10; \
+           begin int a = 0; a++; end return a; endfunction",
+    );
+    for (call, expected) in [("read_only()", 10), ("writable()", 7), ("shadowed()", 10)] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(expected),
+            "{call}"
+        );
+        assert!(
+            diagnostics.messages().is_empty(),
+            "{call}: {:?}",
+            diagnostics.all()
+        );
+    }
+}
+
+#[test]
 fn array_element_writes_check_assignment_compatibility_even_when_the_index_misses() {
     let enums = "typedef enum { RED, BLUE } color_t; typedef enum { OTHER = 4 } other_t;";
     let color = "enum int { RED, BLUE }";
