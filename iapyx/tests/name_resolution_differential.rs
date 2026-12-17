@@ -1007,6 +1007,15 @@ fn interface_ports_agree_with_verilator() {
         // "Positional and named module port connections shall not be mixed
         // in the same module instantiation" (§23.3.2).
         Port {
+            name: "circular_interface_actual",
+            program: concat!(
+                "module leaf(interface p); wire w=p.x; endmodule\n",
+                "module top; leaf u(u.p); endmodule\n",
+            ),
+            verilator: "Expected an interface but 'p' is not an interface",
+            ours: &["circular interface connection for port `p` of `leaf` (u.p)"],
+        },
+        Port {
             name: "positional_and_named_connections_mixed",
             program: concat!(
                 "interface bus_a; logic x; endinterface\n",
@@ -1105,6 +1114,28 @@ fn interface_port_disagreements_with_verilator_follow_the_standard() {
                 "module top; good a(); mid first(a); endmodule\n",
             ),
             verilator: "Expected an interface",
+            ours: &[],
+        },
+        Port {
+            name: "interface_actual_forwarded_through_an_interfaces_own_port",
+            program: concat!(
+                "interface inner; wire x; endinterface\n",
+                "interface outer(interface pp); endinterface\n",
+                "module leaf(interface q); wire w=q.x; endmodule\n",
+                "module mid(interface p); leaf u(p.pp); endmodule\n",
+                "module top; inner a(); outer b(a); mid m(b); endmodule\n",
+            ),
+            verilator: "Expected an interface",
+            ours: &[],
+        },
+        Port {
+            name: "renamed_non_ansi_interface_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(.external(p)); bus p; wire y=p.x; endmodule\n",
+                "module top; bus b(); leaf u(b); endmodule\n",
+            ),
+            verilator: "Unsupported: complex ports",
             ours: &[],
         },
         Port {

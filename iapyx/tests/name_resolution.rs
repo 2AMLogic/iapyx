@@ -1672,6 +1672,99 @@ fn a_forwarded_typed_port_keeps_the_modport_selected_at_its_connection() {
 }
 
 #[test]
+fn a_forwarded_interface_member_uses_its_connected_instance() {
+    for actual in ["p.pp", ".q(p.pp)", "top.b.pp"] {
+        let design = resolve(&format!(
+            "interface inner; wire x; endinterface\n\
+             interface outer(interface pp); wire y; endinterface\n\
+             module leaf(interface q); wire v=q.x, w=q.y; endmodule\n\
+             module mid(interface p); leaf u({actual}); endmodule\n\
+             module top; inner a(); outer b(a); mid m(b); endmodule"
+        ));
+        one_error(
+            &design,
+            &["t.sv:3:", "`y` is not declared in interface `inner`"],
+        );
+        assert_eq!(
+            target(&design, "q.x"),
+            interface_member(&design, "inner", "x")
+        );
+    }
+    // Two instances of outer have the same declaration but different actuals for pp.
+    let design = resolve(concat!(
+        "interface a; wire x; endinterface interface b; wire x; endinterface\n",
+        "interface outer(interface pp); endinterface\n",
+        "module leaf(interface q); wire w=q.x; endmodule\n",
+        "module mid(outer p); leaf u(p.pp); endmodule\n",
+        "module top; a i(); b j(); outer o(i), t(j); mid m(o), n(t); endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        resolved_in(&design, "q.x"),
+        [
+            ("top.m.u".into(), Some(interface_member(&design, "a", "x"))),
+            ("top.n.u".into(), Some(interface_member(&design, "b", "x"))),
+        ]
+    );
+}
+
+#[test]
+fn circular_interface_connections_report_once_at_the_actual() {
+    for (instances, column, written) in [
+        ("leaf u(u.p);", 8, "u.p"),
+        ("leaf u(.p(u.p));", 11, "u.p"),
+        ("leaf u(v.p), v(u.p);", 8, "v.p"),
+    ] {
+        let design = resolve(&format!(
+            "module leaf(interface p); wire w=p.x; endmodule\nmodule top;\n{instances}\nendmodule"
+        ));
+        one_error(
+            &design,
+            &[&format!("t.sv:3:{column}:"), "circular", written],
+        );
+    }
+}
+
+#[test]
+fn renamed_interface_ports_check_their_external_connections() {
+    let leaf = "interface bus; wire x,y; modport m(input y); endinterface\n\
+                module leaf(.external(p)); bus p; wire y=p.x; endmodule\n";
+    for (actual, column) in [("w", 20), (".external(w)", 30)] {
+        let design = resolve(&format!(
+            "{leaf}module top; wire w;\n            leaf u({actual}); endmodule"
+        ));
+        one_error(
+            &design,
+            &[
+                &format!("t.sv:4:{column}:"),
+                "`w` is a net",
+                "the port `external` of `leaf` is an interface port",
+            ],
+        );
+    }
+    for actual in ["external", ".external(external)", ".external", ".*"] {
+        let design = resolve(&format!(
+            "{leaf}module top; bus external(); leaf u({actual}); endmodule"
+        ));
+        clean(&design);
+        assert!(matches!(
+            declared(&design, element(&design, "leaf"), "p"),
+            SymbolKind::InterfacePort { .. }
+        ));
+    }
+    for actual in ["b.m", ".external(b.m)"] {
+        let design = resolve(&format!(
+            "{leaf}module top; bus b(); leaf u({actual}); endmodule"
+        ));
+        one_error(&design, &["`x` is not declared in modport `m`", "(p.x)"]);
+    }
+    let design = resolve(&format!(
+        "{leaf}module top; wire w; leaf u(.p(w)); endmodule"
+    ));
+    one_error(&design, &["port `p` is not declared by `leaf`"]);
+}
+
+#[test]
 fn the_examples_of_the_standard_connect_a_modport_to_a_generic_port_by_position() {
     // §25.5.3: a modport of an interface instance is connected to a generic
     // interface port by position, and its members are read through it.
