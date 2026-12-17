@@ -948,17 +948,15 @@ impl Evaluator<'_> {
     // ---- concatenation and replication (§5.1.9, §5.1.10; §11.4.12) ----
 
     /// `{i, ..., j}`: every operand is self-determined and sized; the width
-    /// is their sum and the result unsigned (Table 5-22).
-    pub(crate) fn concat(
-        &mut self,
-        concat: &SyntaxNode,
-        zero_replication: bool,
-        want: bool,
-    ) -> Evaluated {
+    /// is their sum and the result unsigned (Table 5-22). The one select
+    /// after it (IEEE 1800-2017 Annex A.8.1) reads the operands as one
+    /// unsigned vector (§11.4.12), as a select reads a constant of a name
+    /// (§11.5.1).
+    pub(crate) fn concat(&mut self, concat: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let node = concat;
-        let operands = operands(node);
+        let operands = operands_of(node);
         let at = Context {
-            zero_replication,
+            zero_replication: ctx.zero_replication,
             ..SELF
         };
         let mut width = 0u32;
@@ -999,22 +997,25 @@ impl Evaluator<'_> {
                 Sign::Unsigned,
             )
         });
-        Evaluated::new(
+        let inner = Evaluated::new(
             DataType::Vector(VectorType::of_width(width, Sign::Unsigned)),
             value,
-        )
+        );
+        self.selected(inner, node, ctx, want)
     }
 
     /// `{i {j, ..., k}}`: the count and the operands are self-determined; the
-    /// width is the count times the concatenation's (Table 5-22).
+    /// width is the count times the concatenation's (Table 5-22). The one
+    /// select after it reads the repetitions as one unsigned vector, as it
+    /// reads a concatenation.
     pub(crate) fn replication(
         &mut self,
         replication: &ast::Replication,
-        zero_replication: bool,
+        ctx: Context,
         want: bool,
     ) -> Evaluated {
         let node = replication.syntax();
-        let operands = operands(node);
+        let operands = operands_of(node);
         let [count, inner] = operands.as_slice() else {
             return self.error(
                 node.text_range(),
@@ -1038,10 +1039,25 @@ impl Evaluator<'_> {
             }
             Index::Broken => return Self::poison(),
         };
-        if count == 0 && !zero_replication {
+        if count == 0 && !ctx.zero_replication {
             return self.error(node.text_range(), "a replication count shall be positive");
         }
-        let inner = self.concat(&inner, true, want);
+        // A replication of zero width is ignored in its concatenation and
+        // names no bit a select could read (IEEE 1800-2017 §11.4.12.1).
+        if count == 0 && node.child_node(SyntaxKind::SELECT).is_some() {
+            return self.unsupported(
+                node.text_range(),
+                "a select of a replication with a zero count",
+            );
+        }
+        let inner = self.concat(
+            &inner,
+            Context {
+                zero_replication: true,
+                ..SELF
+            },
+            want,
+        );
         if inner.ty == DataType::Error {
             return Self::poison();
         }
@@ -1057,10 +1073,35 @@ impl Evaluator<'_> {
             .value
             .and_then(|value| integral_bits(&value))
             .map(|bits| Value::Int(bits.replicate(count), Sign::Unsigned));
-        Evaluated::new(
+        let replicated = Evaluated::new(
             DataType::Vector(VectorType::of_width(width, Sign::Unsigned)),
             value,
-        )
+        );
+        self.selected(replicated, node, ctx, want)
+    }
+
+    /// The select after a concatenation or a replication, `{a, b}[i]` and
+    /// `{n{a}}[i]` (IEEE 1800-2017 Annex A.8.1, A.8.4): it reads `inner` as
+    /// a select reads a constant of a name (§11.5.1), and the result is read
+    /// in its context as a leaf is. Without a select, `inner` as it is.
+    fn selected(
+        &mut self,
+        inner: Evaluated,
+        node: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        if node.child_node(SyntaxKind::SELECT).is_none() {
+            return inner;
+        }
+        let mut evaluated = inner;
+        for select in node.child_nodes(SyntaxKind::SELECT) {
+            if evaluated.ty == DataType::Error {
+                return Self::poison();
+            }
+            evaluated = self.select(&evaluated.ty, evaluated.value, &select, want);
+        }
+        self.leaf(evaluated.ty, evaluated.value, ctx)
     }
 
     /// `min:typ:max`: the typical value, at the width of the widest.
@@ -1125,6 +1166,18 @@ fn is_unsized_literal(operand: &SyntaxElement) -> bool {
         },
         None => false,
     }
+}
+
+/// The operands of a concatenation or of a replication: the select the
+/// grammar lets follow one is read apart, and is not an operand (IEEE
+/// 1800-2017 Annex A.8.1).
+fn operands_of(node: &SyntaxNode) -> Vec<SyntaxElement> {
+    operands(node)
+        .into_iter()
+        .filter(|operand| {
+            !matches!(operand, SyntaxElement::Node(node) if node.kind() == SyntaxKind::SELECT)
+        })
+        .collect()
 }
 
 /// Whether `!`, `&&`, `||` or the condition of `?:` may read the truth of

@@ -357,8 +357,13 @@ the file still parses.
 - `typedef name;` and `typedef struct name;` are forward declarations
   (§6.18): the first a `TYPEDEF_DECL` with a name and no type, the second
   a type whose struct has no members.
-- A concatenation may carry a part select, `{b, c}[9:6]` (§11.4.12), and
-  an empty concatenation `{}` is the empty queue or string (§5.11).
+- A concatenation and a replication may carry one select, `{b, c}[9:6]`
+  (Annex A.8.1; §11.4.12). A second is a syntax error at its bracket, and
+  a concatenation that stands as an lvalue carries none (A.8.3): the
+  bracket is left for the assignment to report. Verilator 5.054 reports
+  both at the same brackets; Icarus Verilog 13.0 reports a syntax error at
+  every select after a concatenation. An empty concatenation `{}` is the
+  empty queue or string (§5.11).
 - `(lvalue = expression)` and `(lvalue += expression)` are assignments
   within an expression, in parentheses (§11.3.6).
 - A checker (§17, §A.1.5) is a `CHECKER_DECL` at compilation-unit scope or

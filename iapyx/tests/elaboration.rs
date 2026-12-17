@@ -2670,6 +2670,287 @@ fn process_specparam_operands_can_determine_selects_and_replications() {
     }
 }
 
+/// A select after a concatenation or after a replication in a process
+/// expression lowers to a select of it, as a select after a name does (IEEE
+/// 1800-2017 Annex A.8.1, A.8.4; §11.5.1): the operands are read as one
+/// unsigned vector (§11.4.12), in a continuous assignment and in a
+/// procedural one, as a bit select, a part select and an indexed part
+/// select, and under another concatenation. Before, the select was dropped
+/// and the operands alone were lowered. Icarus Verilog 13.0 reports a
+/// syntax error at each such select; Verilator 5.054 reads them.
+#[test]
+fn a_select_after_a_concatenation_or_a_replication_is_lowered_in_a_process_expression() {
+    let found = systemverilog(concat!(
+        "module top(input [3:0] a, b, c, output logic [3:0] y, z, w);\n",
+        "  assign y = {a, b}[7:4];\n",
+        "  assign z = {a, b}[9+:4];\n",
+        "  assign w = {2{a}}[6:3];\n",
+        "  initial begin\n",
+        "    y = {a, b}[5];\n",
+        "    z = {a, b}[c +: 4];\n",
+        "    w = { {2{b}}[2:1], 2'b01 }[3:2];\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let (a, b, c) = (
+        object(&found, "top.a"),
+        object(&found, "top.b"),
+        object(&found, "top.c"),
+    );
+    let number = |found: &Elaborated, id: ExprId| match &expr(found, id).kind {
+        Const(Const::Int { value, .. }) => value.to_u128().expect("a known integer"),
+        kind => panic!("`{kind:?}` is not an integer constant"),
+    };
+    // A right-hand side selects from a concatenation of `parts`, or from a
+    // replication of one of them, and gives the select it lowers to.
+    let selected = |found: &Elaborated, rhs: ExprId, parts: &[iapyx::design::ObjectId]| {
+        let ExprKind::Select { base, select } = &expr(found, rhs).kind else {
+            panic!("`{}` selects nothing", found.design.expr_text(rhs));
+        };
+        match parts {
+            [one, two] => {
+                let Concat(operands) = &expr(found, *base).kind else {
+                    panic!("`{}` has no concatenation", found.design.expr_text(*base));
+                };
+                assert_eq!(refers(found, operands[0]), found.design.object(*one).name);
+                assert_eq!(refers(found, operands[1]), found.design.object(*two).name);
+            }
+            [one] => {
+                let Replicate { count, parts } = &expr(found, *base).kind else {
+                    panic!("`{}` has no replication", found.design.expr_text(*base));
+                };
+                assert_eq!(number(found, *count), 2);
+                let [part] = parts[..] else {
+                    panic!("one operand");
+                };
+                assert_eq!(refers(found, part), found.design.object(*one).name);
+            }
+            _ => unreachable!("an operand of a concatenation or of a replication"),
+        }
+        select.clone()
+    };
+    let assigns = assigns(&found, "top");
+    let [(lhs, y), (.., z), (.., w)] = assigns[..] else {
+        panic!("three continuous assignments, found {assigns:?}");
+    };
+    assert_eq!(refers(&found, lhs), "y");
+    assert_eq!(found.design.expr_text(y), "{a, b}[7:4]");
+    match selected(&found, y, &[a, b]) {
+        Select::Part { left, right } => {
+            assert_eq!((number(&found, left), number(&found, right)), (7, 4));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(found.design.expr_text(z), "{a, b}[9 +: 4]");
+    match selected(&found, z, &[a, b]) {
+        Select::Up { base, width } => {
+            assert_eq!((number(&found, base), number(&found, width)), (9, 4));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(found.design.expr_text(w), "{2{a}}[6:3]");
+    match selected(&found, w, &[a]) {
+        Select::Part { left, right } => {
+            assert_eq!((number(&found, left), number(&found, right)), (6, 3));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    let (construct, body) = procedural(&found, "top", 0);
+    assert_eq!(construct, Construct::Initial);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a block");
+    };
+    let [y, z, w] = stmts[..] else {
+        panic!("three statements, found {stmts:?}");
+    };
+    let assigned = |found: &Elaborated, id: StmtId| match &stmt(found, id).kind {
+        StmtKind::Assign { lhs, rhs, .. } => (*lhs, *rhs),
+        kind => panic!("{kind:?}"),
+    };
+    let (lhs, rhs) = assigned(&found, y);
+    assert_eq!(refers(&found, lhs), "y");
+    assert_eq!(found.design.expr_text(rhs), "{a, b}[5]");
+    match selected(&found, rhs, &[a, b]) {
+        Select::Bit(index) => assert_eq!(number(&found, index), 5),
+        other => panic!("{other:?}"),
+    }
+    let (lhs, rhs) = assigned(&found, z);
+    assert_eq!(refers(&found, lhs), "z");
+    assert_eq!(found.design.expr_text(rhs), "{a, b}[c +: 4]");
+    match selected(&found, rhs, &[a, b]) {
+        Select::Up { base, width } => {
+            assert_eq!(refers(&found, base), found.design.object(c).name);
+            assert_eq!(number(&found, width), 4);
+        }
+        other => panic!("{other:?}"),
+    }
+    let (lhs, rhs) = assigned(&found, w);
+    assert_eq!(refers(&found, lhs), "w");
+    assert_eq!(found.design.stmt_text(w), "w = {{2{b}}[2:1], 2'd1}[3:2];");
+    let ExprKind::Select { base, .. } = &expr(&found, rhs).kind else {
+        panic!("`{}` selects nothing", found.design.expr_text(rhs));
+    };
+    let Concat(operands) = &expr(&found, *base).kind else {
+        panic!("`{}` is no concatenation", found.design.expr_text(*base));
+    };
+    let [inner, tail] = operands[..] else {
+        panic!("two operands, found {operands:?}");
+    };
+    let ExprKind::Select { base: repeated, .. } = &expr(&found, inner).kind else {
+        panic!("`{}` selects nothing", found.design.expr_text(inner));
+    };
+    let Replicate { count, parts } = &expr(&found, *repeated).kind else {
+        panic!("`{}` is no replication", found.design.expr_text(*repeated));
+    };
+    assert_eq!(number(&found, *count), 2);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(refers(&found, parts[0]), "b");
+    assert_eq!(number(&found, tail), 1);
+}
+
+/// Annex A.8.1 takes one select after a concatenation and after a multiple
+/// concatenation, and an lvalue takes none (IEEE 1800-2017 A.8.3; IEEE
+/// 1364-2005 A.4.2). A second select and a select after a concatenation or a
+/// replication that stands as an assignment target are syntax errors at the
+/// bracket, where Verilator 5.054 reports them too; before, each was
+/// dropped and the operands alone were read. Read as Verilog-2005, no
+/// select follows a concatenation (IEEE 1364-2005 A.8.1), and the first
+/// bracket is reported there; Verilator 5.054 reads it in that language
+/// too. Icarus Verilog 13.0 reports a syntax error at every select after a
+/// concatenation.
+#[test]
+fn a_second_select_and_a_select_of_an_lvalue_are_syntax_errors() {
+    const SECOND: &str = "a second select after a concatenation or a replication";
+    for (program, bracket) in [
+        (
+            "module top; localparam [7:0] B = 8'hA5; localparam X = {B, B}[9:2][3]; endmodule\n",
+            "[3];",
+        ),
+        (
+            "module top; localparam [7:0] B = 8'hA5; localparam X = {2{B}}[3:0][1]; endmodule\n",
+            "[1];",
+        ),
+        (
+            "module top; wire y = {1'b1, 1'b0}[1:0][0]; endmodule\n",
+            "[0];",
+        ),
+    ] {
+        let at = program.find(bracket).unwrap();
+        let column = program[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+        let found = systemverilog(program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:1:{column}: {SECOND}")],
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(found
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == Code::Syntax));
+    }
+    // The first select is lowered; the second is not read into the design.
+    let found = systemverilog("module top; wire y = {1'b1, 1'b0}[1:0][0]; endmodule\n");
+    let [(_, rhs)] = assigns(&found, "top")[..] else {
+        panic!("one continuous assignment, {}", found.render());
+    };
+    assert_eq!(found.design.expr_text(rhs), "{1'd1, 1'd0}[1:0]");
+
+    for (program, bracket, message) in [
+        (
+            "module top(input [3:0] c); logic [3:0] a, b; assign {a, b}[7:4] = c[7:4]; endmodule\n",
+            "[7:4] =",
+            "expected `=`, found `[`",
+        ),
+        (
+            "module top(input [3:0] c); logic [3:0] a, b; initial {a, b}[7:4] = c[7:4]; endmodule\n",
+            "[7:4] =",
+            "expected `;`, found `[`",
+        ),
+        (
+            "module top(input [3:0] c); logic [3:0] a; initial {2{a}}[3] <= c[3]; endmodule\n",
+            "[3] <=",
+            "expected `;`, found `[`",
+        ),
+    ] {
+        let at = program.find(bracket).unwrap();
+        let column = program[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+        let found = systemverilog(program);
+        let errors = problems(&found, Severity::Error);
+        assert!(
+            matches!(errors.first(), Some(error) if error == &format!("top.sv:1:{column}: {message}")),
+            "{program}\n{}",
+            found.render()
+        );
+    }
+
+    let program =
+        "module top(input [3:0] a, b, output [3:0] y); assign y = {a, b}[7:4]; endmodule\n";
+    let at = program.find("[7:4]").unwrap();
+    let column = program[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+    let found = plain(program);
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.v:1:{column}: expected `;`, found `[`")],
+        "{}",
+        found.render()
+    );
+}
+
+/// `$bits` of a select after a concatenation or after a replication gives
+/// the width of the select when a specparam is among the operands (IEEE
+/// 1800-2017 Annex A.8.1, A.8.4; §20.6.2). With a specparam the typing
+/// answers the query, and it read the select as an operand before: it
+/// refused the query after a concatenation and reported a replication as
+/// having no concatenation. Verilator 5.054 gives 4, 8 and 1 for the three
+/// queries; Icarus Verilog 13.0 reports a syntax error at each.
+#[test]
+fn bits_of_a_select_after_a_concatenation_reads_its_width_with_a_specparam() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  specparam [7:0] D = 3;\n",
+        "  localparam [7:0] B = 8'hA5;\n",
+        "  localparam N = $bits({D[0], B}[3:0]), M = $bits({2{D}}[9:2]), P = $bits({B[0], D}[7]);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, width) in [("N", 4), ("M", 8), ("P", 1)] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(width, 32, true)),
+            "{name}:\n{}",
+            found.render()
+        );
+    }
+    for (select, message) in [
+        (
+            "[2:9]",
+            "the left bound of a part-select is on the wrong side of its right bound for the declared direction",
+        ),
+        (
+            "[2+:0]",
+            "the width of an indexed part-select shall be positive",
+        ),
+    ] {
+        let program = format!(
+            "module top;\n  specparam [7:0] D = 3;\n  localparam N = $bits({{D[0], D}}{select});\nendmodule\n"
+        );
+        let at = program.find(select).unwrap();
+        let column = program[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+        let found = systemverilog(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {message}")],
+            "{program}\n{}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "N"), None, "{program}");
+    }
+}
+
 /// A specparam is not a parameter: no override and no defparam gives it a
 /// value. Verilator 5.054 reports both and Icarus Verilog 13.0 accepts both.
 #[test]

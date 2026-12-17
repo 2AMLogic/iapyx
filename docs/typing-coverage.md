@@ -80,6 +80,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §11.4.11 | A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition | partial | `an ambiguous condition with unpacked branches` in constant evaluation | `conditional` | `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns` |
 | 1800-2017 | §11.4.13 | `inside`, with ranges | done | | `inside` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | The one select after a concatenation and after a replication: a bit select, a part select and an indexed part select of the operands as one unsigned vector, unsigned and of the select's width, extended to its context as a leaf; a position outside the vector, and every position of an unknown index, reads the default of a four-state type | done | | `concat`, `replication`, `selected` | `tests/typing_sv.rs::a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type; `$countones`, `$onehot`, `$onehot0`, `$isunknown` | done | | `bits_function`, `bit_query` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword` |
 | 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return` | partial | `foreach` and an `assignment to a struct member` | `call_function`, `frame` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`, `tests/typing_sv.rs::writes_to_members_of_local_struct_arrays_report_the_member_assignment` |
 | 1800-2017 | §20.9 | `$countbits` | not started | `$countbits` | | |
@@ -90,7 +91,7 @@ reported as unsupported where it is written.
 
 ## Totals
 
-54 rows: 41 done, 7 partial, 6 not started.
+55 rows: 42 done, 7 partial, 6 not started.
 
 ## Reference disagreements
 
@@ -195,6 +196,34 @@ Icarus reports “packed array parameters are not supported yet” for the
 variables, and `PA[index]` prints `xxxxxxxx`. Verilator warns
 `SELRANGE` for the out-of-range selects except `PA[4]`, `PL[4]`, and
 `B[2]`.
+
+### A select after a concatenation or a replication
+
+IEEE 1800-2017 Annex A.8.1 lets one select follow a concatenation and a
+multiple concatenation. §11.4.12 makes the operands one unsigned vector and
+§11.5.1 reads the select from it as from a vector, with the default of the
+type where it reaches outside: `x` for a four-state operand. Icarus
+Verilog 13.0 reports a syntax error at every such select, and Verilator
+5.054 reads it in the language of IEEE 1364-2005 as well, whose Annex A.8.1
+takes none. The cases inside the vector are compared with Verilator alone in
+`tests/typing_differential.rs`. For `localparam [7:0] u8 = 8'hA5;` and
+`localparam [3:0] u4 = 4'h3;`, so that `{u8, u4}` is `1010_0101_0011`:
+
+| Expression | Verilator 5.054 | This crate |
+|---|---|---|
+| `{u8, u4}[7:4]`, `{u8, u4}[11:8]`, `{u8, u4}[5]`, `{u8, u4}[7]` | `0101`, `1010`, `0`, `0` | the same |
+| `{2{u4}}[6:3]`, `{x4, u4}[6:3]` of `4'b1x01 x4` | `0110`, `x010` | the same |
+| `{u8, u4}[9+:4]`, which names bit 12 | `0101`; warns `SELRANGE` | `x101` |
+| `{u8, u4}[12]`, `{u8, u4}[13:11]` | `0`, `001`; warns `SELRANGE` | `x`, `xx1` |
+| `{u8, u4}[0-:4]`, `{u8, u4}[-2+:4]`, which reach below bit 0 | `xxxx`, `xxxx` | `1xxx`, `11xx` |
+| `{u8, u4}[-1]` | `x` | `x` |
+| `{u8, u4}[1'bx]`, `{u8, u4}[1'bx+:4]` | internal error, `toUInt with 4-state 1'bx` | `x`, `xxxx` |
+
+Where the select reaches outside the vector, Verilator gives a value of its
+own and warns `SELRANGE`; the standard's reading is this crate's. Measured
+on 2026-12-17. The same select in a constant expression of elaboration is
+read by the elaborator's own evaluator, which
+[elaboration-coverage.md](elaboration-coverage.md) records.
 
 ### A part-select of a packed array of signed structs
 
@@ -630,6 +659,8 @@ Verilator 5.054 accepts the same program with `--lint-only`.
 
 Checked against Verilator alone, because Icarus Verilog refuses them or
 stops on them: `inside`, the streaming concatenation, `<->`, `const'`, a
+select after a concatenation or a replication, whose bracket it reports as
+a syntax error, a
 member of a struct parameter in a constant expression, the dimension
 argument of an array query on a variable, a cast to an enum type (it
 aborts), and a power whose two operands are one bit wide or whose exponent
@@ -655,8 +686,8 @@ compared with Verilator alone.
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-17, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 882 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,497 comparisons with zero mismatches, and the 18
+  Across 902 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.054 made 1,523 comparisons with zero mismatches, and the 18
   calls of `array_element_assignments_match_both_references` 36 more. The
   command is in [`tools/oracle/README.md`](../tools/oracle/README.md).
 

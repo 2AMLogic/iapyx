@@ -233,12 +233,8 @@ impl Evaluator<'_> {
             Some(ExprKind::Unary(unary)) => self.unary(&unary, ctx, want),
             Some(ExprKind::Binary(binary)) => self.binary(&binary, ctx, want),
             Some(ExprKind::Conditional(conditional)) => self.conditional(&conditional, ctx, want),
-            Some(ExprKind::Concat(concat)) => {
-                self.concat(concat.syntax(), ctx.zero_replication, want)
-            }
-            Some(ExprKind::Replication(replication)) => {
-                self.replication(&replication, ctx.zero_replication, want)
-            }
+            Some(ExprKind::Concat(concat)) => self.concat(concat.syntax(), ctx, want),
+            Some(ExprKind::Replication(replication)) => self.replication(&replication, ctx, want),
             Some(ExprKind::Call(call)) => self.call(&call, want),
             Some(ExprKind::Paren(paren)) => match paren.inner() {
                 Some(inner) => self.eval(&inner, ctx, want),
@@ -755,7 +751,7 @@ impl Evaluator<'_> {
     /// A leaf read in its context: an integral value is extended to the
     /// context's width by the context's sign, and a string becomes its bits
     /// when the context is integral.
-    fn leaf(&mut self, ty: DataType, value: Option<Value>, ctx: Context) -> Evaluated {
+    pub(crate) fn leaf(&mut self, ty: DataType, value: Option<Value>, ctx: Context) -> Evaluated {
         if ty == DataType::Error {
             return Self::poison();
         }
@@ -780,10 +776,11 @@ impl Evaluator<'_> {
         Evaluated::new(ty, value)
     }
 
-    /// One select of a path: `[i]`, `[msb:lsb]`, `[base+:width]` or
-    /// `[base-:width]` (IEEE 1364-2005 §5.2.1; IEEE 1800-2017 §11.5.1), or
-    /// the element of an unpacked array that `[i]` names.
-    fn select(
+    /// One select of a path, of a concatenation or of a replication: `[i]`,
+    /// `[msb:lsb]`, `[base+:width]` or `[base-:width]` (IEEE 1364-2005
+    /// §5.2.1; IEEE 1800-2017 §11.5.1), or the element of an unpacked array
+    /// that `[i]` names.
+    pub(crate) fn select(
         &mut self,
         ty: &DataType,
         value: Option<Value>,

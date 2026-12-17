@@ -1070,6 +1070,96 @@ fn two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range()
     }
 }
 
+/// A select after a concatenation or after a replication reads the operands
+/// as one unsigned vector (IEEE 1800-2017 Annex A.8.1, A.8.4; §11.4.12), as
+/// a select reads a constant of a name (§11.5.1): the result is unsigned,
+/// takes the width of its select, and a position outside the vector reads
+/// the default of a four-state type. Icarus Verilog 13.0 reports a syntax
+/// error at each such select. Verilator 5.054 reads the ones inside the
+/// vector as this crate does, `xxxx` for a select that reaches below bit
+/// zero, `0` and another value where one reaches above the top, and stops
+/// on an index with an `x`.
+#[test]
+fn a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector() {
+    let scope = scope_of_sv(
+        "localparam [7:0] u8 = 8'hA5; localparam [3:0] u4 = 4'h3; \
+         localparam signed [7:0] s8 = -8'sd3; localparam [3:0] x4 = 4'b1x01;",
+    );
+    for (expression, expected) in [
+        ("{u8, u4}[7:4]", "4'b0101"),
+        ("{u8, u4}[11:8]", "4'b1010"),
+        ("{u8, u4}[5]", "1'b0"),
+        ("{u8, u4}[7]", "1'b0"),
+        ("{2{u4}}[6:3]", "4'b0110"),
+        ("{2{s8}}[12:9]", "4'b1110"),
+        ("{x4, u4}[6:3]", "4'bx010"),
+        ("{ {u8, u4}[7:4], 1'b1 }", "5'b01011"),
+        ("{u8, u4}[0-:4]", "4'b1xxx"),
+        ("{u8, u4}[9+:4]", "4'bx101"),
+        ("{u8, u4}[-2+:4]", "4'b11xx"),
+        ("{u8, u4}[12]", "1'bx"),
+        ("{u8, u4}[13:11]", "3'bxx1"),
+        ("{u8, u4}[-1]", "1'bx"),
+        ("{u8, u4}[1'bx]", "1'bx"),
+        ("{u8, u4}[1'bx+:4]", "4'bxxxx"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    let four = [Range::new(3, 0)];
+    for expression in ["{u8, u4}[7:4]", "{2{s8}}[12:9]"] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            vector(ElementType::Logic, Sign::Unsigned, &four),
+            "{expression}"
+        );
+    }
+    assert_eq!(
+        typed_sv(&scope, "{u8, u4}[5]"),
+        vector(ElementType::Logic, Sign::Unsigned, &[])
+    );
+    // The select is unsigned, so a wider target extends it with zeros
+    // whatever the target's signing.
+    for target in ["logic [11:0] t", "logic signed [11:0] t"] {
+        assert_eq!(
+            eval_in_sv(&scope, "{u8, u4}[7:4]", target).to_string(),
+            "12'b000000000101",
+            "{target}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "$bits({u8, u4}[7:4])").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "$bits({2{u4}}[6:3])").to_i128(), Some(4));
+    for (expression, message) in [
+        (
+            "{u8, u4}[2:9]",
+            "the left bound of a part-select is on the wrong side of its right bound",
+        ),
+        (
+            "{u8, u4}[2+:0]",
+            "the width of an indexed part-select shall be positive",
+        ),
+        (
+            "{2{ {0{u4}}[0], 1'b1 }}",
+            "a select of a replication with a zero count",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.messages()[0].contains(message),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
 #[test]
 fn packed_struct_array_slice_queries_propagate_evaluation_limits() {
     let scope = scope_of_sv(

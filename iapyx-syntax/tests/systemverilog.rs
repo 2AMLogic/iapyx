@@ -6667,3 +6667,107 @@ fn task_and_function_ports_of_ieee_1800_keep_the_verilog_type_keywords() {
     assert_eq!(task.items().count(), 2);
     assert_eq!(task.statements().count(), 1);
 }
+
+/// Annex A.8.1 lets one select follow a concatenation and a multiple
+/// concatenation, and none follows one that stands as an lvalue (A.8.3).
+/// The select is a child of the node it follows, under another
+/// concatenation too; a second is one diagnostic at its bracket, and is not
+/// read into the tree; a select after an lvalue is left for the assignment
+/// to report at its bracket. Verilator 5.054 reports a second select and a
+/// select after an lvalue at the same brackets.
+#[test]
+fn a_concatenation_takes_one_select_and_an_lvalue_none() {
+    let parsed = ok(concat!(
+        "module m;\n",
+        "  int a, b, c;\n",
+        "  initial begin\n",
+        "    a = {b, c}[9:2];\n",
+        "    a = {2{b}}[6:3];\n",
+        "    a = { {b, c}[3:0], 1'b1 };\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let found = |text: &str, kind: SyntaxKind| -> SyntaxNode {
+        parsed
+            .syntax()
+            .descendants()
+            .find(|node| node.kind() == kind && node.text() == text)
+            .unwrap_or_else(|| panic!("no {kind:?} with the text {text:?}"))
+    };
+    for (text, kind) in [("{b, c}[9:2]", CONCAT), ("{2{b}}[6:3]", REPLICATION)] {
+        assert_eq!(found(text, kind).child_nodes(SELECT).count(), 1, "{text}");
+    }
+    let outer = found("{ {b, c}[3:0], 1'b1 }", CONCAT);
+    let inner = found("{b, c}[3:0]", CONCAT);
+    assert!(outer.descendants().any(|node| node == inner));
+    assert_eq!(inner.child_nodes(SELECT).count(), 1);
+
+    for (source, second) in [
+        (
+            "module m; int a, b, c; initial a = {b, c}[9:2][3]; endmodule",
+            "[3];",
+        ),
+        (
+            "module m; int a, b; initial a = {2{b}}[6:3][0]; endmodule",
+            "[0];",
+        ),
+    ] {
+        let parsed = parse_systemverilog(source);
+        let rendered = parsed.render("test.sv");
+        let diagnostics = parsed.diagnostics();
+        assert_eq!(diagnostics.len(), 1, "{source}\n{rendered}");
+        assert_eq!(
+            diagnostics[0].message, "a second select after a concatenation or a replication",
+            "{source}"
+        );
+        let span = parsed.line_index().span(source, diagnostics[0].range.start);
+        assert_eq!(
+            (span.line, span.column),
+            position(source, second),
+            "{source}\n{rendered}"
+        );
+        assert_eq!(
+            parsed
+                .syntax()
+                .descendants()
+                .filter(|node| node.kind() == SELECT)
+                .count(),
+            1,
+            "{source}\n{}",
+            dump(&parsed.syntax())
+        );
+    }
+
+    for (source, message) in [
+        (
+            "module m; int a, b, c; assign {a, b}[3:0] = c; endmodule",
+            "expected `=`, found `[`",
+        ),
+        (
+            "module m; int a, b, c; initial {a, b}[3:0] = c; endmodule",
+            "expected `;`, found `[`",
+        ),
+        (
+            "module m; int a, b; initial {2{a}}[1] <= b; endmodule",
+            "expected `;`, found `[`",
+        ),
+    ] {
+        let parsed = parse_systemverilog(source);
+        let rendered = parsed.render("test.sv");
+        let column = position(source, "[").1;
+        assert!(
+            rendered.contains(&format!("test.sv:1:{column}: error: {message}")),
+            "{source}\n{rendered}"
+        );
+        assert_eq!(
+            parsed
+                .syntax()
+                .descendants()
+                .filter(|node| node.kind() == SELECT)
+                .count(),
+            0,
+            "{source}\n{}",
+            dump(&parsed.syntax())
+        );
+    }
+}
