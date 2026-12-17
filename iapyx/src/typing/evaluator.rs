@@ -36,7 +36,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::Sign;
 
-use crate::typing::data_type::DataType;
+use crate::typing::data_type::{DataType, Range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::literal::MAX_WIDTH;
 use crate::typing::scope::Resolver;
@@ -339,6 +339,17 @@ pub(crate) fn checked_width(width: u32, what: &str) -> Result<u32, String> {
     } else {
         Ok(width)
     }
+}
+
+/// [`checked_total`] for the bits of a type of `bits` repeated by the
+/// packed dimensions `dims`, counted exactly before any of it is narrowed:
+/// the total, or `None` when no value may hold it.
+pub(crate) fn checked_repeat(bits: u32, dims: &[Range]) -> Option<u32> {
+    let total = dims.iter().try_fold(u128::from(bits), |bits, dim| {
+        bits.checked_mul(dim.checked_len()?)
+    })?;
+    checked_total(total, "the type").ok()?;
+    u32::try_from(total).ok()
 }
 
 /// [`checked_width`] for the bits of an aggregate, which may not fit in 32.
