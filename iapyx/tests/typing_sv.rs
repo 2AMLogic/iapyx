@@ -929,15 +929,15 @@ fn packed_struct_array_slice_types_allow_runtime_system_functions() {
 fn packed_struct_array_slice_base_keeps_a_failing_constant_call() {
     let scope = scope_of_sv(
         "typedef struct packed { logic [3:0] x; } A; typedef A [3:2] AA; \
-         localparam AA V = 8'hA5; int pos; \
-         function automatic int base(); return $countbits(3'b111, 1'b1); endfunction \
+         localparam AA V = 8'hA5; int pos; localparam string s = \"ab\"; \
+         function automatic int base(); return s.len(); endfunction \
          function automatic int runtime_base(); return pos; endfunction \
          function automatic int bad_width(); return V[2 +: $time()]; endfunction \
          function automatic int missing_base(); return missing; endfunction",
     );
     for (expression, message) in [
-        ("$left(V[base() +: 1])", "$countbits"),
-        ("$left(V[base() -: 1])", "$countbits"),
+        ("$left(V[base() +: 1])", "method call"),
+        ("$left(V[base() -: 1])", "method call"),
         ("$left(V[missing_base() +: 1])", "missing"),
         ("$bits(V[missing_base() + $time() +: 1])", "missing"),
         ("$bits(V[bad_width() -: 1])", "$time"),
@@ -7666,6 +7666,79 @@ fn bit_query_typing_reports_invalid_calls() {
     ] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(eval_sv_diags(&scope, expression, &mut diagnostics), None);
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|msg| msg.contains(reason)),
+            "{expression}: {:?}",
+            diagnostics.messages()
+        );
+    }
+}
+
+/// `$countbits` counts the bits of a value that have one of the values its
+/// control bits name, `'0`, `'1`, `'x` and `'z`, and gives an `int` (IEEE
+/// 1800-2017 §20.9).
+#[test]
+fn countbits_counts_the_bits_a_control_bit_names() {
+    let scope = scope_of_sv("localparam logic [7:0] v = 8'b1xz0_1010; int idx;");
+    assert_eq!(typed_sv(&scope, "$countbits(v, '1)"), DataType::int());
+    for (expression, expected) in [
+        ("$countbits(v, '1)", 3),
+        ("$countbits(v, '0)", 3),
+        ("$countbits(v, 'x)", 1),
+        ("$countbits(v, 'z)", 1),
+        ("$countbits(v, '0, '1)", 6),
+        ("$countbits(v, '1, '1)", 3),
+        ("$countbits(v, '0, '1, 'x, 'z)", 8),
+        ("$countbits(v, 1'b1)", 3),
+        ("$countbits(8'hF0, 32'd1)", 4),
+        ("$countbits(4'bzzzz, 'z)", 4),
+        ("$countbits(4'bzzzz, 'x)", 0),
+    ] {
+        let value = eval_sv(&scope, expression);
+        assert_eq!(value.to_i128(), Some(expected), "{expression}");
+    }
+    // A control bit that is not constant gives the type and no value, and
+    // is an error where a constant is required.
+    assert_eq!(typed_sv(&scope, "$countbits(v, idx)"), DataType::int());
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "$countbits(v, idx)", &mut diagnostics),
+        None
+    );
+    assert!(!diagnostics.messages().is_empty());
+}
+
+#[test]
+fn countbits_typing_reports_invalid_calls() {
+    let scope = scope_of_sv("localparam logic [7:0] v = 8'hA5;");
+    for (expression, reason) in [
+        (
+            "$countbits(v)",
+            "takes a value and one or more control bits",
+        ),
+        ("$countbits()", "takes a value and one or more control bits"),
+        ("$countbits(v, , '1)", "takes no empty argument"),
+        ("$countbits(v, '1,)", "takes no empty argument"),
+        ("$countbits(v, 0.5)", "needs an integral argument"),
+        ("$countbits(0.5, '1)", "needs an integral argument"),
+        (
+            "$countbits(v, '1) with (item)",
+            "does not accept a `with` clause",
+        ),
+        (
+            "$countbits.member(v, '1)",
+            "requires a bare system function identifier",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
         assert!(
             diagnostics
                 .messages()

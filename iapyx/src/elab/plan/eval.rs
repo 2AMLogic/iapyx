@@ -21,7 +21,9 @@ use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 use super::param;
 use super::value::Value;
 use crate::typing::literal::digits;
-use crate::typing::system::{clog2_of, BitQuery};
+use crate::typing::system::{
+    clog2_of, control_bit, count_matching_bits, BitQuery, COUNTBITS_ARGUMENTS,
+};
 
 /// The constant a name denotes in a scope, with what a select of it reads
 /// of its declared type.
@@ -1524,6 +1526,77 @@ fn bit_query(
     }
 }
 
+/// `$countbits(V, '0, '1, ...)`: the number of bits of `V` whose value is
+/// one of the control bits, an `int` (IEEE 1800-2017 §20.9). The value is
+/// read as [`bit_query`] reads it, and each control by its least
+/// significant bit.
+fn count_bits(cx: &mut impl Constants, call: &iapyx_syntax::ast::Call) -> Value {
+    const CONTROL: &str = "`$countbits` requires a control bit: '0, '1, 'x or 'z";
+    let Some(list) = call.args() else {
+        return invalid(cx, call.syntax(), COUNTBITS_ARGUMENTS);
+    };
+    let arguments: Vec<_> = list.args().collect();
+    let Some((value, controls)) = arguments.split_first() else {
+        return invalid(cx, call.syntax(), COUNTBITS_ARGUMENTS);
+    };
+    if controls.is_empty() {
+        return invalid(cx, call.syntax(), COUNTBITS_ARGUMENTS);
+    }
+    // The comma of `(V, '1,)` is an omitted argument the list holds as a
+    // token alone.
+    if list.has_trailing_comma() || arguments.iter().any(iapyx_syntax::ast::Arg::is_empty) {
+        return invalid(cx, call.syntax(), "`$countbits` takes no empty argument");
+    }
+    for argument in &arguments {
+        if argument.name().is_some() {
+            return unsupported(cx, argument.syntax(), "a named argument to `$countbits`");
+        }
+    }
+    let expression = value.expr();
+    let (at, value) = match &expression {
+        Some(Expr::Node(kind)) => (kind.syntax(), eval(cx, kind.syntax())),
+        Some(Expr::Str(token)) => (
+            value.syntax(),
+            Value::Int(packed_string(&unescape(token.text())), Sign::Unsigned),
+        ),
+        _ => {
+            return invalid(
+                cx,
+                value.syntax(),
+                "`$countbits` requires a bit-stream expression",
+            )
+        }
+    };
+    let bits = match value {
+        Value::Int(bits, _) => bits,
+        Value::Error => return Value::Error,
+        Value::Array { .. } | Value::Str(_) => {
+            return unsupported(cx, at, "`$countbits` of an unpacked value");
+        }
+        Value::Real(_) | Value::Type(_) => {
+            return invalid(cx, at, "`$countbits` requires a bit-stream expression");
+        }
+    };
+    let mut wanted = Vec::with_capacity(controls.len());
+    for control in controls {
+        let Some(Expr::Node(kind)) = control.expr() else {
+            return invalid(cx, control.syntax(), CONTROL);
+        };
+        match eval(cx, kind.syntax()) {
+            Value::Int(bits, _) => match control_bit(&bits) {
+                Some(bit) => wanted.push(bit),
+                None => return invalid(cx, kind.syntax(), CONTROL),
+            },
+            Value::Error => return Value::Error,
+            _ => return invalid(cx, kind.syntax(), CONTROL),
+        }
+    }
+    Value::Int(
+        Vec4::from_u64(32, u64::from(count_matching_bits(&bits, &wanted))),
+        Sign::Signed,
+    )
+}
+
 fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let call = iapyx_syntax::ast::Call::from_syntax(node.clone());
     let Some(callee) = call.callee() else {
@@ -1542,12 +1615,16 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         }
         return cx.constant_function(node, &call, name);
     }
-    if let Some(query) = name.strip_prefix('$').and_then(BitQuery::from_name) {
+    let query = name.strip_prefix('$').and_then(BitQuery::from_name);
+    if query.is_some() || name == "$countbits" {
         if let Err(diagnostic) = BitQuery::validate_call(&callee, Some(&call), name) {
             cx.report_range(diagnostic.range, diagnostic.message);
             return Value::Error;
         }
-        return bit_query(cx, &call, name, query);
+        return match query {
+            Some(query) => bit_query(cx, &call, name, query),
+            None => count_bits(cx, &call),
+        };
     }
     let arguments: Vec<_> = call
         .args()

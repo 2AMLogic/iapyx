@@ -2169,6 +2169,17 @@ impl ArgList {
     pub fn exprs(&self) -> impl Iterator<Item = Expr> + use<> {
         self.0.child_nodes(ARG).flat_map(all_exprs)
     }
+
+    /// Whether the list ends in the comma of an omitted argument, `(a, b,)`.
+    /// The parser holds that comma as a token alone, without an `ARG` node.
+    pub fn has_trailing_comma(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .filter(|element| !element.is_trivia())
+            .take_while(|element| element.kind() != SyntaxKind::RPAREN)
+            .last()
+            .is_some_and(|element| element.kind() == SyntaxKind::COMMA)
+    }
 }
 
 impl Arg {

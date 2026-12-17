@@ -26,7 +26,9 @@
 //! specparam in an interface and in a program: Verilator refuses each and
 //! elaboration rejects it at the assignment; Icarus Verilog refuses it in
 //! an interface and reads it in a program, where the standard is with
-//! Verilator.
+//! Verilator. A seventh pins a real control bit of `$countbits`, which
+//! Icarus Verilog refuses and Verilator converts, and which elaboration
+//! refuses at the control bit.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -505,6 +507,25 @@ module top;
 endmodule"#,
         Language::SystemVerilog,
     ),
+    (
+        "bit counts with control bits",
+        r#"module leaf #(parameter [7:0] V = 8'h00);
+  localparam N = $countbits(V, '1), O = $countbits(V, '0), X = $countbits(V, 'x), Z = $countbits(V, 'z), K = $countbits(V, '0, '1), T = $countbits(V, '1, 'x, 'z);
+  initial $display("%m N=%0d O=%0d X=%0d Z=%0d K=%0d T=%0d", N, O, X, Z, K, T);
+  if ($countbits(V, 'x, 'z)) begin : unknown initial $display("%m"); end
+endmodule
+module top;
+  localparam [7:0] U = 8'b1xz0_1010;
+  localparam A = $countbits(U, '1, '1), B = $countbits(U, 1'b1), C = $countbits(U, 32'd1), D = $countbits(U, 4'bxxx1);
+  localparam [$countbits(U, '1):0] R = 0;
+  localparam RB = $bits(R);
+  initial $display("%m A=%0d B=%0d C=%0d D=%0d RB=%0d", A, B, C, D, RB);
+  leaf a();
+  leaf #(8'hF0) f();
+  leaf #({7'b0, 1'bz}) z();
+endmodule"#,
+        Language::SystemVerilog,
+    ),
 ];
 
 /// Programs where iapyx follows Icarus Verilog and Verilator rejects the
@@ -518,6 +539,15 @@ const ICARUS_ONLY: &[(&str, &str, &str)] = &[
   initial $display("%m N=%0d O=%0d Z=%0d X=%0d", N, O, Z, X);
 endmodule"#,
         "Verilator 5.054 prints x for N, O and Z. IEEE 1800 §20.9 counts only bits equal to one.",
+    ),
+    (
+        "four control bits of $countbits",
+        r#"module top;
+  localparam [7:0] U = 8'b1xz0_1010;
+  localparam ALL = $countbits(U, '0, '1, 'x, 'z), ONES = $countbits(U, '1, '1, '1, '1);
+  initial $display("%m ALL=%0d ONES=%0d", ALL, ONES);
+endmodule"#,
+        "Verilator 5.054 reports `Unsupported: $countbits with more than 3 control fields`. IEEE 1800 §20.9 takes one or more control bits, and a repeated one counts a bit once.",
     ),
     (
         "implicit generate names collide with declarations",
@@ -701,6 +731,14 @@ endmodule"#,
         "Icarus Verilog 13.0 rejects the string literal; Verilator 5.054 counts its two set bits (IEEE 1800 §5.9 and §20.9).",
     ),
     (
+        "a string literal given to $countbits",
+        r#"module top;
+  localparam N = $countbits("A", '1), O = $countbits(("A"), '0);
+  initial $display("%m N=%0d O=%0d", N, O);
+endmodule"#,
+        "Icarus Verilog 13.0 rejects the string literal (`$countbits() does not support a string argument`); Verilator 5.054 counts the bits of the unsigned constant it stands for (IEEE 1800 §5.9 and §20.9).",
+    ),
+    (
         "a string subscript supplies the base of an indexed part select",
         r#"module top;
             localparam string S = "AB";
@@ -865,6 +903,10 @@ const REJECTED: &[&str] = &[
     "module top; localparam [15:0] P = 16'hABCD; localparam X = P[2+:0]; endmodule\n",
     "module top; localparam [15:0] P = 16'hABCD; localparam X = P[7-:0]; endmodule\n",
     "module top; localparam [15:0] P = 16'hABCD; localparam X = P[2.0+:2]; endmodule\n",
+    "module top; localparam N = $countbits(8'b1010_1010); endmodule\n",
+    "module top; localparam N = $countbits(8'b1010_1010, '1,); endmodule\n",
+    "module top; localparam N = $countbits(, '1); endmodule\n",
+    "module top; localparam N = $countbits(8'b1010_1010, , '1); endmodule\n",
 ];
 
 /// Programs Icarus Verilog refuses for their syntax and Verilator accepts.
@@ -1237,6 +1279,73 @@ fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
         let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
         assert!(
             ran.status.success() == (*simulator == "iverilog") && printed.contains(expected),
+            "{simulator} {version} reads the program otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+    fs::remove_dir_all(&work).ok();
+}
+
+/// A control bit of `$countbits` is one of `'0`, `'1`, `'x` and `'z` (IEEE
+/// 1800-2017 §20.9), not a real. Icarus Verilog 13.0 rejects a real control
+/// bit and Verilator 5.054 converts it to an integer, which is the
+/// disagreement `elaboration-coverage.md` records. Elaboration rejects it
+/// where the control bit is written.
+#[test]
+fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
+    let references = references();
+    let work = scratch_directory("countbits");
+    let program = concat!(
+        "module top;\n",
+        "  localparam [7:0] v = 8'b1010_0101;\n",
+        "  localparam n = $countbits(v, 1.5);\n",
+        "  initial $display(\"%m n=%0d\", n);\n",
+        "endmodule\n",
+    );
+    let source = work.join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    let Err(error) = ours(program, Language::SystemVerilog, false) else {
+        panic!("iapyx accepted a real control bit of `$countbits`");
+    };
+    assert!(
+        error.contains("top.sv:3:32: error: `$countbits` requires a control bit: '0, '1, 'x or 'z"),
+        "{error}"
+    );
+    for (simulator, _path, version) in &references {
+        // What each reference does with the program, so that a moved pin
+        // which changes either reading makes the record be written again.
+        let (flags, accepts, expected): (&[&str], bool, &str) = match *simulator {
+            "iverilog" => (
+                ["-g2012", "-s", "top"].as_slice(),
+                false,
+                "Unable to evaluate parameter n value",
+            ),
+            _ => (
+                [
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+                .as_slice(),
+                true,
+                "",
+            ),
+        };
+        let mut command = Command::new(*simulator);
+        command.args(flags);
+        if *simulator == "iverilog" {
+            command.arg("-o").arg(work.join("case0.vvp"));
+        }
+        let ran = command
+            .arg(&source)
+            .output()
+            .map_err(|error| format!("{simulator}: {error}"))
+            .expect("run the reference");
+        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert!(
+            ran.status.success() == accepts && printed.contains(expected),
             "{simulator} {version} reads the program otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
