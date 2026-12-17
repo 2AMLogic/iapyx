@@ -101,6 +101,13 @@ value a local of that type starts with in a constant function. An
 aggregate is bounded as a vector is: its values together may hold at most
 2^20 bits, and a wider one is reported, not allocated.
 
+A declared type is bounded as a value is. The bits of a type's element
+times every packed dimension written around it, a named type repeated by a
+dimension, and the members of a packed struct together may hold at most
+2^20 bits; the bits are counted exactly, so a range spanning 2^32 values
+or more is reported and never narrowed. A wider one is reported where it
+is declared and no type of it is built, so no value of it is allocated.
+
 ## Names
 
 Nothing here resolves a name. A [`Resolver`](../iapyx/src/typing/scope.rs)
