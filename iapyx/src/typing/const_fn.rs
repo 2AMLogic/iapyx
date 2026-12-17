@@ -17,7 +17,7 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{ArrayDimension, DataType};
+use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::declaration::bind_typedef;
 use crate::typing::evaluator::{checked_total, Context, Evaluated, Evaluator};
 use crate::typing::expr::{integral_bits, signs_together, value_selections, Selected, Selection};
@@ -840,11 +840,8 @@ impl Frame {
                     .unsupported(range, "an expression as a statement of a constant function");
                 Err(())
             }
-            ast::StmtKind::Foreach(_) => {
-                evaluator
-                    .diags
-                    .unsupported(range, "`foreach` in a constant function");
-                Err(())
+            ast::StmtKind::Foreach(statement) => {
+                self.scoped(|frame| frame.foreach_loop(evaluator, statement, range))
             }
             ast::StmtKind::Assertion(_)
             | ast::StmtKind::Immediate(_)
@@ -941,6 +938,122 @@ impl Frame {
                 clause.text_range(),
                 "a clause of a `for` header is an assignment, a declaration or an increment",
             ),
+        }
+    }
+
+    /// `foreach ( a [ i, j ] ) body`: each loop variable takes, in nested
+    /// loops, the indices of one dimension of `a`, from the left bound of
+    /// its range to its right bound, and the body runs once for each
+    /// (IEEE 1800-2017 §12.7.5). A loop variable is an `int` of the loop
+    /// alone. An empty slot skips its dimension, and a header that names
+    /// no loop variable runs the body not at all.
+    fn foreach_loop(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        statement: &ast::ForeachStmt,
+        range: TextRange,
+    ) -> Ran {
+        let Some(path) = statement.array() else {
+            return fail(evaluator, range, "`foreach` names no array");
+        };
+        let ty = self.read(evaluator, |inner| inner.type_of(path.syntax()));
+        if ty == DataType::Error {
+            return Err(());
+        }
+        let iterated = path.syntax().text().to_owned();
+        let dimensions = foreach_dimensions(&ty);
+        let names = loop_variable_slots(statement.syntax());
+        let named = names.iter().filter(|name| name.is_some()).count();
+        let mut slots = Vec::new();
+        for (index, name) in names.into_iter().enumerate() {
+            // An empty slot iterates nothing, so it reads no value either.
+            let Some(variable) = name else {
+                slots.push(Slot::Skipped);
+                continue;
+            };
+            match dimensions.get(index) {
+                Some(Iterated::Fixed(bound)) => slots.push(Slot::Variable(variable, *bound)),
+                Some(Iterated::Values(kind)) => {
+                    evaluator.diags.unsupported(
+                        variable.text_range(),
+                        format!("`foreach` over a {kind} in a constant function"),
+                    );
+                    return Err(());
+                }
+                None => {
+                    // What has no dimension for its loop variable: the array
+                    // itself when it has none, else the first extra one.
+                    let at = if index == 0 {
+                        path.syntax().text_range()
+                    } else {
+                        variable.text_range()
+                    };
+                    return fail(
+                        evaluator,
+                        at,
+                        format!(
+                            "a `foreach` names no more loop variables than its array has dimensions: \
+                             `{iterated}` has {}, and this one names {named} loop variables",
+                            dimensions.len()
+                        ),
+                    );
+                }
+            }
+        }
+        if !slots.iter().any(|slot| matches!(slot, Slot::Variable(..))) {
+            return Ok(Flow::Next);
+        }
+        let loops = Loops {
+            statement,
+            slots,
+            range,
+        };
+        match self.foreach_level(evaluator, &loops, 0)? {
+            Flow::Broken => Ok(Flow::Next),
+            other => Ok(other),
+        }
+    }
+
+    /// One slot of a `foreach`: the body once every loop variable is bound,
+    /// else a pass over the dimension of this slot for each value of the
+    /// variables in the slots after it.
+    fn foreach_level(
+        &mut self,
+        evaluator: &mut Evaluator<'_>,
+        loops: &Loops<'_>,
+        level: usize,
+    ) -> Ran {
+        let (variable, bound) = match loops.slots.get(level) {
+            None => {
+                self.step(evaluator, loops.range)?;
+                return self.body(evaluator, loops.statement.body());
+            }
+            Some(Slot::Skipped) => return self.foreach_level(evaluator, loops, level + 1),
+            Some(Slot::Variable(variable, bound)) => (variable, *bound),
+        };
+        let name = variable.text();
+        let step = if bound.is_ascending() { 1 } else { -1 };
+        let mut index = bound.left;
+        loop {
+            self.bind(name, loop_variable(index));
+            match self.foreach_level(evaluator, loops, level + 1)? {
+                Flow::Next | Flow::Continued => {}
+                exit => break Ok(exit),
+            }
+            // The next index follows the value the loop variable has at the
+            // end of the pass, which the body may have assigned.
+            let Some(next) = self
+                .binding(name)
+                .and_then(Binding::value)
+                .and_then(Value::to_i128)
+                .and_then(|current| current.checked_add(step))
+            else {
+                return Err(());
+            };
+            if bound.position(next).is_none() {
+                break Ok(Flow::Next);
+            }
+            index = next;
         }
     }
 
@@ -1406,6 +1519,105 @@ impl AggregateSize {
         self.bits = bits;
         Ok(())
     }
+}
+
+/// What the nested loops of one `foreach` share.
+struct Loops<'a> {
+    statement: &'a ast::ForeachStmt,
+    /// One slot of the header, in order.
+    slots: Vec<Slot>,
+    range: TextRange,
+}
+
+/// A slot of the header of a `foreach` as it is run.
+enum Slot {
+    /// An empty slot: its dimension is skipped.
+    Skipped,
+    /// The name of a loop variable, and the range of the dimension it
+    /// iterates.
+    Variable(SyntaxNode, Range),
+}
+
+/// A loop variable of a `foreach`, an `int` that holds `index`.
+fn loop_variable(index: i128) -> Local {
+    Local::Variable(
+        Binding::Value {
+            ty: DataType::int(),
+            value: Some(Value::int(index, 32, Sign::Signed)),
+        },
+        None,
+    )
+}
+
+/// The slots between the brackets of the header of a `foreach`, in order:
+/// the name written in each, or `None` for an empty one, which skips its
+/// dimension.
+fn loop_variable_slots(syntax: &SyntaxNode) -> Vec<Option<SyntaxNode>> {
+    let mut slots = Vec::new();
+    // Whether the next name opens a slot of its own.
+    let mut open = true;
+    let mut header = false;
+    for element in syntax.children_with_tokens() {
+        match element.kind() {
+            SyntaxKind::LBRACKET if !header => header = true,
+            SyntaxKind::RBRACKET if header => break,
+            SyntaxKind::NAME if header => {
+                slots.push(element.into_node());
+                open = false;
+            }
+            SyntaxKind::COMMA if header => {
+                if open {
+                    slots.push(None);
+                }
+                open = true;
+            }
+            _ => {}
+        }
+    }
+    slots
+}
+
+/// One dimension a loop variable of a `foreach` iterates.
+enum Iterated {
+    /// A fixed number of elements, from the left bound of the range to its
+    /// right bound.
+    Fixed(Range),
+    /// As many elements as the array holds, which a constant function does
+    /// not read: `[]`, `[$]` or `[*]`.
+    Values(&'static str),
+}
+
+/// The dimensions a `foreach` over a value of `ty` iterates, outermost
+/// first: the unpacked dimensions of an array, then the packed dimensions
+/// of its element, where an integer atom type has the implicit range of its
+/// width and an enum the range of its base (IEEE 1800-2017 §6.3.2, §7.4,
+/// §12.7.5). A struct, a real and a string have none.
+fn foreach_dimensions(ty: &DataType) -> Vec<Iterated> {
+    let mut dimensions = Vec::new();
+    let mut base = ty;
+    while let DataType::Array(array) = base {
+        dimensions.extend(array.dims.iter().map(|dim| match dim {
+            ArrayDimension::Fixed(range) => Iterated::Fixed(*range),
+            ArrayDimension::Dynamic => Iterated::Values("dynamic array"),
+            ArrayDimension::Queue { .. } => Iterated::Values("queue"),
+            ArrayDimension::Any | ArrayDimension::Associative(_) => {
+                Iterated::Values("associative array")
+            }
+        }));
+        base = &array.element;
+    }
+    match base {
+        DataType::Vector(vector) => {
+            dimensions.extend(vector.matching_ranges().map(Iterated::Fixed));
+        }
+        DataType::PackedArray(array) => {
+            dimensions.extend(array.dims.iter().copied().map(Iterated::Fixed));
+            dimensions.extend(foreach_dimensions(&array.element));
+        }
+        DataType::Enum(enumeration) => dimensions.extend(foreach_dimensions(&enumeration.base)),
+        _ => {}
+    }
+    dimensions
 }
 
 /// The selects of the left-hand side of an assignment in a constant

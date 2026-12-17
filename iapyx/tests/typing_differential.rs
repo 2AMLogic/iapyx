@@ -1297,6 +1297,149 @@ fn member_write_cases() -> Vec<Case> {
     .collect()
 }
 
+/// Constant functions with a `foreach` over a one-dimensional fixed-size
+/// array, in the notation both references read where a constant is needed
+/// (IEEE 1800-2017 §12.7.5, §13.4). The arrays are filled element by
+/// element, because Icarus Verilog 13.0 does not evaluate an assignment
+/// pattern there. Icarus Verilog 13.0 aborts on an element of a
+/// multidimensional array that a variable index names, so those forms are
+/// in [`FOREACH_DIMENSIONS`].
+const FOREACH_LOOPS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef enum logic [1:0] { fa, fb } fe_t;",
+    functions: "function automatic int fe_read(); int L[4]; int s = 0; L[0] = 1; L[1] = 2; L[2] = 3; L[3] = 4; \
+                foreach (L[i]) s += L[i]; return s; endfunction \
+                function automatic int fe_fill(); int L[4]; int s = 0; foreach (L[i]) begin L[i] = i * i; s += L[i]; end \
+                return s; endfunction \
+                function automatic int fe_descending(); int L[5:1]; int s = 0; \
+                foreach (L[i]) begin L[i] = i * 10; s = s * 100 + i; end return s; endfunction \
+                function automatic int fe_ascending(); int L[1:5]; foreach (L[i]) L[i] = i * 10; \
+                return L[1] * 1000 + L[5]; endfunction \
+                function automatic int fe_ranged(); int L[5:7]; int s = 0; foreach (L[i]) begin L[i] = i; s = s * 10 + i; end \
+                return s * 10 + L[6]; endfunction \
+                function automatic int fe_negative(); int L[-2:1]; int s = 0; \
+                foreach (L[i]) begin L[i] = -i; s = s * 10 + (i + 3); end return s; endfunction \
+                function automatic int fe_narrow(); byte L[3]; int s = 0; \
+                foreach (L[i]) begin L[i] = i * 100; s = s * 1000 + L[i]; end return s; endfunction \
+                function automatic int fe_twice(); int L[3]; int n = 0; foreach (L[i]) L[i] = i + 1; \
+                foreach (L[i]) n = n * 10 + L[i]; return n; endfunction \
+                function automatic int fe_break(); int L[6]; int s = 0; \
+                foreach (L[i]) begin if (i == 2) continue; if (i == 4) break; L[i] = i; s += i; end return s * 10 + L[3]; endfunction \
+                function automatic int fe_return(); int L[6]; foreach (L[i]) begin L[i] = i; if (i == 3) return L[i] * 10; end \
+                return -1; endfunction \
+                function automatic int fe_shadow(); byte L[3]; int i = 100; int s = 0; \
+                foreach (L[i]) begin L[i] = i + 1; s += i; end return s * 100 + i + L[2]; endfunction \
+                function automatic int fe_modified(); int L[6]; int n = 0; \
+                foreach (L[i]) begin L[i] = i; n = n * 10 + i; i = i + 2; end return n; endfunction \
+                function automatic int fe_packed(); logic [3:0][7:0] v; int s; v = 32'h12345678; s = 0; \
+                foreach (v[i]) s += v[i]; return s; endfunction \
+                function automatic int fe_vector(); logic [3:0] v; int n; n = 0; foreach (v[i]) n = n * 10 + i; return n; endfunction \
+                function automatic int fe_int(); int v; int n; n = 0; foreach (v[i]) n += i; return n; endfunction \
+                function automatic int fe_byte(); byte v; int n; n = 0; foreach (v[i]) n++; return n; endfunction \
+                function automatic int fe_longint(); longint v; int n; n = 0; foreach (v[i]) n++; return n; endfunction \
+                function automatic int fe_enum(); fe_t e; int n; n = 0; foreach (e[i]) n = n * 10 + i; return n; endfunction",
+};
+
+/// The calls of the constant functions of [`FOREACH_LOOPS`].
+fn foreach_loop_cases() -> Vec<Case> {
+    [
+        "fe_read()",
+        "fe_fill()",
+        "fe_descending()",
+        "fe_ascending()",
+        "fe_ranged()",
+        "fe_negative()",
+        "fe_narrow()",
+        "fe_twice()",
+        "fe_break()",
+        "fe_return()",
+        "fe_shadow()",
+        "fe_modified()",
+        "fe_packed()",
+        "fe_vector()",
+        "fe_int()",
+        "fe_byte()",
+        "fe_longint()",
+        "fe_enum()",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
+/// Constant functions with a `foreach` over an array of several dimensions,
+/// with an empty loop variable, over an argument, over a constant of the
+/// scope and over an element a path names (IEEE 1800-2017 §12.7.5, §13.4).
+/// Icarus Verilog 13.0 aborts on an element of a multidimensional array
+/// that a variable index names, and refuses an unpacked array parameter, so
+/// only Verilator 5.054 reads these.
+const FOREACH_DIMENSIONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam int FC[0:3] = '{3, 5, 7, 9}; localparam int FD[0:1][0:2] = '{'{1, 2, 3}, '{4, 5, 6}}; \
+                   localparam int FA[3] = '{1, 2, 3};",
+    functions: "function automatic int fd_two(); int L[0:1][0:2]; int s = 0; \
+                foreach (L[i, j]) begin L[i][j] = i * 3 + j; s = s * 10 + L[i][j]; end return s; endfunction \
+                function automatic int fd_two_descending(); int L[1:0][2:1]; int n = 0; \
+                foreach (L[i, j]) n = n * 10 + (i * 10 + j); return n; endfunction \
+                function automatic int fd_three(); int L[0:1][1:2][3:3]; int s = 0; \
+                foreach (L[i, j, k]) begin L[i][j][k] = i * 10 + j + k; s = s * 10 + L[i][j][k]; end return s; endfunction \
+                function automatic int fd_skip(); int L[0:1][0:2]; int s = 0; foreach (L[i, j]) L[i][j] = i * 3 + j; \
+                foreach (L[, j]) s = s * 10 + L[1][j]; return s; endfunction \
+                function automatic int fd_skip_middle(); int L[0:1][0:2][0:1]; int s = 0; \
+                foreach (L[i, j, k]) L[i][j][k] = i * 100 + j * 10 + k; \
+                foreach (L[i, , k]) s = s * 10 + L[i][1][k] / 10; return s; endfunction \
+                function automatic int fd_skip_ends(); int L[0:1][0:2][0:1]; int s = 0; \
+                foreach (L[, j, k]) s = s * 10 + (j * 10 + k); return s; endfunction \
+                function automatic int fd_one_of_two(); int L[0:1][0:2]; int s = 0; foreach (L[i]) s = s * 10 + i + 7; return s; endfunction \
+                function automatic int fd_nested(); int L[0:2][0:2]; int s = 0; \
+                foreach (L[i]) begin foreach (L[j]) L[i][j] = i * j; end foreach (L[i, j]) s += L[i][j]; return s; endfunction \
+                function automatic int fd_break(); int L[2][2]; int n = 0; \
+                foreach (L[i]) begin foreach (L[j]) begin if (j == 1) break; n++; end end return n; endfunction \
+                function automatic int fd_continue(); int L[2][2]; int n = 0; \
+                foreach (L[i, j]) begin if (j == 0) continue; n++; end return n; endfunction \
+                function automatic int fd_outer(); int s = 0; foreach (FC[i]) s += FC[i]; return s; endfunction \
+                function automatic int fd_outer_two(); int s = 0; foreach (FD[i, j]) s = s * 10 + FD[i][j]; return s; endfunction \
+                function automatic int fd_argument(input int a[3]); int s = 0; foreach (a[i]) s = s * 10 + a[i]; return s; endfunction \
+                function automatic int fd_element(); int L[0:1][0:2]; int s = 0; L[1][0] = 5; L[1][1] = 6; L[1][2] = 7; \
+                foreach (L[1][j]) s = s * 10 + L[1][j]; return s; endfunction \
+                function automatic int fd_element_bits(); int L[2]; int n = 0; foreach (L[i, j]) n++; return n; endfunction \
+                function automatic int fd_element_rows(); logic [3:0] L[2]; int n = 0; \
+                foreach (L[i, j]) n = n * 10 + i * 10 + j; return n; endfunction",
+};
+
+/// The calls of the constant functions of [`FOREACH_DIMENSIONS`].
+fn foreach_dimension_cases() -> Vec<Case> {
+    [
+        "fd_two()",
+        "fd_two_descending()",
+        "fd_three()",
+        "fd_skip()",
+        "fd_skip_middle()",
+        "fd_skip_ends()",
+        "fd_one_of_two()",
+        "fd_nested()",
+        "fd_break()",
+        "fd_continue()",
+        "fd_outer()",
+        "fd_outer_two()",
+        "fd_argument(FA)",
+        "fd_element()",
+        "fd_element_bits()",
+        "fd_element_rows()",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
 #[test]
 fn array_element_assignments_match_both_references() {
     let needs_both = "the run compares constant functions that assign an element of an array with both references";
@@ -1363,6 +1506,75 @@ fn struct_member_assignments_match_both_references() {
     assert!(
         mismatches.is_empty(),
         "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+#[test]
+fn foreach_loops_match_both_references() {
+    let needs_both = "the run compares constant functions with a `foreach` over a one-dimensional array with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("foreach");
+    let cases = foreach_loop_cases();
+    let source = module(&FOREACH_LOOPS, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "foreach", &source)),
+        ("verilator", run_verilator(&dir, "foreach", &source)),
+    ] {
+        let (found, count) = compare(name, &FOREACH_LOOPS, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of constant functions with a `foreach`, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+#[test]
+fn foreach_loops_of_several_dimensions_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "the run compares constant functions with a `foreach` over an array of several dimensions with Verilator",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("foreachdimensions");
+    let cases = foreach_dimension_cases();
+    let source = module(&FOREACH_DIMENSIONS, &cases);
+    let output = run_verilator(&dir, "foreachdimensions", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &FOREACH_DIMENSIONS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{comparisons} comparisons of constant functions with a `foreach` over an array of several dimensions, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
         mismatches.len()
     );
 }
