@@ -39,9 +39,7 @@ impl Evaluator<'_> {
             return self.error(node.text_range(), "the call names nothing");
         };
         if callee.is_system() {
-            let name = callee.name().unwrap_or_default().to_owned();
-            let args = Self::arguments(call);
-            return self.system_function(&name, &args, node.text_range(), want);
+            return self.system_function(&callee, Some(call), want);
         }
         let segments: Vec<String> = callee.segments().collect();
         let names: Vec<&str> = segments.iter().map(String::as_str).collect();

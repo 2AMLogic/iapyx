@@ -95,6 +95,7 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
     Parse {
         source: Arc::from(source),
         green,
+        language,
         diagnostics: parser.diagnostics,
         lines,
     }
