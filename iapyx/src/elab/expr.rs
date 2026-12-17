@@ -452,7 +452,7 @@ impl Elaborator<'_> {
                 .find(|token| matches!(token.kind(), INT_NUMBER | REAL_NUMBER));
             let value =
                 number.and_then(|number| number.text().replace('_', "").parse::<f64>().ok());
-            return match (value, time_unit(unit.text())) {
+            return match (value, TimeUnit::parse(unit.text())) {
                 (Some(value), Some(unit)) => Const::Time { value, unit },
                 _ => {
                     self.error(
@@ -620,19 +620,6 @@ fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
         ASHR => BinaryOp::ArithShiftRight,
         ARROW => BinaryOp::Implies,
         EQUIV => BinaryOp::Equiv,
-        _ => return None,
-    })
-}
-
-/// A time unit as a token writes it.
-fn time_unit(text: &str) -> Option<TimeUnit> {
-    Some(match text {
-        "s" => TimeUnit::S,
-        "ms" => TimeUnit::Ms,
-        "us" => TimeUnit::Us,
-        "ns" => TimeUnit::Ns,
-        "ps" => TimeUnit::Ps,
-        "fs" => TimeUnit::Fs,
         _ => return None,
     })
 }
