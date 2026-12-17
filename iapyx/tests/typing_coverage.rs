@@ -122,7 +122,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 27] = [
+const PROBES: [Probe; 25] = [
     Probe {
         section: "§20.9",
         construct: "$countbits",
@@ -155,18 +155,8 @@ const PROBES: [Probe; 27] = [
     },
     Probe {
         section: "§10.9",
-        construct: "member keys",
-        source: "typedef struct { int a; byte b; } s_t; localparam s_t S = '{a: 1, b: 2};",
-    },
-    Probe {
-        section: "§10.9",
         construct: "type keys",
         source: "localparam int A[2] = '{int: 1, default: 0};",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "default",
-        source: "typedef struct { int a; byte b; } s_t; localparam s_t S = '{default: 1};",
     },
     Probe {
         section: "§10.9",

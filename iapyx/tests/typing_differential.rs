@@ -439,6 +439,23 @@ fn systemverilog_cases() -> Vec<Case> {
         "$size(AGK)",
         "$left(AGQ)",
         "$right(AGR)",
+        // Members of struct constants that a keyed assignment pattern gives
+        // their values, and a constant function that initializes a local
+        // struct with one.
+        "AGXS.a",
+        "AGXS.b",
+        "AGXS.c",
+        "AGXS.b + AGXS.c",
+        "AGXS.a * 100 + AGXS.b * 10 + AGXS.c",
+        "AGXD.a",
+        "AGXD.b",
+        "AGXD.c",
+        "AGXC.a",
+        "AGXC.b",
+        "AGXC.c",
+        "$bits(AGXS)",
+        "AGXK(0)",
+        "AGXK(1)",
     ];
     texts
         .iter()
@@ -479,10 +496,10 @@ fn reads_aggregate(case: &Case) -> bool {
 
 /// Constants of unpacked array and struct types, written with positional
 /// and keyed assignment patterns (IEEE 1800-2017 §10.9), and constant
-/// functions that read an element of one. Icarus Verilog 13.0 refuses the
-/// declarations (`sorry: unpacked array parameters are not supported yet`),
-/// so they are written into a module only when a case that Verilator alone
-/// checks reads them.
+/// functions that read an element of one or initialize a local aggregate
+/// with a pattern. Icarus Verilog 13.0 refuses the declarations (`sorry:
+/// unpacked array parameters are not supported yet`), so they are written
+/// into a module only when a case that Verilator alone checks reads them.
 const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t; \
     localparam int AGA[2] = '{1, 2}; localparam logic [3:0] AGB[3:0] = '{4, 3, 2, 1}; \
     localparam byte AGC[2] = '{300, -1}; localparam int unsigned AGU[2] = '{-1, 8'hFF}; \
@@ -497,6 +514,10 @@ const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t
     localparam int AGW[4] = '{3: 30, 0: 10, default: 7}; localparam int AGV[2] = '{default: 5}; \
     function automatic int AGI(input int i, b[2]); return b[i]; endfunction \
     localparam agg_t AGS = '{5, 6, 7}; \
+    localparam agg_t AGXS = '{c: 8'h12, a: 5, default: 7}; \
+    localparam agg_t AGXD = '{default: 300}; localparam agg_t AGXC = '{a: 300, default: -1}; \
+    function automatic int AGXK(input int i); agg_t L = '{b: i + 9, c: i, default: 4}; \
+    return L.a * 100 + L.b * 10 + L.c; endfunction \
     function automatic int AGG(input int i); int L[3] = '{7, 8, 9}; return L[i]; endfunction \
     function automatic int AGH(input int i); return AGA[i] * 10 + AGB[i]; endfunction \
     function automatic int AGP(input logic [3:0] a[3:0], input int k); return a[k]; endfunction \
