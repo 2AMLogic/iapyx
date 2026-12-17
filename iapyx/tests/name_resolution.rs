@@ -645,6 +645,109 @@ fn the_same_explicit_import_twice_is_one() {
     clean(&design);
 }
 
+// "If a wildcard imported symbol is made locally visible in a scope, any
+// later locally visible declaration of the same name in that scope shall be
+// illegal" (IEEE 1800 §26.3).
+
+/// What the `index`-th reference written as `text` resolved to, in the
+/// order of the source.
+fn nth_reference(design: &Design, text: &str, index: usize) -> Option<Target> {
+    let mut found: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == text)
+        .collect();
+    found.sort_by_key(|reference| reference.node.text_range().start);
+    found.get(index).and_then(|reference| reference.target)
+}
+
+#[test]
+fn a_declaration_after_a_wildcard_import_was_made_visible_is_reported() {
+    // A reference before a declaration of the same name binds the wildcard
+    // import, and the declaration that follows it is reported where it is
+    // written, naming the reference. A task of the compilation unit makes
+    // the reference, as its body is a scope of the unit. A typedef is
+    // reported at its declaration, the others at their name.
+    for (later, kind, column) in [
+        ("int v;", "variable", 5),
+        ("parameter v = 2;", "parameter", 11),
+        ("typedef logic v;", "type", 1),
+        ("event v;", "event", 7),
+    ] {
+        let program = format!(
+            "package p; int v = 1; endpackage\nimport p::*;\ntask t; int w; w = v; endtask\n{later}\nmodule top; int q = v; endmodule\n"
+        );
+        let design = resolve(&program);
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:4:{column}: error: `v` is declared after a reference made it locally visible from package `p` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at 3:20)"
+            )],
+        );
+        // The reference binds the import, and a later one the declaration.
+        let imported = design.symbols_of(body(&design, "p"))["v"];
+        assert_eq!(
+            nth_reference(&design, "v", 0),
+            Some(Target::Symbol(imported)),
+            "{kind}"
+        );
+        assert_eq!(
+            nth_reference(&design, "v", 1),
+            Some(Target::Symbol(design.symbols_of(design.unit())["v"]))
+        );
+    }
+    // In a module, a net as a variable, and once for several references.
+    for (later, kind) in [("wire v = 1;", "net"), ("int v;", "variable")] {
+        let line =
+            format!("module m; import p::*; wire a = v, b = v; {later} wire c = v; endmodule");
+        let column = if kind == "net" { 48 } else { 47 };
+        let design = resolve(&format!("package p; int v = 1; endpackage\n{line}\n"));
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:2:{column}: error: `v` is declared after a reference made it locally visible from package `p` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at 2:33)"
+            )],
+        );
+        // Both references before the declaration bind the import, and the
+        // one after it the declaration.
+        let imported = design.symbols_of(body(&design, "p"))["v"];
+        let local = design.symbols_of(body(&design, "m"))["v"];
+        for index in [0, 1] {
+            assert_eq!(
+                nth_reference(&design, "v", index),
+                Some(Target::Symbol(imported)),
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            nth_reference(&design, "v", 2),
+            Some(Target::Symbol(local)),
+            "{kind}"
+        );
+    }
+    // A call finds a task or a function declared later in the scope, so no
+    // import is made visible (§26.3); a declaration before the reference
+    // hides the import; a declaration in a nested scope is another scope's.
+    clean(&resolve(concat!(
+        "package p; task v(); endtask endpackage\n",
+        "module m; import p::*; initial v(); task v(); endtask endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "package p; int v = 1; endpackage\n",
+        "module m; import p::*; int v; wire w = v; endmodule\n",
+        "module n; import p::*; initial begin int w = v; int v; int y = v; end endmodule\n",
+    )));
+    // Another file: the reference names its file.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog(
+            "a.sv",
+            "package p; int v = 1; endpackage import p::*; task t; int w; w = v; endtask\n",
+        ),
+        SourceFile::systemverilog("b.sv", "int v;\n"),
+    ]);
+    one_error(&design, &["b.sv:1:5: error: `v` is declared after a reference made it locally visible from package `p` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at a.sv:1:66)"]);
+}
+
 // ---- hierarchical names (§25.3, §25.4)
 
 #[test]

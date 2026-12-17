@@ -118,6 +118,10 @@ pub(crate) struct Builder {
     /// element of an instance array and per iteration of a loop that repeats
     /// its declaration.
     pub(super) instance_scopes: Vec<Vec<plan::ScopeId>>,
+    /// The declarations reported because they follow a reference that made
+    /// a wildcard import of their name locally visible in their scope (IEEE
+    /// 1800 §26.3), so that each is reported once.
+    pub(super) shadowed_imports: BTreeSet<SymbolId>,
 }
 
 /// The body name in an explicit header port of the form `.external(internal)`.
@@ -178,6 +182,7 @@ impl Builder {
             actual_uses: HashMap::new(),
             plan: None,
             instance_scopes: Vec::new(),
+            shadowed_imports: BTreeSet::new(),
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();

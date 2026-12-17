@@ -138,6 +138,25 @@ const ACCEPTED: &[(&str, &str)] = &[
             "module child; wire z; assign z = l.q; endmodule\n",
         ),
     ),
+    // A declaration before the reference hides a wildcard import, and a
+    // call searches the identifiers of the scope to its end, so that no
+    // import is made visible (§26.3).
+    (
+        "declaration_before_the_reference_hides_a_wildcard_import",
+        concat!(
+            "package p; int v = 1; endpackage\n",
+            "module m; import p::*; int v = 2; wire a = v; endmodule\n",
+            "module top; m u(); endmodule\n",
+        ),
+    ),
+    (
+        "call_before_a_local_task_with_a_wildcard_import",
+        concat!(
+            "package p; task v(); endtask endpackage\n",
+            "module m; import p::*; initial v(); task v(); endtask endmodule\n",
+            "module top; m u(); endmodule\n",
+        ),
+    ),
     (
         "enclosing_by_name",
         concat!(
@@ -686,6 +705,41 @@ fn use_before_declaration_matches_icarus_and_the_standard() {
                     panic!("Verilator {version} refuses the program, as §6.5 requires; update docs/name-resolution-coverage.md: {error}")
                 });
             }
+        }
+    }
+    fs::remove_dir_all(work).unwrap();
+}
+
+/// "If a wildcard imported symbol is made locally visible in a scope, any
+/// later locally visible declaration of the same name in that scope shall
+/// be illegal" (§26.3). Icarus Verilog 13.0 refuses the later declaration,
+/// as the resolver does. Verilator 5.050 accepts the program, reading the
+/// name as visible in its whole scope; its verdict is not held here until
+/// the pinned build has been run on it.
+#[test]
+fn a_declaration_after_a_wildcard_import_matches_icarus_and_the_standard() {
+    let program = concat!(
+        "package p; int v = 1; endpackage\n",
+        "module m; import p::*; wire a = v; int v = 2; wire c = v; endmodule\n",
+        "module top; m u(); endmodule\n",
+    );
+    let ours = ours(program).unwrap();
+    assert_eq!(ours.len(), 1, "{ours:?}");
+    assert!(
+        ours[0].contains("is declared after a reference made it locally visible"),
+        "{ours:?}"
+    );
+    let work = scratch_directory("wildcard-import-order");
+    let source = work.join("case.sv");
+    fs::write(&source, program).unwrap();
+    for (name, _, version) in references() {
+        if name == "iverilog" {
+            let error = iverilog(&source, &work, 0)
+                .expect_err("Icarus Verilog refuses the declaration after the reference");
+            assert!(
+                error.contains("has already been imported into this scope"),
+                "{version}: {error}"
+            );
         }
     }
     fs::remove_dir_all(work).unwrap();

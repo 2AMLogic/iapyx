@@ -947,7 +947,54 @@ impl Builder {
                     .insert(name.to_owned(), symbol);
             }
         }
+        if let Some(used) = used {
+            self.later_declaration(source, name, symbol, used);
+        }
         Ok(symbol)
+    }
+
+    /// "If a wildcard imported symbol is made locally visible in a scope, any
+    /// later locally visible declaration of the same name in that scope shall
+    /// be illegal" (IEEE 1800 §26.3). A reference at `used` binds `symbol`,
+    /// which a wildcard import of `source` made visible, while `source`
+    /// declares `name` after the reference: that declaration is reported
+    /// once, where it is written, naming the reference.
+    fn later_declaration(&mut self, source: ScopeId, name: &str, symbol: SymbolId, used: Use) {
+        if self.symbols[symbol].scope == source {
+            return;
+        }
+        let Some(&later) = self.scopes[source].symbols.get(name) else {
+            return;
+        };
+        if self.symbols[later].scope != source
+            || declared_before(&self.tables(), source, later, Some(used))
+        {
+            return;
+        }
+        if !self.shadowed_imports.insert(later) {
+            return;
+        }
+        let package = self.scopes[source]
+            .wildcard_imports
+            .iter()
+            .filter_map(|import| import.package)
+            .find(|&package| exported(&self.tables(), package, name) == Some(symbol));
+        let package = package.map_or(String::new(), |package| self.elements[package].name.clone());
+        let range = self.symbols[later].node.text_range();
+        let file = self.symbols[later].file;
+        let reference = self.position(used.file, super::TextRange::new(used.start, used.start));
+        let reference = if used.file == file {
+            reference
+        } else {
+            format!("{}:{reference}", self.files[used.file].name)
+        };
+        self.error(
+            file,
+            range,
+            format!(
+                "`{name}` is declared after a reference made it locally visible from package `{package}` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at {reference})"
+            ),
+        );
     }
 
     /// Where the name `node` is used, for the order of declarations; `None`
