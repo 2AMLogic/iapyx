@@ -67,6 +67,17 @@ impl Binding {
     }
 }
 
+/// How a name in the declaring scope may be used by a constant function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConstantName {
+    /// A constant or a type can supply a value or a member.
+    ConstantOrType,
+    /// A net, variable or port has a type, but its value is unavailable.
+    Variable,
+    /// An unknown name or a declaration outside the value/type namespace.
+    Other,
+}
+
 /// What a path names in a scope.
 pub trait Resolver {
     /// What `path` names, its segments outermost first: `top.u1.P` is
@@ -74,12 +85,28 @@ pub trait Resolver {
     /// scope does not know the path.
     fn lookup(&self, path: &[&str]) -> Option<Binding>;
 
+    /// Classifies a free name without requiring its parameter value. A lazy
+    /// resolver can validate an untaken branch without evaluating that branch.
+    fn constant_name(&self, name: &str) -> ConstantName {
+        match self.lookup(&[name]) {
+            Some(Binding::Value { value: None, .. }) => ConstantName::Variable,
+            Some(Binding::Value { .. } | Binding::Type(_)) => ConstantName::ConstantOrType,
+            _ => ConstantName::Other,
+        }
+    }
+
     /// The function `path` names. A scope where a value shadows a function's
     /// name, as a constant function's own name does inside its body,
     /// answers with the function rather than the value.
     fn function(&self, path: &[&str]) -> Option<FunctionDecl> {
         self.lookup(path)
             .and_then(|binding| binding.function().cloned())
+    }
+
+    /// Records a constant call about to execute, or rejects a function
+    /// the scope disallows in a constant expression.
+    fn enter_constant_function(&self, _function: &FunctionDecl) -> Result<(), &'static str> {
+        Ok(())
     }
 
     /// Whether this is the scope of a constant function's body, where a
@@ -103,6 +130,10 @@ pub trait Resolver {
 }
 
 impl Resolver for &dyn Resolver {
+    fn constant_name(&self, name: &str) -> ConstantName {
+        (**self).constant_name(name)
+    }
+
     fn is_constant_function(&self) -> bool {
         (**self).is_constant_function()
     }
@@ -113,6 +144,10 @@ impl Resolver for &dyn Resolver {
 
     fn function(&self, path: &[&str]) -> Option<FunctionDecl> {
         (**self).function(path)
+    }
+
+    fn enter_constant_function(&self, function: &FunctionDecl) -> Result<(), &'static str> {
+        (**self).enter_constant_function(function)
     }
 
     fn declaring_scope(&self) -> Option<&dyn Resolver> {

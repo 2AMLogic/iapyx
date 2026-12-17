@@ -14,7 +14,7 @@ use crate::design::{
     ProcdAssignKind, Scope, Section, Sensitivity, Stmt, StmtId, StmtKind, TimingControl,
 };
 
-impl Elaborator {
+impl Elaborator<'_> {
     /// Lowers a statement node to a statement of the design.
     pub(crate) fn lower_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
         let loc = self.loc(node);
