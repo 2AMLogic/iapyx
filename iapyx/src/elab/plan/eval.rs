@@ -12,6 +12,11 @@
 //! where the function was declared (IEEE 1364-2005 §10.3.5). Anything else
 //! the tree may hold, a hierarchical name or a construct of a later stage,
 //! is reported where it stands and gives [`Value::Error`].
+//!
+//! An operand of a concatenation or of a replication is read with the state
+//! type of its expression, so that a select after the concatenation reads
+//! `0` outside the vector when every operand is two-state, where a
+//! four-state vector reads `x` (IEEE 1800-2017 §11.5.1, §6.11.2).
 
 use iapyx_syntax::ast::{AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
@@ -137,7 +142,33 @@ pub(super) fn eval_with_width(
     node: &SyntaxNode,
     width: Option<u32>,
 ) -> Value {
-    prepare(cx, node).evaluate(width)
+    prepare(cx, node).0.evaluate(width)
+}
+
+/// The value of a constant expression with whether a two-state type gives
+/// it: the declared type of a name and of a select of a constant, and, of
+/// an operator or a conditional, a two-state type when each operand has one.
+fn eval_typed(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
+    let (prepared, two_state) = prepare(cx, node);
+    (prepared.evaluate(None), two_state)
+}
+
+/// Whether an integral value holds no `x` or `z`.
+fn known(value: &Value) -> bool {
+    matches!(value, Value::Int(bits, _) if bits.is_two_state())
+}
+
+/// The node an expression stands for: through the `EXPR` a parser may wrap
+/// it in and through its parentheses.
+fn unwrapped(node: &SyntaxNode) -> SyntaxNode {
+    let mut node = node.clone();
+    while matches!(node.kind(), EXPR | PAREN_EXPR) {
+        let Some(inner) = node.children().find(|child| child.kind() != ATTRIBUTE) else {
+            break;
+        };
+        node = inner;
+    }
+    node
 }
 
 /// The operands of an integral expression are prepared once so the result type
@@ -257,23 +288,27 @@ impl Integral {
     }
 }
 
-fn prepare(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
-    let value = match node.kind() {
+/// Prepares the operands of `node`, with whether a two-state type gives it.
+fn prepare(cx: &mut impl Constants, node: &SyntaxNode) -> (Prepared, bool) {
+    let (value, two_state) = match node.kind() {
         EXPR => match node
             .children_with_tokens()
             .find(|element| !element.is_trivia() && element.kind() != ATTRIBUTE)
         {
             Some(SyntaxElement::Node(inner)) => return prepare(cx, &inner),
             Some(SyntaxElement::Token(token)) if token.kind() == STRING => {
-                return Prepared::StringLiteral(unescape(token.text()));
+                return (Prepared::StringLiteral(unescape(token.text())), false);
             }
-            Some(_) => unsupported(cx, node, "a lone token in a constant expression"),
-            None => Value::Error,
+            Some(_) => (
+                unsupported(cx, node, "a lone token in a constant expression"),
+                false,
+            ),
+            None => (Value::Error, false),
         },
         PAREN_EXPR | MIN_TYP_MAX => {
             match node.children().nth(usize::from(node.kind() == MIN_TYP_MAX)) {
                 Some(inner) => return prepare(cx, &inner),
-                None => Value::Error,
+                None => (Value::Error, false),
             }
         }
         NUMBER
@@ -287,34 +322,52 @@ fn prepare(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
                 "'x" | "'X" => Bit::X,
                 _ => Bit::Z,
             };
-            return Prepared::Integral(Integral {
-                width: 1,
-                sign: Sign::Unsigned,
-                kind: IntegralKind::Fill(fill),
-            });
+            return (
+                Prepared::Integral(Integral {
+                    width: 1,
+                    sign: Sign::Unsigned,
+                    kind: IntegralKind::Fill(fill),
+                }),
+                matches!(fill, Bit::Zero | Bit::One),
+            );
         }
         UNARY_EXPR => return unary(cx, node),
         BINARY_EXPR => return binary_expr(cx, node),
         CONDITIONAL_EXPR => return conditional(cx, node),
         _ => eval_leaf(cx, node),
     };
-    Prepared::Value(value)
+    (Prepared::Value(value), two_state)
 }
 
-fn eval_leaf(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+fn eval_leaf(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
     match node.kind() {
-        NUMBER => literal(cx, node),
+        NUMBER => {
+            let value = literal(cx, node);
+            let two_state = known(&value);
+            (value, two_state)
+        }
         PATH_EXPR => path(cx, node),
         CONCAT => concat(cx, node),
         REPLICATION => match replication(cx, node) {
-            Ok(Some((bits, _))) => Value::Int(bits, Sign::Unsigned),
-            Ok(None) => unsupported(
-                cx,
-                node,
-                "a replication with a zero count outside a concatenation with other operands",
+            Ok(Some((bits, two_state))) => (Value::Int(bits, Sign::Unsigned), two_state),
+            Ok(None) => (
+                unsupported(
+                    cx,
+                    node,
+                    "a replication with a zero count outside a concatenation with other operands",
+                ),
+                false,
             ),
-            Err(value) => value,
+            Err(value) => (value, false),
         },
+        _ => (unread_leaf(cx, node), false),
+    }
+}
+
+/// A leaf the type of which is not read, so it counts as four-state: a
+/// call, a cast, a construct of a later stage or an error.
+fn unread_leaf(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+    match node.kind() {
         CALL => call(cx, node),
         INSIDE_EXPR => unsupported(cx, node, "an `inside` expression"),
         MATCHES_EXPR => unsupported(cx, node, "a `matches` expression"),
@@ -499,25 +552,30 @@ pub(super) fn single_name(node: &SyntaxNode) -> Option<String> {
 }
 
 /// A simple identifier, with an optional constant part select (IEEE 1364-2005
-/// §5.2), or an element of an unpacked array parameter (IEEE 1800 §6.7).
-fn path(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+/// §5.2), or an element of an unpacked array parameter (IEEE 1800 §6.7). A
+/// select reads in the declared type of the constant, so that comes with the
+/// value.
+fn path(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
     let names: Vec<SyntaxNode> = node.child_nodes(PATH_NAME).collect();
     if node
         .first_token()
         .is_some_and(|token| token.kind() == SYSTEM_IDENT)
     {
-        return unsupported(cx, node, "a system name");
+        return (unsupported(cx, node, "a system name"), false);
     }
     if names.len() != 1 {
         let text: String = node.text().split_whitespace().collect();
-        return unsupported(
-            cx,
-            node,
-            &format!("a hierarchical or scoped name in a constant expression (`{text}`)"),
+        return (
+            unsupported(
+                cx,
+                node,
+                &format!("a hierarchical or scoped name in a constant expression (`{text}`)"),
+            ),
+            false,
         );
     }
     let Some(name) = names[0].first_token_text() else {
-        return Value::Error;
+        return (Value::Error, false);
     };
     let Constant {
         value,
@@ -525,24 +583,27 @@ fn path(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         two_state,
     } = match cx.constant(name, node) {
         Some(constant) => constant,
-        None => return Value::Error,
+        None => return (Value::Error, false),
     };
-    if matches!(value, Value::Error) {
-        return value;
-    }
-    let selects: Vec<SyntaxNode> = node.child_nodes(SELECT).collect();
-    if let Value::Array { .. } = value {
-        return element_select(cx, &value, two_state, &selects);
-    }
-    match selects.as_slice() {
-        [] => value,
-        [select] => match &value {
-            Value::Int(bits, _) => part_select(cx, bits, range, two_state, select),
-            Value::Str(bytes) => string_index(cx, bytes, select),
-            _ => unsupported(cx, select, "a select of a value that is not an integer"),
-        },
-        _ => unsupported(cx, node, "a multi-dimensional select of a constant"),
-    }
+    let selected = if matches!(value, Value::Error) {
+        value
+    } else {
+        let selects: Vec<SyntaxNode> = node.child_nodes(SELECT).collect();
+        if let Value::Array { .. } = value {
+            element_select(cx, &value, two_state, &selects)
+        } else {
+            match selects.as_slice() {
+                [] => value,
+                [select] => match &value {
+                    Value::Int(bits, _) => part_select(cx, bits, range, two_state, select),
+                    Value::Str(bytes) => string_index(cx, bytes, select),
+                    _ => unsupported(cx, select, "a select of a value that is not an integer"),
+                },
+                _ => unsupported(cx, node, "a multi-dimensional select of a constant"),
+            }
+        }
+    };
+    (selected, two_state)
 }
 
 /// `[index]` after an array parameter, one select per dimension. An index
@@ -861,25 +922,33 @@ fn select_bits(bits: &Vec4, low: i128, width: u32, padding: Bit) -> Value {
     Value::Int(selected, Sign::Unsigned)
 }
 
-fn unary(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
+/// A unary operator gives its operand's type to the result, so the result is
+/// two-state when the operand is.
+fn unary(cx: &mut impl Constants, node: &SyntaxNode) -> (Prepared, bool) {
     let unary = UnaryExpr::from_syntax(node.clone());
     if let (Some(op), Some(operand)) = (operator(node), unary.operand()) {
-        let operand = prepare(cx, &operand);
+        let (operand, two_state) = prepare(cx, &operand);
         if matches!(op, PLUS | DASH | TILDE) {
             match operand.into_integral() {
                 Ok(operand) => {
-                    return Prepared::Integral(Integral {
-                        width: operand.width,
-                        sign: operand.sign,
-                        kind: IntegralKind::Unary(op, Box::new(operand)),
-                    })
+                    return (
+                        Prepared::Integral(Integral {
+                            width: operand.width,
+                            sign: operand.sign,
+                            kind: IntegralKind::Unary(op, Box::new(operand)),
+                        }),
+                        two_state,
+                    );
                 }
-                Err(value) => return Prepared::Value(unary_value(cx, node, op, value)),
+                Err(value) => return (Prepared::Value(unary_value(cx, node, op, value)), false),
             }
         }
-        return Prepared::Value(unary_value(cx, node, op, operand.evaluate(None)));
+        return (
+            Prepared::Value(unary_value(cx, node, op, operand.evaluate(None))),
+            two_state,
+        );
     }
-    Prepared::Value(Value::Error)
+    (Prepared::Value(Value::Error), false)
 }
 
 fn unary_value(
@@ -931,13 +1000,31 @@ fn implication(a: &Vec4, b: &Vec4, equivalent: bool) -> Bit {
     both.logical_or(&neither)
 }
 
-fn binary_expr(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
+/// A binary operator gives a two-state type to its result when each operand
+/// has one.
+fn binary_expr(cx: &mut impl Constants, node: &SyntaxNode) -> (Prepared, bool) {
     let binary = BinaryExpr::from_syntax(node.clone());
     let (Some(op), Some(lhs), Some(rhs)) = (operator(node), binary.lhs(), binary.rhs()) else {
-        return Prepared::Value(unsupported(cx, node, "an incomplete binary expression"));
+        return (
+            Prepared::Value(unsupported(cx, node, "an incomplete binary expression")),
+            false,
+        );
     };
-    let lhs = prepare(cx, &lhs);
-    let rhs = prepare(cx, &rhs);
+    let (lhs, lhs_two_state) = prepare(cx, &lhs);
+    let (rhs, rhs_two_state) = prepare(cx, &rhs);
+    (
+        binary_operands(cx, node, op, lhs, rhs),
+        lhs_two_state && rhs_two_state,
+    )
+}
+
+fn binary_operands(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    op: SyntaxKind,
+    lhs: Prepared,
+    rhs: Prepared,
+) -> Prepared {
     let ordinary = matches!(
         op,
         PLUS | DASH | STAR | SLASH | PERCENT | AMP | PIPE | CARET | TILDE_CARET | CARET_TILDE
@@ -1097,26 +1184,43 @@ fn real_comparison(truth: bool) -> Value {
 }
 
 /// `c ? a : b` (IEEE 1364-2005 §5.1.9): the result is as wide as the wider
-/// branch, and an ambiguous condition merges the branches bit by bit.
-fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
+/// branch, and an ambiguous condition merges the branches bit by bit. The
+/// branches give the result its type, so it is two-state when each branch is.
+fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> (Prepared, bool) {
     let conditional = ConditionalExpr::from_syntax(node.clone());
     let (Some(condition), Some(then), Some(otherwise)) = (
         conditional.condition(),
         conditional.then_expr(),
         conditional.else_expr(),
     ) else {
-        return Prepared::Value(unsupported(
-            cx,
-            node,
-            "an incomplete conditional expression",
-        ));
+        return (
+            Prepared::Value(unsupported(
+                cx,
+                node,
+                "an incomplete conditional expression",
+            )),
+            false,
+        );
     };
     let truth = eval_condition(cx, &condition);
-    let then = prepare(cx, &then);
-    let otherwise = prepare(cx, &otherwise);
+    let (then, then_two_state) = prepare(cx, &then);
+    let (otherwise, otherwise_two_state) = prepare(cx, &otherwise);
     let Ok(truth) = truth else {
-        return Prepared::Value(Value::Error);
+        return (Prepared::Value(Value::Error), false);
     };
+    (
+        conditional_branches(cx, node, truth, then, otherwise),
+        then_two_state && otherwise_two_state,
+    )
+}
+
+fn conditional_branches(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    truth: Option<bool>,
+    then: Prepared,
+    otherwise: Prepared,
+) -> Prepared {
     // A string arm sets the result type (IEEE 1800 §6.16). Convert the
     // other arm only if it can contribute to the value of the conditional.
     let (then, otherwise) = match (then, otherwise) {
@@ -1209,55 +1313,31 @@ fn string_arm(cx: &mut impl Constants, node: &SyntaxNode, arm: Prepared) -> Prep
     }
 }
 
-/// An expression that is one identifier with no select, alone or in its
-/// parentheses: its `PATH_EXPR`, where a lookup of the name reports an
-/// error, and the identifier as its token writes it. A system name is left
-/// to [`path`].
-fn lone_name(node: &SyntaxNode) -> Option<(SyntaxNode, String)> {
-    // The parser may wrap an expression in more than one `EXPR` node.
-    let mut node = node.clone();
-    while matches!(node.kind(), EXPR | PAREN_EXPR) {
-        node = node.children().next()?;
-    }
-    if node.kind() != PATH_EXPR
-        || node
-            .first_token()
-            .is_some_and(|token| token.kind() == SYSTEM_IDENT)
-        || node.child_nodes(SELECT).next().is_some()
-    {
-        return None;
-    }
-    let names: Vec<SyntaxNode> = node.child_nodes(PATH_NAME).collect();
-    let [name] = names.as_slice() else {
-        return None;
-    };
-    Some((node, name.first_token_text()?.to_owned()))
-}
-
 /// An operand of a concatenation or of a replication: its value, and
-/// whether a two-state type gives it. The type is known where the operand
-/// is one name of a constant, alone or in its parentheses, which the lookup
-/// of the name gives with the value. The type of any other operand, a
-/// literal, a computed expression, a selected name or a nested
-/// concatenation, is not read here, and such an operand counts as
+/// whether a two-state type gives it (IEEE 1800-2017 §6.11.2). The type is
+/// that of the operand's expression: a name or a select of a constant has
+/// the declared type, and an operator, a conditional, a nested
+/// concatenation or a replication has a two-state type when each of its
+/// operands has one. Such a type holds no unknown bit, so an operand whose
+/// value has one counts as four-state. A number literal standing as the
+/// operand is of a four-state type, whatever its digits (§5.7). The type of
+/// any other operand, a call or a cast, is not read, and it counts as
 /// four-state.
 fn read_operand(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
-    let Some((at, name)) = lone_name(node) else {
+    if unwrapped(node).kind() == NUMBER {
         return (eval(cx, node), false);
-    };
-    match cx.constant(&name, &at) {
-        Some(Constant {
-            value, two_state, ..
-        }) => (value, two_state),
-        None => (Value::Error, false),
     }
+    let (value, two_state) = eval_typed(cx, node);
+    let two_state = two_state && known(&value);
+    (value, two_state)
 }
 
 /// IEEE 1800-2017 §11.4.12 joins the bits and §11.8.1 makes the vector
 /// unsigned. §11.3.4 describes result values. iapyx interprets the vector
 /// as two-state when every operand has a two-state type, so even a known
-/// value from a four-state operand makes the vector four-state.
-fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+/// value from a four-state operand makes the vector four-state. The value
+/// comes with that type, as an operand of another concatenation reads it.
+fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
     let mut parts: Vec<Vec4> = Vec::new();
     let mut two_state = true;
     for operand in iapyx_syntax::ast::exprs(node) {
@@ -1269,7 +1349,7 @@ fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
                     continue;
                 }
                 Ok(None) => continue,
-                Err(value) => return value,
+                Err(value) => return (value, false),
             }
         }
         let (value, operand_two_state) = read_operand(cx, &operand);
@@ -1277,32 +1357,44 @@ fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         match value {
             Value::Int(bits, _) => parts.push(bits),
             Value::Real(_) | Value::Str(_) => {
-                return unsupported(
-                    cx,
-                    &operand,
-                    "a real or a string operand in a concatenation",
+                return (
+                    unsupported(
+                        cx,
+                        &operand,
+                        "a real or a string operand in a concatenation",
+                    ),
+                    false,
                 )
             }
-            Value::Error => return Value::Error,
+            Value::Error => return (Value::Error, false),
             _ => {
-                return unsupported(
-                    cx,
-                    &operand,
-                    "an array or a type parameter operand in a concatenation",
+                return (
+                    unsupported(
+                        cx,
+                        &operand,
+                        "an array or a type parameter operand in a concatenation",
+                    ),
+                    false,
                 )
             }
         }
     }
     let Some(total) = width::concat(&parts.iter().map(Vec4::width).collect::<Vec<_>>()) else {
-        return unsupported(cx, node, "a concatenation wider than 2^32 bits");
+        return (
+            unsupported(cx, node, "a concatenation wider than 2^32 bits"),
+            false,
+        );
     };
     if total > 1 << 22 {
-        return unsupported(cx, node, "a concatenation wider than 2^22 bits");
+        return (
+            unsupported(cx, node, "a concatenation wider than 2^22 bits"),
+            false,
+        );
     }
     let references: Vec<&Vec4> = parts.iter().collect();
     match selected(cx, Vec4::concat(&references), two_state, node) {
-        Ok(bits) => Value::Int(bits, Sign::Unsigned),
-        Err(value) => value,
+        Ok(bits) => (Value::Int(bits, Sign::Unsigned), two_state),
+        Err(value) => (value, false),
     }
 }
 
@@ -1458,7 +1550,7 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         .and_then(|ty| ty.width())
         .map(|bits| u32::try_from(bits).unwrap_or(u32::MAX))
         .or_else(|| integer.as_ref().and_then(param::ResolvedType::width));
-    let operand = prepare(cx, &inner);
+    let (operand, _) = prepare(cx, &inner);
     if let Some(ty) = named {
         // Convert a literal to the named type just as in a parameter assignment.
         let value = operand.evaluate(width);
