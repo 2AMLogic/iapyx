@@ -122,11 +122,11 @@ impl Builder {
     /// (IEEE 1800 clause 27), and the value of a constant expression written
     /// in a scope, which the dimensions of an array of interface ports and
     /// of the array connected to it are (§23.3.3.5). `None` when the design
-    /// has neither a generate construct nor such an array, and when no
-    /// element is a top to elaborate from.
+    /// has neither a generate construct nor an interface array whose size is
+    /// compared, and when no element is a top to elaborate from.
     fn elaborated(&self, roots: &BTreeSet<ElementId>) -> Option<plan::Plan> {
         if roots.is_empty()
-            || (self.generate_sources.is_empty() && !self.declares_interface_port_arrays())
+            || (self.generate_sources.is_empty() && !self.compares_interface_array_sizes())
         {
             return None;
         }
@@ -145,12 +145,30 @@ impl Builder {
         Some(plan.resolve_roots(&definitions))
     }
 
-    /// Whether an element declares an array of interface ports, whose
-    /// dimensions are compared with those of each array connected to it
-    /// (IEEE 1800 §23.3.3.5).
-    fn declares_interface_port_arrays(&self) -> bool {
+    /// Whether the sizes of interface arrays are compared with those of what
+    /// they connect to, which are the values of their dimension expressions
+    /// (IEEE 1800 §23.3.3.5): an element declares an array of interface
+    /// ports, or an element with an interface port is instantiated as an
+    /// array, which takes one element or subarray of an interface array to
+    /// each of its instances.
+    fn compares_interface_array_sizes(&self) -> bool {
         self.symbols.iter().enumerate().any(|(id, symbol)| {
-            matches!(symbol.kind, SymbolKind::InterfacePort { .. }) && self.hierarchy_rank(id) > 0
+            if self.hierarchy_rank(id) == 0 {
+                return false;
+            }
+            match symbol.kind {
+                SymbolKind::InterfacePort { .. } => true,
+                SymbolKind::Instance {
+                    target: Some(element),
+                    gate: false,
+                } => self.scopes[self.elements[element].scope]
+                    .symbols
+                    .values()
+                    .any(|&port| {
+                        matches!(self.symbols[port].kind, SymbolKind::InterfacePort { .. })
+                    }),
+                _ => false,
+            }
         })
     }
 
