@@ -26,7 +26,7 @@
 //! `interface_port_disagreements_with_verilator_follow_the_standard`, the
 //! resolver follows the standard. Among the programs both refuse is an
 //! array of interface ports connected to an actual with another number of
-//! dimensions (§25.3).
+//! dimensions (§23.3.3.5), or with another size in one of them.
 //!
 //! The programs about an ordered connection past the last port of the
 //! header (IEEE 1800 §23.3.2.1) have no interface port, so both references
@@ -614,9 +614,11 @@ fn check_ports(scratch: &str, programs: &[Port<'_>]) {
 /// arrayed instance or a generate block, as §25.3 requires, and an ordered
 /// connection past the last port of the header, which has no port to
 /// connect to (§23.3.2.1). It compares the dimensions of an array of
-/// interface ports with those of its actual as the resolver does (§25.3).
-/// These are the programs it elaborates and the resolver reports nothing
-/// about, and the programs both refuse.
+/// interface ports with those of its actual as the resolver does (§25.3),
+/// and the size of each of them, which is the value of a dimension
+/// expression in the instance (§23.3.3.5). These are the programs it
+/// elaborates and the resolver reports nothing about, and the programs both
+/// refuse.
 #[test]
 fn interface_ports_agree_with_verilator() {
     check_ports(
@@ -790,6 +792,39 @@ fn interface_ports_agree_with_verilator() {
             verilator: "",
             ours: &[],
         },
+        // Each dimension of the port has the size of the dimension of the
+        // actual it corresponds to (§23.3.3.5): the value of a dimension
+        // expression, a parameter's included, read in each instance.
+        Port {
+            name: "parameterized_port_with_the_size_of_its_actual",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter N = 2)(interface p[N]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[3](); leaf #(.N(3)) u(.p(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "indexed_range_with_the_size_of_the_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[3]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4](); leaf u(.p(a[1+:3])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "a_dimension_written_as_a_range",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[1:0]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
         Port {
             name: "two_dimensional_array_at_a_one_dimensional_port",
             program: concat!(
@@ -910,6 +945,156 @@ fn interface_ports_agree_with_verilator() {
             ),
             verilator: "Illegal bit or array select",
             ours: &["instance array `a` requires 1 index, found 2 (a[0][0])"],
+        },
+        // A dimension of the actual with another size than the dimension of
+        // the port it corresponds to (§23.3.3.5), by position, through a
+        // modport, as an implicit connection, a range, a subarray and in one
+        // dimension of two; Verilator 5.054 names the two sizes.
+        Port {
+            name: "instance_array_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[3](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a)"],
+        },
+        Port {
+            name: "instance_array_with_another_size_by_position",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[3](); leaf u(a); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a)"],
+        },
+        Port {
+            name: "modport_of_an_array_with_another_size",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[3](); leaf u(.p(a.m)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`a.m` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a.m)"],
+        },
+        Port {
+            name: "implicit_connection_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus p[3](); leaf u(.p); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`p` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (p)"],
+        },
+        Port {
+            name: "range_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[4]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2](); leaf u(.p(a[0:1])); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 4, and expression which is an interface array of size 2",
+            ours: &["`a[0:1]` is an array of 2 elements; the port `p` of `leaf` is an array of interface ports with 4 elements (a[0:1])"],
+        },
+        Port {
+            name: "indexed_range_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[3]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4](); leaf u(.p(a[1+:2])); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 3, and expression which is an interface array of size 2",
+            ours: &["`a[1+:2]` is an array of 2 elements; the port `p` of `leaf` is an array of interface ports with 3 elements (a[1+:2])"],
+        },
+        Port {
+            name: "subarray_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[3]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(.p(a[0])); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 3, and expression which is an interface array of size 2",
+            ours: &["`a[0]` is an array of 2 elements; the port `p` of `leaf` is an array of interface ports with 3 elements (a[0])"],
+        },
+        Port {
+            name: "one_dimension_of_two_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2][3]); wire w = p[0][0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2x3, and expression which is an interface array of size 2x2",
+            ours: &["`a` is an array of 2x2 elements; the port `p` of `leaf` is an array of interface ports with 2x3 elements (a)"],
+        },
+        // The size is the value of the dimension expression in the instance.
+        Port {
+            name: "a_parameterized_port_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter N = 2)(interface p[N]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[3](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a)"],
+        },
+        Port {
+            name: "an_actual_whose_size_is_a_localparam",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(interface p[2]); wire w = p[0].x; endmodule\n",
+                "module top; localparam N = 3; bus a[N](); leaf u(.p(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a)"],
+        },
+        Port {
+            name: "another_size_in_one_instance",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module mid; parameter N = 2; bus a[N](); leaf u(.p(a)); endmodule\n",
+                "module top; mid m1(); mid #(.N(3)) m2(); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a in the instance `top.m2.u`)"],
+        },
+        // An array forwarded through a port, a port of an interface and a
+        // hierarchical actual are compared where they are connected.
+        Port {
+            name: "forwarded_through_a_port_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire y = p[0].x; endmodule\n",
+                "module mid(bus q[3]); leaf u(.p(q)); endmodule\n",
+                "module top; bus a[3](); mid v(.q(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`q` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (q)"],
+        },
+        Port {
+            name: "a_port_of_an_interface_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "interface outer(bus p[2]); wire w = p[0].x; endinterface\n",
+                "module top; bus a[3](); outer o(.p(a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`a` is an array of 3 elements; the port `p` of `outer` is an array of interface ports with 2 elements (a)"],
+        },
+        Port {
+            name: "a_hierarchical_actual_with_another_size",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module holder; bus a[3](); endmodule\n",
+                "module top; holder h(); leaf u(.p(h.a)); endmodule\n",
+            ),
+            verilator: "Illegal port connection 'p', mismatch between port which is an interface array of size 2, and expression which is an interface array of size 3",
+            ours: &["`h.a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (h.a)"],
         },
         Port {
             name: "index_on_a_modport",
