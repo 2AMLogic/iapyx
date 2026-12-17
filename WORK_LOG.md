@@ -12,6 +12,12 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-17
 
+- **PR #336**: feat(typing): iterate with foreach in constant functions
+- **PR #327**: feat(elab): evaluate bit-vector queries on packed constants
+- **PR #340**: refactor: share one cocotb build call between runner and profiler
+- **PR #338**: fix: read the select after a concatenation or a replication
+- **Issue #339** (closed): Share cocotb build setup between the corpus runner and profiler
+- **Issue #329** (closed): A select after a concatenation or a replication is dropped in a process expression
 - **PR #330**: fix(elab): read selects after concatenations in constant expressions
 - **PR #334**: refactor: share the compound assignment token mapping
 - **PR #333**: docs: correct the known-value differential tally and assert it
