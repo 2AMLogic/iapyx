@@ -463,9 +463,9 @@ pub struct PackedArrayType {
 }
 
 impl PackedArrayType {
-    /// A typedef can introduce another packed array layer with its own sign.
-    /// Only arrays whose innermost element is a packed struct use struct
-    /// element selection and dimension queries.
+    /// Whether the array's innermost element is a packed struct: its
+    /// missing bits take the selected type's default, where every other
+    /// select fills with `x`.
     pub(crate) fn has_struct_elements(&self) -> bool {
         let mut element = self.element.as_ref();
         while let DataType::PackedArray(inner) = element {

@@ -519,6 +519,58 @@ fn systemverilog_cases() -> Vec<Case> {
         "AG_TYPED.tag",
         "AGXTK(3)",
         "AGXTK(0)",
+        // Elements of packed arrays of an enum, a named vector, a signed
+        // vector, an integer atom type and a packed union, and the bounds
+        // and dimensions of the arrays.
+        "QAEV[1]",
+        "QAEV[0]",
+        "$left(QAEV)",
+        "$size(QAEV)",
+        "$dimensions(QAEV)",
+        "$left(QAEV, 2)",
+        "$size(QAEV, 2)",
+        "$bits(QAEV)",
+        "QAEV[1:0]",
+        "$left(QAEV[1:0])",
+        "$size(QAEV[1:0])",
+        "$dimensions(QAEV[1:0])",
+        "$bits(QAEV[1:0])",
+        "QATV[3]",
+        "QATV[2]",
+        "QATV[1]",
+        "QATV[0]",
+        "QATV[2:1]",
+        "$left(QATV)",
+        "$size(QATV)",
+        "$dimensions(QATV)",
+        "$left(QATV, 2)",
+        "$size(QATV, 2)",
+        "QASE[1]",
+        "QASE[0]",
+        "QASE[1] < 0",
+        "QASE < 0",
+        "QASE[1] >>> 1",
+        "$left(QASE)",
+        "$size(QASE)",
+        "$dimensions(QASE)",
+        "$size(QASE, 2)",
+        "$left(QASE[1:0])",
+        "$size(QASE[1:0])",
+        "$dimensions(QASE[1:0])",
+        "QASE[1:0] < 0",
+        "QAUV[1]",
+        "QAUV[0]",
+        "$left(QAUV)",
+        "$size(QAUV)",
+        "$left(QAUV, 2)",
+        "$size(QAUV, 2)",
+        "$bits(QAUV)",
+        "QATI[1]",
+        "QATI[0]",
+        "$left(QATI)",
+        "$size(QATI)",
+        "$dimensions(QATI)",
+        "$size(QATI, 2)",
     ];
     texts
         .iter()
@@ -537,7 +589,10 @@ fn systemverilog_cases() -> Vec<Case> {
 /// refuses a parameter of an unpacked array or struct type, it misreads a
 /// parameter of a packed array of packed structs (`P[1]` prints `0001` for
 /// `16'hA55A`), and on a member of an element of one it aborts; it aborts on
-/// the enum cast. Every case that reads one of those is Verilator's alone.
+/// the enum cast. It also misreads a parameter of a packed array of an enum,
+/// a named vector, a signed vector or a packed union (the flat bounds and
+/// zero values), and aborts on one of an `int` element. Every case that
+/// reads one of those is Verilator's alone.
 fn verilator_only(case: &Case) -> bool {
     case.text.contains("inside")
         || case.text.contains("{<<")
@@ -551,6 +606,7 @@ fn verilator_only(case: &Case) -> bool {
         || case.text.contains("(pk, ")
         || case.text.contains("M2")
         || reads_struct_array(case)
+        || reads_element_array(case)
         || reads_aggregate(case)
 }
 
@@ -558,6 +614,12 @@ fn verilator_only(case: &Case) -> bool {
 /// with `PS`, which no other leaf of a case does.
 fn reads_struct_array(case: &Case) -> bool {
     case.text.contains("PS")
+}
+
+/// Whether a case reads a constant of [`ELEMENT_ARRAYS`]: their names start
+/// with `QA`, which no other leaf of a case does.
+fn reads_element_array(case: &Case) -> bool {
+    case.text.contains("QA")
 }
 
 /// Whether a case reads a constant of [`AGGREGATES`]: its names all start
@@ -636,6 +698,20 @@ const STRUCT_ARRAYS: &str = "typedef struct packed { logic [3:0] x; logic [3:0] 
     localparam srow2_t PSB = 8'h80; \
     function automatic logic [7:0] PS_divide(); srow2_t t = 8'hA5; t[1] /= 2.0; return t; endfunction";
 
+/// Packed arrays whose element is an enum, a named vector, a signed vector,
+/// an integer atom type or a packed union. Icarus Verilog 13.0 misreads their
+/// parameters, so they are written into a module only when a case that
+/// Verilator alone checks names them. An indexed slice and `$dimensions(QAUV)`
+/// are not cases: there the references part ways with this crate, as
+/// `docs/typing-coverage.md` records.
+const ELEMENT_ARRAYS: &str = "typedef enum logic [1:0] { qa_e0, qa_e1, qa_e2 } qa_enum_t; \
+    typedef qa_enum_t [1:0] qa_enum_pair_t; localparam qa_enum_pair_t QAEV = 4'b1001; \
+    typedef logic [7:0] qa_byte_t; typedef qa_byte_t [3:0] qa_word_t; localparam qa_word_t QATV = 32'h12345678; \
+    typedef logic signed [3:0] qa_snib_t; typedef qa_snib_t [1:0] qa_signed_t; localparam qa_signed_t QASE = 8'hA5; \
+    typedef union packed { logic [3:0] u; } qa_union_t; typedef qa_union_t [1:0] qa_union_pair_t; \
+    localparam qa_union_pair_t QAUV = 8'hA5; \
+    typedef int qa_int_t; typedef qa_int_t [1:0] qa_int_pair_t; localparam qa_int_pair_t QATI = 64'h123456789;";
+
 /// The module a set of cases is written into.
 pub fn module(fixture: &Fixture, cases: &[Case]) -> String {
     let mut source = String::from("`timescale 1ns/1ps\nmodule top;\n");
@@ -648,6 +724,10 @@ pub fn module(fixture: &Fixture, cases: &[Case]) -> String {
     }
     if cases.iter().any(reads_struct_array) {
         source.push_str(STRUCT_ARRAYS);
+        source.push('\n');
+    }
+    if cases.iter().any(reads_element_array) {
+        source.push_str(ELEMENT_ARRAYS);
         source.push('\n');
     }
     if cases.iter().any(reads_aggregate) {
