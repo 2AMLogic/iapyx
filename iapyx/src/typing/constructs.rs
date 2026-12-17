@@ -13,7 +13,7 @@ use crate::typing::evaluator::{
 };
 use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
 use crate::typing::literal::MAX_WIDTH;
-use crate::typing::scope::Binding;
+use crate::typing::scope::{identifier_key, Binding};
 use crate::typing::value::Value;
 
 /// A one-bit result: the type of a comparison, a reduction or a logical
@@ -564,14 +564,7 @@ impl Evaluator<'_> {
                 }
                 return Ok(ResolvedKey::Slot(index, &record.members[index].ty));
             }
-            let Some(Binding::Type(ty)) = member_key(key).and_then(|name| {
-                // A typedef declared with an escaped name is stored as
-                // written, so look for both spellings (§5.6.1).
-                let plain = plain_identifier(name);
-                this.scope
-                    .lookup(&[plain])
-                    .or_else(|| this.scope.lookup(&[format!("\\{plain}").as_str()]))
-            }) else {
+            let Some(Binding::Type(ty)) = member_key(key).and_then(|name| this.scope.lookup(&[name])) else {
                 return Err(this.error(
                     key.text_range(),
                     format!("`{}` does not name a member of `{target}`", key.text()),
@@ -1000,17 +993,11 @@ fn value_form(item: &ast::PatternItem) -> Option<(&'static str, TextRange)> {
 /// qualified name or a select names none.
 fn member_index(record: &StructType, key: &SyntaxNode) -> Option<usize> {
     let name = member_key(key)?;
-    let name = plain_identifier(name);
+    let name = identifier_key(name);
     record
         .members
         .iter()
-        .position(|member| plain_identifier(&member.name) == name)
-}
-
-/// An identifier without the backslash of an escaped identifier: `\a` and
-/// `a` are the same name (IEEE 1800-2017 §5.6.1).
-fn plain_identifier(name: &str) -> &str {
-    name.strip_prefix('\\').unwrap_or(name).trim_end()
+        .position(|member| identifier_key(&member.name) == name)
 }
 
 /// A bare identifier can name a struct member, a typedef, or an array index.

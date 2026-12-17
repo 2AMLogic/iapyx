@@ -2765,6 +2765,39 @@ fn struct_pattern_keys_compare_escaped_and_plain_identifiers_as_one_name() {
 }
 
 #[test]
+fn function_arguments_shadow_typedef_keys_in_struct_patterns() {
+    for key in ["word_t", r"\word_t "] {
+        let function = |argument: &str| {
+            scope_of_sv(&format!(
+                "typedef int word_t; typedef struct {{ int a; byte b; }} pair_t; \
+                 function automatic int f(input int {argument}); \
+                 pair_t s = '{{{key}: 7, default: 2}}; return s.a; endfunction"
+            ))
+        };
+        // A second backslash is part of the argument's name.
+        for argument in ["n", r"\\word_t "] {
+            assert_eq!(
+                eval_sv(&function(argument), "f(0)").to_i128(),
+                Some(7),
+                "argument {argument}, key {key}"
+            );
+        }
+        for argument in ["word_t", r"\word_t "] {
+            let mut diagnostics = Diagnostics::new();
+            let value = eval_sv_diags(&function(argument), "f(0)", &mut diagnostics);
+            assert_eq!(value, None, "argument {argument}, key {key}");
+            let errors = diagnostics.errors();
+            assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
+            assert!(
+                errors[0].message.contains("does not name a member of"),
+                "{}",
+                errors[0].message
+            );
+        }
+    }
+}
+
+#[test]
 fn struct_pattern_keys_match_predefined_integers_to_vectors_of_signed_scalar_bits() {
     let scope = scope_of_sv(
         "typedef logic signed sbit_t; typedef sbit_t [63:0] word_t; \

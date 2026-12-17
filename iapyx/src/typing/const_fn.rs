@@ -21,7 +21,7 @@ use crate::typing::data_type::DataType;
 use crate::typing::evaluator::{Context, Evaluated, Evaluator};
 use crate::typing::expr::{integral_bits, signs_together, Selected, Selection};
 use crate::typing::operators::Operand;
-use crate::typing::scope::{Binding, Resolver};
+use crate::typing::scope::{identifier_key, Binding, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
@@ -74,7 +74,7 @@ impl Resolver for Locals<'_> {
         let [name] = path else {
             return None;
         };
-        match self.bindings.get(*name) {
+        match self.bindings.get(identifier_key(name)) {
             Some(Local::Variable(binding) | Local::FunctionResult(binding))
                 if !self.read_values =>
             {
@@ -99,7 +99,7 @@ impl Resolver for Locals<'_> {
         let [name] = path else {
             return None;
         };
-        match self.bindings.get(*name) {
+        match self.bindings.get(identifier_key(name)) {
             None | Some(Local::FunctionResult(_)) => self.parent.function(path),
             Some(_) => None,
         }
@@ -231,12 +231,16 @@ impl Evaluator<'_> {
             if let ast::Item::Var(decl) = ast::Item::from_node(item) {
                 for item in decl.names() {
                     let Some(name) = item.name() else { continue };
-                    if ports.iter().any(|port| port.name() == Some(name)) {
+                    let key = identifier_key(name);
+                    if ports
+                        .iter()
+                        .any(|port| port.name().map(identifier_key) == Some(key))
+                    {
                         let mut signature = self.in_scope(declaring_scope);
                         let ty = signature
                             .type_in(decl.syntax())
                             .unwrap_or_else(DataType::logic);
-                        declared.insert(name.to_owned(), signature.with_dimensions(&ty, &item));
+                        declared.insert(key.to_owned(), signature.with_dimensions(&ty, &item));
                     }
                 }
             }
@@ -245,7 +249,7 @@ impl Evaluator<'_> {
         // as `input int a, b` makes `b` an `int` too (IEEE 1800-2017 §13.3).
         let mut previous = DataType::logic();
         for (port, supplied) in ports.iter().zip(actuals) {
-            let Some(port_name) = port.name().map(str::to_owned) else {
+            let Some(port_name) = port.name() else {
                 continue;
             };
             let mut signature = self.in_scope(declaring_scope);
@@ -253,7 +257,8 @@ impl Evaluator<'_> {
             // Inherit the base type only. Each ANSI declarator supplies its
             // own unpacked dimensions. A separate body declaration already
             // includes the dimensions of its declarator.
-            let body_type = declared.get(&port_name).filter(|_| explicit.is_none());
+            let key = identifier_key(port_name);
+            let body_type = declared.get(key).filter(|_| explicit.is_none());
             if let Some(base) = explicit {
                 previous = base;
             } else if port.direction().is_some() {
@@ -304,7 +309,7 @@ impl Evaluator<'_> {
             }
             let value = evaluated.value.map(|v| v.convert_to(&port_type));
             variables.insert(
-                port_name,
+                key.to_owned(),
                 Binding::Value {
                     ty: port_type,
                     value,
@@ -333,7 +338,7 @@ impl Evaluator<'_> {
             disable_targets,
         };
         frame.bind(
-            name.to_owned(),
+            name,
             Local::FunctionResult(Binding::Value {
                 ty: return_type.clone(),
                 value: Value::initial(return_type),
@@ -367,7 +372,7 @@ impl Evaluator<'_> {
                     None => Value::initial(&item_type),
                 };
                 frame.bind(
-                    declared_name.to_owned(),
+                    declared_name,
                     Local::Variable(Binding::Value {
                         ty: item_type.clone(),
                         value: start,
@@ -386,10 +391,11 @@ impl Evaluator<'_> {
 
 impl Frame {
     fn binding(&self, name: &str) -> Option<&Binding> {
-        self.bindings.get(name).map(Local::binding)
+        self.bindings.get(identifier_key(name)).map(Local::binding)
     }
 
-    fn bind(&mut self, name: String, local: Local) {
+    fn bind(&mut self, name: &str, local: Local) {
+        let name = identifier_key(name).to_owned();
         let previous = self.bindings.insert(name.clone(), local);
         if let Some(block) = self.shadowed.last_mut() {
             block.push((name, previous));
@@ -418,7 +424,7 @@ impl Frame {
                     inner.parameter(&assign, written.as_ref(), signing)
                 })
                 .ok_or(())?;
-            self.bind(name, Local::Parameter(binding));
+            self.bind(&name, Local::Parameter(binding));
         }
         Ok(())
     }
@@ -576,7 +582,7 @@ impl Frame {
             return Err(());
         }
         for declared in decl.names() {
-            let Some(name) = declared.name().map(str::to_owned) else {
+            let Some(name) = declared.name() else {
                 continue;
             };
             let item_type = self.read(evaluator, |inner| inner.with_dimensions(&ty, &declared));
@@ -998,7 +1004,7 @@ impl Frame {
             );
         };
         if !matches!(
-            self.bindings.get(name),
+            self.bindings.get(identifier_key(name)),
             Some(Local::Variable(_) | Local::FunctionResult(_))
         ) {
             return report(evaluator, expression.text_range(), invalid_target(name));
@@ -1145,7 +1151,7 @@ impl Frame {
     /// Stores the converted value in a whole variable or a packed select.
     fn store(&mut self, name: &str, path: &[Selection], value: Value) -> Ran {
         let Some(Local::Variable(binding) | Local::FunctionResult(binding)) =
-            self.bindings.get_mut(name)
+            self.bindings.get_mut(identifier_key(name))
         else {
             return Err(());
         };
