@@ -2988,6 +2988,474 @@ fn the_dimensions_of_an_array_port_are_compared_for_every_connection() {
 }
 
 #[test]
+fn each_dimension_of_an_array_port_has_the_size_of_the_actual() {
+    // `@` marks the name the mismatch is reported at.
+    let bus = "interface bus; wire x; modport m(input x); endinterface";
+    let connect = |formal: &str, instance: &str, connection: &str| {
+        let member = if formal.contains("][") {
+            "p[0][1].x"
+        } else {
+            "p[0].x"
+        };
+        let line = format!("module top; bus a{instance}(); leaf u({connection}); endmodule");
+        let column = line.find('@').map_or(0, |at| at + 1);
+        let design = resolve(&format!(
+            "{bus}\nmodule leaf({formal}); wire w = {member}; endmodule\n{}",
+            line.replace('@', "")
+        ));
+        (column, design)
+    };
+    let mismatch = |written: &str, actual: &str, declared: &str| {
+        format!(
+            "error: `{written}` is an array of {actual}; the port `p` of `leaf` is an array of interface ports with {declared} ({written})"
+        )
+    };
+    // A dimension of the port has the size of the dimension of the actual it
+    // corresponds to (§23.3.3.5): a whole array by name or by position and
+    // the array a modport selects, a range of the size it selects, and each
+    // dimension of a multidimensional port and of a subarray.
+    for (formal, instance, connection, written, actual, declared) in [
+        (
+            "interface p[2]",
+            "[3]",
+            ".p(@a)",
+            "a",
+            "3 elements",
+            "2 elements",
+        ),
+        (
+            "interface p[2]",
+            "[3]",
+            "@a",
+            "a",
+            "3 elements",
+            "2 elements",
+        ),
+        ("bus p[2]", "[3]", ".p(@a)", "a", "3 elements", "2 elements"),
+        (
+            "interface p[1]",
+            "[2]",
+            ".p(@a)",
+            "a",
+            "2 elements",
+            "1 element",
+        ),
+        // The report is at the last name of the expression.
+        (
+            "interface p[2]",
+            "[3]",
+            ".p(a.@m)",
+            "a.m",
+            "3 elements",
+            "2 elements",
+        ),
+        (
+            "interface p[4]",
+            "[2]",
+            ".p(@a[0:1])",
+            "a[0:1]",
+            "2 elements",
+            "4 elements",
+        ),
+        (
+            "interface p[3]",
+            "[2]",
+            ".p(@a[0:1])",
+            "a[0:1]",
+            "2 elements",
+            "3 elements",
+        ),
+        (
+            "interface p[3]",
+            "[4]",
+            ".p(@a[1+:2])",
+            "a[1+:2]",
+            "2 elements",
+            "3 elements",
+        ),
+        (
+            "interface p[3]",
+            "[4]",
+            ".p(@a[2-:2])",
+            "a[2-:2]",
+            "2 elements",
+            "3 elements",
+        ),
+        // A dimension written as a range has its size, whichever way it runs.
+        (
+            "bus p[0:1]",
+            "[0:2]",
+            ".p(@a)",
+            "a",
+            "3 elements",
+            "2 elements",
+        ),
+        (
+            "bus p[1:0]",
+            "[0:2]",
+            ".p(@a)",
+            "a",
+            "3 elements",
+            "2 elements",
+        ),
+        (
+            "interface p[2]",
+            "[0:2]",
+            ".p(@a)",
+            "a",
+            "3 elements",
+            "2 elements",
+        ),
+        (
+            "interface p[2][3]",
+            "[2][2]",
+            ".p(@a)",
+            "a",
+            "2x2 elements",
+            "2x3 elements",
+        ),
+        (
+            "interface p[2][2]",
+            "[2][3]",
+            ".p(@a)",
+            "a",
+            "2x3 elements",
+            "2x2 elements",
+        ),
+        (
+            "interface p[3]",
+            "[2][2]",
+            ".p(@a[0])",
+            "a[0]",
+            "2 elements",
+            "3 elements",
+        ),
+        (
+            "interface p[3]",
+            "[2][2]",
+            ".p(@a[0:1][0])",
+            "a[0:1][0]",
+            "2 elements",
+            "3 elements",
+        ),
+        (
+            "interface p[3]",
+            "[2][2]",
+            ".p(@a[1][0:1])",
+            "a[1][0:1]",
+            "2 elements",
+            "3 elements",
+        ),
+        (
+            "interface p[2][2]",
+            "[3][2][3]",
+            ".p(@a[0:2][1][0:1])",
+            "a[0:2][1][0:1]",
+            "3x2 elements",
+            "2x2 elements",
+        ),
+    ] {
+        let (column, design) = connect(formal, instance, connection);
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:3:{column}: {}",
+                mismatch(written, actual, declared)
+            )],
+        );
+    }
+    for (formal, instance, connection) in [
+        ("interface p[2]", "[2]", ".p(a)"),
+        ("interface p[2]", "[2]", "a"),
+        ("bus p[1:0]", "[0:1]", ".p(a)"),
+        // A range of the size of the port's dimension.
+        ("interface p[2]", "[4]", ".p(a[0:1])"),
+        ("interface p[2]", "[4]", ".p(a[2:3])"),
+        ("interface p[3]", "[4]", ".p(a[1+:3])"),
+        // The sizes agree; that the range is past the dimension is for the
+        // index checks of clause 27.
+        ("interface p[3]", "[2]", ".p(a[0:2])"),
+        ("interface p[2][2]", "[2][2]", ".p(a)"),
+        ("interface p[2]", "[2][2]", ".p(a[0])"),
+        ("interface p[2]", "[2][2]", ".p(a[0:1][0])"),
+        ("interface p[2]", "[2][2]", ".p(a[1][0:1])"),
+        ("interface p[2][2]", "[3][2][3]", ".p(a[0:1][1][0:1])"),
+        ("interface p[2]", "[3][2]", ".p(a[1].m)"),
+    ] {
+        let (_, design) = connect(formal, instance, connection);
+        clean(&design);
+    }
+
+    // The program of `lines`, which reports `expected` at the `@` of its
+    // line `line`.
+    fn reported(lines: &[&str], line: usize, expected: &str) {
+        let column = lines[line - 1].find('@').unwrap() + 1;
+        one_error(
+            &resolve(&lines.join("\n").replace('@', "")),
+            &[&format!("t.sv:{line}:{column}: {expected}")],
+        );
+    }
+    let interface = "interface bus; wire x; endinterface";
+    let leaf = "module leaf(interface p[2]); wire w = p[0].x; endmodule";
+    let wrong = |written: &str| {
+        format!(
+            "error: `{written}` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements ({written})"
+        )
+    };
+    // An implicit `.name` connection reads the array of the port's name.
+    reported(
+        &[
+            interface,
+            "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+            "module top; bus p[3](); leaf u(@.p); endmodule",
+        ],
+        3,
+        &wrong("p"),
+    );
+    // The size is the value of the dimension expression in the instance: a
+    // parameter of the port's element, overridden or not, gives the port's
+    // size, and one of the instantiating element gives the actual's.
+    let parameterized =
+        "module leaf #(parameter N = 2)(interface p[N]); wire w = p[0].x; endmodule";
+    for (port, top, expected) in [
+        (
+            parameterized,
+            "module top; bus a[3](); leaf #(.N(2)) u(.p(@a)); endmodule",
+            Some(("a", "3 elements", "2 elements")),
+        ),
+        (
+            parameterized,
+            "module top; bus a[3](); leaf u(.p(@a)); endmodule",
+            Some(("a", "3 elements", "2 elements")),
+        ),
+        (
+            parameterized,
+            "module top; bus a[3](); leaf #(.N(3)) u(.p(@a)); endmodule",
+            None,
+        ),
+        (
+            leaf,
+            "module top; parameter N = 3; bus a[N](); leaf u(.p(@a)); endmodule",
+            Some(("a", "3 elements", "2 elements")),
+        ),
+        (
+            leaf,
+            "module top; localparam N = 3; bus a[N-1:0](); leaf u(.p(@a)); endmodule",
+            Some(("a", "3 elements", "2 elements")),
+        ),
+        (
+            leaf,
+            "module top; localparam N = 2; bus a[N](); leaf u(.p(@a)); endmodule",
+            None,
+        ),
+        (
+            "module leaf #(parameter N = 4)(interface p[$clog2(N)]); wire w = p[0].x; endmodule",
+            "module top; bus a[3](); leaf u(.p(@a)); endmodule",
+            Some(("a", "3 elements", "2 elements")),
+        ),
+        (
+            "module leaf #(parameter W = 1)(bus p[2*W+1]); wire w = p[0].x; endmodule",
+            "module top; parameter N = 2; bus a[N+2](); leaf #(.W(1)) u(.p(@a)); endmodule",
+            Some(("a", "4 elements", "3 elements")),
+        ),
+        (
+            "module leaf #(parameter W = 1)(bus p[2*W+1]); wire w = p[0].x; endmodule",
+            "module top; parameter N = 2; bus a[N+1](); leaf u(.p(@a)); endmodule",
+            None,
+        ),
+        // The range of a select is read at the connection.
+        (
+            leaf,
+            "module top; parameter W = 3; bus a[4](); leaf u(.p(@a[0:W-1])); endmodule",
+            Some(("a[0:W-1]", "3 elements", "2 elements")),
+        ),
+        // A non-ANSI port declares its dimensions in the body.
+        (
+            "module leaf(p, c); bus p[2]; input c; endmodule",
+            "module top; logic c; bus a[3](); leaf u(.p(@a), .c(c)); endmodule",
+            Some(("a", "3 elements", "2 elements")),
+        ),
+        // An interface written as a typed declarator is an instance array.
+        (
+            leaf,
+            "module top; parameter N = 3; bus a[N]; leaf u(.p(@a)); endmodule",
+            Some(("a", "3 elements", "2 elements")),
+        ),
+        // An interface port array forwarded through a port keeps its size,
+        // a generic one included.
+        (
+            "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+            "module mid(bus q[3]); leaf u(.p(@q)); endmodule\nmodule top; bus a[3](); mid v(.q(a)); endmodule",
+            Some(("q", "3 elements", "2 elements")),
+        ),
+        (
+            leaf,
+            "module mid(interface q[3]); leaf u(.p(@q)); endmodule\nmodule top; bus a[3](); mid v(.q(a)); endmodule",
+            Some(("q", "3 elements", "2 elements")),
+        ),
+        (
+            "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+            "module mid(bus q[2]); leaf u(.p(@q)); endmodule\nmodule top; bus a[2](); mid v(.q(a)); endmodule",
+            None,
+        ),
+    ] {
+        let lines = [interface, port, top];
+        let design = resolve(&lines.join("\n").replace('@', ""));
+        if let Some((written, actual, declared)) = expected {
+            let column = top.find('@').unwrap() + 1;
+            one_error(
+                &design,
+                &[&format!(
+                    "t.sv:3:{column}: error: `{written}` is an array of {actual}; the port `p` of `leaf` is an array of interface ports with {declared} ({written})"
+                )],
+            );
+        } else {
+            clean(&design);
+        }
+    }
+    // A declaration in a generate block is read in the block's scope.
+    reported(
+        &[
+            interface,
+            leaf,
+            "module top;",
+            "  if (1) begin : g",
+            "    localparam W = 3; bus a[W]();",
+            "    leaf u(.p(@a));",
+            "  end",
+            "endmodule",
+        ],
+        6,
+        &wrong("a"),
+    );
+    // A hierarchical actual has the size its declaration gives it in the
+    // instance it is declared in.
+    let typed = "module leaf(bus p[2]); wire w = p[0].x; endmodule";
+    let holder = "module holder; parameter H = 3; bus a[H](); endmodule";
+    reported(
+        &[
+            interface,
+            typed,
+            holder,
+            "module top; parameter H = 2; holder h(); leaf u(.p(h.@a)); endmodule",
+        ],
+        4,
+        "error: `h.a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (h.a)",
+    );
+    let design = resolve(&format!(
+        "{interface}\n{typed}\n{holder}\nmodule top; parameter H = 3; holder #(.H(2)) h(); leaf u(.p(h.a)); endmodule"
+    ));
+    clean(&design);
+    // A port of an interface is compared too.
+    reported(
+        &[
+            interface,
+            "interface outer(bus p[2]); wire w = p[0].x; endinterface",
+            "module top; bus a[3](); outer o(.p(@a)); endmodule",
+        ],
+        3,
+        "error: `a` is an array of 3 elements; the port `p` of `outer` is an array of interface ports with 2 elements (a)",
+    );
+}
+
+#[test]
+fn the_size_of_an_array_port_dimension_is_compared_in_each_instance() {
+    // `@` marks the name the mismatch is reported at.
+    let program = |lines: &[&str]| {
+        let columns: Vec<usize> = lines
+            .iter()
+            .map(|line| line.find('@').map_or(0, |at| at + 1))
+            .collect();
+        (columns, resolve(&lines.join("\n").replace('@', "")))
+    };
+    // A parameter overridden in one instance of the element gives the actual
+    // another size there; the instance is named unless all are so.
+    let (columns, design) = program(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+        "module mid; parameter N = 2; bus a[N](); leaf u(.p(@a)); endmodule",
+        "module top; mid m1(); mid #(.N(3)) m2(); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: `a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a in the instance `top.m2.u`)",
+            columns[2]
+        )],
+    );
+    let (columns, design) = program(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(bus p[2]); wire w = p[0].x; endmodule",
+        "module mid; parameter N = 2; bus a[N](); leaf u(.p(@a)); endmodule",
+        "module p1; mid m(); endmodule",
+        "module p2; mid #(.N(3)) m(); endmodule",
+        "module top; p1 x(); p2 y(); endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{}: error: `a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a in the instance `top.y.m.u`)",
+            columns[2]
+        )],
+    );
+    // Each iteration of a loop that repeats the instantiation is compared
+    // with its own sizes: a port and an actual that take the index of the
+    // iteration agree in every one.
+    let (_, design) = program(&[
+        "interface bus; wire x; endinterface",
+        "module leaf #(parameter N)(interface p[N]); wire w = p[0].x; endmodule",
+        "module top;",
+        "  for (genvar i = 1; i <= 3; i++) begin : g",
+        "    bus a[i]();",
+        "    leaf #(.N(i)) u(.p(a));",
+        "  end",
+        "endmodule",
+    ]);
+    clean(&design);
+    // A size that differs in an iteration is reported for the instance,
+    // with the first iteration that differs.
+    let (columns, design) = program(&[
+        "interface bus; wire x; endinterface",
+        "module leaf(interface p[2]); wire w = p[0].x; endmodule",
+        "module top;",
+        "  for (genvar i = 0; i < 3; i++) begin : g",
+        "    localparam W = i + 2; bus a[W]();",
+        "    leaf u(.p(@a));",
+        "  end",
+        "endmodule",
+    ]);
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:6:{}: error: `a` is an array of 3 elements; the port `p` of `leaf` is an array of interface ports with 2 elements (a)",
+            columns[5]
+        )],
+    );
+}
+
+#[test]
+fn a_dimension_the_elaboration_plan_cannot_read_is_not_compared() {
+    // The value of a dimension comes from the elaboration plan, which reads
+    // the parameters of an instance and not those of a package or of `$unit`.
+    for (prefix, top) in [
+        (
+            "package pkg; parameter N = 3; endpackage\n",
+            "module top; import pkg::*; bus a[N](); leaf u(.p(a)); endmodule",
+        ),
+        (
+            "parameter N = 3;\n",
+            "module top; bus a[N](); leaf u(.p(a)); endmodule",
+        ),
+    ] {
+        let design = resolve(&format!(
+            "{prefix}interface bus; wire x; endinterface\n\
+             module leaf(interface p[2]); wire w = p[0].x; endmodule\n{top}"
+        ));
+        clean(&design);
+    }
+}
+
+#[test]
 fn an_instance_in_a_generate_block_connects_a_generic_interface_port() {
     let design = resolve(concat!(
         "interface bus_a; logic x; endinterface module leaf(interface ib); assign ib.x = 1; endmodule ",
