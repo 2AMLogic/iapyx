@@ -60,6 +60,7 @@ pub(crate) struct Builder {
     pub instances: Vec<Instance>,
     /// The instances in which each lexical scope exists, in instance-tree order.
     pub(super) sites_of: Vec<Vec<InstanceId>>,
+    pub(super) resolving_connections: BTreeSet<(SymbolId, InstanceId)>,
     pub references: Vec<Reference>,
     pub diagnostics: Vec<Diagnostic>,
     pub(super) explicit_imports: Vec<Vec<(SymbolId, SyntaxNode, FileId)>>,
@@ -108,6 +109,7 @@ impl Builder {
             symbols: Vec::new(),
             instances: Vec::new(),
             sites_of: Vec::new(),
+            resolving_connections: BTreeSet::new(),
             references: Vec::new(),
             diagnostics: Vec::new(),
             explicit_imports: Vec::new(),

@@ -1095,5 +1095,28 @@ fn interface_port_disagreements_with_verilator_follow_the_standard() {
             verilator: "Expected an interface but '' is not an interface",
             ours: &[],
         },
+        Port {
+            name: "modport_forwarded_from_a_local_holders_port",
+            program: concat!(
+                "interface good; wire x; modport m(input x); endinterface\n",
+                "module holder(interface p); endmodule\n",
+                "module leaf(interface q); wire w=q.x; endmodule\n",
+                "module mid(interface p); holder h(p); leaf u(h.p.m); endmodule\n",
+                "module top; good a(); mid first(a); endmodule\n",
+            ),
+            verilator: "Expected an interface",
+            ours: &[],
+        },
+        Port {
+            name: "modport_alias_forwarded_through_a_typed_port",
+            program: concat!(
+                "interface bus; wire x; modport m(input .sense(x)); endinterface\n",
+                "module leaf(interface q); wire w=q.sense; endmodule\n",
+                "module mid(bus p); leaf u(p); endmodule\n",
+                "module top; bus a(); mid child(a.m); endmodule\n",
+            ),
+            verilator: "internal fault",
+            ours: &[],
+        },
     ]);
 }

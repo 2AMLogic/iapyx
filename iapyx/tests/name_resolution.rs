@@ -1594,6 +1594,84 @@ fn a_hierarchical_interface_actual_resolves_in_each_enclosing_instance() {
 }
 
 #[test]
+fn a_hierarchical_actual_reports_a_missing_modport_in_its_enclosing_instance() {
+    for (actual, column) in [("h.p.m", 50), (".q(h.p.m)", 53)] {
+        for (first, second, good, bad) in [
+            ("a", "b", "top.first", "top.second"),
+            ("b", "a", "top.second", "top.first"),
+        ] {
+            let design = resolve(&format!(
+                "interface good; wire x; modport m(input x); endinterface\n\
+                 interface bad; wire x; endinterface\n\
+                 module holder(interface p); endmodule\n\
+                 module leaf(interface q); wire w=q.x; endmodule\n\
+                 module mid(interface p); holder h(p); leaf u({actual}); endmodule\n\
+                 module top; good a(); bad b(); mid first({first}); mid second({second}); endmodule",
+            ));
+            one_error(&design, &[&format!(
+                "t.sv:5:{column}: error: `m` is not declared in interface `bad` (h.p.m in the instance `{bad}`)"
+            )]);
+            let actual_sites = resolved_in(&design, "h.p.m");
+            assert!(
+                actual_sites.contains(&(good.into(), Some(interface_member(&design, "good", "m"))))
+            );
+            assert!(actual_sites.contains(&(bad.into(), None)));
+            let sites = resolved_in(&design, "q.x");
+            assert!(sites.contains(&(
+                format!("{good}.u"),
+                Some(interface_member(&design, "good", "x"))
+            )));
+            assert!(sites.contains(&(format!("{bad}.u"), None)));
+        }
+    }
+}
+
+#[test]
+fn a_forwarded_typed_port_keeps_the_modport_selected_at_its_connection() {
+    for (middle, top) in [
+        ("leaf u(p);", "mid child(a.m);"),
+        ("leaf u(.q(p));", "mid child(a.m);"),
+        ("", "mid child(a.m); leaf u(child.p);"),
+    ] {
+        let design = resolve(&format!(
+            "interface bus; wire x,y; modport m(input .sense(x)); endinterface\n\
+             module leaf(interface q); wire a=q.sense, b=q.y; endmodule\n\
+             module mid(bus p); wire v=p.sense; {middle} endmodule\n\
+             module top; bus a(); {top} endmodule",
+        ));
+        one_error(
+            &design,
+            &["`y` is not declared in modport `m` of interface `bus`, the port `q` names (q.y)"],
+        );
+        let aliases = design.element_by_id(element(&design, "bus")).modports["m"]
+            .aliases
+            .unwrap();
+        assert_eq!(
+            target(&design, "q.sense"),
+            Target::Symbol(design.symbols_of(aliases)["sense"])
+        );
+    }
+
+    let design = resolve(concat!(
+        "interface bus; wire x,y; modport m(input x); endinterface\n",
+        "module leaf(interface q); wire w=q.y; endmodule\n",
+        "module mid(bus p); leaf u(p); endmodule\n",
+        "module top; bus a(); mid restricted(a.m); mid full(a); endmodule",
+    ));
+    one_error(&design, &["`y` is not declared in modport `m` of interface `bus`, the port `q` names (q.y in the instance `top.restricted.u`)"]);
+    assert_eq!(
+        resolved_in(&design, "q.y"),
+        [
+            (
+                "top.full.u".into(),
+                Some(interface_member(&design, "bus", "y"))
+            ),
+            ("top.restricted.u".into(), None),
+        ]
+    );
+}
+
+#[test]
 fn the_examples_of_the_standard_connect_a_modport_to_a_generic_port_by_position() {
     // §25.5.3: a modport of an interface instance is connected to a generic
     // interface port by position, and its members are read through it.
