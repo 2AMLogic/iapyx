@@ -148,13 +148,24 @@ enum Cursor {
     Builtin,
 }
 
-/// The use of a path determines whether its last name is called, or may
-/// select a modport of a whole interface array (§25.3, §25.5).
+/// The use of a path determines whether its last name is called, may
+/// select a modport of a whole interface array (§25.3, §25.5), or is the
+/// actual of an interface port, which shall not resolve through an arrayed
+/// instance or a generate block (§25.3).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PathUse {
+pub(super) enum PathUse {
     Value,
     Call,
+    /// The actual of an array of interface ports.
     ArrayPort,
+    /// The actual of one interface port.
+    InterfaceActual,
+}
+
+impl PathUse {
+    fn is_actual(self) -> bool {
+        matches!(self, Self::ArrayPort | Self::InterfaceActual)
+    }
 }
 
 /// A missing index leaves a subarray. An excess index has no dimension to select.
@@ -244,6 +255,10 @@ enum ProblemKind {
     /// The port names a modport the interface it is connected to does not
     /// declare.
     NoModport(ElementId),
+    /// The expression is a hierarchical reference that resolves through
+    /// what the string names: an arrayed instance or a generate block,
+    /// which the actual of an interface port shall not (§25.3).
+    Through(String),
 }
 
 /// The interface view supplied by a connection. Its instance owns any ports
@@ -264,11 +279,27 @@ struct Denoted {
     cursor: Cursor,
 }
 
+/// A name between the first and the last of a hierarchical reference
+/// through which the reference reaches an interface: an arrayed instance
+/// or a generate block, which the actual of an interface port shall not
+/// resolve through (IEEE 1800 §25.3).
+#[derive(Debug, PartialEq, Eq)]
+struct Through {
+    /// `the arrayed instance `h`` or `the generate block `g``.
+    what: String,
+    /// The name as written, its indices included.
+    at: super::TextRange,
+}
+
 /// What a path resolved to.
 struct Resolved {
     target: Option<Target>,
     instance: Option<InstanceId>,
     sites: Vec<Site>,
+    /// For the actual of an interface port, the first name the path
+    /// resolves through that is an arrayed instance or a generate block
+    /// (§25.3).
+    through: Option<Through>,
 }
 
 impl Resolved {
@@ -277,6 +308,7 @@ impl Resolved {
             target,
             instance,
             sites: Vec::new(),
+            through: None,
         }
     }
 }
@@ -1649,6 +1681,7 @@ impl Builder {
             mut target,
             instance,
             mut sites,
+            ..
         } = self.resolve_path(scope, file, &actual, &parsed, PathUse::Value, None);
         let wrong_kind = match target {
             Some(Target::Symbol(id) | Target::Member(id)) => match &self.symbols[id].kind {
@@ -1785,8 +1818,8 @@ impl Builder {
         }
         let usage = if is_call {
             PathUse::Call
-        } else if self.array_port_actuals.contains(&(file, node.text_range())) {
-            PathUse::ArrayPort
+        } else if let Some(usage) = self.actual_uses.get(&(file, node.text_range())) {
+            *usage
         } else {
             PathUse::Value
         };
@@ -1795,6 +1828,7 @@ impl Builder {
             target,
             instance,
             sites,
+            ..
         } = self.resolve_path(scope, file, &node, &parsed, usage, None);
         self.references.push(Reference {
             node,
@@ -1867,10 +1901,7 @@ impl Builder {
         };
         match head {
             Head::Lexical(None) => Resolved::single(None, None),
-            Head::Lexical(Some(cursor)) => {
-                let (target, instance) = self.follow(cursor, parsed, file, &text, usage);
-                Resolved::single(target, instance)
-            }
+            Head::Lexical(Some(cursor)) => self.follow(cursor, parsed, file, &text, usage),
             Head::Each(found) => self.follow_each(found, parsed, file, &text, usage),
             Head::Downward(found) => {
                 let mut resolved = self.follow_each(found, parsed, file, &text, usage);
@@ -1896,16 +1927,23 @@ impl Builder {
         file: FileId,
         text: &str,
         usage: PathUse,
-    ) -> (Option<Target>, Option<InstanceId>) {
+    ) -> Resolved {
         let mut cursor = Some(head);
         let mut last_instance = None;
+        let mut through = None;
         for index in 1..parsed.segments.len() {
             let Some(current) = cursor else {
                 break;
             };
             let segment = &parsed.segments[index];
             let previous = &parsed.segments[index - 1];
-            if let Some(problem) = self.indexed(&current, previous, text) {
+            if through.is_none() {
+                through = self.through(&current, previous, segment, usage);
+            }
+            if let Some(problem) = self
+                .indexed(&current, previous, text)
+                .filter(|problem| self.index_reported(&current, segment, through.as_ref(), problem))
+            {
                 // An array port may take a modport of the remaining subarray (§25.3, §25.5).
                 if usage == PathUse::ArrayPort
                     && index + 1 == parsed.segments.len()
@@ -1918,13 +1956,13 @@ impl Builder {
                             cursor = view;
                             break;
                         }
-                        None => return (None, last_instance),
+                        None => return Resolved::single(None, last_instance),
                         _ => {}
                     }
                 }
                 let (range, message) = problem.diagnostic(previous);
                 self.error(file, range, message);
-                return (None, last_instance);
+                return Resolved::single(None, last_instance);
             }
             if let Cursor::Instance(id) = current {
                 last_instance = Some(id);
@@ -1950,7 +1988,123 @@ impl Builder {
             Some(Cursor::Interface { site, .. } | Cursor::Modport(_, site)) => site,
             _ => last_instance,
         };
-        (target, instance)
+        Resolved {
+            target,
+            instance,
+            sites: Vec::new(),
+            through,
+        }
+    }
+
+    /// What the name `previous` denotes that a hierarchical reference
+    /// resolves through to the name `next`: an arrayed instance or a
+    /// generate block, which the actual of an interface port shall not
+    /// (IEEE 1800 §25.3). A modport selects a view of an interface instance
+    /// array; the reference does not resolve through the array to reach it.
+    fn through(
+        &self,
+        cursor: &Cursor,
+        previous: &Segment,
+        next: &Segment,
+        usage: PathUse,
+    ) -> Option<Through> {
+        if !usage.is_actual() {
+            return None;
+        }
+        let arrayed = match cursor {
+            Cursor::Instance(id) => self.instances[*id].array,
+            Cursor::Symbol(id) => {
+                matches!(self.symbols[*id].kind, SymbolKind::Instance { .. })
+                    && self.hierarchy_rank(*id) > 0
+            }
+            _ => false,
+        };
+        let what = if arrayed {
+            if self
+                .instance_element(cursor)
+                .is_some_and(|element| self.names_modport(element, next))
+            {
+                return None;
+            }
+            format!("the arrayed instance `{}`", previous.text)
+        } else {
+            match cursor {
+                Cursor::Scope(scope, _)
+                    if matches!(
+                        self.scopes[*scope].kind,
+                        ScopeKind::GenerateBlock | ScopeKind::GenerateLoop
+                    ) =>
+                {
+                    format!("the {}", self.describe_scope(*scope))
+                }
+                _ => return None,
+            }
+        };
+        Some(Through {
+            what,
+            at: previous.node.text_range(),
+        })
+    }
+
+    /// Whether the problem with the index of `previous` is reported where
+    /// the path is read. An actual of an interface port that resolves
+    /// through `cursor` is illegal whatever index is written (§25.3): the
+    /// path is read on to what it refers to, and the connection is refused
+    /// there. Reading a data member of an interface instance array still
+    /// requires an index.
+    fn index_reported(
+        &self,
+        cursor: &Cursor,
+        next: &Segment,
+        through: Option<&Through>,
+        problem: &IndexProblem,
+    ) -> bool {
+        if through.is_none() || !matches!(problem, IndexProblem::Missing(_)) {
+            return true;
+        }
+        let Some(interface) = self
+            .instance_element(cursor)
+            .filter(|&id| self.is_interface(id))
+        else {
+            return false;
+        };
+        // A data member needs an element of the array. For a path into the
+        // hierarchy or to a modport, keep the first forbidden hop (§25.3).
+        let members = &self.scopes[self.elements[interface].scope].symbols;
+        !matches!(
+            members.get(&next.text).map(|&id| &self.symbols[id].kind),
+            Some(
+                SymbolKind::Instance { .. }
+                    | SymbolKind::InterfacePort { .. }
+                    | SymbolKind::Scope
+                    | SymbolKind::ConditionalScope(_)
+                    | SymbolKind::Modport
+            )
+        )
+    }
+
+    /// The element the instance `cursor` denotes.
+    fn instance_element(&self, cursor: &Cursor) -> Option<ElementId> {
+        match cursor {
+            Cursor::Instance(id) => self.instances[*id].element,
+            Cursor::Symbol(id) => match self.symbols[*id].kind {
+                SymbolKind::Instance {
+                    target: Some(element),
+                    gate: false,
+                } => Some(element),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `segment` names a modport the interface `element` declares.
+    fn names_modport(&self, element: ElementId, segment: &Segment) -> bool {
+        self.is_interface(element)
+            && matches!(
+                self.scopes[self.elements[element].scope].symbols.get(&segment.text),
+                Some(&symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Modport)
+            )
     }
 
     /// Reads the names after the first from what each instance found. The
@@ -1978,17 +2132,24 @@ impl Builder {
         // that fail the same way report once, naming the instances of all of
         // them (§23.8).
         let mut read = vec![None; total];
+        let mut through = None;
         let mut failures: Vec<(Vec<super::Diagnostic>, Cursor, Vec<usize>)> = Vec::new();
         for (cursor, indices) in groups {
             let Some(cursor) = cursor else {
                 continue;
             };
             let before = self.diagnostics.len();
-            let resolved = self.follow(cursor.clone(), parsed, file, text, usage);
+            let Resolved {
+                target,
+                instance,
+                through: found,
+                ..
+            } = self.follow(cursor.clone(), parsed, file, text, usage);
             let reported: Vec<super::Diagnostic> = self.diagnostics.drain(before..).collect();
             for &index in &indices {
-                read[index] = Some(resolved);
+                read[index] = Some((target, instance));
             }
+            through = through.or(found);
             if reported.is_empty() {
                 continue;
             }
@@ -2024,6 +2185,7 @@ impl Builder {
             target,
             instance,
             sites,
+            through,
         }
     }
 
@@ -2482,7 +2644,9 @@ impl Builder {
     }
 
     /// `.p(expr)`: the interface the expression names, read where the
-    /// instantiation is written.
+    /// instantiation is written. A hierarchical reference that resolves
+    /// through an arrayed instance or a generate block is refused (IEEE
+    /// 1800 §25.3).
     fn actual(
         &mut self,
         port: SymbolId,
@@ -2499,7 +2663,7 @@ impl Builder {
         let usage = if self.hierarchy_rank(port) > 0 {
             PathUse::ArrayPort
         } else {
-            PathUse::Value
+            PathUse::InterfaceActual
         };
         let resolved = self.resolve_path(scope, file, expr, &parsed, usage, enclosing);
         self.diagnostics.truncate(before);
@@ -2512,6 +2676,7 @@ impl Builder {
             resolved.target,
             last,
             &parsed.text(),
+            resolved.through,
         )
     }
 
@@ -2552,12 +2717,14 @@ impl Builder {
             Some(Target::Symbol(symbol)),
             &last,
             name,
+            None,
         )
     }
 
     /// Whether what the expression connected to `port` gives the port an
     /// interface: `target` is what the expression resolved to, `last` its
-    /// last name and `written` its text.
+    /// last name, `written` its text and `through` the arrayed instance or
+    /// the generate block it resolves through, if any (§25.3).
     fn classify(
         &mut self,
         port: SymbolId,
@@ -2565,6 +2732,7 @@ impl Builder {
         target: Option<Target>,
         last: &Segment,
         written: &str,
+        through: Option<Through>,
     ) -> Connection {
         let at = last.node.text_range();
         let denoted = match target {
@@ -2601,9 +2769,12 @@ impl Builder {
                     },
                     SymbolKind::Instance {
                         target: Some(element),
-                        ..
+                        gate: false,
                     } => return self.instance_of(*element, written, at),
-                    SymbolKind::Instance { target: None, .. } => return Connection::Unresolved,
+                    SymbolKind::Instance {
+                        target: None,
+                        gate: false,
+                    } => return Connection::Unresolved,
                     SymbolKind::Modport => {
                         let Some(interface) = self.scopes[self.symbols[id].scope].element else {
                             return Connection::Unresolved;
@@ -2624,7 +2795,18 @@ impl Builder {
                             what: "an interface port",
                             cursor,
                         },
-                        open @ Connection::Open { .. } => return open,
+                        open @ Connection::Open { .. } => {
+                            // The forbidden hop is refused whatever the last
+                            // name denotes (§25.3).
+                            return match through {
+                                Some(through) => Connection::Wrong(Problem {
+                                    written: written.to_owned(),
+                                    at: through.at,
+                                    kind: ProblemKind::Through(through.what),
+                                }),
+                                None => open,
+                            };
+                        }
                         _ => return Connection::Unresolved,
                     },
                     SymbolKind::Element(element) => {
@@ -2649,7 +2831,7 @@ impl Builder {
             }
             None => return Connection::Unresolved,
         };
-        self.suits(port, denoted, last, written)
+        self.suits(port, denoted, last, written, through)
     }
 
     /// The view exposed by a port at its declaring instance (§25.3, §25.5.3).
@@ -2708,14 +2890,17 @@ impl Builder {
 
     /// Whether what the expression denotes suits the port `port`: the port
     /// declares that interface, or, being generic, declares no modport the
-    /// interface lacks (§25.3.3). An array is connected by one single index
-    /// per dimension, unless the port is an array of interface ports itself.
+    /// interface lacks (§25.3.3). A hierarchical reference to an interface
+    /// shall not resolve through an arrayed instance or a generate block
+    /// (§25.3). An array is connected by one single index per dimension,
+    /// unless the port is an array of interface ports itself.
     fn suits(
         &self,
         port: SymbolId,
         mut denoted: Denoted,
         last: &Segment,
         written: &str,
+        through: Option<Through>,
     ) -> Connection {
         let SymbolKind::InterfacePort {
             interface: declared,
@@ -2732,6 +2917,9 @@ impl Builder {
                 kind,
             })
         };
+        if let Some(through) = through {
+            return wrong(through.at, ProblemKind::Through(through.what));
+        }
         if let Some(problem) = self.indexed(&denoted.cursor, last, written) {
             // An array actual may be a subarray or slice, but every supplied
             // select still needs a dimension on the declaration.
@@ -2795,14 +2983,21 @@ impl Builder {
         formal: SymbolId,
         connection: &SyntaxNode,
     ) {
-        if self.hierarchy_rank(self.backing_port(formal)) > 0 {
-            if let Some(path) = ast::PortConnection::from_syntax(connection.clone())
-                .expr()
-                .as_ref()
-                .and_then(connection_path)
-            {
-                self.array_port_actuals.insert((file, path.text_range()));
-            }
+        if let Some(path) = ast::PortConnection::from_syntax(connection.clone())
+            .expr()
+            .as_ref()
+            .and_then(connection_path)
+        {
+            // The reference walk reads the expression as the actual of the
+            // port: an array port may name a modport of a subarray (§25.3,
+            // §25.5), and no actual resolves through an arrayed instance or
+            // a generate block (§25.3).
+            let usage = if self.hierarchy_rank(self.backing_port(formal)) > 0 {
+                PathUse::ArrayPort
+            } else {
+                PathUse::InterfaceActual
+            };
+            self.actual_uses.insert((file, path.text_range()), usage);
         }
         let sites = self.sites_of_instance(scope, instance);
         let total = sites.len();
@@ -2875,6 +3070,10 @@ impl Builder {
             ProblemKind::NoModport(interface) => format!(
                 "interface `{}` has no modport `{modport}`, which the port `{name}` of `{owner}` names ({written})",
                 self.elements[*interface].name
+            ),
+            ProblemKind::Through(what) => format!(
+                "`{}` resolves through {what}; the actual of the interface port `{name}` of `{owner}` shall refer to an interface instance and shall not resolve through an arrayed instance or a generate block ({written})",
+                problem.written
             ),
         };
         super::Diagnostic {
