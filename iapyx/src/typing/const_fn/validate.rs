@@ -8,7 +8,16 @@ use iapyx_syntax::{SyntaxKind::*, SyntaxNode};
 
 use crate::typing::scope::{identifier_key, ConstantName, Resolver};
 
-type Error = (TextRange, String);
+pub(super) enum BodyError {
+    Invalid(TextRange, String),
+    VariableRead(TextRange, String),
+}
+
+impl From<(TextRange, String)> for BodyError {
+    fn from((range, message): (TextRange, String)) -> Self {
+        Self::Invalid(range, message)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Local {
@@ -37,7 +46,7 @@ pub(super) type DisableTargets = HashMap<TextRange, TextRange>;
 pub(super) fn body(
     function: &ast::FunctionDecl,
     scope: &dyn Resolver,
-) -> Result<DisableTargets, Error> {
+) -> Result<DisableTargets, BodyError> {
     let mut disable_targets = DisableTargets::new();
     let mut locals: Vec<_> = function
         .ports()
@@ -79,7 +88,7 @@ pub(super) fn body(
             _ => None,
         };
         if let Some(message) = message {
-            return Err((node.text_range(), message.into()));
+            return Err(BodyError::Invalid(node.text_range(), message.into()));
         }
         match node.kind() {
             SEQ_BLOCK => {
@@ -220,7 +229,7 @@ fn call_children(
     locals: &[(String, Local)],
     scope: &dyn Resolver,
     pending: &mut Vec<Visit>,
-) -> Result<(), Error> {
+) -> Result<(), BodyError> {
     let Some(callee) = call.callee() else {
         return Ok(());
     };
@@ -267,7 +276,7 @@ fn check_path(
     access: Access,
     locals: &[(String, Local)],
     scope: &dyn Resolver,
-) -> Result<(), Error> {
+) -> Result<(), BodyError> {
     let Some(name) = node.child_text(PATH_NAME) else {
         return Ok(());
     };
@@ -288,7 +297,10 @@ fn check_path(
     } else {
         match scope.constant_name(name) {
             ConstantName::Variable if access == Access::Read => {
-                crate::typing::expr::variable_read(name)
+                return Err(BodyError::VariableRead(
+                    node.text_range(),
+                    crate::typing::expr::variable_read(name),
+                ));
             }
             ConstantName::Other if hierarchical => {
                 "a constant function shall not read a hierarchical name".into()
@@ -300,7 +312,7 @@ fn check_path(
             _ => return Ok(()),
         }
     };
-    Err((node.text_range(), message))
+    Err(BodyError::Invalid(node.text_range(), message))
 }
 
 /// Place actual arguments in declaration order. An empty slot may
@@ -310,7 +322,7 @@ pub(super) fn match_arguments<'a>(
     ports: &[ast::TfPort],
     args: &'a [ast::Arg],
     range: TextRange,
-) -> Result<Vec<Option<&'a ast::Arg>>, Error> {
+) -> Result<Vec<Option<&'a ast::Arg>>, (TextRange, String)> {
     let required = ports
         .iter()
         .filter(|port| port.default_value().is_none())

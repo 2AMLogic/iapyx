@@ -194,23 +194,27 @@ impl Evaluator<'_> {
         range: TextRange,
         want: bool,
     ) -> Evaluated {
-        if want {
-            return self.error(
-                range,
-                format!("`${name}` is not a constant system function"),
-            );
-        }
         let ty = match name {
-            "time" => DataType::time(),
-            "realtime" => DataType::realtime(),
-            "stime" | "urandom" | "urandom_range" => DataType::vector(32, Sign::Unsigned),
+            "time" => Some(DataType::time()),
+            "realtime" => Some(DataType::realtime()),
+            "stime" | "urandom" | "urandom_range" => Some(DataType::vector(32, Sign::Unsigned)),
             "random" | "fopen" | "feof" | "fgetc" | "ferror" | "fscanf" | "sscanf"
             | "test$plusargs" | "value$plusargs" | "dist_uniform" | "dist_normal"
             | "dist_exponential" | "dist_poisson" | "dist_chi_square" | "dist_t"
-            | "dist_erlang" => DataType::int(),
-            _ => {
-                return self.unsupported(range, format!("the system function `${name}`"));
+            | "dist_erlang" => Some(DataType::int()),
+            _ => None,
+        };
+        if want {
+            let message = format!("`${name}` is not a constant system function");
+            if self.probing_slice_base && ty.is_some() {
+                self.diags.runtime_value_error(range, message);
+            } else {
+                self.diags.error(range, message);
             }
+            return Evaluated::error();
+        }
+        let Some(ty) = ty else {
+            return self.unsupported(range, format!("the system function `${name}`"));
         };
         for arg in args {
             if self.type_or_expression(arg).ty == DataType::Error {

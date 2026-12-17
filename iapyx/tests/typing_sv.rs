@@ -870,17 +870,55 @@ fn packed_struct_array_slices_keep_the_selected_dimension() {
 }
 
 #[test]
+fn packed_struct_array_slice_types_allow_runtime_system_functions() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] x; } S; typedef S [3:2] T; \
+         localparam T V = 8'hA5;",
+    );
+    let expected = typed_sv(&scope, "V[2:2]");
+    for (base, direction) in [("$time()", "+:"), ("$urandom()", "-:")] {
+        let slice = format!("V[{base} {direction} 1]");
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, &slice, &mut diagnostics),
+            expected,
+            "{slice}: {diagnostics:?}"
+        );
+        assert!(diagnostics.is_empty(), "{slice}: {diagnostics:?}");
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({slice})")).to_i128(),
+            Some(4)
+        );
+
+        assert!(eval_sv_diags(&scope, &slice, &mut diagnostics).is_none());
+        assert!(
+            diagnostics
+                .errors()
+                .iter()
+                .any(|error| { error.message.contains("not a constant system function") }),
+            "{slice}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
 fn packed_struct_array_slice_base_keeps_a_failing_constant_call() {
     let scope = scope_of_sv(
         "typedef struct packed { logic [3:0] x; } A; typedef A [3:2] AA; \
          localparam AA V = 8'hA5; int pos; \
          function automatic int base(); return $countbits(3'b111, 1'b1); endfunction \
+         function automatic int runtime_base(); return pos; endfunction \
+         function automatic int bad_width(); return V[2 +: $time()]; endfunction \
          function automatic int missing_base(); return missing; endfunction",
     );
-    for expression in [
-        "$left(V[base() +: 1])",
-        "$left(V[base() -: 1])",
-        "$left(V[missing_base() +: 1])",
+    for (expression, message) in [
+        ("$left(V[base() +: 1])", "$countbits"),
+        ("$left(V[base() -: 1])", "$countbits"),
+        ("$left(V[missing_base() +: 1])", "missing"),
+        ("$bits(V[missing_base() + $time() +: 1])", "missing"),
+        ("$bits(V[bad_width() -: 1])", "$time"),
+        ("$bits(V[$urandom(missing) -: 1])", "missing"),
+        ("$bits(V[$realtime() +: 1])", "not an integer"),
     ] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
@@ -888,9 +926,19 @@ fn packed_struct_array_slice_base_keeps_a_failing_constant_call() {
             DataType::Error,
             "{expression}"
         );
-        assert!(!diagnostics.is_empty(), "{expression}: no diagnostic");
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|text| text.contains(message)),
+            "{expression}: {diagnostics:?}"
+        );
     }
     assert_eq!(eval_sv(&scope, "$left(V[pos +: 1])").to_i128(), Some(2));
+    assert_eq!(
+        eval_sv(&scope, "$left(V[runtime_base() +: 1])").to_i128(),
+        Some(2)
+    );
 }
 
 #[test]

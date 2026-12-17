@@ -199,7 +199,11 @@ impl Evaluator<'_> {
         }
         let disable_targets = match validate::body(function, declaring_scope) {
             Ok(targets) => targets,
-            Err((range, message)) => return self.error(range, message),
+            Err(validate::BodyError::Invalid(range, message)) => return self.error(range, message),
+            Err(validate::BodyError::VariableRead(range, message)) => {
+                self.diags.runtime_value_error(range, message);
+                return Self::poison();
+            }
         };
         // A declaration's initializer can call another constant function too.
         self.spendings.calls.set(self.spendings.calls.get() + 1);

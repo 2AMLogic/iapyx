@@ -17,6 +17,8 @@ pub struct Diagnostics {
     /// A budget stopped evaluation, even if its diagnostic was already emitted.
     /// An optional constant fold must propagate this failure to its caller.
     pub(crate) evaluation_limited: bool,
+    /// Errors caused solely by requesting the value of a runtime expression.
+    runtime_value_errors: usize,
     errors: Vec<Diagnostic>,
     unsupported: Vec<Diagnostic>,
 }
@@ -29,6 +31,19 @@ impl Diagnostics {
     /// Reports that the design breaks a rule of the language.
     pub fn error(&mut self, range: TextRange, message: impl Into<String>) {
         self.errors.push(Diagnostic::error(range, message));
+    }
+
+    pub(super) fn runtime_value_error(&mut self, range: TextRange, message: String) {
+        self.error(range, message);
+        self.runtime_value_errors += 1;
+    }
+
+    /// An optional constant fold may fall back to type checking when its
+    /// only errors came from reading runtime values.
+    pub(super) fn failed_constant_probe(&self) -> bool {
+        self.evaluation_limited
+            || !self.unsupported.is_empty()
+            || self.errors.len() != self.runtime_value_errors
     }
 
     /// Reports a construct iapyx does not read yet, in the words a reader
@@ -89,6 +104,7 @@ impl Diagnostics {
     /// Adds every diagnostic of `other` to this list.
     pub fn extend(&mut self, mut other: Diagnostics) {
         self.evaluation_limited |= other.evaluation_limited;
+        self.runtime_value_errors += other.runtime_value_errors;
         self.errors.append(&mut other.errors);
         self.unsupported.append(&mut other.unsupported);
     }

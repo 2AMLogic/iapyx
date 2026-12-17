@@ -638,7 +638,11 @@ impl Evaluator<'_> {
             }
             Binding::Value { ty, value } => {
                 if value.is_none() && want {
-                    return self.error(node.text_range(), variable_read(&names[..len].join(".")));
+                    self.diags.runtime_value_error(
+                        node.text_range(),
+                        variable_read(&names[..len].join(".")),
+                    );
+                    return Self::poison();
                 }
                 (ty, value)
             }
@@ -947,17 +951,10 @@ impl Evaluator<'_> {
     fn constant_slice_base(&mut self, base: &SyntaxNode) -> Result<Option<i128>, Evaluated> {
         let mut diagnostics = Diagnostics::new();
         let mut probe = self.in_scope(self.constant_scope);
+        probe.probing_slice_base = true;
         probe.diags = &mut diagnostics;
         let index = probe.index_for(base, true);
-        // A budget stop or a failing constant call keeps its diagnostic. A
-        // variable base only reports that it is a variable and falls back to
-        // the type alone.
-        let variable_only = diagnostics.unsupported_constructs().is_empty()
-            && diagnostics
-                .errors()
-                .iter()
-                .all(|diagnostic| diagnostic.message.contains("` is a variable: "));
-        if diagnostics.evaluation_limited || !(diagnostics.is_empty() || variable_only) {
+        if diagnostics.failed_constant_probe() {
             self.diags.extend(diagnostics);
             return Err(Self::poison());
         }
