@@ -919,19 +919,6 @@ impl Elaborator {
     }
 }
 
-pub(super) fn parameter_element(keyword: &str) -> Element {
-    match keyword {
-        "bit" => Element::Bit,
-        "byte" => Element::Byte,
-        "shortint" => Element::ShortInt,
-        "int" => Element::Int,
-        "longint" => Element::LongInt,
-        "integer" => Element::Integer,
-        "time" => Element::Time,
-        _ => Element::Logic,
-    }
-}
-
 struct RangeConstants<'a> {
     elaborator: &'a mut Elaborator,
     ctx: Ctx,

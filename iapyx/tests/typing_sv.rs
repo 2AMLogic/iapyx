@@ -2040,12 +2040,527 @@ fn keyed_assignment_patterns_require_constant_indices_inside_functions() {
     }
 }
 
+/// A keyed assignment pattern gives a constant of an unpacked struct type
+/// the value of each `member: value` entry to the member its key names,
+/// whatever the order of the entries, and the value of a `default` entry to
+/// every other member. Each value takes its member's declared type, so one
+/// `default` gives every member a value of its own type, and a `default` no
+/// member needs is not read. A key is the name of a member, whatever else
+/// the name is in the scope (IEEE 1800-2017 §10.9, §10.8).
+#[test]
+fn keyed_assignment_patterns_of_struct_constants() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; logic [7:0] c; } s_t; \
+         localparam s_t S = '{c: 8'h12, a: 5, default: 7}; \
+         localparam s_t T = '{default: 2}; \
+         localparam s_t U = '{b: 300, default: -1}; \
+         localparam s_t V = '{a: 1, b: 2, c: 3}; \
+         localparam s_t W = '{a: 1, b: 2, c: 3, default: 4}; \
+         typedef struct { real r; string s; logic [3:0] v; } t_t; \
+         localparam t_t X = '{s: \"x\", default: 1.5}; \
+         typedef struct { logic [3:0] a; logic [7:0] b; } q_t; \
+         localparam q_t Z = '{default: '1}; \
+         typedef struct { logic [3:0] a; } r_t; localparam r_t R = '{default: 'x}; \
+         localparam int a = 55; \
+         localparam s_t N = '{a: 1, default: 0}; \
+         localparam s_t CS = S; localparam int F = S.a * 100 + S.b * 10 + S.c; \
+         localparam int G = T.a * 100 + T.b * 10 + T.c; localparam int H = U.b * 10 + U.c; \
+         localparam int SUM = S.b + S.c; localparam int W3 = W.a * 100 + W.b * 10 + W.c;",
+    );
+    assert_eq!(
+        typed_sv(&scope, "S"),
+        scope.get("S").unwrap().ty().unwrap().clone()
+    );
+    assert_eq!(typed_sv(&scope, "S.a"), DataType::int());
+    assert_eq!(
+        typed_sv(&scope, "S.b"),
+        vector(ElementType::Byte, Sign::Signed, &[])
+    );
+    assert_eq!(typed_sv(&scope, "S.c"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(typed_sv(&scope, "X.r"), DataType::real());
+    assert_eq!(typed_sv(&scope, "X.s"), DataType::String);
+    for (expression, expected) in [
+        ("S.a", 5),
+        ("S.b", 7),
+        ("S.c", 18),
+        ("F", 588),
+        ("T.a", 2),
+        ("T.b", 2),
+        ("T.c", 2),
+        ("G", 222),
+        ("U.a", -1),
+        ("U.b", 44),
+        ("U.c", 255),
+        ("H", 695),
+        ("V.a", 1),
+        ("V.b", 2),
+        ("V.c", 3),
+        ("W.a", 1),
+        ("W.b", 2),
+        ("W.c", 3),
+        ("W3", 123),
+        // The name `a` is the member's here, not the parameter's.
+        ("N.a", 1),
+        ("N.b", 0),
+        ("N.c", 0),
+        ("CS.a", 5),
+        ("CS.c", 18),
+        // A real `default` rounds half away from zero in an integral member.
+        ("X.v", 2),
+        // An unbased `'1` fills each member of its own width.
+        ("Z.a", 15),
+        ("Z.b", 255),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    // The bytes of an `x` in the default of a four-state member.
+    assert_eq!(
+        eval_sv(&scope, "R.a").to_string(),
+        format!("4'b{}", "x".repeat(4))
+    );
+    // Both are 8 bits and one is unsigned: the sum is 8 bits, unsigned.
+    assert_eq!(eval_sv(&scope, "SUM").to_i128(), Some(25));
+    assert_eq!(eval_sv(&scope, "X.r"), Value::real(1.5));
+    assert_eq!(eval_sv(&scope, "X.s").as_str(), Some("x"));
+    // The members stand in the order of the declaration, whatever the order
+    // of the entries.
+    assert_eq!(
+        eval_sv(&scope, "S").to_string(),
+        format!(
+            "'{{{}, {}, {}}}",
+            Value::int(5, 32, Sign::Signed),
+            Value::int(7, 8, Sign::Signed),
+            Value::int(18, 8, Sign::Unsigned)
+        )
+    );
+    assert_eq!(
+        eval_sv(&scope, "T"),
+        Value::Struct(vec![
+            Value::int(2, 32, Sign::Signed),
+            Value::int(2, 8, Sign::Signed),
+            Value::int(2, 8, Sign::Unsigned),
+        ])
+    );
+    assert_eq!(eval_sv(&scope, "$bits(S)").to_i128(), Some(48));
+    // An escaped member is keyed by its name as it is written.
+    let scope = scope_of_sv(
+        "typedef struct { int \\a ; byte b; } e_t; \
+         localparam e_t E = '{\\a : 3, b: 4}; localparam int G = E.\\a + E.b;",
+    );
+    assert_eq!(eval_sv(&scope, "G").to_i128(), Some(7));
+}
+
+/// A constant function gives a local struct the same initializer semantics:
+/// a keyed pattern in the initializer of a declaration and in an assignment
+/// of the whole struct. An argument can supply an entry's value, and a
+/// constant of the scope the function was declared in is read as usual
+/// (IEEE 1800-2017 §10.9, §13.4).
+#[test]
+fn a_constant_function_initializes_a_local_struct_with_a_keyed_pattern() {
+    let scope = scope_of_sv(
+        "localparam N = 1; \
+         typedef struct { int a; byte b; logic [7:0] c; } s_t; \
+         function automatic int init(input int i); s_t L = '{b: i + 9, c: i, default: 4}; \
+         return L.a * 100 + L.b * 10 + L.c; endfunction \
+         function automatic int whole(); s_t L; L = '{c: 3, a: 1, default: 2}; \
+         return L.a * 100 + L.b * 10 + L.c; endfunction \
+         function automatic int by_argument(input int n); s_t L = '{a: n, default: n + 1}; \
+         return L.a * 10 + L.b; endfunction \
+         function automatic int conv(); s_t L = '{default: 300}; return L.a * 10 + L.c; endfunction \
+         function automatic int outer(); s_t L = '{b: N + 1, default: N}; return L.a * 10 + L.b; endfunction \
+         function automatic int copy(input int i); s_t L = '{default: i}; s_t M = L; \
+         return M.a * 100 + M.b * 10 + M.c; endfunction",
+    );
+    for (call, expected) in [
+        ("init(0)", 490),
+        ("init(1)", 501),
+        ("whole()", 123),
+        ("by_argument(5)", 56),
+        ("conv()", 3044),
+        ("outer()", 12),
+        ("copy(7)", 777),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+    }
+}
+
+/// A `default` entry is read for the members it gives a value to, and not
+/// at all when every member has an entry of its own.
+#[test]
+fn keyed_assignment_pattern_reads_a_struct_default_only_if_needed() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } s_t; \
+         function automatic int countdown(input int n); if (n == 0) return 0; return countdown(n - 1); endfunction \
+         localparam s_t A = '{a: 1, b: 2, default: countdown(70)}; \
+         localparam s_t B = '{a: countdown(3), default: countdown(3)};",
+    );
+    assert_eq!(eval_sv(&scope, "A.b").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "B.a").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "B.b").to_i128(), Some(0));
+}
+
+/// A keyed pattern for a struct counts the bytes of each string a member
+/// takes, from its entry or from the `default`, before the constant is
+/// built, as one for an array does.
+#[test]
+fn keyed_assignment_pattern_charges_for_the_strings_of_a_struct() {
+    let bytes = "x".repeat(2048);
+    let strings = |count: usize| {
+        (0..count)
+            .map(|index| format!("string m{index}; "))
+            .collect::<String>()
+    };
+    let scope = scope_of_sv(&format!(
+        "localparam string S = \"{bytes}\", Longer = \"{bytes}x\"; \
+         typedef struct {{ {} }} a_t; localparam a_t A = '{{default: S}}; \
+         typedef struct {{ {} int n; }} b_t; localparam b_t B = '{{m0: Longer, default: S}};",
+        strings(64),
+        strings(63),
+    ));
+    // 64 strings of 2048 bytes are 2^20 bits exactly.
+    assert_eq!(eval_sv(&scope, "A.m63").as_str(), Some(bytes.as_str()));
+    assert_eq!(
+        eval_sv(&scope, "B.m0").as_str(),
+        Some(format!("{bytes}x").as_str())
+    );
+    assert_eq!(eval_sv(&scope, "B.m62").as_str(), Some(bytes.as_str()));
+    // A string assigned to an `int` keeps its low 32 bits.
+    assert_eq!(eval_sv(&scope, "B.n").to_i128(), Some(0x7878_7878));
+
+    for (declarations, bits) in [
+        (
+            format!(
+                "typedef struct {{ {} }} a_t; localparam a_t A = '{{default: S}};",
+                strings(65)
+            ),
+            1_064_960,
+        ),
+        (
+            format!(
+                "typedef struct {{ {} }} a_t; localparam a_t A = '{{m0: Longer, default: S}};",
+                strings(64)
+            ),
+            1_048_584,
+        ),
+    ] {
+        let source = format!(
+            "module m; localparam string S = \"{bytes}\", Longer = \"{bytes}x\"; {declarations} endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0]
+                .message
+                .contains(&format!("the constant would be {bits} bits wide")),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert!(scope.get("A").is_none());
+    }
+}
+
+/// A keyed assignment pattern for a struct shall name each member once,
+/// with its name alone, and shall give every other member a `default`
+/// (IEEE 1800-2017 §10.9). An entry that breaks a rule is an error at the
+/// entry: at its key, or at its value when the value cannot take its
+/// member's type; members that no entry and no `default` give a value are
+/// one error at the pattern.
+#[test]
+fn keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern() {
+    for (declarations, reported, message) in [
+        (
+            "localparam s_t S = '{z: 1, default: 0};",
+            "z",
+            "`z` does not name a member of `struct { int a, byte b, logic [7:0] c }`",
+        ),
+        (
+            "localparam s_t S = '{1 + 1: 2, a: 1, default: 0};",
+            "1 + 1",
+            "does not name a member of",
+        ),
+        (
+            "localparam int a = 1; localparam s_t S = '{a + 0: 2, default: 0};",
+            "a + 0",
+            "does not name a member of",
+        ),
+        (
+            "localparam s_t S = '{s_t.a: 2, b: 1, default: 0};",
+            "s_t.a",
+            "does not name a member of",
+        ),
+        (
+            "localparam s_t S = '{default: 1, a: 2, default: 3};",
+            "default: 3",
+            "the assignment pattern has a `default` entry already",
+        ),
+        (
+            "localparam s_t S = '{a: 1};",
+            "'{a: 1}",
+            "the assignment pattern gives no value to members `b` and `c` of `struct { int a, byte b, logic [7:0] c }` and has no `default`",
+        ),
+        (
+            "localparam s_t S = '{c: 1};",
+            "'{c: 1}",
+            "gives no value to members `a` and `b` of",
+        ),
+        (
+            "typedef struct { int a; byte b; logic [3:0] c; bit d; } t_t; localparam t_t T = '{c: 1};",
+            "'{c: 1}",
+            "gives no value to members `a`, `b` and `d` of",
+        ),
+        (
+            "localparam int Z[2] = '{1, 2}; localparam s_t S = '{a: Z, default: 0};",
+            "Z",
+            "`Z` is a value of type `int $ [0:1]`, and this element of the assignment pattern has type `int`",
+        ),
+        (
+            "localparam int Z[2] = '{1, 2}; localparam s_t S = '{a: 1, b: 2, default: Z};",
+            "Z",
+            "this element of the assignment pattern has type `logic [7:0]`",
+        ),
+        (
+            "typedef struct { string s; int a; } t_t; localparam t_t T = '{default: 1.5};",
+            "1.5",
+            "`1.5` is a value of type `real`, and this element of the assignment pattern has type `string`",
+        ),
+        (
+            "typedef struct { int a; string s; } t_t; localparam t_t T = '{default: 1.5};",
+            "1.5",
+            "this element of the assignment pattern has type `string`",
+        ),
+        (
+            "typedef enum logic [1:0] { RED, BLUE } color_t; typedef struct { int a; color_t c; } t_t; \
+             localparam t_t T = '{default: 2'd3};",
+            "2'd3",
+            "`2'd3` is a value of type `logic [1:0]`, and this element of the assignment pattern has type `enum logic [1:0] { RED, BLUE }`",
+        ),
+        (
+            "int i; localparam s_t S = '{a: i, default: 0};",
+            "i",
+            "`i` is a variable",
+        ),
+        (
+            "int i; localparam s_t S = '{a: 1, default: i};",
+            "i",
+            "`i` is a variable",
+        ),
+        (
+            "localparam s_t S = '{a: 1, default: missing};",
+            "missing",
+            "`missing` is not a name this scope knows",
+        ),
+    ] {
+        let source = format!(
+            "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{declarations}\nendmodule\n"
+        );
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains(message),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+            reported,
+            "{declarations}: {}",
+            errors[0].message
+        );
+    }
+    // A member named twice is an error at the second of the two keys.
+    let source = "module m;\ntypedef struct { int a; byte b; } s_t;\nlocalparam s_t S = '{a: 1, b: 2, a: 3};\nendmodule\n";
+    let parse = iapyx_syntax::Language::SystemVerilog.parse(source);
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    let errors = diagnostics.errors();
+    assert_eq!(errors.len(), 1, "{:?}", diagnostics.messages());
+    assert_eq!(
+        errors[0].message,
+        "two entries of the assignment pattern give a value to member `a` of `struct { int a, byte b }`"
+    );
+    let start = errors[0].range.start.as_usize();
+    assert_eq!(&source[start..errors[0].range.end.as_usize()], "a");
+    assert!(source[..start].ends_with("b: 2, "));
+    assert!(scope.get("S").is_none());
+    // In the body of a constant function the same rules hold, and the
+    // call that runs it gives no value.
+    for (function, message) in [
+        (
+            "function automatic int f(); s_t L = '{a: 1}; return L.b; endfunction",
+            "gives no value to members `b` and `c` of",
+        ),
+        (
+            "function automatic int f(); s_t L; L = '{a: 1, c: 2, a: 3, default: 0}; return L.a; endfunction",
+            "two entries of the assignment pattern give a value to member `a`",
+        ),
+        (
+            "function automatic int f(); s_t L = '{d: 1, default: 0}; return L.a; endfunction",
+            "`d` does not name a member of",
+        ),
+        (
+            "function automatic int f(); s_t L = '{default: 1, a: 2, default: 3}; return L.a; endfunction",
+            "the assignment pattern has a `default` entry already",
+        ),
+    ] {
+        let source = format!(
+            "module m;\ntypedef struct {{ int a; byte b; logic [7:0] c; }} s_t;\n{function};\nlocalparam P = f();\nendmodule\n"
+        );
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get("P").is_none(), "{function}");
+        assert_eq!(
+            diagnostics.errors().len(),
+            1,
+            "{function}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            diagnostics.errors()[0].message.contains(message),
+            "{function}: {}",
+            diagnostics.errors()[0].message
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty());
+    }
+}
+
+/// Of what a pattern writes that is not read or is wrong, the first of
+/// these is reported: the form of the keys, then the form of a value, and
+/// only then the count of a positional pattern or the entries of a keyed
+/// one.
+#[test]
+fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
+    for (declarations, construct, message) in [
+        (
+            "localparam int A[2] = '{'{1, 2}, '{3, 4}, '{5}};",
+            "'{1, 2}",
+            "a nested assignment pattern",
+        ),
+        (
+            "localparam int A[3] = '{'{1, 2}, 2};",
+            "'{1, 2}",
+            "a nested assignment pattern",
+        ),
+        (
+            "localparam int A[2] = '{0: '{1}, 2};",
+            "2",
+            "an assignment pattern that mixes values with no key and entries with a key",
+        ),
+        (
+            "localparam int A[2] = '{int: '{1}, 2};",
+            "int: '{1}",
+            "a type as the key of an assignment pattern",
+        ),
+        (
+            "localparam int A[2] = '{0: '{1}, 2: 3};",
+            "'{1}",
+            "a nested assignment pattern",
+        ),
+        (
+            "localparam int A[2] = '{0: '{1}, default: 0};",
+            "'{1}",
+            "a nested assignment pattern",
+        ),
+        (
+            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{1, '{2, 3}, 4};",
+            "'{2, 3}",
+            "a nested assignment pattern",
+        ),
+        (
+            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{a: 1, b: '{2, 3}};",
+            "'{2, 3}",
+            "a nested assignment pattern",
+        ),
+        (
+            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{b: '{2, 3}, c: 1, default: 0};",
+            "'{2, 3}",
+            "a nested assignment pattern",
+        ),
+        (
+            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{b: '{2, 3}, a: 1, default: 2, default: 3};",
+            "'{2, 3}",
+            "a nested assignment pattern",
+        ),
+    ] {
+        let source = format!("module m;\n{declarations}\nendmodule\n");
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        let unsupported = diagnostics.unsupported_constructs();
+        assert_eq!(
+            unsupported.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            unsupported[0].message.contains(message),
+            "{declarations}: {}",
+            unsupported[0].message
+        );
+        assert_eq!(
+            &source[unsupported[0].range.start.as_usize()..unsupported[0].range.end.as_usize()],
+            construct,
+            "{declarations}: the range is not `{construct}`"
+        );
+    }
+}
+
 /// The other forms of assignment pattern are not read yet: one that mixes
-/// values with no key and keyed entries, a data type or a struct member's
-/// name as a key, a `default` for a struct, a replication, a nested
-/// pattern, a pattern for a value of another type, and a pattern with no
-/// type from its context. Each is reported as unsupported where it is
-/// written.
+/// values with no key and keyed entries, a data type as a key, a
+/// replication, a nested pattern, a pattern for a value of another type,
+/// and a pattern with no type from its context. Each is reported as
+/// unsupported where it is written.
 #[test]
 fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
     for (declarations, construct, message) in [
@@ -2070,6 +2585,11 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
             "an assignment pattern that mixes values with no key and entries with a key",
         ),
         (
+            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{a: 1, default: 2, 3};",
+            "3",
+            "an assignment pattern that mixes values with no key and entries with a key",
+        ),
+        (
             "localparam int A[2] = '{int: 1, default: 0};",
             "int: 1",
             "a type as the key of an assignment pattern",
@@ -2085,19 +2605,9 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
             "a type as the key of an assignment pattern",
         ),
         (
-            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{a: 1, b: 2};",
-            "a: 1",
-            "a member name as the key of an assignment pattern",
-        ),
-        (
             "typedef struct { int a; byte b; } s_t; localparam s_t S = '{int: 1, byte: 2};",
             "int: 1",
             "a type as the key of an assignment pattern",
-        ),
-        (
-            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{default: 2};",
-            "default: 2",
-            "a `default` value in an assignment pattern for a struct",
         ),
         (
             "localparam int A[2][2] = '{0: '{1, 2}, 1: '{3, 4}};",
@@ -2117,6 +2627,16 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
         (
             "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{1, '{2, 3}};",
             "'{2, 3}",
+            "a nested assignment pattern",
+        ),
+        (
+            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{b: '{2, 3}, a: 1};",
+            "'{2, 3}",
+            "a nested assignment pattern",
+        ),
+        (
+            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{default: '{1, 2}};",
+            "'{1, 2}",
             "a nested assignment pattern",
         ),
         (
@@ -2216,13 +2736,15 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
 
 /// The initializer of a variable or a net is typed, not evaluated: a
 /// positional assignment pattern in one has its values typed in the types
-/// of the elements, and its count and kinds are checked.
+/// of the elements, and its count and kinds are checked; a keyed one for a
+/// struct has each value typed in the member's type and its keys checked.
 #[test]
 fn assignment_patterns_type_the_initializers_of_variables() {
     let scope = scope_of_sv(
         "typedef struct { int a; byte b; } s_t; int k; \
          int V[2] = '{1, k}; s_t S = '{k, 2}; wire WB[2] = '{1, 1}; \
-         real R[2] = '{k, 2.5}; byte W[3] = '{1: k, default: k}; wire [3:0] U[2] = '{0: k, default: 1};",
+         real R[2] = '{k, 2.5}; byte W[3] = '{1: k, default: k}; wire [3:0] U[2] = '{0: k, default: 1}; \
+         s_t SK = '{b: k, default: k}; s_t SD = '{default: k};",
     );
     assert_eq!(
         scope.get("V").unwrap().ty().unwrap().to_string(),
@@ -2230,6 +2752,15 @@ fn assignment_patterns_type_the_initializers_of_variables() {
     );
     assert_eq!(typed_sv(&scope, "V[1]"), DataType::int());
     assert_eq!(typed_sv(&scope, "S.a"), DataType::int());
+    assert_eq!(
+        typed_sv(&scope, "SK.b"),
+        vector(ElementType::Byte, Sign::Signed, &[])
+    );
+    assert_eq!(
+        typed_sv(&scope, "SD.b"),
+        vector(ElementType::Byte, Sign::Signed, &[])
+    );
+    assert_eq!(typed_sv(&scope, "SD.a"), DataType::int());
     assert_eq!(typed_sv(&scope, "WB[0]"), DataType::logic());
     assert_eq!(
         typed_sv(&scope, "W[2]"),
@@ -2258,6 +2789,22 @@ fn assignment_patterns_type_the_initializers_of_variables() {
         (
             "int E[2] = '{0: 1};",
             "gives no value to element `1` of `int $ [0:1]` and has no `default`",
+        ),
+        (
+            "typedef struct { int a; byte b; } s_t; s_t SE = '{a: 1};",
+            "gives no value to member `b` of `struct { int a, byte b }` and has no `default`",
+        ),
+        (
+            "typedef struct { int a; byte b; } s_t; s_t SZ = '{z: 1, default: 0};",
+            "`z` does not name a member of `struct { int a, byte b }`",
+        ),
+        (
+            "typedef struct { int a; byte b; } s_t; s_t SR = '{a: 1, a: 2, default: 0};",
+            "two entries of the assignment pattern give a value to member `a`",
+        ),
+        (
+            "typedef struct { string s; int a; } t_t; t_t SS = '{default: 1.5};",
+            "this element of the assignment pattern has type `string`",
         ),
     ] {
         let source = format!("module m;\n{declaration}\nendmodule\n");

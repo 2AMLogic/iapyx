@@ -1130,6 +1130,169 @@ fn integral_casts_use_context_and_clog2_uses_the_full_unsigned_vector() {
     }
 }
 
+/// The element, bits, signing and state of an integral parameter type
+/// that has no packed range.
+fn integral(
+    ty: &super::param::ResolvedType,
+) -> (crate::design::Element, u32, iapyx_value::Sign, bool) {
+    match ty {
+        super::param::ResolvedType::Integral {
+            width,
+            sign,
+            range: None,
+            two_state,
+            element,
+        } => (*element, *width, *sign, *two_state),
+        other => panic!("not an integral type without a range: {other:?}"),
+    }
+}
+
+#[test]
+fn each_integer_type_keyword_gives_its_width_signing_and_state_to_parameters_and_casts() {
+    use crate::design::Element;
+    use iapyx_value::Sign;
+
+    // An integer type keyword with the element it names, its bits, whether a
+    // declaration signs it unless it says otherwise, and whether it holds
+    // `x` or `z` (IEEE 1800 §6.3). `reg` is `logic`.
+    for (keyword, element, width, signed, two_state) in [
+        ("bit", Element::Bit, 1, false, true),
+        ("logic", Element::Logic, 1, false, false),
+        ("reg", Element::Logic, 1, false, false),
+        ("byte", Element::Byte, 8, true, true),
+        ("shortint", Element::ShortInt, 16, true, true),
+        ("int", Element::Int, 32, true, true),
+        ("longint", Element::LongInt, 64, true, true),
+        ("integer", Element::Integer, 32, true, false),
+        ("time", Element::Time, 64, false, false),
+    ] {
+        let sign = |signed: bool| {
+            if signed {
+                Sign::Signed
+            } else {
+                Sign::Unsigned
+            }
+        };
+        let other_sign = if signed { "unsigned" } else { "signed" };
+        let source = [
+            "module top;".to_owned(),
+            format!("  localparam {keyword} P = -1;"),
+            format!("  localparam {keyword} {other_sign} O = -1;"),
+            format!("  localparam {keyword} Z = 'z;"),
+            format!("  localparam {keyword} X = 'x;"),
+            format!("  localparam C = {keyword}'(-1);"),
+            format!("  localparam D = {keyword}'(8'd255 + 8'd1);"),
+            format!("  localparam E = {keyword}'('z);"),
+            "endmodule".to_owned(),
+        ]
+        .join("\n");
+        let design = design(&source);
+        assert!(
+            design.diagnostics.is_empty(),
+            "{keyword}: {}",
+            design.render_diagnostics()
+        );
+        let scope = design.find("top").unwrap();
+        let parameter = |name: &str| design.parameter(scope, name).unwrap();
+        // A declared parameter keeps the keyword's element with its bits,
+        // its signing and its state.
+        for (name, signed) in [("P", signed), ("O", !signed), ("Z", signed), ("X", signed)] {
+            assert_eq!(
+                integral(&parameter(name).ty),
+                (element, width, sign(signed), two_state),
+                "{keyword} {name}"
+            );
+        }
+        // `-1` read with the keyword's width and signing.
+        let all_ones = (1u128 << width) - 1;
+        let minus_one = |signed: bool| {
+            if signed {
+                "-1".to_owned()
+            } else {
+                all_ones.to_string()
+            }
+        };
+        // The cast's operand is read in the keyword's width: the carry of
+        // `255 + 1` survives only where 256 fits.
+        let carried = (256 % (1u128 << width)).to_string();
+        // A two-state keyword reads `x` and `z` as 0.
+        let unknown = |bit: &str| {
+            if two_state {
+                "0".to_owned()
+            } else {
+                bit.to_owned()
+            }
+        };
+        for (name, expected) in [
+            ("P", minus_one(signed)),
+            ("O", minus_one(!signed)),
+            ("C", minus_one(signed)),
+            ("D", carried),
+            ("Z", unknown("z")),
+            ("X", unknown("x")),
+            ("E", unknown("z")),
+        ] {
+            assert_eq!(
+                parameter(name).value.format_decimal(),
+                expected,
+                "{keyword} {name}"
+            );
+        }
+    }
+    // A packed range takes its state from the vector type keyword it
+    // follows.
+    for (keyword, value) in [("bit", "2"), ("logic", "x"), ("reg", "x")] {
+        let design = design(&format!(
+            "module top; localparam {keyword} [1:0] R = 2'b1x; endmodule\n"
+        ));
+        assert!(
+            design.diagnostics.is_empty(),
+            "{keyword}: {}",
+            design.render_diagnostics()
+        );
+        assert_eq!(decimal(&design, "top", "R"), value, "{keyword}");
+    }
+}
+
+#[test]
+fn casts_to_a_signing_a_real_a_string_and_no_integer_type_keep_their_own_paths() {
+    let one = |cast: &str| design(&format!("module top; localparam E = {cast}; endmodule\n"));
+    // A signing, a real and a string each cast a number their own way.
+    for (cast, value) in [
+        ("signed'(3)", "3"),
+        ("unsigned'(-1)", "4294967295"),
+        ("real'(3)", "3"),
+        ("string'(65)", "A"),
+    ] {
+        let design = one(cast);
+        assert_eq!(decimal(&design, "top", "E"), value, "{cast}");
+        assert!(
+            design.diagnostics.is_empty(),
+            "{cast}: {}",
+            design.render_diagnostics()
+        );
+    }
+    // Only a keyword that names an integer type coerces a number through
+    // its element, and it takes a number only: a string stays unread by it.
+    for cast in [
+        "int'(\"ab\")",
+        "real'(\"ab\")",
+        "shortreal'(3)",
+        "realtime'(3)",
+        "event'(3)",
+        "void'(3)",
+        "chandle'(3)",
+    ] {
+        let design = one(cast);
+        assert_eq!(decimal(&design, "top", "E"), "<error>", "{cast}");
+        assert_eq!(
+            design.render_diagnostics(),
+            "top.sv:1:28: error: not supported yet in a constant expression: this cast\n",
+            "{cast}"
+        );
+    }
+}
+
 #[test]
 fn a_defparam_in_a_discarded_generate_branch_does_not_reach_its_replacement() {
     let design = design(concat!(
