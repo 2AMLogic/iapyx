@@ -159,8 +159,8 @@ const PROBES: [Probe; 26] = [
     },
     Probe {
         section: "§10.9",
-        construct: "type key for an array",
-        source: "localparam int A[2] = '{int: 1, default: 0};",
+        construct: "type key with a select",
+        source: "typedef int T; localparam int A[2] = '{T[1:0]: 1, default: 0};",
     },
     Probe {
         section: "§10.9",
