@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use iapyx_syntax::ast::FunctionDecl;
+use iapyx_syntax::TextRange;
 
 use crate::typing::data_type::DataType;
 use crate::typing::time::TimeScale;
@@ -95,6 +96,8 @@ pub enum ConstantName {
     ConstantOrType,
     /// A net, variable or port has a type, but its value is unavailable.
     Variable,
+    /// A specify parameter whose type is visible but whose value is unavailable.
+    Specparam,
     /// An unknown name or a declaration outside the value/type namespace.
     Other,
 }
@@ -107,6 +110,17 @@ pub trait Resolver {
     /// In each scope, equivalent escaped and plain identifiers name the
     /// same binding before lookup continues in the parent.
     fn lookup(&self, path: &[&str]) -> Option<Binding>;
+
+    /// Reports an ordering error when a declaration must precede this reference.
+    fn reference_error(&self, _name: &str, _at: TextRange) -> Option<String> {
+        None
+    }
+
+    /// Looks up a binding for a type-only expression. Lazy resolvers can
+    /// leave initializers unevaluated when the declaration supplies a type.
+    fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
+        self.lookup(path)
+    }
 
     /// Classifies a free name without requiring its parameter value. A lazy
     /// resolver can validate an untaken branch without evaluating that branch.
@@ -153,6 +167,14 @@ pub trait Resolver {
 }
 
 impl Resolver for &dyn Resolver {
+    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
+        (**self).reference_error(name, at)
+    }
+
+    fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
+        (*self).lookup_type(path)
+    }
+
     fn constant_name(&self, name: &str) -> ConstantName {
         (**self).constant_name(name)
     }

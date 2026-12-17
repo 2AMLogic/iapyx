@@ -21,6 +21,7 @@ use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 use super::param;
 use super::value::Value;
 use crate::typing::literal::digits;
+use crate::typing::system::clog2_of;
 
 /// What an expression may ask of the scope it is written in.
 pub trait Constants {
@@ -33,6 +34,14 @@ pub trait Constants {
     /// not a parameter may still be read another way, as a data type.
     fn lookup(&mut self, name: &str) -> Option<Value> {
         let _ = name;
+        None
+    }
+
+    /// Size of a type-only query involving a specparam (IEEE 1800 §20.6.2).
+    fn specparam_bits(
+        &mut self,
+        _node: &SyntaxNode,
+    ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         None
     }
 
@@ -54,7 +63,11 @@ pub trait Constants {
     }
 
     /// Reports an error at `node`.
-    fn report(&mut self, node: &SyntaxNode, message: String);
+    fn report(&mut self, node: &SyntaxNode, message: String) {
+        self.report_range(node.text_range(), message);
+    }
+
+    fn report_range(&mut self, range: TextRange, message: String);
 
     fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
         self.unsupported(node, what);
@@ -1170,11 +1183,25 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     let Some(argument) = argument.node() else {
         return Value::Error;
     };
+    if name == "$bits" {
+        if let Some(bits) = cx.specparam_bits(argument) {
+            return match bits {
+                Ok(width) => Value::integer(i128::from(width)),
+                Err(diagnostic) => {
+                    cx.report_range(diagnostic.range, diagnostic.message);
+                    Value::Error
+                }
+            };
+        }
+    }
     let value = eval(cx, argument);
     match value {
         Value::Error => Value::Error,
         _ if name == "$clog2" => match value {
-            Value::Int(bits, _) => clog2(&bits),
+            Value::Int(bits, _) => match clog2_of(&bits) {
+                Some(logarithm) => Value::integer(logarithm),
+                None => Value::Int(Vec4::unknown(32), Sign::Signed),
+            },
             Value::Real(real) => Value::integer(
                 round_real(real)
                     .saturating_sub(1)
@@ -1207,22 +1234,6 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     }
 }
 
-/// The argument is unsigned. The highest set bit is the result for a power
-/// of two. Any lower set bit rounds the logarithm up by one.
-fn clog2(bits: &Vec4) -> Value {
-    if !bits.is_two_state() {
-        return Value::Int(Vec4::unknown(32), Sign::Signed);
-    }
-    let lanes = bits.one_plane();
-    let Some(index) = lanes.iter().rposition(|&lane| lane != 0) else {
-        return Value::integer(0);
-    };
-    let lane = lanes[index];
-    let high_bit = index as i128 * 64 + i128::from(lane.ilog2());
-    let round_up = !lane.is_power_of_two() || lanes[..index].iter().any(|&lower| lower != 0);
-    Value::integer(high_bit + i128::from(round_up))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1240,7 +1251,7 @@ mod tests {
             None
         }
 
-        fn report(&mut self, _node: &SyntaxNode, message: String) {
+        fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {
             self.0.push(message);
         }
     }
