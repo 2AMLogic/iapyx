@@ -2480,6 +2480,502 @@ fn a_constant_function_assigns_a_member_of_a_struct() {
     }
 }
 
+/// A `foreach` in a constant function gives each loop variable, in nested
+/// loops, the indices of one dimension of its array, from the left bound of
+/// the declared range to its right bound, and runs the body once for each:
+/// over a fixed-size array of one, two or three dimensions, over a
+/// descending, an ascending or a negative range, over an argument, over a
+/// constant of the scope, over a member of a struct or an element of an
+/// array a path names, and over the packed dimensions of an integral value,
+/// an integer atom type having the implicit range of its width. An empty
+/// loop variable skips its dimension, fewer loop variables than dimensions
+/// iterate the first ones only, and a header that names none runs the body
+/// not at all. The loop variable is an `int` of the loop alone: it shadows
+/// a local for the body and is restored after, and its value at the end of
+/// a pass gives the next index. `break`, `continue`, `return` and `disable`
+/// leave the loop as they leave any other (IEEE 1800-2017 §6.3.2, §12.7.5,
+/// §13.4).
+#[test]
+fn a_constant_function_iterates_with_foreach() {
+    let scope = scope_of_sv(
+        "localparam int A[0:3] = '{3, 5, 7, 9}; localparam int B[0:1][0:2] = '{'{1, 2, 3}, '{4, 5, 6}}; \
+         localparam int A3[3] = '{1, 2, 3}; \
+         typedef enum logic [1:0] { e0, e1 } e2_t; typedef struct { int x[2]; int y; } s_t; \
+         function automatic int fe_fill(); int L[4]; int s = 0; foreach (L[i]) begin L[i] = i * i; s += L[i]; end \
+         return s; endfunction \
+         function automatic int fe_desc(); int L[5:1]; int s = 0; \
+         foreach (L[i]) begin L[i] = i * 10; s = s * 100 + i; end return s; endfunction \
+         function automatic int fe_desc_elems(); int L[5:1]; foreach (L[i]) L[i] = i * 10; \
+         return L[1] * 1000 + L[5]; endfunction \
+         function automatic int fe_asc_elems(); int L[1:5]; foreach (L[i]) L[i] = i * 10; \
+         return L[1] * 1000 + L[5]; endfunction \
+         function automatic int fe_neg(); int L[-2:1]; int s = 0; \
+         foreach (L[i]) begin L[i] = -i; s = s * 10 + (i + 3); end return s; endfunction \
+         function automatic int fe_two_d(); int L[0:1][0:2]; int s = 0; \
+         foreach (L[i, j]) begin L[i][j] = i * 3 + j; s = s * 10 + L[i][j]; end return s; endfunction \
+         function automatic int fe_desc_two(); int L[1:0][2:1]; int n = 0; \
+         foreach (L[i, j]) n = n * 10 + (i * 10 + j); return n; endfunction \
+         function automatic int fe_skip(); int L[0:1][0:2]; int s = 0; L[1][0] = 4; L[1][1] = 5; L[1][2] = 6; \
+         foreach (L[, j]) s = s * 10 + L[1][j]; return s; endfunction \
+         function automatic int fe_outer_only(); int L[0:1][0:2]; int s = 0; \
+         foreach (L[i]) s = s * 10 + i + 7; return s; endfunction \
+         function automatic int fe_three_d(); int L[0:1][1:2][3:3]; int s = 0; L[0][1][3] = 1; L[0][2][3] = 2; \
+         L[1][1][3] = 3; L[1][2][3] = 4; foreach (L[i, j, k]) s = s * 10 + L[i][j][k]; return s; endfunction \
+         function automatic int fe_skip_middle(); int L[0:1][0:2][0:1]; int s = 0; \
+         foreach (L[i, j, ]) begin L[i][j][1] = i * 10 + j; s = s * 100 + L[i][j][1]; end return s; endfunction \
+         function automatic int fe_skip_ends(); int L[0:1][0:2][0:1]; int s = 0; \
+         foreach (L[, j, k]) begin L[1][j][k] = j * 10 + k; s += L[1][j][k]; end return s; endfunction \
+         function automatic int fe_nested(); int L[0:2][0:2]; int s = 0; \
+         foreach (L[i]) begin foreach (L[j]) L[i][j] = i * j; end foreach (L[i, j]) s += L[i][j]; return s; endfunction \
+         function automatic int fe_brk(); int L[0:5]; int s = 0; \
+         foreach (L[i]) begin if (i == 2) continue; if (i == 4) break; L[i] = i; s += i; end return s * 10 + L[3]; endfunction \
+         function automatic int fe_ret(); int L[0:5]; \
+         foreach (L[i]) begin L[i] = i; if (i == 3) return L[i] * 10; end return -1; endfunction \
+         function automatic int fe_break_outer(); int L[2][2]; int n = 0; \
+         foreach (L[i]) begin foreach (L[j]) begin if (j == 1) break; n++; end end return n; endfunction \
+         function automatic int fe_continue_inner(); int L[2][2]; int n = 0; \
+         foreach (L[i, j]) begin if (j == 0) continue; n++; end return n; endfunction \
+         function automatic int fe_disable(); int L[4]; int n = 0; \
+         begin : blk foreach (L[i]) begin if (i == 2) disable blk; n++; end end return n; endfunction \
+         function automatic int fe_shadow(); byte b[0:2]; int i = 100; int s = 0; \
+         foreach (b[i]) begin b[i] = i + 1; s += i; end return s * 100 + i + b[2]; endfunction \
+         function automatic int fe_redeclare(); int L[3]; int n = 0; \
+         foreach (L[i]) begin int i = 9; n += i; end foreach (L[i]) n += i; return n; endfunction \
+         function automatic int fe_param_shadow(); localparam int k = 7; int L[2]; int s = 0; \
+         foreach (L[k]) s += k; return s * 10 + k; endfunction \
+         function automatic int fe_outer(); int s = 0; foreach (A[i]) s += A[i]; return s; endfunction \
+         function automatic int fe_outer_two(); int s = 0; foreach (B[i, j]) s = s * 10 + B[i][j]; return s; endfunction \
+         function automatic int fe_arg(input int a[3]); int s = 0; foreach (a[i]) s = s * 10 + a[i]; return s; endfunction \
+         function automatic int fe_element_path(); int L[0:1][0:2]; int n = 0; L[1][0] = 5; L[1][1] = 6; L[1][2] = 7; \
+         foreach (L[1][j]) n = n * 10 + L[1][j]; return n; endfunction \
+         function automatic int fe_member_path(); s_t s; int n = 0; s.x[0] = 3; s.x[1] = 4; \
+         foreach (s.x[i]) n = n * 10 + s.x[i]; return n; endfunction \
+         function automatic int fe_packed(); logic [3:0][7:0] v; int s; v = 32'h12345678; s = 0; \
+         foreach (v[i]) s += v[i]; return s; endfunction \
+         function automatic int fe_atom(); int v; int n = 0; foreach (v[i]) n += i; return n; endfunction \
+         function automatic int fe_long(); longint v; int n = 0; foreach (v[i]) n++; return n; endfunction \
+         function automatic int fe_vec(); logic [3:0] v; int n = 0; foreach (v[i]) n = n * 10 + i; return n; endfunction \
+         function automatic int fe_enum(); e2_t e; int n = 0; foreach (e[i]) n = n * 10 + i; return n; endfunction \
+         function automatic int fe_empty_body(); int L[3]; int n = 0; foreach (L[i]) ; foreach (L[i]) n++; return n; endfunction \
+         function automatic int fe_one(); int L[2:2]; int n = 0; \
+         foreach (L[i]) begin L[i] = i * 3; n = n * 10 + i; end return n * 10 + L[2]; endfunction \
+         function automatic int fe_no_variable(); int L[2]; int n = 7; foreach (L[]) n++; foreach (L[,]) n++; return n; endfunction \
+         function automatic int fe_trailing(); int L[2]; int n = 0; foreach (L[i,]) n++; return n; endfunction \
+         function automatic int fe_modified(); int L[0:5]; int n = 0; \
+         foreach (L[i]) begin L[i] = i; n = n * 10 + i; i = i + 2; end return n; endfunction \
+         function automatic int fe_modified_back(); int L[0:3]; int n = 0; int done = 0; \
+         foreach (L[i]) begin n = n * 10 + i; if (i == 1 && !done) begin done = 1; i = i - 2; end end return n; endfunction \
+         function automatic int fe_whole(); int L[3] = '{7, 8, 9}; int n = 0; \
+         foreach (L[i]) L[i] = L[i] * 10; foreach (L[i]) n = n * 100 + L[i]; return n; endfunction \
+         function automatic int fe_str_elt(); string S[2]; int n = 0; \
+         foreach (S[i]) begin S[i] = \"ab\"; n++; end return n * 10 + (S[1] == \"ab\"); endfunction \
+         function automatic int fe_real_elt(); real R[2]; int n = 0; \
+         foreach (R[i]) begin R[i] = 2.5; n++; end return n * 10 + (R[1] == 2.5); endfunction \
+         function automatic int fe_two_state(); bit [3:0] L[2]; foreach (L[i]) L[i] = 4'b1x0z; return {L[0], L[1]}; endfunction \
+         function automatic int fe_element_bits(); int L[2]; int n = 0; foreach (L[i, j]) n++; return n; endfunction \
+         function automatic int fe_element_rows(); logic [3:0] L[2]; int n = 0; \
+         foreach (L[i, j]) n = n * 10 + i * 10 + j; return n; endfunction \
+         function integer fe_old; input integer x; integer a [0:2]; integer s; \
+         begin s = 0; foreach (a[i]) begin a[i] = i + x; s = s + a[i]; end fe_old = s; end endfunction",
+    );
+    for (call, expected) in [
+        ("fe_fill()", 14),
+        ("fe_desc()", 504_030_201),
+        ("fe_desc_elems()", 10_050),
+        ("fe_asc_elems()", 10_050),
+        ("fe_neg()", 1_234),
+        ("fe_two_d()", 12_345),
+        ("fe_desc_two()", 13_121),
+        ("fe_skip()", 456),
+        ("fe_outer_only()", 78),
+        ("fe_three_d()", 1_234),
+        ("fe_skip_middle()", 102_101_112),
+        ("fe_skip_ends()", 63),
+        ("fe_nested()", 9),
+        ("fe_brk()", 43),
+        ("fe_ret()", 30),
+        ("fe_break_outer()", 2),
+        ("fe_continue_inner()", 2),
+        ("fe_disable()", 2),
+        ("fe_shadow()", 403),
+        ("fe_redeclare()", 30),
+        ("fe_param_shadow()", 17),
+        ("fe_outer()", 24),
+        ("fe_outer_two()", 123_456),
+        ("fe_arg(A3)", 123),
+        ("fe_element_path()", 567),
+        ("fe_member_path()", 34),
+        ("fe_packed()", 276),
+        ("fe_atom()", 496),
+        ("fe_long()", 64),
+        ("fe_vec()", 3_210),
+        ("fe_enum()", 10),
+        ("fe_empty_body()", 3),
+        ("fe_one()", 26),
+        ("fe_no_variable()", 7),
+        ("fe_trailing()", 2),
+        // The loop variable is a variable: the next index follows its value
+        // at the end of a pass, as it does in Icarus Verilog 13.0 and
+        // Verilator 5.054.
+        ("fe_modified()", 3),
+        ("fe_modified_back()", 10_123),
+        ("fe_whole()", 708_090),
+        ("fe_str_elt()", 21),
+        ("fe_real_elt()", 21),
+        ("fe_two_state()", 0x88),
+        ("fe_element_bits()", 64),
+        ("fe_element_rows()", 32_114_320),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics).and_then(|value| value.to_u128()),
+            Some(expected),
+            "{call}: {:?}",
+            diagnostics.all()
+        );
+        assert!(diagnostics.is_empty(), "{call}: {:?}", diagnostics.all());
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+    }
+
+    // The notation of Verilog-2005, read as IEEE 1800: an array declared
+    // by a range after its name in a function declared without a header.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        eval_sv_diags(&scope, "fe_old(1)", &mut diagnostics).and_then(|value| value.to_u128()),
+        Some(6)
+    );
+    assert!(diagnostics.is_empty(), "{:?}", diagnostics.all());
+    assert_eq!(typed_sv(&scope, "fe_old(1)"), DataType::integer());
+
+    // Where the text after `context`, inside `statement`, starts.
+    fn after(source: &str, statement: &str, context: &str) -> usize {
+        let statement_at = source
+            .find(statement)
+            .expect("the statement is in the module");
+        statement_at
+            + statement
+                .find(context)
+                .expect("the context is in the statement")
+            + context.len()
+    }
+
+    // More loop variables than the array has dimensions, and an integral
+    // type of one bit, a real, a string and a packed struct, which have
+    // none: an error at the first loop variable with no dimension.
+    for (locals, statement, context, reported, name, dimensions, variables) in [
+        (
+            "logic L[2]; int n = 0;",
+            "foreach (L[i, j]) n++;",
+            "foreach (L[i, ",
+            "j",
+            "L",
+            1,
+            2,
+        ),
+        (
+            "logic L[2][2]; int n = 0;",
+            "foreach (L[i, j, k]) n++;",
+            "foreach (L[i, j, ",
+            "k",
+            "L",
+            2,
+            3,
+        ),
+        (
+            "real L[2]; int n = 0;",
+            "foreach (L[i, j]) n++;",
+            "foreach (L[i, ",
+            "j",
+            "L",
+            1,
+            2,
+        ),
+        (
+            "logic v; int n = 0;",
+            "foreach (v[i]) n++;",
+            "foreach (",
+            "v",
+            "v",
+            0,
+            1,
+        ),
+        (
+            "bit v; int n = 0;",
+            "foreach (v[i]) n++;",
+            "foreach (",
+            "v",
+            "v",
+            0,
+            1,
+        ),
+        (
+            "real r; int n = 0;",
+            "foreach (r[i]) n++;",
+            "foreach (",
+            "r",
+            "r",
+            0,
+            1,
+        ),
+        (
+            "string s; int n = 0;",
+            "foreach (s[i]) n++;",
+            "foreach (",
+            "s",
+            "s",
+            0,
+            1,
+        ),
+        (
+            "pk_t p; int n = 0;",
+            "foreach (p[i]) n++;",
+            "foreach (",
+            "p",
+            "p",
+            0,
+            1,
+        ),
+        (
+            "int v; int n = 0;",
+            "foreach (v[i, j]) n++;",
+            "foreach (v[i, ",
+            "j",
+            "v",
+            1,
+            2,
+        ),
+    ] {
+        for (open, close) in [("", ""), ("begin", "end")] {
+            let source = format!(
+                "module m; typedef struct packed {{ logic [3:0] x; logic [3:0] y; }} pk_t; \
+                 function automatic int f(); {open} {locals} {statement} return n; {close} endfunction \
+                 localparam int R = f(); endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for item in common::module_items(&parse) {
+                scope.add_item(&item, &mut diagnostics);
+            }
+            assert!(
+                scope.get("R").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {:?}", diagnostics.all());
+            };
+            assert!(
+                error.message.contains(&format!(
+                    "`{name}` has {dimensions}, and this one names {variables} loop variables"
+                )),
+                "{source}: {error:?}"
+            );
+            let (start, end) = error.range.as_usize();
+            assert_eq!(
+                start,
+                after(&source, statement, context),
+                "{source}: {error:?}"
+            );
+            assert_eq!(&parse.source()[start..end], reported, "{source}: {error:?}");
+        }
+    }
+
+    // The values of a dynamic array, a queue and an associative array are
+    // not read: a loop variable for such a dimension is reported where it
+    // is written, and a skipped slot reads nothing.
+    for (locals, statement, context, construct) in [
+        (
+            "int d[]; int n = 0;",
+            "foreach (d[i]) n++;",
+            "foreach (d[",
+            "dynamic array",
+        ),
+        (
+            "int q[$]; int n = 0;",
+            "foreach (q[i]) n++;",
+            "foreach (q[",
+            "queue",
+        ),
+        (
+            "int a[string]; int n = 0;",
+            "foreach (a[i]) n++;",
+            "foreach (a[",
+            "associative array",
+        ),
+        (
+            "int a[*]; int n = 0;",
+            "foreach (a[i]) n++;",
+            "foreach (a[",
+            "associative array",
+        ),
+        (
+            "int a[2][]; int n = 0;",
+            "foreach (a[i, j]) n++;",
+            "foreach (a[i, ",
+            "dynamic array",
+        ),
+        (
+            "int a[2][$]; int n = 0;",
+            "foreach (a[i, j]) n++;",
+            "foreach (a[i, ",
+            "queue",
+        ),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(); {locals} {statement} return n; endfunction \
+             localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            scope.get("R").and_then(Binding::value).is_none(),
+            "{source}"
+        );
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{source}: {:?}",
+            diagnostics.errors()
+        );
+        let [unsupported] = diagnostics.unsupported_constructs() else {
+            panic!("{source}: {:?}", diagnostics.all());
+        };
+        assert_eq!(
+            unsupported.message,
+            format!("`foreach` over a {construct} in a constant function is not supported yet"),
+            "{source}"
+        );
+        let (start, end) = unsupported.range.as_usize();
+        let reported = after(&source, statement, context);
+        assert_eq!(start, reported, "{source}");
+        assert_eq!(
+            &parse.source()[start..end],
+            &statement[statement.find(context).unwrap() + context.len()..][..1],
+            "{source}"
+        );
+    }
+
+    // A loop variable belongs to its loop: a second one of the same name in
+    // the header is an error at the second, and the name is unknown after
+    // the loop, on a branch that is not taken too.
+    for (statement, context, message) in [
+        (
+            "foreach (L[i, i]) n++;",
+            "foreach (L[i, ",
+            "`i` is declared twice in the header of this `foreach`",
+        ),
+        (
+            "foreach (L[i]) n++; n = n + i;",
+            "n = n + ",
+            "`i` is not a name this scope knows",
+        ),
+        (
+            "if (0) foreach (L[i, i]) n++;",
+            "foreach (L[i, ",
+            "`i` is declared twice in the header of this `foreach`",
+        ),
+        (
+            "if (0) begin foreach (L[i]) n++; n = n + i; end",
+            "n = n + ",
+            "`i` is not a name this scope knows",
+        ),
+    ] {
+        for (open, close) in [("", ""), ("begin", "end")] {
+            let source = format!(
+                "module m; function automatic int f(); {open} int L[2]; int n = 0; {statement} \
+                 return n; {close} endfunction localparam int R = f(); endmodule"
+            );
+            let parse = Language::SystemVerilog.parse(&source);
+            assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+            let mut scope = MapScope::new();
+            let mut diagnostics = Diagnostics::new();
+            for item in common::module_items(&parse) {
+                scope.add_item(&item, &mut diagnostics);
+            }
+            assert!(
+                scope.get("R").and_then(Binding::value).is_none(),
+                "{source}"
+            );
+            let [error] = diagnostics.errors() else {
+                panic!("{source}: {:?}", diagnostics.all());
+            };
+            assert!(error.message.contains(message), "{source}: {error:?}");
+            let (start, end) = error.range.as_usize();
+            assert_eq!(
+                start,
+                after(&source, statement, context),
+                "{source}: {error:?}"
+            );
+            assert_eq!(&parse.source()[start..end], "i", "{source}: {error:?}");
+        }
+    }
+
+    // The array is read as a constant function reads: a variable of the
+    // scope is not a constant, and a hierarchical name is not read.
+    for (declaration, statement, iterated, message) in [
+        ("int V[2];", "foreach (V[i]) n++;", "V", "`V` is a variable"),
+        (
+            "localparam int W[2] = '{1, 2};",
+            "foreach (m.W[i]) n++;",
+            "m.W",
+            "a constant function shall not read a hierarchical name",
+        ),
+    ] {
+        let source = format!(
+            "module m; {declaration} function automatic int f(); int n = 0; {statement} \
+             return n; endfunction localparam int R = f(); endmodule"
+        );
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            scope.get("R").and_then(Binding::value).is_none(),
+            "{source}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{source}: {:?}", diagnostics.all());
+        };
+        assert!(error.message.contains(message), "{source}: {error:?}");
+        let (start, end) = error.range.as_usize();
+        assert_eq!(start, after(&source, statement, "foreach ("), "{source}");
+        assert_eq!(&parse.source()[start..end], iterated, "{source}: {error:?}");
+    }
+
+    // Every pass costs a step of the budget, so a loop wider than the
+    // budget is reported, not waited for.
+    let node = expr_sv("fe_long()");
+    let mut diagnostics = Diagnostics::new();
+    let value = {
+        let mut evaluator = Evaluator::with_options(
+            &scope,
+            &mut diagnostics,
+            Options {
+                max_steps: 10,
+                ..Options::default()
+            },
+        );
+        evaluator.evaluate(&node, None)
+    };
+    assert_eq!(value, None);
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("did not finish within 10 statements")),
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
 /// Assignment checks see the declared source type before conversion, in both
 /// constant evaluation and type-only initializers (§6.16, §6.19.3, §10.9).
 #[test]

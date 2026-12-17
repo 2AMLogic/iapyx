@@ -70,7 +70,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §7.4 | Packed arrays of several dimensions; a packed array keeps the element it repeats, a packed struct or union, an enum, a vector of another signing or an integer atom type, and the declared bounds of its dimensions, which precede the element's own | done | | `PackedLayout::of`, `query_dimensions` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated`, `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`, `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`, `tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §6.7 | An unpacked struct is an aggregate: its type, its members' types, a constant of it and a member of the constant | done | | `record`, `member` | `tests/typing_sv.rs::unpacked_structs_are_aggregates`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Dynamic arrays, associative arrays and queues as declared types | done | | `array_dimension` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions` |
-| 1800-2017 | §7.5, §7.8, §7.10 | Values of dynamic arrays, associative arrays and queues | not started | `new` with a size, a constant of such a type, and assignments in constant functions to `a dynamic array element`, `an associative array element`, and `a queue element` | | |
+| 1800-2017 | §7.5, §7.8, §7.10 | Values of dynamic arrays, associative arrays and queues | not started | `new` with a size, a constant of such a type, assignments in constant functions to `a dynamic array element`, `an associative array element`, and `a queue element`, and a `foreach` over one | | |
 | 1800-2017 | §10.9 | Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member; a keyed pattern gives a fixed-size unpacked array the value of each `index: value` entry to the element its index names in the declared range, of the last matching `type: value` entry to every other element, and the value of a `default` entry to every element no other entry names, or an unpacked struct the value of each `member: value` entry to the member it names, of the last matching `type: value` entry to each member without a name key, and of a `default` entry to every other member, each in the member's declared type; a pattern written as the value of an entry has the type of the element or member the entry gives a value to, and gives it a value part by part as a positional, a keyed or a `default` entry does; each assignment-compatible value is converted to its destination type. An incompatible value, including a `string` default for an integral element or member, is diagnosed at the value; a type key and a `default` that match no element or member of aggregate type as a whole reach into it part by part, at every depth, and the parts of a packed value are assembled into it; diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values, in a nested pattern as at the top of an initializer | partial | a pattern with a `type key with a select`, one that is `mixed`, a `replication`, a pattern for a `dynamic array`, a `queue`, an `associative array`, a `value of another type`, and a pattern with `no type from its context` | `assign_pattern`, `pattern_value`, `keyed_entries`, `keyed_pattern`, `member_pattern`, `type_keyed_slots`, `fill_from_keys`, `filled_from_keys`, `fill_parts`, `pattern_key`, `type_key` | `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::assignment_pattern_elements_convert_to_their_declared_types`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_keyed_pattern`, `tests/typing_sv.rs::type_keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_type_keyed_pattern`, `tests/typing_sv.rs::array_pattern_keys_use_the_nearest_visible_name`, `tests/typing_sv.rs::type_keyed_array_pattern_errors_point_at_the_key_the_value_or_the_pattern`, `tests/typing_sv.rs::a_type_key_no_element_takes_is_not_read`, `tests/typing_sv.rs::array_type_keys_match_aggregate_elements_as_a_whole`, `tests/typing_sv.rs::an_exactly_typed_default_takes_a_whole_slot_that_a_type_key_reaches_into`, `tests/typing_sv.rs::keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_require_constant_indices_inside_functions`, `tests/typing_sv.rs::keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_keyed_pattern`, `tests/typing_sv.rs::type_keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::struct_patterns_select_the_last_matching_type_key`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_type_keyed_pattern`, `tests/typing_sv.rs::type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern`, `tests/typing_sv.rs::a_type_key_no_member_takes_is_not_read`, `tests/typing_sv.rs::keyed_assignment_pattern_reads_a_struct_default_only_if_needed`, `tests/typing_sv.rs::keyed_assignment_pattern_charges_for_the_strings_of_a_struct`, `tests/typing_sv.rs::keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::struct_pattern_keys_preserve_packed_array_types`, `tests/typing_sv.rs::keyed_assignment_patterns_report_the_first_entry_that_breaks_a_rule`, `tests/typing_sv.rs::keyed_assignment_patterns_charge_an_entry_before_the_next_is_read`, `tests/typing_sv.rs::an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct`, `tests/typing_sv.rs::the_forms_of_an_assignment_pattern_are_reported_before_its_entries`, `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`, `tests/typing_sv.rs::type_keys_and_defaults_reach_into_unnamed_array_elements`, `tests/typing_sv.rs::type_keys_and_defaults_reach_into_unnamed_struct_members`, `tests/typing_sv.rs::type_keys_reach_into_packed_elements_of_array_patterns`, `tests/typing_sv.rs::a_constant_function_reads_keys_that_reach_into_aggregate_locals`, `tests/typing_sv.rs::keys_that_reach_into_aggregate_slots_report_missing_parts_at_the_pattern`, `tests/typing_sv.rs::assignment_patterns_type_the_initializers_of_variables`, `tests/typing_sv.rs::nested_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::nested_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value`, `tests/typing_sv.rs::nested_assignment_patterns_are_bounded_in_depth`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §20.7 | `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` | done | | `array_query` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.5.1 | Selects of a packed array and of a packed struct's members | done | | `selection`, `path` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::typedefs_resolve_through_the_scope`, `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`, `tests/typing_sv.rs::packed_struct_array_slices_keep_the_selected_dimension`, `tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
@@ -81,7 +81,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §11.4.13 | `inside`, with ranges | done | | `inside` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type; `$countones`, `$onehot`, `$onehot0`, `$isunknown` | done | | `bits_function`, `bit_query` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword` |
-| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return`; an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after; an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type | partial | `foreach` | `call_function`, `frame`, `selection_path`, `store`, `member_selection` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`, `tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`, `tests/typing_sv.rs::writes_to_struct_members_report_their_target`, `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`, `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`, `tests/typing_differential.rs::struct_member_assignments_match_both_references` |
+| 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return`; an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after; an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type; a `foreach`: each loop variable takes, in nested loops, the indices of one dimension of an array the function names, from the left bound of its range to its right bound, over a fixed-size unpacked array of one or more dimensions, over an argument, over a constant of the scope, over a member of a struct or an element of an array a path names, and over the packed dimensions of an integral value, an integer atom type having the implicit range of its width and an enum the range of its base; an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, a loop variable is an `int` of its loop alone and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second | partial | a `foreach` over a dynamic array, a queue or an associative array | `call_function`, `frame`, `selection_path`, `store`, `member_selection`, `foreach_loop`, `foreach_level`, `foreach_dimensions` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`, `tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`, `tests/typing_sv.rs::writes_to_struct_members_report_their_target`, `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`, `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`, `tests/typing_differential.rs::struct_member_assignments_match_both_references`, `tests/typing_sv.rs::a_constant_function_iterates_with_foreach`, `tests/typing_differential.rs::foreach_loops_match_both_references`, `tests/typing_differential.rs::foreach_loops_of_several_dimensions_match_verilator` |
 | 1800-2017 | §20.9 | `$countbits` | not started | `$countbits` | | |
 | 1800-2017 | §6.23 | `type ( expression )` as a data type | not started | `type ( expression )` | | |
 | 1800-2017 | §8, §25 | Classes, virtual classes and interfaces as types | not started | `class`, `virtual` interface | | |
@@ -420,6 +420,56 @@ compatibility in the member's declared type (§6.16, §6.19.3), for a member
 reached through an index that names no element too, and that a string
 member is counted in the size of its struct.
 
+### A `foreach` in a constant function
+
+For `foreach (L[i])` in a constant function, the loop variable takes the
+indices of one dimension of the array from the left bound of its declared
+range to its right bound: 5, 4, 3, 2, 1 for `int L[5:1]` and -2, -1, 0, 1
+for `int L[-2:1]` (IEEE 1800-2017 §12.7.5, §13.4). The loop variables match
+the unpacked dimensions of the array first and the packed dimensions of its
+element after, where an integer atom type has the implicit range of its
+width (§6.3.2): `foreach (v[i])` over an `int` runs 32 passes in Icarus
+Verilog 13.0, in Verilator 5.054 and in this crate, and over `logic
+[3:0][7:0]` it runs four. Both references read the loop over a
+one-dimensional array of a local: filled and summed, over a descending, an
+ascending, a nonzero and a negative range, over a `byte` element converted
+to its type, with `continue`, `break` and `return`, with a loop variable
+that shadows a local and is restored after, and over a packed array, a
+vector, an integer atom type and an enum.
+`tests/typing_differential.rs::foreach_loops_match_both_references`
+compares these with each reference, and
+`tests/typing_differential.rs::foreach_loops_of_several_dimensions_match_verilator`
+compares the rest with Verilator alone. Where the references do not follow:
+
+- An element of a multidimensional array that a variable index names, as
+  `L[i][j]` in `foreach (L[i, j])`: Icarus Verilog 13.0 aborts on an
+  assertion in `eval_tree.cc`. Verilator 5.054 reads a loop of two and three
+  dimensions, an empty loop variable, fewer loop variables than dimensions,
+  a nested `foreach`, a loop over an argument, over a constant of the scope
+  and over an element a path names, as `L[1][j]`.
+- A loop variable that the body assigns: the next index follows the value
+  at the end of the pass in both references. For `foreach (L[i]) begin n =
+  n * 10 + i; i = i + 2; end` over `int L[6]`, both return 3, the passes 0
+  and 3. The standard says nothing of it; this crate does the same.
+- A string: Verilator 5.054 iterates its characters (five passes for
+  `"abcde"`), and Icarus Verilog 13.0 runs none. A real gives no pass in
+  Icarus Verilog 13.0 and an error in Verilator 5.054. IEEE 1800-2017
+  §12.7.5 iterates the dimensions of an array, and `string` (§6.16) and the
+  real types (§6.3.3) are not arrays. This crate reports an error at the
+  name, as it does for a one-bit `logic` or `bit` and for a packed struct,
+  which both references reject too.
+- A dynamic array, a queue or an associative array: Icarus Verilog 13.0
+  reports `sorry: I don't know how to initialize +d`, and Verilator 5.054
+  reports `Expecting expression to be constant`. This crate reports the
+  loop variable as unsupported (§7.5, §7.8, §7.10).
+
+`tests/typing_sv.rs::a_constant_function_iterates_with_foreach` checks the
+indices, the nested loops, the scope of a loop variable, the budget a pass
+costs, and the errors: more loop variables than dimensions at the first
+with none, a second loop variable of one name at the second, and a loop
+variable read after its loop. Both references report the last two as
+errors too.
+
 ### Assignment compatibility in declarations, calls and pattern defaults
 
 IEEE 1800-2017 §6.16 distinguishes a string literal from an expression
@@ -701,7 +751,9 @@ array of an enum, a named vector, a signed vector, an integer atom type or
 a packed union it reads as Verilator 5.054 does, but not a parameter of
 one: it prints the flat bounds and zero values, and for an `int` element it
 aborts on an assertion. The elements and dimensions of such arrays are
-compared with Verilator alone.
+compared with Verilator alone. In a constant function it aborts on an
+element of a multidimensional array that a variable index names, so a
+`foreach` of several dimensions is compared with Verilator alone too.
 
 ## How the table is kept true
 
@@ -713,11 +765,14 @@ compared with Verilator alone.
 - On 2026-12-17, Icarus Verilog 13.0 matched all 556 four-state expressions.
   Across 897 distinct known-value expressions, Icarus Verilog 13.0 and
   Verilator 5.054 made 1,518 comparisons with zero mismatches, the 18 calls
-  of `array_element_assignments_match_both_references` 36 more, and the 14
-  calls of `struct_member_assignments_match_both_references` 28 more.
-  `known_expressions_match_both_references` asserts these two totals against
-  this record, so an added case fails the test until the record is made
-  again. The command is in
+  of `array_element_assignments_match_both_references` 36 more, the 14
+  calls of `struct_member_assignments_match_both_references` 28 more, and
+  the 18 calls of `foreach_loops_match_both_references` 36 more. The 16
+  calls of `foreach_loops_of_several_dimensions_match_verilator` made 16
+  more with Verilator alone.
+  `known_expressions_match_both_references` asserts the two totals above
+  against this record, so an added case fails the test until the record is
+  made again. The command is in
   [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table
