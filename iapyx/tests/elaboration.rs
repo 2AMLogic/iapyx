@@ -2115,11 +2115,11 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
     let text = concat!(
         "module top;\n",
         "  localparam [7:0] B = 8'hA5;\n",
-        "  parameter N = 0;\n",
+        "  parameter [63:0] N = 0;\n",
         "  localparam Z = {{0{1'b0}}, B};\n",
         "  localparam ZN = {{N{1'b0}}, B};\n",
         "  localparam ZE = {B, {0{1'b0}}};\n",
-        "  localparam ZR = {2{ {0{1'b0}}, B }};\n",
+        "  localparam ZR = {2{ {129'd0{1'b0}}, B }};\n",
         "endmodule\n",
     );
     let readers: [(Reader, &str); 2] = [(plain, "top.v"), (systemverilog, "top.sv")];
@@ -2184,6 +2184,16 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
             "{ {0{A}}[3], 4'hF }",
             "{0{A}}",
             "a select of a replication with a zero count",
+        ),
+        (
+            "{ {64'hx000_0000_0000_0000{A}}, B }",
+            "{64'hx000_0000_0000_0000{A}}",
+            "a replication whose count is not a known nonnegative integer",
+        ),
+        (
+            "{ {64'h1_0000_0000{A}}, B }",
+            "{64'h1_0000_0000{A}}",
+            "a replication whose count is not a known nonnegative integer",
         ),
     ] {
         let text = format!(

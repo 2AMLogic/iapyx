@@ -509,7 +509,7 @@ endmodule"#,
     ),
     (
         "replications with a count of zero inside a concatenation",
-        r#"module padded #(parameter N = 0);
+        r#"module padded #(parameter [63:0] N = 0);
   localparam [7:0] B = 8'hA5;
   localparam Z = {{N{1'b0}}, B}, W = $bits(Z);
   initial $display("%m N=%0d Z=%0d W=%0d", N, Z, W);

@@ -1405,12 +1405,12 @@ fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<(Vec
             ),
         });
     };
-    let count = count_bits
+    let positive_count = count_bits
         .to_u128()
         .and_then(|count| u32::try_from(count).ok())
         .filter(|count| *count > 0);
-    if count.is_none() {
-        if !count_bits.is_two_state() || count_bits.width() > 32 {
+    if positive_count.is_none() {
+        if !count_bits.is_zero() {
             return Err(unsupported(
                 cx,
                 node,
@@ -1429,7 +1429,7 @@ fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<(Vec
         return Err(Value::Error);
     };
     let (parts, two_state) = operands(cx, &inner, "a replication")?;
-    let Some(count) = count else {
+    let Some(count) = positive_count else {
         return Ok(None);
     };
     let unit = width::concat(&parts.iter().map(Vec4::width).collect::<Vec<_>>());
