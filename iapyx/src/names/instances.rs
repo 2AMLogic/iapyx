@@ -121,12 +121,16 @@ impl Builder {
     /// elaboration knows: which generate scopes are active in each instance
     /// (IEEE 1800 clause 27), and the value of a constant expression written
     /// in a scope, which the dimensions of an array of interface ports and
-    /// of the array connected to it are (§23.3.3.5). `None` when the design
-    /// has neither a generate construct nor such an array, and when no
-    /// element is a top to elaborate from.
+    /// of the array connected to it are (§23.3.3.5), and which the index of
+    /// an instance array or of a loop generate block in a hierarchical name
+    /// is (§23.6). `None` when the design has no generate construct, no such
+    /// array and no instance array, and when no element is a top to
+    /// elaborate from.
     fn elaborated(&self, roots: &BTreeSet<ElementId>) -> Option<plan::Plan> {
         if roots.is_empty()
-            || (self.generate_sources.is_empty() && !self.declares_interface_port_arrays())
+            || (self.generate_sources.is_empty()
+                && !self.declares_interface_port_arrays()
+                && !self.declares_instance_arrays())
         {
             return None;
         }
@@ -151,6 +155,15 @@ impl Builder {
     fn declares_interface_port_arrays(&self) -> bool {
         self.symbols.iter().enumerate().any(|(id, symbol)| {
             matches!(symbol.kind, SymbolKind::InterfacePort { .. }) && self.hierarchy_rank(id) > 0
+        })
+    }
+
+    /// Whether an element declares an array of instances, an index of which
+    /// a hierarchical name selects (IEEE 1800 §23.6).
+    fn declares_instance_arrays(&self) -> bool {
+        self.symbols.iter().enumerate().any(|(id, symbol)| {
+            matches!(symbol.kind, SymbolKind::Instance { gate: false, .. })
+                && self.hierarchy_rank(id) > 0
         })
     }
 

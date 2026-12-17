@@ -176,20 +176,119 @@ impl PathUse {
     }
 }
 
-/// A missing index leaves a subarray. An excess index has no dimension to select.
+/// A missing index leaves a subarray. An excess index has no dimension to
+/// select. An index out of range selects no element.
 enum IndexProblem {
     Missing(String),
     Excess(super::TextRange, String),
     Range(super::TextRange, String),
+    Outside(super::TextRange, String),
 }
 
 impl IndexProblem {
-    fn diagnostic(self, segment: &Segment) -> (super::TextRange, String) {
+    fn diagnostic(&self, segment: &Segment) -> (super::TextRange, String) {
         match self {
-            Self::Missing(message) => (segment.node.text_range(), message),
-            Self::Excess(at, message) | Self::Range(at, message) => (at, message),
+            Self::Missing(message) => (segment.node.text_range(), message.clone()),
+            Self::Excess(at, message) | Self::Range(at, message) | Self::Outside(at, message) => {
+                (*at, message.clone())
+            }
         }
     }
+}
+
+/// What an instance select selects an element of (IEEE 1800 §23.6): an
+/// instance array, whose legal index values are those of each dimension it
+/// declares, or a loop generate block, whose are the values its genvar
+/// assumed during elaboration (§27.4).
+enum Selected {
+    /// The lexical scope that declares the instance array and the instance
+    /// it is declared in, with the dimensions the declaration writes.
+    Array {
+        declared: (InstanceId, ScopeId),
+        dimensions: Vec<SyntaxNode>,
+    },
+    /// The loop generate construct, its enclosing lexical scope, and the
+    /// instance the path reached, if the path resolved to one.
+    Loop {
+        construct: super::TextRange,
+        enclosing: ScopeId,
+        instance: Option<InstanceId>,
+    },
+}
+
+/// The legal index values of one dimension of an instance array, or of the
+/// blocks of a loop generate block.
+#[derive(Debug, PartialEq, Eq)]
+enum Values {
+    /// Every index from the lowest to the highest; a lowest above the
+    /// highest is an array that declares no element.
+    Between(i128, i128),
+    /// The values the genvar assumed, in order; none when the loop ran no
+    /// iteration.
+    Assumed(Vec<i128>),
+}
+
+impl Values {
+    fn contains(&self, value: i128) -> bool {
+        match self {
+            Self::Between(low, high) => *low <= value && value <= *high,
+            Self::Assumed(values) => values.contains(&value),
+        }
+    }
+
+    /// `its elements are indexed from 0 to 1`, or `its blocks are indexed
+    /// 1, 3, 5`.
+    fn describe(&self) -> String {
+        fn span(low: i128, high: i128) -> String {
+            if low == high {
+                low.to_string()
+            } else {
+                format!("from {low} to {high}")
+            }
+        }
+        match self {
+            Self::Between(low, high) if low <= high => {
+                format!("its elements are indexed {}", span(*low, *high))
+            }
+            Self::Between(..) => "the array declares no element".to_owned(),
+            Self::Assumed(values) if values.is_empty() => "the loop ran no iteration".to_owned(),
+            Self::Assumed(values) => {
+                let contiguous = values
+                    .windows(2)
+                    .all(|pair| pair[0].checked_add(1) == Some(pair[1]));
+                if contiguous {
+                    let last = values[values.len() - 1];
+                    format!("its blocks are indexed {}", span(values[0], last))
+                } else {
+                    let values: Vec<String> = values.iter().map(i128::to_string).collect();
+                    format!("its blocks are indexed {}", values.join(", "))
+                }
+            }
+        }
+    }
+}
+
+/// Where a hierarchical name is written: its scope, and each instance of
+/// its element the name is read in.
+#[derive(Clone, Copy)]
+struct ReadIn<'a> {
+    scope: ScopeId,
+    sites: &'a [InstanceId],
+    /// An earlier name of the path selected an iteration of a loop generate
+    /// block: the declarations after it are those of that iteration, not of
+    /// the one the name is written in.
+    pinned: bool,
+}
+
+/// A diagnostic that some of the instances reading a hierarchical name
+/// produced: what they said; where the name is read again to name them; the
+/// instances, by their index among those that read the name; and those of
+/// the group that said it first, in which it is read again.
+struct Failure {
+    reported: Vec<super::Diagnostic>,
+    cursor: Cursor,
+    covered: Vec<usize>,
+    sites: Vec<InstanceId>,
 }
 
 /// Where the first name of a hierarchical name got to.
@@ -340,6 +439,38 @@ struct At {
     scope: ScopeId,
 }
 
+/// The bounds of an unpacked dimension of a fixed-size array, `[size]` or
+/// `[left:right]` (IEEE 1800 §7.6, A.2.5), as the scope `scope` of the
+/// elaboration plan reads its constant expressions: `size` alone, or `left`
+/// and `right`. `None` for a dynamic, an associative or a queue dimension,
+/// and for a bound the scope gives no integer.
+fn dimension_bounds(
+    plan: &crate::elab::plan::Plan,
+    scope: crate::elab::plan::ScopeId,
+    dimension: &SyntaxNode,
+) -> Option<(i128, Option<i128>)> {
+    if dimension
+        .children_with_tokens()
+        .any(|child| matches!(child.kind(), DOLLAR | STAR))
+    {
+        return None;
+    }
+    let mut bounds = ast::exprs(dimension);
+    let left = plan.constant(scope, &bounds.next()?)?;
+    let Some(right) = bounds.next() else {
+        return Some((left, None));
+    };
+    let range = bounds.next().is_none()
+        && dimension
+            .children_with_tokens()
+            .any(|child| child.kind() == COLON);
+    if !range {
+        return None;
+    }
+    let right = plan.constant(scope, &right)?;
+    Some((left, Some(right)))
+}
+
 /// The size of an unpacked dimension of a fixed-size array, `[size]` or
 /// `[left:right]` (IEEE 1800 §7.6, A.2.5), as the scope `scope` of the
 /// elaboration plan reads its constant expressions. `None` for a dynamic, an
@@ -350,26 +481,25 @@ fn dimension_size(
     scope: crate::elab::plan::ScopeId,
     dimension: &SyntaxNode,
 ) -> Option<i128> {
-    if dimension
-        .children_with_tokens()
-        .any(|child| matches!(child.kind(), DOLLAR | STAR))
-    {
-        return None;
+    match dimension_bounds(plan, scope, dimension)? {
+        (size, None) => Some(size),
+        (left, Some(right)) => left.checked_sub(right)?.abs().checked_add(1),
     }
-    let mut bounds = ast::exprs(dimension);
-    let left = plan.constant(scope, &bounds.next()?)?;
-    let Some(right) = bounds.next() else {
-        return Some(left);
-    };
-    let range = bounds.next().is_none()
-        && dimension
-            .children_with_tokens()
-            .any(|child| child.kind() == COLON);
-    if !range {
-        return None;
+}
+
+/// The lowest and the highest index of an unpacked dimension of a fixed-size
+/// array, `[size]` or `[left:right]` (IEEE 1800 §7.6, A.2.5), as the scope
+/// `scope` of the elaboration plan reads its constant expressions. `None`
+/// where [`dimension_bounds`] gives none.
+fn dimension_range(
+    plan: &crate::elab::plan::Plan,
+    scope: crate::elab::plan::ScopeId,
+    dimension: &SyntaxNode,
+) -> Option<(i128, i128)> {
+    match dimension_bounds(plan, scope, dimension)? {
+        (size, None) => Some((0, size.checked_sub(1)?)),
+        (left, Some(right)) => Some((left.min(right), left.max(right))),
     }
-    let right = plan.constant(scope, &right)?;
-    left.checked_sub(right)?.abs().checked_add(1)
 }
 
 /// The size of a range select on the actual of an interface port,
@@ -2081,6 +2211,48 @@ impl Builder {
                             .and_then(|cursor| self.array_at(&cursor, first));
                         let mut resolved = Resolved::single(Some(Target::Symbol(symbol)), site);
                         resolved.array = array;
+                        // The array may be the last name of a hierarchical
+                        // reference, as the actual of an interface port is:
+                        // an instance select selects an element of it (§23.6).
+                        if !first.selects.is_empty() {
+                            let text = parsed.text();
+                            // Each reading instance pairs the declaration it
+                            // reaches with the index it reads (§23.6).
+                            let outside = self
+                                .reference_sites(scope, &site)
+                                .to_vec()
+                                .into_iter()
+                                .find_map(|reading| {
+                                    // A local loop name denotes the loop in each
+                                    // reading instance. An instance array needs a
+                                    // concrete instance cursor for its declaration.
+                                    let cursor_site = match self.symbols[symbol].kind {
+                                        SymbolKind::Instance { .. } => Some(reading),
+                                        _ => site,
+                                    };
+                                    self.cursor_of(symbol, cursor_site)
+                                        .filter(|cursor| {
+                                            self.indexed(cursor, first, &text).is_none()
+                                        })
+                                        .and_then(|cursor| {
+                                            self.outside(
+                                                &cursor,
+                                                first,
+                                                &text,
+                                                ReadIn {
+                                                    scope,
+                                                    sites: std::slice::from_ref(&reading),
+                                                    pinned: false,
+                                                },
+                                            )
+                                        })
+                                });
+                            if let Some(problem) = outside {
+                                let (range, message) = problem.diagnostic(first);
+                                self.error(file, range, message);
+                                return Resolved::single(None, None);
+                            }
+                        }
                         resolved
                     }
                     Err(miss) => {
@@ -2091,6 +2263,14 @@ impl Builder {
             };
         }
         let text = parsed.text();
+        // An instance select is read where the name is written, in each
+        // instance of its element that reads it (§23.6).
+        let sites = self.reference_sites(scope, &site).to_vec();
+        let read_in = ReadIn {
+            scope,
+            sites: &sites,
+            pinned: false,
+        };
         let head = match first.keyword {
             Some("local") if parsed.links[0] == Link::Scope => {
                 self.downward(scope, site, |site| Some(Cursor::Scope(scope, site)))
@@ -2125,10 +2305,10 @@ impl Builder {
         };
         match head {
             Head::Lexical(None) => Resolved::single(None, None),
-            Head::Lexical(Some(cursor)) => self.follow(cursor, parsed, file, &text, usage),
-            Head::Each(found) => self.follow_each(found, parsed, file, &text, usage),
+            Head::Lexical(Some(cursor)) => self.follow(cursor, parsed, file, &text, usage, read_in),
+            Head::Each(found) => self.follow_each(found, parsed, file, &text, usage, read_in),
             Head::Downward(found) => {
-                let mut resolved = self.follow_each(found, parsed, file, &text, usage);
+                let mut resolved = self.follow_each(found, parsed, file, &text, usage, read_in);
                 // Keep the compact lexical reference when every site found
                 // the same declaration.
                 if resolved
@@ -2144,6 +2324,8 @@ impl Builder {
     }
 
     /// The names after the first, read from where the first name got to.
+    /// `read_in` is where the name is written: an instance select is read
+    /// there, in each instance that reads the name.
     fn follow(
         &mut self,
         head: Cursor,
@@ -2151,6 +2333,7 @@ impl Builder {
         file: FileId,
         text: &str,
         usage: PathUse,
+        mut read_in: ReadIn<'_>,
     ) -> Resolved {
         let mut cursor = Some(head);
         let mut last_instance = None;
@@ -2169,8 +2352,9 @@ impl Builder {
             // the path reaches gives an actual its dimensions; a modport
             // after it selects a view of that array.
             array = self.array_at(&current, previous).or(array);
-            if let Some(problem) = self
-                .indexed(&current, previous, text)
+            let select = self.indexed(&current, previous, text);
+            if let Some(problem) = select
+                .as_ref()
                 .filter(|problem| self.index_reported(&current, segment, through.as_ref(), problem))
             {
                 // An array port may take a modport of the remaining subarray (§25.3, §25.5).
@@ -2193,8 +2377,22 @@ impl Builder {
                 self.error(file, range, message);
                 return Resolved::single(None, last_instance);
             }
+            // Each index written selects an element (§23.6).
+            if select.is_none() {
+                if let Some(problem) = self.outside(&current, previous, text, read_in) {
+                    let (range, message) = problem.diagnostic(previous);
+                    self.error(file, range, message);
+                    return Resolved::single(None, last_instance);
+                }
+            }
             if let Cursor::Instance(id) = current {
                 last_instance = Some(id);
+            }
+            if matches!(&current, Cursor::Scope(scope, _)
+                if self.scopes[*scope].kind == ScopeKind::GenerateLoop)
+                && !previous.selects.is_empty()
+            {
+                read_in.pinned = true;
             }
             let link = parsed.links[index - 1];
             let call = usage == PathUse::Call && index == parsed.segments.len() - 1;
@@ -2202,6 +2400,17 @@ impl Builder {
                 Link::Scope => self.step_scope(current, segment, file, text),
                 Link::Member => self.step_member(current, segment, file, text, call),
             };
+        }
+        // The last name's own index selects an element too (§23.6); a range
+        // or a missing index of an array port is left to its connection.
+        if let Some((current, last)) = cursor.as_ref().zip(parsed.segments.last()) {
+            if parsed.segments.len() > 1 && self.indexed(current, last, text).is_none() {
+                if let Some(problem) = self.outside(current, last, text, read_in) {
+                    let (range, message) = problem.diagnostic(last);
+                    self.error(file, range, message);
+                    return Resolved::single(None, last_instance);
+                }
+            }
         }
         let target = cursor.as_ref().map(|cursor| match cursor {
             Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) => Target::Symbol(*symbol),
@@ -2388,7 +2597,8 @@ impl Builder {
 
     /// Reads the names after the first from what each instance found. The
     /// instances that found the same thing are read together, once; a
-    /// diagnostic of some of the instances and not all names them.
+    /// diagnostic of some of the instances and not all names them. `read_in`
+    /// is where the name is written; each group reads it in its own instances.
     fn follow_each(
         &mut self,
         found: Vec<(InstanceId, Option<Cursor>)>,
@@ -2396,6 +2606,7 @@ impl Builder {
         file: FileId,
         text: &str,
         usage: PathUse,
+        read_in: ReadIn<'_>,
     ) -> Resolved {
         let total = found.len();
         let mut groups: Vec<(Option<Cursor>, Vec<usize>)> = Vec::new();
@@ -2413,10 +2624,17 @@ impl Builder {
         let mut read = vec![None; total];
         let mut through = None;
         let mut array = None;
-        let mut failures: Vec<(Vec<super::Diagnostic>, Cursor, Vec<usize>)> = Vec::new();
+        let mut failures: Vec<Failure> = Vec::new();
         for (cursor, indices) in groups {
             let Some(cursor) = cursor else {
                 continue;
+            };
+            // The instances this group reads the name in.
+            let sites: Vec<InstanceId> = indices.iter().map(|&index| found[index].0).collect();
+            let read_in = ReadIn {
+                scope: read_in.scope,
+                sites: &sites,
+                ..read_in
             };
             let before = self.diagnostics.len();
             let Resolved {
@@ -2425,7 +2643,7 @@ impl Builder {
                 through: found,
                 array: found_array,
                 ..
-            } = self.follow(cursor.clone(), parsed, file, text, usage);
+            } = self.follow(cursor.clone(), parsed, file, text, usage, read_in);
             let reported: Vec<super::Diagnostic> = self.diagnostics.drain(before..).collect();
             for &index in &indices {
                 read[index] = Some((target, instance));
@@ -2435,12 +2653,26 @@ impl Builder {
             if reported.is_empty() {
                 continue;
             }
-            match failures.iter_mut().find(|(first, _, _)| *first == reported) {
-                Some((_, _, covered)) => covered.extend(indices),
-                None => failures.push((reported, cursor, indices)),
+            match failures
+                .iter_mut()
+                .find(|failure| failure.reported == reported)
+            {
+                Some(failure) => failure.covered.extend(indices),
+                None => failures.push(Failure {
+                    reported,
+                    cursor,
+                    covered: indices,
+                    sites,
+                }),
             }
         }
-        for (reported, cursor, mut covered) in failures {
+        for Failure {
+            reported,
+            cursor,
+            mut covered,
+            sites,
+        } in failures
+        {
             if covered.len() == total {
                 self.diagnostics.extend(reported);
                 continue;
@@ -2448,7 +2680,18 @@ impl Builder {
             covered.sort_unstable();
             let instances: Vec<InstanceId> = covered.iter().map(|&index| found[index].0).collect();
             let named = format!("{text} {}", self.among(&instances));
-            self.follow(cursor, parsed, file, &named, usage);
+            self.follow(
+                cursor,
+                parsed,
+                file,
+                &named,
+                usage,
+                ReadIn {
+                    scope: read_in.scope,
+                    sites: &sites,
+                    ..read_in
+                },
+            );
         }
         let (target, instance) = read.first().copied().flatten().unwrap_or((None, None));
         let sites = found
@@ -2588,6 +2831,235 @@ impl Builder {
             Some(extra) => IndexProblem::Excess(extra.text_range(), message),
             None => IndexProblem::Missing(message),
         })
+    }
+
+    /// The instance select of the name `previous`, when one of its indices
+    /// selects no element of what `cursor` denotes: an index of an instance
+    /// array that is not one of the legal index values of the dimension it
+    /// selects, or of a loop generate block that is not a value its genvar
+    /// assumed (IEEE 1800 §23.6, §27.4). An index is a constant expression a
+    /// hierarchical name reads where it is written, so it is compared in
+    /// each instance that reads the name and, within a generate loop, in
+    /// each iteration; the first index that selects nothing is reported,
+    /// once in each instance. `None` when every index selects an element,
+    /// when the name has no index, and when the elaboration plan gives no
+    /// value to an index or to the extent of what it selects.
+    fn outside(
+        &self,
+        cursor: &Cursor,
+        previous: &Segment,
+        text: &str,
+        read_in: ReadIn<'_>,
+    ) -> Option<IndexProblem> {
+        // A name without an index selects all of what it names.
+        if previous.selects.is_empty() {
+            return None;
+        }
+        let plan = self.plan.as_ref()?;
+        let (what, selected) = match cursor {
+            // An instance array, declared in the instance above it.
+            Cursor::Instance(id) => {
+                let symbol = self.instances[*id].symbol?;
+                (
+                    "instance array",
+                    Selected::Array {
+                        declared: (self.instances[*id].parent?, self.symbols[symbol].scope),
+                        dimensions: self.dimensions_of(symbol),
+                    },
+                )
+            }
+            Cursor::Scope(scope, instance)
+                if self.scopes[*scope].kind == ScopeKind::GenerateLoop =>
+            {
+                (
+                    "loop generate block",
+                    Selected::Loop {
+                        construct: *self.generate_sources.get(scope)?,
+                        enclosing: self.scopes[*scope].parent?,
+                        instance: *instance,
+                    },
+                )
+            }
+            _ => return None,
+        };
+        for &site in read_in.sites {
+            let declared = self.declared_in(plan, &selected, site);
+            let mut failure = None;
+            for reference in self.plan_scopes_in(plan, site, read_in.scope) {
+                let Some(legal) =
+                    self.legal_values(plan, &selected, &declared, reference, read_in.pinned)
+                else {
+                    continue;
+                };
+                for (values, select) in legal.iter().zip(&previous.selects) {
+                    let Some(index) = ast::exprs(select).next() else {
+                        continue;
+                    };
+                    // A name the index reads that a named block or a
+                    // subprogram declares is no name of the plan.
+                    if self.declared_locally(read_in.scope, &index) {
+                        continue;
+                    }
+                    let Some(value) = plan.constant(reference, &index) else {
+                        continue;
+                    };
+                    if values.contains(value) {
+                        continue;
+                    }
+                    // A name inside a generate block is read once per
+                    // iteration; the iteration whose index selects nothing
+                    // is named.
+                    let block = matches!(
+                        plan.scopes[reference].kind,
+                        crate::elab::plan::ScopeKind::Generate { .. }
+                    )
+                    .then(|| format!(" in the generate block `{}`", plan.path(reference)))
+                    .unwrap_or_default();
+                    failure = Some(IndexProblem::Outside(
+                        select.text_range(),
+                        format!(
+                            "index {value} of {what} `{}` is out of range: {} ({text}{block})",
+                            previous.text,
+                            values.describe()
+                        ),
+                    ));
+                    break;
+                }
+                if failure.is_some() {
+                    break;
+                }
+            }
+            if let Some(failure) = failure {
+                return Some(failure);
+            }
+        }
+        None
+    }
+
+    /// Whether the expression `index` reads a name that a block or a
+    /// subprogram around `scope` declares: the plan has no scope for it, so
+    /// the value it would give is that of an outer name.
+    fn declared_locally(&self, scope: ScopeId, index: &SyntaxNode) -> bool {
+        let mut current = Some(scope);
+        while let Some(id) = current {
+            if !matches!(
+                self.scopes[id].kind,
+                ScopeKind::Block | ScopeKind::Function | ScopeKind::Task
+            ) {
+                break;
+            }
+            if index
+                .descendant_tokens()
+                .any(|token| self.scopes[id].symbols.contains_key(token.text()))
+            {
+                return true;
+            }
+            current = self.scopes[id].parent;
+        }
+        false
+    }
+
+    /// The plan scopes that elaborate the declaration in the instance the
+    /// path reached. A lexical loop name without a bound instance uses the
+    /// reading instance `site`. There is one scope per iteration when an
+    /// enclosing generate loop repeats the declaration.
+    fn declared_in(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        selected: &Selected,
+        site: InstanceId,
+    ) -> Vec<crate::elab::plan::ScopeId> {
+        let (instance, scope) = match selected {
+            Selected::Array {
+                declared: (instance, scope),
+                ..
+            } => (*instance, *scope),
+            Selected::Loop {
+                enclosing,
+                instance,
+                ..
+            } => (instance.unwrap_or(site), *enclosing),
+        };
+        self.plan_scopes_in(plan, instance, scope)
+    }
+
+    /// The legal index values of what `selected` is, for a hierarchical name
+    /// written in the scope `reference` of the plan, among the scopes
+    /// `declared` that elaborate its declaration: one per dimension of an
+    /// instance array, or the values the genvar of a loop generate block
+    /// assumed. `None` when the plan does not determine them: a bound it
+    /// cannot read, a loop it could not run, or an array that differs
+    /// between the scopes a name written outside them reaches.
+    fn legal_values(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        selected: &Selected,
+        declared: &[crate::elab::plan::ScopeId],
+        reference: crate::elab::plan::ScopeId,
+        pinned: bool,
+    ) -> Option<Vec<Values>> {
+        // The scopes that enclose the one the name is written in give the
+        // values there. When none does, the name is written outside what it
+        // selects, which must be the same in every scope.
+        let inner: Vec<_> = declared
+            .iter()
+            .copied()
+            .filter(|&scope| within(plan, reference, scope))
+            .collect();
+        let scopes = if inner.is_empty() || pinned {
+            declared
+        } else {
+            inner.as_slice()
+        };
+        let (&first, rest) = scopes.split_first()?;
+        match selected {
+            Selected::Array { dimensions, .. } => {
+                let bounds = |scope| -> Option<Vec<(i128, i128)>> {
+                    dimensions
+                        .iter()
+                        .map(|dimension| dimension_range(plan, scope, dimension))
+                        .collect()
+                };
+                let first = bounds(first)?;
+                if rest
+                    .iter()
+                    .any(|scope| bounds(*scope).as_ref() != Some(&first))
+                {
+                    return None;
+                }
+                Some(
+                    first
+                        .into_iter()
+                        .map(|(low, high)| Values::Between(low, high))
+                        .collect(),
+                )
+            }
+            Selected::Loop { construct, .. } => {
+                let mut first: Option<Vec<i128>> = None;
+                for &scope in scopes {
+                    // A loop the plan could not run leaves the index values open.
+                    if plan.scopes[scope]
+                        .incomplete_generates
+                        .iter()
+                        .any(|range| construct.start <= range.start && range.end <= construct.end)
+                    {
+                        return None;
+                    }
+                    let mut indices: Vec<i128> = nested_blocks(plan, &[scope], *construct)
+                        .iter()
+                        .filter_map(|&block| plan.scopes[block].index())
+                        .collect();
+                    indices.sort_unstable();
+                    match &first {
+                        None => first = Some(indices),
+                        // Another set of index values in another scope.
+                        Some(set) if *set != indices => return None,
+                        _ => {}
+                    }
+                }
+                first.map(|values| vec![Values::Assumed(values)])
+            }
+        }
     }
 
     /// The unpacked dimensions a declaration writes, in order: those of an
@@ -3377,7 +3849,9 @@ impl Builder {
     /// The scopes of the plan where the names scope `scope` is elaborated in
     /// the instance `instance`: those of the instance when the scope is the
     /// one of its element, else those of the generate blocks below them
-    /// whose constructs enclose the scope, nested as in the source.
+    /// whose constructs enclose the scope, nested as in the source. A named
+    /// block or a subprogram body is no scope of the plan: the generate
+    /// blocks that enclose it are the ones looked for.
     fn plan_scopes_in(
         &self,
         plan: &crate::elab::plan::Plan,
@@ -3392,10 +3866,9 @@ impl Builder {
         let mut constructs = Vec::new();
         let mut current = scope;
         while current != self.elements[element].scope {
-            let Some(construct) = self.generate_sources.get(&current) else {
-                return Vec::new();
-            };
-            constructs.push(*construct);
+            if let Some(construct) = self.generate_sources.get(&current) {
+                constructs.push(*construct);
+            }
             let Some(parent) = self.scopes[current].parent else {
                 return Vec::new();
             };
