@@ -442,8 +442,11 @@ impl Evaluator<'_> {
     /// The range of a `[msb:lsb]` dimension, which shall be constant.
     fn range_of(&mut self, dimension: &SyntaxNode) -> Option<Range> {
         let exprs: Vec<SyntaxNode> = ast::exprs(dimension).collect();
+        let has_colon = dimension
+            .children_with_tokens()
+            .any(|element| element.kind() == SyntaxKind::COLON);
         match exprs.as_slice() {
-            [msb, lsb] => match (self.index(msb), self.index(lsb)) {
+            [msb, lsb] if has_colon => match (self.index(msb), self.index(lsb)) {
                 (Index::Known { number: msb, .. }, Index::Known { number: lsb, .. }) => {
                     Some(Range::new(msb, lsb))
                 }

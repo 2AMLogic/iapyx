@@ -416,6 +416,25 @@ fn a_memory_keeps_its_element_type_and_unpacked_range() {
     }
 }
 
+#[test]
+fn a_memory_declaration_rejects_indexed_part_selects() {
+    for range in ["[0+:3]", "[3-:2]"] {
+        let source = format!("module m; reg [7:0] mem {range}; endmodule");
+        let parse = Language::Verilog2005.parse(&source);
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert_eq!(
+            diagnostics.messages(),
+            ["a range is `[msb:lsb]`"],
+            "{range}"
+        );
+        assert_eq!(typed(&scope, "mem"), DataType::Error, "{range}");
+    }
+}
+
 // ---- the width rules (IEEE 1364-2005 §5.4.1, Table 5-22) --------------------
 
 /// `i op j` for `+ - * / % & | ^ ~^ ^~` is as wide as the wider operand.
