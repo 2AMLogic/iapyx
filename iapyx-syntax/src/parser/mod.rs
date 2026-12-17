@@ -615,21 +615,7 @@ fn is_unary_keyword(kind: SyntaxKind) -> bool {
 
 /// Whether a token is a compound assignment operator.
 fn is_compound_assignment(kind: SyntaxKind) -> bool {
-    matches!(
-        kind,
-        PLUS_EQ
-            | DASH_EQ
-            | STAR_EQ
-            | SLASH_EQ
-            | PERCENT_EQ
-            | AMP_EQ
-            | PIPE_EQ
-            | CARET_EQ
-            | SHL_EQ
-            | SHR_EQ
-            | ASHL_EQ
-            | ASHR_EQ
-    )
+    kind.compound_assignment_operator().is_some()
 }
 
 /// The precedence of a binary operator: a larger number binds tighter
