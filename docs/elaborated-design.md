@@ -258,8 +258,13 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   written, in a branch no instance takes too: a specparam is declared in
   the body of a module or in a specify block, and both references refuse
   it there.
-  `PATHPULSE$` and specparams in specify blocks, interfaces or programs
-  receive unsupported diagnostics.
+  A specparam in an interface or in a program is an error of the design
+  for the same reason (IEEE 1800 §6.20.5, A.1.6 and A.1.7): it is
+  reported at each assignment in the written body, even when no instance
+  reaches it, a program follows its extern declaration, or the program
+  is nested inside a module or interface.
+  `PATHPULSE$` specparams and specparams in specify blocks receive
+  unsupported diagnostics.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over

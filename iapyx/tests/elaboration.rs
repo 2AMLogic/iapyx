@@ -2588,60 +2588,203 @@ fn a_cycle_among_specparams_and_a_repeated_name_are_reported() {
 
 /// A specparam declaration elaboration does not read is reported where it
 /// stands, under its section: the pulse limits of a `PATHPULSE$` specparam,
-/// which both references accept and no path here reads, and a specparam in
-/// an interface or a program, which Verilator 5.054 refuses and Icarus
-/// Verilog 13.0 refuses in an interface. A specparam inside a generate
-/// block is an error of the design, not an unread construct:
-/// `a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement`.
+/// which both references accept and no path here reads. A specparam inside
+/// a generate block, and one in an interface or a program, are errors of
+/// the design, not unread constructs:
+/// `a_specparam_inside_a_generate_block_is_rejected_as_an_invalid_placement`
+/// and `a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement`.
 #[test]
 fn a_specparam_that_is_not_read_is_reported_where_it_stands() {
+    let program = concat!(
+        "module top;\n",
+        "  specparam rise = 1, PATHPULSE$ = (1, 2);\n",
+        "  specparam PATHPULSE$out$in = (1);\n",
+        "  wire w;\n",
+        "  assign #rise w = 1;\n",
+        "endmodule\n",
+    );
     let unread = |what: &str| {
         format!(
             "{what} ({}) is not elaborated yet",
             Section::Specify.citation()
         )
     };
-    for (program, expected) in [
+    let expected = [
+        format!("top.sv:2:23: {}", unread("a `PATHPULSE$` specparam")),
+        format!("top.sv:3:13: {}", unread("a `PATHPULSE$` specparam")),
+    ];
+    let found = systemverilog(program);
+    let errors = problems(&found, Severity::Error);
+    let mine: Vec<&String> = errors
+        .iter()
+        .filter(|error| error.contains("is not elaborated yet") && error.contains("specparam"))
+        .collect();
+    assert_eq!(
+        mine,
+        expected.iter().collect::<Vec<_>>(),
+        "{program}\n{}",
+        found.render()
+    );
+    assert_eq!(
+        found
+            .unsupported()
+            .filter(|section| *section == Section::Specify)
+            .count(),
+        expected.len(),
+        "{program}\n{}",
+        found.render()
+    );
+    assert!(!found.design.is_complete(), "{program}");
+}
+
+/// A specparam is declared in the body of a module or in a specify block
+/// (IEEE 1800 §6.20.5 and its Table 6-11), and Annex A.1.6 and A.1.7 give
+/// no item of an interface or of a program a specparam declaration. So a
+/// specparam there is an error of the design, not a construct elaboration
+/// has yet to read: it is an error at each of its assignments, reported
+/// once with its definition, in an interface or a program no instance
+/// reaches too, directly in a generate region of either, and before the
+/// pulse limits of a `PATHPULSE$` specparam are missed. Icarus Verilog
+/// 13.0 refuses it in an interface and Verilator 5.054 refuses it in each
+/// (`elaboration_differential.rs`). The specparam of a module body in the
+/// same design is declared with its value and read by the delay, and an
+/// interface or a program that declares none reports nothing of the kind.
+#[test]
+fn a_specparam_in_an_interface_or_a_program_is_rejected_as_an_invalid_placement() {
+    const RULE: &str = "a specparam may not be declared in {}: a specparam is declared in the \
+                        body of a module or in a specify block (IEEE 1800 §6.20.5)";
+    // A program without its `@`s, and for each the `line:column` where it
+    // stood and the name that follows it: the start of each assignment the
+    // rule is reported at.
+    fn unmark(program: &str) -> (String, Vec<(String, String)>) {
+        let mut text = program.to_owned();
+        let mut marks = Vec::new();
+        let mut from = 0;
+        while let Some(at) = text[from..].find('@') {
+            let at = from + at;
+            let before = &text[..at];
+            let position = format!(
+                "{}:{}",
+                before.matches('\n').count() + 1,
+                at - before.rfind('\n').map_or(0, |newline| newline + 1) + 1
+            );
+            let name: String = text[at + 1..]
+                .chars()
+                .take_while(|character| {
+                    character.is_alphanumeric() || *character == '_' || *character == '$'
+                })
+                .collect();
+            text.remove(at);
+            marks.push((position, name));
+            from = at;
+        }
+        (text, marks)
+    }
+    let rule = |kind: &str| RULE.replace("{}", kind);
+    // Each program with an `@` before each assignment of its specparams,
+    // and the kind of definition they are declared in.
+    for (marked, kind) in [
         (
             concat!(
-                "module top;\n",
-                "  specparam rise = 1, PATHPULSE$ = (1, 2);\n",
-                "  specparam PATHPULSE$out$in = (1);\n",
-                "  wire w;\n",
-                "  assign #rise w = 1;\n",
-                "endmodule\n",
-            ),
-            vec![
-                format!("top.sv:2:23: {}", unread("a `PATHPULSE$` specparam")),
-                format!("top.sv:3:13: {}", unread("a `PATHPULSE$` specparam")),
-            ],
-        ),
-        (
-            concat!(
-                "interface itf; specparam d = 5; endinterface\n",
+                "interface itf; specparam @d = 5; endinterface\n",
                 "module top; itf i(); endmodule\n",
             ),
-            vec![format!(
-                "top.sv:1:26: {}",
-                unread("a specparam declaration in an interface or a program")
-            )],
+            "an interface",
         ),
         (
             concat!(
-                "program pg; specparam d = 5; endprogram\n",
+                "program pg; specparam @d = 5; endprogram\n",
                 "module top; pg p(); endmodule\n",
             ),
-            vec![format!(
-                "top.sv:1:23: {}",
-                unread("a specparam declaration in an interface or a program")
-            )],
+            "a program",
+        ),
+        (
+            concat!(
+                "extern program p();\n",
+                "program p(); specparam @d = 1; endprogram\n",
+                "module top; endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "module top; specparam legal = 1;\n",
+                "  program p; specparam @d = 1; endprogram\n",
+                "endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "interface itf;\n",
+                "  program p; generate specparam @d = 1; endgenerate endprogram\n",
+                "endinterface\n",
+                "module top; endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "interface itf; specparam @d = 5, @e = 6; specparam @f = 7; endinterface\n",
+                "module top; itf i(); endmodule\n",
+            ),
+            "an interface",
+        ),
+        (
+            concat!(
+                "program pg; specparam @d = 5, @e = 6; specparam @f = 7; endprogram\n",
+                "module top; pg p(); endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "interface itf; generate specparam @d = 5; endgenerate endinterface\n",
+                "module top; itf i(); endmodule\n",
+            ),
+            "an interface",
+        ),
+        (
+            concat!(
+                "program pg; generate specparam @d = 5; endgenerate endprogram\n",
+                "module top; pg p(); endmodule\n",
+            ),
+            "a program",
+        ),
+        (
+            concat!(
+                "interface itf; specparam @PATHPULSE$ = (1, 2); endinterface\n",
+                "module top; itf i(); endmodule\n",
+            ),
+            "an interface",
+        ),
+        (
+            concat!(
+                "program pg; specparam @PATHPULSE$ = (1, 2); endprogram\n",
+                "module top; pg p(); endmodule\n",
+            ),
+            "a program",
         ),
     ] {
-        let found = systemverilog(program);
+        let (program, marks) = unmark(marked);
+        assert!(
+            !marks.is_empty(),
+            "each program marks its assignments: {program}"
+        );
+        let expected: Vec<String> = marks
+            .iter()
+            .map(|(at, _)| format!("top.sv:{at}: {}", rule(kind)))
+            .collect();
+        let found = systemverilog(&program);
+        assert!(
+            found.diagnostics.iter().all(|d| d.code != Code::Syntax),
+            "{program}\n{}",
+            found.render()
+        );
         let errors = problems(&found, Severity::Error);
         let mine: Vec<&String> = errors
             .iter()
-            .filter(|error| error.contains("is not elaborated yet") && error.contains("specparam"))
+            .filter(|error| error.contains("a specparam may not be declared"))
             .collect();
         assert_eq!(
             mine,
@@ -2649,17 +2792,147 @@ fn a_specparam_that_is_not_read_is_reported_where_it_stands() {
             "{program}\n{}",
             found.render()
         );
+        // Not a gap: one error of the design per assignment, and nothing
+        // of it is reported as a construct not elaborated yet.
+        let reported: Vec<_> = found
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic
+                    .message
+                    .contains("a specparam may not be declared")
+            })
+            .collect();
         assert_eq!(
-            found
-                .unsupported()
-                .filter(|section| *section == Section::Specify)
-                .count(),
+            reported.len(),
             expected.len(),
             "{program}\n{}",
             found.render()
         );
-        assert!(!found.design.is_complete(), "{program}");
+        for (diagnostic, (_, name)) in reported.iter().zip(&marks) {
+            assert_eq!(diagnostic.code, Code::Parameter, "{program}");
+            assert_eq!(diagnostic.section, Some(Section::Specify), "{program}");
+            // The error stands at the assignment, from its name.
+            let text = found
+                .design
+                .sources()
+                .text(diagnostic.loc.expect("a location"))
+                .unwrap_or_default();
+            assert!(
+                text.starts_with(&format!("{name} =")),
+                "{program}: the error is at `{text}`, not at `{name}`"
+            );
+        }
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == Code::Unsupported)
+                .all(|diagnostic| !diagnostic.message.contains("specparam")),
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(found.has_errors(), "{program}");
     }
+    // The rule is about where the specparam is written, whichever instance
+    // reaches its definition: an interface and a program no instance
+    // reaches are refused as well.
+    let (program, marks) = unmark(concat!(
+        "interface itf; specparam @d = 5; endinterface\n",
+        "program pg; specparam @e = 6; endprogram\n",
+        "module top; wire w; endmodule\n",
+    ));
+    let found = systemverilog(&program);
+    assert_eq!(
+        problems(&found, Severity::Error)
+            .iter()
+            .filter(|error| error.contains("a specparam may not be declared"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            format!("top.sv:{}: {}", marks[0].0, rule("an interface")),
+            format!("top.sv:{}: {}", marks[1].0, rule("a program")),
+        ],
+        "{program}\n{}",
+        found.render()
+    );
+    // A specparam inside a generate block of an interface or a program is
+    // the generate block's error, once, as it is in a module.
+    let (program, marks) = unmark(concat!(
+        "interface itf; if (1) begin : g specparam @d = 7; wire w; end endinterface\n",
+        "module top; itf i();\n",
+        "  program p; if (0) begin : g specparam @e = 7; end endprogram\n",
+        "endmodule\n",
+    ));
+    let found = systemverilog(&program);
+    let generate_errors: Vec<_> = marks
+        .iter()
+        .map(|(position, _)| {
+            format!(
+                "top.sv:{position}: a specparam may not be declared inside a generate block: a \
+                 specparam is declared in the body of a module or in a specify block \
+                 (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5)"
+            )
+        })
+        .collect();
+    assert_eq!(
+        problems(&found, Severity::Error)
+            .iter()
+            .filter(|error| error.contains("a specparam may not be declared"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        generate_errors,
+        "{program}\n{}",
+        found.render()
+    );
+    // The control: the specparam of a module body is declared with its
+    // value, and the delay of the assignment reads it. An interface and a
+    // program that declare none report nothing of the kind.
+    let found = systemverilog(concat!(
+        "interface itf; logic [7:0] bus; endinterface\n",
+        "program pg; initial $display(\"pg\"); endprogram\n",
+        "module top;\n",
+        "  specparam rise = 1;\n",
+        "  itf i();\n",
+        "  pg p();\n",
+        "  wire w;\n",
+        "  assign #rise w = 1;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        found
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.message.ends_with("is not elaborated yet")),
+        "{}",
+        found.render()
+    );
+    match &found.design.object(object(&found, "top.rise")).kind {
+        ObjKind::Specparam { value } => {
+            assert_eq!(value, &Some(Const::int(1, 32, true)), "{}", found.render())
+        }
+        kind => panic!("`rise` is {kind:?}, not a specparam"),
+    }
+    let delays: Vec<iapyx::design::Delay> = found
+        .design
+        .processes_of(instance(&found, "top"))
+        .filter_map(|process| match &found.design.process(process).kind {
+            ProcessKind::Continuous {
+                delay: Some(delay), ..
+            } => Some(delay.clone()),
+            _ => None,
+        })
+        .collect();
+    let [delay] = delays.as_slice() else {
+        panic!(
+            "one continuous assignment with a delay:\n{}",
+            found.render()
+        )
+    };
+    let [value] = delay.values.as_ref() else {
+        panic!("one delay value: {delay:?}")
+    };
+    assert_eq!(refers(&found, *value), "rise");
 }
 
 /// A specparam is declared in the body of a module or in a specify block
