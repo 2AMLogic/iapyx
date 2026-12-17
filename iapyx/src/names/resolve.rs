@@ -125,6 +125,14 @@ fn connection_path(expr: &ast::Expr) -> Option<SyntaxNode> {
     }
 }
 
+/// Whether a select is a range: `a[i:j]`, `a[i+:j]` or `a[i-:j]`. It selects
+/// a slice of a dimension, which it keeps.
+fn is_range(select: &SyntaxNode) -> bool {
+    select
+        .children_with_tokens()
+        .any(|child| matches!(child.kind(), COLON | PLUS_COLON | DASH_COLON))
+}
+
 /// Where a hierarchical name has got to.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum Cursor {
@@ -259,6 +267,10 @@ enum ProblemKind {
     /// what the string names: an arrayed instance or a generate block,
     /// which the actual of an interface port shall not (§25.3).
     Through(String),
+    /// The expression has fewer or more dimensions than the array of
+    /// interface ports it is connected to; the number that remain after
+    /// its single indices.
+    Dimensions(usize),
 }
 
 /// The interface view supplied by a connection. Its instance owns any ports
@@ -291,6 +303,23 @@ struct Through {
     at: super::TextRange,
 }
 
+/// An interface array on the path of the actual of an interface port: how
+/// many unpacked dimensions it has, and how many of them the single indices
+/// of its own name select. A range select keeps its dimension. An array
+/// port takes an actual with as many dimensions as it declares (§25.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Array {
+    rank: usize,
+    selected: usize,
+}
+
+impl Array {
+    /// The dimensions that remain after the single indices.
+    fn remaining(self) -> usize {
+        self.rank.saturating_sub(self.selected)
+    }
+}
+
 /// What a path resolved to.
 struct Resolved {
     target: Option<Target>,
@@ -300,6 +329,9 @@ struct Resolved {
     /// resolves through that is an arrayed instance or a generate block
     /// (§25.3).
     through: Option<Through>,
+    /// The last interface array the path reaches: the dimensions of the
+    /// actual of an interface port (§25.3).
+    array: Option<Array>,
 }
 
 impl Resolved {
@@ -309,6 +341,7 @@ impl Resolved {
             instance,
             sites: Vec::new(),
             through: None,
+            array: None,
         }
     }
 }
@@ -452,6 +485,15 @@ fn join(names: &[&str]) -> String {
                 .join(", "),
             names[names.len() - 1]
         ),
+    }
+}
+
+/// `1 dimension`, `2 dimensions`.
+fn dimensions(count: usize) -> String {
+    if count == 1 {
+        "1 dimension".to_owned()
+    } else {
+        format!("{count} dimensions")
     }
 }
 
@@ -1895,7 +1937,14 @@ impl Builder {
                 Some("this") | Some("super") => Resolved::single(Some(Target::Builtin), None),
                 _ if first.system => Resolved::single(Some(Target::Builtin), None),
                 _ => match self.lookup(scope, &first.text, self.used(file, node)) {
-                    Ok(symbol) => Resolved::single(Some(Target::Symbol(symbol)), site),
+                    Ok(symbol) => {
+                        let array = self
+                            .cursor_of(symbol, site)
+                            .and_then(|cursor| self.array_at(&cursor, first));
+                        let mut resolved = Resolved::single(Some(Target::Symbol(symbol)), site);
+                        resolved.array = array;
+                        resolved
+                    }
                     Err(miss) => {
                         self.miss(file, node, &first.text, miss);
                         Resolved::single(None, None)
@@ -1968,6 +2017,7 @@ impl Builder {
         let mut cursor = Some(head);
         let mut last_instance = None;
         let mut through = None;
+        let mut array = None;
         for index in 1..parsed.segments.len() {
             let Some(current) = cursor else {
                 break;
@@ -1977,6 +2027,10 @@ impl Builder {
             if through.is_none() {
                 through = self.through(&current, previous, segment, usage);
             }
+            // The last interface instance, instance array or interface port
+            // the path reaches gives an actual its dimensions; a modport
+            // after it selects a view of that array.
+            array = self.array_at(&current, previous).or(array);
             if let Some(problem) = self
                 .indexed(&current, previous, text)
                 .filter(|problem| self.index_reported(&current, segment, through.as_ref(), problem))
@@ -2020,6 +2074,14 @@ impl Builder {
             Cursor::Package(package) => Target::Scope(self.elements[*package].scope),
             Cursor::Builtin => Target::Builtin,
         });
+        // The last name can be the array itself, as in `.p(a[0])`.
+        if let Some(found) = cursor
+            .as_ref()
+            .zip(parsed.segments.last())
+            .and_then(|(cursor, last)| self.array_at(cursor, last))
+        {
+            array = Some(found);
+        }
         let instance = match cursor {
             Some(Cursor::Instance(id)) => Some(id),
             Some(Cursor::Interface { site, .. } | Cursor::Modport(_, site)) => site,
@@ -2030,7 +2092,43 @@ impl Builder {
             instance,
             sites: Vec::new(),
             through,
+            array,
         }
+    }
+
+    /// The unpacked dimensions of what `cursor` denotes when it is an
+    /// interface instance, an instance array or an interface port, which
+    /// the actual of an interface port can be.
+    fn arrayed(&self, cursor: &Cursor) -> Option<usize> {
+        match cursor {
+            Cursor::Instance(id) => Some(
+                self.instances[*id]
+                    .symbol
+                    .map_or(0, |id| self.hierarchy_rank(id)),
+            ),
+            Cursor::Symbol(id) => matches!(
+                &self.symbols[*id].kind,
+                SymbolKind::Instance { gate: false, .. } | SymbolKind::InterfacePort { .. }
+            )
+            .then(|| self.hierarchy_rank(*id)),
+            Cursor::Interface { port, .. } => Some(self.hierarchy_rank(*port)),
+            _ => None,
+        }
+    }
+
+    /// The array the name `segment` denotes from `cursor`: its unpacked
+    /// dimensions, and how many of them the single indices written after
+    /// the name select. A range select keeps its dimension (§25.3).
+    fn array_at(&self, cursor: &Cursor, segment: &Segment) -> Option<Array> {
+        let rank = self.arrayed(cursor)?;
+        Some(Array {
+            rank,
+            selected: segment
+                .selects
+                .iter()
+                .filter(|select| !is_range(select))
+                .count(),
+        })
     }
 
     /// What the name `previous` denotes that a hierarchical reference
@@ -2170,6 +2268,7 @@ impl Builder {
         // them (§23.8).
         let mut read = vec![None; total];
         let mut through = None;
+        let mut array = None;
         let mut failures: Vec<(Vec<super::Diagnostic>, Cursor, Vec<usize>)> = Vec::new();
         for (cursor, indices) in groups {
             let Some(cursor) = cursor else {
@@ -2180,6 +2279,7 @@ impl Builder {
                 target,
                 instance,
                 through: found,
+                array: found_array,
                 ..
             } = self.follow(cursor.clone(), parsed, file, text, usage);
             let reported: Vec<super::Diagnostic> = self.diagnostics.drain(before..).collect();
@@ -2187,6 +2287,7 @@ impl Builder {
                 read[index] = Some((target, instance));
             }
             through = through.or(found);
+            array = array.or(found_array);
             if reported.is_empty() {
                 continue;
             }
@@ -2223,6 +2324,7 @@ impl Builder {
             instance,
             sites,
             through,
+            array,
         }
     }
 
@@ -2317,11 +2419,7 @@ impl Builder {
             _ => return None,
         };
         if selects.len() <= rank {
-            if let Some(range) = selects.iter().find(|select| {
-                select
-                    .children_with_tokens()
-                    .any(|child| matches!(child.kind(), COLON | PLUS_COLON | DASH_COLON))
-            }) {
+            if let Some(range) = selects.iter().find(|select| is_range(select)) {
                 return Some(IndexProblem::Range(
                     range.text_range(),
                     format!("a range select cannot select one element of {kind} `{name}` ({text})"),
@@ -2703,14 +2801,7 @@ impl Builder {
         let Some(last) = parsed.segments.last() else {
             return Connection::Unresolved;
         };
-        self.classify(
-            port,
-            resolved.instance,
-            resolved.target,
-            last,
-            &parsed.text(),
-            resolved.through,
-        )
+        self.classify(port, last, &parsed.text(), resolved)
     }
 
     /// `.p` or `.*`: the name of the port, read where the instantiation is
@@ -2744,29 +2835,31 @@ impl Builder {
             keyword: None,
             selects: Vec::new(),
         };
-        self.classify(
-            port,
-            self.instances[site].parent,
-            Some(Target::Symbol(symbol)),
-            &last,
-            name,
-            None,
-        )
+        let mut resolved =
+            Resolved::single(Some(Target::Symbol(symbol)), self.instances[site].parent);
+        resolved.array = self.array_at(&Cursor::Symbol(symbol), &last);
+        self.classify(port, &last, name, resolved)
     }
 
     /// Whether what the expression connected to `port` gives the port an
-    /// interface: `target` is what the expression resolved to, `last` its
-    /// last name, `written` its text and `through` the arrayed instance or
-    /// the generate block it resolves through, if any (§25.3).
+    /// interface: `resolved` is what the expression's path resolved to, with
+    /// the arrayed instance or the generate block it resolves through and
+    /// the interface array it denotes, `last` its last name and `written`
+    /// its text (§25.3).
     fn classify(
         &mut self,
         port: SymbolId,
-        owner: Option<InstanceId>,
-        target: Option<Target>,
         last: &Segment,
         written: &str,
-        through: Option<Through>,
+        resolved: Resolved,
     ) -> Connection {
+        let Resolved {
+            target,
+            instance: owner,
+            through,
+            array,
+            ..
+        } = resolved;
         let at = last.node.text_range();
         let denoted = match target {
             Some(Target::Instance(id)) => match self.instances[id].element {
@@ -2864,7 +2957,7 @@ impl Builder {
             }
             None => return Connection::Unresolved,
         };
-        self.suits(port, denoted, last, written, through)
+        self.suits(port, denoted, last, written, through, array)
     }
 
     /// The view exposed by a port at its declaring instance (§25.3, §25.5.3).
@@ -2926,7 +3019,8 @@ impl Builder {
     /// interface lacks (§25.3.3). A hierarchical reference to an interface
     /// shall not resolve through an arrayed instance or a generate block
     /// (§25.3). An array is connected by one single index per dimension,
-    /// unless the port is an array of interface ports itself.
+    /// unless the port is an array of interface ports itself, which takes
+    /// an actual with as many dimensions as it declares.
     fn suits(
         &self,
         port: SymbolId,
@@ -2934,6 +3028,7 @@ impl Builder {
         last: &Segment,
         written: &str,
         through: Option<Through>,
+        array: Option<Array>,
     ) -> Connection {
         let SymbolKind::InterfacePort {
             interface: declared,
@@ -2979,6 +3074,13 @@ impl Builder {
                     last.node.text_range(),
                     ProblemKind::OtherInterface(denoted.what, denoted.binding.interface),
                 );
+            }
+        }
+        // An array of interface ports takes an actual with as many
+        // dimensions as it declares (§25.3).
+        if let Some(remaining) = array.map(Array::remaining) {
+            if remaining != self.hierarchy_rank(port) {
+                return wrong(last.node.text_range(), ProblemKind::Dimensions(remaining));
             }
         }
         if modport.is_some() {
@@ -3108,6 +3210,18 @@ impl Builder {
                 "`{}` resolves through {what}; the actual of the interface port `{name}` of `{owner}` shall refer to an interface instance and shall not resolve through an arrayed instance or a generate block ({written})",
                 problem.written
             ),
+            ProblemKind::Dimensions(remaining) => {
+                let actual = if *remaining == 0 {
+                    "is not an array".to_owned()
+                } else {
+                    format!("is an array of {}", dimensions(*remaining))
+                };
+                format!(
+                    "`{}` {actual}; the port `{name}` of `{owner}` is an array of {} of interface ports ({written})",
+                    problem.written,
+                    dimensions(self.hierarchy_rank(port))
+                )
+            }
         };
         super::Diagnostic {
             file,
