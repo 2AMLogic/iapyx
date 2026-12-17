@@ -3989,6 +3989,34 @@ fn a_type_key_no_element_takes_is_not_read() {
     }
 }
 
+#[test]
+fn array_pattern_defaults_convert_to_whole_elements() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] h, l; } octet_t;
+         localparam octet_t B[2] = '{default: 8'ha5};
+         typedef logic [1:0][3:0] pair_t;
+         localparam pair_t C[2] = '{0: 8'h12, default: 8'ha5};
+         typedef int row_t[1:0];
+         localparam int R[4:5] = '{10, 20};
+         localparam row_t A[2] = '{default: R};",
+    );
+    for (expression, expected) in [
+        ("B[0]", 0xa5),
+        ("B[1].h", 0xa),
+        ("C[0]", 0x12),
+        ("C[1]", 0xa5),
+        ("C[1][0]", 0x5),
+        ("A[0][1]", 10),
+        ("A[1][0]", 20),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
 /// A type key matches an element of an aggregate type only as that whole
 /// type. A key or a `default` that would have to reach into the elements is
 /// the recursive matching that is not read (IEEE 1800-2017 §10.9.2).

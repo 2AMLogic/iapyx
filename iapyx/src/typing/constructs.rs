@@ -519,7 +519,18 @@ impl Evaluator<'_> {
             return reported;
         }
         let missing = keyed.missing();
-        if let Err(reported) = self.recursive_matching(node, &keyed, &missing, |_| element) {
+        // A default can initialize a whole element by assignment conversion,
+        // including a packed value or an unpacked row with different bounds.
+        let accepts_default = |target: &DataType, source: &DataType| {
+            if target.is_integral() {
+                source.is_integral() || source.is_real() || *source == DataType::String
+            } else {
+                target.accepts_aggregate_assignment(source)
+            }
+        };
+        if let Err(reported) =
+            self.recursive_matching(node, &keyed, &missing, |_| element, accepts_default)
+        {
             return reported;
         }
         let mut values = keyed.values;
@@ -594,7 +605,9 @@ impl Evaluator<'_> {
             return reported;
         }
         let missing = keyed.missing();
-        if let Err(reported) = self.recursive_matching(node, &keyed, &missing, member_type) {
+        if let Err(reported) =
+            self.recursive_matching(node, &keyed, &missing, member_type, DataType::matches_type)
+        {
             return reported;
         }
         let mut members = keyed.values;
@@ -770,15 +783,16 @@ impl Evaluator<'_> {
 
     /// Reports the pattern when its type keys or its `default` would have
     /// to reach into the slots at `missing` (IEEE 1800-2017 §10.9.2): a
-    /// default whose own type matches a slot of an aggregate type
-    /// initializes the whole slot, and any other key descends into its
-    /// subparts, which is not read. `Err` is what was reported.
+    /// default accepted by `accepts_default` initializes the whole slot.
+    /// Recursion into the subparts of a slot is unsupported. `Err` is
+    /// what was reported.
     fn recursive_matching<'t>(
         &mut self,
         node: &SyntaxNode,
         keyed: &Keyed<'_>,
         missing: &[usize],
         slot_type: impl Fn(usize) -> &'t DataType,
+        accepts_default: impl Fn(&DataType, &DataType) -> bool,
     ) -> Result<(), Evaluated> {
         let aggregates = || {
             missing
@@ -796,7 +810,11 @@ impl Evaluator<'_> {
         if default_type == Some(DataType::Error) {
             return Err(Self::poison());
         }
-        if aggregates().any(|ty| !default_type.as_ref().is_some_and(|dt| ty.matches_type(dt))) {
+        if aggregates().any(|ty| {
+            !default_type
+                .as_ref()
+                .is_some_and(|dt| accepts_default(ty, dt))
+        }) {
             return Err(self.unsupported(
                 node.text_range(),
                 "recursive type and default matching in an assignment pattern",
