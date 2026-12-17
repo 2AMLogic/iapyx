@@ -52,6 +52,17 @@ impl Range {
         }
         usize::try_from(self.left.abs_diff(index)).ok()
     }
+
+    /// The index at a position in the order of the range, counting from
+    /// its left bound: the inverse of [`position`](Self::position).
+    pub(crate) fn index_at(&self, position: usize) -> Option<i128> {
+        let position = i128::try_from(position).ok()?;
+        if self.is_ascending() {
+            self.left.checked_add(position)
+        } else {
+            self.left.checked_sub(position)
+        }
+    }
 }
 
 impl fmt::Display for Range {
@@ -823,6 +834,27 @@ mod tests {
         assert_eq!(Range::new(2, 2).position(2), Some(0));
         assert_eq!(Range::new(2, 2).position(3), None);
         assert_eq!(Range::new(2, 2).position(1), None);
+        // The index at a position counts back to the left bound the same way.
+        for range in [
+            Range::new(7, 0),
+            Range::new(0, 7),
+            Range::new(4, 7),
+            Range::new(7, 4),
+            Range::new(-3, 3),
+            Range::new(3, -3),
+            Range::new(2, 2),
+        ] {
+            for position in 0..range.checked_len().unwrap() {
+                let index = range.index_at(position as usize).unwrap();
+                assert_eq!(range.position(index), Some(position as usize), "{range}");
+            }
+        }
+        assert_eq!(Range::new(7, 0).index_at(0), Some(7));
+        assert_eq!(Range::new(0, 7).index_at(7), Some(7));
+        assert_eq!(Range::new(3, -3).index_at(6), Some(-3));
+        // An index past the ends of i128 has no position to name.
+        assert_eq!(Range::new(i128::MAX - 1, i128::MAX).index_at(2), None);
+        assert_eq!(Range::new(i128::MIN + 1, i128::MIN).index_at(2), None);
         let array = ArrayType {
             element: Box::new(DataType::int()),
             dims: vec![

@@ -1489,6 +1489,19 @@ fn assignment_pattern_values_exclude_their_keys() {
             [Some("default"), None],
             ["10", "20"],
         ),
+        // An index is an expression, as a member's name is a name: one that
+        // starts with a name does not end with it (§10.9.1).
+        ("'{n+1:10, n:20}", [Some("n+1"), Some("n")], ["10", "20"]),
+        (
+            "'{a[0]:10, f(n):20}",
+            [Some("a[0]"), Some("f(n)")],
+            ["10", "20"],
+        ),
+        (
+            "'{n ? 1 : 2:10, n == 1:20}",
+            [Some("n ? 1 : 2"), Some("n == 1")],
+            ["10", "20"],
+        ),
     ] {
         let parsed = ok(&format!(
             "module dut; int a[2]; initial a = {pattern}; endmodule"

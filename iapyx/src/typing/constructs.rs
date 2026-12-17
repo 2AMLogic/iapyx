@@ -7,9 +7,10 @@ use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{ArrayDimension, DataType};
+use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::evaluator::{checked_total, checked_width, Context, Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, signs_together, wildcard_eq, Index};
+use crate::typing::literal::MAX_WIDTH;
 use crate::typing::scope::Binding;
 use crate::typing::value::Value;
 
@@ -328,10 +329,12 @@ impl Evaluator<'_> {
     /// An assignment pattern `'{ ... }`, typed by the target an
     /// assignment-like context gives it (IEEE 1800-2017 §10.9). A positional
     /// pattern gives a fixed-size unpacked array or an unpacked struct one
-    /// value per element or member, in order, each converted to the type
-    /// the declaration gives it. A pattern for a value of another type, and
-    /// the other forms of pattern, are reported as unsupported where they
-    /// are written.
+    /// value per element or member, in order, and a keyed pattern a
+    /// fixed-size unpacked array the value of each `index: value` entry at
+    /// the element the index names and the value of a `default` entry
+    /// everywhere else; each value is converted to the type the declaration
+    /// gives it. A pattern for a value of another type, and the other forms
+    /// of pattern, are reported as unsupported where they are written.
     pub(crate) fn assign_pattern(
         &mut self,
         pattern: &ast::AssignPattern,
@@ -349,13 +352,17 @@ impl Evaluator<'_> {
                         return self.error(node.text_range(), "the array has too many elements");
                     };
                     let element = array.element_type();
-                    self.positional_pattern(
-                        pattern,
-                        target,
-                        count,
-                        std::iter::repeat(&element),
-                        want,
-                    )
+                    match self.keyed_form(pattern) {
+                        Err(reported) => reported,
+                        Ok(true) => self.keyed_pattern(pattern, target, *range, &element, want),
+                        Ok(false) => self.positional_pattern(
+                            pattern,
+                            target,
+                            count,
+                            std::iter::repeat(&element),
+                            want,
+                        ),
+                    }
                 }
                 Some(ArrayDimension::Dynamic) => self.unsupported(
                     node.text_range(),
@@ -373,18 +380,183 @@ impl Evaluator<'_> {
             DataType::Struct(record) if record.union => {
                 self.unsupported(node.text_range(), "an assignment pattern for a union")
             }
-            DataType::Struct(record) if !record.packed => self.positional_pattern(
-                pattern,
-                target,
-                record.members.len() as u128,
-                record.members.iter().map(|member| &member.ty),
-                want,
-            ),
+            DataType::Struct(record) if !record.packed => match self.keyed_form(pattern) {
+                Err(reported) => reported,
+                // The key of a struct pattern is a member's name or a data
+                // type, and a `default` of a struct: none of them is read.
+                Ok(true) => {
+                    let item = pattern
+                        .items()
+                        .next()
+                        .expect("a keyed pattern has an entry");
+                    let construct = if item.is_default() {
+                        "a `default` value in an assignment pattern for a struct"
+                    } else {
+                        "a member name as the key of an assignment pattern"
+                    };
+                    self.unsupported(item.syntax().text_range(), construct)
+                }
+                Ok(false) => self.positional_pattern(
+                    pattern,
+                    target,
+                    record.members.len() as u128,
+                    record.members.iter().map(|member| &member.ty),
+                    want,
+                ),
+            },
             other => self.unsupported(
                 node.text_range(),
                 format!("an assignment pattern for a value of type `{other}`"),
             ),
         }
+    }
+
+    /// Whether the pattern is keyed throughout (`Ok(true)`), positional
+    /// throughout (`Ok(false)`), or of a form that is not read (IEEE
+    /// 1800-2017 §10.9): a pattern takes one form or the other, and a data
+    /// type as a key is not read. `Err` is what was reported.
+    fn keyed_form(&mut self, pattern: &ast::AssignPattern) -> Result<bool, Evaluated> {
+        let items: Vec<ast::PatternItem> = pattern.items().collect();
+        let keyed = items
+            .first()
+            .is_some_and(|item| !matches!(key_of(item), Key::Positional));
+        for item in &items {
+            let construct = match key_of(item) {
+                Key::Type => "a type as the key of an assignment pattern",
+                Key::Positional if keyed => MIXED,
+                Key::Default | Key::Expression(_) if !keyed => MIXED,
+                Key::Positional | Key::Default | Key::Expression(_) => continue,
+            };
+            return Err(self.unsupported(item.syntax().text_range(), construct));
+        }
+        Ok(keyed)
+    }
+
+    /// A keyed assignment pattern for a fixed-size unpacked array (IEEE
+    /// 1800-2017 §10.9): an `index: value` entry gives its value to the
+    /// element the index names in the declared range, and a `default:
+    /// value` entry to every element no entry names. Each value is read in
+    /// the element type, as a positional pattern reads it. A key shall be a
+    /// constant, known index inside the range; an index shall be named once
+    /// and a `default` written once. An entry that breaks a rule is an error
+    /// at the entry, and elements that no entry and no `default` give a
+    /// value are an error at the pattern.
+    fn keyed_pattern(
+        &mut self,
+        pattern: &ast::AssignPattern,
+        target: &DataType,
+        range: Range,
+        element: &DataType,
+        want: bool,
+    ) -> Evaluated {
+        let node = pattern.syntax();
+        // Every element is held, so the count is bounded as the bits of a
+        // constant are.
+        let count = range
+            .checked_len()
+            .and_then(|count| usize::try_from(count).ok())
+            .filter(|count| *count <= MAX_WIDTH as usize);
+        let Some(count) = count else {
+            return self.error(node.text_range(), "the array has too many elements");
+        };
+        let items: Vec<ast::PatternItem> = pattern.items().collect();
+        // A value of another form is reported before an entry is read.
+        for item in &items {
+            if let Some((construct, at)) = value_form(item) {
+                return self.unsupported(at, construct);
+            }
+        }
+        if let Some(bits) = target.value_bits() {
+            if let Err(message) = checked_total(bits, "the constant") {
+                return self.error(node.text_range(), message);
+            }
+        }
+        // Only a value asks for the elements to be held.
+        let mut elements: Vec<Option<Value>> = if want { vec![None; count] } else { Vec::new() };
+        let mut named = vec![false; count];
+        let (mut default, mut has_default) = (None, false);
+        for item in &items {
+            match key_of(item) {
+                Key::Default => {
+                    if has_default {
+                        return self.error(
+                            item.syntax().text_range(),
+                            "the assignment pattern has a `default` entry already",
+                        );
+                    }
+                    has_default = true;
+                    let evaluated = self.pattern_value(item, element, want);
+                    if evaluated.ty == DataType::Error {
+                        return evaluated;
+                    }
+                    default = evaluated.value;
+                }
+                Key::Expression(key) => {
+                    let number = match self.pattern_key(&key) {
+                        Index::Known { number } => number,
+                        Index::Unknown => {
+                            return self.error(
+                                key.text_range(),
+                                format!(
+                                    "the index `{}` of an entry of an assignment pattern has an `x` or a `z`",
+                                    key.text()
+                                ),
+                            )
+                        }
+                        Index::Broken => return Self::poison(),
+                    };
+                    let Some(position) = range.position(number) else {
+                        return self.error(
+                            key.text_range(),
+                            format!(
+                                "the index `{number}` is outside `{range}`, the declared range of `{target}`"
+                            ),
+                        );
+                    };
+                    if named[position] {
+                        return self.error(
+                            key.text_range(),
+                            format!(
+                                "two entries of the assignment pattern give a value to element `{number}` of `{target}`"
+                            ),
+                        );
+                    }
+                    let evaluated = self.pattern_value(item, element, want);
+                    if evaluated.ty == DataType::Error {
+                        return evaluated;
+                    }
+                    named[position] = true;
+                    if want {
+                        elements[position] = evaluated.value;
+                    }
+                }
+                Key::Positional | Key::Type => unreachable!("the form of the pattern was read"),
+            }
+        }
+        let missing: Vec<usize> = named
+            .iter()
+            .enumerate()
+            .filter_map(|(position, named)| (!*named).then_some(position))
+            .collect();
+        if !missing.is_empty() {
+            if !has_default {
+                return self.error(node.text_range(), missing_message(&missing, range, target));
+            }
+            if want {
+                for position in &missing {
+                    elements[*position] = default.clone();
+                }
+            }
+        }
+        let values = want.then(|| {
+            Value::Array(
+                elements
+                    .into_iter()
+                    .map(|element| element.expect("every element has a value"))
+                    .collect(),
+            )
+        });
+        Evaluated::new(target.clone(), values)
     }
 
     fn positional_pattern<'a>(
@@ -398,10 +570,10 @@ impl Evaluator<'_> {
         let node = pattern.syntax();
         let members = matches!(target, DataType::Struct(_));
         let items: Vec<ast::PatternItem> = pattern.items().collect();
-        // A pattern of another form is reported before its count is read.
+        // A value of another form is reported before the count is read.
         for item in &items {
-            if let Some(construct) = pattern_form(item) {
-                return self.unsupported(item.syntax().text_range(), construct);
+            if let Some((construct, range)) = value_form(item) {
+                return self.unsupported(range, construct);
             }
         }
         if items.len() as u128 != count {
@@ -442,8 +614,8 @@ impl Evaluator<'_> {
         )
     }
 
-    /// One value of a positional assignment pattern, read in the type of
-    /// the element or the member it is written for.
+    /// One value of an assignment pattern, positional or keyed, read in
+    /// the type of the element or the member it is written for.
     fn pattern_value(&mut self, item: &ast::PatternItem, ty: &DataType, want: bool) -> Evaluated {
         let node = item.syntax();
         let Some(value) = item.value() else {
@@ -452,11 +624,17 @@ impl Evaluator<'_> {
                 "an element of an assignment pattern has no value",
             );
         };
+        // A value that cannot take its type is reported at the value alone,
+        // not at a key written before it.
+        let (range, text) = match &value {
+            ast::Expr::Node(kind) => (kind.syntax().text_range(), kind.syntax().text()),
+            ast::Expr::Str(token) | ast::Expr::Token(token) => (token.text_range(), token.text()),
+        };
         let ctx = Context::of_target(ty);
-        let evaluated = match value {
+        let evaluated = match &value {
             ast::Expr::Node(kind) => self.value_of_node(kind.syntax(), ctx, want),
-            ast::Expr::Str(token) => self.string_literal(&token, ctx),
-            ast::Expr::Token(token) => self.token(&token, ctx),
+            ast::Expr::Str(token) => self.string_literal(token, ctx),
+            ast::Expr::Token(token) => self.token(token, ctx),
         };
         if evaluated.ty == DataType::Error {
             return Self::poison();
@@ -467,7 +645,7 @@ impl Evaluator<'_> {
             || evaluated.incompatible_aggregate(ty, want)
             || (*ty == DataType::String && evaluated.ty.is_real())
         {
-            return self.mismatch(node.text_range(), node.text(), &evaluated.ty, ty);
+            return self.mismatch(range, text, &evaluated.ty, ty);
         }
         // A chandle, an event or a void takes only its own type, with or
         // without a value (IEEE 1800-2017 §6.14).
@@ -475,7 +653,7 @@ impl Evaluator<'_> {
             && !matches!(evaluated.ty, DataType::Named(_))
             && evaluated.ty != *ty
         {
-            return self.mismatch(node.text_range(), node.text(), &evaluated.ty, ty);
+            return self.mismatch(range, text, &evaluated.ty, ty);
         }
         if !want {
             return Evaluated::new(ty.clone(), None);
@@ -485,7 +663,7 @@ impl Evaluator<'_> {
         };
         let converted = value.convert_to(ty);
         if !converted.fits(ty) {
-            return self.mismatch(node.text_range(), node.text(), &evaluated.ty, ty);
+            return self.mismatch(range, text, &evaluated.ty, ty);
         }
         Evaluated::new(ty.clone(), Some(converted))
     }
@@ -508,25 +686,58 @@ impl Evaluator<'_> {
     }
 }
 
-/// The form of an element of an assignment pattern that is not a bare
-/// value, when it is one: a key before a `:` or a `.name` on its own, a
-/// `default`, a replication or a pattern of its own (IEEE 1800-2017 §10.9).
-fn pattern_form(item: &ast::PatternItem) -> Option<&'static str> {
-    let node = item.syntax();
-    if node
-        .children_with_tokens()
-        .any(|element| matches!(element.kind(), SyntaxKind::COLON | SyntaxKind::DOT))
-    {
-        return Some(if item.is_default() {
-            "a `default` value in an assignment pattern"
-        } else {
-            "an assignment pattern with keys"
-        });
+/// A pattern that gives some elements by position and others by key, which
+/// is not read.
+const MIXED: &str = "an assignment pattern that mixes values with no key and entries with a key";
+
+/// The key of an element of an assignment pattern: what stands before its
+/// value (IEEE 1800-2017 §10.9.1).
+enum Key {
+    /// No key: the value stands at its position in the pattern.
+    Positional,
+    /// `default:`.
+    Default,
+    /// An expression before a `:`: the index of an array element, or the
+    /// name of a struct member.
+    Expression(SyntaxNode),
+    /// A data type before a `:`, as `int:`.
+    Type,
+}
+
+fn key_of(item: &ast::PatternItem) -> Key {
+    if item.is_default() {
+        return Key::Default;
     }
+    let node = item.syntax();
+    match item.key() {
+        Some(key)
+            if key.kind() == SyntaxKind::DATA_TYPE
+                || node
+                    .first_token()
+                    .is_some_and(|token| token.kind().is_data_type_keyword()) =>
+        {
+            Key::Type
+        }
+        Some(key) => Key::Expression(key),
+        // A type of one keyword is a token, not a node.
+        None if node
+            .children_with_tokens()
+            .any(|element| element.kind() == SyntaxKind::COLON) =>
+        {
+            Key::Type
+        }
+        None => Key::Positional,
+    }
+}
+
+/// The form of the value of an element of an assignment pattern that is
+/// not a bare value, when it is one: a pattern of its own, or a replication
+/// (IEEE 1800-2017 §10.9), and where it is written.
+fn value_form(item: &ast::PatternItem) -> Option<(&'static str, TextRange)> {
     let value = item.value()?;
     let inner = value.node()?;
     match inner.kind() {
-        SyntaxKind::ASSIGN_PATTERN => Some("a nested assignment pattern"),
+        SyntaxKind::ASSIGN_PATTERN => Some(("a nested assignment pattern", inner.text_range())),
         // A replicated concatenation has its own outer braces. The count
         // in a replicated pattern stands directly inside the pattern's braces.
         SyntaxKind::REPLICATION
@@ -534,8 +745,39 @@ fn pattern_form(item: &ast::PatternItem) -> Option<&'static str> {
                 .children_with_tokens()
                 .any(|child| child.kind() == SyntaxKind::LBRACE) =>
         {
-            Some("a replication in an assignment pattern")
+            Some(("a replication in an assignment pattern", inner.text_range()))
         }
         _ => None,
     }
+}
+
+/// The error of a keyed assignment pattern that gives no value to the
+/// elements at `missing` positions of `range` and writes no `default`: a
+/// few are named by their index, many are counted.
+fn missing_message(missing: &[usize], range: Range, target: &DataType) -> String {
+    const NAMED: usize = 4;
+    let index = |position: usize| range.index_at(position).expect("a position of the range");
+    if missing.len() > NAMED {
+        return format!(
+            "the assignment pattern gives no value to {} elements of `{target}`, the first `{}`, and has no `default`",
+            missing.len(),
+            index(missing[0])
+        );
+    }
+    let names: Vec<String> = missing
+        .iter()
+        .map(|position| format!("`{}`", index(*position)))
+        .collect();
+    let (what, names) = match names.as_slice() {
+        [one] => ("element", one.clone()),
+        _ => (
+            "elements",
+            format!(
+                "{} and {}",
+                names[..names.len() - 1].join(", "),
+                names[names.len() - 1]
+            ),
+        ),
+    };
+    format!("the assignment pattern gives no value to {what} {names} of `{target}` and has no `default`")
 }

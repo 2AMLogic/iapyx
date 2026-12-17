@@ -1837,14 +1837,15 @@ impl<'s> Parser<'s> {
     }
 
     /// The key of an assignment pattern element: a data type, a member's
-    /// name or an index expression (§10.9.1).
+    /// name or an index expression (§10.9.1). A name and an index are both
+    /// expressions, and an index may start with a name and continue: `n+1`,
+    /// `a[0]` or `f(n)`.
     fn pattern_key(&mut self) {
         match self.kind() {
             kind if kind.is_data_type_keyword() || matches!(kind, KW_signed | KW_unsigned) => {
                 self.sv_data_type()
             }
             IDENT | ESCAPED_IDENT if self.sv_at_type_name() => self.sv_data_type(),
-            IDENT | ESCAPED_IDENT => self.scoped_name(),
             _ => self.expr(),
         }
     }

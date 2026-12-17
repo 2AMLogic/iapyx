@@ -347,10 +347,43 @@ impl Evaluator<'_> {
             .unwrap_or(Index::Unknown)
     }
 
-    /// A known number outside i128 returns None so a selection can read
-    /// its default, while a declaration can diagnose an unrepresentable bound.
+    /// The key of an entry of an assignment pattern (IEEE 1800-2017
+    /// §10.9.1): a constant index, read as a constant whatever is asked of
+    /// the pattern's values. A type standing as the key is a form that is
+    /// not read yet.
+    pub(crate) fn pattern_key(&mut self, node: &SyntaxNode) -> Index {
+        let element = SyntaxElement::Node(node.clone());
+        let evaluated = self.eval_element(&element, SELF, true);
+        if evaluated.is_type {
+            self.unsupported(
+                node.text_range(),
+                "a type as the key of an assignment pattern",
+            );
+            return Index::Broken;
+        }
+        self.index_of(evaluated, &element, true).unwrap_or_else(|| {
+            self.diags
+                .error(node.text_range(), "the number is too large for an index");
+            Index::Broken
+        })
+    }
+
+    /// Reads a constant index expression from an operand: an index to
+    /// select with, or `None` for a known number outside i128.
     fn index_element_for(&mut self, node: &SyntaxElement, want: bool) -> Option<Index> {
         let evaluated = self.eval_element(node, SELF, want);
+        self.index_of(evaluated, node, want)
+    }
+
+    /// The index a read expression names. A known number outside i128
+    /// returns None so a selection can read its default, while a declaration
+    /// can diagnose an unrepresentable bound.
+    fn index_of(
+        &mut self,
+        evaluated: Evaluated,
+        node: &SyntaxElement,
+        want: bool,
+    ) -> Option<Index> {
         if evaluated.ty == DataType::Error {
             return Some(Index::Broken);
         }

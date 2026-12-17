@@ -87,11 +87,17 @@ An assignment pattern has the type of its target (IEEE 1800-2017 §10.9),
 so it is read where a target is known: at the top of an initializer, in
 [`Evaluator::evaluate`] and [`Evaluator::check_assignment`]. A positional
 pattern gives a fixed-size unpacked array or an unpacked struct one value
-per element or member; each value is evaluated in the context of the type
-the declaration gives it and converted to that type, as an assignment
-converts (§10.8), and a pattern with another count is an error at the
-pattern. The other forms of pattern, and a pattern for a value of another
-type, are reported as unsupported at the element that has the form.
+per element or member; a keyed pattern gives a fixed-size unpacked array
+the value of each `index: value` entry to the element its index names in
+the declared range, and the value of a `default` entry to every element no
+entry names. Each value is evaluated in the context of the type the
+declaration gives it and converted to that type, as an assignment converts
+(§10.8). A key is read as a constant whatever is asked of the values: an
+index that is not a known constant, or is outside the range, is an error at
+the key; a pattern with another count, a repeated entry or an element left
+without a value is an error at the pattern. The other forms of pattern, and
+a pattern for a value of another type, are reported as unsupported at the
+element that has the form.
 
 An index of an array constant picks the element at the position the index
 has in the declared range. A member of a struct constant is the value
@@ -126,12 +132,14 @@ A construct iapyx does not read is reported as *unsupported*, apart from
 the errors of the language, with the range of the construct; the
 [coverage table](typing-coverage.md) lists each with a test that proves
 it is reported where it is written. Today those are the assignment
-patterns that are not positional and bare (with keys, `default`, a
-replication, a nested pattern), patterns and constants of dynamic,
-associative and queue types, an assignment to an element of an array in a
-constant function, the methods of strings and enums, `foreach` in a
-constant function, `type ( ... )` as a data type, classes, interfaces,
-tagged unions, randomize, and any name or type in another scope.
+patterns that are neither positional nor indexed (a member name or a data
+type as a key, a `default` for a struct, a pattern that mixes values with
+keys and values without, a replication, a nested pattern), patterns and
+constants of dynamic, associative and queue types, an assignment to an
+element of an array in a constant function, the methods of strings and
+enums, `foreach` in a constant function, `type ( ... )` as a data type,
+classes, interfaces, tagged unions, randomize, and any name or type in
+another scope.
 
 ## Tests
 

@@ -1326,22 +1326,417 @@ fn assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern() {
     );
 }
 
-/// The other forms of assignment pattern are not read yet: one with keys
-/// or a `default`, a replication, a nested pattern, a pattern for a value
-/// of another type, and a pattern with no type from its context. Each is
-/// reported as unsupported where it is written.
+/// A keyed assignment pattern gives a constant of a fixed-size unpacked
+/// array each `index: value` entry to the element its index names in the
+/// declared range, whichever way the range runs and in whatever order the
+/// entries are written, and a `default: value` entry to every element no
+/// entry names (IEEE 1800-2017 §10.9). Each value takes the declared
+/// element type, as an assignment converts it (§10.8).
+#[test]
+fn keyed_assignment_patterns_of_array_constants() {
+    let scope = scope_of_sv(
+        "localparam N = 1; \
+         localparam int O[4:7] = '{6: 60, default: 7}; \
+         localparam int P[7:4] = '{5: 50, 4: 40, default: 7}; \
+         localparam int E[4] = '{3: 30, 0: 10, 2: 20, 1: 11, default: 99}; \
+         localparam int D[2] = '{default: 5}; \
+         localparam int X[3] = '{N + 1: 9, N: 8, 0: 7}; \
+         localparam int M[-2:-1] = '{-1: 50, default: 7}; \
+         localparam byte B[4] = '{1: 300, default: -1}; \
+         localparam logic [3:0] L[2] = '{1: 'z, default: '1}; \
+         localparam string S[2] = '{1: \"b\", default: \"a\"}; \
+         localparam real R[2] = '{default: 1.5}; \
+         localparam int A[2] = '{1, 2}; localparam int C[2][2] = '{0: A, 1: A}; \
+         localparam int F = O[6] * 10 + P[5];",
+    );
+    assert_eq!(
+        typed_sv(&scope, "O"),
+        scope.get("O").unwrap().ty().unwrap().clone()
+    );
+    for (expression, expected) in [
+        ("O[4]", 7),
+        ("O[5]", 7),
+        ("O[6]", 60),
+        ("O[7]", 7),
+        ("P[7]", 7),
+        ("P[6]", 7),
+        ("P[5]", 50),
+        ("P[4]", 40),
+        ("E[0]", 10),
+        ("E[1]", 11),
+        ("E[2]", 20),
+        ("E[3]", 30),
+        ("D[0]", 5),
+        ("D[1]", 5),
+        ("X[0]", 7),
+        ("X[1]", 8),
+        ("X[2]", 9),
+        ("M[-2]", 7),
+        ("M[-1]", 50),
+        ("B[0]", -1),
+        ("B[1]", 44),
+        ("B[2]", -1),
+        ("B[3]", -1),
+        ("C[0][0]", 1),
+        ("C[0][1]", 2),
+        ("C[1][0]", 1),
+        ("C[1][1]", 2),
+        ("F", 650),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    for (expression, expected) in [
+        ("L[0]", "4'b1111"),
+        ("L[1]", "4'bzzzz"),
+        ("B[1]", "8'b00101100"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "S[0]").as_str(), Some("a"));
+    assert_eq!(eval_sv(&scope, "S[1]").as_str(), Some("b"));
+    assert_eq!(eval_sv(&scope, "R[0]"), Value::real(1.5));
+    assert_eq!(eval_sv(&scope, "R[1]"), Value::real(1.5));
+    // The elements stand in the order of the range from its left bound,
+    // as a positional pattern places them.
+    assert_eq!(
+        eval_sv(&scope, "O").to_string(),
+        format!(
+            "'{{{}, {}, {}, {}}}",
+            Value::int(7, 32, Sign::Signed),
+            Value::int(7, 32, Sign::Signed),
+            Value::int(60, 32, Sign::Signed),
+            Value::int(7, 32, Sign::Signed)
+        )
+    );
+    assert_eq!(
+        eval_sv(&scope, "D"),
+        Value::Array(vec![Value::int(5, 32, Sign::Signed); 2])
+    );
+    assert_eq!(eval_sv(&scope, "$size(O)").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "$left(P)").to_i128(), Some(7));
+    // An index outside the declared range still reads the default of the
+    // element type (§11.5.1).
+    assert_eq!(eval_sv(&scope, "O[8]").to_i128(), Some(0));
+    assert_eq!(typed_sv(&scope, "O[6]"), DataType::int());
+    assert_eq!(
+        typed_sv(&scope, "L[1]"),
+        DataType::vector(4, Sign::Unsigned)
+    );
+}
+
+/// A constant function gives a local array the same initializer semantics:
+/// a keyed pattern in the initializer of a declaration and in an assignment
+/// of the whole array, with keys and a `default` that read the function's
+/// own constants and its arguments (IEEE 1800-2017 §10.9, §13.4).
+#[test]
+fn a_constant_function_initializes_a_local_array_with_a_keyed_pattern() {
+    let scope = scope_of_sv(
+        "localparam N = 1; \
+         function automatic int init(input int i); int L[3] = '{0: 5, default: 1}; return L[i]; endfunction \
+         function automatic int whole(); int L[3]; L = '{2: 7, 1: 6, default: 1}; \
+         return L[0] + 10 * L[1] + 100 * L[2]; endfunction \
+         function automatic int by_argument(input int n, input int i); \
+         int L[4] = '{n: 5, n + 1: 6, default: 0}; return L[i]; endfunction \
+         function automatic int bounds(input int i); int L[3:2] = '{2: 5, default: 7}; return L[i]; endfunction \
+         function automatic int outer(); int L[2] = '{N: 9, default: N}; return 10 * L[0] + L[1]; endfunction \
+         function automatic int conv(); byte L[2] = '{0: 300, default: -1}; return L[1] * 10 + L[0]; endfunction",
+    );
+    for (call, expected) in [
+        ("init(0)", 5),
+        ("init(1)", 1),
+        ("init(2)", 1),
+        ("init(7)", 0),
+        ("whole()", 761),
+        ("by_argument(2, 2)", 5),
+        ("by_argument(2, 3)", 6),
+        ("by_argument(2, 0)", 0),
+        ("bounds(3)", 7),
+        ("bounds(2)", 5),
+        ("outer()", 19),
+        ("conv()", 34),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+    }
+}
+
+/// A keyed assignment pattern shall name each element of the array once,
+/// with a constant, known index inside the declared range, and shall give
+/// every other element a `default` (IEEE 1800-2017 §10.9). An entry that
+/// breaks the rule is an error at the entry, at its index; elements that
+/// no entry and no `default` give a value are an error at the pattern.
+#[test]
+fn keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern() {
+    for (declarations, reported, message) in [
+        (
+            "localparam Z = 0; localparam int A[2] = '{0: 1, 1: 2, Z: 3};",
+            "Z",
+            "two entries of the assignment pattern give a value to element `0` of `int $ [0:1]`",
+        ),
+        (
+            "localparam int A[2] = '{0: 1, 2 - 2: 2, default: 0};",
+            "2 - 2",
+            "two entries of the assignment pattern give a value to element `0`",
+        ),
+        (
+            "localparam int A[4:7] = '{5: 1, 5 + 1: 2, 5: 3};",
+            "5",
+            "two entries of the assignment pattern give a value to element `5` of `int $ [4:7]`",
+        ),
+        (
+            "localparam int A[2] = '{2: 1, default: 0};",
+            "2",
+            "the index `2` is outside `[0:1]`, the declared range of `int $ [0:1]`",
+        ),
+        (
+            "localparam int A[2] = '{-1: 1, default: 0};",
+            "-1",
+            "the index `-1` is outside `[0:1]`",
+        ),
+        (
+            "localparam int A[4:7] = '{8: 1, default: 0};",
+            "8",
+            "the index `8` is outside `[4:7]`",
+        ),
+        (
+            "localparam int A[4:7] = '{3: 1, default: 0};",
+            "3",
+            "the index `3` is outside `[4:7]`",
+        ),
+        (
+            "localparam int A[2] = '{64'd4294967296: 1, default: 0};",
+            "64'd4294967296",
+            "is outside `[0:1]`",
+        ),
+        (
+            "localparam int A[2] = '{160'd1 << 140: 1, default: 0};",
+            "160'd1 << 140",
+            "too large for an index",
+        ),
+        (
+            "int i; localparam int A[2] = '{i: 1, default: 0};",
+            "i",
+            "`i` is a variable",
+        ),
+        (
+            "int i; int V[2] = '{i: 1, default: 0};",
+            "i",
+            "`i` is a variable",
+        ),
+        (
+            "localparam int A[2] = '{missing: 1, default: 0};",
+            "missing",
+            "`missing` is not a name this scope knows",
+        ),
+        (
+            "localparam int A[2] = '{2.0: 1, default: 0};",
+            "2.0",
+            "`real` is not an integer",
+        ),
+        (
+            "localparam int A[2] = '{1'bx: 1, default: 0};",
+            "1'bx",
+            "the index `1'bx` of an entry of an assignment pattern has an `x` or a `z`",
+        ),
+        (
+            "localparam int A[2] = '{1'bz: 1, default: 0};",
+            "1'bz",
+            "has an `x` or a `z`",
+        ),
+        (
+            "localparam int A[2] = '{default: 1, 0: 2, default: 3};",
+            "default: 3",
+            "the assignment pattern has a `default` entry already",
+        ),
+        (
+            "localparam int A[4] = '{0: 1, 2: 3};",
+            "'{0: 1, 2: 3}",
+            "the assignment pattern gives no value to elements `1` and `3` of `int $ [0:3]` and has no `default`",
+        ),
+        (
+            "localparam int A[4] = '{0: 1, 1: 2, 2: 3};",
+            "'{0: 1, 1: 2, 2: 3}",
+            "gives no value to element `3` of `int $ [0:3]` and has no `default`",
+        ),
+        (
+            "localparam int A[4:7] = '{4: 1, 6: 3};",
+            "'{4: 1, 6: 3}",
+            "gives no value to elements `5` and `7` of `int $ [4:7]`",
+        ),
+        (
+            "localparam int A[7:4] = '{5: 1};",
+            "'{5: 1}",
+            "gives no value to elements `7`, `6` and `4` of `int $ [7:4]`",
+        ),
+        (
+            "localparam int A[64] = '{0: 1};",
+            "'{0: 1}",
+            "gives no value to 63 elements of `int $ [0:63]`, the first `1`, and has no `default`",
+        ),
+        (
+            "localparam int Z[2] = '{1, 2}; localparam int A[2] = '{0: Z, default: 0};",
+            "Z",
+            "`Z` is a value of type `int $ [0:1]`, and this element of the assignment pattern has type `int`",
+        ),
+        (
+            "localparam int Z[2] = '{1, 2}; localparam int A[2] = '{0: 1, default: Z};",
+            "Z",
+            "this element of the assignment pattern has type `int`",
+        ),
+        (
+            "localparam string S[1] = '{0: 2.5};",
+            "2.5",
+            "this element of the assignment pattern has type `string`",
+        ),
+        (
+            "typedef enum logic [1:0] { RED, BLUE } color_t; localparam color_t A[2] = '{default: 2'd3};",
+            "2'd3",
+            "this element of the assignment pattern has type",
+        ),
+    ] {
+        let source = format!("module m;\n{declarations}\nendmodule\n");
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains(message),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+            reported,
+            "{declarations}: {}",
+            errors[0].message
+        );
+    }
+    // In the body of a constant function the same rules hold, and the
+    // call that runs it gives no value.
+    for (function, message) in [
+        (
+            "function automatic int f(); int L[2] = '{0: 1}; return L[1]; endfunction",
+            "gives no value to element `1` of `int $ [0:1]` and has no `default`",
+        ),
+        (
+            "function automatic int f(); int L[2]; L = '{0: 1, 0: 2}; return L[0]; endfunction",
+            "two entries of the assignment pattern give a value to element `0`",
+        ),
+        (
+            "function automatic int f(); int L[2] = '{2: 1, default: 0}; return L[0]; endfunction",
+            "the index `2` is outside `[0:1]`",
+        ),
+    ] {
+        let source = format!("module m;\n{function};\nlocalparam P = f();\nendmodule\n");
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get("P").is_none(), "{function}");
+        assert_eq!(
+            diagnostics.errors().len(),
+            1,
+            "{function}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            diagnostics.errors()[0].message.contains(message),
+            "{function}: {}",
+            diagnostics.errors()[0].message
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty());
+    }
+}
+
+/// The other forms of assignment pattern are not read yet: one that mixes
+/// values with no key and keyed entries, a data type or a struct member's
+/// name as a key, a `default` for a struct, a replication, a nested
+/// pattern, a pattern for a value of another type, and a pattern with no
+/// type from its context. Each is reported as unsupported where it is
+/// written.
 #[test]
 fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
     for (declarations, construct, message) in [
         (
-            "localparam int A[2] = '{0: 1, 1: 2};",
-            "0: 1",
-            "an assignment pattern with keys",
-        ),
-        (
             "localparam int A[2] = '{1, default: 0};",
             "default: 0",
-            "a `default` value in an assignment pattern",
+            "an assignment pattern that mixes values with no key and entries with a key",
+        ),
+        (
+            "localparam int A[2] = '{default: 0, 1};",
+            "1",
+            "an assignment pattern that mixes values with no key and entries with a key",
+        ),
+        (
+            "localparam int A[2] = '{0: 1, 2};",
+            "2",
+            "an assignment pattern that mixes values with no key and entries with a key",
+        ),
+        (
+            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{1, b: 2};",
+            "b: 2",
+            "an assignment pattern that mixes values with no key and entries with a key",
+        ),
+        (
+            "localparam int A[2] = '{int: 1, default: 0};",
+            "int: 1",
+            "a type as the key of an assignment pattern",
+        ),
+        (
+            "localparam int A[2] = '{logic [7:0]: 1, default: 0};",
+            "logic [7:0]: 1",
+            "a type as the key of an assignment pattern",
+        ),
+        (
+            "typedef int T; localparam int A[2] = '{T: 1, default: 0};",
+            "T",
+            "a type as the key of an assignment pattern",
+        ),
+        (
+            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{a: 1, b: 2};",
+            "a: 1",
+            "a member name as the key of an assignment pattern",
+        ),
+        (
+            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{int: 1, byte: 2};",
+            "int: 1",
+            "a type as the key of an assignment pattern",
+        ),
+        (
+            "typedef struct { int a; byte b; } s_t; localparam s_t S = '{default: 2};",
+            "default: 2",
+            "a `default` value in an assignment pattern for a struct",
+        ),
+        (
+            "localparam int A[2][2] = '{0: '{1, 2}, 1: '{3, 4}};",
+            "'{1, 2}",
+            "a nested assignment pattern",
         ),
         (
             "localparam int A[4] = '{2{1, 2}};",
@@ -1461,7 +1856,7 @@ fn assignment_patterns_type_the_initializers_of_variables() {
     let scope = scope_of_sv(
         "typedef struct { int a; byte b; } s_t; int k; \
          int V[2] = '{1, k}; s_t S = '{k, 2}; wire WB[2] = '{1, 1}; \
-         real R[2] = '{k, 2.5};",
+         real R[2] = '{k, 2.5}; byte W[3] = '{1: k, default: k}; wire [3:0] U[2] = '{0: k, default: 1};",
     );
     assert_eq!(
         scope.get("V").unwrap().ty().unwrap().to_string(),
@@ -1470,6 +1865,14 @@ fn assignment_patterns_type_the_initializers_of_variables() {
     assert_eq!(typed_sv(&scope, "V[1]"), DataType::int());
     assert_eq!(typed_sv(&scope, "S.a"), DataType::int());
     assert_eq!(typed_sv(&scope, "WB[0]"), DataType::logic());
+    assert_eq!(
+        typed_sv(&scope, "W[2]"),
+        vector(ElementType::Byte, Sign::Signed, &[])
+    );
+    assert_eq!(
+        typed_sv(&scope, "U[1]"),
+        DataType::vector(4, Sign::Unsigned)
+    );
     let mut diagnostics = Diagnostics::new();
     assert!(eval_sv_diags(&scope, "V[0]", &mut diagnostics).is_none());
     assert!(
@@ -1486,7 +1889,10 @@ fn assignment_patterns_type_the_initializers_of_variables() {
             "int V[1]; int Q[1] = '{V};",
             "`V` is a value of type `int $ [0:0]`, and this element of the assignment pattern has type `int`",
         ),
-        ("int E[2] = '{0: 1};", "an assignment pattern with keys"),
+        (
+            "int E[2] = '{0: 1};",
+            "gives no value to element `1` of `int $ [0:1]` and has no `default`",
+        ),
     ] {
         let source = format!("module m;\n{declaration}\nendmodule\n");
         let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);

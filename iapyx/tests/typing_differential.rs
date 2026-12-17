@@ -410,6 +410,35 @@ fn systemverilog_cases() -> Vec<Case> {
         "AGM[1]",
         "AGN[1]",
         "AGO[1]",
+        // Elements of array constants that a keyed assignment pattern gives
+        // their values, and a constant function that initializes a local
+        // array with one.
+        "AGK[0]",
+        "AGK[1]",
+        "AGK[3]",
+        "AGQ[4]",
+        "AGQ[5]",
+        "AGQ[7]",
+        "AGR[7]",
+        "AGR[6]",
+        "AGR[5]",
+        "AGR[4]",
+        "AGJ[1]",
+        "AGJ[0]",
+        "AGJ[3]",
+        "AGW[0]",
+        "AGW[1]",
+        "AGW[3]",
+        "AGV[0]",
+        "AGV[1]",
+        "AGK[1] + AGR[5]",
+        "AGJ[1] * 10 + AGK[1]",
+        "AGF(0)",
+        "AGF(1)",
+        "AGF(2)",
+        "$size(AGK)",
+        "$left(AGQ)",
+        "$right(AGR)",
     ];
     texts
         .iter()
@@ -449,11 +478,11 @@ fn reads_aggregate(case: &Case) -> bool {
 }
 
 /// Constants of unpacked array and struct types, written with positional
-/// assignment patterns (IEEE 1800-2017 §10.9), and constant functions that
-/// read an element of one. Icarus Verilog 13.0 refuses the declarations
-/// (`sorry: unpacked array parameters are not supported yet`), so they are
-/// written into a module only when a case that Verilator alone checks
-/// reads them.
+/// and keyed assignment patterns (IEEE 1800-2017 §10.9), and constant
+/// functions that read an element of one. Icarus Verilog 13.0 refuses the
+/// declarations (`sorry: unpacked array parameters are not supported yet`),
+/// so they are written into a module only when a case that Verilator alone
+/// checks reads them.
 const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t; \
     localparam int AGA[2] = '{1, 2}; localparam logic [3:0] AGB[3:0] = '{4, 3, 2, 1}; \
     localparam byte AGC[2] = '{300, -1}; localparam int unsigned AGU[2] = '{-1, 8'hFF}; \
@@ -462,11 +491,16 @@ const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t
     localparam int AGL[2] = '{3, 9}; \
     localparam int AGN[2] = 1'b1 ? AGL : AGA; \
     localparam int AGO[2] = 1'b0 ? AGL : AGA; \
+    localparam int AGK[4] = '{1: 21, default: 7}; \
+    localparam int AGQ[4:7] = '{5: 50, default: 7}; localparam int AGR[7:4] = '{5: 50, default: 7}; \
+    localparam byte AGJ[4] = '{1: 300, default: -1}; \
+    localparam int AGW[4] = '{3: 30, 0: 10, default: 7}; localparam int AGV[2] = '{default: 5}; \
     function automatic int AGI(input int i, b[2]); return b[i]; endfunction \
     localparam agg_t AGS = '{5, 6, 7}; \
     function automatic int AGG(input int i); int L[3] = '{7, 8, 9}; return L[i]; endfunction \
     function automatic int AGH(input int i); return AGA[i] * 10 + AGB[i]; endfunction \
-    function automatic int AGP(input logic [3:0] a[3:0], input int k); return a[k]; endfunction";
+    function automatic int AGP(input logic [3:0] a[3:0], input int k); return a[k]; endfunction \
+    function automatic int AGF(input int i); int L[3] = '{0: 5, default: 1}; return L[i]; endfunction";
 
 const SV_DECLARATIONS: &str = "typedef logic [7:0] byte_t; typedef logic [1:0][3:0] nib_t; \
     typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t; \
