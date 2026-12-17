@@ -1124,9 +1124,12 @@ fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
         ));
     };
     let truth = eval_condition(cx, &condition);
+    // A string arm makes the whole conditional a string: the other arm, a
+    // literal or any integral value, is converted so the selected value has
+    // one type whichever way the condition falls (IEEE 1800 §6.16).
     let (then, otherwise) = match (prepare(cx, &then), prepare(cx, &otherwise)) {
-        (s @ Prepared::Value(Value::Str(_)), other) => (s, other.literal_as_string()),
-        (other, s @ Prepared::Value(Value::Str(_))) => (other.literal_as_string(), s),
+        (s @ Prepared::Value(Value::Str(_)), other) => (s, string_arm(cx, node, other)),
+        (other, s @ Prepared::Value(Value::Str(_))) => (string_arm(cx, node, other), s),
         arms => arms,
     };
     let then = then.into_integral();
@@ -1195,6 +1198,22 @@ fn conditional(cx: &mut impl Constants, node: &SyntaxNode) -> Prepared {
         }
     };
     Prepared::Value(value)
+}
+
+/// The arm of a conditional beside a string arm, as a string when integral.
+fn string_arm(cx: &mut impl Constants, node: &SyntaxNode, arm: Prepared) -> Prepared {
+    match arm.literal_as_string() {
+        Prepared::Value(value @ Value::Str(_)) => Prepared::Value(value),
+        other => match other.evaluate(None) {
+            value @ Value::Int(..) => Prepared::Value(param::to_string(
+                cx,
+                value,
+                node,
+                "a conditional string branch",
+            )),
+            value => Prepared::Value(value),
+        },
+    }
 }
 
 fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {

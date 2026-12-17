@@ -1572,6 +1572,36 @@ fn an_indexed_part_select_uses_the_nonzero_bytes_of_a_string() {
 }
 
 #[test]
+fn a_conditional_with_a_string_arm_indexes_bytes_whichever_arm_is_chosen() {
+    let design = design(
+        r#"module leaf; endmodule
+        module top;
+        localparam string S = "AB";
+        localparam T = 1 ? {"A","B"} : S;
+        localparam U = 0 ? {"A","B"} : S;
+        localparam V = 1 ? S : {"A","B"};
+        localparam W = 0 ? S : {"A","B"};
+        localparam Q = 1 ? "AB" : S;
+        localparam [0:127] P = {66'd0, 2'b11, 60'd0};
+        localparam A = P[T[1]+:2], B = P[U[1]+:2], C = P[V[1]+:2];
+        localparam D = P[W[1]+:2], E = P[Q[1]+:2];
+        if (A == 2'b11 && B == 2'b11 && C == 2'b11 && D == 2'b11 && E == 2'b11)
+          begin : equal leaf ok(); end
+        else begin : different leaf bad(); end
+        endmodule"#,
+    );
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert!(design.find("top.equal").is_some());
+    for name in ["T", "U", "V", "W", "Q"] {
+        assert_eq!(decimal(&design, "top", name), "AB", "{name}");
+    }
+}
+
+#[test]
 fn an_indexed_part_select_reports_the_limit_for_oversized_positive_widths() {
     for width in [
         "4194305",
