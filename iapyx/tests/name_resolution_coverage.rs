@@ -6,6 +6,9 @@
 //! and says nothing is left, a row that is not done says what is, and the
 //! totals under the table agree with its rows.
 
+mod common;
+
+use common::{coverage_table, read, tables};
 use std::fs;
 use std::path::PathBuf;
 
@@ -23,34 +26,6 @@ const TEST_FILE: &str = "tests/name_resolution.rs";
 
 fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn document() -> String {
-    fs::read_to_string(crate_dir().parent().unwrap().join(DOC)).expect(DOC)
-}
-
-/// The rows of the table under its heading: the cells of each row, without
-/// their backticks.
-fn rows(document: &str) -> Vec<Vec<String>> {
-    let lines: Vec<&str> = document.lines().collect();
-    let start = lines
-        .iter()
-        .position(|line| line.trim() == "## The table")
-        .expect("the table has its heading");
-    lines[start + 1..]
-        .iter()
-        .skip_while(|line| line.trim().is_empty())
-        .take_while(|line| !line.trim().is_empty())
-        .skip(2)
-        .map(|line| {
-            line.trim()
-                .trim_start_matches('|')
-                .trim_end_matches('|')
-                .split('|')
-                .map(|cell| cell.trim().replace('`', ""))
-                .collect()
-        })
-        .collect()
 }
 
 /// Whether a function of this name is defined in the files of a directory.
@@ -85,23 +60,20 @@ fn names(cell: &str) -> Vec<&str> {
 }
 
 #[test]
+#[should_panic(expected = "no matching coverage table under `## The table`")]
+fn a_table_moved_to_the_archive_is_rejected() {
+    let document = "## The table\n\n## Archive\n\n| Section |\n| --- |\n| Names |\n";
+    coverage_table(document, &["Section"], tables);
+}
+
+#[test]
 fn every_row_names_a_status_a_test_and_its_reader() {
-    let document = document();
-    let header: Vec<String> = document
-        .lines()
-        .find(|line| line.trim_start().starts_with("| Section |"))
-        .expect("the table has its header")
-        .trim()
-        .trim_start_matches('|')
-        .trim_end_matches('|')
-        .split('|')
-        .map(|cell| cell.trim().to_owned())
-        .collect();
-    assert_eq!(header, COLUMNS, "the table's columns");
+    let document = read(DOC);
+    let table = coverage_table(&document, &COLUMNS, tables);
 
     let mut problems = Vec::new();
     let mut counts = [0usize; 3];
-    for row in rows(&document) {
+    for row in &table.rows {
         if row.len() != COLUMNS.len() {
             problems.push(format!(
                 "row {row:?}: {} cells, expected {}",
