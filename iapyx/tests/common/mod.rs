@@ -31,8 +31,13 @@ pub fn defines_function(path: &Path, name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The `.rs` files of a directory tree.
-pub fn rust_files_under(dir: &Path) -> Vec<PathBuf> {
+pub enum ScanDepth {
+    Direct,
+    Recursive,
+}
+
+/// The `.rs` files directly in a directory or in its whole tree.
+pub fn rust_files_under(dir: &Path, depth: ScanDepth) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -42,7 +47,9 @@ pub fn rust_files_under(dir: &Path) -> Vec<PathBuf> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                pending.push(path);
+                if matches!(depth, ScanDepth::Recursive) {
+                    pending.push(path);
+                }
             } else if path.extension().is_some_and(|extension| extension == "rs") {
                 found.push(path);
             }

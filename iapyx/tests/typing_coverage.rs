@@ -11,6 +11,7 @@ mod common;
 
 use common::{
     code_tables, coverage_table, crate_dir, defines_function, read, rust_files_under, tables,
+    ScanDepth,
 };
 use iapyx::typing::{Diagnostics, MapScope};
 use iapyx_syntax::ast::{self, AstNode};
@@ -44,7 +45,7 @@ fn names(cell: &str) -> Vec<&str> {
 /// Whether a function of this name is defined in the typing module, with
 /// generic parameters or without.
 fn function_defined(name: &str) -> bool {
-    rust_files_under(&crate_dir().join("src/typing"))
+    rust_files_under(&crate_dir().join("src/typing"), ScanDepth::Recursive)
         .iter()
         .any(|path| defines_function(path, name))
 }

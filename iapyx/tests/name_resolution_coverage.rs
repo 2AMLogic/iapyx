@@ -8,7 +8,9 @@
 
 mod common;
 
-use common::{coverage_table, crate_dir, defines_function, read, rust_files_under, tables};
+use common::{
+    coverage_table, crate_dir, defines_function, read, rust_files_under, tables, ScanDepth,
+};
 
 const DOC: &str = "docs/name-resolution-coverage.md";
 const STATUSES: [&str; 3] = ["done", "partial", "not started"];
@@ -24,7 +26,7 @@ const TEST_FILE: &str = "tests/name_resolution.rs";
 
 /// Whether a function of this name is defined in the files of a directory.
 fn function_defined(directory: &str, function: &str) -> bool {
-    rust_files_under(&crate_dir().join(directory))
+    rust_files_under(&crate_dir().join(directory), ScanDepth::Direct)
         .iter()
         .any(|path| defines_function(path, function))
 }
@@ -35,6 +37,12 @@ fn names(cell: &str) -> Vec<&str> {
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .collect()
+}
+
+#[test]
+fn a_nested_helper_cannot_satisfy_a_name_resolution_row() {
+    assert!(function_defined("tests/typing_common", "scope_of_sv"));
+    assert!(!function_defined("tests", "scope_of_sv"));
 }
 
 #[test]
