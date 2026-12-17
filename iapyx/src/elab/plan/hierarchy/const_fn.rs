@@ -35,6 +35,9 @@ const GENERATED_FUNCTION: &str =
 pub(super) enum Declaration {
     Index(i128),
     Parameter(usize),
+    /// A specparam of the module body (IEEE 1364-2005 §3.12). It gives a
+    /// delay its value; where a constant expression reads it, it is reported.
+    Specparam(usize),
     Function {
         function: ast::FunctionDecl,
         in_generate: bool,
@@ -96,6 +99,14 @@ fn process_declares(process: &SyntaxNode, name: &str) -> bool {
 fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declaration> {
     let named = |declared: &str| simple_name(declared) == name;
     let node = item.syntax();
+    // A specparam the hierarchy pass did not read, one inside a generate
+    // block, names nothing a constant expression may read.
+    if let Item::Specparam(decl) = item {
+        return decl
+            .assignments()
+            .any(|assign| assign.name().is_some_and(named))
+            .then_some(Declaration::Other);
+    }
     if let Item::Function(function) = item {
         return function
             .name()
@@ -175,15 +186,18 @@ pub(super) fn find_declaration<'a>(
     plan: &Plan,
     mut id: ScopeId,
     name: &str,
-    scope_and_parameter: impl Fn(ScopeId) -> (&'a Scope, Option<usize>),
+    scope_and_constants: impl Fn(ScopeId) -> (&'a Scope, Option<usize>, Option<usize>),
 ) -> Option<(ScopeId, Declaration)> {
     loop {
-        let (scope, parameter) = scope_and_parameter(id);
+        let (scope, parameter, specparam) = scope_and_constants(id);
         if let Some(index) = scope.loop_index(name) {
             return Some((id, Declaration::Index(index)));
         }
         if let Some(parameter) = parameter {
             return Some((id, Declaration::Parameter(parameter)));
+        }
+        if let Some(specparam) = specparam {
+            return Some((id, Declaration::Specparam(specparam)));
         }
         if let Some(definition) = definition(plan, scope) {
             let definition = &plan.definitions[definition];
@@ -229,6 +243,9 @@ pub(super) fn find_declaration<'a>(
 struct Scopes<'a, 'b> {
     plan: &'a Plan,
     building: Option<&'a RefCell<&'b mut Builder>>,
+    /// Whether the call stands in the expression of a specparam, whose
+    /// arguments may read the other specparams of the scope.
+    in_specparam: bool,
 }
 
 impl Scopes<'_, '_> {
@@ -246,8 +263,12 @@ impl Scopes<'_, '_> {
         } else {
             find_declaration(self.plan, id, name, |id| {
                 let scope = &self.plan.scopes[id];
-                let index = scope.params.iter().position(|param| param.name == name);
-                (scope, index)
+                let parameter = scope.params.iter().position(|param| param.name == name);
+                let specparam = scope
+                    .specparams
+                    .iter()
+                    .position(|specparam| specparam.name == name);
+                (scope, parameter, specparam)
             })
         }
     }
@@ -261,6 +282,24 @@ impl Scopes<'_, '_> {
         } else {
             let param = &self.plan.scopes[id].params[index];
             binding(&param.value, &param.ty)
+        }
+    }
+
+    /// A specparam of the scope, resolved first. `None` outside the
+    /// expression of another specparam, where a constant expression does
+    /// not read it.
+    fn specparam(&self, id: ScopeId, index: usize) -> Option<Binding> {
+        if !self.in_specparam {
+            return None;
+        }
+        if let Some(builder) = self.building {
+            let mut builder = builder.borrow_mut();
+            builder.resolve_specparam(self.plan, id, index, None);
+            let specparam = &builder.scopes[id].specparams[index];
+            binding(specparam.resolved.as_ref()?, &specparam.ty)
+        } else {
+            let specparam = &self.plan.scopes[id].specparams[index];
+            binding(&specparam.value, &specparam.ty)
         }
     }
 }
@@ -333,6 +372,7 @@ impl Resolver for ScopeView<'_, '_> {
                 ))
             }
             Declaration::Parameter(index) => self.scopes.parameter(id, index),
+            Declaration::Specparam(index) => self.scopes.specparam(id, index),
             Declaration::Function { function, .. } => Some(Binding::Function(function)),
             Declaration::Object { base, declarator } => Some(Binding::variable(self.object_type(
                 id,
@@ -565,6 +605,7 @@ pub(super) fn call(cx: &mut Context<'_>, node: &SyntaxNode, call: &ast::Call, na
     let scopes = Scopes {
         plan: cx.design,
         building: Some(&builder),
+        in_specparam: cx.in_specparam,
     };
     let result = run(scopes, cx.scope, node, call, name);
     let builder = builder.into_inner();
@@ -584,6 +625,7 @@ pub(in crate::elab) fn call_resolved(
         Scopes {
             plan,
             building: None,
+            in_specparam: false,
         },
         scope,
         node,

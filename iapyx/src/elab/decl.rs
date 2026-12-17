@@ -1000,10 +1000,23 @@ impl eval::Constants for RangeConstants<'_, '_> {
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
         let constant = self.parameter(name);
         if constant.is_none() {
-            self.report(
-                at,
-                format!("`{name}` does not name a constant in this scope"),
-            );
+            // A specparam gives a delay its value, not the bound of a range
+            // (IEEE 1364-2005 §3.12), as in every constant expression.
+            let specparam = self
+                .elaborator
+                .lookup(self.ctx, &super::plan::simple_name(name))
+                .is_some_and(|id| {
+                    matches!(
+                        self.elaborator.design().object(id).kind,
+                        ObjKind::Specparam { .. }
+                    )
+                });
+            let message = if specparam {
+                super::plan::eval::specparam_read(name)
+            } else {
+                format!("`{name}` does not name a constant in this scope")
+            };
+            self.report(at, message);
         }
         constant
     }

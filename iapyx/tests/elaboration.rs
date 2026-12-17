@@ -2053,27 +2053,340 @@ fn a_text_macro_left_unexpanded_and_an_attribute_are_read() {
     assert_eq!(names(&preprocessed, "top"), ["w"]);
 }
 
+/// A specparam of a module body is read with its value: it takes the type
+/// of its expression, or of the range its declaration writes, and it may
+/// read the parameters of its scope and its other specparams (IEEE
+/// 1364-2005 §3.12; IEEE 1800 §6.20.5). A delay and a process expression
+/// read it by name, as they read a parameter.
 #[test]
-fn a_specparam_declaration_is_reported_where_it_stands() {
+fn a_specparam_declaration_is_read_with_its_value() {
     let found = systemverilog(concat!(
-        "module top;\n",
-        "  specparam delay = 50, rise = 10;\n",
+        "module top(input a, output wire y);\n",
+        "  parameter W = 8;\n",
+        "  specparam delay = 50, rise = delay / 5;\n",
+        "  specparam [7:0] wide = 300;\n",
+        "  specparam scaled = W * 2;\n",
+        "  specparam real_time = 1.5;\n",
         "  parameter p = 3;\n",
+        "  wire w;\n",
+        "  reg r;\n",
+        "  assign #delay w = a;\n",
+        "  and #(rise) g (y, a, a);\n",
+        "  initial #rise r = wide;\n",
         "endmodule\n",
     ));
-    assert_eq!(found.diagnostics.len(), 1, "{}", found.render());
-    assert_eq!(
-        problems(&found, Severity::Error),
-        [format!(
-            "top.sv:2:3: a specparam declaration ({}) is not elaborated yet",
-            Section::Specify.citation()
-        )]
-    );
-    assert_eq!(found.unsupported().collect::<Vec<_>>(), [Section::Specify]);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let design = &found.design;
+    let specparam = |path: &str| match &design.object(object(&found, path)).kind {
+        ObjKind::Specparam { value } => (value.clone(), design.object(object(&found, path)).ty),
+        kind => panic!("`{path}` is {kind:?}, not a specparam"),
+    };
+    assert_eq!(specparam("top.delay").0, Some(Const::int(50, 32, true)));
+    assert_eq!(design.r#type(specparam("top.delay").1).width(), Some(32));
+    assert_eq!(specparam("top.rise").0, Some(Const::int(10, 32, true)));
+    let (wide, ty) = specparam("top.wide");
+    assert_eq!(wide, Some(Const::int(44, 8, false)));
+    assert_eq!(design.r#type(ty).to_string(), "logic [7:0]");
+    assert_eq!(specparam("top.scaled").0, Some(Const::int(16, 32, true)));
+    let (real, ty) = specparam("top.real_time");
+    assert_eq!(real, Some(Const::Real(1.5)));
+    assert_eq!(design.r#type(ty).element, Element::Real);
     assert!(matches!(
-        &found.design.object(object(&found, "top.p")).kind,
+        &design.object(object(&found, "top.p")).kind,
         ObjKind::Param { value: Some(value), .. } if value == &Const::int(3, 32, true)
     ));
+    // The delays of the continuous assignment, of the gate and of the
+    // process name the specparams, and so does the expression of the process.
+    let delays: Vec<iapyx::design::Delay> = design
+        .processes_of(instance(&found, "top"))
+        .filter_map(|process| match &design.process(process).kind {
+            ProcessKind::Continuous {
+                delay: Some(delay), ..
+            }
+            | ProcessKind::Gate {
+                delay: Some(delay), ..
+            } => Some(delay.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(delays.len(), 2, "the continuous assignment and the gate");
+    for (delay, name) in delays.iter().zip(["delay", "rise"]) {
+        let [value] = delay.values.as_ref() else {
+            panic!("one value: {delay:?}");
+        };
+        assert_eq!(refers(&found, *value), name);
+    }
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Delay { delay, .. } = &stmt(&found, body).kind else {
+        panic!("the process opens with a delay control");
+    };
+    assert_eq!(refers(&found, delay.values[0]), "rise");
+    let mut read = Vec::new();
+    references(&found, body, &mut read);
+    assert!(
+        read.iter().any(|&read| design.object(read).name == "wide"),
+        "the assignment reads `wide`"
+    );
+    // Verilog-2005 declares specparams the same way (IEEE 1364-2005 §3.12).
+    let found = plain("module top; wire w; specparam d = 5; assign #d w = 1; endmodule\n");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+}
+
+/// A specparam gives a delay or a timing check its value. A parameter, a
+/// localparam, a range bound and a generate condition take their value from
+/// a constant expression, and reading a specparam there is an error at the
+/// read (IEEE 1800 §6.20.2, §6.20.5), as Verilator 5.054 reports it;
+/// Icarus Verilog 13.0 accepts each with a warning.
+#[test]
+fn a_specparam_read_in_a_constant_expression_is_rejected() {
+    let read = "`delay` is a specparam: it gives a delay or a timing check its value, and cannot be read in a constant expression";
+    for (program, position) in [
+        (
+            concat!(
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  parameter p = delay + 2;\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:17",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  localparam l = delay;\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:18",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  wire [delay - 1:0] w;\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:9",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  reg r [0:delay];\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:12",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  if (delay) begin : g wire w; end\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:7",
+        ),
+        (
+            concat!(
+                "module leaf #(parameter n = 1); endmodule\n",
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  leaf #(delay) u();\n",
+                "endmodule\n",
+            ),
+            "top.sv:4:10",
+        ),
+        (
+            concat!(
+                "module leaf #(parameter n = 1); endmodule\n",
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  leaf u();\n",
+                "  defparam u.n = delay;\n",
+                "endmodule\n",
+            ),
+            "top.sv:5:18",
+        ),
+        (
+            // The parameter reads a specparam declared after it.
+            concat!(
+                "module top;\n",
+                "  parameter p = delay + 2;\n",
+                "  specparam delay = 50;\n",
+                "endmodule\n",
+            ),
+            "top.sv:2:17",
+        ),
+        (
+            // The range of a specparam is a constant expression too.
+            concat!(
+                "module top;\n",
+                "  specparam delay = 50;\n",
+                "  specparam [delay - 1:0] wide = 1;\n",
+                "endmodule\n",
+            ),
+            "top.sv:3:14",
+        ),
+    ] {
+        let found = systemverilog(program);
+        assert!(found.has_errors(), "{program}\naccepted",);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("{position}: {read}")],
+            "{program}"
+        );
+    }
+}
+
+/// A specparam is not a parameter: no override and no defparam gives it a
+/// value. Verilator 5.054 reports both and Icarus Verilog 13.0 accepts both.
+#[test]
+fn a_specparam_is_not_overridden_by_an_instance_or_a_defparam() {
+    for (program, position) in [
+        (
+            concat!(
+                "module leaf; specparam d = 5; endmodule\n",
+                "module top; leaf #(.d(1)) u(); endmodule\n",
+            ),
+            "top.sv:2:20",
+        ),
+        (
+            concat!(
+                "module leaf; specparam d = 5; endmodule\n",
+                "module top; leaf u(); defparam u.d = 1; endmodule\n",
+            ),
+            "top.sv:2:32",
+        ),
+    ] {
+        let found = systemverilog(program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("{position}: no parameter named `d` in `leaf`")],
+            "{program}"
+        );
+    }
+}
+
+/// Two specparams that read each other have no value, and a name a scope
+/// declares twice is reported once, at its second declaration, as a
+/// parameter's is.
+#[test]
+fn a_cycle_among_specparams_and_a_repeated_name_are_reported() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  specparam a = b, b = a;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:2:24: `a` is used in its own definition".to_owned()],
+        "{}",
+        found.render()
+    );
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  specparam d = 5;\n",
+        "  specparam d = 6;\n",
+        "  specparam p = 1;\n",
+        "  parameter p = 2;\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:3:13: `d` is declared twice in one scope".to_owned(),
+            "top.sv:5:13: `p` is declared twice in one scope".to_owned(),
+        ],
+        "{}",
+        found.render()
+    );
+}
+
+/// A specparam declaration elaboration does not read is reported where it
+/// stands, under its section: the pulse limits of a `PATHPULSE$` specparam,
+/// which both references accept and no path here reads, and a specparam
+/// inside a generate block, an interface or a program, which Verilator 5.054
+/// refuses and Icarus Verilog 13.0 refuses outside a program.
+#[test]
+fn a_specparam_that_is_not_read_is_reported_where_it_stands() {
+    let unread = |what: &str| {
+        format!(
+            "{what} ({}) is not elaborated yet",
+            Section::Specify.citation()
+        )
+    };
+    for (program, expected) in [
+        (
+            concat!(
+                "module top;\n",
+                "  specparam rise = 1, PATHPULSE$ = (1, 2);\n",
+                "  specparam PATHPULSE$out$in = (1);\n",
+                "  wire w;\n",
+                "  assign #rise w = 1;\n",
+                "endmodule\n",
+            ),
+            vec![
+                format!("top.sv:2:23: {}", unread("a `PATHPULSE$` specparam")),
+                format!("top.sv:3:13: {}", unread("a `PATHPULSE$` specparam")),
+            ],
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  if (1) begin : g specparam d = 7; wire w; end\n",
+                "endmodule\n",
+            ),
+            vec![format!(
+                "top.sv:2:30: {}",
+                unread("a specparam declaration inside a generate block")
+            )],
+        ),
+        (
+            concat!(
+                "interface itf; specparam d = 5; endinterface\n",
+                "module top; itf i(); endmodule\n",
+            ),
+            vec![format!(
+                "top.sv:1:26: {}",
+                unread("a specparam declaration in an interface or a program")
+            )],
+        ),
+        (
+            concat!(
+                "program pg; specparam d = 5; endprogram\n",
+                "module top; pg p(); endmodule\n",
+            ),
+            vec![format!(
+                "top.sv:1:23: {}",
+                unread("a specparam declaration in an interface or a program")
+            )],
+        ),
+    ] {
+        let found = systemverilog(program);
+        let errors = problems(&found, Severity::Error);
+        let mine: Vec<&String> = errors
+            .iter()
+            .filter(|error| error.contains("is not elaborated yet") && error.contains("specparam"))
+            .collect();
+        assert_eq!(
+            mine,
+            expected.iter().collect::<Vec<_>>(),
+            "{program}\n{}",
+            found.render()
+        );
+        assert_eq!(
+            found
+                .unsupported()
+                .filter(|section| *section == Section::Specify)
+                .count(),
+            expected.len(),
+            "{program}\n{}",
+            found.render()
+        );
+        assert!(!found.design.is_complete(), "{program}");
+    }
 }
 
 /// A constant function runs where a constant expression calls it, with the

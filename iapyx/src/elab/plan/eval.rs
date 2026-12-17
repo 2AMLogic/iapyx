@@ -487,6 +487,17 @@ pub(super) fn single_name(node: &SyntaxNode) -> Option<String> {
     names.next().is_none().then(|| super::simple_name(name))
 }
 
+/// The report of a specparam read where a constant expression is evaluated.
+/// A specparam gives a delay or a timing check its value (IEEE 1364-2005
+/// §3.12; IEEE 1800 §6.20.5); a parameter, a range bound and a generate
+/// condition take theirs from a constant expression (IEEE 1800 §6.20.2,
+/// §27.3, §27.4).
+pub(crate) fn specparam_read(name: &str) -> String {
+    format!(
+        "`{name}` is a specparam: it gives a delay or a timing check its value, and cannot be read in a constant expression"
+    )
+}
+
 /// A simple identifier, with an optional constant part select (IEEE 1364-2005
 /// §5.2), or an element of an unpacked array parameter (IEEE 1800 §6.7).
 fn path(cx: &mut impl Constants, node: &SyntaxNode) -> Value {

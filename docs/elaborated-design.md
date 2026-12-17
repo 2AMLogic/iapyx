@@ -23,7 +23,7 @@ syntax, so running one never looks at the text it came from.
 | definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order; where it was written |
 | instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, its port connections, its parameter overrides, its time scale, where it was written |
 | scopes | An instance's own scope, a generate scope, or a named statement block | name; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
-| objects | A net, a variable, a parameter, a localparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge and delay; where the name was written |
+| objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge and delay; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
 | processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance and scope it runs in |
 | expressions and statements | Trees of indices | see below |
@@ -60,13 +60,15 @@ and delay on the process and its terminals, in order, on the instance.
 The hierarchy pass evaluates parameters and generate conditions before
 lowering each selected scope. A parameter object records its evaluated
 constant, the location of its declared default, and the source and origin
-of its value. Two kinds of constant belong to parameters alone: a type
-parameter's object is of the data type it names and holds that type as its
-value, and an unpacked array parameter's object holds its elements in
-order, from the left bound of its first dimension, while its type names
-the dimensions. In a loop, the implicit localparam records that iteration’s
-genvar value. Declaration bounds use the parameters visible in the
-declaring scope.
+of its value; a specparam object records its value. Parameters and
+specparams are declared as they are written, so a name the scope declares
+twice is reported at its second declaration. Two kinds of constant belong
+to parameters alone: a type parameter's object is of the data type it
+names and holds that type as its value, and an unpacked array parameter's
+object holds its elements in order, from the left bound of its first
+dimension, while its type names the dimensions. In a loop, the implicit
+localparam records that iteration’s genvar value. Declaration bounds use
+the parameters visible in the declaring scope.
 
 What the representation leaves to compilation, the stage after it:
 
@@ -217,6 +219,22 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   Icarus Verilog 13.0 also rejects a constant function that reads a parameter declared after
   the function; Verilator 5.054 and iapyx read it, as they read a
   parameter declared after the expression that uses it.
+- **Specparams.** A specparam of the body of a module is declared in the
+  scope of each instance with its value (IEEE 1364-2005 §3.12; IEEE 1800
+  §6.20.5): the expression it is given, read in the scope of the instance,
+  in the range its declaration writes or in the type of the value. It may
+  read the parameters of the scope and the other specparams of it, and a
+  delay, a gate terminal and a process expression read it by name, as they
+  read a parameter. It gives a delay or a timing check its value and gives
+  nothing else one: a parameter, a localparam, a range bound and a generate
+  condition that read it are reported at the read, an instantiation and a
+  `defparam` cannot give it a value, and the body of a constant function
+  does not read it. Verilator 5.054 rejects each of those and Icarus
+  Verilog 13.0 accepts them, with a warning where a constant expression
+  reads the specparam. A specparam in a generate region is the module's, as
+  a parameter of one is. A `PATHPULSE$` specparam, and a specparam inside a
+  specify block, a generate block, an interface or a program, are not read
+  and are reported where they stand.
 - **Time scale.** A module's delays are read in the scale of the
   `` `timescale `` in force where it starts, of the compilation unit's
   `timeunit`, with the module's own `timeunit` and `timeprecision` over

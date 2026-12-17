@@ -28,6 +28,138 @@ fn decimal(design: &Plan, path: &str, name: &str) -> String {
         .format_decimal()
 }
 
+fn specparam_decimal(design: &Plan, path: &str, name: &str) -> String {
+    let scope = design
+        .find(path)
+        .unwrap_or_else(|| panic!("no scope `{path}` in {:?}", paths(design)));
+    design
+        .specparam(scope, name)
+        .unwrap_or_else(|| panic!("no specparam `{name}` in `{path}`"))
+        .value
+        .format_decimal()
+}
+
+/// A specparam takes its value from its expression, in the range its
+/// declaration writes or in the type of the value, in each instance of its
+/// module. It reads the parameters of its scope, its other specparams and a
+/// constant function (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5).
+#[test]
+fn a_specparam_takes_its_value_from_its_declaration_in_each_instance() {
+    let design = design(concat!(
+        "module leaf #(parameter n = 1);\n",
+        "  specparam t = n * 7, u = t + 1;\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter W = 8;\n",
+        "  function integer twice(input integer v); twice = 2 * v; endfunction\n",
+        "  specparam d = W / 2, e = twice(d) + 1;\n",
+        "  specparam later = early * 2;\n",
+        "  specparam early = 3;\n",
+        "  specparam [3:0] f = 257;\n",
+        "  specparam r = 1.5, t = 1:2:3;\n",
+        "  leaf a(); leaf #(2) b();\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (path, name, value) in [
+        ("top", "d", "4"),
+        ("top", "e", "9"),
+        ("top", "later", "6"),
+        ("top", "early", "3"),
+        ("top", "f", "1"),
+        ("top", "t", "2"),
+        ("top.a", "t", "7"),
+        ("top.a", "u", "8"),
+        ("top.b", "t", "14"),
+        ("top.b", "u", "15"),
+    ] {
+        assert_eq!(
+            specparam_decimal(&design, path, name),
+            value,
+            "{path}.{name}"
+        );
+    }
+    let top = design.find("top").expect("the top scope");
+    let real = design.specparam(top, "r").expect("`r`");
+    assert_eq!(real.value, Value::Real(1.5));
+    assert_eq!(
+        design.specparam(top, "f").expect("`f`").ty.range(),
+        Some((3, 0))
+    );
+}
+
+/// A specparam is not read where a constant expression gives a parameter, a
+/// range bound or a generate condition its value: each read is reported
+/// where it stands, as Verilator 5.054 reports it (IEEE 1800 §6.20.2).
+#[test]
+fn a_specparam_is_reported_where_a_constant_expression_reads_it() {
+    let read = "`d` is a specparam: it gives a delay or a timing check its value, and cannot be read in a constant expression";
+    for (program, line, column) in [
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  localparam l = d;\n",
+                "endmodule\n",
+            ),
+            3,
+            18,
+        ),
+        (
+            concat!(
+                "module leaf #(parameter n = 1); endmodule\n",
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  leaf #(d + 1) u();\n",
+                "endmodule\n",
+            ),
+            4,
+            10,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  if (d) begin : g end\n",
+                "endmodule\n",
+            ),
+            3,
+            7,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  function integer f(input integer v); f = v + d; endfunction\n",
+                "  localparam l = f(1);\n",
+                "endmodule\n",
+            ),
+            3,
+            48,
+        ),
+    ] {
+        let design = design(program);
+        let rendered = design.render_diagnostics();
+        let position = format!(":{line}:{column}: error: ");
+        assert!(
+            rendered.lines().any(|found| found.contains(&position)),
+            "nothing at {line}:{column} in:\n{rendered}"
+        );
+        // In the body of a constant function the typing layer reports the name.
+        let expected = if program.contains("function") {
+            position
+        } else {
+            format!("{position}{read}")
+        };
+        assert_eq!(rendered.lines().count(), 1, "{rendered}");
+        assert!(rendered.contains(&expected), "{rendered}");
+    }
+}
+
 #[test]
 fn a_parameter_takes_its_default_its_override_or_a_defparam() {
     let design = design(concat!(

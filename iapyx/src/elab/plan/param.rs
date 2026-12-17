@@ -144,6 +144,35 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
     }
 }
 
+/// Every specparam of one `specparam` declaration (IEEE 1364-2005 §3.12;
+/// IEEE 1800 §6.20.5). A range written before the names gives every value
+/// its type; without one a value takes the type of its expression. The
+/// pulse limits of a `PATHPULSE$` specparam are left to be reported where
+/// they stand.
+pub fn collect_specparam(decl: &ast::SpecparamDecl) -> Vec<Declared> {
+    let node = decl.syntax();
+    let ty = if node.child_node(DIMENSION).is_some() {
+        declared_type(node)
+    } else {
+        ParamType::Inferred
+    };
+    decl.assignments()
+        .filter(|assign| assign.pulse_control().is_none())
+        .filter_map(|assign| {
+            // An assignment without a name is a syntax error, already reported.
+            let name = assign.name()?;
+            Some(Declared {
+                name: super::simple_name(name),
+                local: true,
+                header: false,
+                ty: ty.clone(),
+                decl: assign.syntax().clone(),
+                default: assign.value(),
+            })
+        })
+        .collect()
+}
+
 /// Whether a data type is one identifier, with no dimension and no select.
 fn is_one_name(data_type: &SyntaxNode) -> bool {
     let Some(path) = data_type.child_node(PATH_EXPR) else {
