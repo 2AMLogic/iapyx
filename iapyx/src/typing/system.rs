@@ -14,7 +14,9 @@ use iapyx_syntax::SyntaxKind;
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::constructs::flag;
-use crate::typing::data_type::{ArrayDimension, DataType, Range, StructType, VectorType};
+use crate::typing::data_type::{
+    ArrayDimension, DataType, PackedArrayType, Range, StructType, VectorType,
+};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
 use crate::typing::value::Value;
@@ -104,7 +106,9 @@ enum Dimension {
 }
 
 /// Unpacked dimensions come first, followed by the packed dimensions of the
-/// element (IEEE 1800-2017 §20.7). An integer atom has an implicit bit range.
+/// element (IEEE 1800-2017 §20.7). An integer atom has an implicit bit range,
+/// and so has a packed struct: after the dimensions of the packed array
+/// written around it.
 fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
     let mut dimensions = Vec::new();
     while let Some(array) = ty.array() {
@@ -118,6 +122,10 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
 
     while let DataType::Enum(enumeration) = ty {
         ty = &enumeration.base;
+    }
+    if let DataType::PackedArray(array) = ty {
+        dimensions.extend(array.dims.iter().copied().map(Dimension::Fixed));
+        ty = &array.element;
     }
     dimensions.extend(ty.packed_dims().iter().copied().map(Dimension::Fixed));
     let implicit_width = match ty {
@@ -266,6 +274,10 @@ impl Evaluator<'_> {
             DataType::Vector(vector) => DataType::Vector(VectorType {
                 sign,
                 ..vector.clone()
+            }),
+            DataType::PackedArray(array) => DataType::PackedArray(PackedArrayType {
+                sign,
+                ..array.clone()
             }),
             DataType::Struct(record) if record.packed => DataType::Struct(StructType {
                 sign,

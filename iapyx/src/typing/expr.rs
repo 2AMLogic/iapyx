@@ -7,7 +7,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
-use crate::typing::data_type::{ArrayDimension, DataType, ElementType, Range, VectorType};
+use crate::typing::data_type::{ArrayDimension, DataType, PackedArrayType, Range, VectorType};
 use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::literal;
 use crate::typing::scope::Binding;
@@ -763,16 +763,17 @@ impl Evaluator<'_> {
     ) -> Evaluated {
         match self.selection(ty, select, want) {
             Ok(Selected::Bits(selection, width)) => {
+                let ty = Self::selected_type(ty, width);
+                // An element of a packed array of structs is in its own type,
+                // signed or not; a select of bits is unsigned.
+                let sign = ty.sign().unwrap_or_default();
                 let selected =
                     value
                         .filter(|value| matches!(value, Value::Int(_, _)))
                         .map(|value| {
-                            Value::Int(
-                                selection.of(value.bits().expect("an integral value")),
-                                Sign::Unsigned,
-                            )
+                            Value::Int(selection.of(value.bits().expect("an integral value")), sign)
                         });
-                Evaluated::new(Self::selected_type(ty, width), selected)
+                Evaluated::new(ty, selected)
             }
             Ok(Selected::Element(position)) => {
                 let element = ty.array().expect("an array").element_type();
@@ -919,20 +920,12 @@ impl Evaluator<'_> {
 
     /// The type of `width` bits selected from a value of type `ty`: whole
     /// elements of its first packed dimension, with the dimensions after it
-    /// kept, unsigned (IEEE 1800-2017 §7.4.3, §11.5.1).
+    /// kept, unsigned (IEEE 1800-2017 §7.4.3, §11.5.1). The one element an
+    /// index of a packed array of structs gives is the struct itself, in its
+    /// own type.
     pub(crate) fn selected_type(ty: &DataType, width: u32) -> DataType {
         let layout = PackedLayout::of(ty);
-        let count = width / layout.element_width.max(1);
-        let mut dims = Vec::new();
-        if count > 1 {
-            dims.push(Range::new(i128::from(count) - 1, 0));
-        }
-        dims.extend(layout.rest);
-        DataType::Vector(VectorType {
-            element: layout.element,
-            sign: Sign::Unsigned,
-            dims,
-        })
+        layout.selected(width / layout.element_width.max(1))
     }
 }
 
@@ -940,7 +933,9 @@ impl Evaluator<'_> {
 /// bits: the declared range, the element of one index, and what follows.
 pub(crate) struct PackedLayout {
     range: Range,
-    element: ElementType,
+    /// The type of one index of the first dimension: a vector's element,
+    /// unsigned, or the element a packed array repeats.
+    element: DataType,
     rest: Vec<Range>,
     /// The bits one index of the first dimension selects.
     element_width: u32,
@@ -948,26 +943,67 @@ pub(crate) struct PackedLayout {
 
 impl PackedLayout {
     pub(crate) fn of(ty: &DataType) -> Self {
-        if let DataType::Vector(vector) = ty {
-            if let Some((range, rest)) = vector.dims.split_first() {
-                let inner = rest.iter().fold(vector.element.width(), |bits, dim| {
-                    bits.saturating_mul(dim.width())
-                });
-                return Self {
-                    range: *range,
+        let (element, dims) = match ty {
+            DataType::Vector(vector) => (
+                DataType::Vector(VectorType {
                     element: vector.element,
-                    rest: rest.to_vec(),
-                    element_width: inner,
-                };
-            }
+                    sign: Sign::Unsigned,
+                    dims: Vec::new(),
+                }),
+                &vector.dims,
+            ),
+            DataType::PackedArray(array) => ((*array.element).clone(), &array.dims),
+            // A scalar, an integer atom, a packed struct or an enum is a
+            // vector of bits `[width-1:0]`.
+            _ => return Self::of_bits(ty),
+        };
+        let Some((range, rest)) = dims.split_first() else {
+            return Self::of_bits(ty);
+        };
+        let inner = rest
+            .iter()
+            .fold(element.bit_width().unwrap_or(0), |bits, dim| {
+                bits.saturating_mul(dim.width())
+            });
+        Self {
+            range: *range,
+            element,
+            rest: rest.to_vec(),
+            element_width: inner,
         }
-        // A scalar, an integer atom, a packed struct or an enum is a vector
-        // of bits `[width-1:0]`.
+    }
+
+    /// The layout of a type with no packed dimension of its own: one bit to
+    /// an index, over `[width-1:0]`.
+    fn of_bits(ty: &DataType) -> Self {
         Self {
             range: Range::new(i128::from(ty.bit_width().unwrap_or(1).max(1)) - 1, 0),
-            element: ElementType::Logic,
+            element: DataType::logic(),
             rest: Vec::new(),
             element_width: 1,
+        }
+    }
+
+    /// The type of `count` whole elements of the first dimension, with the
+    /// dimensions after the first kept: unsigned, as a select is.
+    fn selected(&self, count: u32) -> DataType {
+        let mut dims = Vec::new();
+        if count > 1 {
+            dims.push(Range::new(i128::from(count) - 1, 0));
+        }
+        dims.extend(self.rest.iter().copied());
+        match &self.element {
+            DataType::Vector(vector) => DataType::Vector(VectorType {
+                sign: Sign::Unsigned,
+                dims,
+                ..vector.clone()
+            }),
+            element if dims.is_empty() => element.clone(),
+            element => DataType::PackedArray(PackedArrayType {
+                element: Box::new(element.clone()),
+                sign: Sign::Unsigned,
+                dims,
+            }),
         }
     }
 

@@ -10,8 +10,8 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{
-    ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, Range, RealType,
-    StructType, VectorType,
+    ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, PackedArrayType,
+    Range, RealType, StructType, VectorType,
 };
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{checked_repeat, checked_total, Context, Evaluator};
@@ -337,9 +337,11 @@ impl Evaluator<'_> {
     }
 
     /// A struct, a union, an enum or a named type with the signing and the
-    /// packed dimensions written outside it: `T [3:0]` is a vector of as
-    /// many of the type's bits as the dimensions hold, and an error when
-    /// that is more than a value may hold.
+    /// packed dimensions written outside it: an error when the bits are more
+    /// than a value may hold. A packed struct, or a packed array of one,
+    /// keeps its element type, so that `S [3:0]` is a packed array of `S`
+    /// (IEEE 1800-2017 §7.4.1). Any other type is a vector of as many of its
+    /// bits as the dimensions hold: its element type is not kept.
     fn resign(
         &mut self,
         ty: DataType,
@@ -371,13 +373,39 @@ impl Evaluator<'_> {
                 (Some(sign), DataType::Struct(record)) => {
                     DataType::Struct(StructType { sign, ..record })
                 }
+                (Some(sign), DataType::PackedArray(array)) => {
+                    DataType::PackedArray(PackedArrayType { sign, ..array })
+                }
                 (_, other) => other,
             };
         }
-        DataType::vector(
-            total,
-            signing.unwrap_or_else(|| ty.sign().unwrap_or_default()),
-        )
+        // A packed struct, or a packed array of one, keeps what an index
+        // selects, the dimensions written around it the outermost.
+        let mut array = match ty {
+            DataType::Struct(
+                record @ StructType {
+                    packed: true,
+                    union: false,
+                    ..
+                },
+            ) => PackedArrayType {
+                element: Box::new(DataType::Struct(record)),
+                sign: Sign::Unsigned,
+                dims: Vec::new(),
+            },
+            DataType::PackedArray(array) => array,
+            other => {
+                return DataType::vector(
+                    total,
+                    signing.unwrap_or_else(|| other.sign().unwrap_or_default()),
+                );
+            }
+        };
+        let mut outer = dims.to_vec();
+        outer.append(&mut array.dims);
+        array.dims = outer;
+        array.sign = signing.unwrap_or(array.sign);
+        DataType::PackedArray(array)
     }
 
     /// A named type resolved through the scope; a name the scope does not
