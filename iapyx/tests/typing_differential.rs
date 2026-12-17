@@ -621,6 +621,15 @@ fn systemverilog_cases() -> Vec<Case> {
         "AGW2(0, 1)",
         "AGWT()",
         "AGWB(300)",
+        "AGMS(5)",
+        "AGMS(300)",
+        "AGMC()",
+        "AGME(1, 9)",
+        "AGME(0, 300)",
+        "AGMN()",
+        "AGMG()",
+        "AGMW()",
+        "AGMV()",
         "$size(AGN2, 2)",
         "$left(AGNC, 2)",
         "$right(AGNC, 1)",
@@ -684,8 +693,9 @@ fn reads_aggregate(case: &Case) -> bool {
 
 /// Constants of unpacked array and struct types, written with positional,
 /// keyed and nested assignment patterns (IEEE 1800-2017 §10.9), and constant
-/// functions that read an element of one or initialize a local aggregate
-/// with a pattern. Icarus Verilog 13.0 refuses the declarations (`sorry:
+/// functions that read an element of one, initialize a local aggregate with
+/// a pattern, or assign an element of an array or a member of a struct.
+/// Icarus Verilog 13.0 refuses the declarations (`sorry:
 /// unpacked array parameters are not supported yet`), so they are written
 /// into a module only when a case that Verilator alone checks reads them.
 const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t; \
@@ -743,7 +753,20 @@ const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t
     return L[1][0] * 1000 + L[0][1] * 100 + L[1][1] * 10 + L[0][0]; endfunction \
     function automatic int AGWT(); int L[3] = '{7, 8, 9}; int M[3] = '{1, 1, 1}; M[0] = 4; L = M; \
     return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
-    function automatic int AGWB(input int v); byte L[2] = '{1, 2}; L[1] = v; return L[1]; endfunction";
+    function automatic int AGWB(input int v); byte L[2] = '{1, 2}; L[1] = v; return L[1]; endfunction \
+    function automatic int AGMS(input int v); agg_t s = '{1, 2, 3}; s.a = v; s.b = 300; s.c = 8'hA7; \
+    return s.a * 10000 + s.b * 100 + s.c; endfunction \
+    function automatic int AGMC(); agg_t s = '{7, 8, 9}; s.a += 3; s.b++; return s.a * 100 + s.b; endfunction \
+    function automatic int AGME(input int i, v); agg_t a[2] = '{'{1, 2, 3}, '{4, 5, 6}}; a[i].a = v; \
+    return a[0].a * 1000 + a[1].a * 100 + a[1].c * 10 + a[0].c; endfunction \
+    function automatic int AGMN(); agg_p_t L = '{x: 9, default: '{6, 7, 8'h88}}; L.s.a = 1; L.x = 2; \
+    return L.s.a * 1000 + L.s.b * 100 + L.s.c * 10 + L.x; endfunction \
+    function automatic int AGMG(); agg_p_t L = '{x: 1, default: '{2, 3, 8'h44}}; agg_t s = '{7, 8, 9}; L.s = s; \
+    return L.s.a * 1000 + L.s.b * 100 + L.s.c * 10 + L.x; endfunction \
+    function automatic int AGMW(); agg_t s = '{1, 2, 3}; agg_t t = '{9, 9, 9}; s = t; s.a = 5; \
+    return s.a * 100 + s.b * 10 + s.c; endfunction \
+    function automatic int AGMV(); agg_t s = '{1, 2, 3}; s.a = 5; s = '{9, 8, 7}; \
+    return s.a * 100 + s.b * 10 + s.c; endfunction";
 
 const SV_DECLARATIONS: &str = "typedef logic [7:0] byte_t; typedef logic [1:0][3:0] nib_t; \
     typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t; \
@@ -1218,6 +1241,62 @@ fn element_write_cases() -> Vec<Case> {
     .collect()
 }
 
+/// Constant functions that assign a member of a packed struct, in the
+/// notation both references read where a constant is needed (IEEE 1800-2017
+/// §7.2.1, §13.4). Icarus Verilog 13.0 reads no unpacked struct, nor a
+/// member of a packed struct that is an element of an unpacked array, and
+/// aborts on a member of an element a variable index names; Verilator 5.054
+/// reports `Select LHS isn't simple variable` for the element of an unpacked
+/// array too. The unpacked forms Verilator alone reads are in
+/// [`AGGREGATES`].
+const MEMBER_WRITES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef struct packed { logic [3:0] x; logic [3:0] y; } mw_pair_t; \
+                   typedef mw_pair_t [1:0] mw_two_t; \
+                   typedef struct packed { mw_pair_t p; logic [7:0] n; } mw_outer_t;",
+    functions: "function automatic int mw_members(); mw_pair_t p = 8'h12; p.x = 4'hA; p.y = 4'hB; return p; endfunction \
+                function automatic int mw_bit(); mw_pair_t p = 8'h12; p.x = 4'hA; p.y[1] = 1'b1; return p; endfunction \
+                function automatic int mw_part(); mw_pair_t p = 8'h12; p.y[3:2] = 2'b11; return p; endfunction \
+                function automatic int mw_compound(); mw_pair_t p = 8'h12; p.x++; p.x += 2; return p; endfunction \
+                function automatic int mw_element(); mw_two_t q = 16'h1234; q[1].x = 4'hF; return q; endfunction \
+                function automatic int mw_elements(); mw_two_t q = 16'h1234; q[1].x = 4'hF; q[0].y = 4'hE; return q; endfunction \
+                function automatic int mw_element_compound(); mw_two_t q = 16'h1234; q[1].x += 2; q[0].y++; return q; endfunction \
+                function automatic int mw_element_whole(); mw_two_t q = 16'h1234; q[1].x = 4'hF; q[1] = 8'hAB; return q; endfunction \
+                function automatic int mw_whole_between(); mw_pair_t p = 8'h12; p.x = 4'hA; p = 8'h00; p.y = 4'hB; return p; endfunction \
+                function automatic int mw_whole_after(); mw_pair_t p = 8'h12; p.x = 4'hA; p = 8'h34; return p; endfunction \
+                function automatic int mw_narrow(); mw_pair_t p = 8'h12; p.y = -1; return p; endfunction \
+                function automatic int mw_nested(); mw_outer_t o = 16'h1234; o.p.x = 4'hA; o.n = 8'hFF; return o; endfunction \
+                function automatic int mw_nested_bit(); mw_outer_t o = 16'h1234; o.p.y[1] = 1'b1; return o; endfunction \
+                function automatic int mw_nested_whole(); mw_outer_t o = 16'h1234; o.p = 8'hAB; o.p.y++; return o; endfunction",
+};
+
+/// The calls of the constant functions of [`MEMBER_WRITES`].
+fn member_write_cases() -> Vec<Case> {
+    [
+        "mw_members()",
+        "mw_bit()",
+        "mw_part()",
+        "mw_compound()",
+        "mw_element()",
+        "mw_elements()",
+        "mw_element_compound()",
+        "mw_element_whole()",
+        "mw_whole_between()",
+        "mw_whole_after()",
+        "mw_narrow()",
+        "mw_nested()",
+        "mw_nested_bit()",
+        "mw_nested_whole()",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
 #[test]
 fn array_element_assignments_match_both_references() {
     let needs_both = "the run compares constant functions that assign an element of an array with both references";
@@ -1241,6 +1320,41 @@ fn array_element_assignments_match_both_references() {
     }
     eprintln!(
         "{comparisons} comparisons of constant functions that assign an array element, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+#[test]
+fn struct_member_assignments_match_both_references() {
+    let needs_both = "the run compares constant functions that assign a member of a packed struct with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("members");
+    let cases = member_write_cases();
+    let source = module(&MEMBER_WRITES, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "members", &source)),
+        ("verilator", run_verilator(&dir, "members", &source)),
+    ] {
+        let (found, count) = compare(name, &MEMBER_WRITES, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of constant functions that assign a struct member, {} mismatches",
         mismatches.len()
     );
     for mismatch in mismatches.iter().take(25) {

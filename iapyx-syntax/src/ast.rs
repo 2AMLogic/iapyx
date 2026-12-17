@@ -1675,11 +1675,7 @@ impl TfPort {
 
     /// The direction: `input`, `output`, `inout`, `ref` or none.
     pub fn direction(&self) -> Option<&str> {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| token.kind() != DECL_ITEM)
-            .find(|token| matches!(token.kind(), KW_input | KW_output | KW_inout | KW_ref))
-            .map(|token| token.kind().name())
+        direct_token_text(&self.0, &[KW_input, KW_output, KW_inout, KW_ref])
     }
 
     /// Whether an assertion port is declared `local` (IEEE 1800 §16.7, §16.15).
@@ -1689,10 +1685,7 @@ impl TfPort {
 
     /// Whether the port is `const ref` (IEEE 1800 §13.5.2).
     pub fn is_const(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| token.kind() != DECL_ITEM)
-            .any(|token| token.kind() == KW_const)
+        has_direct_token(&self.0, KW_const)
     }
 
     /// The default value of the port, when it has one (IEEE 1800).
