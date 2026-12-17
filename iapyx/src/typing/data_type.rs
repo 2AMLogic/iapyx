@@ -661,6 +661,16 @@ impl DataType {
         }
     }
 
+    /// The result of a signing cast or its system-function spelling.
+    pub(crate) fn signing_cast(&self, sign: Sign) -> Option<DataType> {
+        match self {
+            Self::Vector(_)
+            | Self::PackedArray(_)
+            | Self::Struct(StructType { packed: true, .. }) => Some(self.with_sign(sign)),
+            _ => None,
+        }
+    }
+
     /// The type with another signedness, when it is integral: a vector, a
     /// packed array, a packed struct or an enum; any other type as it is.
     pub fn with_sign(&self, sign: Sign) -> DataType {

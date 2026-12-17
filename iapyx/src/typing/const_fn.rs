@@ -1066,9 +1066,9 @@ impl Frame {
                 .read(evaluator, |inner| inner.selection(&ty, select, true))
                 .map_err(|_| ())?
             {
-                Selected::Bits(selection, width) => {
+                Selected::Bits(selection, selected_type) => {
                     path.push(selection);
-                    ty = Evaluator::selected_type(&ty, width);
+                    ty = selected_type;
                 }
                 Selected::Element(_) => {
                     evaluator.diags.unsupported(

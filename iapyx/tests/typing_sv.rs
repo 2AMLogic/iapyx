@@ -780,6 +780,62 @@ fn selects_of_packed_struct_arrays_count_elements() {
     }
 }
 
+#[test]
+fn packed_struct_array_signing_casts_keep_the_array_type() {
+    let scope = scope_of_sv(
+        "typedef struct packed signed { logic [3:0] x; } S; typedef S [3:2] T; \
+         localparam T V = 8'hA5;",
+    );
+    let array = scope.get("V").unwrap().ty().unwrap();
+    for (cast, sign, expected) in [
+        ("signed'(V)", Sign::Signed, -91),
+        ("$signed(V)", Sign::Signed, -91),
+        ("unsigned'(V)", Sign::Unsigned, 165),
+        ("$unsigned(V)", Sign::Unsigned, 165),
+    ] {
+        assert_eq!(typed_sv(&scope, cast), array.with_sign(sign), "{cast}");
+        assert_eq!(eval_sv(&scope, cast).to_i128(), Some(expected), "{cast}");
+    }
+    assert_eq!(eval_sv(&scope, "signed'(V) < 0"), bit_value(true));
+}
+
+#[test]
+fn packed_struct_array_slices_keep_the_selected_dimension() {
+    let scope = scope_of_sv(
+        "typedef struct packed signed { logic [3:0] x; } S; typedef S [3:2] T; \
+         localparam T V = 8'hA5; typedef S [2:4] U; localparam U A = 12'hA51; int pos; \
+         function automatic T shifted(input int i); T t; t = V; \
+         t[i +: 1] >>>= 1; t[2:2] >>>= 1; return t; endfunction",
+    );
+    for (expression, expected) in [
+        ("V[3] < 0", 1),
+        ("V[3:3] < 0", 0),
+        ("V[3 +: 1] < 0", 0),
+        ("V[3 -: 1] < 0", 0),
+        ("$size(V[3:3])", 1),
+        ("$left(V[3:2])", 3),
+        ("$right(V[3:2])", 2),
+        ("$dimensions(V[3:3])", 2),
+        ("$size(V[3:3], 2)", 4),
+        ("$left(A[2:3])", 2),
+        ("$right(A[2:3])", 3),
+        ("A[2:3]", 0xA5),
+        ("$size(V[3 +: 1])", 1),
+        ("$left(V[(2 + 1) -: 1])", 3),
+        ("$right(A[3 +: 2])", 4),
+        ("$left(A[3 -: 2])", 2),
+        ("$left(V[pos +: 1])", 2),
+        ("$right(A[pos -: 2])", 4),
+        ("shifted(3)", 0x52),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
 /// A packed array of plain vectors or of scalars keeps its dimensions, and
 /// an enum reads the range of its base type, as before. An enum, a packed
 /// union or a named vector type repeated by dimensions is, as before, one

@@ -154,23 +154,13 @@ impl Evaluator<'_> {
             && parts.width.is_none()
         {
             let sign = parts.signing.unwrap_or_default();
-            return match operand {
-                DataType::Vector(vector) => DataType::Vector(VectorType {
-                    sign,
-                    ..vector.clone()
-                }),
-                DataType::Struct(record) if record.packed => DataType::Struct(StructType {
-                    sign,
-                    ..record.clone()
-                }),
-                _ => {
-                    self.error(
-                        node.text_range(),
-                        format!("`{operand}` has no bits to sign or to unsign"),
-                    )
-                    .ty
-                }
-            };
+            return operand.signing_cast(sign).unwrap_or_else(|| {
+                self.error(
+                    node.text_range(),
+                    format!("`{operand}` has no bits to sign or to unsign"),
+                )
+                .ty
+            });
         }
         self.type_of_parts(parts, node.text_range())
     }

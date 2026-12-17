@@ -14,9 +14,7 @@ use iapyx_syntax::SyntaxKind;
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::constructs::flag;
-use crate::typing::data_type::{
-    ArrayDimension, DataType, PackedArrayType, Range, StructType, VectorType,
-};
+use crate::typing::data_type::{ArrayDimension, DataType, Range};
 use crate::typing::evaluator::{Evaluated, Evaluator, SELF};
 use crate::typing::expr::{integral_bits, real_of};
 use crate::typing::value::Value;
@@ -279,25 +277,14 @@ impl Evaluator<'_> {
         } else {
             Sign::Unsigned
         };
-        let ty = match &evaluated.ty {
-            DataType::Vector(vector) => DataType::Vector(VectorType {
-                sign,
-                ..vector.clone()
-            }),
-            DataType::PackedArray(array) => DataType::PackedArray(PackedArrayType {
-                sign,
-                ..array.clone()
-            }),
-            DataType::Struct(record) if record.packed => DataType::Struct(StructType {
-                sign,
-                ..record.clone()
-            }),
-            other => {
-                return self.error(
-                    range,
-                    format!("`${name}` needs an integral argument, and this is a {other}"),
-                );
-            }
+        let Some(ty) = evaluated.ty.signing_cast(sign) else {
+            return self.error(
+                range,
+                format!(
+                    "`${name}` needs an integral argument, and this is a {}",
+                    evaluated.ty
+                ),
+            );
         };
         let bits = evaluated.value.as_ref().and_then(integral_bits);
         Evaluated::new(ty, bits.map(|bits| Value::Int(bits, sign)))

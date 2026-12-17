@@ -8,6 +8,7 @@ use iapyx_value::width::expression_sign;
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, PackedArrayType, Range, VectorType};
+use crate::typing::diagnostics::Diagnostics;
 use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF};
 use crate::typing::literal;
 use crate::typing::scope::Binding;
@@ -127,7 +128,7 @@ pub(crate) enum Index {
 /// What a select of a value takes from it.
 pub(crate) enum Selected {
     /// Bits of an integral type, where the selection places them.
-    Bits(Selection, u32),
+    Bits(Selection, DataType),
     /// An element of an unpacked array, at its position in the declared
     /// range; `None` for an index outside the range or one that is not known.
     Element(Option<usize>),
@@ -759,8 +760,7 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         match self.selection(ty, select, want) {
-            Ok(Selected::Bits(selection, width)) => {
-                let ty = Self::selected_type(ty, width);
+            Ok(Selected::Bits(selection, ty)) => {
                 // An element of a packed array of structs is in its own type,
                 // signed or not; a select of bits is unsigned.
                 let sign = ty.sign().unwrap_or_default();
@@ -832,10 +832,10 @@ impl Evaluator<'_> {
             return Err(self.error(select.text_range(), format!("`{ty}` has no bits to select")));
         }
         let layout = PackedLayout::of(ty);
-        let (lsb, elements) = match (exprs.as_slice(), operator) {
+        let (lsb, slice) = match (exprs.as_slice(), operator) {
             ([index], None) => match self.index_for(index, want) {
-                Index::Known { number } => (Some(layout.offset(number)), 1),
-                Index::Unknown => (None, 1),
+                Index::Known { number } => (Some(layout.offset(number)), None),
+                Index::Unknown => (None, None),
                 Index::Broken => return Err(Self::poison()),
             },
             ([msb, lsb], None) => match (self.index(msb), self.index(lsb)) {
@@ -852,10 +852,7 @@ impl Evaluator<'_> {
                             "the left bound of a part-select is on the wrong side of its right bound for the declared direction",
                         ));
                     }
-                    (
-                        Some(layout.offset(lsb)),
-                        msb.abs_diff(lsb).saturating_add(1),
-                    )
+                    (Some(layout.offset(lsb)), Some(Range::new(msb, lsb)))
                 }
                 (first, second) if first == Index::Broken || second == Index::Broken => {
                     return Err(Self::poison());
@@ -869,7 +866,7 @@ impl Evaluator<'_> {
             },
             ([base, len], Some(kind)) => {
                 let width = match self.index(len) {
-                    Index::Known { number } if number > 0 => number as u128,
+                    Index::Known { number } if number > 0 => number,
                     Index::Known { .. } => {
                         return Err(self.error(
                             select.text_range(),
@@ -884,21 +881,34 @@ impl Evaluator<'_> {
                     }
                     Index::Broken => return Err(Self::poison()),
                 };
-                let span = width as i128 - 1;
-                let lsb = match self.index_for(base, want) {
+                let span = width - 1;
+                let plus = kind == SyntaxKind::PLUS_COLON;
+                // A constant base fixes the type bounds of a struct-array slice.
+                // A variable base moves the selected bits within a fixed type.
+                let fixed_base = if matches!(ty, DataType::PackedArray(_)) {
+                    self.constant_slice_base(base)
+                } else {
+                    None
+                };
+                let index = match fixed_base {
+                    Some(number) => Index::Known { number },
+                    None => self.index_for(base, want),
+                };
+                let lsb = match index {
                     Index::Known { number } => {
-                        let plus = kind == SyntaxKind::PLUS_COLON;
-                        let right = match (plus, layout.range.is_ascending()) {
-                            (true, true) => number.saturating_add(span),
-                            (false, false) => number.saturating_sub(span),
-                            _ => number,
-                        };
-                        Some(layout.offset(right))
+                        let offset = layout.offset(number);
+                        Some(if plus == layout.range.is_ascending() {
+                            offset.saturating_sub(
+                                span.saturating_mul(i128::from(layout.element_width)),
+                            )
+                        } else {
+                            offset
+                        })
                     }
                     Index::Unknown => None,
                     Index::Broken => return Err(Self::poison()),
                 };
-                (lsb, width)
+                (lsb, Some(layout.indexed_range(fixed_base, span, plus)))
             }
             _ => {
                 return Err(self.error(
@@ -907,28 +917,34 @@ impl Evaluator<'_> {
                 ));
             }
         };
-        let bits = elements.saturating_mul(u128::from(layout.element_width));
-        let width = u32::try_from(bits).unwrap_or(u32::MAX);
+        let elements = slice.map_or(1, |range| range.width());
+        let width = elements.saturating_mul(layout.element_width);
         if checked_width(width, "the select").is_err() {
             return Err(self.error(select.text_range(), "the select is too wide"));
         }
-        Ok(Selected::Bits(Selection { lsb, width }, width))
+        Ok(Selected::Bits(
+            Selection { lsb, width },
+            layout.selected(slice),
+        ))
     }
 
-    /// The type of `width` bits selected from a value of type `ty`: whole
-    /// elements of its first packed dimension, with the dimensions after it
-    /// kept, unsigned (IEEE 1800-2017 §7.4.3, §11.5.1). The one element an
-    /// index of a packed array of structs gives is the struct itself, in its
-    /// own type.
-    pub(crate) fn selected_type(ty: &DataType, width: u32) -> DataType {
-        let layout = PackedLayout::of(ty);
-        layout.selected(width / layout.element_width.max(1))
+    /// An indexed slice allows a variable base. Try its declaration-time value
+    /// for the result type, even when only typing a query such as `$left`.
+    /// The caller checks a nonconstant base in the normal expression scope.
+    fn constant_slice_base(&mut self, base: &SyntaxNode) -> Option<i128> {
+        let mut diagnostics = Diagnostics::new();
+        let mut probe = self.in_scope(self.constant_scope);
+        probe.diags = &mut diagnostics;
+        match probe.index_for(base, true) {
+            Index::Known { number } if diagnostics.is_empty() => Some(number),
+            _ => None,
+        }
     }
 }
 
 /// How the first packed dimension of an integral type is laid out in its
 /// bits: the declared range, the element of one index, and what follows.
-pub(crate) struct PackedLayout {
+struct PackedLayout {
     range: Range,
     /// The type of one index of the first dimension: a vector's element,
     /// unsigned, or the element a packed array repeats.
@@ -939,7 +955,7 @@ pub(crate) struct PackedLayout {
 }
 
 impl PackedLayout {
-    pub(crate) fn of(ty: &DataType) -> Self {
+    fn of(ty: &DataType) -> Self {
         let (element, dims) = match ty {
             DataType::Vector(vector) => (
                 DataType::Vector(VectorType {
@@ -981,26 +997,55 @@ impl PackedLayout {
         }
     }
 
-    /// The type of `count` whole elements of the first dimension, with the
-    /// dimensions after the first kept: unsigned, as a select is.
-    fn selected(&self, count: u32) -> DataType {
-        let mut dims = Vec::new();
-        if count > 1 {
-            dims.push(Range::new(i128::from(count) - 1, 0));
+    /// Bounds of a slice in the declared direction. A variable position
+    /// keeps the right bound of the declared dimension (IEEE 1800-2017 §7.4.6).
+    fn indexed_range(&self, base: Option<i128>, span: i128, plus: bool) -> Range {
+        let ascending = self.range.is_ascending();
+        let (bound, is_low) = match base {
+            Some(base) => (base, plus),
+            None => (self.range.right, !ascending),
+        };
+        // Keep the full width even when an out-of-range endpoint exceeds i128.
+        let low = if is_low {
+            bound.min(i128::MAX - span)
+        } else {
+            bound.saturating_sub(span)
+        };
+        let high = low + span;
+        if ascending {
+            Range::new(low, high)
+        } else {
+            Range::new(high, low)
         }
-        dims.extend(self.rest.iter().copied());
-        match &self.element {
-            DataType::Vector(vector) => DataType::Vector(VectorType {
-                sign: Sign::Unsigned,
-                dims,
-                ..vector.clone()
-            }),
-            element if dims.is_empty() => element.clone(),
-            element => DataType::PackedArray(PackedArrayType {
-                element: Box::new(element.clone()),
-                sign: Sign::Unsigned,
-                dims,
-            }),
+    }
+
+    /// An index removes the first dimension. A slice of a struct array
+    /// retains it, even for a single element (IEEE 1800-2017 §7.4.6).
+    fn selected(self, slice: Option<Range>) -> DataType {
+        let mut dims = self.rest;
+        match self.element {
+            DataType::Vector(mut vector) => {
+                // Vector part-selects use the existing zero-based bit range.
+                if let Some(range) = slice.filter(|range| range.width() > 1) {
+                    dims.insert(0, Range::new(i128::from(range.width()) - 1, 0));
+                }
+                vector.dims = dims;
+                DataType::Vector(vector)
+            }
+            element => {
+                if let Some(range) = slice {
+                    dims.insert(0, range);
+                }
+                if dims.is_empty() {
+                    element
+                } else {
+                    DataType::PackedArray(PackedArrayType {
+                        element: Box::new(element),
+                        sign: Sign::Unsigned,
+                        dims,
+                    })
+                }
+            }
         }
     }
 
