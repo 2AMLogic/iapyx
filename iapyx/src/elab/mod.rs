@@ -597,18 +597,16 @@ impl Elaborator<'_> {
                         loc,
                     });
                 }
+                PORT if node.first_token().is_none() => {
+                    ports.push(Port {
+                        name: String::new(),
+                        direction: None,
+                        loc: self.loc(&node),
+                    });
+                }
                 PORT => {
-                    // A name, or a concatenation of names that has no
-                    // name of its own.
                     // A name, or a concatenation of names that are ports of
                     // their own; elaboration reports the concatenation.
-                    let names: Vec<SyntaxNode> = node
-                        .descendants()
-                        .filter(|found| found.kind() == PATH_NAME)
-                        .collect();
-                    if names.is_empty() {
-                        continue;
-                    }
                     // `bus[1]` binds one bit of `bus`; the design keeps only
                     // the name, so the select is reported (IEEE 1364-2005
                     // §12.3.2).
@@ -623,7 +621,7 @@ impl Elaborator<'_> {
                             "a bit or part select in a port of the header",
                         );
                     }
-                    for name in names {
+                    for name in node.descendants().filter(|found| found.kind() == PATH_NAME) {
                         let name = name.first_token_text().unwrap_or_default().to_owned();
                         ports.push(Port {
                             name,

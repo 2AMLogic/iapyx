@@ -325,8 +325,8 @@ impl Elaborator<'_> {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
         for port in &ports {
             let name = port.name.as_str();
-            if self.lookup(ctx, name).is_some() {
-                // A port the header declares, already declared.
+            if name.is_empty() || self.lookup(ctx, name).is_some() {
+                // A blank slot declares no object. An ANSI port already has one.
                 continue;
             }
             let key = (ctx.instance, port.name.clone());

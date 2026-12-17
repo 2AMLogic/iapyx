@@ -348,7 +348,7 @@ impl Elaborator<'_> {
         }
         if let Some(loc) = star {
             for (index, port) in ports.iter().enumerate() {
-                if located[index].is_some() {
+                if port.name.is_empty() || located[index].is_some() {
                     continue;
                 }
                 if let Some(object) = self.resolve(ctx, &port.name, loc) {

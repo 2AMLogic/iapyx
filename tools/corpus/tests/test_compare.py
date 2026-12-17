@@ -4,7 +4,7 @@ import json
 import sys
 import unittest
 
-from support import CorpusCase
+from support import TINY, CorpusCase, design, recorded
 
 FAKE_COMPARE = """#!/bin/sh
 printf '%s\\n' "$@" > "$FAKE_ARGS"
@@ -69,6 +69,59 @@ class Compare(CorpusCase):
         self.assertNotIn("--known-only", seen)
         self.assertIn("--intersection", seen)
 
+    def test_both_references_build_the_dump_wrapper_as_the_root_and_run_what_they_built(self):
+        entry = design(
+            paths=["rtl/tiny.v", "tb/tb.v", "inc/defs.vh"],
+            defines=["FEATURE"],
+            includes=["inc"],
+            build_args={"icarus": ["-gno-icarus-misc"], "verilator": ["-Wno-lint"]},
+            plusargs=["+seed=7"],
+        )
+        path = self.fetched(entry, files={**TINY, "inc/defs.vh": "`define FEATURE 1\n"})
+        calls = self.recording()
+        result = self.compare_designs(path, "--json", env={"FAKE_SIM_ARGS": str(calls), "IAPYX_CORPUS_JOBS": "3"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["tiny"]["equal"])
+        source, build = self.design_home(), self.home / "build" / "tiny" / "compare"
+        files = [str(source / "rtl/tiny.v"), str(source / "tb/tb.v")]
+        options = ["-DFEATURE", f"-I{source / 'inc'}"]
+        self.assertEqual(
+            recorded(calls),
+            [
+                [
+                    str(self.sims / "iverilog"),
+                    "-g2012",
+                    "-o",
+                    str(build / "icarus" / "iapyx_top.vvp"),
+                    "-s",
+                    "iapyx_top",
+                    *options,
+                    "-gno-icarus-misc",
+                    *files,
+                    str(build / "icarus" / "iapyx_top.v"),
+                ],
+                [str(self.sims / "vvp"), str(build / "icarus" / "iapyx_top.vvp")],
+                [
+                    str(self.sims / "verilator"),
+                    "--binary",
+                    "--timing",
+                    "--trace",
+                    "-Wno-fatal",
+                    "-j",
+                    "3",
+                    "--Mdir",
+                    str(build / "verilator"),
+                    "--top-module",
+                    "iapyx_top",
+                    *options,
+                    "-Wno-lint",
+                    *files,
+                    str(build / "verilator" / "iapyx_top.v"),
+                ],
+                [str(build / "verilator" / "Viapyx_top")],
+            ],
+        )
+
     def test_a_divergence_exits_one_and_the_report_names_it(self):
         path = self.fetched()
         result = self.compare_designs(path, "--json", env={"FAKE_DIFFER": "1"})
@@ -84,7 +137,12 @@ class Compare(CorpusCase):
         result = self.compare_designs(path, "--json", env={"FAKE_BUILD_FAIL": "1"})
         self.assertEqual(result.returncode, 1)
         record = json.loads(result.stdout)["tiny"]
-        self.assertEqual(record["verilator"]["status"], "fails")
+        self.assertEqual(record["verilator"], {"status": "fails", "reason": "build exit 1"})
+        self.assertFalse(self.args.exists())
+        result = self.compare_designs(path, "--json", env={"FAKE_EXIT": "3"})
+        self.assertEqual(result.returncode, 1)
+        record = json.loads(result.stdout)["tiny"]
+        self.assertEqual(record["icarus"], {"status": "fails", "reason": "run exit 3"})
         self.assertFalse(self.args.exists())
 
     def compare_cocotb(self, path, *arguments, env=None):

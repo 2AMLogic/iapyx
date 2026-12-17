@@ -6,7 +6,7 @@
 //! scope per design element, subprogram, generate block and named block.
 //! The third resolves names; it is in `resolve`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iapyx_syntax::ast::{
     self, AstNode, ClassDecl, DataType, Description, GenerateBlock, GenerateCase, GenerateFor,
@@ -51,6 +51,14 @@ pub(super) struct PendingType {
     pub interface_candidate: bool,
 }
 
+/// The external name and local declaration at one position in an element header.
+#[derive(Clone, Copy)]
+pub(super) struct PortSlot {
+    pub position: usize,
+    pub formal: SymbolId,
+    pub backing: SymbolId,
+}
+
 pub(crate) struct Builder {
     pub files: Vec<File>,
     pub unit: ScopeId,
@@ -60,6 +68,10 @@ pub(crate) struct Builder {
     pub instances: Vec<Instance>,
     /// The instances in which each lexical scope exists, in instance-tree order.
     pub(super) sites_of: Vec<Vec<InstanceId>>,
+    pub(super) instance_children: HashMap<(InstanceId, SymbolId), InstanceId>,
+    /// A slot can be reached by its external name or its local declaration.
+    pub(super) port_slots: HashMap<SymbolId, PortSlot>,
+    pub(super) resolving_connections: Vec<resolve::ActiveConnection>,
     pub references: Vec<Reference>,
     pub diagnostics: Vec<Diagnostic>,
     pub(super) explicit_imports: Vec<Vec<(SymbolId, SyntaxNode, FileId)>>,
@@ -89,6 +101,28 @@ pub(crate) struct Builder {
     /// interface implicitly (§25.3.3). The instantiation reports them, so
     /// the walk does not read their name again.
     pub(super) implicit_ports: Vec<SyntaxNode>,
+    /// Path expressions wired to interface array ports, for the ordinary
+    /// reference walk that follows the instantiation's connection checks.
+    pub(super) array_port_actuals: HashSet<(FileId, TextRange)>,
+}
+
+/// The body name in an explicit header port of the form `.external(internal)`.
+fn simple_port_alias(args: &ast::ArgList) -> Option<String> {
+    let mut args = args.args();
+    let ast::Expr::Node(ast::ExprKind::Path(path)) = args.next()?.expr()? else {
+        return None;
+    };
+    if args.next().is_some() {
+        return None;
+    }
+    path::identifier(&plain_port_name(path.syntax())?)
+}
+
+/// A port expression consisting of a single identifier (§23.2.2.1).
+fn plain_port_name(path: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut parts = path.children();
+    let first = parts.next()?;
+    (first.kind() == PATH_NAME && parts.next().is_none()).then_some(first)
 }
 
 impl Builder {
@@ -108,6 +142,9 @@ impl Builder {
             symbols: Vec::new(),
             instances: Vec::new(),
             sites_of: Vec::new(),
+            instance_children: HashMap::new(),
+            port_slots: HashMap::new(),
+            resolving_connections: Vec::new(),
             references: Vec::new(),
             diagnostics: Vec::new(),
             explicit_imports: Vec::new(),
@@ -124,6 +161,7 @@ impl Builder {
             typed: Vec::new(),
             binding_ports: false,
             implicit_ports: Vec::new(),
+            array_port_actuals: HashSet::new(),
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();
@@ -323,6 +361,7 @@ impl Builder {
             file,
             scopes: Vec::new(),
             ports: BTreeMap::new(),
+            port_order: Vec::new(),
             modports: BTreeMap::new(),
             reexports: BTreeMap::new(),
             exports: Vec::new(),
@@ -450,7 +489,9 @@ impl Builder {
     }
 
     /// Index the names available for named connections after non-ANSI body
-    /// declarations are known. An unnamed select or concatenation is positional.
+    /// declarations are known, with the order of the header, which an
+    /// ordered connection connects by (IEEE 1800 §23.3.2.1). An empty slot,
+    /// unnamed select or concatenation holds its position and names no port.
     fn index_ports(
         &mut self,
         element: ElementId,
@@ -459,22 +500,26 @@ impl Builder {
         ports: &ast::PortList,
     ) {
         for port in ports.ports() {
-            if port.child_node(ARG_LIST).is_some() {
-                if let Some(name) = port.child_text(NAME) {
-                    self.declare(scope, name, SymbolKind::PortAlias, port.clone(), file);
-                }
+            if let Some(args) = port.child_node(ARG_LIST).and_then(ast::ArgList::cast) {
+                let alias = port.child_text(NAME).and_then(|name| {
+                    self.declare(scope, name, SymbolKind::PortAlias, port.clone(), file)
+                });
+                let backing = simple_port_alias(&args)
+                    .and_then(|name| self.scopes[scope].symbols.get(&name).copied());
+                self.push_port_slot(element, alias, backing);
                 continue;
             }
-            let plain = port.child_node(PATH_EXPR).and_then(|path| {
-                let mut children = path.children();
-                let first = children.next()?;
-                (first.kind() == PATH_NAME && children.next().is_none()).then_some(first)
-            });
+            let plain = port
+                .child_node(PATH_EXPR)
+                .and_then(|path| plain_port_name(&path));
+            let before = self.elements[element].port_order.len();
             for item in port.child_nodes(DECL_ITEM).chain(plain) {
                 let Some(name) = path::identifier(&item) else {
+                    self.elements[element].port_order.push(None);
                     continue;
                 };
                 let Some(&symbol) = self.scopes[scope].symbols.get(&name) else {
+                    self.elements[element].port_order.push(None);
                     continue;
                 };
                 // A header name is a port only when the body declares it as
@@ -486,14 +531,42 @@ impl Builder {
                         .iter()
                         .any(|pending| pending.symbols.contains(&symbol))
                 };
-                if matches!(
+                let port = (matches!(
                     self.symbols[symbol].kind,
                     SymbolKind::Port { .. } | SymbolKind::InterfacePort { .. }
-                ) || (self.symbols[symbol].kind == SymbolKind::Var && named_type())
-                {
-                    self.elements[element].ports.insert(name, symbol);
+                ) || (self.symbols[symbol].kind == SymbolKind::Var && named_type()))
+                .then_some(symbol);
+                if let Some(port) = port {
+                    self.elements[element].ports.insert(name, port);
                 }
+                self.push_port_slot(element, port, port);
             }
+            if self.elements[element].port_order.len() == before {
+                self.elements[element].port_order.push(None);
+            }
+        }
+    }
+
+    fn push_port_slot(
+        &mut self,
+        element: ElementId,
+        formal: Option<SymbolId>,
+        backing: Option<SymbolId>,
+    ) {
+        let ports = &mut self.elements[element].port_order;
+        let position = ports.len();
+        ports.push(formal);
+        if let Some(formal) = formal {
+            let backing = backing.unwrap_or(formal);
+            let slot = PortSlot {
+                position,
+                formal,
+                backing,
+            };
+            // The external name always identifies its own slot, including when
+            // an earlier alias also mentions that name in its backing expression.
+            self.port_slots.insert(formal, slot);
+            self.port_slots.entry(backing).or_insert(slot);
         }
     }
 

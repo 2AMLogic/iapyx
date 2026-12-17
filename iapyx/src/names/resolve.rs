@@ -10,7 +10,7 @@
 //! use is not visible to it (§6.5, §3.12.1): the search passes over it, and
 //! a miss names it when nothing else is found.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use iapyx_syntax::ast::{self, AstNode, ClassDecl};
 use iapyx_syntax::syntax::SyntaxNode;
@@ -113,27 +113,64 @@ const BUILTIN_METHODS: &[&str] = &[
     "icompare",
 ];
 
+/// Parentheses preserve the path supplied by an interface connection (§25.3).
+fn connection_path(expr: &ast::Expr) -> Option<SyntaxNode> {
+    let mut value = expr.clone();
+    while let ast::Expr::Node(ast::ExprKind::Paren(paren)) = &value {
+        value = paren.inner().and_then(ast::expr_of)?;
+    }
+    match value {
+        ast::Expr::Node(ast::ExprKind::Path(path)) => Some(path.syntax().clone()),
+        _ => None,
+    }
+}
+
 /// Where a hierarchical name has got to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum Cursor {
     /// A declaration, including an instance with no node in the tree.
     Symbol(SymbolId),
+    /// A modport carries the interface instance whose view it selects.
+    Modport(SymbolId, Option<InstanceId>),
     /// A member of a value: a struct member, an enum name or a class member.
     Member(SymbolId),
     Scope(ScopeId, Option<InstanceId>),
     Instance(InstanceId),
     /// A port of an interface, with the interface and the modport it names.
     /// `site` is the instance of the declaring element the port is read in;
-    /// it gives a generic interface port its interface where `interface` is
-    /// `None` (§25.3.3).
+    /// `binding` holds the view when generic_port has already resolved it.
     Interface {
         port: SymbolId,
-        interface: Option<ElementId>,
-        modport: Option<String>,
         site: Option<InstanceId>,
+        binding: Option<InterfaceBinding>,
     },
     Package(ElementId),
     Builtin,
+}
+
+/// The use of a path determines whether its last name is called, or may
+/// select a modport of a whole interface array (§25.3, §25.5).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathUse {
+    Value,
+    Call,
+    ArrayPort,
+}
+
+/// A missing index leaves a subarray. An excess index has no dimension to select.
+enum IndexProblem {
+    Missing(String),
+    Excess(super::TextRange, String),
+    Range(super::TextRange, String),
+}
+
+impl IndexProblem {
+    fn diagnostic(self, segment: &Segment) -> (super::TextRange, String) {
+        match self {
+            Self::Missing(message) => (segment.node.text_range(), message),
+            Self::Excess(at, message) | Self::Range(at, message) => (at, message),
+        }
+    }
 }
 
 /// Where the first name of a hierarchical name got to.
@@ -146,26 +183,33 @@ enum Head {
     /// upward search (§23.8) or through a generic interface port (§25.3.3):
     /// what each instance found, in the order of the instance tree.
     Each(Vec<(InstanceId, Option<Cursor>)>),
+    /// A lexical path descending from several instances. Its target is
+    /// usually shared, but a port along the path may have different bindings.
+    Downward(Vec<(InstanceId, Option<Cursor>)>),
+}
+
+/// One port binding on the recursion stack. A cycle marks a single actual
+/// so checking its instantiation produces one source-located diagnostic.
+pub(super) struct ActiveConnection {
+    key: (SymbolId, InstanceId),
+    circular: bool,
 }
 
 /// What an instantiation connects to an interface port in one instance of
-/// the element that declares it (IEEE 1800 §25.3).
+/// the element that declares it (IEEE 1800 §25.3). A connection is named or
+/// at the position of the port in the header (§23.3.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Connection {
     /// An instance of an interface, a modport of one, or an interface port
     /// of the instantiating element; the modport when the connection names
     /// one.
-    Interface(ElementId, Option<String>),
-    /// No named connection gives the port an interface: it is omitted, left
-    /// open, or connected by position, which the resolver does not match to
-    /// a port. The port `port` of the instance `site` is the one no named
-    /// connection gives an interface: this port, or the generic interface
-    /// port of an enclosing instance that this port is connected on to.
-    Open {
-        port: SymbolId,
-        site: InstanceId,
-        positioned: bool,
-    },
+    Interface(InterfaceBinding),
+    /// Nothing is connected to the port: it is omitted, left open, or its
+    /// positional connection is blank (§23.3.2.1). The port `port` of the
+    /// instance `site` is the one nothing is connected to: this port, or
+    /// the generic interface port of an enclosing instance that this port
+    /// is connected on to.
+    Open { port: SymbolId, site: InstanceId },
     /// The expression does not resolve; its own reference says so.
     Unresolved,
     /// The expression is wrong for the port.
@@ -187,6 +231,7 @@ struct Problem {
 enum ProblemKind {
     /// It names what no interface port takes: what it names.
     NotAnInterface(String),
+    Circular,
     /// What `indexed` says of an array connected without one single index
     /// per dimension.
     Unindexed(String),
@@ -201,11 +246,18 @@ enum ProblemKind {
     NoModport(ElementId),
 }
 
+/// The interface view supplied by a connection. Its instance owns any ports
+/// reached by descending through this view (§25.3, §25.3.3).
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct InterfaceBinding {
+    interface: ElementId,
+    modport: Option<String>,
+    instance: Option<InstanceId>,
+}
+
 /// What the expression connected to an interface port denotes.
 struct Denoted {
-    interface: ElementId,
-    /// The modport the expression names, when it names one.
-    modport: Option<String>,
+    binding: InterfaceBinding,
     /// Whether it is an instance, a modport or an interface port.
     what: &'static str,
     /// Where it lets a hierarchical name go, for the index an array needs.
@@ -701,7 +753,7 @@ impl Builder {
             let parsed = path::parse(&pending.node);
             let binding = if parsed.segments.len() > 1 {
                 let Resolved { target, .. } =
-                    self.resolve_path(scope, file, &pending.node, &parsed, false);
+                    self.resolve_path(scope, file, &pending.node, &parsed, PathUse::Value, None);
                 match target {
                     Some(Target::Symbol(id)) => Ok(id),
                     Some(Target::Scope(id)) if self.scopes[id].kind == ScopeKind::Class => {
@@ -774,26 +826,19 @@ impl Builder {
                                         if self.scopes[self.symbols[declared].scope].kind
                                             != ScopeKind::Struct =>
                                     {
-                                        let scope_of = self.symbols[declared].scope;
-                                        let header_port =
-                                            self.scopes[scope_of].element.is_some_and(|owner| {
-                                                self.elements[owner]
-                                                    .ports
-                                                    .get(&self.symbols[declared].name)
-                                                    == Some(&declared)
-                                            });
-                                        self.symbols[declared].kind = if header_port {
-                                            SymbolKind::InterfacePort {
-                                                interface: Some(element),
-                                                modport: None,
-                                                generic: false,
-                                            }
-                                        } else {
-                                            SymbolKind::Instance {
-                                                target: Some(element),
-                                                gate: false,
-                                            }
-                                        };
+                                        self.symbols[declared].kind =
+                                            if self.port_slots.contains_key(&declared) {
+                                                SymbolKind::InterfacePort {
+                                                    interface: Some(element),
+                                                    modport: None,
+                                                    generic: false,
+                                                }
+                                            } else {
+                                                SymbolKind::Instance {
+                                                    target: Some(element),
+                                                    gate: false,
+                                                }
+                                            };
                                     }
                                     SymbolKind::Port { .. } if pending.interface_candidate => {
                                         self.symbols[declared].kind = SymbolKind::InterfacePort {
@@ -888,8 +933,22 @@ impl Builder {
         }
     }
 
+    fn backing_port(&self, formal: SymbolId) -> SymbolId {
+        self.port_slots
+            .get(&formal)
+            .map_or(formal, |slot| slot.backing)
+    }
+
+    fn is_interface_formal(&self, formal: SymbolId) -> bool {
+        matches!(
+            self.symbols[self.backing_port(formal)].kind,
+            SymbolKind::InterfacePort { .. }
+        )
+    }
+
     /// A named body type can make a non-ANSI header name an interface
-    /// port. Any candidate still classified as a variable is internal.
+    /// port. Any candidate still classified as a variable is internal, and
+    /// keeps a position in the header that no port occupies.
     fn finalize_ports(&mut self, element: ElementId) {
         let invalid: Vec<_> = self.elements[element]
             .ports
@@ -897,6 +956,11 @@ impl Builder {
                 self.symbols[*symbol].kind == SymbolKind::Var
             })
             .collect();
+        for slot in &mut self.elements[element].port_order {
+            if slot.is_some_and(|symbol| self.symbols[symbol].kind == SymbolKind::Var) {
+                *slot = None;
+            }
+        }
         for (name, symbol) in invalid {
             let declaration = &self.symbols[symbol];
             self.error(
@@ -1096,7 +1160,7 @@ impl Builder {
             // resolve; only the base binding is wanted here.
             let reported = self.diagnostics.len();
             let Resolved { target, .. } =
-                self.resolve_path(scope, file, path.syntax(), &parsed, false);
+                self.resolve_path(scope, file, path.syntax(), &parsed, PathUse::Value, None);
             self.diagnostics.truncate(reported);
             let class = match target {
                 Some(Target::Symbol(symbol)) => match self.symbols[symbol].kind {
@@ -1283,11 +1347,15 @@ impl Builder {
         }
     }
 
-    /// Checks the named connections of an instantiation against the element
-    /// it instantiates (IEEE 1800 §23.3.2, §23.10): a named port or parameter
-    /// the element does not declare is an error, and `.*` binds each port the
-    /// instantiation does not name to the same name in the instantiating
-    /// scope. Compatibility of the connected types is not checked here.
+    /// Checks the connections of an instantiation against the element it
+    /// instantiates (IEEE 1800 §23.3.2, §23.10): a named port or parameter
+    /// the element does not declare is an error, positional and named port
+    /// connections are not mixed in one instantiation, `.*` binds each port
+    /// the instantiation does not name to the same name in the instantiating
+    /// scope, and an ordered connection reaches the port at its position in
+    /// the header (§23.3.2.1). What is connected to an interface port is
+    /// checked, by name and by position; the compatibility of the other
+    /// ports is not.
     fn check_connections(&mut self, scope: ScopeId, file: FileId, inst: &SyntaxNode) {
         let Some(type_node) = inst.child_node(PATH_EXPR) else {
             return;
@@ -1343,16 +1411,43 @@ impl Builder {
             }
         }
         for instance in inst.child_nodes(INSTANCE) {
-            let Some(connections) = instance.child_node(PORT_CONNECTIONS) else {
+            let Some(connections) = ast::Instance::from_syntax(instance.clone()).connections()
+            else {
                 continue;
             };
             let mut named = BTreeSet::new();
             let mut wildcard = None;
-            for connection in connections.child_nodes(PORT_CONNECTION) {
-                let dot = connection
-                    .children_with_tokens()
-                    .any(|element| element.kind() == DOT);
-                if !dot {
+            // Whether the connections are by name; positional and named
+            // connections are not mixed (§23.3.2), and the first connection
+            // written in the other form is reported.
+            let mut by_name: Option<bool> = None;
+            let mut mixed = false;
+            for (position, connection) in connections.connections().enumerate() {
+                let is_named = connection.is_named();
+                let connection = connection.syntax();
+                if by_name.is_some_and(|first| first != is_named) && !mixed {
+                    mixed = true;
+                    self.error(
+                        file,
+                        connection.text_range(),
+                        format!(
+                            "positional and named port connections shall not be mixed in one instantiation of `{type_name}`"
+                        ),
+                    );
+                }
+                by_name.get_or_insert(is_named);
+                if !is_named {
+                    // The port an ordered connection reaches is the one at
+                    // its position in the header (§23.3.2.1).
+                    let port = self.elements[element]
+                        .port_order
+                        .get(position)
+                        .copied()
+                        .flatten()
+                        .filter(|&formal| self.is_interface_formal(formal));
+                    if let Some(port) = port {
+                        self.check_interface_connection(scope, file, &instance, port, connection);
+                    }
                     continue;
                 }
                 match connection.child_node(NAME) {
@@ -1378,21 +1473,20 @@ impl Builder {
                         self.connection_reference(scope, file, name, symbol);
                         // What is connected to an interface port, and the
                         // named connection a generic one needs (§25.3.3).
-                        let Some(port) = symbol.filter(|&symbol| {
-                            matches!(self.symbols[symbol].kind, SymbolKind::InterfacePort { .. })
-                        }) else {
+                        let Some(port) = symbol.filter(|&formal| self.is_interface_formal(formal))
+                        else {
                             continue;
                         };
                         let generic = matches!(
-                            self.symbols[port].kind,
+                            self.symbols[self.backing_port(port)].kind,
                             SymbolKind::InterfacePort { generic: true, .. }
                         );
                         if generic && connection.child_node(ARG_LIST).is_none() {
                             self.implicit_ports.push(connection.clone());
                         }
-                        self.check_interface_connection(file, &instance, port);
+                        self.check_interface_connection(scope, file, &instance, port, connection);
                     }
-                    None => wildcard = Some(connection),
+                    None => wildcard = Some(connection.clone()),
                 }
             }
             let Some(wildcard) = wildcard else {
@@ -1405,20 +1499,17 @@ impl Builder {
                 .cloned()
                 .collect();
             for port in ports {
-                let interface_port =
-                    self.elements[element]
-                        .ports
-                        .get(&port)
-                        .copied()
-                        .filter(|&symbol| {
-                            matches!(self.symbols[symbol].kind, SymbolKind::InterfacePort { .. })
-                        });
+                let interface_port = self.elements[element]
+                    .ports
+                    .get(&port)
+                    .copied()
+                    .filter(|&formal| self.is_interface_formal(formal));
                 // No implicit connection gives a generic interface port an
                 // interface (§25.3.3): the connection is reported, and its
                 // name is not looked for.
                 let generic = interface_port.is_some_and(|symbol| {
                     matches!(
-                        self.symbols[symbol].kind,
+                        self.symbols[self.backing_port(symbol)].kind,
                         SymbolKind::InterfacePort { generic: true, .. }
                     )
                 });
@@ -1447,7 +1538,7 @@ impl Builder {
                 };
                 self.connection_reference(scope, file, wildcard.clone(), target);
                 if let Some(port) = interface_port {
-                    self.check_interface_connection(file, &instance, port);
+                    self.check_interface_connection(scope, file, &instance, port, &wildcard);
                 }
             }
         }
@@ -1558,7 +1649,7 @@ impl Builder {
             mut target,
             instance,
             mut sites,
-        } = self.resolve_path(scope, file, &actual, &parsed, false);
+        } = self.resolve_path(scope, file, &actual, &parsed, PathUse::Value, None);
         let wrong_kind = match target {
             Some(Target::Symbol(id) | Target::Member(id)) => match &self.symbols[id].kind {
                 SymbolKind::Typedef { .. } | SymbolKind::TypeParam { .. } => None,
@@ -1599,9 +1690,7 @@ impl Builder {
     /// A bare `.x` connection reads `x` in the instantiating scope (IEEE 1800
     /// §23.3.2.3); `.x()` is explicitly open and `.x(expr)` is walked as written.
     fn implicit_connection(&mut self, scope: ScopeId, file: FileId, connection: &SyntaxNode) {
-        let bare = connection
-            .children_with_tokens()
-            .any(|element| element.kind() == DOT)
+        let bare = ast::PortConnection::from_syntax(connection.clone()).is_named()
             && connection.child_node(ARG_LIST).is_none();
         let Some(name) = connection.child_node(NAME).filter(|_| bare) else {
             self.walk(scope, file, connection);
@@ -1694,12 +1783,19 @@ impl Builder {
         if self.typed.contains(&node) || node.children().any(|child| self.typed.contains(&child)) {
             return;
         }
+        let usage = if is_call {
+            PathUse::Call
+        } else if self.array_port_actuals.contains(&(file, node.text_range())) {
+            PathUse::ArrayPort
+        } else {
+            PathUse::Value
+        };
         let parsed = path::parse(&node);
         let Resolved {
             target,
             instance,
             sites,
-        } = self.resolve_path(scope, file, &node, &parsed, is_call);
+        } = self.resolve_path(scope, file, &node, &parsed, usage, None);
         self.references.push(Reference {
             node,
             scope,
@@ -1716,7 +1812,8 @@ impl Builder {
         file: FileId,
         node: &SyntaxNode,
         parsed: &Path,
-        is_call: bool,
+        usage: PathUse,
+        site: Option<InstanceId>,
     ) -> Resolved {
         let mut segments = parsed.segments.iter();
         let Some(first) = segments.next() else {
@@ -1727,7 +1824,7 @@ impl Builder {
                 Some("this") | Some("super") => Resolved::single(Some(Target::Builtin), None),
                 _ if first.system => Resolved::single(Some(Target::Builtin), None),
                 _ => match self.lookup(scope, &first.text, self.used(file, node)) {
-                    Ok(symbol) => Resolved::single(Some(Target::Symbol(symbol)), None),
+                    Ok(symbol) => Resolved::single(Some(Target::Symbol(symbol)), site),
                     Err(miss) => {
                         self.miss(file, node, &first.text, miss);
                         Resolved::single(None, None)
@@ -1738,7 +1835,7 @@ impl Builder {
         let text = parsed.text();
         let head = match first.keyword {
             Some("local") if parsed.links[0] == Link::Scope => {
-                Head::Lexical(Some(Cursor::Scope(scope, self.site(scope))))
+                self.downward(scope, site, |site| Some(Cursor::Scope(scope, site)))
             }
             Some("this") if parsed.links[0] == Link::Member => {
                 Head::Lexical(self.class_context(scope, file, first, &text, false))
@@ -1766,15 +1863,28 @@ impl Builder {
             _ if parsed.links[0] == Link::Scope => {
                 Head::Lexical(self.scope_link(scope, file, &text, first))
             }
-            _ => self.head(scope, file, &text, first),
+            _ => self.head(scope, file, &text, first, site),
         };
         match head {
             Head::Lexical(None) => Resolved::single(None, None),
             Head::Lexical(Some(cursor)) => {
-                let (target, instance) = self.follow(cursor, parsed, file, &text, is_call);
+                let (target, instance) = self.follow(cursor, parsed, file, &text, usage);
                 Resolved::single(target, instance)
             }
-            Head::Each(found) => self.follow_each(found, parsed, file, &text, is_call),
+            Head::Each(found) => self.follow_each(found, parsed, file, &text, usage),
+            Head::Downward(found) => {
+                let mut resolved = self.follow_each(found, parsed, file, &text, usage);
+                // Keep the compact lexical reference when every site found
+                // the same declaration.
+                if resolved
+                    .sites
+                    .iter()
+                    .all(|site| site.target == resolved.target)
+                {
+                    resolved.sites.clear();
+                }
+                resolved
+            }
         }
     }
 
@@ -1785,7 +1895,7 @@ impl Builder {
         parsed: &Path,
         file: FileId,
         text: &str,
-        is_call: bool,
+        usage: PathUse,
     ) -> (Option<Target>, Option<InstanceId>) {
         let mut cursor = Some(head);
         let mut last_instance = None;
@@ -1795,22 +1905,39 @@ impl Builder {
             };
             let segment = &parsed.segments[index];
             let previous = &parsed.segments[index - 1];
-            if let Some((range, problem)) = self.indexed(&current, previous, text) {
-                self.error(file, range, problem);
+            if let Some(problem) = self.indexed(&current, previous, text) {
+                // An array port may take a modport of the remaining subarray (§25.3, §25.5).
+                if usage == PathUse::ArrayPort
+                    && index + 1 == parsed.segments.len()
+                    && parsed.links[index - 1] == Link::Member
+                    && matches!(problem, IndexProblem::Missing(_))
+                    && matches!(current, Cursor::Instance(_) | Cursor::Interface { .. })
+                {
+                    match self.step_member(current, segment, file, text, false) {
+                        view @ Some(Cursor::Modport(..)) => {
+                            cursor = view;
+                            break;
+                        }
+                        None => return (None, last_instance),
+                        _ => {}
+                    }
+                }
+                let (range, message) = problem.diagnostic(previous);
+                self.error(file, range, message);
                 return (None, last_instance);
             }
             if let Cursor::Instance(id) = current {
                 last_instance = Some(id);
             }
             let link = parsed.links[index - 1];
-            let call = is_call && index == parsed.segments.len() - 1;
+            let call = usage == PathUse::Call && index == parsed.segments.len() - 1;
             cursor = match link {
                 Link::Scope => self.step_scope(current, segment, file, text),
                 Link::Member => self.step_member(current, segment, file, text, call),
             };
         }
         let target = cursor.as_ref().map(|cursor| match cursor {
-            Cursor::Symbol(symbol) => Target::Symbol(*symbol),
+            Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) => Target::Symbol(*symbol),
             Cursor::Member(symbol) => Target::Member(*symbol),
             Cursor::Scope(scope, _) => Target::Scope(*scope),
             Cursor::Instance(instance) => Target::Instance(*instance),
@@ -1820,6 +1947,7 @@ impl Builder {
         });
         let instance = match cursor {
             Some(Cursor::Instance(id)) => Some(id),
+            Some(Cursor::Interface { site, .. } | Cursor::Modport(_, site)) => site,
             _ => last_instance,
         };
         (target, instance)
@@ -1834,15 +1962,17 @@ impl Builder {
         parsed: &Path,
         file: FileId,
         text: &str,
-        is_call: bool,
+        usage: PathUse,
     ) -> Resolved {
         let total = found.len();
         let mut groups: Vec<(Option<Cursor>, Vec<usize>)> = Vec::new();
+        let mut by_cursor = HashMap::new();
         for (index, (_, cursor)) in found.iter().enumerate() {
-            match groups.iter_mut().find(|(first, _)| first == cursor) {
-                Some((_, indices)) => indices.push(index),
-                None => groups.push((cursor.clone(), vec![index])),
-            }
+            let group = by_cursor.entry(cursor).or_insert_with(|| {
+                groups.push((cursor.clone(), Vec::new()));
+                groups.len() - 1
+            });
+            groups[*group].1.push(index);
         }
         // Each group is read on its own, and its diagnostics held back: groups
         // that fail the same way report once, naming the instances of all of
@@ -1854,7 +1984,7 @@ impl Builder {
                 continue;
             };
             let before = self.diagnostics.len();
-            let resolved = self.follow(cursor.clone(), parsed, file, text, is_call);
+            let resolved = self.follow(cursor.clone(), parsed, file, text, usage);
             let reported: Vec<super::Diagnostic> = self.diagnostics.drain(before..).collect();
             for &index in &indices {
                 read[index] = Some(resolved);
@@ -1875,7 +2005,7 @@ impl Builder {
             covered.sort_unstable();
             let instances: Vec<InstanceId> = covered.iter().map(|&index| found[index].0).collect();
             let named = format!("{text} {}", self.among(&instances));
-            self.follow(cursor, parsed, file, &named, is_call);
+            self.follow(cursor, parsed, file, &named, usage);
         }
         let (target, instance) = read.first().copied().flatten().unwrap_or((None, None));
         let sites = found
@@ -1955,12 +2085,7 @@ impl Builder {
     }
 
     /// The diagnostic for an invalid or missing index before descending.
-    fn indexed(
-        &self,
-        cursor: &Cursor,
-        previous: &Segment,
-        text: &str,
-    ) -> Option<(super::TextRange, String)> {
+    fn indexed(&self, cursor: &Cursor, previous: &Segment, text: &str) -> Option<IndexProblem> {
         let name = &previous.text;
         let selects = &previous.selects;
         let (kind, rank) = match cursor {
@@ -1974,49 +2099,54 @@ impl Builder {
                 ("loop generate block", 1)
             }
             Cursor::Scope(_, _) => {
-                return Some((
+                return Some(IndexProblem::Excess(
                     selects.first()?.text_range(),
                     format!("`{name}` is not a loop generate block and cannot be indexed ({text})"),
                 ))
             }
             Cursor::Interface { port, .. } => ("interface port array", self.hierarchy_rank(*port)),
+            Cursor::Modport(..) => ("modport", 0),
             Cursor::Symbol(id) if matches!(self.symbols[*id].kind, SymbolKind::Instance { .. }) => {
                 ("instance array", self.hierarchy_rank(*id))
             }
             Cursor::Package(_) => {
-                return Some((
+                return Some(IndexProblem::Excess(
                     selects.first()?.text_range(),
                     format!("a package cannot be indexed ({text})"),
                 ))
             }
             _ => return None,
         };
-        if selects.len() != rank {
-            let message = if rank == 0 {
-                format!("`{name}` is not an array and cannot be indexed ({text})")
-            } else if rank == 1 && selects.is_empty() {
-                format!("{kind} `{name}` requires an index ({text})")
-            } else {
-                let unit = if rank == 1 { "index" } else { "indices" };
-                format!(
-                    "{kind} `{name}` requires {rank} {unit}, found {} ({text})",
-                    selects.len()
-                )
-            };
-            return Some((
-                selects.get(rank).unwrap_or(&previous.node).text_range(),
-                message,
-            ));
+        if selects.len() <= rank {
+            if let Some(range) = selects.iter().find(|select| {
+                select
+                    .children_with_tokens()
+                    .any(|child| matches!(child.kind(), COLON | PLUS_COLON | DASH_COLON))
+            }) {
+                return Some(IndexProblem::Range(
+                    range.text_range(),
+                    format!("a range select cannot select one element of {kind} `{name}` ({text})"),
+                ));
+            }
+            if selects.len() == rank {
+                return None;
+            }
         }
-        let range = selects.iter().find(|select| {
-            select
-                .children_with_tokens()
-                .any(|child| matches!(child.kind(), COLON | PLUS_COLON | DASH_COLON))
-        })?;
-        Some((
-            range.text_range(),
-            format!("a range select cannot select one element of {kind} `{name}` ({text})"),
-        ))
+        let message = if rank == 0 {
+            format!("`{name}` is not an array and cannot be indexed ({text})")
+        } else if rank == 1 && selects.is_empty() {
+            format!("{kind} `{name}` requires an index ({text})")
+        } else {
+            let unit = if rank == 1 { "index" } else { "indices" };
+            format!(
+                "{kind} `{name}` requires {rank} {unit}, found {} ({text})",
+                selects.len()
+            )
+        };
+        Some(match selects.get(rank) {
+            Some(extra) => IndexProblem::Excess(extra.text_range(), message),
+            None => IndexProblem::Missing(message),
+        })
     }
 
     fn hierarchy_rank(&self, symbol: SymbolId) -> usize {
@@ -2039,11 +2169,18 @@ impl Builder {
     /// then upward through the enclosing instances (§23.8). A generic
     /// interface port is read in each instance of the element the name is
     /// written in, through the connection of the port there (§25.3.3).
-    fn head(&mut self, scope: ScopeId, file: FileId, text: &str, first: &Segment) -> Head {
+    fn head(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        text: &str,
+        first: &Segment,
+        site: Option<InstanceId>,
+    ) -> Head {
         let found = self.lookup(scope, &first.text, self.used(file, &first.node));
         match found {
             Ok(symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Element(id) if self.elements[id].kind.is_instantiated()) => {
-                Head::Each(self.upward(scope, file, text, first, &Miss::NotFound))
+                Head::Each(self.upward(scope, file, text, first, &Miss::NotFound, site))
             }
             Ok(symbol)
                 if matches!(
@@ -2051,21 +2188,28 @@ impl Builder {
                     SymbolKind::InterfacePort { generic: true, .. }
                 ) =>
             {
-                Head::Each(self.generic_port(scope, file, text, first, symbol))
+                Head::Each(self.generic_port(scope, file, text, first, symbol, site))
             }
-            Ok(symbol) => {
-                if let SymbolKind::ConditionalScope(branches) = &self.symbols[symbol].kind {
-                    if let Some(branch) =
-                        std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
-                            .find(|id| branches.contains(id))
-                    {
-                        return Head::Lexical(Some(Cursor::Scope(branch, self.site(scope))));
+            Ok(symbol) => match &self.symbols[symbol].kind {
+                SymbolKind::Instance { .. }
+                | SymbolKind::Scope
+                | SymbolKind::InterfacePort { .. } => {
+                    self.downward(scope, site, |site| self.cursor_of(symbol, site))
+                }
+                SymbolKind::ConditionalScope(branches) => {
+                    let branch = std::iter::successors(Some(scope), |&id| self.scopes[id].parent)
+                        .find(|id| branches.contains(id));
+                    match branch {
+                        Some(branch) => {
+                            self.downward(scope, site, |site| Some(Cursor::Scope(branch, site)))
+                        }
+                        None => Head::Lexical(self.cursor_of(symbol, None)),
                     }
                 }
-                Head::Lexical(self.cursor_of(symbol, self.site(scope)))
-            }
+                _ => Head::Lexical(self.cursor_of(symbol, None)),
+            },
             Err(miss @ (Miss::NotFound | Miss::DeclaredLater(_))) => {
-                Head::Each(self.upward(scope, file, text, first, &miss))
+                Head::Each(self.upward(scope, file, text, first, &miss, site))
             }
             Err(miss) => {
                 self.miss(file, &first.node, &first.text, miss);
@@ -2074,11 +2218,32 @@ impl Builder {
         }
     }
 
-    /// The instances in which a name written in `scope` is read: each
-    /// instance of the element the scope belongs to, an instance of an
-    /// inactive generate branch excluded. A name written outside every
-    /// instantiated element is read once, from `$root`.
-    fn reference_sites(&self, scope: ScopeId) -> &[InstanceId] {
+    /// A local instance or scope can lead to a differently connected port
+    /// in each instance of the enclosing element (§25.3).
+    fn downward(
+        &self,
+        scope: ScopeId,
+        site: Option<InstanceId>,
+        cursor: impl Fn(Option<InstanceId>) -> Option<Cursor>,
+    ) -> Head {
+        let sites = self.sites(scope);
+        if site.is_none() && sites.len() > 1 {
+            return Head::Downward(sites.iter().map(|&id| (id, cursor(Some(id)))).collect());
+        }
+        Head::Lexical(cursor(site.or_else(|| self.site(scope))))
+    }
+
+    /// A connection is read in its enclosing instance. Other names are
+    /// read in each active instance of the scope's element, or once from
+    /// `$root` when written outside an instantiated element.
+    fn reference_sites<'a>(
+        &'a self,
+        scope: ScopeId,
+        site: &'a Option<InstanceId>,
+    ) -> &'a [InstanceId] {
+        if site.is_some() {
+            return site.as_slice();
+        }
         match self.element_of(scope) {
             Some(element)
                 if !self.sites_of.is_empty() && self.elements[element].kind.is_instantiated() =>
@@ -2094,8 +2259,8 @@ impl Builder {
     /// 1800 §25.3.3). As with an upward search, an element instantiated more
     /// than once resolves the port in each of its instances, so one member
     /// may be declared by the interface of some connections and not of
-    /// others. A port that no named connection gives an interface is
-    /// reported where its member is read, in each instance that reads it.
+    /// others. A port nothing is connected to is reported where its member
+    /// is read, in each instance that reads it.
     fn generic_port(
         &mut self,
         scope: ScopeId,
@@ -2103,27 +2268,26 @@ impl Builder {
         text: &str,
         first: &Segment,
         port: SymbolId,
+        site: Option<InstanceId>,
     ) -> Vec<(InstanceId, Option<Cursor>)> {
         if self.sites_of.is_empty() {
             return Vec::new();
         }
-        let sites = self.reference_sites(scope).to_vec();
+        let sites = self.reference_sites(scope, &site).to_vec();
         let mut found = Vec::with_capacity(sites.len());
         let mut open = Vec::new();
         for site in sites {
             let cursor = match self.connection(port, site) {
-                Connection::Interface(interface, modport) => Some(Cursor::Interface {
+                Connection::Interface(binding) => Some(Cursor::Interface {
                     port,
-                    interface: Some(interface),
-                    modport,
                     site: None,
+                    binding: Some(binding),
                 }),
                 Connection::Open {
                     port: origin,
                     site: at,
-                    positioned,
                 } => {
-                    open.push((site, origin, at, positioned));
+                    open.push((site, origin, at));
                     None
                 }
                 _ => None,
@@ -2135,10 +2299,9 @@ impl Builder {
     }
 
     /// The diagnostics for a generic interface port `port` whose member is
-    /// read where no named connection gives it an interface. `open` holds
-    /// each instance that reads it, with the port no connection gives an
-    /// interface, the instance of it, and whether that port is connected by
-    /// position: the port is this port itself, or a port of an enclosing
+    /// read where nothing is connected to it. `open` holds each instance
+    /// that reads it, with the port nothing is connected to and the instance
+    /// of it: the port is this port itself, or a port of an enclosing
     /// instance it is connected on to. No instance is named when all
     /// `total` of them read so; the ones that do are named otherwise.
     fn unconnected(
@@ -2147,57 +2310,42 @@ impl Builder {
         node: &SyntaxNode,
         text: &str,
         port: SymbolId,
-        open: &[(InstanceId, SymbolId, InstanceId, bool)],
+        open: &[(InstanceId, SymbolId, InstanceId)],
         total: usize,
     ) {
         let name = self.symbols[port].name.clone();
-        for positioned in [false, true] {
-            let direct: Vec<InstanceId> = open
-                .iter()
-                .filter(|(_, origin, _, by_position)| *origin == port && *by_position == positioned)
-                .map(|(site, _, _, _)| *site)
-                .collect();
-            if direct.is_empty() {
-                continue;
-            }
+        let direct: Vec<InstanceId> = open
+            .iter()
+            .filter(|(_, origin, _)| *origin == port)
+            .map(|(site, _, _)| *site)
+            .collect();
+        if !direct.is_empty() {
             let named = self.named_unless_all(&direct, total);
-            let unconnected = if positioned {
-                "the interface of a port connected by position is not resolved yet"
-            } else {
-                "no named connection gives it an interface"
-            };
             self.error(
                 file,
                 node.text_range(),
-                format!("`{name}` is a generic interface port, and {unconnected}{named} ({text})"),
+                format!("`{name}` is a generic interface port, and nothing is connected to it{named} ({text})"),
             );
         }
-        let mut passed_on: Vec<(SymbolId, InstanceId, bool, Vec<InstanceId>)> = Vec::new();
-        for &(site, origin, at, positioned) in open.iter().filter(|(_, origin, ..)| *origin != port)
-        {
+        let mut passed_on: Vec<(SymbolId, InstanceId, Vec<InstanceId>)> = Vec::new();
+        for &(site, origin, at) in open.iter().filter(|(_, origin, _)| *origin != port) {
             match passed_on
                 .iter_mut()
-                .find(|(first, instance, by_position, _)| {
-                    *first == origin && *instance == at && *by_position == positioned
-                }) {
-                Some((_, _, _, sites)) => sites.push(site),
-                None => passed_on.push((origin, at, positioned, vec![site])),
+                .find(|(first, instance, _)| *first == origin && *instance == at)
+            {
+                Some((_, _, sites)) => sites.push(site),
+                None => passed_on.push((origin, at, vec![site])),
             }
         }
-        for (origin, at, positioned, sites) in passed_on {
+        for (origin, at, sites) in passed_on {
             let named = self.named_unless_all(&sites, total);
             let origin = self.symbols[origin].name.clone();
             let at = self.hierarchical_path(at);
-            let unconnected = if positioned {
-                "whose connection by position is not resolved yet"
-            } else {
-                "which has nothing connected to it"
-            };
             self.error(
                 file,
                 node.text_range(),
                 format!(
-                    "`{name}` is connected to the generic interface port `{origin}` of the instance `{at}`, {unconnected}{named} ({text})"
+                    "`{name}` is connected to the generic interface port `{origin}` of the instance `{at}`, which has nothing connected to it{named} ({text})"
                 ),
             );
         }
@@ -2218,80 +2366,119 @@ impl Builder {
     /// modport of one, or an interface port of the instantiating element. A
     /// named connection gives its expression; `.name` and `.*` read the name
     /// of the port where the instantiation is written (§23.3.2.3,
-    /// §23.3.2.4), which no generic interface port takes (§25.3.3). The
-    /// names of the expression are read silently: its own reference says
-    /// what does not resolve.
+    /// §23.3.2.4), which no generic interface port takes (§25.3.3). An
+    /// ordered connection gives the expression at the position of the port
+    /// in the header (§23.3.2.1), and a blank one leaves the port
+    /// unconnected. The names of the expression are read silently: its own
+    /// reference says what does not resolve.
     fn connection(&mut self, port: SymbolId, site: InstanceId) -> Connection {
-        let name = self.symbols[port].name.clone();
+        let backing = self.backing_port(port);
         // A top-level instance has no instantiation that connects it.
         let Some(declaration) = self.instances[site].symbol else {
             return Connection::Open {
-                port,
+                port: backing,
                 site,
-                positioned: false,
             };
         };
+        // An ordered connection reaches the port at its position in the header.
+        let slot = self.port_slots.get(&port);
+        let position = slot.map(|slot| slot.position);
+        let formal = slot.map_or(port, |slot| slot.formal);
+        let name = self.symbols[formal].name.clone();
         let mut wildcard = None;
         let mut named = None;
-        // An ordered connection may be the port's; none is matched to a port.
-        let mut ordered = false;
+        let mut ordered = None;
         if let Some(connections) = ast::Instance::cast(self.symbols[declaration].node.clone())
             .and_then(|i| i.connections())
         {
-            for connection in connections.connections() {
-                let node = connection.syntax();
+            for (index, connection) in connections.connections().enumerate() {
                 if connection.is_wildcard() {
-                    wildcard = Some(node.clone());
-                } else if connection.is_named()
-                    && node
-                        .child_node(NAME)
-                        .and_then(|name| path::identifier(&name))
-                        .as_deref()
-                        == Some(name.as_str())
-                {
-                    named = Some(node.clone());
-                    break;
-                } else if !connection.is_named() && !connection.is_empty() {
-                    ordered = true;
+                    wildcard = Some(connection);
+                } else if connection.is_named() {
+                    let formal = connection.syntax().child_node(NAME);
+                    if formal.as_ref().and_then(path::identifier).as_deref() == Some(name.as_str())
+                    {
+                        named = Some(connection);
+                        break;
+                    }
+                } else if Some(index) == position {
+                    ordered = Some(connection);
                 }
             }
         }
         let open = Connection::Open {
-            port,
+            port: backing,
             site,
-            positioned: ordered,
         };
+        let Some(connection) = named.or(ordered).or(wildcard) else {
+            return open;
+        };
+        let key = (backing, site);
+        if let Some(start) = self
+            .resolving_connections
+            .iter()
+            .position(|entry| entry.key == key)
+        {
+            // Choose the same actual whichever port started the search.
+            let origin = self.resolving_connections[start..]
+                .iter_mut()
+                .min_by_key(|entry| entry.key)
+                .unwrap();
+            origin.circular = true;
+            return Connection::Unresolved;
+        }
+        self.resolving_connections.push(ActiveConnection {
+            key,
+            circular: false,
+        });
         let file = self.symbols[declaration].file;
         let scope = self.instances[site].scope;
-        let Some(connection) = named else {
-            return match wildcard {
-                Some(connection) => self.implicit(port, site, scope, &connection),
-                None => open,
-            };
+        let expr = connection.expr();
+        let binding = if connection.is_named() && connection.syntax().child_node(ARG_LIST).is_none()
+        {
+            self.implicit(backing, &name, site, scope, connection.syntax())
+        } else if let Some(expr) = &expr {
+            self.expression(backing, site, scope, file, expr)
+        } else {
+            open
         };
-        // `.p` reads the name of the port.
-        let Some(args) = connection.child_node(ARG_LIST) else {
-            return self.implicit(port, site, scope, &connection);
+        if self.resolving_connections.pop().unwrap().circular {
+            let at = expr
+                .as_ref()
+                .and_then(ast::Expr::node)
+                .unwrap_or(connection.syntax());
+            return Connection::Wrong(Problem {
+                written: at.text().to_owned(),
+                at: at.text_range(),
+                kind: ProblemKind::Circular,
+            });
+        }
+        binding
+    }
+
+    /// The interface the expression gives the port, read where the
+    /// instantiation is written. Parentheses preserve what the expression
+    /// denotes for the interface connection (IEEE 1800 §25.3).
+    fn expression(
+        &mut self,
+        port: SymbolId,
+        site: InstanceId,
+        scope: ScopeId,
+        file: FileId,
+        expr: &ast::Expr,
+    ) -> Connection {
+        if let Some(path) = connection_path(expr) {
+            return self.actual(port, site, scope, file, &path);
+        }
+        let range = match expr {
+            ast::Expr::Node(kind) => kind.syntax().text_range(),
+            ast::Expr::Str(token) | ast::Expr::Token(token) => token.text_range(),
         };
-        // `.p()` is open.
-        let Some(arg) = args.child_node(ARG) else {
-            return Connection::Open {
-                port,
-                site,
-                positioned: false,
-            };
-        };
-        let Some(expr) = arg
-            .child_node(EXPR)
-            .and_then(|expr| expr.child_node(PATH_EXPR))
-        else {
-            return self.other(
-                arg.text(),
-                arg.text_range(),
-                "not an interface instance, a modport or an interface port".to_owned(),
-            );
-        };
-        self.actual(port, site, scope, file, &expr)
+        self.other(
+            expr.text(),
+            range,
+            "not an interface instance, a modport or an interface port".to_owned(),
+        )
     }
 
     /// `.p(expr)`: the interface the expression names, read where the
@@ -2305,14 +2492,27 @@ impl Builder {
         expr: &SyntaxNode,
     ) -> Connection {
         let parsed = path::parse(expr);
-        // The names of the expression are for its own reference to report.
+        // Read the actual in the instance where this instantiation occurs.
+        // Its own reference reports any name-resolution diagnostics.
+        let enclosing = self.instances[site].parent;
         let before = self.diagnostics.len();
-        let Resolved { target, .. } = self.resolve_path(scope, file, expr, &parsed, false);
+        let usage = if self.hierarchy_rank(port) > 0 {
+            PathUse::ArrayPort
+        } else {
+            PathUse::Value
+        };
+        let resolved = self.resolve_path(scope, file, expr, &parsed, usage, enclosing);
         self.diagnostics.truncate(before);
         let Some(last) = parsed.segments.last() else {
             return Connection::Unresolved;
         };
-        self.classify(port, site, target, last, &parsed.text())
+        self.classify(
+            port,
+            resolved.instance,
+            resolved.target,
+            last,
+            &parsed.text(),
+        )
     }
 
     /// `.p` or `.*`: the name of the port, read where the instantiation is
@@ -2321,6 +2521,7 @@ impl Builder {
     fn implicit(
         &mut self,
         port: SymbolId,
+        name: &str,
         site: InstanceId,
         scope: ScopeId,
         connection: &SyntaxNode,
@@ -2335,18 +2536,23 @@ impl Builder {
                 kind: ProblemKind::Implicit,
             });
         }
-        let name = self.symbols[port].name.clone();
-        let Ok(symbol) = self.lookup(scope, &name, None) else {
+        let Ok(symbol) = self.lookup(scope, name, None) else {
             return Connection::Unresolved;
         };
         let last = Segment {
-            text: name.clone(),
+            text: name.to_owned(),
             node: connection.clone(),
             system: false,
             keyword: None,
             selects: Vec::new(),
         };
-        self.classify(port, site, Some(Target::Symbol(symbol)), &last, &name)
+        self.classify(
+            port,
+            self.instances[site].parent,
+            Some(Target::Symbol(symbol)),
+            &last,
+            name,
+        )
     }
 
     /// Whether what the expression connected to `port` gives the port an
@@ -2355,7 +2561,7 @@ impl Builder {
     fn classify(
         &mut self,
         port: SymbolId,
-        site: InstanceId,
+        owner: Option<InstanceId>,
         target: Option<Target>,
         last: &Segment,
         written: &str,
@@ -2364,8 +2570,11 @@ impl Builder {
         let denoted = match target {
             Some(Target::Instance(id)) => match self.instances[id].element {
                 Some(element) if self.is_interface(element) => Denoted {
-                    interface: element,
-                    modport: None,
+                    binding: InterfaceBinding {
+                        interface: element,
+                        modport: None,
+                        instance: Some(id),
+                    },
                     what: "an instance",
                     cursor: Cursor::Instance(id),
                 },
@@ -2373,14 +2582,20 @@ impl Builder {
                 None => return Connection::Unresolved,
             },
             Some(Target::Symbol(id)) => {
-                let cursor = self.cursor_of(id, None).unwrap_or(Cursor::Symbol(id));
+                let cursor = self.cursor_of(id, owner).unwrap_or(Cursor::Symbol(id));
                 match &self.symbols[id].kind {
                     SymbolKind::Instance {
                         target: Some(element),
                         gate: false,
                     } if self.is_interface(*element) => Denoted {
-                        interface: *element,
-                        modport: None,
+                        binding: InterfaceBinding {
+                            interface: *element,
+                            modport: None,
+                            instance: match cursor {
+                                Cursor::Instance(site) => Some(site),
+                                _ => None,
+                            },
+                        },
                         what: "an instance",
                         cursor,
                     },
@@ -2394,47 +2609,24 @@ impl Builder {
                             return Connection::Unresolved;
                         };
                         Denoted {
-                            interface,
-                            modport: Some(self.symbols[id].name.clone()),
+                            binding: InterfaceBinding {
+                                interface,
+                                modport: Some(self.symbols[id].name.clone()),
+                                instance: owner,
+                            },
                             what: "a modport",
                             cursor,
                         }
                     }
-                    SymbolKind::InterfacePort {
-                        interface: Some(element),
-                        modport,
-                        ..
-                    } => Denoted {
-                        interface: *element,
-                        modport: modport.clone(),
-                        what: "an interface port",
-                        cursor,
+                    SymbolKind::InterfacePort { .. } => match self.port_binding(id, owner) {
+                        Connection::Interface(binding) => Denoted {
+                            binding,
+                            what: "an interface port",
+                            cursor,
+                        },
+                        open @ Connection::Open { .. } => return open,
+                        _ => return Connection::Unresolved,
                     },
-                    // A generic interface port of the instantiating element
-                    // has the interface its own connection names, in the
-                    // instance that encloses `site` (§25.3.3).
-                    SymbolKind::InterfacePort {
-                        interface: None, ..
-                    } => {
-                        return match self.instances[site]
-                            .parent
-                            .map(|parent| self.connection(id, parent))
-                        {
-                            Some(Connection::Interface(interface, modport)) => self.suits(
-                                port,
-                                Denoted {
-                                    interface,
-                                    modport,
-                                    what: "an interface port",
-                                    cursor,
-                                },
-                                last,
-                                written,
-                            ),
-                            Some(open @ Connection::Open { .. }) => open,
-                            _ => Connection::Unresolved,
-                        };
-                    }
                     SymbolKind::Element(element) => {
                         return self.other(
                             written,
@@ -2458,6 +2650,30 @@ impl Builder {
             None => return Connection::Unresolved,
         };
         self.suits(port, denoted, last, written)
+    }
+
+    /// The view exposed by a port at its declaring instance (§25.3, §25.5.3).
+    /// A typed port has a declared interface even in a top-level module.
+    /// Its connection may supply the modport when the declaration omits it.
+    fn port_binding(&mut self, port: SymbolId, site: Option<InstanceId>) -> Connection {
+        let declared = match &self.symbols[port].kind {
+            SymbolKind::InterfacePort { generic: true, .. } => None,
+            SymbolKind::InterfacePort {
+                interface: Some(interface),
+                modport,
+                ..
+            } => Some(Connection::Interface(InterfaceBinding {
+                interface: *interface,
+                modport: modport.clone(),
+                instance: None,
+            })),
+            _ => return Connection::Unresolved,
+        };
+        let connected = site.map_or(Connection::Unresolved, |site| self.connection(port, site));
+        match connected {
+            Connection::Interface(..) => connected,
+            _ => declared.unwrap_or(connected),
+        }
     }
 
     /// The connection of an expression that names an instance of an element
@@ -2494,7 +2710,13 @@ impl Builder {
     /// declares that interface, or, being generic, declares no modport the
     /// interface lacks (§25.3.3). An array is connected by one single index
     /// per dimension, unless the port is an array of interface ports itself.
-    fn suits(&self, port: SymbolId, denoted: Denoted, last: &Segment, written: &str) -> Connection {
+    fn suits(
+        &self,
+        port: SymbolId,
+        mut denoted: Denoted,
+        last: &Segment,
+        written: &str,
+    ) -> Connection {
         let SymbolKind::InterfacePort {
             interface: declared,
             modport,
@@ -2510,46 +2732,52 @@ impl Builder {
                 kind,
             })
         };
-        if self.hierarchy_rank(port) == 0 {
-            if let Some((at, message)) = self.indexed(&denoted.cursor, last, written) {
+        if let Some(problem) = self.indexed(&denoted.cursor, last, written) {
+            // An array actual may be a subarray or slice, but every supplied
+            // select still needs a dimension on the declaration.
+            if matches!(problem, IndexProblem::Excess(..)) || self.hierarchy_rank(port) == 0 {
+                let (at, message) = problem.diagnostic(last);
                 return wrong(at, ProblemKind::Unindexed(message));
             }
         }
         if *generic {
             if let Some(modport) = modport {
-                if !self.elements[denoted.interface]
+                if !self.elements[denoted.binding.interface]
                     .modports
                     .contains_key(modport)
                 {
                     return wrong(
                         last.node.text_range(),
-                        ProblemKind::NoModport(denoted.interface),
+                        ProblemKind::NoModport(denoted.binding.interface),
                     );
                 }
             }
-            return Connection::Interface(denoted.interface, modport.clone().or(denoted.modport));
-        }
-        if let Some(declared) = declared {
-            if *declared != denoted.interface {
+        } else if let Some(declared) = declared {
+            if *declared != denoted.binding.interface {
                 return wrong(
                     last.node.text_range(),
-                    ProblemKind::OtherInterface(denoted.what, denoted.interface),
+                    ProblemKind::OtherInterface(denoted.what, denoted.binding.interface),
                 );
             }
         }
-        Connection::Interface(denoted.interface, None)
+        if modport.is_some() {
+            denoted.binding.modport.clone_from(modport);
+        }
+        Connection::Interface(denoted.binding)
     }
 
     /// The instances of the static tree that the `INSTANCE` node declares.
-    fn sites_of_instance(&self, instance: &SyntaxNode) -> Vec<InstanceId> {
-        self.instances
+    fn sites_of_instance(&self, scope: ScopeId, instance: &SyntaxNode) -> Vec<InstanceId> {
+        let symbol = instance
+            .child_node(NAME)
+            .and_then(|name| path::identifier(&name))
+            .and_then(|name| self.scopes[scope].symbols.get(&name));
+        let Some(&symbol) = symbol.filter(|&&id| self.symbols[id].node == *instance) else {
+            return Vec::new();
+        };
+        self.sites(scope)
             .iter()
-            .enumerate()
-            .filter(|(_, node)| {
-                node.symbol
-                    .is_some_and(|symbol| self.symbols[symbol].node == *instance)
-            })
-            .map(|(id, _)| id)
+            .filter_map(|&parent| self.instance_children.get(&(parent, symbol)).copied())
             .collect()
     }
 
@@ -2559,12 +2787,28 @@ impl Builder {
     /// connection when all of them are, and naming the instances otherwise.
     /// An instantiation in no active generate branch has no instance to
     /// connect.
-    fn check_interface_connection(&mut self, file: FileId, instance: &SyntaxNode, port: SymbolId) {
-        let sites = self.sites_of_instance(instance);
+    fn check_interface_connection(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        instance: &SyntaxNode,
+        formal: SymbolId,
+        connection: &SyntaxNode,
+    ) {
+        if self.hierarchy_rank(self.backing_port(formal)) > 0 {
+            if let Some(path) = ast::PortConnection::from_syntax(connection.clone())
+                .expr()
+                .as_ref()
+                .and_then(connection_path)
+            {
+                self.array_port_actuals.insert((file, path.text_range()));
+            }
+        }
+        let sites = self.sites_of_instance(scope, instance);
         let total = sites.len();
         let mut failures: Vec<(Problem, Vec<InstanceId>)> = Vec::new();
         for site in sites {
-            let Connection::Wrong(problem) = self.connection(port, site) else {
+            let Connection::Wrong(problem) = self.connection(formal, site) else {
                 continue;
             };
             match failures.iter_mut().find(|(first, _)| *first == problem) {
@@ -2575,7 +2819,7 @@ impl Builder {
         for (problem, wrong) in failures {
             let of = (wrong.len() < total).then_some(wrong.as_slice());
             self.diagnostics
-                .push(self.problem(&problem, port, of, file));
+                .push(self.problem(&problem, formal, of, file));
         }
     }
 
@@ -2585,11 +2829,12 @@ impl Builder {
     fn problem(
         &self,
         problem: &Problem,
-        port: SymbolId,
+        formal: SymbolId,
         of: Option<&[InstanceId]>,
         file: FileId,
     ) -> super::Diagnostic {
-        let name = self.symbols[port].name.as_str();
+        let name = self.symbols[formal].name.as_str();
+        let port = self.backing_port(formal);
         let owner = self
             .element_of(self.symbols[port].scope)
             .map_or("", |element| self.elements[element].name.as_str());
@@ -2610,6 +2855,9 @@ impl Builder {
             ProblemKind::NotAnInterface(what) => format!(
                 "`{}` is {what}; the port `{name}` of `{owner}` is an interface port ({written})",
                 problem.written
+            ),
+            ProblemKind::Circular => format!(
+                "circular interface connection for port `{name}` of `{owner}` ({written})"
             ),
             ProblemKind::Unindexed(message) => message.clone(),
             ProblemKind::Implicit => format!(
@@ -2652,9 +2900,10 @@ impl Builder {
         text: &str,
         first: &Segment,
         miss: &Miss,
+        site: Option<InstanceId>,
     ) -> Vec<(InstanceId, Option<Cursor>)> {
         let name = first.text.as_str();
-        let sites = self.reference_sites(scope);
+        let sites = self.reference_sites(scope, &site);
         let found: Vec<(InstanceId, Option<Cursor>)> = sites
             .iter()
             .map(|&site| {
@@ -2866,7 +3115,7 @@ impl Builder {
                     }
                 }
             }
-            Cursor::Symbol(symbol) => {
+            Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) => {
                 let declaration = &self.symbols[symbol];
                 let members = declaration.members.filter(|&scope| {
                     !matches!(
@@ -2989,54 +3238,48 @@ impl Builder {
             }
             Cursor::Interface {
                 port,
-                mut interface,
-                mut modport,
                 site,
+                binding,
             } => {
                 let port_name = self.symbols[port].name.clone();
-                let generic = matches!(
-                    self.symbols[port].kind,
-                    SymbolKind::InterfacePort { generic: true, .. }
-                );
-                // A generic interface port has the interface of its
-                // connection in the instance it is read in (§25.3.3).
-                if interface.is_none() && generic {
-                    match site {
-                        Some(site) => match self.connection(port, site) {
-                            Connection::Interface(found, named) => {
-                                interface = Some(found);
-                                modport = named;
-                            }
-                            Connection::Open {
-                                port: origin,
-                                site: at,
-                                positioned,
-                            } => {
-                                self.unconnected(
-                                    file,
-                                    &segment.node,
-                                    text,
-                                    port,
-                                    &[(site, origin, at, positioned)],
-                                    1,
-                                );
-                                return None;
-                            }
-                            _ => return None,
-                        },
-                        None => {
-                            self.error(
-                                file,
-                                segment.node.text_range(),
-                                format!(
-                                    "`{port_name}` is a generic interface port whose connection is not read here ({text})"
-                                ),
-                            );
-                            return None;
-                        }
+                let binding = match binding
+                    .map(Connection::Interface)
+                    .unwrap_or_else(|| self.port_binding(port, site))
+                {
+                    Connection::Interface(binding) => binding,
+                    Connection::Open {
+                        port: origin,
+                        site: at,
+                    } => {
+                        self.unconnected(
+                            file,
+                            &segment.node,
+                            text,
+                            port,
+                            &[(site?, origin, at)],
+                            1,
+                        );
+                        return None;
                     }
-                }
-                let interface = interface?;
+                    Connection::Unresolved
+                        if site.is_none()
+                            && matches!(
+                                self.symbols[port].kind,
+                                SymbolKind::InterfacePort { generic: true, .. }
+                            ) =>
+                    {
+                        self.error(file, segment.node.text_range(), format!(
+                            "`{port_name}` is a generic interface port whose connection is not read here ({text})"
+                        ));
+                        return None;
+                    }
+                    _ => return None,
+                };
+                let InterfaceBinding {
+                    interface,
+                    modport,
+                    instance,
+                } = binding;
                 let interface_name = self.elements[interface].name.clone();
                 let body = self.elements[interface].scope;
                 let declaration = match &modport {
@@ -3085,7 +3328,7 @@ impl Builder {
                         return None;
                     }
                 }
-                Some(Cursor::Symbol(symbol))
+                self.cursor_of(symbol, instance)
             }
             Cursor::Package(package) => {
                 let name = self.elements[package].name.clone();
@@ -3160,7 +3403,7 @@ impl Builder {
                 );
                 None
             }
-            Cursor::Symbol(symbol) | Cursor::Member(symbol) => {
+            Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) | Cursor::Member(symbol) => {
                 self.member_of_value(symbol, segment, file, text, is_call)
             }
             Cursor::Builtin => None,
@@ -3233,21 +3476,15 @@ impl Builder {
         match &self.symbols[symbol].kind {
             SymbolKind::Instance { .. } => Some(
                 instance
-                    .and_then(|instance| {
-                        self.instances.iter().position(|child| {
-                            child.parent == Some(instance) && child.symbol == Some(symbol)
-                        })
-                    })
+                    .and_then(|instance| self.instance_children.get(&(instance, symbol)).copied())
                     .map_or(Cursor::Symbol(symbol), Cursor::Instance),
             ),
-            SymbolKind::InterfacePort {
-                interface, modport, ..
-            } => Some(Cursor::Interface {
+            SymbolKind::InterfacePort { .. } => Some(Cursor::Interface {
                 port: symbol,
-                interface: *interface,
-                modport: modport.clone(),
                 site: instance,
+                binding: None,
             }),
+            SymbolKind::Modport => Some(Cursor::Modport(symbol, instance)),
             SymbolKind::Scope => self.symbols[symbol]
                 .members
                 .map(|scope| Cursor::Scope(scope, instance)),
