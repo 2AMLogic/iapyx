@@ -47,7 +47,7 @@ reported as unsupported where it is written.
 | 1364-2005 | §5.1.8 | Shift operators, `>>>` by the signedness of the whole expression | done | | `shift` | `tests/typing.rs::a_shift_is_as_wide_as_its_left_operand`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression` |
 | 1364-2005 | §5.1.9 | The conditional operator: the wider branch, an unknown condition | done | | `conditional` | `tests/typing.rs::a_conditional_is_as_wide_as_its_wider_branch`, `tests/typing.rs::an_unknown_condition_merges_the_branches` |
 | 1364-2005 | §5.1.10, §5.1.11 | Concatenation and replication | done | | `concat`, `replication` | `tests/typing.rs::a_concatenation_sums_its_operands`, `tests/typing.rs::a_replication_multiplies_its_concatenation` |
-| 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant` |
+| 1364-2005 | §5.2.1 | Bit selects, part selects and indexed part selects of a constant | done | | `selection` | `tests/typing.rs::bit_selects_and_part_selects_of_a_constant`, `tests/typing_sv.rs::two_state_selects_read_zero_outside_the_declared_range`, `tests/typing_sv.rs::two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range` |
 | 1364-2005 | §5.4.1 | Expression bit lengths (Table 5-22): the context-determined and self-determined operands, the width of each operator | done | | `type_of`, `eval` | `tests/typing.rs::arithmetic_takes_the_widest_operand_and_the_assignment_truncates`, `tests/typing.rs::a_wider_target_widens_the_expression_before_it_is_evaluated`, `tests/typing.rs::a_shift_amount_is_self_determined_and_its_left_operand_takes_the_context`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended` |
 | 1364-2005 | §5.5.2 | `$signed` and `$unsigned` | done | | `sign_function` | `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign` |
@@ -71,7 +71,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §6.7 | An unpacked struct is an aggregate: its type, its members' types, a constant of it and a member of the constant | done | | `record`, `member` | `tests/typing_sv.rs::unpacked_structs_are_aggregates`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Dynamic arrays, associative arrays and queues as declared types | done | | `array_dimension` | `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions` |
 | 1800-2017 | §7.5, §7.8, §7.10 | Values of dynamic arrays, associative arrays and queues | not started | `new` with a size, and a constant of such a type | | |
-| 1800-2017 | §10.9 | Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member; a keyed pattern gives a fixed-size unpacked array the value of each `index: value` entry to the element its index names in the declared range and the value of a `default` entry to every other element, or an unpacked struct the value of each `member: value` entry to the member it names, of the last matching `type: value` entry to each member without a name key, and of a `default` entry to every other member, each in the member's declared type; each value is converted to its declared type; diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values | partial | a pattern with a `type key for an array` or `recursive type and default matching`, one that is `mixed`, a `replication`, a `nested` pattern, a pattern for a `dynamic array`, a `queue`, an `associative array`, a `value of another type`, and a pattern with `no type from its context` | `assign_pattern`, `pattern_value`, `keyed_entries`, `keyed_pattern`, `member_pattern`, `pattern_key`, `type_key` | `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::assignment_pattern_elements_convert_to_their_declared_types`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_keyed_pattern`, `tests/typing_sv.rs::keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_require_constant_indices_inside_functions`, `tests/typing_sv.rs::keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_keyed_pattern`, `tests/typing_sv.rs::type_keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::struct_patterns_select_the_last_matching_type_key`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_type_keyed_pattern`, `tests/typing_sv.rs::type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern`, `tests/typing_sv.rs::a_type_key_no_member_takes_is_not_read`, `tests/typing_sv.rs::keyed_assignment_pattern_reads_a_struct_default_only_if_needed`, `tests/typing_sv.rs::keyed_assignment_pattern_charges_for_the_strings_of_a_struct`, `tests/typing_sv.rs::keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::struct_pattern_keys_preserve_packed_array_types`, `tests/typing_sv.rs::keyed_assignment_patterns_report_the_first_entry_that_breaks_a_rule`, `tests/typing_sv.rs::keyed_assignment_patterns_charge_an_entry_before_the_next_is_read`, `tests/typing_sv.rs::an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct`, `tests/typing_sv.rs::the_forms_of_an_assignment_pattern_are_reported_before_its_entries`, `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`, `tests/typing_sv.rs::assignment_patterns_type_the_initializers_of_variables`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | §10.9 | Assignment patterns: a positional pattern in an initializer gives a fixed-size unpacked array or an unpacked struct one value per element or member; a keyed pattern gives a fixed-size unpacked array the value of each `index: value` entry to the element its index names in the declared range, of the last matching `type: value` entry to every other element, and the value of a `default` entry to every element no other entry names, or an unpacked struct the value of each `member: value` entry to the member it names, of the last matching `type: value` entry to each member without a name key, and of a `default` entry to every other member, each in the member's declared type; each value is converted to its declared type; diagnostics locate invalid counts, indices or member names, repeated names, indices or defaults, and missing values | partial | a pattern with `recursive type and default matching` or a `type key with a select`, one that is `mixed`, a `replication`, a `nested` pattern, a pattern for a `dynamic array`, a `queue`, an `associative array`, a `value of another type`, and a pattern with `no type from its context` | `assign_pattern`, `pattern_value`, `keyed_entries`, `keyed_pattern`, `member_pattern`, `type_keyed_slots`, `pattern_key`, `type_key` | `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::assignment_pattern_elements_convert_to_their_declared_types`, `tests/typing_sv.rs::positional_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::assignment_pattern_arity_and_element_types_are_diagnosed_at_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_keyed_pattern`, `tests/typing_sv.rs::type_keyed_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_array_with_a_type_keyed_pattern`, `tests/typing_sv.rs::array_pattern_keys_use_the_nearest_visible_name`, `tests/typing_sv.rs::type_keyed_array_pattern_errors_point_at_the_key_the_value_or_the_pattern`, `tests/typing_sv.rs::a_type_key_no_element_takes_is_not_read`, `tests/typing_sv.rs::array_type_keys_match_aggregate_elements_as_a_whole`, `tests/typing_sv.rs::an_exactly_typed_default_takes_a_whole_slot_that_a_type_key_reaches_into`, `tests/typing_sv.rs::keyed_assignment_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::keyed_assignment_patterns_require_constant_indices_inside_functions`, `tests/typing_sv.rs::keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_keyed_pattern`, `tests/typing_sv.rs::type_keyed_assignment_patterns_of_struct_constants`, `tests/typing_sv.rs::struct_patterns_select_the_last_matching_type_key`, `tests/typing_sv.rs::a_constant_function_initializes_a_local_struct_with_a_type_keyed_pattern`, `tests/typing_sv.rs::type_keyed_struct_pattern_errors_point_at_the_key_the_value_or_the_pattern`, `tests/typing_sv.rs::a_type_key_no_member_takes_is_not_read`, `tests/typing_sv.rs::keyed_assignment_pattern_reads_a_struct_default_only_if_needed`, `tests/typing_sv.rs::keyed_assignment_pattern_charges_for_the_strings_of_a_struct`, `tests/typing_sv.rs::keyed_struct_pattern_errors_point_at_the_entry_or_the_pattern`, `tests/typing_sv.rs::struct_pattern_keys_preserve_packed_array_types`, `tests/typing_sv.rs::keyed_assignment_patterns_report_the_first_entry_that_breaks_a_rule`, `tests/typing_sv.rs::keyed_assignment_patterns_charge_an_entry_before_the_next_is_read`, `tests/typing_sv.rs::an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct`, `tests/typing_sv.rs::the_forms_of_an_assignment_pattern_are_reported_before_its_entries`, `tests/typing_sv.rs::the_other_forms_of_assignment_pattern_are_not_read_yet`, `tests/typing_sv.rs::assignment_patterns_type_the_initializers_of_variables`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §20.7 | `$size`, `$left`, `$right`, `$high`, `$low`, `$increment`, `$dimensions`, `$unpacked_dimensions` | done | | `array_query` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.5.1 | Selects of a packed array and of a packed struct's members | done | | `selection`, `path` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::typedefs_resolve_through_the_scope`, `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`, `tests/typing_sv.rs::packed_struct_array_slices_keep_the_selected_dimension`, `tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.6.1 | Expression bit lengths (Table 11-21), including `'1`, a cast and a time literal (a realtime) | done | | `type_of` | `tests/typing_sv.rs::unbased_unsized_literals_fill_the_context`, `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope`, `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_differential.rs::known_expressions_match_both_references` |
@@ -157,6 +157,44 @@ For `localparam logic [7:0] V = 8'b10100101;`, `V[9:6]` is `xx10` in
 this crate and in Icarus Verilog 13.0, and `0010` in Verilator 5.054, which
 also warns `SELRANGE`. IEEE 1800-2017 §11.5.1 makes the bits outside the
 declared range `x`, so the crate follows the standard and Icarus Verilog.
+
+### Out-of-range and unknown selects of packed values
+
+IEEE 1800-2017 §11.5.1 fills bits outside the declared range with `0` for
+a two-state base and `x` for a four-state base. If the index contains
+`x` or `z`, the fill applies to every bit of the result. The results
+below use binary displays and the exact `localparam` declarations in the
+[SystemVerilog typing regressions](../iapyx/tests/typing_sv.rs).
+
+| Expression | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `BB[2]`, `BY[7]` | `1` | `1` | `1` |
+| `BB[7:4]` | `1010` | `1010` | `1010` |
+| `BB[9]`, `BB[9:9]`, `BY[9]`, `SH[20]`, `IN[40]` | `x` | `0` | `0` |
+| `BB[9:6]`, `BB[6 +: 4]` | `xx10` | `0010` | `0010` |
+| `LL[9]`, `N[40]`, `T[70]` | `x` | `0` | `x` |
+| `LL[9:6]`, `LL[6 +: 4]` | `xx10` | `0010` | `xx10` |
+| `BY[9:8]` | `xx` | `01` | `00` |
+| `IN[40:33]` | `xxxxxxxx` | `00101101` | `00000000` |
+| `LO[70]` | `x` | `1` | `0` |
+| `PA[3]` | unsupported parameter | `00010010` | `00010010` |
+| `PA[4]` | unsupported parameter | `01111000` | `00000000` |
+| `PA[5:3]` | unsupported parameter | `xxxxxxxxxxxxxxxx00010010` | `000000000000000000010010` |
+| `PL[4]` | unsupported parameter | `01111000` | `xxxxxxxx` |
+| `B[2]` | unsupported parameter | `0101` | `0000` |
+| `BB[2'bxx]` | `x` | internal error, `toUInt with 4-state 2'bxx` | `0` |
+| `LL[2'bxx]` | `x` | internal error, `toUInt with 4-state 2'bxx` | `x` |
+| `IN[1'bx]` | `x` | internal error, `toUInt with 4-state 1'bx` | `0` |
+| `N[1'bx]` | `x` | internal error, `toUInt with 4-state 1'bx` | `x` |
+| `PA[2'bxx]` | unsupported parameter | `Selection index is constantly unknown or tristated` | `00000000` |
+| `PL[2'bxx]` | unsupported parameter | `Selection index is constantly unknown or tristated` | `xxxxxxxx` |
+
+Icarus reports “packed array parameters are not supported yet” for the
+`PA`, `PL`, and `B` declarations. In a separate Icarus probe,
+`bit [3:0][7:0] PA = 32'h12345678;` and `logic [3:0] index = 4;` are
+variables, and `PA[index]` prints `xxxxxxxx`. Verilator warns
+`SELRANGE` for the out-of-range selects except `PA[4]`, `PL[4]`, and
+`B[2]`.
 
 ### A part-select of a packed array of signed structs
 
@@ -306,15 +344,18 @@ key, a second `default` at the entry, and members that no entry and no
 `default` give a value in one error at the pattern that names them, in the
 order of the declaration. A data type as the key is the next section.
 
-### A data type as the key of a struct pattern
+### A data type as the key of a pattern
 
 IEEE 1800-2017 §10.9.2 gives an explicit member name precedence over every
 type key. An unnamed member takes the last type key that matches under
 §6.22.1, then falls back to `default`. For example,
 `'{int: 1, int: 2, default: 0}` assigns 2 to an `int` member in both iapyx
-and Verilator 5.054. A matching aggregate default initializes a whole member.
-If the pattern requires recursive application of its keys within a member,
-iapyx reports the pattern as unsupported.
+and Verilator 5.054. A default of exactly the member's type initializes the
+whole member, even when a type key matches inside it. A default that needs
+assignment conversion does so only when no type key matches inside the
+member. If the pattern requires recursive
+application of its keys within a member, iapyx reports the pattern as
+unsupported.
 
 In a constant function, a typedef key uses the nearest declaration visible
 at the pattern. For a struct with an `int` and a `byte` member, a local
@@ -361,10 +402,29 @@ pattern, `'{int: 1, byte: 2, logic: 3}` for a `logic [7:0]` member,
 Verilator 5.054 aborts with `Internal Error: ../V3Ast.h:320:Cannot delete
 nullptr node`.
 
-For an array, Verilator 5.054 reports `Unsupported: Data-type key in array
-assignment pattern` for `localparam int A[2] = '{int: 1, default: 0};`.
-This crate reports a type key of an array as unsupported as well: it is the
-`type key for an array` the table lists.
+No reference reads a type key of an array. For `localparam int A[2] =
+'{int: 1, default: 0};` Verilator 5.054 reports `Unsupported: Data-type key
+in array assignment pattern`, and for `'{T: 1, default: 0}`, where `T` is
+a typedef, `Assignment pattern key is not a constant expression (IEEE
+1800-2023 10.9)`. Icarus Verilog 13.0 does not parse a keyed pattern. So
+this crate follows IEEE 1800-2017 §10.9.2 alone, with the rules above: an
+index gives its element a value whatever the order of the entries, the last
+matching type key gives every other element a value, a key no element takes
+is not read, and the `default` gives a value to what no key does. A key that
+is one name is a type where that name is visible as one, and an index where
+it is visible as a value. Each element keeps its declared type and its
+value takes the conversion of that type. A type key is read as a keyword or
+as one name: `'{T[1:0]: 1, default: 0}`, a type with a select, is reported
+as unsupported at the key, the `type key with a select` of the table. These
+values are checked against the standard in
+`tests/typing_sv.rs::type_keyed_assignment_patterns_of_array_constants`
+and are in no differential test.
+
+An element of an aggregate type, as the row of a two-dimensional array,
+takes a type key only as its whole type. A key or a `default` that would
+have to reach into the elements is the `recursive type and default
+matching` the table lists, for an array as for a struct: `localparam int
+A[2][2] = '{default: 7};` is reported as unsupported at the pattern.
 
 ### An array assigned to an array of other bounds
 

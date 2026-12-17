@@ -167,10 +167,10 @@ the errors of the language, with the range of the construct; the
 [coverage table](typing-coverage.md) lists each with a test that proves
 it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
-name or the type of a struct's member (a data type as the key of an entry
-for an array, a pattern that mixes values with keys and
-values without, a replication, a nested pattern), recursive matching inside
-a struct member, patterns and
+name or a type (a pattern that mixes values with keys and
+values without, a type key written with a select, a replication, a nested
+pattern), recursive matching inside
+a struct member or an element of an array, patterns and
 constants of dynamic, associative and queue types, an assignment to an
 element of an array in a constant function, the methods of strings and
 enums, `foreach` in a constant function, `type ( ... )` as a data type,

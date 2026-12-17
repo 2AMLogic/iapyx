@@ -463,17 +463,6 @@ pub struct PackedArrayType {
 }
 
 impl PackedArrayType {
-    /// Whether the array's innermost element is a packed struct: its
-    /// missing bits take the selected type's default, where every other
-    /// select fills with `x`.
-    pub(crate) fn has_struct_elements(&self) -> bool {
-        let mut element = self.element.as_ref();
-        while let DataType::PackedArray(inner) = element {
-            element = &inner.element;
-        }
-        matches!(element, DataType::Struct(record) if record.packed && !record.union)
-    }
-
     /// A scalar bit or logic typedef may carry its own signing. One packed
     /// dimension over that scalar is a simple bit vector (§6.11.1).
     fn scalar_bit_element(&self) -> Option<ElementType> {
@@ -648,6 +637,33 @@ impl DataType {
                 array.dims.len() != 1 || array.scalar_bit_element().is_none()
             }
             Self::Vector(vector) => vector.matching_ranges().nth(1).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Whether a type key matches something inside this type (§10.9.2).
+    /// Each array dimension repeats one type, so only one element is checked.
+    pub(crate) fn pattern_subpart_matches(&self, key: &Self) -> bool {
+        if !self.has_pattern_subparts() {
+            return false;
+        }
+        let matches = |part: &Self| part.matches_type(key) || part.pattern_subpart_matches(key);
+        match self {
+            Self::Struct(record) => record.members.iter().any(|member| matches(&member.ty)),
+            Self::Array(array) => matches(&array.element_type()),
+            Self::Vector(vector) => matches(&Self::Vector(VectorType {
+                element: vector.element,
+                sign: vector.sign,
+                dims: vector.dims[1..].to_vec(),
+            })),
+            Self::PackedArray(array) if array.dims.len() > 1 => {
+                matches(&Self::PackedArray(PackedArrayType {
+                    element: array.element.clone(),
+                    sign: array.sign,
+                    dims: array.dims[1..].to_vec(),
+                }))
+            }
+            Self::PackedArray(array) => matches(&array.element),
             _ => false,
         }
     }

@@ -981,6 +981,71 @@ fn packed_struct_array_missing_bits_take_the_selected_type_default() {
     }
 }
 
+/// A select of a two-state vector reads `0` for a bit outside the declared
+/// range and for an unknown index; one of a four-state vector reads `x`
+/// (IEEE 1800-2017 §11.5.1).
+#[test]
+fn two_state_selects_read_zero_outside_the_declared_range() {
+    let scope = scope_of_sv("localparam bit [7:0] BB = 8'hA5; localparam logic [7:0] LL = 8'hA5;");
+    for (expression, expected) in [
+        ("BB[2]", "1'b1"),
+        ("BB[7:4]", "4'b1010"),
+        ("BB[9]", "1'b0"),
+        ("BB[9:9]", "1'b0"),
+        ("BB[9:6]", "4'b0010"),
+        ("BB[6 +: 4]", "4'b0010"),
+        ("BB[2'bxx]", "1'b0"),
+        ("LL[9]", "1'bx"),
+        ("LL[9:6]", "4'bxx10"),
+        ("LL[6 +: 4]", "4'bxx10"),
+        ("LL[2'bxx]", "1'bx"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
+/// The same fill reads `0` in the two-state integer atom types and in a
+/// packed array of a two-state element, and `x` in a four-state one
+/// (IEEE 1800-2017 §11.5.1).
+#[test]
+fn two_state_atom_types_and_packed_arrays_read_zero_outside_the_declared_range() {
+    let scope = scope_of_sv(
+        "localparam byte BY = 8'hA5; localparam shortint SH = 16'hA5A5; \
+         localparam int IN = 32'h5A5A5A5A; localparam longint LO = 64'h5A5A5A5A5A5A5A5A; \
+         localparam integer N = 32'd1; localparam time T = 64'd1; \
+         localparam bit [3:0][7:0] PA = 32'h12345678; localparam logic [3:0][7:0] PL = 32'h12345678;",
+    );
+    for (expression, expected) in [
+        ("BY[7]", "1'b1"),
+        ("BY[9]", "1'b0"),
+        ("BY[9:8]", "2'b00"),
+        ("SH[20]", "1'b0"),
+        ("IN[40]", "1'b0"),
+        ("IN[40:33]", "8'b00000000"),
+        ("IN[1'bx]", "1'b0"),
+        ("LO[70]", "1'b0"),
+        ("N[40]", "1'bx"),
+        ("N[1'bx]", "1'bx"),
+        ("T[70]", "1'bx"),
+        ("PA[3]", "8'b00010010"),
+        ("PA[4]", "8'b00000000"),
+        ("PA[5:3]", "24'b000000000000000000010010"),
+        ("PA[2'bxx]", "8'b00000000"),
+        ("PL[4]", "8'bxxxxxxxx"),
+        ("PL[2'bxx]", "8'bxxxxxxxx"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
 #[test]
 fn packed_struct_array_slice_queries_propagate_evaluation_limits() {
     let scope = scope_of_sv(
@@ -1352,7 +1417,7 @@ fn packed_arrays_of_other_elements_keep_their_element_and_bounds() {
     // A vector of plain bits still reads as it did.
     assert_eq!(eval_sv(&scope, "M[1]").to_string(), "4'b1010");
     assert_eq!(eval_sv(&scope, "M[1:0]").to_string(), "8'b10100101");
-    assert_eq!(eval_sv(&scope, "B[2]").to_string(), "4'bxxxx");
+    assert_eq!(eval_sv(&scope, "B[2]").to_string(), "4'b0000");
 }
 
 /// A struct or union that is not packed is an aggregate: it has no bits, and
@@ -3863,6 +3928,553 @@ fn a_type_key_no_member_takes_is_not_read() {
     }
 }
 
+/// A type key of a fixed-size unpacked array gives its value to every
+/// element no index names, as it does to the unnamed members of a struct:
+/// an index wins whatever the order of the entries, the last matching key
+/// wins, a key is matched under §6.22.1, a key no element takes gives
+/// nothing, and the `default` gives a value to what no key does (IEEE
+/// 1800-2017 §10.9.2).
+#[test]
+fn type_keyed_assignment_patterns_of_array_constants() {
+    let scope = scope_of_sv(
+        "typedef int i_t; typedef logic [7:0] octet_t; typedef bit signed [31:0] word_t; \
+         typedef enum logic [1:0] { RED, BLUE = 2 } color_t; \
+         localparam int A[4] = '{int: 1, default: 0}; \
+         localparam int B[4] = '{1: 9, int: 2, default: 0}; \
+         localparam int C[4] = '{int: 3, 2: 9, default: 0}; \
+         localparam int D[4] = '{int: 1, i_t: 2, default: 0}; \
+         localparam int E[4] = '{byte: 5, default: 7}; \
+         localparam int F[4] = '{int: 4}; \
+         localparam int G[4] = '{int: 1, i_t: 2}; \
+         localparam byte H[4] = '{byte: 300, default: -1}; \
+         localparam int I[4:7] = '{int: 1, 6: 2, default: 0}; \
+         localparam int J[7:4] = '{int: 1, 5: 2, default: 0}; \
+         localparam octet_t K[2] = '{octet_t: '1, default: '0}; \
+         localparam string S[2] = '{string: \"b\", default: \"a\"}; \
+         localparam real R[2] = '{real: 1.5, default: 0.0}; \
+         localparam realtime T[2] = '{real: 2.5, default: 0.0}; \
+         localparam shortreal U[2] = '{shortreal: 0.5, default: 0.0}; \
+         localparam color_t V[2] = '{color_t: BLUE, default: RED}; \
+         localparam word_t W[2] = '{int: 7, default: 0}; \
+         localparam logic [63:0] X[2] = '{time: 5, default: 0}; \
+         localparam bit signed [0:31] Y[2] = '{int: 3, default: 0}; \
+         localparam time Q[2] = '{int: 3, default: 0}; \
+         localparam int M = A[0] * 1000 + B[1] * 100 + C[2] * 10 + D[3];",
+    );
+    for (expression, expected) in [
+        ("A[0]", 1),
+        ("A[3]", 1),
+        ("B[0]", 2),
+        ("B[1]", 9),
+        ("B[2]", 2),
+        ("B[3]", 2),
+        ("C[0]", 3),
+        ("C[1]", 3),
+        ("C[2]", 9),
+        ("C[3]", 3),
+        ("D[0]", 2),
+        ("D[3]", 2),
+        ("E[0]", 7),
+        ("E[3]", 7),
+        ("F[0]", 4),
+        ("F[3]", 4),
+        ("G[0]", 2),
+        ("G[3]", 2),
+        ("H[0]", 44),
+        ("H[1]", 44),
+        ("H[3]", 44),
+        ("I[4]", 1),
+        ("I[5]", 1),
+        ("I[6]", 2),
+        ("I[7]", 1),
+        ("J[7]", 1),
+        ("J[6]", 1),
+        ("J[5]", 2),
+        ("J[4]", 1),
+        ("V[0]", 2),
+        ("V[1]", 2),
+        ("W[0]", 7),
+        ("W[1]", 7),
+        ("X[0]", 5),
+        ("X[1]", 5),
+        ("Y[0]", 0),
+        ("Y[1]", 0),
+        ("Q[0]", 0),
+        ("Q[1]", 0),
+        ("M", 1992),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "K[0]").to_string(), "8'b11111111");
+    assert_eq!(eval_sv(&scope, "K[1]").to_string(), "8'b11111111");
+    assert_eq!(eval_sv(&scope, "S[0]").as_str(), Some("b"));
+    assert_eq!(eval_sv(&scope, "S[1]").as_str(), Some("b"));
+    assert_eq!(eval_sv(&scope, "R[0]"), Value::real(1.5));
+    assert_eq!(eval_sv(&scope, "R[1]"), Value::real(1.5));
+    assert_eq!(eval_sv(&scope, "T[0]"), Value::real(2.5));
+    assert_eq!(eval_sv(&scope, "U[0]"), Value::real(0.5));
+    // The elements keep the declared element type, whatever type wrote them.
+    assert_eq!(typed_sv(&scope, "A[0]"), DataType::int());
+    assert_eq!(
+        typed_sv(&scope, "H[0]"),
+        vector(ElementType::Byte, Sign::Signed, &[])
+    );
+    assert_eq!(
+        typed_sv(&scope, "K[0]"),
+        DataType::vector(8, Sign::Unsigned)
+    );
+    assert_eq!(typed_sv(&scope, "S[0]"), DataType::String);
+    assert_eq!(typed_sv(&scope, "T[0]"), DataType::realtime());
+    assert_eq!(typed_sv(&scope, "U[0]"), DataType::shortreal());
+    assert_eq!(typed_sv(&scope, "V[0]"), typed_sv(&scope, "BLUE"));
+    assert_eq!(
+        typed_sv(&scope, "W[0]"),
+        vector(ElementType::Bit, Sign::Signed, &[Range::new(31, 0)])
+    );
+    assert_eq!(
+        typed_sv(&scope, "X[0]"),
+        DataType::vector(64, Sign::Unsigned)
+    );
+    assert_eq!(
+        typed_sv(&scope, "Y[0]"),
+        vector(ElementType::Bit, Sign::Signed, &[Range::new(0, 31)])
+    );
+    assert_eq!(typed_sv(&scope, "Q[0]"), DataType::time());
+    assert_eq!(
+        eval_sv(&scope, "A"),
+        Value::Array(vec![Value::int(1, 32, Sign::Signed); 4])
+    );
+    assert_eq!(eval_sv(&scope, "$size(I)").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "$left(I)").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "$left(J)").to_i128(), Some(7));
+}
+
+/// A constant function gives a local array the same initializer semantics
+/// with a data type as a key: in the initializer of a declaration and in an
+/// assignment of the whole array. An argument and a constant of the scope
+/// the function was declared in can supply a value (IEEE 1800-2017 §10.9,
+/// §13.4).
+#[test]
+fn a_constant_function_initializes_a_local_array_with_a_type_keyed_pattern() {
+    let scope = scope_of_sv(
+        "localparam N = 4; \
+         function automatic int init(input int i); int L[3] = '{int: i, default: i + 1}; \
+         return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
+         function automatic int whole(); int L[3]; L = '{1: 9, int: 3, default: 0}; \
+         return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
+         function automatic int mixed(input int n); int L[3] = '{int: n, 2: n + 1}; \
+         return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
+         function automatic int outer(); int L[2] = '{int: N, default: 0}; \
+         return L[0] * 10 + L[1]; endfunction",
+    );
+    for (call, expected) in [
+        ("init(3)", 333),
+        ("init(0)", 0),
+        ("whole()", 393),
+        ("mixed(5)", 556),
+        ("outer()", 44),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+    }
+}
+
+/// A key that is one name is a type where that name is visible as one, and
+/// an index where it is visible as a value: the nearest declaration wins,
+/// an argument is a value, and an escaped name is the plain one.
+#[test]
+fn array_pattern_keys_use_the_nearest_visible_name() {
+    let declarations = "typedef int slot_t;";
+    let initialize =
+        "int L[2] = '{slot_t: 7, default: 2}; byte M[2] = '{slot_t: 300, default: 2}; \
+                      return L[0] * 1000 + L[1] * 100 + M[0] * 10 + M[1];";
+    // The key gives every element of its type a value; the other array
+    // takes the default.
+    for (local, expected) in [("", 7722), ("typedef byte slot_t;", 2684)] {
+        for body in [
+            format!("{local} {initialize}"),
+            format!("begin {local} {initialize} end"),
+        ] {
+            let scope = scope_of_sv(&format!(
+                "{declarations} function automatic int f(); {body} endfunction localparam int R = f();"
+            ));
+            assert_eq!(eval_sv(&scope, "R").to_i128(), Some(expected), "{body}");
+        }
+    }
+    let scope = scope_of_sv(
+        "typedef int word_t; \
+         function automatic int by_argument(input int word_t); \
+         int L[3] = '{word_t: 9, default: 0}; return L[0] * 10 + L[1]; endfunction \
+         function automatic int by_constant(); localparam int word_t = 2; \
+         int L[3] = '{word_t: 9, default: 0}; return L[0] * 10 + L[1] * 100 + L[2]; endfunction",
+    );
+    assert_eq!(
+        eval_sv(&scope, "by_constant()").to_i128(),
+        Some(9),
+        "a constant of the function hides the type"
+    );
+    // An argument hides the type too, and is no constant index.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "by_argument(1)", &mut diagnostics).is_none());
+    assert_eq!(
+        diagnostics.errors().len(),
+        1,
+        "{:?}",
+        diagnostics.messages()
+    );
+    assert!(
+        diagnostics.errors()[0]
+            .message
+            .contains("`word_t` is a variable"),
+        "{}",
+        diagnostics.errors()[0].message
+    );
+    for typedef in ["typedef int word_t;", r"typedef int \word_t ;"] {
+        for written in ["word_t", r"\word_t "] {
+            let scope = scope_of_sv(&format!(
+                "{typedef} localparam int A[3] = '{{{written}: 1, default: 2}};"
+            ));
+            assert_eq!(
+                eval_sv(&scope, "A[0] * 10 + A[2]").to_i128(),
+                Some(11),
+                "{typedef} {written}"
+            );
+        }
+    }
+}
+
+/// A type key leaves an element of another type to its own entry or to the
+/// `default`, so an element left without a value is one error at the
+/// pattern; an index that breaks a rule is an error at the index, a key
+/// that is not a simple type an error at the key, and a value that cannot
+/// take its key's type an error at the value (IEEE 1800-2017 §10.9).
+#[test]
+fn type_keyed_array_pattern_errors_point_at_the_key_the_value_or_the_pattern() {
+    for (declarations, reported, message) in [
+        (
+            "localparam int A[2] = '{0: 1, byte: 2};",
+            "'{0: 1, byte: 2}",
+            "the assignment pattern gives no value to element `1` of `int $ [0:1]` and has no `default`",
+        ),
+        (
+            "localparam int A[2] = '{byte: 2, longint: 3};",
+            "'{byte: 2, longint: 3}",
+            "the assignment pattern gives no value to elements `0` and `1` of `int $ [0:1]` and has no `default`",
+        ),
+        (
+            "localparam int A[4] = '{int: 1, 7: 2, default: 0};",
+            "7",
+            "the index `7` is outside `[0:3]`, the declared range of `int $ [0:3]`",
+        ),
+        (
+            "localparam int Z[2] = '{1, 2}; localparam int A[2] = '{int: Z, default: 0};",
+            "Z",
+            "`Z` is a value of type `int $ [0:1]`, and this element of the assignment pattern has type `int`",
+        ),
+        (
+            "int i; localparam int A[2] = '{int: i, default: 0};",
+            "i",
+            "`i` is a variable",
+        ),
+        (
+            "localparam int A[2] = '{int: missing, default: 0};",
+            "missing",
+            "`missing` is not a name this scope knows",
+        ),
+        (
+            "localparam string S[2] = '{string: 1.5, default: \"a\"};",
+            "1.5",
+            "`1.5` is a value of type `real`, and this element of the assignment pattern has type `string`",
+        ),
+        (
+            "localparam int A[2] = '{logic [7:0]: 1, default: 0};",
+            "logic [7:0]",
+            "a simple type",
+        ),
+        (
+            "localparam int A[2] = '{int unsigned: 1, default: 0};",
+            "int unsigned",
+            "a simple type",
+        ),
+    ] {
+        let source = format!("module m;\n{declarations}\nendmodule\n");
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let errors = diagnostics.errors();
+        assert_eq!(
+            errors.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            errors[0].message.contains(message),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert_eq!(
+            &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+            reported,
+            "{declarations}: {}",
+            errors[0].message
+        );
+    }
+    // In the body of a constant function the same rules hold, and the call
+    // that runs it gives no value.
+    for (function, message) in [
+        (
+            "function automatic int f(); int L[2] = '{0: 1, byte: 2}; return L[0]; endfunction",
+            "gives no value to element `1` of `int $ [0:1]` and has no `default`",
+        ),
+        (
+            "function automatic int f(); int L[2]; L = '{int: 1, 2: 5}; return L[0]; endfunction",
+            "the index `2` is outside `[0:1]`",
+        ),
+    ] {
+        let source = format!("module m;\n{function};\nlocalparam P = f();\nendmodule\n");
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{function}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(scope.get("P").is_none(), "{function}");
+        assert_eq!(
+            diagnostics.errors().len(),
+            1,
+            "{function}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            diagnostics.errors()[0].message.contains(message),
+            "{function}: {}",
+            diagnostics.errors()[0].message
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty());
+    }
+}
+
+/// An entry keyed by a type no element has, and a type key every element
+/// is named by an index, are not read: a value that is not a constant there
+/// is no error, and a call in it is not made.
+#[test]
+fn a_type_key_no_element_takes_is_not_read() {
+    let scope = scope_of_sv(
+        "function automatic int countdown(input int n); if (n == 0) return 0; return countdown(n - 1); endfunction \
+         localparam int A[2] = '{int: countdown(70), byte: countdown(70), int: 1, default: 2}; \
+         localparam int B[2] = '{int: countdown(70), 0: 1, 1: 2}; \
+         int i; localparam int C[2] = '{byte: i, int: 1, default: 2}; \
+         localparam int D[2] = '{int: i, int: 1};",
+    );
+    for (expression, expected) in [
+        ("A[0]", 1),
+        ("A[1]", 1),
+        ("B[0]", 1),
+        ("B[1]", 2),
+        ("C[0]", 1),
+        ("C[1]", 1),
+        ("D[0]", 1),
+        ("D[1]", 1),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn array_pattern_defaults_convert_to_whole_elements() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] h, l; } octet_t;
+         localparam octet_t B[2] = '{default: 8'ha5};
+         typedef logic [1:0][3:0] pair_t;
+         localparam pair_t C[2] = '{0: 8'h12, default: 8'ha5};
+         typedef int row_t[1:0];
+         localparam int R[4:5] = '{10, 20};
+         localparam row_t A[2] = '{default: R};
+         localparam row_t D[2] = '{byte: 7, default: R};
+         typedef struct packed { byte h, l; } word_t;
+         localparam word_t W = 16'ha55a;
+         localparam word_t E[2] = '{shortint: 7, default: W};",
+    );
+    for (expression, expected) in [
+        ("B[0]", 0xa5),
+        ("B[1].h", 0xa),
+        ("C[0]", 0x12),
+        ("C[1]", 0xa5),
+        ("C[1][0]", 0x5),
+        ("A[0][1]", 10),
+        ("A[1][0]", 20),
+        ("D[0][1]", 10),
+        ("E[1]", 0xa55a),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
+/// A type key matches an element of an aggregate type only as that whole
+/// type. A key or a `default` that would have to reach into the elements is
+/// the recursive matching that is not read (IEEE 1800-2017 §10.9.2).
+#[test]
+fn array_type_keys_match_aggregate_elements_as_a_whole() {
+    let rows = "localparam int R[2] = '{1, 2}; typedef int row_t[2]; ";
+    let scope = scope_of_sv(&format!(
+        "{rows}localparam int F[2] = '{{3, 4}}; \
+         localparam int A[2][2] = '{{int: 7, row_t: R, default: F}}; \
+         localparam int B[2][2] = '{{row_t: R, 0: R}}; \
+         localparam int C[2][2] = '{{1: R, row_t: R}}; \
+         localparam int D[2][2] = '{{int: 7, 0: R, 1: R, default: F}};"
+    ));
+    for expression in ["A", "B", "C", "D"] {
+        assert_eq!(
+            eval_sv(&scope, &format!("{expression}[1][1]")).to_i128(),
+            Some(2),
+            "{expression}"
+        );
+    }
+    for (declarations, construct) in [
+        (
+            "localparam int A[2][2] = '{int: 7, default: 0};",
+            "'{int: 7, default: 0}",
+        ),
+        ("localparam int A[2][2] = '{int: 7};", "'{int: 7}"),
+        ("localparam int A[2][2] = '{default: 7};", "'{default: 7}"),
+        (
+            "localparam int A[2][2] = '{0: R, default: 7};",
+            "'{0: R, default: 7}",
+        ),
+    ] {
+        let source = format!("module m;\n{rows}{declarations}\nendmodule\n");
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        let unsupported = diagnostics.unsupported_constructs();
+        assert_eq!(
+            unsupported.len(),
+            1,
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            unsupported[0]
+                .message
+                .contains("recursive type and default matching"),
+            "{declarations}: {}",
+            unsupported[0].message
+        );
+        assert_eq!(
+            &source[unsupported[0].range.start.as_usize()..unsupported[0].range.end.as_usize()],
+            construct,
+            "{declarations}: the range is not `{construct}`"
+        );
+    }
+}
+
+/// A default of exactly the type of an unnamed slot initializes the whole
+/// slot, even when a type key matches inside it (IEEE 1800-2017 §10.9.2).
+/// Slang 12.2.0 and Verilator 5.054 read the same values.
+#[test]
+fn an_exactly_typed_default_takes_a_whole_slot_that_a_type_key_reaches_into() {
+    let scope = scope_of_sv(
+        "typedef struct packed { byte h, l; } word_t; localparam word_t W = 16'hbeef; \
+         typedef struct { word_t w; } only_t; \
+         typedef struct { byte tag; word_t w; } both_t; \
+         localparam only_t A = '{byte: 1, default: W}; \
+         localparam both_t B = '{byte: 1, default: W}; \
+         localparam word_t C[2] = '{byte: 1, default: W}; \
+         typedef int row_t[2]; localparam row_t R = '{10, 20}; \
+         localparam row_t D[2] = '{int: 7, default: R};",
+    );
+    for (expr, expected) in [
+        ("A.w", 0xbeef),
+        ("B.tag", 1),
+        ("B.w", 0xbeef),
+        ("C[0]", 0xbeef),
+        ("C[1]", 0xbeef),
+        ("D[0][1]", 20),
+        ("D[1][0]", 10),
+    ] {
+        assert_eq!(eval_sv(&scope, expr).to_i128(), Some(expected), "{expr}");
+    }
+}
+
+#[test]
+fn array_pattern_defaults_cannot_hide_recursive_type_keys() {
+    for (declarations, construct) in [
+        (
+            "typedef struct packed { byte h, l; } word_t;",
+            "'{byte: 1, default: '0}",
+        ),
+        (
+            "typedef int word_t[1:0]; localparam int R[4:5] = '{10, 20};",
+            "'{int: 7, default: R}",
+        ),
+        (
+            "typedef logic [3:0] nibble_t; typedef logic [1:0][3:0] word_t;",
+            "'{nibble_t: 1, 0: 8'ha5, default: '0}",
+        ),
+        (
+            "typedef byte byte_t; typedef byte_t [1:0] word_t;",
+            "'{byte_t: 1, default: '0}",
+        ),
+        (
+            "typedef struct packed { byte h, l; } pair_t; typedef struct packed { pair_t p; bit flag; } word_t;",
+            "'{byte: 1, default: '0}",
+        ),
+    ] {
+        let source = format!("module m;\n{declarations}\nlocalparam word_t A[2] = {construct};\nendmodule\n");
+        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let unsupported = diagnostics.unsupported_constructs();
+        assert!(
+            diagnostics.errors().is_empty() && unsupported.len() == 1 && scope.get("A").is_none(),
+            "{declarations} {construct}: {:?}",
+            diagnostics.messages()
+        );
+        let reported = &unsupported[0];
+        assert!(reported.message.contains("recursive type and default matching"));
+        assert_eq!(
+            &source[reported.range.start.as_usize()..reported.range.end.as_usize()],
+            construct
+        );
+    }
+}
+
 /// Of the entries of a keyed pattern that break a rule, the first in the
 /// order they are written is the one reported, for an array and for a
 /// struct alike: the key of an entry is read before its value, and a value
@@ -4132,8 +4744,13 @@ fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
         ),
         (
             "localparam int A[2] = '{int: '{1}, 2};",
-            "int: '{1}",
-            "a type as the key of an assignment pattern",
+            "2",
+            "an assignment pattern that mixes values with no key and entries with a key",
+        ),
+        (
+            "localparam int A[2] = '{int: '{1}, default: 0};",
+            "'{1}",
+            "a nested assignment pattern",
         ),
         (
             "localparam int A[2] = '{0: '{1}, 2: 3};",
@@ -4205,8 +4822,8 @@ fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
 }
 
 /// The other forms of assignment pattern are not read yet: one that mixes
-/// values with no key and keyed entries, a data type as the key of an
-/// entry of a pattern for an array, a replication, a nested pattern, a
+/// values with no key and keyed entries, a type key written with a select,
+/// a replication, a nested pattern, a
 /// pattern for a value of another type, and a pattern with no type from
 /// its context. Each is reported as unsupported where it is written.
 #[test]
@@ -4238,19 +4855,9 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
             "an assignment pattern that mixes values with no key and entries with a key",
         ),
         (
-            "localparam int A[2] = '{int: 1, default: 0};",
-            "int: 1",
-            "a type as the key of an assignment pattern",
-        ),
-        (
-            "localparam int A[2] = '{logic [7:0]: 1, default: 0};",
-            "logic [7:0]: 1",
-            "a type as the key of an assignment pattern",
-        ),
-        (
-            "typedef int T; localparam int A[2] = '{T: 1, default: 0};",
-            "T",
-            "a type as the key of an assignment pattern",
+            "typedef int T; localparam int A[2] = '{T[1:0]: 1, default: 0};",
+            "T[1:0]",
+            "a type as the key of an assignment pattern, written with a select or a qualifier",
         ),
         (
             "localparam int A[2][2] = '{0: '{1, 2}, 1: '{3, 4}};",
@@ -4404,13 +5011,19 @@ fn assignment_patterns_type_the_initializers_of_variables() {
          int V[2] = '{1, k}; s_t S = '{k, 2}; wire WB[2] = '{1, 1}; \
          real R[2] = '{k, 2.5}; byte W[3] = '{1: k, default: k}; wire [3:0] U[2] = '{0: k, default: 1}; \
          s_t SK = '{b: k, default: k}; s_t SD = '{default: k}; \
-         s_t ST = '{int: 1, byte: k, int: k}; s_t SN = '{a: k, byte: k, int: k}; s_t SX = '{bit: k, default: k};",
+         s_t ST = '{int: 1, byte: k, int: k}; s_t SN = '{a: k, byte: k, int: k}; s_t SX = '{bit: k, default: k}; \
+         int VT[2] = '{int: k, default: k}; byte WT[2] = '{byte: k, int: k, default: k};",
     );
     assert_eq!(
         scope.get("V").unwrap().ty().unwrap().to_string(),
         "int $ [0:1]"
     );
     assert_eq!(typed_sv(&scope, "V[1]"), DataType::int());
+    assert_eq!(typed_sv(&scope, "VT[0]"), DataType::int());
+    assert_eq!(
+        typed_sv(&scope, "WT[1]"),
+        vector(ElementType::Byte, Sign::Signed, &[])
+    );
     assert_eq!(typed_sv(&scope, "S.a"), DataType::int());
     assert_eq!(
         typed_sv(&scope, "SK.b"),
@@ -4460,6 +5073,18 @@ fn assignment_patterns_type_the_initializers_of_variables() {
         (
             "int E[2] = '{0: 1};",
             "gives no value to element `1` of `int $ [0:1]` and has no `default`",
+        ),
+        (
+            "int V[1]; int ET[2] = '{int: V, default: 0};",
+            "`V` is a value of type `int $ [0:0]`, and this element of the assignment pattern has type `int`",
+        ),
+        (
+            "int EE[2] = '{0: 1, byte: 2};",
+            "gives no value to element `1` of `int $ [0:1]` and has no `default`",
+        ),
+        (
+            "string ES[2] = '{string: 2.5, default: \"a\"};",
+            "`2.5` is a value of type `real`, and this element of the assignment pattern has type `string`",
         ),
         (
             "typedef struct { int a; byte b; } s_t; s_t SE = '{a: 1};",

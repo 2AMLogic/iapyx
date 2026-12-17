@@ -361,15 +361,16 @@ impl Evaluator<'_> {
 
     /// The key of an entry of an assignment pattern (IEEE 1800-2017
     /// §10.9.1): a constant index, read as a constant whatever is asked of
-    /// the pattern's values. A type standing as the key is a form that is
-    /// not read yet.
+    /// the pattern's values. A type reached this way is one written with a
+    /// select or a qualifier; the keyword and the one name a pattern reads
+    /// are resolved before.
     pub(crate) fn pattern_key(&mut self, node: &SyntaxNode) -> Index {
         let element = SyntaxElement::Node(node.clone());
         let evaluated = self.in_scope(self.constant_scope).eval(node, SELF, true);
         if evaluated.is_type {
             self.unsupported(
                 node.text_range(),
-                "a type as the key of an assignment pattern",
+                "a type as the key of an assignment pattern, written with a select or a qualifier",
             );
             return Index::Broken;
         }
@@ -854,8 +855,6 @@ impl Evaluator<'_> {
         // A select of a packed array counts elements of its first dimension
         // (IEEE 1800-2017 §7.4.6), whatever its element type.
         let packed_array = !layout.bits;
-        let struct_elements =
-            matches!(ty, DataType::PackedArray(array) if array.has_struct_elements());
         let (lsb, slice) = match (exprs.as_slice(), operator) {
             ([index], None) => match self.index_for(index, want) {
                 Index::Known { number } => (Some(layout.offset(number)), None),
@@ -947,13 +946,10 @@ impl Evaluator<'_> {
             return Err(self.error(select.text_range(), "the select is too wide"));
         }
         let selected_type = layout.selected(slice);
-        // Missing bits of a packed struct array take the selected type's
-        // default. Every other select keeps its X fill.
-        let fill = if struct_elements && selected_type.is_two_state() {
-            Bit::Zero
-        } else {
-            Bit::X
-        };
+        // A bit outside the declared range, and every bit of an unknown
+        // index, reads the default of the base's bits: `0` where the base is
+        // two-state and `x` where it is four-state (IEEE 1800-2017 §11.5.1).
+        let fill = if ty.is_two_state() { Bit::Zero } else { Bit::X };
         let selection = Selection {
             lsb,
             width,

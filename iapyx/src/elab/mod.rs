@@ -502,6 +502,40 @@ impl Elaborator<'_> {
         });
         self.defs.insert(name.to_owned(), def);
         self.modules.push(Some(module));
+        self.specparams_in_generate_blocks(&ModuleDecl::from_syntax(node));
+    }
+
+    /// A specparam is declared in the body of a module or in a specify
+    /// block (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and both references
+    /// refuse one inside a generate block wherever it stands. So the
+    /// construct is reported with its definition, once: in a branch no
+    /// instance takes and in a module no instance reaches too, not only
+    /// where the block is elaborated. The items of a generate region are
+    /// the module's own, so the walk starts inside a construct.
+    fn specparams_in_generate_blocks(&mut self, definition: &ModuleDecl) {
+        let mut found = Vec::new();
+        for item in definition.items() {
+            match item {
+                Item::Generate(region) => {
+                    for item in region.items() {
+                        specparams_in(item.syntax(), false, &mut found);
+                    }
+                }
+                Item::GenerateConstruct(node) => specparams_in(&node, true, &mut found),
+                _ => {}
+            }
+        }
+        for assign in found.iter().flat_map(|decl| decl.assignments()) {
+            self.specparam_in_generate_block(self.loc(assign.syntax()));
+        }
+    }
+
+    /// A specparam inside a generate block, where its assignment stands.
+    fn specparam_in_generate_block(&mut self, loc: Loc) {
+        self.report(
+            Diagnostic::error(Code::Parameter, loc, SPECPARAM_IN_GENERATE_BLOCK.to_owned())
+                .in_section(Section::Specify),
+        );
     }
 
     /// A user-defined primitive: a definition to instantiate, whose body
@@ -1316,10 +1350,14 @@ impl Elaborator<'_> {
     }
 
     /// A specparam declaration. An assignment the hierarchy pass read is
-    /// declared with its value before the body is lowered; one it did not
-    /// read is reported where it stands: the pulse limits of a `PATHPULSE$`
-    /// specparam, and a specparam inside a generate block, an interface or a
-    /// program (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5).
+    /// declared with its value before the body is lowered. One it did not
+    /// read is reported where it stands. Inside a generate block it is an
+    /// error, not a gap: a specparam is declared in the body of a module or
+    /// in a specify block, and both references refuse it there; the
+    /// definition reported it already, and one diagnostic is kept. The
+    /// pulse limits of a `PATHPULSE$` specparam, and a specparam in an
+    /// interface or a program, are not read yet (IEEE 1364-2005 §3.12;
+    /// IEEE 1800 §6.20.5).
     fn specparam_declaration(&mut self, ctx: Ctx, decl: &ast::SpecparamDecl) {
         let scope = &self.hierarchy.scopes[ctx.plan_scope];
         let unread: Vec<(SyntaxNode, bool)> = decl
@@ -1335,14 +1373,17 @@ impl Elaborator<'_> {
         let in_generate = matches!(scope.kind, plan::ScopeKind::Generate { .. });
         for (assign, pulse) in unread {
             let loc = self.loc(&assign);
-            let what = if pulse {
-                "a `PATHPULSE$` specparam"
-            } else if in_generate {
-                "a specparam declaration inside a generate block"
+            if in_generate {
+                self.specparam_in_generate_block(loc);
+            } else if pulse {
+                self.unsupported(Section::Specify, loc, "a `PATHPULSE$` specparam");
             } else {
-                "a specparam declaration in an interface or a program"
-            };
-            self.unsupported(Section::Specify, loc, what);
+                self.unsupported(
+                    Section::Specify,
+                    loc,
+                    "a specparam declaration in an interface or a program",
+                );
+            }
         }
     }
 
@@ -1386,6 +1427,63 @@ fn constant(value: &plan::Value) -> Option<Const> {
             elements.iter().map(constant).collect::<Option<_>>()?,
         )),
         plan::Value::Type(_) | plan::Value::Error => None,
+    }
+}
+
+const SPECPARAM_IN_GENERATE_BLOCK: &str =
+    "a specparam may not be declared inside a generate block: \
+                                           a specparam is declared in the body of a module or in a \
+                                           specify block (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5)";
+
+/// The specparam declarations inside the generate blocks a node holds:
+/// each branch of a conditional, each arm of a case, the body of a loop and
+/// each item of a block, the ones an instance takes and the ones it does
+/// not. A specparam is inside a generate block once a construct or a block
+/// is entered; an item a generate region holds directly belongs to the
+/// body around it, where a specparam is declared.
+fn specparams_in(node: &SyntaxNode, in_block: bool, found: &mut Vec<ast::SpecparamDecl>) {
+    match node.kind() {
+        GENERATE_IF => {
+            let generate = ast::GenerateIf::from_syntax(node.clone());
+            for item in [generate.then_item(), generate.else_item()]
+                .into_iter()
+                .flatten()
+            {
+                specparams_in(item.syntax(), true, found);
+            }
+        }
+        GENERATE_CASE => {
+            let generate = ast::GenerateCase::from_syntax(node.clone());
+            for item in generate
+                .arms()
+                .filter_map(|arm| arm.child_node(GENERATE_ITEM))
+            {
+                specparams_in(&item, true, found);
+            }
+        }
+        GENERATE_FOR => {
+            let generate = ast::GenerateFor::from_syntax(node.clone());
+            if let Some(body) = generate.body() {
+                specparams_in(&body, true, found);
+            }
+        }
+        GENERATE_BLOCK => {
+            for item in ast::GenerateBlock::from_syntax(node.clone()).items() {
+                specparams_in(item.syntax(), true, found);
+            }
+        }
+        GENERATE_ITEM => match ast::GenerateItem::from_syntax(node.clone()).kind() {
+            ast::GenerateKind::If(generate) => specparams_in(generate.syntax(), true, found),
+            ast::GenerateKind::Case(generate) => specparams_in(generate.syntax(), true, found),
+            ast::GenerateKind::For(generate) => specparams_in(generate.syntax(), true, found),
+            ast::GenerateKind::Block(block) => specparams_in(block.syntax(), true, found),
+            ast::GenerateKind::Item(Item::GenerateConstruct(inner)) => {
+                specparams_in(&inner, true, found)
+            }
+            ast::GenerateKind::Item(Item::Specparam(decl)) if in_block => found.push(decl),
+            ast::GenerateKind::Item(_) | ast::GenerateKind::CheckerItem(_) => {}
+        },
+        _ => {}
     }
 }
 
