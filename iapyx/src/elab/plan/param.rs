@@ -1038,25 +1038,10 @@ pub(crate) fn to_integer(
     node: &SyntaxNode,
 ) -> Value {
     match value {
-        // The value is extended as its own signedness says, then read with
-        // the type's (IEEE 1364-2005 §5.4, §5.5.1). A two-state type has no x
-        // or z: they become 0.
-        Value::Int(bits, value_sign) => {
-            let mut bits = bits.resized(width, value_sign);
-            if two_state && !bits.is_two_state() {
-                bits = Vec4::from_bits(
-                    &bits
-                        .to_bits()
-                        .into_iter()
-                        .map(|bit| match bit {
-                            Bit::One => Bit::One,
-                            _ => Bit::Zero,
-                        })
-                        .collect::<Vec<_>>(),
-                );
-            }
-            Value::Int(bits, sign)
-        }
+        Value::Int(bits, value_sign) => Value::Int(
+            crate::typing::value::convert_bits(&bits, width, value_sign, two_state),
+            sign,
+        ),
         Value::Real(real) => {
             Value::Int(Vec4::from_u128(width, eval::round_real(real) as u128), sign)
         }
