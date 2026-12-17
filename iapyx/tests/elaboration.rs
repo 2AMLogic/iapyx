@@ -2102,6 +2102,117 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
     }
 }
 
+/// A, B and C contain only known bits. Under iapyx's interpretation of
+/// IEEE 1800-2017 §11.3.4 and §11.4.12, `{A,B}` and `{2{A}}` are two-state,
+/// while C's declared logic type makes both `{A,C}` and `{C,A}` four-state.
+/// Selecting bit 16 distinguishes the types because §11.5.1 gives an
+/// invalid bit-select `0` or `x`. For `[9+:8]` iapyx reads the out-of-range
+/// bit as `0` in the two-state result and `x` in the mixed result. L1 exercises the
+/// four-state fallback for operands other than named constants.
+#[test]
+fn a_select_after_a_concatenation_of_two_state_constants_reads_zero_outside_it() {
+    let top = concat!(
+        "module inner #(parameter V = 0); endmodule\n",
+        "module top;\n",
+        "  localparam bit [7:0] A = 8'h5A, B = 8'hA5;\n",
+        "  localparam logic [7:0] C = 8'h5A, D = 8'hA5;\n",
+        "  localparam int I = 32'h5A5A5A5A;\n",
+        "  localparam P1 = {A, B}[9+:8];\n",
+        "  localparam P2 = {A, B}[16];\n",
+        "  localparam P3 = {A, B}[-2+:4];\n",
+        "  localparam P4 = {2{A}}[9+:8];\n",
+        "  localparam P5 = {A, B}[7:0];\n",
+        "  localparam P6 = {I, I}[64+:8];\n",
+        "  localparam P7 = {(A), B}[9+:8];\n",
+        "  localparam Q1 = {C, D}[9+:8];\n",
+        "  localparam Q2 = {C, D}[16];\n",
+        "  localparam Q3 = {2{C}}[9+:8];\n",
+        "  localparam M1 = {A, C}[9+:8];\n",
+        "  localparam M2 = {C, A}[9+:8];\n",
+        "  localparam M3 = {C, A}[16];\n",
+        "  localparam M4 = {I, C}[64+:8];\n",
+        "  localparam L1 = {8'h5A, 8'hA5}[9+:8];\n",
+        "  wire [{A, B}[17:9]:0] w;\n",
+        "  inner #({2{A}}[9+:8]) u();\n",
+        "  if ({A, B}[16] == 1'b0) begin : taken end else begin : skipped end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let integer = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param {
+            value: Some(Const::Int { value, .. }),
+            ..
+        } => (value.width(), value.clone()),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    for (path, width, expected) in [
+        ("top.P1", 8, "00101101"),
+        ("top.P2", 1, "0"),
+        ("top.P3", 4, "0100"),
+        ("top.P4", 8, "00101101"),
+        ("top.P5", 8, "10100101"),
+        ("top.P6", 8, "00000000"),
+        ("top.P7", 8, "00101101"),
+        ("top.Q1", 8, "x0101101"),
+        ("top.Q2", 1, "x"),
+        ("top.Q3", 8, "x0101101"),
+        ("top.M1", 8, "x0101101"),
+        ("top.M2", 8, "x0101101"),
+        ("top.M3", 1, "x"),
+        ("top.M4", 8, "xxxxxxxx"),
+        ("top.L1", 8, "x0101101"),
+        ("top.u.V", 8, "00101101"),
+    ] {
+        assert_eq!(
+            integer(path),
+            (width, Vec4::parse(expected).unwrap()),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(45, 0)]
+    );
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+
+    // An operand that is not a name of a constant is reported as it was,
+    // once, at the operand.
+    for (initializer, code, what) in [
+        ("{ $foo, 1'b1 }", Code::Unsupported, "a system name"),
+        (
+            "{ NOSUCH, 1'b1 }",
+            Code::Parameter,
+            "`NOSUCH` does not name a parameter or a loop index variable in this scope",
+        ),
+        (
+            "{ {NOSUCH, 1'b1}, A }",
+            Code::Parameter,
+            "`NOSUCH` does not name a parameter or a loop index variable in this scope",
+        ),
+    ] {
+        let text = format!(
+            "module top;\n  localparam bit [7:0] A = 8'h5A;\n  localparam X = {initializer};\nendmodule\n"
+        );
+        let found = systemverilog(&text);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{initializer}: {}", found.render())
+        };
+        assert_eq!(diagnostic.code, code, "{initializer}");
+        assert!(
+            diagnostic.message.contains(what),
+            "{initializer}: {}",
+            diagnostic.message
+        );
+        assert!(found.has_errors(), "{initializer}");
+    }
+}
+
 #[test]
 fn the_top_modules_are_the_modules_nothing_instantiates() {
     let text = concat!(
