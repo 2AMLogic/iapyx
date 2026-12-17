@@ -73,6 +73,19 @@ fn integer_atom_types_have_their_widths_and_signs() {
     );
 }
 
+#[test]
+fn variable_qualifiers_preserve_the_declared_type() {
+    let scope = scope_of_sv(
+        "var static logic [7:0] V; const var static bit signed [3:0] C = 0; var implicit_v;",
+    );
+    assert_eq!(typed_sv(&scope, "V"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(
+        typed_sv(&scope, "C"),
+        vector(ElementType::Bit, Sign::Signed, &[Range::new(3, 0)])
+    );
+    assert_eq!(typed_sv(&scope, "implicit_v"), DataType::logic());
+}
+
 /// A net has the data type its declaration writes after the net type: the
 /// element type, the signing and the packed dimensions, through
 /// `type_of_declaration` and in its binding (IEEE 1800-2017 clause 6). A
@@ -134,6 +147,202 @@ fn a_net_keeps_the_data_type_of_its_declaration() {
         typed_sv(&scope, "w1 + 1"),
         DataType::vector(32, Sign::Unsigned)
     );
+}
+
+/// A packed range wider than the widest value a constant may be, 2^20
+/// bits, is reported where it is declared and nothing of it is bound: no
+/// value of it is allocated, neither one of `u32::MAX` bits nor one of a
+/// width that narrowed. The element's width and every packed dimension
+/// count, on a parameter, a net, a variable, a typedef, a packed struct, an
+/// enum's base type, a function's return type and ports, and a named type
+/// repeated by a dimension (IEEE 1364-2005 §3.3, §3.4; IEEE 1800-2017
+/// §6.19, §7.2, §7.4.1). A span of 2^32 values or more is reported too,
+/// where the width of a range saturates and before it narrowed. A packed
+/// width of exactly 2^20 bits is a type still, and a value of it is read
+/// still.
+#[test]
+fn a_packed_range_wider_than_the_widest_value_is_reported_not_allocated() {
+    let sv = Language::SystemVerilog;
+    let read = |language: Language, declarations: &str| {
+        let source = format!("module m; {declarations} endmodule");
+        let parse = language.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        (scope, diagnostics, parse)
+    };
+    let struct_t = "typedef struct packed { logic [1048575:0] a; logic b; } T;";
+    let struct_v = format!("{struct_t} T V;");
+    let wide = "the type is too wide";
+    let rows: &[(Language, &str, &[&str], &str)] = &[
+        (
+            sv,
+            "localparam logic [1048577:0] V = 1;",
+            &["V"],
+            "localparam logic [1048577:0] V = 1;",
+        ),
+        (
+            sv,
+            "localparam logic [1048577:0] A = 1, B = 2;",
+            &["A", "B"],
+            "localparam logic [1048577:0] A = 1, B = 2;",
+        ),
+        (sv, "logic [1048577:0] V;", &["V"], "logic [1048577:0] V;"),
+        (
+            sv,
+            "var static logic [1048576:0] V;",
+            &["V"],
+            "var static logic [1048576:0] V;",
+        ),
+        (
+            sv,
+            "specparam [1048576:0] A = 1, B = A + 1;",
+            &["A", "B"],
+            "specparam [1048576:0] A = 1, B = A + 1;",
+        ),
+        (sv, "wire [1048577:0] W;", &["W"], "wire [1048577:0] W;"),
+        (
+            sv,
+            "wire [1048577:0] W [2];",
+            &["W"],
+            "wire [1048577:0] W [2];",
+        ),
+        (
+            sv,
+            "bit signed [1048577:0] B;",
+            &["B"],
+            "bit signed [1048577:0] B;",
+        ),
+        (sv, "int [32768:0] P;", &["P"], "int [32768:0] P;"),
+        (
+            sv,
+            "logic [1024:0][1024:0] M;",
+            &["M"],
+            "logic [1024:0][1024:0] M;",
+        ),
+        (
+            sv,
+            "typedef logic [1048577:0] T; T V;",
+            &["V"],
+            "typedef logic [1048577:0] T;",
+        ),
+        (
+            sv,
+            "typedef logic [1048576:0] T [2]; T V;",
+            &["V"],
+            "typedef logic [1048576:0] T [2];",
+        ),
+        (
+            sv,
+            "typedef logic [7:0] T; T [131072:0] V;",
+            &["V"],
+            "T [131072:0]",
+        ),
+        (
+            sv,
+            struct_v.as_str(),
+            &["V"],
+            "struct packed { logic [1048575:0] a; logic b; }",
+        ),
+        (
+            sv,
+            "typedef enum logic [1048577:0] { A } E;",
+            &["A"],
+            "logic [1048577:0]",
+        ),
+        (
+            Language::Verilog2005,
+            "reg [1048577:0] R;",
+            &["R"],
+            "reg [1048577:0] R;",
+        ),
+        (
+            Language::Verilog2005,
+            "localparam [1048577:0] P = 1;",
+            &["P"],
+            "localparam [1048577:0] P = 1;",
+        ),
+        (
+            sv,
+            "localparam logic [64'd4294967294:0] V = 1;",
+            &["V"],
+            "localparam logic [64'd4294967294:0] V = 1;",
+        ),
+        (
+            sv,
+            "localparam logic [64'd4294967296:0] V = 1;",
+            &["V"],
+            "localparam logic [64'd4294967296:0] V = 1;",
+        ),
+        (
+            sv,
+            "wire [64'd4294967296:0] W;",
+            &["W"],
+            "wire [64'd4294967296:0] W;",
+        ),
+        (
+            sv,
+            "typedef logic [7:0] T; T [64'd4294967296:0] V;",
+            &["V"],
+            "T [64'd4294967296:0]",
+        ),
+    ];
+    for &(language, declarations, names, declared) in rows {
+        let (scope, diagnostics, parse) = read(language, declarations);
+        let [error] = diagnostics.errors() else {
+            panic!("{declarations}: {:?}", diagnostics.all())
+        };
+        assert_eq!(error.message, wide, "{declarations}");
+        assert_eq!(
+            &parse.source()[error.range.start.as_usize()..error.range.end.as_usize()],
+            declared,
+            "{declarations}: the range is not `{declared}`"
+        );
+        for name in names {
+            assert!(
+                scope.get(name).is_none(),
+                "{declarations}: `{name}` is bound"
+            );
+        }
+    }
+    let scope = scope_of_sv("function logic [1048577:0] f; f = 1; endfunction");
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "f()", &mut diagnostics),
+        DataType::Error
+    );
+    assert_eq!(diagnostics.messages(), [wide]);
+    let scope = scope_of_sv("function void f(input logic [1048577:0] p); endfunction");
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "f(1)", &mut diagnostics),
+        DataType::Error
+    );
+    assert_eq!(diagnostics.messages(), [wide]);
+    let scope = scope_of_sv(
+        "logic [1048575:0] A; int [32767:0] B; logic [1023:0][1023:0] C; \
+         typedef logic [7:0] T; T [131071:0] D; \
+         typedef struct packed { logic [1048575:0] a; } S; \
+         typedef union packed { logic [1048575:0] a; logic [1048575:0] b; } U; \
+         localparam logic [1048575:0] V = 1;",
+    );
+    for name in ["A", "B", "C", "D", "V"] {
+        assert_eq!(
+            scope.get(name).unwrap().ty().unwrap().bit_width(),
+            Some(1_048_576),
+            "{name}"
+        );
+    }
+    for name in ["S", "U"] {
+        assert_eq!(
+            eval_sv(&scope, &format!("$bits({name})")).to_i128(),
+            Some(1_048_576)
+        );
+    }
+    assert_eq!(eval_sv(&scope, "V").width(), Some(1_048_576));
 }
 
 /// A two-state type holds only `0` and `1`: an `x` or a `z` assigned to it
