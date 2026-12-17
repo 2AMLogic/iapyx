@@ -1613,7 +1613,7 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
         ("f('{1, 2})", "'{1, 2}"),
         ("a ? '{1} : a", "'{1}"),
     ] {
-        let node = expr_sv(&scope, text);
+        let node = expr_sv(text);
         let mut diagnostics = Diagnostics::new();
         let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
             evaluator.type_of(&node)
