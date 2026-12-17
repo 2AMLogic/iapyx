@@ -4721,22 +4721,12 @@ fn an_unused_default_is_typed_for_an_array_and_not_read_for_a_struct() {
 }
 
 /// Of what a pattern writes that is not read or is wrong, the first of
-/// these is reported: the form of the keys, then the form of a value, and
-/// only then the count of a positional pattern or the entries of a keyed
-/// one.
+/// these is reported: the form of the keys, then the form of a value, then
+/// the count of a positional pattern or the entries of a keyed one, and only
+/// then a pattern of its own, in the order its entries are written.
 #[test]
 fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
     for (declarations, construct, message) in [
-        (
-            "localparam int A[2] = '{'{1, 2}, '{3, 4}, '{5}};",
-            "'{1, 2}",
-            "a nested assignment pattern",
-        ),
-        (
-            "localparam int A[3] = '{'{1, 2}, 2};",
-            "'{1, 2}",
-            "a nested assignment pattern",
-        ),
         (
             "localparam int A[2] = '{0: '{1}, 2};",
             "2",
@@ -4748,44 +4738,69 @@ fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
             "an assignment pattern that mixes values with no key and entries with a key",
         ),
         (
-            "localparam int A[2] = '{int: '{1}, default: 0};",
-            "'{1}",
-            "a nested assignment pattern",
-        ),
-        (
-            "localparam int A[2] = '{0: '{1}, 2: 3};",
-            "'{1}",
-            "a nested assignment pattern",
-        ),
-        (
-            "localparam int A[2] = '{0: '{1}, default: 0};",
-            "'{1}",
-            "a nested assignment pattern",
-        ),
-        (
-            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{1, '{2, 3}, 4};",
-            "'{2, 3}",
-            "a nested assignment pattern",
-        ),
-        (
-            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{a: 1, b: '{2, 3}};",
-            "'{2, 3}",
-            "a nested assignment pattern",
-        ),
-        (
-            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{b: '{2, 3}, c: 1, default: 0};",
-            "'{2, 3}",
-            "a nested assignment pattern",
-        ),
-        (
-            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{b: '{2, 3}, a: 1, default: 2, default: 3};",
-            "'{2, 3}",
-            "a nested assignment pattern",
+            "localparam int A[2] = '{0: 1, 2{3}};",
+            "2{3}",
+            "an assignment pattern that mixes values with no key and entries with a key",
         ),
         (
             "typedef struct { int a; byte b; } s_t; localparam s_t S = '{1, byte: '{2}};",
             "byte: '{2}",
             "an assignment pattern that mixes values with no key and entries with a key",
+        ),
+        (
+            "localparam int A[2] = '{2{1}, '{3, 4}};",
+            "2{1}",
+            "a replication in an assignment pattern",
+        ),
+        (
+            "localparam int A[2][2] = '{'{2{1}}, '{3, 4}};",
+            "2{1}",
+            "a replication in an assignment pattern",
+        ),
+        (
+            "localparam int A[2] = '{int: '{1}, default: 0};",
+            "'{1}",
+            "an assignment pattern for a value of type `int`",
+        ),
+        (
+            "localparam int A[2] = '{0: '{1}, 2: 3};",
+            "'{1}",
+            "an assignment pattern for a value of type `int`",
+        ),
+        (
+            "localparam int A[2] = '{0: '{1}, default: 0};",
+            "'{1}",
+            "an assignment pattern for a value of type `int`",
+        ),
+        (
+            "localparam int A[2] = '{2, 3, '{1}};",
+            "'{2, 3, '{1}}",
+            "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
+        ),
+        (
+            "localparam int A[2][2] = '{'{1, 2}, '{3, 4}, '{5, 6}};",
+            "'{'{1, 2}, '{3, 4}, '{5, 6}}",
+            "the assignment pattern has 3 values",
+        ),
+        (
+            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{1, '{2, 3}, 4};",
+            "'{1, '{2, 3}, 4}",
+            "the assignment pattern has 3 values, and `struct { int a, int $ [0:1] b }` has 2 members",
+        ),
+        (
+            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{b: '{2, 3}, c: 1, default: 0};",
+            "c",
+            "`c` does not name a member of `struct { int a, int $ [0:1] b }`",
+        ),
+        (
+            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{b: '{2, 3}, a: 1, default: 2, default: 3};",
+            "default: 3",
+            "the assignment pattern has a `default` entry already",
+        ),
+        (
+            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{b: '{2, 3, 4}, c: 1};",
+            "'{2, 3, 4}",
+            "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
         ),
     ] {
         let source = format!("module m;\n{declarations}\nendmodule\n");
@@ -4796,36 +4811,566 @@ fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
         for item in common::module_items(&parse) {
             scope.add_item(&item, &mut diagnostics);
         }
-        assert!(
-            diagnostics.errors().is_empty(),
-            "{declarations}: {:?}",
-            diagnostics.messages()
-        );
-        let unsupported = diagnostics.unsupported_constructs();
         assert_eq!(
-            unsupported.len(),
+            diagnostics.messages().len(),
             1,
             "{declarations}: {:?}",
             diagnostics.messages()
         );
+        let reported = &diagnostics.all()[0];
         assert!(
-            unsupported[0].message.contains(message),
+            reported.message.contains(message),
             "{declarations}: {}",
-            unsupported[0].message
+            reported.message
         );
         assert_eq!(
-            &source[unsupported[0].range.start.as_usize()..unsupported[0].range.end.as_usize()],
+            &source[reported.range.start.as_usize()..reported.range.end.as_usize()],
             construct,
-            "{declarations}: the range is not `{construct}`"
+            "{declarations}: the range is not `{construct}`: {}",
+            reported.message
         );
     }
 }
 
+/// An assignment pattern written as the value of an entry of an assignment
+/// pattern has the type of the element the entry gives a value to, and
+/// gives that element its values part by part (IEEE 1800-2017 §10.9.2). A
+/// multidimensional fixed-size unpacked array takes one pattern per element
+/// of its first dimension, each typed by the remaining dimensions, whichever
+/// way the ranges run and through a typedef; a value inside the nested
+/// pattern takes the conversion of its declared type.
+#[test]
+fn nested_assignment_patterns_of_array_constants() {
+    let scope = scope_of_sv(
+        "localparam int A[2][2] = '{'{1, 2}, '{3, 4}}; \
+         localparam int B[1:0][3:2] = '{'{1, 2}, '{3, 4}}; \
+         localparam int E[3:4][5:6] = '{'{1, 2}, '{3, 4}}; \
+         localparam int C[2][2][2] = '{'{'{1, 2}, '{3, 4}}, '{'{5, 6}, '{7, 8}}}; \
+         typedef int row_t[2]; localparam row_t D[2] = '{'{1, 2}, '{3, 4}}; \
+         localparam byte F[2][2] = '{'{300, -1}, '{2, 3}}; \
+         localparam logic [3:0] G[2][2] = '{'{'1, 'z}, '{'z, 4'h5}}; \
+         localparam string S[2][2] = '{'{\"ab\", \"c\"}, '{\"\", \"de\"}}; \
+         localparam real R[2][2] = '{'{1, 2.5}, '{3, 4}}; \
+         localparam int P[2][2] = '{('{1, 2}), '{3, 4}};",
+    );
+    for (expression, expected) in [
+        ("A[0][0]", 1),
+        ("A[0][1]", 2),
+        ("A[1][0]", 3),
+        ("A[1][1]", 4),
+        ("B[1][3]", 1),
+        ("B[1][2]", 2),
+        ("B[0][3]", 3),
+        ("B[0][2]", 4),
+        ("E[3][5]", 1),
+        ("E[3][6]", 2),
+        ("E[4][5]", 3),
+        ("E[4][6]", 4),
+        ("C[0][0][0]", 1),
+        ("C[0][1][1]", 4),
+        ("C[1][0][1]", 6),
+        ("C[1][1][1]", 8),
+        ("D[1][0]", 3),
+        ("D[0][1]", 2),
+        ("F[0][0]", 44),
+        ("F[0][1]", -1),
+        ("F[1][1]", 3),
+        ("P[1][0]", 3),
+        ("P[0][1]", 2),
+        ("A[1][0] + B[0][2] + E[4][6]", 11),
+        ("A[1][1] * C[1][1][1]", 32),
+        ("$size(A, 2)", 2),
+        ("$left(B, 2)", 3),
+        ("$right(E, 1)", 4),
+        ("$bits(C)", 256),
+        ("$bits(F)", 32),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "G[0][0]").to_string(), "4'b1111");
+    assert_eq!(eval_sv(&scope, "G[0][1]").to_string(), "4'bzzzz");
+    assert_eq!(eval_sv(&scope, "G[1][0]").to_string(), "4'bzzzz");
+    assert_eq!(eval_sv(&scope, "G[1][1]").to_string(), "4'b0101");
+    assert_eq!(eval_sv(&scope, "S[0][0]").as_str(), Some("ab"));
+    assert_eq!(eval_sv(&scope, "S[0][1]").as_str(), Some("c"));
+    assert_eq!(eval_sv(&scope, "S[1][1]").as_str(), Some("de"));
+    assert_eq!(eval_sv(&scope, "R[0][1]"), Value::real(2.5));
+    assert_eq!(eval_sv(&scope, "R[1][1]"), Value::real(4.0));
+    let (one, two, three, four) = (
+        Value::int(1, 32, Sign::Signed),
+        Value::int(2, 32, Sign::Signed),
+        Value::int(3, 32, Sign::Signed),
+        Value::int(4, 32, Sign::Signed),
+    );
+    // An aggregate prints as the pattern that writes it, nested.
+    assert_eq!(
+        eval_sv(&scope, "A[1]").to_string(),
+        format!("'{{{three}, {four}}}")
+    );
+    assert_eq!(
+        eval_sv(&scope, "A").to_string(),
+        format!("'{{'{{{one}, {two}}}, '{{{three}, {four}}}}}")
+    );
+    assert_eq!(
+        eval_sv(&scope, "S").to_string(),
+        "'{'{\"ab\", \"c\"}, '{\"\", \"de\"}}"
+    );
+    // A row of a declared two-dimensional array and an element of an array
+    // of a typedef have the same type.
+    assert_eq!(typed_sv(&scope, "A[1]"), typed_sv(&scope, "D[0]"));
+    assert_eq!(
+        typed_sv(&scope, "F[0][1]"),
+        vector(ElementType::Byte, Sign::Signed, &[])
+    );
+    assert_eq!(
+        typed_sv(&scope, "G[1][0]"),
+        DataType::vector(4, Sign::Unsigned)
+    );
+    assert_eq!(typed_sv(&scope, "S[0][0]"), DataType::String);
+    assert_eq!(typed_sv(&scope, "R[0][0]"), DataType::real());
+}
+
+/// An unpacked struct whose member is an aggregate takes a pattern for that
+/// member, by position or by name, and so does an element of an array of
+/// structs. A keyed entry and a `default` take a pattern of the type of the
+/// slots they fill. The same initializers give a local of a constant
+/// function its value, in its declaration and in an assignment of the whole
+/// aggregate (IEEE 1800-2017 §10.9.2, §13.4).
+#[test]
+fn nested_assignment_patterns_of_struct_constants() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } s_t; \
+         localparam s_t S[2] = '{'{1, 2}, '{3, 4}}; \
+         typedef struct { int x; s_t s; } o_t; localparam o_t O = '{5, '{6, 7}}; \
+         typedef struct { int a; int b[2]; } q_t; localparam q_t Q = '{1, '{2, 3}}; \
+         localparam q_t QK = '{b: '{2, 3}, a: 1}; localparam o_t OK = '{s: '{6, 7}, x: 5}; \
+         localparam q_t QN = '{a: 1, b: '{0: 2, default: 3}}; \
+         localparam o_t ON = '{s: '{a: 6, default: 7}, x: 5}; \
+         typedef struct { s_t s; int x; } p_t; localparam p_t P = '{x: 1, default: '{2, 3}}; \
+         localparam s_t PU[2] = '{1: '{3, 4}, default: '{5, 6}}; \
+         localparam int M[2][2] = '{1: '{3, 4}, 0: '{1, 2}}; \
+         localparam int MD[2][2] = '{1: '{3, 4}, default: '{9, 8}}; \
+         typedef int row_t[2]; localparam int MT[2][2] = '{row_t: '{1, 2}, 1: '{3, 4}}; \
+         localparam o_t OI = '{int: 7, default: '{6, 7}}; \
+         localparam string SS[2][2] = '{default: '{\"abc\", \"defgh\"}}; \
+         localparam q_t QP = '{a: 1, default: ('{2, 3})}; \
+         localparam IDX = 1; \
+         function automatic int f(input int i); int L[2][2] = '{'{1, 2}, '{3, 4}}; return L[i][i]; endfunction \
+         function automatic int g(); q_t L = '{1, '{2, 3}}; return L.a * 10 + L.b[1]; endfunction \
+         function automatic int h(); int L[2][2]; L = '{'{1, 2}, '{3, 4}}; return L[1][0]; endfunction \
+         function automatic int k(input int i); p_t L = '{x: 9, default: '{i, i + 1}}; return L.s.a * 10 + L.s.b + L.x; endfunction \
+         function automatic int m(); int L[2][2] = '{IDX: '{1, 2}, default: '{3, 4}}; return L[0][0] * 10 + L[1][1]; endfunction \
+         typedef struct { o_t o; int x; } r_t; \
+         function automatic int n(); r_t L = '{o: '{x: 7, s: '{8, 9}}, x: 1}; return L.o.s.b; endfunction \
+         int runtime; \
+         int V[2][2] = '{'{runtime, 2}, '{3, 4}}; s_t W[2] = '{'{runtime, 2}, '{3, runtime}}; \
+         q_t U = '{runtime, '{runtime, 3}};",
+    );
+    for (expression, expected) in [
+        ("S[0].a", 1),
+        ("S[0].b", 2),
+        ("S[1].a", 3),
+        ("S[1].b", 4),
+        ("O.x", 5),
+        ("O.s.a", 6),
+        ("O.s.b", 7),
+        ("Q.a", 1),
+        ("Q.b[0]", 2),
+        ("Q.b[1]", 3),
+        ("QK.a", 1),
+        ("QK.b[0]", 2),
+        ("QK.b[1]", 3),
+        ("QN.a", 1),
+        ("QN.b[0]", 2),
+        ("QN.b[1]", 3),
+        ("ON.x", 5),
+        ("ON.s.a", 6),
+        ("ON.s.b", 7),
+        ("P.x", 1),
+        ("P.s.a", 2),
+        ("P.s.b", 3),
+        ("PU[0].a", 5),
+        ("PU[0].b", 6),
+        ("PU[1].a", 3),
+        ("PU[1].b", 4),
+        ("M[0][0]", 1),
+        ("M[0][1]", 2),
+        ("M[1][0]", 3),
+        ("M[1][1]", 4),
+        ("MD[0][0]", 9),
+        ("MD[0][1]", 8),
+        ("MD[1][0]", 3),
+        ("MD[1][1]", 4),
+        ("MT[0][0]", 1),
+        ("MT[0][1]", 2),
+        ("MT[1][0]", 3),
+        ("MT[1][1]", 4),
+        ("OI.x", 7),
+        ("OI.s.a", 6),
+        ("OI.s.b", 7),
+        ("QP.a", 1),
+        ("QP.b[0]", 2),
+        ("QP.b[1]", 3),
+        ("$bits(P)", 72),
+        ("$bits(O)", 72),
+        ("$bits(Q)", 96),
+        ("f(0)", 1),
+        ("f(1)", 4),
+        ("g()", 13),
+        ("h()", 3),
+        ("k(5)", 65),
+        ("k(0)", 10),
+        ("m()", 32),
+        ("n()", 9),
+        ("Q.a * 100 + Q.b[0] * 10 + Q.b[1]", 123),
+        ("OK.s.a * 10 + OK.x", 65),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    let (two, three) = (
+        Value::int(2, 32, Sign::Signed),
+        Value::int(3, 32, Sign::Signed),
+    );
+    assert_eq!(
+        eval_sv(&scope, "O").to_string(),
+        format!(
+            "'{{{}, '{{{}, {}}}}}",
+            Value::int(5, 32, Sign::Signed),
+            Value::int(6, 32, Sign::Signed),
+            Value::int(7, 8, Sign::Signed)
+        )
+    );
+    assert_eq!(
+        eval_sv(&scope, "Q.b").to_string(),
+        format!("'{{{two}, {three}}}")
+    );
+    assert_eq!(
+        eval_sv(&scope, "S[1]").to_string(),
+        format!("'{{{three}, {}}}", Value::int(4, 8, Sign::Signed))
+    );
+    // A `default` that is a pattern fills each element or member no other
+    // entry names as a whole, even when a type key matches inside that
+    // member (`OI`); Verilator 5.054 gives the same values.
+    assert_eq!(eval_sv(&scope, "SS[0][0]").as_str(), Some("abc"));
+    assert_eq!(eval_sv(&scope, "SS[1][1]").as_str(), Some("defgh"));
+    assert_eq!(typed_sv(&scope, "S[1].b"), typed_sv(&scope, "S[0].b"));
+    assert_eq!(typed_sv(&scope, "O.s"), typed_sv(&scope, "S[0]"));
+    assert_eq!(typed_sv(&scope, "Q.b[1]"), DataType::int());
+    // The initializer of a variable is typed, not evaluated: the values of a
+    // nested pattern are typed in the types of the elements they give a
+    // value to.
+    assert_eq!(typed_sv(&scope, "V[0][1]"), DataType::int());
+    assert_eq!(
+        typed_sv(&scope, "W[1].b"),
+        vector(ElementType::Byte, Sign::Signed, &[])
+    );
+    assert_eq!(typed_sv(&scope, "U.b[0]"), DataType::int());
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "V[0][0]", &mut diagnostics).is_none());
+    assert!(
+        diagnostics.messages()[0].contains("`V` is a variable"),
+        "{:?}",
+        diagnostics.messages()
+    );
+}
+
+/// Of a nested assignment pattern, one with another count is an error at
+/// the pattern, a wrong index or a missing value of a keyed one is an error
+/// at the index or at the pattern, and a value that cannot take its type is
+/// an error at the value, as they are at the top of an initializer (IEEE
+/// 1800-2017 §10.9). A pattern written for an element of a type a pattern
+/// does not initialize is unsupported where it is written, and so is a
+/// replication, a pattern that mixes values with keys and values without,
+/// or a pattern for a packed struct. A `default` that is a pattern is read
+/// in the type of each member it fills.
+#[test]
+fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
+    let rows = [
+        (
+            "localparam int A[2][2] = '{'{1, 2, 3}, '{3, 4}};",
+            "'{1, 2, 3}",
+            "error",
+            "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
+        ),
+        (
+            "localparam int A[2][2] = '{'{1, 2}, '{3, 4}, '{5, 6}};",
+            "'{'{1, 2}, '{3, 4}, '{5, 6}}",
+            "error",
+            "has 3 values",
+        ),
+        (
+            "localparam int A[2][2] = '{'{1}, '{3, 4}};",
+            "'{1}",
+            "error",
+            "the assignment pattern has 1 value, and `int $ [0:1]` has 2 elements",
+        ),
+        (
+            "typedef struct { int a; int b[2]; } q_t; localparam q_t S = '{1, '{2, 3, 4}};",
+            "'{2, 3, 4}",
+            "error",
+            "the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements",
+        ),
+        (
+            "typedef struct { int a; byte b; } s_t; typedef struct { int x; s_t s; } o_t; \
+             localparam o_t O = '{1, '{2, 3, 4}};",
+            "'{2, 3, 4}",
+            "error",
+            "the assignment pattern has 3 values, and `struct { int a, byte b }` has 2 members",
+        ),
+        (
+            "localparam int A[2][2] = '{0: '{5: 1}, 1: '{3, 4}};",
+            "5",
+            "error",
+            "the index `5` is outside `[0:1]`, the declared range of `int $ [0:1]`",
+        ),
+        (
+            "localparam int A[2][2] = '{0: '{0: 1, 1: 2, 0: 3}, 1: '{3, 4}};",
+            "0",
+            "error",
+            "two entries of the assignment pattern give a value to element `0` of `int $ [0:1]`",
+        ),
+        (
+            "localparam int A[2][2] = '{0: '{0: 1}, 1: '{1: 2}};",
+            "'{0: 1}",
+            "error",
+            "the assignment pattern gives no value to element `1` of `int $ [0:1]` and has no `default`",
+        ),
+        (
+            "localparam int A[2][2] = '{0: '{0: 1, default: 1, default: 2}, 1: '{3, 4}};",
+            "default: 2",
+            "error",
+            "the assignment pattern has a `default` entry already",
+        ),
+        (
+            "typedef enum logic [1:0] { RED, BLUE } color_t; typedef struct { color_t c; int n; } ce_t; \
+             localparam ce_t C[2] = '{'{RED, 1}, '{2'd3, BLUE}};",
+            "2'd3",
+            "error",
+            "this element of the assignment pattern has type",
+        ),
+        (
+            "localparam int A[2] = '{'{1}, 2};",
+            "'{1}",
+            "unsupported",
+            "an assignment pattern for a value of type `int`",
+        ),
+        (
+            "localparam int A[2] = '{2, '{3}};",
+            "'{3}",
+            "unsupported",
+            "an assignment pattern for a value of type `int`",
+        ),
+        (
+            "localparam int A[2][2] = '{'{2{1}}, '{3, 4}};",
+            "2{1}",
+            "unsupported",
+            "a replication in an assignment pattern",
+        ),
+        (
+            "localparam int A[2][2] = '{'{0: 1, 2}, '{3, 4}};",
+            "2",
+            "unsupported",
+            "an assignment pattern that mixes values with no key and entries with a key",
+        ),
+        (
+            "localparam int A[2][2] = '{'{1, 2}, '{default: 3, 4}};",
+            "4",
+            "unsupported",
+            "an assignment pattern that mixes values with no key and entries with a key",
+        ),
+        (
+            "typedef struct packed { logic [3:0] hi, lo; } pair_t; \
+             typedef struct { pair_t p; int q; } outer_t; localparam outer_t O = '{'{1, 2}, 7};",
+            "'{1, 2}",
+            "unsupported",
+            "an assignment pattern for a value of type `struct packed { logic [3:0] hi, logic [3:0] lo }`",
+        ),
+        (
+            "typedef struct { int a; int b[2]; } q_t; localparam q_t Q = '{default: '{1, 2}};",
+            "'{1, 2}",
+            "unsupported",
+            "an assignment pattern for a value of type `int`",
+        ),
+    ];
+    for (declarations, construct, kind, message) in rows {
+        let source = format!("module m;\n{declarations}\nendmodule\n");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let reported = match kind {
+            "error" => {
+                assert!(
+                    diagnostics.unsupported_constructs().is_empty(),
+                    "{declarations}: {:?}",
+                    diagnostics.messages()
+                );
+                let errors = diagnostics.errors();
+                assert_eq!(
+                    errors.len(),
+                    1,
+                    "{declarations}: {:?}",
+                    diagnostics.messages()
+                );
+                &errors[0]
+            }
+            "unsupported" => {
+                assert!(
+                    diagnostics.errors().is_empty(),
+                    "{declarations}: {:?}",
+                    diagnostics.messages()
+                );
+                let unsupported = diagnostics.unsupported_constructs();
+                assert_eq!(
+                    unsupported.len(),
+                    1,
+                    "{declarations}: {:?}",
+                    diagnostics.messages()
+                );
+                &unsupported[0]
+            }
+            _ => unreachable!("a row is an error or an unsupported construct"),
+        };
+        assert!(
+            reported.message.contains(message),
+            "{declarations}: {}",
+            reported.message
+        );
+        assert_eq!(
+            &source[reported.range.start.as_usize()..reported.range.end.as_usize()],
+            construct,
+            "{declarations}: the range is not `{construct}`: {}",
+            reported.message
+        );
+    }
+    // A `default` that is a pattern is read in the type of each member it
+    // fills: with `a` named, the pattern gives only the array member `b` its
+    // values.
+    let scope = scope_of_sv(
+        "typedef struct { int a; int b[2]; } q_t; localparam q_t Q = '{a: 1, default: '{2, 3}};",
+    );
+    assert_eq!(
+        eval_sv(&scope, "Q.a * 100 + Q.b[0] * 10 + Q.b[1]").to_i128(),
+        Some(123)
+    );
+    // In the body of a constant function the same rules hold, and the call
+    // that runs it gives no value.
+    let parse = Language::SystemVerilog.parse(
+        "module m;\ntypedef struct { int a; int b[2]; } q_t;\n\
+         function automatic int f(); int L[2][2] = '{'{1, 2, 3}, '{3, 4}}; return L[0][0]; endfunction\n\
+         function automatic int g(); q_t L = '{1, '{2, 3, 4}}; return L.a; endfunction\n\
+         localparam P = f(); localparam R = g();\nendmodule\n",
+    );
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(scope.get("P").is_none() && scope.get("R").is_none());
+    assert!(
+        diagnostics.unsupported_constructs().is_empty(),
+        "{:?}",
+        diagnostics.messages()
+    );
+    let messages = diagnostics.messages();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(
+        messages.iter().all(|message| message
+            .contains("the assignment pattern has 3 values, and `int $ [0:1]` has 2 elements")),
+        "{messages:?}"
+    );
+}
+
+/// A pattern of its own is one level of nesting, counted as every
+/// expression is: under a lower limit, a nested pattern deeper than the
+/// limit is reported and gives no value, and a pattern nested as deeply as
+/// the parser reads one is within the default limit.
+#[test]
+fn nested_assignment_patterns_are_bounded_in_depth() {
+    let scope = scope_of_sv("typedef int v_t[2]; typedef v_t w_t[2]; v_t V; w_t W;");
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    for (pattern, target, needed) in [
+        ("'{1, 2}", ty("V"), 2),
+        ("'{'{1, 2}, '{3, 4}}", ty("W"), 3),
+        ("'{0: '{1, 2}, default: '{3, 4}}", ty("W"), 3),
+    ] {
+        let node = expr_sv(pattern);
+        let evaluate = |max_depth: u32, diagnostics: &mut Diagnostics| {
+            let options = Options {
+                max_depth,
+                ..Options::default()
+            };
+            let mut evaluator = Evaluator::with_options(&scope, diagnostics, options);
+            evaluator.evaluate(&node, Some(&target))
+        };
+        assert!(
+            evaluate(needed, &mut Diagnostics::new()).is_some(),
+            "`{pattern}` needs {needed} levels for `{target}`"
+        );
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            evaluate(needed - 1, &mut diagnostics).is_none(),
+            "`{pattern}` with {} levels for `{target}`",
+            needed - 1
+        );
+        assert_eq!(
+            diagnostics.messages().len(),
+            1,
+            "{target}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(
+            diagnostics.messages()[0].contains(&format!("nests deeper than {} levels", needed - 1)),
+            "{target}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    let levels = 60;
+    let read = format!("D{}", "[0]".repeat(levels));
+    let deep = scope_of_sv(&format!(
+        "localparam int D{} = {}1{};",
+        "[1]".repeat(levels),
+        "'{".repeat(levels),
+        "}".repeat(levels)
+    ));
+    assert_eq!(eval_sv(&deep, &read).to_i128(), Some(1));
+    let inner = |value: &str| {
+        format!(
+            "{}{value}{}",
+            "'{".repeat(levels - 1),
+            "}".repeat(levels - 1)
+        )
+    };
+    let wide = scope_of_sv(&format!(
+        "localparam int D[2]{} = '{{{}, {}}};",
+        "[1]".repeat(levels - 1),
+        inner("1"),
+        inner("2")
+    ));
+    let (first, second) = (
+        format!("D[0]{}", "[0]".repeat(levels - 1)),
+        format!("D[1]{}", "[0]".repeat(levels - 1)),
+    );
+    assert_eq!(eval_sv(&wide, &first).to_i128(), Some(1));
+    assert_eq!(eval_sv(&wide, &second).to_i128(), Some(2));
+}
+
 /// The other forms of assignment pattern are not read yet: one that mixes
 /// values with no key and keyed entries, a type key written with a select,
-/// a replication, a nested pattern, a
-/// pattern for a value of another type, and a pattern with no type from
-/// its context. Each is reported as unsupported where it is written.
+/// a replication, a pattern for a value of another type, and a pattern with
+/// no type from its context. Each is reported as unsupported where it is
+/// written.
 #[test]
 fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
     for (declarations, construct, message) in [
@@ -4860,34 +5405,9 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
             "a type as the key of an assignment pattern, written with a select or a qualifier",
         ),
         (
-            "localparam int A[2][2] = '{0: '{1, 2}, 1: '{3, 4}};",
-            "'{1, 2}",
-            "a nested assignment pattern",
-        ),
-        (
             "localparam int A[4] = '{2{1, 2}};",
             "2{1, 2}",
             "a replication in an assignment pattern",
-        ),
-        (
-            "localparam int A[2][2] = '{'{1, 2}, '{3, 4}};",
-            "'{1, 2}",
-            "a nested assignment pattern",
-        ),
-        (
-            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{1, '{2, 3}};",
-            "'{2, 3}",
-            "a nested assignment pattern",
-        ),
-        (
-            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{b: '{2, 3}, a: 1};",
-            "'{2, 3}",
-            "a nested assignment pattern",
-        ),
-        (
-            "typedef struct { int a; int b[2]; } s_t; localparam s_t S = '{default: '{1, 2}};",
-            "'{1, 2}",
-            "a nested assignment pattern",
         ),
         (
             "localparam int A[] = '{1, 2};",

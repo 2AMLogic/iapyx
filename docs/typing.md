@@ -107,6 +107,18 @@ the `default` when there is no match (IEEE 1800-2017 §10.9.2). A bare name
 that could name both a member and a typedef selects the member. An unknown
 name and a second explicit entry for the same member are diagnosed at the key.
 
+The value of an entry may be a pattern of its own (IEEE 1800-2017 §10.9.2).
+It has the type of the element or member the entry gives a value to, and
+gives it a value part by part, positionally or by key: a row of a
+multidimensional array, a struct that is an element of an array or a member
+of a struct. A `default` that is a pattern fills each element or member no
+other entry names, as a whole, as a default of exactly that type does. A
+wrong count, a wrong index or a missing value of a nested pattern is
+diagnosed as it is at the top of an initializer, inside the nested pattern.
+Each pattern of its own is one level of the depth bound above, and the
+parser's own limit on nested expressions keeps a pattern it reads well
+within the default one.
+
 Type matching follows §6.22.1. For example, `int` matches
 `bit signed [31:0]`, while `bit signed [0:31]` has different bounds.
 `real` and `realtime` match. A typedef preserves the identity of a struct
@@ -168,9 +180,8 @@ the errors of the language, with the range of the construct; the
 it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
-values without, a type key written with a select, a replication, a nested
-pattern), recursive matching inside
-a struct member or an element of an array, patterns and
+values without, a type key written with a select, a replication), recursive
+matching inside a struct member or an element of an array, patterns and
 constants of dynamic, associative and queue types, an assignment to an
 element of an array in a constant function, the methods of strings and
 enums, `foreach` in a constant function, `type ( ... )` as a data type,

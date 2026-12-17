@@ -329,7 +329,9 @@ impl Evaluator<'_> {
     // ---- assignment patterns (IEEE 1800-2017 §10.9) ------------------------------
 
     /// An assignment pattern `'{ ... }`, typed by the target an
-    /// assignment-like context gives it (IEEE 1800-2017 §10.9). A positional
+    /// assignment-like context gives it: an initializer, or the element or
+    /// member an entry of a pattern gives a value to (IEEE 1800-2017 §10.9).
+    /// A positional
     /// pattern gives a fixed-size unpacked array or an unpacked struct one
     /// value per element or member, in order, and a keyed pattern a
     /// fixed-size unpacked array the value of each `index: value` entry at
@@ -433,9 +435,10 @@ impl Evaluator<'_> {
         Ok(keyed)
     }
 
-    /// The first value of the entries that is of a form that is not read,
-    /// a pattern of its own or a replication, reported as unsupported where
-    /// it is written (IEEE 1800-2017 §10.9).
+    /// The first value of the entries that is a replication, a form that
+    /// is not read, reported as unsupported where it is written (IEEE
+    /// 1800-2017 §10.9). A pattern of its own is read with the type of the
+    /// element it is written for.
     fn unread_value(&mut self, items: &[ast::PatternItem]) -> Option<Evaluated> {
         let (construct, at) = items.iter().find_map(|item| value_form(item))?;
         Some(self.unsupported(at, construct))
@@ -795,9 +798,11 @@ impl Evaluator<'_> {
     /// Reports the pattern when its type keys or its `default` would have
     /// to reach into a slot of one of the missing types (IEEE 1800-2017
     /// §10.9.2). A default of exactly the slot's type (`exact`) initializes
-    /// the whole slot even when a type key matches a subpart of it. A default
-    /// that `accepts_default` only by assignment conversion does so only if
-    /// no type key matches a subpart. `Err` is what was reported.
+    /// the whole slot even when a type key matches a subpart of it, and so
+    /// does a `default` that is a pattern of its own: it is typed by each
+    /// slot it fills. A default that `accepts_default` only by assignment
+    /// conversion does so only if no type key matches a subpart. `Err` is
+    /// what was reported.
     fn recursive_matching<'t>(
         &mut self,
         node: &SyntaxNode,
@@ -813,10 +818,11 @@ impl Evaluator<'_> {
         if aggregates.peek().is_none() || (keyed.default.is_none() && keyed.typed.is_empty()) {
             return Ok(());
         }
-        let default_type = keyed
-            .default
-            .and_then(|item| item.value())
-            .map(|expr| self.pattern_expr(&expr, SELF, false).ty);
+        let default_type = match keyed.default.and_then(|item| item.value()) {
+            Some(value) if is_pattern(&value) => return Ok(()),
+            Some(expr) => Some(self.pattern_expr(&expr, SELF, false).ty),
+            None => None,
+        };
         if default_type == Some(DataType::Error) {
             return Err(Self::poison());
         }
@@ -892,7 +898,9 @@ impl Evaluator<'_> {
     }
 
     /// One value of an assignment pattern, positional or keyed, read in
-    /// the type of the element or the member it is written for.
+    /// the type of the element or the member it is written for. A pattern
+    /// of its own is typed by that element or member and gives it a value
+    /// part by part (IEEE 1800-2017 §10.9.2).
     fn pattern_value(&mut self, item: &ast::PatternItem, ty: &DataType, want: bool) -> Evaluated {
         let node = item.syntax();
         let Some(value) = item.value() else {
@@ -901,6 +909,11 @@ impl Evaluator<'_> {
                 "an element of an assignment pattern has no value",
             );
         };
+        if let Some(inner) = value.node() {
+            if let Some(evaluated) = self.assignment_pattern(inner, Some(ty), want) {
+                return evaluated;
+            }
+        }
         // A value that cannot take its type is reported at the value alone,
         // not at a key written before it.
         let (range, text) = match &value {
@@ -1052,24 +1065,37 @@ fn key_of(item: &ast::PatternItem) -> Key {
 }
 
 /// The form of the value of an element of an assignment pattern that is
-/// not a bare value, when it is one: a pattern of its own, or a replication
-/// (IEEE 1800-2017 §10.9), and where it is written.
+/// not read, when it is one: a replication (IEEE 1800-2017 §10.9), and
+/// where it is written. A pattern of its own is read in the type of the
+/// element it is written for.
 fn value_form(item: &ast::PatternItem) -> Option<(&'static str, TextRange)> {
     let value = item.value()?;
     let inner = value.node()?;
-    match inner.kind() {
-        SyntaxKind::ASSIGN_PATTERN => Some(("a nested assignment pattern", inner.text_range())),
-        // A replicated concatenation has its own outer braces. The count
-        // in a replicated pattern stands directly inside the pattern's braces.
-        SyntaxKind::REPLICATION
-            if !inner
-                .children_with_tokens()
-                .any(|child| child.kind() == SyntaxKind::LBRACE) =>
-        {
-            Some(("a replication in an assignment pattern", inner.text_range()))
-        }
-        _ => None,
+    // A replicated concatenation has its own outer braces. The count
+    // in a replicated pattern stands directly inside the pattern's braces.
+    (inner.kind() == SyntaxKind::REPLICATION
+        && !inner
+            .children_with_tokens()
+            .any(|child| child.kind() == SyntaxKind::LBRACE))
+    .then(|| ("a replication in an assignment pattern", inner.text_range()))
+}
+
+/// Whether the value of an entry of an assignment pattern is a pattern of
+/// its own, through grouping parentheses (IEEE 1800-2017 §10.9.2).
+fn is_pattern(value: &ast::Expr) -> bool {
+    let Some(mut node) = value.node().cloned() else {
+        return false;
+    };
+    while node.kind() == SyntaxKind::PAREN_EXPR {
+        let Some(inner) = ast::ParenExpr::cast(node.clone()).and_then(|paren| paren.inner()) else {
+            return false;
+        };
+        let Unwrapped::Node(inner) = Evaluator::unwrap(&inner) else {
+            return false;
+        };
+        node = inner;
     }
+    node.kind() == SyntaxKind::ASSIGN_PATTERN
 }
 
 /// The member a key of an unpacked struct's pattern names: its index in the
