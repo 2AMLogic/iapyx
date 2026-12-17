@@ -2018,12 +2018,40 @@ fn a_select_after_a_parenthesized_expression_is_a_syntax_error() {
 /// replication with a count of zero, and reads `[2:9]` as indices 16:9
 /// (the selection of `[9+:8]`), warning that the range is ascending and out
 /// of range.
+///
+/// A replication with a count of zero inside a concatenation, alone or in
+/// its parentheses, has no bits and is ignored beside at least one operand
+/// of a positive size (IEEE 1364-2005 §5.4; IEEE 1800-2017 §11.4.12.1).
+/// Icarus Verilog 13.0 and Verilator 5.054 both read `10100101` for
+/// `{ {0{A}}, B }` and `{ ({0{A}}), B }` and `1010010110100101` for
+/// `{2{ {0{A}}, B }}` in both languages, and reject `{0{A}}`, `{ {0{A}} }`,
+/// `{ ({0{A}}) }`, `{ {0{A}}, {0{B}} }`, `{3{ {0{A}} }}` and a real among
+/// the operands of a replication with a count of zero. The operand of no
+/// bits leaves the state type of the vector to the operands that remain; a
+/// replication with a positive count, as any other operand that is not a
+/// name of a constant, still counts as four-state.
 #[test]
 fn a_select_after_a_concatenation_or_a_replication_is_read() {
     let top = concat!(
         "module inner #(parameter V = 0); endmodule\n",
+        "module padded #(parameter N = 0); localparam Z = {{N{1'b0}}, 8'hA5}; endmodule\n",
         "module top;\n",
         "  localparam [7:0] A = 8'h5A, B = 8'hA5;\n",
+        "  localparam bit [7:0] T = 8'hA5;\n",
+        "  localparam Z0 = {{0{1'b0}}, T};\n",
+        "  localparam Z1 = { {0{A}}, B };\n",
+        "  localparam Z2 = { {0{A}}, B, {0{B}} };\n",
+        "  localparam Z3 = { A[7:4], {0{B}}, A[3:0] };\n",
+        "  localparam Z4 = { {0{ {A, B} }}, A };\n",
+        "  localparam Z5 = { {0{A}}, T }[8];\n",
+        "  localparam Z6 = { {2{T}}, T }[24];\n",
+        "  localparam Z7 = {2{ {0{A}}, B }};\n",
+        "  localparam Z8 = {2{ {0{A}}, T }}[16];\n",
+        "  localparam Z9 = {3{ {0{A}}, {0{B}}, B, {0{A}} }};\n",
+        "  localparam ZA = { ({0{A}}), B };\n",
+        "  padded u0();\n",
+        "  padded #(.N(2)) u2();\n",
+        "  padded #(.N(3)) u3();\n",
         "  localparam X2 = {A, B}[9:2];\n",
         "  localparam X3 = {2{A}}[9:2];\n",
         "  localparam X4 = {A, B}[9+:8];\n",
@@ -2052,6 +2080,20 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
         ("top.X5", 1, "0"),
         ("top.NESTED", 6, "101001"),
         ("top.u.V", 6, "101101"),
+        ("top.Z0", 8, "10100101"),
+        ("top.Z1", 8, "10100101"),
+        ("top.Z2", 8, "10100101"),
+        ("top.Z3", 8, "01011010"),
+        ("top.Z4", 8, "01011010"),
+        ("top.Z5", 1, "0"),
+        ("top.Z6", 1, "x"),
+        ("top.Z7", 16, "1010010110100101"),
+        ("top.Z8", 1, "0"),
+        ("top.Z9", 24, "101001011010010110100101"),
+        ("top.ZA", 8, "10100101"),
+        ("top.u0.Z", 8, "10100101"),
+        ("top.u2.Z", 10, "0010100101"),
+        ("top.u3.Z", 11, "00010100101"),
     ] {
         assert_eq!(
             integer(path),
@@ -2070,8 +2112,74 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
     assert!(found.design.find("top.taken").is_some());
     assert!(found.design.find("top.skipped").is_none());
 
+    let text = concat!(
+        "module top;\n",
+        "  localparam [7:0] B = 8'hA5;\n",
+        "  parameter N = 0;\n",
+        "  localparam Z = {{0{1'b0}}, B};\n",
+        "  localparam ZN = {{N{1'b0}}, B};\n",
+        "  localparam ZE = {B, {0{1'b0}}};\n",
+        "  localparam ZR = {2{ {0{1'b0}}, B }};\n",
+        "endmodule\n",
+    );
+    let readers: [(Reader, &str); 2] = [(plain, "top.v"), (systemverilog, "top.sv")];
+    for (read, file) in readers {
+        let found = read(text);
+        assert!(found.diagnostics.is_empty(), "{file}:\n{}", found.render());
+        assert!(found.design.is_complete(), "{file}");
+        for (path, width, expected) in [
+            ("top.Z", 8, "10100101"),
+            ("top.ZN", 8, "10100101"),
+            ("top.ZE", 8, "10100101"),
+            ("top.ZR", 16, "1010010110100101"),
+        ] {
+            let (found_width, value) = match &found.design.object(object(&found, path)).kind {
+                ObjKind::Param {
+                    value: Some(Const::Int { value, .. }),
+                    ..
+                } => (value.width(), value.clone()),
+                other => panic!("{file}: `{path}` is {other:?}"),
+            };
+            assert_eq!(
+                (found_width, value),
+                (width, Vec4::parse(expected).unwrap()),
+                "{file}: {path}"
+            );
+        }
+    }
+
     for (initializer, reported, what) in [
         ("{A, B}[2:9]", "[2:9]", "a reversed select of a constant"),
+        (
+            "{0{A}}",
+            "{0{A}}",
+            "a replication with a zero count outside a concatenation with other operands",
+        ),
+        (
+            "{ {0{A}} }",
+            "{0{A}}",
+            "a replication with a zero count outside a concatenation with other operands",
+        ),
+        (
+            "{ {0{A}}, {0{B}} }",
+            "{0{A}}",
+            "a replication with a zero count outside a concatenation with other operands",
+        ),
+        (
+            "{3{ {0{A}} }}",
+            "{0{A}}",
+            "a replication with a zero count outside a concatenation with other operands",
+        ),
+        (
+            "{ ({0{A}}) }",
+            "{0{A}}",
+            "a replication with a zero count outside a concatenation with other operands",
+        ),
+        (
+            "{ {0{1.5}}, 4'hF }",
+            "1.5",
+            "a real or a string operand in a replication",
+        ),
         (
             "{ {0{A}}[3], 4'hF }",
             "{0{A}}",

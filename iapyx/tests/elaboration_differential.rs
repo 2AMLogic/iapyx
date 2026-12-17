@@ -505,6 +505,29 @@ module top;
 endmodule"#,
         Language::SystemVerilog,
     ),
+    (
+        "replications with a count of zero inside a concatenation",
+        r#"module padded #(parameter N = 0);
+  localparam [7:0] B = 8'hA5;
+  localparam Z = {{N{1'b0}}, B}, W = $bits(Z);
+  initial $display("%m N=%0d Z=%0d W=%0d", N, Z, W);
+endmodule
+module top;
+  localparam [7:0] A = 8'h5A, B = 8'hA5;
+  localparam bit [7:0] T = 8'hA5;
+  parameter N = 0;
+  localparam Z = {{0{1'b0}}, T}, ZN = {{N{1'b0}}, B}, ZE = {B, {0{1'b0}}};
+  localparam ZM = {A[7:4], {0{A}}, A[3:0]}, ZR = {2{ {0{A}}, B }}, ZP = { ({0{A}}), B };
+  localparam WZ = $bits(Z), WZR = $bits(ZR);
+  if (Z == 8'hA5 && $bits(ZR) == 16) begin : expected initial $display("%m"); end
+  else begin : unexpected initial $display("%m"); end
+  initial $display("%m Z=%0d ZN=%0d ZE=%0d ZM=%0d ZR=%0d ZP=%0d WZ=%0d WZR=%0d", Z, ZN, ZE, ZM, ZR, ZP, WZ, WZR);
+  padded u0();
+  padded #(.N(2)) u2();
+  padded #(.N(3)) u3();
+endmodule"#,
+        Language::SystemVerilog,
+    ),
 ];
 
 /// Programs where iapyx follows Icarus Verilog and Verilator rejects the
@@ -868,6 +891,12 @@ const REJECTED: &[&str] = &[
     "module top; localparam [15:0] P = 16'hABCD; localparam X = P[2+:0]; endmodule\n",
     "module top; localparam [15:0] P = 16'hABCD; localparam X = P[7-:0]; endmodule\n",
     "module top; localparam [15:0] P = 16'hABCD; localparam X = P[2.0+:2]; endmodule\n",
+    "module top; localparam [7:0] A = 8'h5A; localparam X = {0{A}}; endmodule\n",
+    "module top; localparam [7:0] A = 8'h5A; localparam X = { {0{A}} }; endmodule\n",
+    "module top; localparam [7:0] A = 8'h5A, B = 8'hA5; localparam X = { {0{A}}, {0{B}} }; endmodule\n",
+    "module top; localparam [7:0] A = 8'h5A; localparam X = {3{ {0{A}} }}; endmodule\n",
+    "module top; localparam [7:0] A = 8'h5A; localparam X = { ({0{A}}) }; endmodule\n",
+    "module top; localparam X = { {0{1.5}}, 4'hF }; endmodule\n",
 ];
 
 /// Programs Icarus Verilog refuses for their syntax and Verilator accepts.
