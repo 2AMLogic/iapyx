@@ -1668,6 +1668,35 @@ fn an_expression_that_is_not_an_interface_cannot_be_connected_by_position() {
 }
 
 #[test]
+fn attributes_on_blank_ordered_connections_leave_the_following_interface_in_place() {
+    use iapyx_syntax::ast::{AstNode, PortConnection};
+
+    let source = concat!(
+        "interface bus; logic x; endinterface\n",
+        "module leaf(input logic c, interface p, input logic d); wire y = p.x; endmodule\n",
+        "module top; bus a(); leaf u((* keep *), a, (* keep *)); endmodule\n",
+    );
+    let parsed = iapyx_syntax::parse_systemverilog(source);
+    assert!(parsed.is_ok(), "{}", parsed.render("t.sv"));
+    let connections = parsed
+        .syntax()
+        .descendants()
+        .filter_map(PortConnection::cast);
+    assert_eq!(
+        connections
+            .map(|connection| connection.is_empty())
+            .collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    let design = resolve(source);
+    clean(&design);
+    assert_eq!(
+        target(&design, "p.x"),
+        interface_member(&design, "bus", "x")
+    );
+}
+
+#[test]
 fn attributed_named_connections_bind_to_the_named_interface_ports() {
     let design = resolve(concat!(
         "interface bus_a; logic x; endinterface\n",

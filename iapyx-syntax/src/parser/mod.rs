@@ -1911,28 +1911,25 @@ impl<'s> Parser<'s> {
             loop {
                 // Keep an empty slot even when the comma is followed by the closing parenthesis.
                 let connection = self.start(PORT_CONNECTION);
+                self.attributes();
                 if self.at(DOT) && self.nth(1) == STAR {
                     self.bump();
                     self.bump();
-                } else if !self.at_any(&[COMMA, RPAREN]) {
-                    self.attributes();
-                    if self.at(DOT) {
+                } else if self.eat(DOT) {
+                    self.name();
+                    if self.at_paren_expr() {
+                        let args = self.start(ARG_LIST);
                         self.bump();
-                        self.name();
-                        if self.at_paren_expr() {
-                            let args = self.start(ARG_LIST);
-                            self.bump();
-                            if !self.at(RPAREN) {
-                                let arg = self.start(ARG);
-                                actual(self);
-                                self.complete(arg);
-                            }
-                            self.expect(RPAREN);
-                            self.complete(args);
+                        if !self.at(RPAREN) {
+                            let arg = self.start(ARG);
+                            actual(self);
+                            self.complete(arg);
                         }
-                    } else {
-                        actual(self);
+                        self.expect(RPAREN);
+                        self.complete(args);
                     }
+                } else if !self.at_any(&[COMMA, RPAREN]) {
+                    actual(self);
                 }
                 self.complete(connection);
                 if !self.eat(COMMA) || self.at(EOF) {

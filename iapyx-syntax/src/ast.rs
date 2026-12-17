@@ -1514,9 +1514,11 @@ impl PortConnection {
         self.is_named() && has_direct_token(&self.0, STAR)
     }
 
-    /// Whether the connection is empty.
+    /// Whether this is a blank ordered connection, possibly with attributes.
     pub fn is_empty(&self) -> bool {
-        self.0.first_token().is_none()
+        self.0
+            .children_with_tokens()
+            .all(|part| part.is_trivia() || part.kind() == ATTRIBUTE)
     }
 
     /// The port's name, for a named connection.
