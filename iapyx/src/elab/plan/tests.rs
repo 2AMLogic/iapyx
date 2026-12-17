@@ -1430,6 +1430,76 @@ fn an_indexed_part_select_of_a_constant_reads_from_its_base_in_either_direction(
     assert_eq!(design.probe_lines().unwrap(), ["top 171 10 21 1 1"]);
 }
 
+#[test]
+fn an_indexed_part_select_uses_wide_integer_operands() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam [3:0] P = 4'b1010;\n",
+        "  localparam [1:-2] NEG = 4'b0010;\n",
+        "  localparam BASE = P[256'd1+:2], WIDTH = P[1+:256'd2];\n",
+        "  localparam SIGNED = NEG[-193'sd1+:129'sd2];\n",
+        "  localparam OUTSIDE = P[256'h100000000000000000000000000000001+:2];\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, expected) in [
+        ("BASE", "01"),
+        ("WIDTH", "01"),
+        ("SIGNED", "01"),
+        ("OUTSIDE", "xx"),
+    ] {
+        assert_eq!(binary(&design, "top", name), expected, "{name}");
+    }
+}
+
+#[test]
+fn an_indexed_part_select_keeps_its_width_at_overflowing_endpoints() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam [3:0] P = 4'b1010;\n",
+        "  localparam MAXIMUM = 128'sh7fffffffffffffffffffffffffffffff;\n",
+        "  localparam MINIMUM = 128'sh80000000000000000000000000000000;\n",
+        "  localparam [MAXIMUM:MAXIMUM - 128'sd1] HIGH_EDGE = 2'b10;\n",
+        "  localparam [MINIMUM:MINIMUM + 128'sd1] LOW_EDGE = 2'b10;\n",
+        "  localparam UP = P[MAXIMUM+:4], DOWN = P[MINIMUM-:4];\n",
+        "  localparam OVERLAP_UP = HIGH_EDGE[MAXIMUM+:4];\n",
+        "  localparam OVERLAP_DOWN = LOW_EDGE[MINIMUM-:4];\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    assert_eq!(binary(&design, "top", "UP"), "xxxx");
+    assert_eq!(binary(&design, "top", "DOWN"), "xxxx");
+    assert_eq!(binary(&design, "top", "OVERLAP_UP"), "xxx1");
+    assert_eq!(binary(&design, "top", "OVERLAP_DOWN"), "xxx1");
+}
+
+#[test]
+fn an_indexed_part_select_accepts_the_same_maximum_width_as_a_fixed_select() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam [1:0] P = 2'b11;\n",
+        "  localparam INDEXED = P[0+:4194304], FIXED = P[4194303:0];\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    let indexed = &design.parameter(design.roots[0], "INDEXED").unwrap().value;
+    let fixed = &design.parameter(design.roots[0], "FIXED").unwrap().value;
+    assert_eq!(indexed.bits().unwrap().width(), 1 << 22);
+    assert_eq!(indexed, fixed);
+}
+
 /// The width of an indexed part select shall be a positive constant integer
 /// and its base a constant integer (IEEE 1800-2017 §11.5.1). A width that is
 /// zero, negative, unknown or not an integer is an error at the width, and a

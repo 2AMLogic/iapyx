@@ -610,6 +610,8 @@ fn fill(two_state: bool) -> Bit {
     }
 }
 
+const MAX_SELECT_WIDTH: u32 = 1 << 22;
+
 /// `[msb:lsb]`, `[index]`, `[base+:width]` or `[base-:width]` of an integral
 /// constant (IEEE 1364-2005 §5.2.1).
 fn part_select(
@@ -698,21 +700,22 @@ fn indexed_select(
     operands: (&SyntaxNode, &SyntaxNode),
     ascending: bool,
 ) -> Value {
-    let (base, width) = operands;
-    let span = eval(cx, width);
-    if matches!(span, Value::Error) {
+    let (base, width_expr) = operands;
+    let width = eval(cx, width_expr);
+    if matches!(width, Value::Error) {
         return Value::Error;
     }
-    let Some(span) = span.to_i128().filter(|&span| span > 0) else {
+    let Some(width) = indexed_operand(&width).filter(|&width| width > 0) else {
         return invalid(
             cx,
-            width,
+            width_expr,
             "the width of an indexed part select shall be a positive constant integer (IEEE 1800 §11.5.1)",
         );
     };
-    if span >= 1 << 22 {
+    if width > i128::from(MAX_SELECT_WIDTH) {
         return unsupported(cx, select, "a select wider than 2^22 bits");
     }
+    let width = width as u32;
     let index = eval(cx, base);
     let Value::Int(_, _) = index else {
         return if matches!(index, Value::Error) {
@@ -727,21 +730,37 @@ fn indexed_select(
     };
     // A base that is unknown, or too large to name a bit of the constant,
     // gives the default of the base's bits at every position.
-    let Some(start) = index.to_i128() else {
-        return Value::Int(Vec4::filled(span as u32, fill(two_state)), Sign::Unsigned);
+    let Some(start) = indexed_operand(&index) else {
+        return Value::Int(Vec4::filled(width, fill(two_state)), Sign::Unsigned);
     };
-    let span = span - 1;
-    let (low, high) = if ascending {
-        (start, start.saturating_add(span))
+    // Work in bit offsets and carry the explicit width. A saturated offset is
+    // too far outside the vector for any position of a supported select to reach it.
+    let (decl_left, decl_right) = range.unwrap_or((i128::from(bits.width()) - 1, 0));
+    let (offset, increasing) = if decl_left >= decl_right {
+        (start.saturating_sub(decl_right), ascending)
     } else {
-        (start.saturating_sub(span), start)
+        (decl_right.saturating_sub(start), !ascending)
     };
-    let (left, right) = if range.is_none_or(|(left, right)| left >= right) {
-        (high, low)
+    let low = if increasing {
+        offset
     } else {
-        (low, high)
+        offset.saturating_sub(i128::from(width) - 1)
     };
-    select_range(cx, bits, range, two_state, select, left, right)
+    select_bits(bits, low, width, fill(two_state))
+}
+
+/// A wide operand fits when its upper bits are all zero or sign extension.
+fn indexed_operand(value: &Value) -> Option<i128> {
+    match value {
+        Value::Int(bits, sign) if bits.width() > 128 => {
+            let narrow = bits.resized(128, *sign);
+            if narrow.resized(bits.width(), *sign) != *bits {
+                return None;
+            }
+            Value::Int(narrow, *sign).to_i128()
+        }
+        _ => value.to_i128(),
+    }
 }
 
 /// Reports an error of the design at `node`.
@@ -762,36 +781,35 @@ fn select_range(
     right: i128,
 ) -> Value {
     let (decl_left, decl_right) = range.unwrap_or((i128::from(bits.width()) - 1, 0));
-    let offset = |index: i128| {
-        if decl_left >= decl_right {
-            index.saturating_sub(decl_right)
-        } else {
-            decl_right.saturating_sub(index)
-        }
-    };
-    let high = offset(left);
-    let low = offset(right);
     if (decl_left >= decl_right && left < right) || (decl_left < decl_right && left > right) {
         return unsupported(cx, select, "a reversed select of a constant");
     }
     let span = left.abs_diff(right);
-    if span >= 1 << 22 {
+    if span >= u128::from(MAX_SELECT_WIDTH) {
         return unsupported(cx, select, "a select wider than 2^22 bits");
     }
-    let width = span as u32 + 1;
-    let top = i128::from(bits.width()) - 1;
-    let selected = if high < 0 || low > top {
-        Vec4::filled(width, fill(two_state))
+    let low = if decl_left >= decl_right {
+        right.saturating_sub(decl_right)
     } else {
-        // The bits inside the declared range, padded with the default of
-        // the base's bits below bit 0 and above the top (IEEE 1800-2017
-        // §11.5.1).
-        let (in_low, in_high) = (low.max(0), high.min(top));
+        decl_right.saturating_sub(right)
+    };
+    select_bits(bits, low, span as u32 + 1, fill(two_state))
+}
+
+/// Read a fixed number of bits starting at the lowest offset, with padding
+/// outside the vector (IEEE 1800-2017 §11.5.1).
+fn select_bits(bits: &Vec4, low: i128, width: u32, padding: Bit) -> Value {
+    let high = low.saturating_add(i128::from(width) - 1);
+    let top = i128::from(bits.width()) - 1;
+    let (in_low, in_high) = (low.max(0), high.min(top));
+    let selected = if in_low > in_high {
+        Vec4::filled(width, padding)
+    } else {
         let parts = [
-            Vec4::filled((high - in_high) as u32, fill(two_state)),
+            Vec4::filled((high - in_high) as u32, padding),
             bits.part_select(in_high as u32, in_low as u32)
                 .expect("ordered, bounded offsets"),
-            Vec4::filled((in_low - low) as u32, fill(two_state)),
+            Vec4::filled((in_low - low) as u32, padding),
         ];
         Vec4::concat(&parts.iter().collect::<Vec<_>>())
     };
