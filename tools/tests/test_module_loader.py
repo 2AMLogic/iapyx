@@ -1,8 +1,9 @@
 """tools/module_loader.py, the by-path loader the tools share: a script comes
 back as a module under the name it is given, every tool that loads another by
 path takes the loader from here and leaves the import path as it found it, and
-no Python source under tools/ makes a module from a spec on its own."""
+no project Python source under tools/ makes a module from a spec on its own."""
 
+import os
 import shutil
 import sys
 import tempfile
@@ -26,17 +27,18 @@ SCRIPTS = {
 NEEDS_TOMLLIB = "tools/corpus/corpus and tools/bench/bench import tomllib (Python 3.11)"
 
 
-def python_sources():
-    """Every Python source under tools/: the modules and the scripts that
-    have no suffix."""
-    for path in sorted(TOOLS.rglob("*")):
-        if (
-            path.is_file()
-            and not path.is_symlink()
-            and path.suffix in ("", ".py")
-            and "__pycache__" not in path.parts
-        ):
-            yield path
+def python_sources(root):
+    """Find modules and extensionless scripts outside virtual environments."""
+    for directory, subdirs, files in os.walk(root):
+        if "pyvenv.cfg" in files:
+            subdirs.clear()
+            continue
+        if "__pycache__" in subdirs:
+            subdirs.remove("__pycache__")
+        for name in files:
+            path = Path(directory) / name
+            if path.suffix in ("", ".py") and not path.is_symlink() and path.is_file():
+                yield path
 
 
 class LoadModuleTest(unittest.TestCase):
@@ -80,10 +82,21 @@ class CallersTest(unittest.TestCase):
 
 
 class WrittenOnceTest(unittest.TestCase):
+    def test_scan_includes_commands_and_skips_nested_virtual_environments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp) / "corpus"
+            env = tool / "local-python"
+            (env / "lib").mkdir(parents=True)
+            (env / "pyvenv.cfg").touch()
+            (env / "lib" / "vendored.py").touch()
+            command = tool / "corpus"
+            command.touch()
+            self.assertEqual(list(python_sources(Path(tmp))), [command])
+
     def test_a_module_is_loaded_by_path_in_one_place_under_tools(self):
         found = [
             str(path.relative_to(TOOLS))
-            for path in python_sources()
+            for path in python_sources(TOOLS)
             if path != Path(__file__).resolve()
             and "module_from_spec" in path.read_text(encoding="utf-8", errors="replace")
         ]
