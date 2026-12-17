@@ -20,7 +20,8 @@ use iapyx_syntax::SyntaxKind::*;
 use super::build::Builder;
 use super::path::{Link, Path, Segment};
 use super::symbol::{
-    Element as DesignElement, ElementKind, Export, Instance, Scope, ScopeKind, Symbol, SymbolKind,
+    Direction, Element as DesignElement, ElementKind, Export, Instance, Scope, ScopeKind, Symbol,
+    SymbolKind, WildcardImport,
 };
 use super::{
     opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, Site, SymbolId,
@@ -51,6 +52,10 @@ impl Use {
             file,
             start: node.text_range().start,
         }
+    }
+
+    fn follows(self, file: FileId, declaration: &SyntaxNode) -> bool {
+        (file, declaration.text_range().start) < (self.file, self.start)
     }
 }
 
@@ -695,7 +700,7 @@ fn declared_before(t: &Tables, scope: ScopeId, symbol: SymbolId, used: Option<Us
         return true;
     };
     let declaration = &t.symbols[symbol];
-    if declaration.scope != scope {
+    if declaration.scope != scope || used.follows(declaration.file, &declaration.node) {
         return true;
     }
     let global = |element: ElementId| {
@@ -711,9 +716,43 @@ fn declared_before(t: &Tables, scope: ScopeId, symbol: SymbolId, used: Option<Us
         SymbolKind::Element(element) => {
             t.scopes[scope].kind == ScopeKind::Unit && !global(*element)
         }
-        _ => t.scopes[scope].kind == ScopeKind::Unit,
+        _ if t.scopes[scope].kind == ScopeKind::Unit => true,
+        // §26.3 searches for a locally visible declaration at the reference.
+        // A later parameter or type cannot hide an available wildcard name.
+        // In the absence of a matching import, retain ordinary forward lookup.
+        SymbolKind::Param { .. }
+        | SymbolKind::TypeParam { .. }
+        | SymbolKind::Typedef { .. }
+        | SymbolKind::EnumLiteral
+        | SymbolKind::Event
+        | SymbolKind::Specparam
+        | SymbolKind::Nettype
+        | SymbolKind::Genvar => t.scopes[scope]
+            .wildcard_imports
+            .iter()
+            .any(|import| wildcard_candidate(t, import, &declaration.name, Some(used)).is_some()),
+        _ => false,
     };
-    !ordered || (declaration.file, declaration.node.text_range().start) < (used.file, used.start)
+    !ordered
+}
+
+fn wildcard_candidate(
+    t: &Tables,
+    import: &WildcardImport,
+    name: &str,
+    used: Option<Use>,
+) -> Option<(ElementId, SymbolId)> {
+    if used.is_some_and(|used| !used.follows(import.file, &import.node)) {
+        return None;
+    }
+    let package = import.package?;
+    Some((package, exported(t, package, name)?))
+}
+
+/// The immediate packages through which this scope imported the same symbol.
+struct WildcardBinding {
+    scope: ScopeId,
+    packages: Vec<ElementId>,
 }
 
 /// Finds the simple name `name` as seen from `start`: each scope up to
@@ -726,13 +765,13 @@ fn lookup(
     start: ScopeId,
     name: &str,
     used: Option<Use>,
-) -> Result<(ScopeId, SymbolId), Miss> {
+) -> Result<(SymbolId, Option<WildcardBinding>), Miss> {
     let mut scope = Some(start);
     let mut later = None;
     while let Some(id) = scope {
         if let Some(&symbol) = t.scopes[id].symbols.get(name) {
             if declared_before(t, id, symbol, used) {
-                return Ok((id, symbol));
+                return Ok((symbol, None));
             }
             later = later.or(Some(symbol));
         }
@@ -741,26 +780,30 @@ fn lookup(
             .and_then(|element| t.elements[element].base)
         {
             if let Some(member) = t.class_member(base, name) {
-                return Ok((id, member));
+                return Ok((member, None));
             }
         }
         let mut found: Vec<(ElementId, SymbolId)> = Vec::new();
         for import in &t.scopes[id].wildcard_imports {
-            if let Some(package) = import.package {
-                if let Some(symbol) = exported(t, package, name) {
-                    if !found.iter().any(|&(_, other)| other == symbol) {
-                        found.push((package, symbol));
-                    }
+            if let Some(candidate) = wildcard_candidate(t, import, name, used) {
+                if !found.contains(&candidate) {
+                    found.push(candidate);
                 }
             }
         }
-        if found.len() == 1 {
-            return Ok((id, found[0].1));
-        }
-        if found.len() > 1 {
-            return Err(Miss::Ambiguous(
-                found.iter().map(|&found| found.0).collect(),
-            ));
+        if let Some(&(_, symbol)) = found.first() {
+            let unambiguous = found.iter().all(|&(_, candidate)| candidate == symbol);
+            let packages = found.into_iter().map(|(package, _)| package).collect();
+            if unambiguous {
+                return Ok((
+                    symbol,
+                    Some(WildcardBinding {
+                        scope: id,
+                        packages,
+                    }),
+                ));
+            }
+            return Err(Miss::Ambiguous(packages));
         }
         scope = t.scopes[id].parent;
     }
@@ -825,6 +868,88 @@ fn import_parts(item: &SyntaxNode) -> (Option<String>, Option<String>, bool) {
     (package, rest, wildcard)
 }
 
+struct MethodArgument {
+    name: String,
+    direction: &'static str,
+    default: Option<SyntaxNode>,
+}
+
+fn method_arguments(node: &SyntaxNode) -> Vec<MethodArgument> {
+    let mut arguments = Vec::new();
+    let mut direction = "input";
+    for list in node
+        .children()
+        .filter(|n| matches!(n.kind(), ARG_LIST | BLOCK_ITEM))
+    {
+        for port in list.child_nodes(TF_PORT).map(ast::TfPort::from_syntax) {
+            if let Some(explicit) = port.direction().and_then(Direction::parse) {
+                direction = if port.is_const() {
+                    "const ref"
+                } else {
+                    explicit.as_str()
+                };
+            }
+            if let Some(name) = port.name() {
+                arguments.push(MethodArgument {
+                    name: name.to_owned(),
+                    direction,
+                    default: port.default_value(),
+                });
+            }
+        }
+    }
+    arguments
+}
+
+/// IEEE 1800 §8.24 permits omitting a prototype default. A default repeated
+/// in the definition must be syntactically identical.
+fn method_argument_mismatch(
+    method: &str,
+    prototype: &SyntaxNode,
+    definition: &SyntaxNode,
+) -> Option<String> {
+    fn tokens(node: &SyntaxNode) -> impl Iterator<Item = &str> {
+        node.descendant_tokens()
+            .filter(|token| !token.is_trivia())
+            .map(|token| node.text_at(token.text_range()))
+    }
+
+    let declared = method_arguments(prototype);
+    let given = method_arguments(definition);
+    if given.len() != declared.len() {
+        return Some(format!(
+            "declares {} arguments where the prototype of `{method}` declares {}",
+            given.len(),
+            declared.len()
+        ));
+    }
+    for (given, declared) in given.iter().zip(declared) {
+        let name = &given.name;
+        if *name != declared.name {
+            return Some(format!(
+                "declares the argument `{name}` where the prototype of `{method}` declares `{}`",
+                declared.name
+            ));
+        }
+        if given.direction != declared.direction {
+            return Some(format!(
+                "declares argument `{name}` with direction `{}` where the prototype declares `{}`",
+                given.direction, declared.direction
+            ));
+        }
+        if let Some(default) = &given.default {
+            if !declared
+                .default
+                .as_ref()
+                .is_some_and(|other| tokens(default).eq(tokens(other)))
+            {
+                return Some(format!("specifies a default for argument `{name}` without an identical default in the prototype"));
+            }
+        }
+    }
+    None
+}
+
 impl Builder {
     fn tables(&self) -> Tables<'_> {
         Tables {
@@ -843,7 +968,6 @@ impl Builder {
             self.unit,
             false,
         ));
-        self.resolve_out_of_block();
         // Finish each package before its consumers. An actual use in its
         // body can make a wildcard candidate eligible for re-export (§26.6).
         let mut package_scopes = vec![Vec::new(); self.elements.len()];
@@ -934,7 +1058,7 @@ impl Builder {
     /// declaration shall follow the class and be in the scope of the class,
     /// shall match the prototype, and shall be the only one for the method.
     /// Each it is not is reported at the declaration.
-    fn resolve_out_of_block(&mut self) {
+    pub(super) fn resolve_out_of_block(&mut self) {
         for (scope, file, node, kind) in std::mem::take(&mut self.out_of_block) {
             let Some(name) = node.child_node(NAME) else {
                 continue;
@@ -1047,44 +1171,12 @@ impl Builder {
                 );
                 continue;
             }
-            // "The out-of-block method declaration shall match the prototype
-            // declaration exactly" (§8.24): the arguments, by name and in
-            // number.
-            let arguments = |node: &SyntaxNode| -> Vec<String> {
-                node.child_node(ARG_LIST)
-                    .map(|list| {
-                        list.child_nodes(TF_PORT)
-                            .filter_map(|port| {
-                                ast::TfPort::from_syntax(port).name().map(str::to_owned)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            let prototype_arguments = arguments(&in_class);
-            let arguments = arguments(&node);
-            if prototype_arguments.len() != arguments.len() {
+            if let Some(difference) = method_argument_mismatch(method, &in_class, &node) {
                 self.error(
                     file,
                     at,
                     format!(
-                        "`{written}` declares {} arguments where the prototype of `{method}` declares {}; the declaration outside the class shall match the prototype ({written})",
-                        arguments.len(),
-                        prototype_arguments.len()
-                    ),
-                );
-                continue;
-            }
-            let other = arguments
-                .iter()
-                .zip(&prototype_arguments)
-                .find(|(given, declared)| given != declared);
-            if let Some((given, declared)) = other {
-                self.error(
-                    file,
-                    at,
-                    format!(
-                        "`{written}` declares the argument `{given}` where the prototype of `{method}` declares `{declared}`; the declaration outside the class shall match the prototype ({written})"
+                        "`{written}` {difference}; the declaration outside the class shall match the prototype ({written})"
                     ),
                 );
                 continue;
@@ -1111,57 +1203,38 @@ impl Builder {
     /// The simple name `name` as seen from `scope`; `used` is where, so
     /// that a declaration which follows the use is not found.
     fn lookup(&mut self, scope: ScopeId, name: &str, used: Option<Use>) -> Result<SymbolId, Miss> {
-        let (source, symbol) = lookup(&self.tables(), scope, name, used)?;
-        if self.scopes[source].kind == ScopeKind::Package
-            && !self.scopes[source].symbols.contains_key(name)
-        {
-            let packages: Vec<_> = self.scopes[source]
-                .wildcard_imports
-                .iter()
-                .filter_map(|i| i.package)
-                .filter(|&p| exported(&self.tables(), p, name) == Some(symbol))
-                .collect();
-            for package in packages {
-                self.scopes[source]
-                    .imported
-                    .entry(package)
-                    .or_default()
-                    .insert(name.to_owned(), symbol);
+        let (symbol, wildcard) = lookup(&self.tables(), scope, name, used)?;
+        if let Some(binding) = wildcard {
+            if let Some(used) = used {
+                self.later_declaration(binding.scope, name, binding.packages[0], used);
             }
-        }
-        if let Some(used) = used {
-            self.later_declaration(source, name, symbol, used);
+            if self.scopes[binding.scope].kind == ScopeKind::Package {
+                for package in binding.packages {
+                    self.scopes[binding.scope]
+                        .imported
+                        .entry(package)
+                        .or_default()
+                        .insert(name.to_owned(), symbol);
+                }
+            }
         }
         Ok(symbol)
     }
 
     /// "If a wildcard imported symbol is made locally visible in a scope, any
     /// later locally visible declaration of the same name in that scope shall
-    /// be illegal" (IEEE 1800 §26.3). A reference at `used` binds `symbol`,
-    /// which a wildcard import of `source` made visible, while `source`
+    /// be illegal" (IEEE 1800 §26.3). A reference at `used` binds a symbol
+    /// from the wildcard import of `package` in `source`, while `source`
     /// declares `name` after the reference: that declaration is reported
     /// once, where it is written, naming the reference.
-    fn later_declaration(&mut self, source: ScopeId, name: &str, symbol: SymbolId, used: Use) {
-        if self.symbols[symbol].scope == source {
-            return;
-        }
+    fn later_declaration(&mut self, source: ScopeId, name: &str, package: ElementId, used: Use) {
         let Some(&later) = self.scopes[source].symbols.get(name) else {
             return;
         };
-        if self.symbols[later].scope != source
-            || declared_before(&self.tables(), source, later, Some(used))
-        {
-            return;
-        }
         if !self.shadowed_imports.insert(later) {
             return;
         }
-        let package = self.scopes[source]
-            .wildcard_imports
-            .iter()
-            .filter_map(|import| import.package)
-            .find(|&package| exported(&self.tables(), package, name) == Some(symbol));
-        let package = package.map_or(String::new(), |package| self.elements[package].name.clone());
+        let package = &self.elements[package].name;
         let range = self.symbols[later].node.text_range();
         let file = self.symbols[later].file;
         let reference = self.position(used.file, super::TextRange::new(used.start, used.start));
@@ -1351,7 +1424,7 @@ impl Builder {
                     item.clone(),
                 ));
                 if let Some(member) = member {
-                    // A named export is itself a use of a wildcard candidate.
+                    // A named export is a use and may precede its import (§26.6).
                     let binding = self.lookup(scope, &member, None).ok();
                     let actual = self.scopes[scope]
                         .imported
@@ -1896,8 +1969,8 @@ impl Builder {
         };
         self.walk(scope, file, &node);
         // The body of a method written outside its class (§8.24).
-        if let Some((body, _)) = self.out_of_block_bodies.get(&scope).cloned() {
-            self.walk(scope, file, &body);
+        if let Some((body, body_file)) = self.out_of_block_bodies.get(&scope).cloned() {
+            self.walk(scope, body_file, &body);
         }
     }
 
@@ -5141,7 +5214,7 @@ pub(crate) fn lookup_lexical(
     scope: ScopeId,
     name: &str,
 ) -> Result<SymbolId, Miss> {
-    lookup(&design.tables(), scope, name, None).map(|(_, symbol)| symbol)
+    lookup(&design.tables(), scope, name, None).map(|(symbol, _)| symbol)
 }
 
 /// The design element named `name` at the compilation unit.

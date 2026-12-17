@@ -748,6 +748,82 @@ fn a_declaration_after_a_wildcard_import_was_made_visible_is_reported() {
     one_error(&design, &["b.sv:1:5: error: `v` is declared after a reference made it locally visible from package `p` by wildcard import: a later declaration of the name in the scope is illegal (the reference is at a.sv:1:66)"]);
 }
 
+#[test]
+fn a_wildcard_import_only_participates_after_its_declaration() {
+    let design = resolve(concat!(
+        "int v = 1; package p; int v = 2; endpackage\n",
+        "module top; int w = v; import p::*; int v = 3; endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "v"),
+        Target::Symbol(design.symbols_of(design.unit())["v"])
+    );
+
+    // Only the first import is in scope at the reference, even across files.
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog(
+            "a.sv",
+            concat!(
+                "package a; int v; endpackage package b; int v; endpackage\n",
+                "import a::*; int w = v;"
+            ),
+        ),
+        SourceFile::systemverilog("b.sv", "import b::*;"),
+    ]);
+    clean(&design);
+    assert_eq!(
+        target(&design, "v"),
+        Target::Symbol(design.symbols_of(body(&design, "a"))["v"])
+    );
+
+    // A named export may precede its matching import (§26.6).
+    let design = resolve(concat!(
+        "package p; parameter V = 1; endpackage\n",
+        "package q; export p::V; import p::*; endpackage\n",
+        "module top; localparam int R = q::V; endmodule",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "q::V"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["V"])
+    );
+}
+
+#[test]
+fn a_later_module_parameter_conflicts_with_a_wildcard_use() {
+    let design = resolve(concat!(
+        "package p; parameter int V = 1; endpackage\n",
+        "module top; import p::*; localparam int R = V;\n",
+        "localparam int V = 2; endmodule",
+    ));
+    one_error(
+        &design,
+        &[
+            "t.sv:3:16:",
+            "locally visible from package `p`",
+            "the reference is at 2:45",
+        ],
+    );
+    assert_eq!(
+        target(&design, "V"),
+        Target::Symbol(design.symbols_of(body(&design, "p"))["V"])
+    );
+}
+
+#[test]
+fn an_inherited_member_does_not_activate_a_wildcard_import() {
+    let design = resolve(concat!(
+        "class Base; int v; endclass\n",
+        "class Derived extends Base; function int f(); return v; endfunction int v; endclass",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "v"),
+        Target::Symbol(design.symbols_of(body(&design, "Base"))["v"])
+    );
+}
+
 // ---- hierarchical names (§25.3, §25.4)
 
 #[test]
@@ -2045,7 +2121,7 @@ fn an_index_of_an_array_of_interface_ports_the_plan_cannot_read_is_not_compared(
     ] {
         clean(&resolve(&format!(
             "interface bus; wire x; endinterface\n{prefix}\
-             module leaf(interface p[N]); {imported}wire w = p[I].x; endmodule\n{top}"
+             module leaf {imported}(interface p[N]); wire w = p[I].x; endmodule\n{top}"
         )));
     }
 }
@@ -5394,6 +5470,83 @@ fn a_method_declared_outside_its_class_is_read_in_the_class() {
     ));
     clean(&design);
     assert!(matches!(target(&design, "c.t"), Target::Member(_)));
+}
+
+#[test]
+fn an_external_method_resolves_locals_and_reports_errors_in_its_definition_file() {
+    let design = Design::resolve(vec![
+        SourceFile::systemverilog(
+            "class.sv",
+            "class C; extern function int f(int arg); endclass",
+        ),
+        SourceFile::systemverilog(
+            "body.sv",
+            concat!(
+                "function int C::f(int arg);\n",
+                "  int value = arg;\n",
+                "  return value + missing;\n",
+                "endfunction"
+            ),
+        ),
+    ]);
+    one_error(&design, &["body.sv:3:18:", "`missing` is not declared"]);
+    let method = design.symbols_of(body(&design, "C"))["f"];
+    let locals = design.symbols_of(design.symbol(method).members.unwrap());
+    for name in ["arg", "value"] {
+        let reference = reference(&design, name);
+        assert_eq!(reference.file, 1);
+        assert_eq!(reference.target, Some(Target::Symbol(locals[name])));
+    }
+}
+
+#[test]
+fn the_class_lists_blocks_declared_in_its_external_methods() {
+    let design = resolve(concat!(
+        "class C; extern task t(); endclass\n",
+        "task C::t(); begin : b int x; end endtask",
+    ));
+    clean(&design);
+    let class = design.element("C").unwrap();
+    let method = design
+        .symbol(design.symbols_of(class.scope)["t"])
+        .members
+        .unwrap();
+    let block = design
+        .scopes()
+        .iter()
+        .position(|s| s.name.as_deref() == Some("b"))
+        .unwrap();
+    assert_eq!(design.scopes()[block].parent, Some(method));
+    assert_eq!(class.scopes, [class.scope, method, block]);
+}
+
+#[test]
+fn external_methods_match_argument_directions_and_written_defaults() {
+    for (prototype, definition, message) in [
+        ("input int x", "output int x", "direction"),
+        ("output int x, y", "output int x, input int y", "direction"),
+        ("const ref int x", "ref int x", "direction"),
+        ("int x = 1", "int x = 2", "default"),
+        ("int x", "int x = 1", "default"),
+        ("int x = 1 + 1", "int x = 2", "default"),
+    ] {
+        let design = resolve(&format!(
+            "class C; extern task t({prototype}); endclass\ntask C::t({definition}); endtask"
+        ));
+        one_error(&design, &["t.sv:2:6:", "C::t", message]);
+    }
+
+    for (prototype, definition) in [
+        ("int x = 2", "input int x"),
+        ("input int x = const'(1)", "int x"),
+        ("int x = 1 + 1", "int x = 1/*same expression*/+1"),
+        ("output int x, y", "output int x, output int y"),
+        ("input int x", "int x"),
+    ] {
+        clean(&resolve(&format!(
+            "class C; extern task t({prototype}); endclass\ntask C::t({definition}); endtask"
+        )));
+    }
 }
 
 #[test]

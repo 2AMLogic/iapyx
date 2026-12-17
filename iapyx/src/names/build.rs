@@ -218,6 +218,7 @@ impl Builder {
         for (element, owner, item) in std::mem::take(&mut builder.modport_items) {
             builder.define_modport(element, owner, &item);
         }
+        builder.resolve_out_of_block();
         builder.index_scopes();
         builder.resolve();
         builder.diagnostics.sort_by(|a, b| {
