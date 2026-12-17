@@ -346,6 +346,23 @@ class LoadPinsTest(unittest.TestCase):
                 )
             )
 
+    def test_an_unknown_key_is_checked_after_the_whole_file_so_a_later_line_wins(self):
+        broken = (VALID + "[iverilog]\n").replace("\n\n", '\nflags = "--foo"\n\n')
+        with self.assertRaisesRegex(self.error, r"line 11: duplicate \[iverilog\]"):
+            self.load(broken)
+
+    def test_of_two_lines_it_cannot_read_the_first_is_reported(self):
+        broken = VALID.replace('version = "12.0"', "version = 12.0").replace(
+            'version = "5.000"', "version = 5.000"
+        )
+        with self.assertRaisesRegex(self.error, "line 2: expected"):
+            self.load(broken)
+
+    def test_a_line_it_cannot_read_is_reported_before_a_duplicate_section_below_it(self):
+        broken = VALID.replace('version = "12.0"', "version = 12.0") + "[iverilog]\n"
+        with self.assertRaisesRegex(self.error, "line 2: expected"):
+            self.load(broken)
+
 
 class RealPinsTest(unittest.TestCase):
     def test_pins_file_is_valid_and_covers_both_references(self):
