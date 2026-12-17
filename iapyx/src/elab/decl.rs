@@ -980,8 +980,9 @@ fn scalar(value: &Const) -> Value {
 
 impl RangeConstants<'_, '_> {
     /// The parameter a name denotes in the declaration's scope, with its
-    /// declared packed bounds; reports nothing.
-    fn parameter(&mut self, name: &str) -> Option<(Value, Option<(i128, i128)>)> {
+    /// declared packed bounds and whether its type is two-state; reports
+    /// nothing.
+    fn parameter(&mut self, name: &str) -> Option<eval::Constant> {
         let design = self.elaborator.design();
         self.elaborator.lookup(self.ctx, name).and_then(|id| {
             let object = design.object(id);
@@ -989,21 +990,24 @@ impl RangeConstants<'_, '_> {
                 return None;
             };
             let ty = design.r#type(object.ty);
-            let range = ty
-                .packed
-                .first()
-                .map(|dim| (i128::from(dim.left), i128::from(dim.right)));
-            Some((constant_value(design, ty, value.as_ref()), range))
+            Some(eval::Constant {
+                value: constant_value(design, ty, value.as_ref()),
+                range: ty
+                    .packed
+                    .first()
+                    .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
+                two_state: !ty.element.is_four_state(),
+            })
         })
     }
 }
 
 impl eval::Constants for RangeConstants<'_, '_> {
     fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.parameter(name).map(|(value, _)| value)
+        self.parameter(name).map(|constant| constant.value)
     }
 
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<eval::Constant> {
         let constant = self.parameter(name);
         if constant.is_none() {
             // A declaration range cannot use a specparam's value (IEEE 1800 §6.20.5).

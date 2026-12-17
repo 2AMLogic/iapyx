@@ -16,7 +16,7 @@ use iapyx_syntax::ast::AstNode;
 use iapyx_syntax::SyntaxKind::CALL;
 use iapyx_syntax::SyntaxNode;
 
-use super::eval::{self, unescape, Constants};
+use super::eval::{self, unescape, Constant, Constants};
 use super::value::Value;
 use super::{render_path, Parameter, Plan, ScopeId, ScopeKind, Specparam};
 
@@ -210,13 +210,20 @@ struct Reader<'a> {
     scope: ScopeId,
 }
 
+/// A parameter of a finished plan, as a constant expression reads it.
+fn parameter(parameter: &Parameter) -> Constant {
+    Constant {
+        value: parameter.value.clone(),
+        range: parameter.packed_range,
+        two_state: parameter.ty.two_state(),
+    }
+}
+
 impl Constants for Reader<'_> {
-    fn constant(&mut self, name: &str, _at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+    fn constant(&mut self, name: &str, _at: &SyntaxNode) -> Option<Constant> {
         match named(self.design, self.scope, &super::simple_name(name)) {
-            Some(Named::Index(value)) => Some((Value::integer(value), None)),
-            Some(Named::Parameter(parameter)) => {
-                Some((parameter.value.clone(), parameter.packed_range))
-            }
+            Some(Named::Index(value)) => Some(Constant::index(value)),
+            Some(Named::Parameter(found)) => Some(parameter(found)),
             _ => None,
         }
     }
@@ -228,16 +235,10 @@ impl Probe<'_> {
     /// The constant a name denotes in the scope, or in the generate blocks
     /// that enclose it: a loop index at its iteration, a parameter, or a
     /// specparam, which a process expression may read.
-    fn find(
-        &mut self,
-        name: &str,
-        at: Option<&SyntaxNode>,
-    ) -> Option<(Value, Option<(i128, i128)>)> {
+    fn find(&mut self, name: &str, at: Option<&SyntaxNode>) -> Option<Constant> {
         match named(self.design, self.scope, &super::simple_name(name)) {
-            Some(Named::Index(value)) => Some((Value::integer(value), None)),
-            Some(Named::Parameter(parameter)) => {
-                Some((parameter.value.clone(), parameter.packed_range))
-            }
+            Some(Named::Index(value)) => Some(Constant::index(value)),
+            Some(Named::Parameter(found)) => Some(parameter(found)),
             Some(Named::Specparam { specparam, file }) => {
                 let scope = &self.design.scopes[self.scope];
                 if let Some(at) = at {
@@ -247,10 +248,18 @@ impl Probe<'_> {
                         super::loc(scope.file, at.text_range()),
                     ) {
                         self.errors.push(error);
-                        return Some((Value::Error, None));
+                        return Some(Constant {
+                            value: Value::Error,
+                            range: None,
+                            two_state: false,
+                        });
                     }
                 }
-                Some((specparam.value.clone(), specparam.ty.range()))
+                Some(Constant {
+                    value: specparam.value.clone(),
+                    range: specparam.ty.range(),
+                    two_state: specparam.ty.two_state(),
+                })
             }
             None => None,
         }
@@ -258,7 +267,7 @@ impl Probe<'_> {
 }
 
 impl Constants for Probe<'_> {
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant> {
         let found = self.find(name, Some(at));
         if found.is_none() {
             self.report(
@@ -273,7 +282,7 @@ impl Constants for Probe<'_> {
     }
 
     fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.find(name, None).map(|(value, _)| value)
+        self.find(name, None).map(|constant| constant.value)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {
