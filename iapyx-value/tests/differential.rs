@@ -24,6 +24,9 @@ use std::process::Command;
 use iapyx_value::strength::{resolve, Drive, Driver, Strength};
 use iapyx_value::{width, Bit, Sign, Vec4};
 
+#[path = "../../tools/oracle/iverilog.rs"]
+mod oracle_iverilog;
+
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
 
@@ -540,31 +543,7 @@ impl Drop for Scratch {
 }
 
 fn run_iverilog(dir: &Scratch, source: &str) -> String {
-    let sv = dir.0.join("top.v");
-    fs::write(&sv, source).unwrap();
-    let out = Command::new("iverilog")
-        .args(["-g2012", "-o"])
-        .arg(dir.0.join("top.vvp"))
-        .arg(&sv)
-        .output()
-        .expect("run iverilog");
-    assert!(
-        out.status.success(),
-        "iverilog failed:\n{}\nsource:\n{}",
-        String::from_utf8_lossy(&out.stderr),
-        source.lines().take(60).collect::<Vec<_>>().join("\n")
-    );
-    let out = Command::new("vvp")
-        .arg("-n")
-        .arg(dir.0.join("top.vvp"))
-        .output()
-        .expect("run vvp");
-    assert!(
-        out.status.success(),
-        "vvp failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    oracle_iverilog::run(&dir.0, "top", source, 60)
 }
 
 fn run_verilator(dir: &Scratch, source: &str) -> String {
