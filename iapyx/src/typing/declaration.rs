@@ -392,15 +392,18 @@ impl Evaluator<'_> {
                 (_, other) => other,
             };
         }
-        let sign = signing.unwrap_or_else(|| ty.sign().unwrap_or_default());
+        // A packed array is unsigned unless it is declared signed, whatever
+        // the sign of its element (IEEE 1800-2017 §7.4.1). The new dimensions
+        // join an element of the same sign; otherwise the element keeps its
+        // own sign beneath the array, and the two are distinct types
+        // (§6.22.1(f)).
+        let sign = signing.unwrap_or_default();
         match ty {
-            DataType::Vector(mut vector) => {
-                vector.sign = sign;
+            DataType::Vector(mut vector) if vector.sign == sign => {
                 vector.dims.splice(..0, dims.iter().copied());
                 DataType::Vector(vector)
             }
-            DataType::PackedArray(mut array) => {
-                array.sign = sign;
+            DataType::PackedArray(mut array) if array.sign == sign => {
                 array.dims.splice(..0, dims.iter().copied());
                 DataType::PackedArray(array)
             }

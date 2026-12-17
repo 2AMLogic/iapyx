@@ -2681,6 +2681,44 @@ fn struct_pattern_keys_preserve_packed_array_types() {
     assert_eq!(eval_sv(&scope, "P.nested").to_i128(), Some(6));
 }
 
+/// A packed array is unsigned unless it is declared signed, and the sign of
+/// its element stays with the element, so `nibble_t [1:0]` and
+/// `logic signed [1:0][3:0]` are distinct keys (§7.4.1, §6.22.1(f)).
+#[test]
+fn struct_pattern_keys_keep_array_and_element_signing_apart() {
+    let scope = scope_of_sv(
+        "typedef logic signed [3:0] nibble_t; \
+         typedef nibble_t [1:0] named_t; \
+         typedef logic signed [1:0][3:0] direct_t; \
+         typedef struct { named_t n; direct_t d; } pair_t; \
+         localparam pair_t P = '{named_t: 1, direct_t: 2};",
+    );
+    assert_eq!(eval_sv(&scope, "P.n").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "P.d").to_i128(), Some(2));
+
+    // An array of a signed element is unsigned: the top bit is not a sign.
+    let scope = scope_of_sv(
+        "typedef struct packed signed { logic [3:0] x; } S; typedef S [1:0] SS; \
+         typedef union packed signed { logic [3:0] x; } V; typedef V [1:0] VV; \
+         typedef enum logic signed [3:0] { Low } E; typedef E [1:0] EE; \
+         typedef logic signed [3:0] N; typedef N [1:0] NN; \
+         typedef struct { SS s; VV v; EE e; NN n; } T; \
+         localparam T P = '{SS: 8'h80, VV: 8'h80, EE: 8'h80, NN: 8'h80};",
+    );
+    for expr in ["P.s", "P.v", "P.e", "P.n"] {
+        assert_eq!(
+            typed_sv(&scope, expr).sign(),
+            Some(Sign::Unsigned),
+            "{expr}"
+        );
+        assert_eq!(
+            eval_sv(&scope, &format!("{expr} < 0")).to_i128(),
+            Some(0),
+            "{expr}"
+        );
+    }
+}
+
 /// A constant function gives a local struct the same initializer semantics
 /// with a data type as a key: in the initializer of a declaration and in an
 /// assignment of the whole struct. An argument and a constant of the scope
