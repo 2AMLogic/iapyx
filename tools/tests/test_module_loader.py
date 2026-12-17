@@ -23,6 +23,7 @@ SCRIPTS = {
     "conformance": TOOLS / "conformance" / "conformance",
     "bench": TOOLS / "bench" / "bench",
     "cocotb_profile": TOOLS / "cocotb-profile" / "cocotb_profile.py",
+    "cocotb_run": TOOLS / "corpus" / "cocotb_run.py",
 }
 NEEDS_TOMLLIB = "tools/corpus/corpus and tools/bench/bench import tomllib (Python 3.11)"
 

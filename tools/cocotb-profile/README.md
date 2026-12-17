@@ -16,6 +16,7 @@ The results, their record and their limits are in
 | `data/` | the samples the document's tables are computed from |
 | `tests/` | the split's arithmetic, the installer, and the document against `data/`; they need no simulator |
 | `../module_loader.py` | the loader `run` uses to load `tools/corpus/corpus` as a module, by path; [`tools/tests`](../tests) tests it |
+| `../cocotb_build.py` | the cocotb build call that `build` and `test` make, shared with [`tools/corpus`](../corpus/README.md)'s `cocotb_run.py`: the recipe's sources, includes, defines, parameters and top, and Verilator's `--timing`, so a profiled bench is built as the corpus builds it; [`tools/corpus/tests`](../corpus/tests) checks that both runner entry points make it |
 
 ## How it measures
 
