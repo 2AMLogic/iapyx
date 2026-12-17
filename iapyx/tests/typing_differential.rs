@@ -605,6 +605,14 @@ fn systemverilog_cases() -> Vec<Case> {
         "AGNG()",
         "AGNH()",
         "AGNK(1)",
+        "AGWE(1, 5)",
+        "AGWE(0, 50)",
+        "AGWC()",
+        "AGWL()",
+        "AGW2(1, 0)",
+        "AGW2(0, 1)",
+        "AGWT()",
+        "AGWB(300)",
         "$size(AGN2, 2)",
         "$left(AGNC, 2)",
         "$right(AGNC, 1)",
@@ -718,7 +726,16 @@ const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t
     function automatic int AGNG(); agg_q_t L = '{1, '{2, 3}}; return L.a * 10 + L.b[1]; endfunction \
     function automatic int AGNH(); int L[2][2]; L = '{'{1, 2}, '{3, 4}}; return L[1][0]; endfunction \
     function automatic int AGNK(input int i); agg_p_t L = '{x: 9, default: '{i, i + 1, i + 2}}; \
-    return L.s.a * 100 + L.s.b * 10 + L.x; endfunction";
+    return L.s.a * 100 + L.s.b * 10 + L.x; endfunction \
+    function automatic int AGWE(input int i, v); int L[3] = '{7, 8, 9}; L[i] = v; return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
+    function automatic int AGWC(); int L[3] = '{7, 8, 9}; L[1] += 3; L[2]++; return L[1] * 10 + L[2]; endfunction \
+    function automatic int AGWL(); int L[4] = '{1, 2, 3, 4}; int s = 0; \
+    for (int i = 0; i < 4; i++) begin L[i] = L[i] * i; s += L[i]; end return s; endfunction \
+    function automatic int AGW2(input int i, j); int L[2][2] = '{'{1, 2}, '{3, 4}}; L[i][j] = 9; \
+    return L[1][0] * 1000 + L[0][1] * 100 + L[1][1] * 10 + L[0][0]; endfunction \
+    function automatic int AGWT(); int L[3] = '{7, 8, 9}; int M[3] = '{1, 1, 1}; M[0] = 4; L = M; \
+    return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
+    function automatic int AGWB(input int v); byte L[2] = '{1, 2}; L[1] = v; return L[1]; endfunction";
 
 const SV_DECLARATIONS: &str = "typedef logic [7:0] byte_t; typedef logic [1:0][3:0] nib_t; \
     typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t; \
@@ -1129,6 +1146,102 @@ const SV: Fixture = Fixture {
                 function automatic logic default_locals(); bit y; return y; endfunction \
                 function automatic int named_args(input int a=2, input int b=3); return 10*a+b; endfunction",
 };
+
+/// Constant functions that assign elements of a local array, in the
+/// notation of IEEE 1800 that both references read where a constant is
+/// needed (IEEE 1364-2005 §10.3.5; IEEE 1800-2017 §13.4). The arrays are
+/// filled element by element, because Icarus Verilog 13.0 does not evaluate
+/// an assignment pattern there, and the element of the two-dimensional array
+/// is written through a literal index, because a variable one makes it
+/// abort. The forms that Verilator alone reads are in [`AGGREGATES`].
+const ELEMENT_WRITES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "",
+    functions: "function automatic int ew_put(input int i, v); int L[3]; L[0] = 7; L[1] = 8; L[2] = 9; L[i] = v; return L[i]; endfunction \
+                function automatic int ew_whole(input int i, v); int L[3]; L[0] = 7; L[1] = 8; L[2] = 9; L[i] = v; \
+                return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
+                function automatic int ew_sum(); int L[4]; int s = 0; L[0] = 1; L[1] = 2; L[2] = 3; L[3] = 4; L[2] = 30; \
+                for (int i = 0; i < 4; i++) s += L[i]; return s; endfunction \
+                function automatic int ew_squares(); int L[4]; int s = 0; \
+                for (int i = 0; i < 4; i++) L[i] = i * i; for (int i = 0; i < 4; i++) s += L[i]; return s; endfunction \
+                function automatic int ew_two_d(); int L[2][2]; L[0][0] = 1; L[0][1] = 2; L[1][0] = 3; L[1][1] = 4; L[1][0] = 9; \
+                return L[1][0] * 1000 + L[0][1] * 100 + L[1][1] * 10 + L[0][0]; endfunction \
+                function automatic int ew_ranged(input int i); int L[5:7]; L[5] = 1; L[6] = 2; L[7] = 3; L[i] = 9; \
+                return L[5] * 100 + L[6] * 10 + L[7]; endfunction \
+                function automatic int ew_descending(input int i); int M[3:1]; M[3] = 1; M[2] = 2; M[1] = 3; M[i] = 9; \
+                return M[3] * 100 + M[2] * 10 + M[1]; endfunction \
+                function automatic int ew_narrow(input int v); byte unsigned L[2]; L[0] = 1; L[1] = 2; L[1] = v; return L[1]; endfunction \
+                function automatic int ew_logic(input logic [3:0] v); logic [3:0] L[2]; L[0] = 4'h3; L[1] = 4'h5; L[1] = v; \
+                return {L[0], L[1]}; endfunction \
+                function automatic int ew_twice(); int L[3]; L[0] = 7; L[1] = 8; L[2] = 9; L[1] = 5; L[1] = 6; return L[1]; endfunction \
+                function automatic int ew_outside(); int L[3]; L[0] = 1; L[1] = 2; L[2] = 3; L[7] = 5; \
+                return L[0] * 100 + L[1] * 10 + L[2]; endfunction",
+};
+
+/// The calls of the constant functions of [`ELEMENT_WRITES`].
+fn element_write_cases() -> Vec<Case> {
+    [
+        "ew_put(1, 5)",
+        "ew_put(0, 50)",
+        "ew_whole(1, 5)",
+        "ew_whole(0, 50)",
+        "ew_whole(2, 300)",
+        "ew_sum()",
+        "ew_squares()",
+        "ew_two_d()",
+        "ew_ranged(6)",
+        "ew_ranged(5)",
+        "ew_descending(2)",
+        "ew_descending(1)",
+        "ew_narrow(300)",
+        "ew_narrow(513)",
+        "ew_logic(8'hFA)",
+        "ew_twice()",
+        "ew_outside()",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
+#[test]
+fn array_element_assignments_match_both_references() {
+    let needs_both = "the run compares constant functions that assign an element of an array with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("elements");
+    let cases = element_write_cases();
+    let source = module(&ELEMENT_WRITES, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "elements", &source)),
+        ("verilator", run_verilator(&dir, "elements", &source)),
+    ] {
+        let (found, count) = compare(name, &ELEMENT_WRITES, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of constant functions that assign an array element, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
 
 #[test]
 fn constant_expressions_match_icarus_verilog() {

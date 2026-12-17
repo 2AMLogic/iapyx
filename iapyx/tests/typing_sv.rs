@@ -2086,47 +2086,148 @@ fn a_constant_function_reads_an_element_of_an_array() {
         "{:?}",
         diagnostics.messages()
     );
-    // Assigning an element in a constant function is not read yet, and is
-    // reported at the select `[0]` that names the element.
-    let source = "module m;\nfunction automatic int put(); int L[2] = '{1, 2}; L[0] = 5; return L[0]; endfunction\nlocalparam P = put();\nendmodule\n";
-    let parse = iapyx_syntax::Language::SystemVerilog.parse(source);
-    let mut scope = MapScope::new();
-    let mut diagnostics = Diagnostics::new();
-    for item in common::module_items(&parse) {
-        scope.add_item(&item, &mut diagnostics);
+}
+
+/// A constant function assigns an element of one of its arrays: the element
+/// the index names in the declared range takes the value, converted to the
+/// element type, and the other elements keep theirs. A select inside the
+/// element writes its bits, a compound assignment and `++` read the element
+/// first, and a whole array assigned afterwards replaces what was written.
+/// An index outside the declared range, or one with an `x` or a `z`, gives
+/// no element a value, and the array keeps its values (IEEE 1364-2005
+/// §5.2.1, §10.3.5; IEEE 1800-2017 §11.5.1, §13.4).
+#[test]
+fn a_constant_function_assigns_an_element_of_an_array() {
+    let scope = scope_of_sv(
+        "typedef struct { int a; byte b; } s_t; localparam s_t S = '{9, 1}; localparam int A[2] = '{3, 4}; \
+         typedef enum { e0, e1, e2 } e3_t; \
+         function automatic int put(input int i, v); int L[3] = '{7, 8, 9}; L[i] = v; \
+         return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
+         function automatic int in_loop(); int L[4]; int s = 0; \
+         for (int i = 0; i < 4; i++) L[i] = i * i; for (int i = 0; i < 4; i++) s += L[i]; return s; endfunction \
+         function automatic int two_d(input int i, j); int L[2][2] = '{'{1, 2}, '{3, 4}}; L[i][j] = 9; \
+         return L[1][0] * 1000 + L[0][1] * 100 + L[1][1] * 10 + L[0][0]; endfunction \
+         function automatic int ranged(input int i); int L[5:7]; L[5] = 1; L[6] = 2; L[7] = 3; L[i] = 9; \
+         return L[5] * 100 + L[6] * 10 + L[7]; endfunction \
+         function automatic int descending(input int i); int M[3:1]; M[3] = 1; M[2] = 2; M[1] = 3; M[i] = 9; \
+         return M[3] * 100 + M[2] * 10 + M[1]; endfunction \
+         function automatic int narrow(input int v); byte L[2] = '{1, 2}; L[1] = v; return L[1]; endfunction \
+         function automatic int ubyte(input int v); byte unsigned L[2] = '{1, 2}; L[1] = v; return L[1]; endfunction \
+         function automatic int bits4(input logic [3:0] v); logic [3:0] L[2] = '{4'h3, 4'h5}; L[1] = v; \
+         return {L[0], L[1]}; endfunction \
+         function automatic int two_state(); bit [3:0] L[2]; L[1] = 4'b1x0z; return {L[0], L[1]}; endfunction \
+         function automatic int whole_then(); int L[3] = '{7, 8, 9}; int M[3] = '{1, 1, 1}; M[0] = 4; L = M; \
+         return L[0] * 100 + L[1] * 10 + L[2]; endfunction \
+         function automatic int then_whole(); int L[3] = '{7, 8, 9}; L[1] = 5; L = '{1, 2, 3}; return L[1]; endfunction \
+         function automatic int plus(input int v); int L[3] = '{7, 8, 9}; L[1] += v; L[2]++; return L[1] * 10 + L[2]; endfunction \
+         function automatic int minus(); int L[3] = '{7, 8, 9}; L[1] -= 3; L[0]--; return L[1] * 10 + L[0]; endfunction \
+         function automatic int bit_in(input int i, j); logic [3:0] L[2] = '{4'h3, 4'h5}; L[i][j] = 1'b1; \
+         return {L[0], L[1]}; endfunction \
+         function automatic int part_in(); logic [7:0] L[2] = '{8'h12, 8'h34}; L[1][7:4] = 4'hA; \
+         return {L[0], L[1]}; endfunction \
+         function automatic int outside(input int i); int L[2] = '{1, 2}; L[i] = 5; return L[0] * 10 + L[1]; endfunction \
+         function automatic int unknown(input logic u); int L[2] = '{1, 2}; L[u] = 5; return L[0] * 10 + L[1]; endfunction \
+         function automatic int struct_elt(input int v); s_t L[2] = '{'{1, 2}, '{3, 4}}; s_t s = '{v, 5}; L[1] = s; L[0] = S; \
+         return L[1].a * 1000 + L[1].b * 100 + L[0].a * 10 + L[0].b; endfunction \
+         function automatic int row(); int L[2][2] = '{'{1, 2}, '{3, 4}}; int R[2] = '{8, 9}; L[0] = R; \
+         return L[0][0] * 1000 + L[0][1] * 100 + L[1][0] * 10 + L[1][1]; endfunction \
+         function automatic int port(input int a[2], input int i); a[i] = 7; return a[0] * 10 + a[1]; endfunction \
+         function automatic int by_value(); int L[3] = '{7, 8, 9}; L[L[0] - 7] = 5; return L[0]; endfunction \
+         function automatic int default_then(); int L[2]; L[1] = 5; return L[0] * 10 + L[1]; endfunction \
+         function automatic int str_elt(); string S[2] = '{\"a\", \"b\"}; S[1] = \"cde\"; return (S[1] == \"cde\") * 10 + (S[0] == \"a\"); endfunction \
+         function automatic int real_elt(); real R[2]; R[1] = 2.5; return (R[1] == 2.5) * 10 + (R[0] == 0.0); endfunction \
+         function automatic int enum_elt(); e3_t E[2]; E[1] = e2; return (E[1] == e2) * 10 + (E[0] == e0); endfunction \
+         function automatic int chosen(input int i); int L[2] = '{1, 2}; if (i > 1) L[1] = 5; else L[0] = 5; \
+         return L[0] * 10 + L[1]; endfunction \
+         function automatic int bad(); A[0] = 1; return A[0]; endfunction \
+         function automatic int bad_value(); int L[2]; L[9] = S; return 1; endfunction",
+    );
+    for (call, expected) in [
+        ("put(1, 5)", 759),
+        ("put(0, 50)", 5_089),
+        ("put(2, 1)", 781),
+        ("put(2, 300)", 1_080),
+        ("in_loop()", 14),
+        ("two_d(1, 0)", 9_241),
+        ("two_d(0, 1)", 3_941),
+        ("ranged(6)", 193),
+        ("ranged(5)", 923),
+        ("ranged(7)", 129),
+        ("descending(2)", 193),
+        ("descending(3)", 923),
+        ("descending(1)", 129),
+        ("narrow(300)", 44),
+        ("ubyte(513)", 1),
+        ("ubyte(-1)", 255),
+        ("bits4(8'hFA)", 0x3A),
+        ("two_state()", 0x08),
+        ("whole_then()", 411),
+        ("then_whole()", 2),
+        ("plus(3)", 120),
+        ("minus()", 56),
+        ("bit_in(1, 1)", 0x37),
+        ("bit_in(0, 2)", 0x75),
+        // A bit outside the element's range, and one whose index is not
+        // known, has no destination.
+        ("bit_in(1, 7)", 0x35),
+        ("bit_in(1, 'x)", 0x35),
+        ("part_in()", 0x12A4),
+        ("outside(2)", 12),
+        ("outside(-1)", 12),
+        ("unknown(1'bx)", 12),
+        ("unknown(1'bz)", 12),
+        // A row that does not exist, and an element that does not exist.
+        ("two_d(2, 0)", 3_241),
+        ("two_d(1, 2)", 3_241),
+        ("struct_elt(7)", 7_591),
+        ("row()", 8_934),
+        ("port(A, 1)", 37),
+        ("by_value()", 5),
+        ("default_then()", 5),
+        ("str_elt()", 11),
+        ("real_elt()", 11),
+        ("enum_elt()", 11),
+        ("chosen(2)", 15),
+        ("chosen(0)", 52),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_u128(), Some(expected), "{call}");
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
     }
-    assert!(scope.get("P").is_none());
+    // A signed element keeps the sign of what it wraps to: 129 is -127 in a
+    // `byte`.
+    assert_eq!(eval_sv(&scope, "narrow(129)").to_i128(), Some(-127));
+    assert_eq!(eval_sv(&scope, "narrow(-1)").to_i128(), Some(-1));
+    // The right-hand side is read in the element's type even where no
+    // element takes it: a value that cannot take the type is still an error.
+    let mut diagnostics = Diagnostics::new();
+    let node = expr_sv("bad_value()");
+    assert_eq!(
+        common::with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.evaluate(&node, None)
+        }),
+        None
+    );
     assert!(
-        diagnostics.errors().is_empty(),
+        diagnostics.messages().iter().any(|message| {
+            message.contains("`S` is a value of type")
+                && message.contains("the target has type `int`")
+        }),
         "{:?}",
         diagnostics.messages()
     );
-    let unsupported = diagnostics.unsupported_constructs();
-    assert_eq!(unsupported.len(), 1, "{:?}", diagnostics.messages());
+    // An element of a constant of the scope is not the function's to assign.
+    let mut diagnostics = Diagnostics::new();
+    let node = expr_sv("bad()");
+    let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+        evaluator.evaluate(&node, None)
+    });
     assert!(
-        unsupported[0]
-            .message
-            .starts_with("an assignment to an element of an array in a constant function"),
-        "{}",
-        unsupported[0].message
-    );
-    let select = parse
-        .syntax()
-        .descendants()
-        .find(|node| node.text() == "L[0] = 5;")
-        .and_then(|node| {
-            node.descendants().find(|inner| {
-                inner.text() == "L[0]" && inner.kind() == iapyx_syntax::SyntaxKind::PATH_EXPR
-            })
-        })
-        .expect("the path `L[0]`")
-        .descendants()
-        .find(|node| node.kind() == iapyx_syntax::SyntaxKind::SELECT)
-        .expect("the select `[0]`");
-    assert_eq!(unsupported[0].range, select.text_range());
-    assert_eq!(
-        &source[unsupported[0].range.start.as_usize()..unsupported[0].range.end.as_usize()],
-        "[0]"
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("`A` is none of them")),
+        "{:?}",
+        diagnostics.messages()
     );
 }
 

@@ -400,7 +400,9 @@ impl Evaluator<'_> {
                 if let Some(init) = declared.value() {
                     // A later declaration can shadow a name used in this initializer.
                     let value = frame.value_of(self, &init, Some(&item_type)).ok()?;
-                    frame.store(declared_name, &[], value).ok()?;
+                    frame
+                        .store(declared_name, &Target::default(), &item_type, value)
+                        .ok()?;
                 }
             }
         }
@@ -764,7 +766,7 @@ impl Frame {
                         .unwrap_or(DataType::Error);
                     let value = self.value_of(evaluator, &value, Some(&ty))?;
                     let name = self.name.clone();
-                    self.store(&name, &[], value)?;
+                    self.store(&name, &Target::default(), &ty, value)?;
                 }
                 Ok(Flow::Returned)
             }
@@ -1086,6 +1088,15 @@ impl Frame {
             .filter_map(|element| element.into_token())
             .find_map(|token| compound_operator(token.kind()));
         let (ty, path) = self.selection_path(evaluator, &name, &selects)?;
+        // An index outside the declared range, or one with an `x` or a `z`,
+        // gives no element a value. The right-hand side is still read in the
+        // type of the element, and the array keeps its values.
+        if !path.reaches() {
+            if operator.is_none() {
+                self.value_of(evaluator, &value, Some(&ty))?;
+            }
+            return Ok(Flow::Next);
+        }
         let new = if let Some(operator) = operator {
             let current = self.selected_value(evaluator, &name, &path, range)?;
             let rhs = SyntaxElement::Node(value);
@@ -1101,35 +1112,33 @@ impl Frame {
         } else {
             self.value_of(evaluator, &value, Some(&ty))?
         };
-        self.store(&name, &path, new)
+        self.store(&name, &path, &ty, new)
     }
 
-    /// Resolve each select once, using the remaining packed dimensions to
-    /// interpret the next index. A select that names an element of an array
-    /// is not assigned yet.
+    /// Resolve each select once, using the type the selects before it give:
+    /// an element of an unpacked array, then the bits of an integral value.
+    /// An index outside the declared range, or one with an `x` or a `z`,
+    /// names no element, and the target reaches none.
     fn selection_path(
         &self,
         evaluator: &mut Evaluator<'_>,
         name: &str,
         selects: &[SyntaxNode],
-    ) -> Result<(DataType, Vec<Selection>), ()> {
+    ) -> Result<(DataType, Target), ()> {
         let mut ty = self.binding(name).and_then(Binding::ty).ok_or(())?.clone();
-        let mut path = Vec::new();
+        let mut path = Target::default();
         for select in selects {
             match self
                 .read(evaluator, |inner| inner.selection(&ty, select, true))
                 .map_err(|_| ())?
             {
                 Selected::Bits(selection, selected_type) => {
-                    path.push(selection);
+                    path.bits.push(selection);
                     ty = selected_type;
                 }
-                Selected::Element(_) => {
-                    evaluator.diags.unsupported(
-                        select.text_range(),
-                        "an assignment to an element of an array in a constant function",
-                    );
-                    return Err(());
+                Selected::Element(position) => {
+                    path.elements.push(position);
+                    ty = ty.array().expect("an array").element_type();
                 }
             }
         }
@@ -1140,7 +1149,7 @@ impl Frame {
         &self,
         evaluator: &mut Evaluator<'_>,
         name: &str,
-        path: &[Selection],
+        path: &Target,
         range: TextRange,
     ) -> Result<Value, ()> {
         let Some(mut value) = self.binding(name).and_then(Binding::value).cloned() else {
@@ -1150,7 +1159,13 @@ impl Frame {
                 "the left-hand side of the assignment is not a value",
             );
         };
-        for selection in path {
+        for position in path.elements.iter().flatten() {
+            let Value::Array(elements) = value else {
+                return Err(());
+            };
+            value = elements.into_iter().nth(*position).ok_or(())?;
+        }
+        for selection in &path.bits {
             let bits = value.bits().ok_or(())?;
             value = selection.read(bits);
         }
@@ -1183,6 +1198,9 @@ impl Frame {
     ) -> Ran {
         let (name, selects) = self.target(evaluator, lvalue)?;
         let (ty, path) = self.selection_path(evaluator, &name, &selects)?;
+        if !path.reaches() {
+            return Ok(Flow::Next);
+        }
         let selected = self.selected_value(evaluator, &name, &path, range)?;
         let one = Value::int(1, ty.bit_width().unwrap_or(32), Sign::Unsigned);
         let new = evaluator
@@ -1193,28 +1211,74 @@ impl Frame {
                 &ty,
             )
             .ok_or(())?;
-        self.store(&name, &path, new)
+        self.store(&name, &path, &ty, new)
     }
 
-    /// Stores the converted value in a whole variable or a packed select.
-    fn store(&mut self, name: &str, path: &[Selection], value: Value) -> Ran {
+    /// Stores the converted value in a whole variable, in the element of one
+    /// of its arrays the selects name, or in the packed select of one.
+    fn store(&mut self, name: &str, path: &Target, ty: &DataType, value: Value) -> Ran {
         let Some(Local::Variable(binding) | Local::FunctionResult(binding)) =
             self.bindings.get_mut(identifier_key(name))
         else {
             return Err(());
         };
-        let Binding::Value { ty, value: slot } = binding else {
+        let Binding::Value { value: slot, .. } = binding else {
             return Err(());
         };
-        if path.is_empty() {
-            *slot = Some(value);
-        } else {
-            let Some(Value::Int(base, _)) = slot else {
+        if path.elements.is_empty() {
+            // The variable itself, whole or in the bits the selects name.
+            if path.bits.is_empty() {
+                *slot = Some(value);
+            } else {
+                let Some(Value::Int(base, _)) = slot else {
+                    return Err(());
+                };
+                Selection::store(&path.bits, base, value.bits().ok_or(())?, ty.is_two_state());
+            }
+            return Ok(Flow::Next);
+        }
+        // An element of one of the variable's arrays. The callers return
+        // before a target that reaches no element is stored.
+        let Some(mut current) = slot.as_mut() else {
+            return Err(());
+        };
+        for position in &path.elements {
+            let Some(position) = position else {
+                return Ok(Flow::Next);
+            };
+            let Value::Array(elements) = current else {
                 return Err(());
             };
-            Selection::store(path, base, value.bits().ok_or(())?, ty.is_two_state());
+            current = elements.get_mut(*position).ok_or(())?;
+        }
+        if path.bits.is_empty() {
+            *current = value;
+        } else {
+            let Value::Int(base, _) = current else {
+                return Err(());
+            };
+            Selection::store(&path.bits, base, value.bits().ok_or(())?, ty.is_two_state());
         }
         Ok(Flow::Next)
+    }
+}
+
+/// The selects of the left-hand side of an assignment in a constant
+/// function: the elements of the unpacked arrays it descends through, each
+/// at its position in the declared range, then the bits of the integral
+/// value they lead to. An element that is `None` names no element: an
+/// index outside the declared range, or one with an `x` or a `z`, gives no
+/// element a value (IEEE 1800-2017 §11.5.1).
+#[derive(Default)]
+struct Target {
+    elements: Vec<Option<usize>>,
+    bits: Vec<Selection>,
+}
+
+impl Target {
+    /// Whether every select names an element or bits of the variable.
+    fn reaches(&self) -> bool {
+        self.elements.iter().all(Option::is_some)
     }
 }
 

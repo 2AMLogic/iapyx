@@ -52,7 +52,7 @@ reported as unsupported where it is written.
 | 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended` |
 | 1364-2005 | §5.5.2 | `$signed` and `$unsigned` | done | | `sign_function` | `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign` |
 | 1364-2005 | §7.12 | `min:typ:max`, the typical value | done | | `min_typ_max` | `tests/typing.rs::min_typ_max_gives_the_typical_value` |
-| 1364-2005 | §10.3.5 | Constant functions: arguments, local variables, assignments, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain | partial | an assignment to an `element of an array` | `call_function` | `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`, `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`, `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`, `tests/typing.rs::a_constant_function_that_does_not_end_is_reported`, `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array` |
+| 1364-2005 | §10.3.5 | Constant functions: arguments, local variables, assignments, a whole array, an element of one of its arrays at the index the declared range names, with a select inside the element, by a compound assignment or `++`, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain; an index outside the declared range, or one with an `x` or a `z`, gives no element a value | done | | `call_function` | `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`, `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`, `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`, `tests/typing.rs::a_constant_function_that_does_not_end_is_reported`, `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`, `tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`, `tests/typing_differential.rs::array_element_assignments_match_both_references` |
 | 1364-2005 | §17.11 | The mathematical functions and `$clog2` | done | | `math_function`, `clog2` | `tests/typing.rs::mathematical_functions`, `tests/typing.rs::clog2` |
 | 1364-2005 | §17.4 | `$itor`, `$rtoi`, `$bitstoreal`, `$realtobits` | done | | `conversion_function` | `tests/typing.rs::conversion_functions` |
 | 1364-2005 | §4 | What a constant expression may hold; a variable is not a constant | done | | `path` | `tests/typing.rs::a_variable_is_not_a_constant`, `tests/typing.rs::a_non_constant_system_function_is_an_error` |
@@ -90,7 +90,7 @@ reported as unsupported where it is written.
 
 ## Totals
 
-54 rows: 40 done, 8 partial, 6 not started.
+54 rows: 41 done, 7 partial, 6 not started.
 
 ## Reference disagreements
 
@@ -294,6 +294,47 @@ value is whatever stands next in memory, with a `SELRANGE` warning. For an
 index of `1'bx` it stops with an internal error. Such reads are not in the
 differential test; `tests/typing_sv.rs::an_index_outside_an_array_constant_reads_the_default_value`
 checks them against the standard.
+
+### An assignment to an element of an array in a constant function
+
+For `int L[3] = '{7, 8, 9}; L[i] = v;` in a constant function, the element
+the index names in the declared range takes the value converted to the
+element's type, the other elements keep theirs, and a select inside the
+element writes its bits (IEEE 1364-2005 §5.2.1, §10.3.5; IEEE 1800-2017
+§11.5.1, §13.4). Verilator 5.054 reads it from an initializer pattern, with
+`+=` and `++`, through a variable index of two dimensions and after a whole
+array is assigned. Icarus Verilog 13.0 reads it with a literal index or an
+argument, in a loop, over a range with a nonzero or a descending bound, and
+into a narrower element type.
+`tests/typing_differential.rs::array_element_assignments_match_both_references`
+compares the forms both read with each of them, and the IEEE 1800 forms are
+compared with Verilator alone. Where the references do not follow:
+
+- A select inside the element, as `L[1][2] = 1'b1` for `logic [3:0] L[2]`:
+  Verilator 5.054 reports `Select LHS isn't simple variable`, and Icarus
+  Verilog 13.0 leaves the element as it was. This crate writes the bit.
+- An element of a two-dimensional array written through a variable index,
+  as `L[i][j] = 9` with `i` and `j` arguments: Icarus Verilog 13.0 aborts
+  (`assert: eval_tree.cc:216: failed assertion lval.len() == wid`). A literal
+  index it reads.
+- An index outside the declared range, or one with an `x` or a `z`, gives
+  no element a value, and the right-hand side is still read in the element's
+  type. Icarus Verilog 13.0 does the same and warns `ignoring out of bounds
+  l-value array access` or `ignoring undefined l-value array access`.
+  Verilator 5.054 ignores a literal index outside the range, but an index
+  that is an argument writes into another element: `L[i] = 5` with `i` 2 for
+  `int L[2] = '{1, 2}` leaves `5, 2`, and with `i` -1 leaves `1, 5`, where
+  this crate and Icarus Verilog keep `1, 2`. An index of `1'bx` stops it
+  with `Internal Error: ../V3Number.cpp:1118: toUInt with 4-state 1'bx`.
+
+`tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`
+checks these against the standard.
+
+That test and the differential cases are written in the notation of IEEE
+1800. Read as Verilog-2005, a range after a declared name is a `SELECT`
+node, which the typing of this crate does not read as a dimension: so
+`integer L[0:2]` in the body of a Verilog-2005 function is typed as a
+scalar, where both references read an array (#304).
 
 ### An assignment pattern of the wrong count
 
@@ -553,9 +594,10 @@ compared with Verilator alone.
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-17, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 874 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,489 comparisons with zero mismatches. The command is in
-  [`tools/oracle/README.md`](../tools/oracle/README.md).
+  Across 882 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.054 made 1,497 comparisons with zero mismatches, and the 17
+  calls of `array_element_assignments_match_both_references` 34 more. The
+  command is in [`tools/oracle/README.md`](../tools/oracle/README.md).
 
 ## Out of the table
 
