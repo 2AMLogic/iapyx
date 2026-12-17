@@ -871,11 +871,13 @@ impl Evaluator<'_> {
                 ),
             );
         }
-        if let Some(bits) = target.value_bits() {
-            if let Err(message) = checked_total(bits, "the constant") {
-                return self.error(node.text_range(), message);
-            }
+        let declared_bits = target.value_bits();
+        let mut bits = declared_bits.unwrap_or(0);
+        if let Err(message) = checked_total(bits, "the constant") {
+            return self.error(node.text_range(), message);
         }
+        // The declared width already reserves one byte for each string.
+        let included_bytes = usize::from(declared_bits.is_some());
         let mut values = Vec::new();
         for (item, part) in items.iter().zip(parts) {
             let value = self.pattern_value(item, part, want);
@@ -883,6 +885,10 @@ impl Evaluator<'_> {
                 return value;
             }
             if let Some(value) = value.value {
+                bits += value.additional_string_bits(included_bytes);
+                if let Err(message) = checked_total(bits, "the constant") {
+                    return self.error(node.text_range(), message);
+                }
                 values.push(value);
             }
         }

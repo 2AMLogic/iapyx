@@ -4934,6 +4934,41 @@ fn nested_assignment_patterns_of_array_constants() {
     assert_eq!(typed_sv(&scope, "R[0][0]"), DataType::real());
 }
 
+/// Count the strings from both rows toward the enclosing pattern's limit.
+#[test]
+fn positional_assignment_patterns_count_nested_string_payloads() {
+    // Four strings of 32 KiB each fill the 2^20-bit budget. With one extra
+    // byte in the second row, each row still fits on its own.
+    let bytes = "x".repeat(32 * 1024);
+    let scope = scope_of_sv(&format!(
+        "localparam string S = \"{bytes}\", T = \"{bytes}x\";\n\
+         typedef string row_t[2];\n\
+         typedef struct {{ row_t first; row_t second; }} record_t;\n\
+         string A[2][2]; record_t R;"
+    ));
+    let at_limit = expr_sv("'{'{S, S}, '{S, S}}");
+    let over_limit = expr_sv("'{'{S, S}, '{S, T}}");
+    for name in ["A", "R"] {
+        let target = typed_sv(&scope, name);
+        let mut diagnostics = Diagnostics::new();
+        let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+        assert!(
+            evaluator.evaluate(&at_limit, Some(&target)).is_some(),
+            "{name}"
+        );
+        assert!(
+            evaluator.evaluate(&over_limit, Some(&target)).is_none(),
+            "{name}"
+        );
+        assert_eq!(
+            diagnostics.messages(),
+            ["the constant would be 1048584 bits wide: the widest a value may be is 1048576"],
+            "{name}"
+        );
+        assert_eq!(diagnostics.errors()[0].range, over_limit.text_range());
+    }
+}
+
 /// An unpacked struct whose member is an aggregate takes a pattern for that
 /// member, by position or by name, and so does an element of an array of
 /// structs. A keyed entry and a `default` take a pattern of the type of the
