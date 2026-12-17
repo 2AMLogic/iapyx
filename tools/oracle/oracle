@@ -69,8 +69,8 @@ def note(message):
 
 
 def pinned_module():
-    """tools/pinned.py, loaded as a module: the pinned-archive fetch and
-    extract every fetching tool shares."""
+    """tools/pinned.py, loaded as a module: the pin-file line reader, and the
+    pinned-archive fetch and extract, that the fetching tools share."""
     return load_module("pinned", HERE.parent / "pinned.py")
 
 
@@ -80,24 +80,19 @@ PINNED = pinned_module()
 def load_pins(text):
     pins = {}
     section = None
-    for lineno, raw in enumerate(text.splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        header = re.fullmatch(r"\[([A-Za-z0-9_-]+)\]", line)
-        if header:
-            section = header.group(1)
+    for lineno, line, header, entry in PINNED.pin_lines(text):
+        if header is not None:
+            section = header
             if section in pins:
                 raise OracleError(EXIT_PINS, f"line {lineno}: duplicate [{section}]")
             pins[section] = {}
             continue
-        entry = re.fullmatch(r'([A-Za-z0-9_-]+)\s*=\s*"([^"\\]*)"\s*(?:#.*)?', line)
-        if not entry or section is None:
+        if entry is None or section is None:
             raise OracleError(
                 EXIT_PINS,
                 f'line {lineno}: expected `[name]` or `key = "value"`, got {line!r}',
             )
-        key, value = entry.group(1), entry.group(2)
+        key, value = entry
         if key in pins[section]:
             raise OracleError(
                 EXIT_PINS, f"line {lineno}: duplicate {key} in [{section}]"
