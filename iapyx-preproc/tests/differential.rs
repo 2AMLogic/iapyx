@@ -25,6 +25,8 @@ use iapyx_preproc::{preprocess, Options};
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
 
+use oracle_pin::references;
+
 const PROGRAMS: &[&str] = &[
     concat!(
         "`define W 8\n",
@@ -268,24 +270,6 @@ const DISAGREEMENTS: &[(usize, &str, &str)] = &[
     ),
 ];
 
-fn simulator(name: &str) -> Option<(PathBuf, String)> {
-    let flag = if name == "iverilog" {
-        "-V"
-    } else {
-        "--version"
-    };
-    let output = Command::new(name).arg(flag).output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let version = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .to_owned();
-    Some((PathBuf::from(name), version))
-}
-
 /// The tokens of preprocessed text: names, numbers, strings, compiler
 /// directives, and every other character on its own. Comments, and the
 /// `` `line `` markers Verilator writes, are not tokens.
@@ -400,29 +384,6 @@ fn first_difference(ours: &[String], theirs: &[String]) -> Option<String> {
         }
     }
     (ours.len() != theirs.len()).then(|| format!("{} tokens against {}", ours.len(), theirs.len()))
-}
-
-/// The references on `PATH`, by name, path and version. A missing one is
-/// reported and skipped, unless the pinned-oracles job requires it.
-fn references() -> Vec<(&'static str, PathBuf, String)> {
-    let required = env::var_os("IAPYX_REQUIRE_ORACLES").is_some();
-    ["iverilog", "verilator"]
-        .into_iter()
-        .filter_map(|name| match simulator(name) {
-            Some((path, version)) => {
-                oracle_pin::require_pin(name);
-                Some((name, path, version))
-            }
-            None => {
-                assert!(
-                    !required,
-                    "{name} is not installed; the pinned wrappers should be on PATH"
-                );
-                eprintln!("SKIP {name}: not installed");
-                None
-            }
-        })
-        .collect()
 }
 
 fn scratch_directory(name: &str) -> PathBuf {

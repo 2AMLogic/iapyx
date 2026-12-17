@@ -1,5 +1,5 @@
 //! The pin check of the reference simulators, and the discovery of them on
-//! `PATH` that the value and typing differential tests share.
+//! `PATH` that the differential tests share.
 //! `iapyx-value/tests/differential.rs`,
 //! `iapyx-preproc/tests/differential.rs`,
 //! `iapyx/tests/differential_common/mod.rs`, `iapyx/tests/typing_differential.rs`,
@@ -60,14 +60,18 @@ pub fn require_pin_of(name: &str, program: &OsStr) {
     check_pin(name, program);
 }
 
-/// Fail unless `program` reports the version `pins.toml` pins for `name`,
-/// whether or not `IAPYX_REQUIRE_ORACLES` is set.
-pub fn check_pin(name: &str, program: &OsStr) {
-    let flag = if name == "iverilog" {
+fn version_flag(name: &str) -> &'static str {
+    if name == "iverilog" {
         "-V"
     } else {
         "--version"
-    };
+    }
+}
+
+/// Fail unless `program` reports the version `pins.toml` pins for `name`,
+/// whether or not `IAPYX_REQUIRE_ORACLES` is set.
+pub fn check_pin(name: &str, program: &OsStr) {
+    let flag = version_flag(name);
     let label = if name == "iverilog" {
         "Icarus Verilog version "
     } else {
@@ -106,6 +110,19 @@ fn find_tool(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+fn simulator(name: &str) -> Option<(PathBuf, String)> {
+    let output = Command::new(name).arg(version_flag(name)).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let version = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    Some((PathBuf::from(name), version))
+}
+
 /// `true` when the reference simulator `name` is on `PATH`; otherwise the
 /// comparisons against it are dropped. With `IAPYX_REQUIRE_ORACLES` set the
 /// test panics instead, since that is where the simulators are guaranteed,
@@ -125,4 +142,28 @@ pub fn have_reference(name: &str, needs: &str) -> bool {
             false
         }
     }
+}
+
+/// The references on `PATH`, by name, path and version. A missing one is
+/// reported and skipped, unless the pinned-oracles job requires it.
+#[allow(dead_code)] // the other including tests take what they find or select their own binary
+pub fn references() -> Vec<(&'static str, PathBuf, String)> {
+    let required = env::var_os("IAPYX_REQUIRE_ORACLES").is_some();
+    ["iverilog", "verilator"]
+        .into_iter()
+        .filter_map(|name| match simulator(name) {
+            Some((path, version)) => {
+                require_pin(name);
+                Some((name, path, version))
+            }
+            None => {
+                assert!(
+                    !required,
+                    "{name} is not installed; the pinned wrappers should be on PATH"
+                );
+                eprintln!("SKIP {name}: not installed");
+                None
+            }
+        })
+        .collect()
 }
