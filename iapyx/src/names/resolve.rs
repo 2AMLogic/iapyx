@@ -275,16 +275,29 @@ impl Values {
     }
 }
 
+/// An iteration of a loop generate block that an index of a hierarchical
+/// name selected before a name the path reads on: what follows the block is
+/// declared in that iteration (IEEE 1800 §23.6, §27.4).
+#[derive(Clone)]
+struct Iteration {
+    /// The scope of the loop generate block.
+    scope: ScopeId,
+    /// The instance the path reached the block in.
+    instance: Option<InstanceId>,
+    /// The index that selected the iteration.
+    index: SyntaxNode,
+}
+
 /// Where a hierarchical name is written: its scope, and each instance of
 /// its element the name is read in.
 #[derive(Clone, Copy)]
 struct ReadIn<'a> {
     scope: ScopeId,
     sites: &'a [InstanceId],
-    /// An earlier name of the path selected an iteration of a loop generate
-    /// block: the declarations after it are those of that iteration, not of
-    /// the one the name is written in.
-    pinned: bool,
+    /// Each iteration of a loop generate block an earlier index of the path
+    /// selected, in the order of the path: the declarations after it are
+    /// those of that iteration, not of the one the name is written in.
+    iterations: &'a [Iteration],
 }
 
 /// A diagnostic that some of the instances reading a hierarchical name
@@ -2242,7 +2255,7 @@ impl Builder {
                                     let read_in = ReadIn {
                                         scope,
                                         sites,
-                                        pinned: false,
+                                        iterations: &[],
                                     };
                                     match this.outside_last(&cursor, first, text, usage, read_in) {
                                         Some(problem) => {
@@ -2274,7 +2287,7 @@ impl Builder {
         let read_in = ReadIn {
             scope,
             sites: &sites,
-            pinned: false,
+            iterations: &[],
         };
         let mut head = match first.keyword {
             Some("local") if parsed.links[0] == Link::Scope => {
@@ -2355,12 +2368,13 @@ impl Builder {
         file: FileId,
         text: &str,
         usage: PathUse,
-        mut read_in: ReadIn<'_>,
+        read_in: ReadIn<'_>,
     ) -> Resolved {
         let mut cursor = Some(head);
         let mut last_instance = None;
         let mut through = None;
         let mut array = None;
+        let mut iterations: Vec<Iteration> = Vec::new();
         for index in 1..parsed.segments.len() {
             let Some(current) = cursor else {
                 break;
@@ -2374,6 +2388,12 @@ impl Builder {
             // the path reaches gives an actual its dimensions; a modport
             // after it selects a view of that array.
             array = self.array_at(&current, previous).or(array);
+            // An index is compared in the iterations the path selected
+            // before it.
+            let read = ReadIn {
+                iterations: &iterations,
+                ..read_in
+            };
             let select = self.indexed(&current, previous, text);
             if let Some(problem) = select
                 .as_ref()
@@ -2388,7 +2408,7 @@ impl Builder {
                 {
                     match self.step_member(current.clone(), segment, file, text, false) {
                         view @ Some(Cursor::Modport(..)) => {
-                            if let Some(problem) = self.outside(&current, previous, text, read_in) {
+                            if let Some(problem) = self.outside(&current, previous, text, read) {
                                 let (range, message) = problem.diagnostic(previous);
                                 self.error(file, range, message);
                                 return Resolved::single(None, last_instance);
@@ -2406,7 +2426,7 @@ impl Builder {
             }
             // Each index written selects an element (§23.6).
             if select.is_none() {
-                if let Some(problem) = self.outside(&current, previous, text, read_in) {
+                if let Some(problem) = self.outside(&current, previous, text, read) {
                     let (range, message) = problem.diagnostic(previous);
                     self.error(file, range, message);
                     return Resolved::single(None, last_instance);
@@ -2415,11 +2435,18 @@ impl Builder {
             if let Cursor::Instance(id) = current {
                 last_instance = Some(id);
             }
-            if matches!(&current, Cursor::Scope(scope, _)
-                if self.scopes[*scope].kind == ScopeKind::GenerateLoop)
-                && !previous.selects.is_empty()
-            {
-                read_in.pinned = true;
+            if let Cursor::Scope(scope, instance) = &current {
+                if let [index] = previous.selects.as_slice() {
+                    if self.scopes[*scope].kind == ScopeKind::GenerateLoop {
+                        // The index names one iteration of the block (§27.4):
+                        // what the path reads after it is declared there.
+                        iterations.push(Iteration {
+                            scope: *scope,
+                            instance: *instance,
+                            index: index.clone(),
+                        });
+                    }
+                }
             }
             let link = parsed.links[index - 1];
             let call = usage == PathUse::Call && index == parsed.segments.len() - 1;
@@ -2430,7 +2457,11 @@ impl Builder {
         }
         // The last name's own index selects an element too (§23.6).
         if let Some((current, last)) = cursor.as_ref().zip(parsed.segments.last()) {
-            if let Some(problem) = self.outside_last(current, last, text, usage, read_in) {
+            let read = ReadIn {
+                iterations: &iterations,
+                ..read_in
+            };
+            if let Some(problem) = self.outside_last(current, last, text, usage, read) {
                 let (range, message) = problem.diagnostic(last);
                 self.error(file, range, message);
                 return Resolved::single(None, last_instance);
@@ -2872,7 +2903,10 @@ impl Builder {
     /// selects nothing is reported, once in each instance. `None` when every
     /// index selects an element, when the name has no index, and when the
     /// elaboration plan gives no value to an index or to the extent of what
-    /// it selects.
+    /// it selects. What the array declares is read in the iteration of each
+    /// loop generate block an earlier index of the path selected
+    /// ([`Self::in_iterations`]), and without one, where the name is
+    /// written.
     fn outside(
         &self,
         cursor: &Cursor,
@@ -2924,8 +2958,14 @@ impl Builder {
             let declared = self.declared_in(plan, &selected, site);
             let mut failure = None;
             for reference in self.plan_scopes_in(plan, site, read_in.scope) {
-                let legal =
-                    self.legal_values(plan, &selected, &declared, reference, read_in.pinned);
+                let declared = self.in_iterations(plan, &declared, site, reference, read_in);
+                let legal = self.legal_values(
+                    plan,
+                    &selected,
+                    &declared,
+                    reference,
+                    !read_in.iterations.is_empty(),
+                );
                 for (values, select) in legal.iter().zip(&previous.selects) {
                     let Some(values) = values.as_ref().filter(|_| !is_range(select)) else {
                         continue;
@@ -3023,6 +3063,64 @@ impl Builder {
             } => (instance.unwrap_or(site), *enclosing),
         };
         self.plan_scopes_in(plan, instance, scope)
+    }
+
+    /// The scopes among `declared` that elaborate a declaration in the
+    /// iteration of each loop generate block an earlier index of the path
+    /// selected, as the scope `reference` of the plan reads those indices
+    /// (IEEE 1800 §23.6, §27.4): the iteration is the block whose genvar
+    /// took the value of the index, below the iteration selected before it
+    /// and in the instance the path reached its loop in. Every scope when
+    /// the path selected none, and when the plan gives an index no value it
+    /// can read or no iteration takes it; `legal_values` then needs the
+    /// scopes to agree.
+    fn in_iterations(
+        &self,
+        plan: &crate::elab::plan::Plan,
+        declared: &[crate::elab::plan::ScopeId],
+        site: InstanceId,
+        reference: crate::elab::plan::ScopeId,
+        read_in: ReadIn<'_>,
+    ) -> Vec<crate::elab::plan::ScopeId> {
+        // The plan scope of the iteration the path has selected so far.
+        let mut reached = None;
+        for iteration in read_in.iterations {
+            // A name the index reads that a named block or a subprogram
+            // declares is no name of the plan, as in `outside`.
+            let Some(index) = ast::exprs(&iteration.index).next() else {
+                return declared.to_vec();
+            };
+            if self.declared_locally(read_in.scope, &index) {
+                return declared.to_vec();
+            }
+            let Some(value) = plan.constant(reference, &index) else {
+                return declared.to_vec();
+            };
+            let mut blocks =
+                self.plan_scopes_in(plan, iteration.instance.unwrap_or(site), iteration.scope);
+            if let Some(reached) = reached {
+                blocks.retain(|&block| within(plan, block, reached));
+            }
+            let Some(&block) = blocks
+                .iter()
+                .find(|&&block| plan.scopes[block].index() == Some(value))
+            else {
+                return declared.to_vec();
+            };
+            reached = Some(block);
+        }
+        let Some(reached) = reached else {
+            return declared.to_vec();
+        };
+        let narrowed: Vec<_> = declared
+            .iter()
+            .copied()
+            .filter(|&scope| within(plan, scope, reached))
+            .collect();
+        match narrowed.is_empty() {
+            true => declared.to_vec(),
+            false => narrowed,
+        }
     }
 
     /// The legal index values of what `selected` is, for a hierarchical name

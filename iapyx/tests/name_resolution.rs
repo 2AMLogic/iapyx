@@ -1183,13 +1183,6 @@ fn an_instance_array_declared_in_a_generate_loop_is_compared_with_its_own_sizes(
         )),
         &[selects_nothing("1", "instance array `u`", "its elements are indexed 0", "u[i].z in the generate block `top.g[1]`").as_str()],
     );
-    // From outside the loop the path reaches every iteration's array at
-    // once, so an index is not compared with sizes that differ by iteration.
-    clean(&resolve(concat!(
-        "module child; wire z; endmodule\n",
-        "module top; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
-        "wire y = g[2].u[1].z; wire w = g[1].u[1].z; endmodule",
-    )));
     // An array of one size in every iteration is compared from outside too.
     one_error(
         &resolve(concat!(
@@ -1298,14 +1291,6 @@ fn an_index_of_a_loop_generate_block_is_compared_in_each_instance_and_iteration(
         )
         .as_str()],
     );
-    // From outside the loops the block has one set of index values in one
-    // iteration and another in the next, so the index is not compared.
-    clean(&resolve(concat!(
-        "module top;\n",
-        "for (genvar i = 0; i < 2; i++) begin : g\n",
-        "  for (genvar j = 0; j < i + 1; j++) begin : h wire x; end end\n",
-        "wire y = g[0].h[1].x; wire w = g[1].h[0].x; endmodule",
-    )));
 }
 
 #[test]
@@ -1355,6 +1340,243 @@ fn an_explicit_generate_index_is_not_read_in_the_iteration_that_holds_the_name()
         "module top; for (genvar i = 1; i <= 2; i++) begin : g child u[i-1:0](); ",
         "wire y = top.g[2].u[1].z; end endmodule",
     )));
+}
+
+// "The expression shall evaluate to one of the legal index values of the
+// array" (IEEE 1800 §23.6). An index of a loop generate block names one of
+// its iterations (§27.4), and what the path reads after it is what that
+// iteration declares: an array the loop repeats with another extent in each
+// iteration is the one the selected iteration declares, wherever the name is
+// written.
+
+#[test]
+fn an_instance_array_in_a_loop_is_compared_in_the_iteration_the_path_selects() {
+    // From outside the loop.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module top; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
+            "wire y = g[2].u[1].z; wire w = g[1].u[1].z; endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "g[1].u[1].z",
+        )
+        .as_str()],
+    );
+    // From inside the loop: the array is that of the iteration the path
+    // selects, not of the one the name is written in.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module top; for (genvar i = 1; i <= 2; i++) begin : g child u[i-1:0]();\n",
+            "  wire y = top.g[2].u[1].z; wire w = top.g[1].u[1].z; end\n",
+            "endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "top.g[1].u[1].z in the generate block `top.g[1]`",
+        )
+        .as_str()],
+    );
+    // The array is the last name of the path.
+    one_error_at(
+        concat!(
+            "module child; wire z; endmodule\n",
+            "module top; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
+            "initial $display(g[1].u[1], g[2].u[1]); endmodule",
+        ),
+        3,
+        "[1],",
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "g[1].u[1]",
+        )],
+    );
+    // The name is written in another loop.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module top; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
+            "for (genvar k = 1; k < 3; k++) begin : h wire y = g[k].u[1].z; end endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "g[k].u[1].z in the generate block `top.h[1]`",
+        )
+        .as_str()],
+    );
+    // Through another instance, and with a bound of the loop a parameter
+    // the instance overrides.
+    for (mid, top, path) in [
+        (
+            "module mid; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end endmodule\n",
+            "module top; mid m(); wire y = m.g[2].u[1].z; wire w = m.g[1].u[1].z; endmodule",
+            "m.g[1].u[1].z",
+        ),
+        (
+            "module mid #(parameter N = 2); for (genvar i = 1; i <= N; i++) begin : g child u[i-1:0](); end endmodule\n",
+            "module top; mid #(.N(3)) m(); wire y = m.g[3].u[2].z; wire w = m.g[1].u[1].z; endmodule",
+            "m.g[1].u[1].z",
+        ),
+        (
+            "module sub; wire y = top.g[2].u[1].z; wire w = top.g[1].u[1].z; endmodule\n",
+            "module top; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end sub s(); endmodule",
+            "top.g[1].u[1].z",
+        ),
+    ] {
+        one_error(
+            &resolve(&format!(
+                "module child; wire z; endmodule\n{mid}{top}"
+            )),
+            &[selects_nothing("1", "instance array `u`", "its elements are indexed 0", path).as_str()],
+        );
+    }
+    // An array of interface instances, declared in the loop.
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module top; for (genvar i = 1; i < 3; i++) begin : g bus u[i-1:0](); end\n",
+            "wire y = g[2].u[1].x; wire w = g[1].u[1].x; endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "g[1].u[1].x",
+        )
+        .as_str()],
+    );
+    // An instance in the loop takes a parameter from the iteration, which
+    // gives the array its element declares its extent.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module holder #(parameter N = 1); child u[N-1:0](); endmodule\n",
+            "module top; for (genvar i = 1; i <= 2; i++) begin : g holder #(.N(i)) m(); end\n",
+            "wire y = g[2].m.u[1].z; wire w = g[1].m.u[1].z; endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "instance array `u`",
+            "its elements are indexed 0",
+            "g[1].m.u[1].z",
+        )
+        .as_str()],
+    );
+    // The path selects an iteration of a loop inside an iteration of
+    // another, through the instance the outer loop repeats.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module mid; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end endmodule\n",
+            "module top; for (genvar j = 0; j < 2; j++) begin : t mid m(); end\n",
+            "wire y = t[1].m.g[2].u[1].z; wire w = t[1].m.g[1].u[1].z; endmodule",
+        )),
+        &[selects_nothing("1", "instance array `u`", "its elements are indexed 0", "t[1].m.g[1].u[1].z").as_str()],
+    );
+    // The loop stands in a conditional generate block.
+    one_error(
+        &resolve(concat!(
+            "module child; wire z; endmodule\n",
+            "module top; if (1) begin : c for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end end\n",
+            "wire y = c.g[2].u[1].z; wire w = c.g[1].u[1].z; endmodule",
+        )),
+        &[selects_nothing("1", "instance array `u`", "its elements are indexed 0", "c.g[1].u[1].z").as_str()],
+    );
+    // An index of the loop that reads a name a named block declares is not
+    // compared, as no instance select is: the plan has no scope for the
+    // block, and the value of the name in the scope around it is not its.
+    clean(&resolve(concat!(
+        "module child; wire z; endmodule\n",
+        "module top; localparam N = 1; for (genvar i = 1; i < 3; i++) begin : g child u[i-1:0](); end\n",
+        "initial begin : blk localparam N = 2; $display(g[N].u[1].z); end endmodule",
+    )));
+}
+
+#[test]
+fn a_loop_block_in_a_loop_is_compared_in_the_iteration_the_path_selects() {
+    // The inner loop runs another number of iterations in each iteration of
+    // the outer one; the path selects one of each.
+    one_error(
+        &resolve(concat!(
+            "module top;\n",
+            "for (genvar i = 0; i < 2; i++) begin : g\n",
+            "  for (genvar j = 0; j < i + 1; j++) begin : h wire x; end end\n",
+            "wire y = g[0].h[1].x; wire w = g[1].h[0].x; endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "loop generate block `h`",
+            "its blocks are indexed 0",
+            "g[0].h[1].x",
+        )
+        .as_str()],
+    );
+    // The path selects an iteration of the outer loop from inside the loop:
+    // `g[0]` ran `h` once, whichever iteration the name is written in.
+    one_error(
+        &resolve(concat!(
+            "module top;\n",
+            "for (genvar i = 0; i < 2; i++) begin : g\n",
+            "  for (genvar j = 0; j < i + 1; j++) begin : h wire x; end\n",
+            "  wire y = top.g[0].h[1].x; wire w = top.g[1].h[1].x; end\n",
+            "endmodule",
+        )),
+        &[selects_nothing(
+            "1",
+            "loop generate block `h`",
+            "its blocks are indexed 0",
+            "top.g[0].h[1].x in the generate block `top.g[0]`",
+        )
+        .as_str()],
+    );
+}
+
+#[test]
+fn an_interface_port_array_is_compared_in_the_iteration_the_path_selects() {
+    // The extent of the port array is a parameter of the instantiated
+    // element, which the iteration's instantiation overrides.
+    let program = |path: &str| {
+        format!(
+            concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf #(parameter W = 1) (interface p[W]); endmodule\n",
+                "module top; bus a[2]();\n",
+                "  for (genvar i = 1; i <= 2; i++) begin : g leaf #(.W(i)) m(.p(a[i-1:0])); end\n",
+                "  wire y = {path};\n",
+                "endmodule",
+            ),
+            path = path
+        )
+    };
+    for (path, index) in [
+        ("g[1].m.p[1].x", "1"),
+        ("g[1].m.p[-1].x", "-1"),
+        ("$root.top.g[1].m.p[2].x", "2"),
+    ] {
+        one_error(
+            &resolve(&program(path)),
+            &[selects_nothing(
+                index,
+                "interface port array `p`",
+                "its elements are indexed 0",
+                path,
+            )
+            .as_str()],
+        );
+    }
+    for path in ["g[1].m.p[0].x", "g[2].m.p[1].x", "g[2].m.p[0].x"] {
+        clean(&resolve(&program(path)));
+    }
 }
 
 #[test]
