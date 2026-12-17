@@ -221,8 +221,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   parameter declared after the expression that uses it.
 - **Specparams.** A module-body specparam is declared in each instance and
   evaluated in the instance's scope. It takes its declared range or the
-  type of its initializer. Its initializer can read parameters and other
-  specparams (IEEE 1364-2005 §3.12 and IEEE 1800 §6.20.5). The names share
+  type of its initializer. A module-body specparam must precede every
+  reference to it, including a type query. Its initializer can read parameters
+  and earlier specparams, including earlier assignments in the same declaration
+  (IEEE 1364-2005 §3.12 and IEEE 1800 §6.20.5). The names share
   the module namespace and are reserved when implicit generate blocks
   receive their names (§27.6).
   Delays, input terminals and process expressions can read specparams.
@@ -231,7 +233,9 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   §11.4.12.1 and A.8.4).
   A fixed-size `$bits` query reads the type at elaboration time
   (§11.2.1 and §20.6.2), including in a parameter initializer, a
-  declaration range or a constant function. Parameter initializers,
+  declaration range or a constant function. A replication count or select width
+  inside the query still needs a value, which a subsequent specparam initializer
+  can read. Parameter initializers,
   overrides, declaration ranges and constant functions reject direct
   reads of the specparam value. The hierarchy evaluator also rejects
   direct reads in generate conditions. Assignments, driven connections

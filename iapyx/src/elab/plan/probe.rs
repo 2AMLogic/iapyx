@@ -146,17 +146,32 @@ impl Probe<'_> {
     /// The constant a name denotes in the scope, or in the generate blocks
     /// that enclose it: a loop index at its iteration, a parameter, or a
     /// specparam, which a process expression may read.
-    fn find(&self, name: &str) -> Option<(Value, Option<(i128, i128)>)> {
+    fn find(
+        &mut self,
+        name: &str,
+        at: Option<&SyntaxNode>,
+    ) -> Option<(Value, Option<(i128, i128)>)> {
+        let name = super::simple_name(name);
         let mut current = Some(self.scope);
         while let Some(id) = current {
             let scope = &self.design.scopes[id];
-            if let Some(value) = scope.loop_index(name) {
+            if let Some(value) = scope.loop_index(&name) {
                 return Some((Value::integer(value), None));
             }
             if let Some(parameter) = scope.params.iter().find(|p| p.name == name) {
                 return Some((parameter.value.clone(), parameter.packed_range));
             }
             if let Some(specparam) = scope.specparams.iter().find(|s| s.name == name) {
+                if let Some(at) = at {
+                    if let Some(error) = super::specparam_order_error(
+                        &name,
+                        super::loc(scope.file, specparam.declared.decl.text_range()),
+                        super::loc(self.design.scopes[self.scope].file, at.text_range()),
+                    ) {
+                        self.errors.push(error);
+                        return Some((Value::Error, None));
+                    }
+                }
                 return Some((specparam.value.clone(), specparam.ty.range()));
             }
             if !matches!(scope.kind, ScopeKind::Generate { .. }) {
@@ -170,7 +185,7 @@ impl Probe<'_> {
 
 impl Constants for Probe<'_> {
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
-        let found = self.find(name);
+        let found = self.find(name, Some(at));
         if found.is_none() {
             self.report(
                 at,
@@ -184,10 +199,10 @@ impl Constants for Probe<'_> {
     }
 
     fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.find(name).map(|(value, _)| value)
+        self.find(name, None).map(|(value, _)| value)
     }
 
-    fn report(&mut self, _node: &SyntaxNode, message: String) {
+    fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {
         self.errors.push(message);
     }
 }

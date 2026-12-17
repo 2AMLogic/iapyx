@@ -645,6 +645,12 @@ pub(crate) fn simple_name(text: &str) -> String {
     }
 }
 
+/// IEEE 1800 §6.20.5 requires a module-body specparam to precede its references.
+pub(super) fn specparam_order_error(name: &str, declared: Loc, used: Loc) -> Option<String> {
+    (used.unit == declared.unit && used.start < declared.start)
+        .then(|| format!("`{name}` is used before its specparam declaration"))
+}
+
 fn loc(file: usize, range: TextRange) -> Loc {
     Loc::new(file as u32, range.start.as_usize(), range.end.as_usize())
 }

@@ -2210,16 +2210,6 @@ fn a_specparam_read_in_a_constant_expression_is_rejected() {
             "top.sv:5:18",
         ),
         (
-            // The parameter reads a specparam declared after it.
-            concat!(
-                "module top;\n",
-                "  parameter p = delay + 2;\n",
-                "  specparam delay = 50;\n",
-                "endmodule\n",
-            ),
-            "top.sv:2:17",
-        ),
-        (
             // The range of a specparam is a constant expression too.
             concat!(
                 "module top;\n",
@@ -2236,6 +2226,35 @@ fn a_specparam_read_in_a_constant_expression_is_rejected() {
             problems(&found, Severity::Error),
             [format!("{position}: {read}")],
             "{program}"
+        );
+    }
+}
+
+#[test]
+fn module_body_specparams_must_precede_their_uses() {
+    // Mark the use so the assertion also checks the diagnostic's column.
+    for statement in [
+        "specparam A = @D+1; specparam D=2;",
+        "specparam A = @D+1, D=2;",
+        "specparam A = @\\D +1; specparam D=2;",
+        "localparam A = @D; specparam D=2;",
+        "initial $display(@D); specparam D=2;",
+        "initial #@D $display(1); specparam D=2;",
+        "wire w; assign #@D w=1; specparam D=2;",
+        "if (1) begin wire w; assign #@D w=1; end specparam D=2;",
+        "localparam N = $bits(1'b0 + @D); specparam [7:0] D=2;",
+        "wire [$bits(@D)-1:0] w; specparam [7:0] D=2;",
+        "wire [@D-1:0] w; specparam D=2;",
+        "function integer f(); return $bits(@D); endfunction specparam D=2; localparam N=f();",
+        "function integer f(input integer x); return x; endfunction localparam K=f(0); specparam A=f(@D); specparam D=2;",
+    ] {
+        let column = statement.find('@').unwrap() + 1;
+        let program = format!("module top;\n{}\nendmodule", statement.replace('@', ""));
+        let found = systemverilog(&program);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:2:{column}: `D` is used before its specparam declaration")],
+            "{program}\n{}", found.render()
         );
     }
 }
@@ -2426,19 +2445,19 @@ fn a_specparam_is_not_overridden_by_an_instance_or_a_defparam() {
     }
 }
 
-/// Two specparams that read each other have no value, and a name a scope
+/// A specparam that reads itself has no value, and a name a scope
 /// declares twice is reported once, at its second declaration, as a
 /// parameter's is.
 #[test]
 fn a_cycle_among_specparams_and_a_repeated_name_are_reported() {
     let found = systemverilog(concat!(
         "module top;\n",
-        "  specparam a = b, b = a;\n",
+        "  specparam a = a;\n",
         "endmodule\n",
     ));
     assert_eq!(
         problems(&found, Severity::Error),
-        ["top.sv:2:24: `a` is used in its own definition".to_owned()],
+        ["top.sv:2:17: `a` is used in its own definition".to_owned()],
         "{}",
         found.render()
     );

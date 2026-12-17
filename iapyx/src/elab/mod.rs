@@ -1113,10 +1113,25 @@ impl Elaborator<'_> {
 
     /// Resolves a name, or reports that nothing declares it.
     pub(crate) fn resolve(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
-        self.lookup(ctx, name).or_else(|| {
+        if let Some(id) = self.lookup(ctx, name) {
+            if self.check_reference_order(id, loc) {
+                return Some(id);
+            }
+        } else {
             self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
-            None
-        })
+        }
+        None
+    }
+
+    fn check_reference_order(&mut self, id: ObjectId, loc: Loc) -> bool {
+        let object = self.design().object(id);
+        if matches!(object.kind, ObjKind::Specparam { .. }) {
+            if let Some(message) = plan::specparam_order_error(&object.name, object.loc, loc) {
+                self.error(Code::Undeclared, loc, message);
+                return false;
+            }
+        }
+        true
     }
 
     /// Declares an object, or reports a name declared twice and keeps the

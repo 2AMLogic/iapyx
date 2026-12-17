@@ -433,7 +433,7 @@ endmodule"#,
         concat!(
             "module leaf; specparam t = 7; initial $display(\"%m t=%0d\", t); endmodule\n",
             "module top;\n",
-            "  specparam D = 50, E = D * 2;\n",
+            "  specparam \\D = 50, E = \\D * 2;\n",
             "  specparam [7:0] M = 300;\n",
             "  specparam T = 1:2:3;\n",
             "  parameter P = 3;\n",
@@ -569,6 +569,16 @@ const ICARUS_ONLY: &[(&str, &str, &str)] = &[
             "endmodule\n",
         ),
         "Icarus Verilog 13.0 converts the unknown bits to zero and prints -123; Verilator 5.050 prints X",
+    ),
+    (
+        "a specparam supplies a replication count in a subsequent size query",
+        concat!(
+            "module top;\n",
+            "  specparam [7:0] D=3; specparam N=$bits({D{1'b1}});\n",
+            "  initial $display(\"%m N=%0d\", N);\n",
+            "endmodule\n",
+        ),
+        "IEEE 1800 §6.20.5 allows a subsequent specparam initializer to read D. Icarus returns 3 and Verilator rejects the replication count.",
     ),
     (
         "a specparam in a generate region",
@@ -1101,6 +1111,35 @@ fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
             "{simulator} {version} reads the program otherwise than \
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
+    }
+    fs::remove_dir_all(&work).ok();
+}
+
+/// IEEE 1800 §6.20.5 requires the declaration to precede the reference.
+/// Both reference simulators elaborate this forward reference.
+#[test]
+fn a_forward_specparam_reference_is_rejected_even_when_the_references_accept_it() {
+    let program = concat!(
+        "module top;\n",
+        "  specparam A=D+1, D=2;\n",
+        "  initial $display(\"%m A=%0d\", A);\n",
+        "endmodule\n",
+    );
+    let error = ours(program, Language::SystemVerilog, false).unwrap_err();
+    assert!(
+        error.contains("top.sv:2:15: error: `D` is used before its specparam declaration"),
+        "{error}"
+    );
+    let work = scratch_directory("specparam-order");
+    let source = work.join("top.sv");
+    fs::write(&source, program).unwrap();
+    for (tool, _, _) in references() {
+        let result = if tool == "iverilog" {
+            run_iverilog(&source, &work, 0)
+        } else {
+            run_verilator(&source, &work, 0)
+        };
+        assert_eq!(lines(&result.unwrap()), ["top A=3"], "{tool}");
     }
     fs::remove_dir_all(&work).ok();
 }

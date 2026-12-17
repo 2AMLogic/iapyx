@@ -578,6 +578,12 @@ impl Evaluator<'_> {
             .filter(|child| child.kind() == SyntaxKind::PATH_NAME)
             .filter_map(|child| Some(node.text_at(child.first_token()?.text_range())))
             .collect();
+        if let Some(message) = names
+            .first()
+            .and_then(|name| self.scope.reference_error(name, node.text_range()))
+        {
+            return self.error(node.text_range(), message);
+        }
         let mut found = None;
         for len in (1..=names.len()).rev() {
             let binding = if want {

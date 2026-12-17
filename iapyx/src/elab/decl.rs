@@ -1009,15 +1009,16 @@ impl eval::Constants for RangeConstants<'_, '_> {
             // A declaration range cannot use a specparam's value (IEEE 1800 §6.20.5).
             let specparam = self
                 .elaborator
-                .lookup(self.ctx, &super::plan::simple_name(name))
-                .is_some_and(|id| {
-                    matches!(
-                        self.elaborator.design().object(id).kind,
-                        ObjKind::Specparam { .. }
-                    )
-                });
-            let message = if specparam {
-                crate::typing::specparam_read(name)
+                .lookup(self.ctx, name)
+                .map(|id| self.elaborator.design().object(id))
+                .filter(|object| matches!(object.kind, ObjKind::Specparam { .. }));
+            let message = if let Some(object) = specparam {
+                super::plan::specparam_order_error(
+                    &object.name,
+                    object.loc,
+                    self.elaborator.loc(at),
+                )
+                .unwrap_or_else(|| crate::typing::specparam_read(name))
             } else {
                 format!("`{name}` does not name a constant in this scope")
             };
@@ -1026,7 +1027,10 @@ impl eval::Constants for RangeConstants<'_, '_> {
         constant
     }
 
-    fn specparam_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, String>> {
+    fn specparam_bits(
+        &mut self,
+        node: &SyntaxNode,
+    ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         super::plan::specparam_bits_resolved(self.elaborator.hierarchy, self.ctx.plan_scope, node)
     }
 
@@ -1045,9 +1049,9 @@ impl eval::Constants for RangeConstants<'_, '_> {
         result.value
     }
 
-    fn report(&mut self, node: &SyntaxNode, message: String) {
+    fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
         self.elaborator
-            .error(Code::Range, self.elaborator.loc(node), message);
+            .error(Code::Range, self.elaborator.range(range), message);
     }
 
     fn unsupported(&mut self, node: &SyntaxNode, what: &str) {

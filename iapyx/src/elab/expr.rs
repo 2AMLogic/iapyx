@@ -227,6 +227,9 @@ impl Elaborator<'_> {
             }
             return self.unread_expr(loc);
         };
+        if !self.check_reference_order(object, loc) {
+            return self.unread_expr(loc);
+        }
         let mut id = self.builder.add_expr(Expr {
             kind: ExprKind::Ref(object),
             loc,

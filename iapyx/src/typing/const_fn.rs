@@ -70,6 +70,14 @@ struct Locals<'a> {
 }
 
 impl Resolver for Locals<'_> {
+    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
+        if self.bindings.contains_key(name) {
+            None
+        } else {
+            self.parent.reference_error(name, at)
+        }
+    }
+
     fn lookup(&self, path: &[&str]) -> Option<Binding> {
         let [name] = path else {
             return None;

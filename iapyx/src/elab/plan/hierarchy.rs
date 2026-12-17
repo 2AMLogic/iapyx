@@ -337,15 +337,6 @@ fn lvalue_name(node: &SyntaxNode) -> Option<String> {
     names[0].first_token_text().map(str::to_owned)
 }
 
-/// What a name denotes in a scope and the generate blocks around it.
-enum Found {
-    /// A loop index at its iteration (IEEE 1800 §27.4).
-    Index(i128),
-    /// A parameter, or a specparam another specparam's expression reads,
-    /// resolved first: its value and its type.
-    Parameter(Value, ResolvedType),
-}
-
 struct Context<'a> {
     builder: &'a mut Builder,
     design: &'a super::Plan,
@@ -366,43 +357,60 @@ impl Context<'_> {
         name: &str,
         at: Option<&SyntaxNode>,
     ) -> Option<(Value, Option<(i128, i128)>)> {
-        self.builder
-            .find_constant(self.design, self.scope, name, at, self.in_specparam)
-            .map(|found| match found {
-                Found::Index(value) => (Value::integer(value), None),
-                Found::Parameter(value, ty) => (value, ty.range()),
-            })
+        use const_fn::Declaration;
+        let name = super::simple_name(name);
+        let declared = self.builder.declaration(self.design, self.scope, &name);
+        let error = match declared {
+            Some((_, Declaration::Index(value))) => return Some((Value::integer(value), None)),
+            Some((id, Declaration::Parameter(index))) => {
+                self.builder.resolve(self.design, id, index, at);
+                let param = &self.builder.scopes[id].params[index];
+                return Some((param.resolved.clone()?, param.ty.range()));
+            }
+            Some((id, Declaration::Specparam { index, declared })) => {
+                let at = at?;
+                if let Some(message) = super::specparam_order_error(
+                    &name,
+                    declared,
+                    loc(self.builder.file(self.scope), at.text_range()),
+                ) {
+                    message
+                } else if self.in_specparam {
+                    self.builder
+                        .resolve_specparam(self.design, id, index, Some(at));
+                    let specparam = &self.builder.scopes[id].specparams[index];
+                    return Some((specparam.resolved.clone()?, specparam.ty.as_ref()?.range()));
+                } else {
+                    crate::typing::specparam_read(&name)
+                }
+            }
+            Some((_, Declaration::Function { .. })) => {
+                format!("`{name}` names a function: call it with parentheses")
+            }
+            _ => {
+                format!("`{name}` does not name a parameter or a loop index variable in this scope")
+            }
+        };
+        if let Some(at) = at {
+            self.report(at, error);
+        }
+        None
     }
 }
 
 impl Constants for Context<'_> {
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
-        let found = self.find(name, Some(at));
-        if found.is_none() {
-            let named = super::simple_name(name);
-            let declared = self
-                .builder
-                .declaration(self.design, self.scope, &named)
-                .map(|(_, declared)| declared);
-            let message = match declared {
-                Some(const_fn::Declaration::Specparam(_)) => crate::typing::specparam_read(name),
-                Some(const_fn::Declaration::Function { .. }) => {
-                    format!("`{name}` names a function: call it with parentheses")
-                }
-                _ => format!(
-                    "`{name}` does not name a parameter or a loop index variable in this scope"
-                ),
-            };
-            self.report(at, message);
-        }
-        found
+        self.find(name, Some(at))
     }
 
     fn lookup(&mut self, name: &str) -> Option<Value> {
         self.find(name, None).map(|(value, _)| value)
     }
 
-    fn specparam_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, String>> {
+    fn specparam_bits(
+        &mut self,
+        node: &SyntaxNode,
+    ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
         const_fn::specparam_bits(self, node)
     }
 
@@ -410,9 +418,13 @@ impl Constants for Context<'_> {
         const_fn::call(self, node, call, name)
     }
 
-    fn report(&mut self, node: &SyntaxNode, message: String) {
-        let file = self.builder.scopes[self.scope].scope.file;
-        self.builder.report(node, file, message);
+    fn report_range(&mut self, range: TextRange, message: String) {
+        let file = self.builder.file(self.scope);
+        self.builder.diagnostics.push(Diagnostic::error(
+            Code::Parameter,
+            loc(file, range),
+            message,
+        ));
     }
 
     fn unsupported(&mut self, node: &SyntaxNode, what: &str) {
@@ -459,47 +471,6 @@ struct Builder {
 }
 
 impl Builder {
-    /// The constant a name denotes in the scope, or in the generate blocks
-    /// that enclose it up to its module instance: a loop index at its
-    /// iteration, or a parameter, resolved first. `at` is where the name is
-    /// read, for the report of a cycle (IEEE 1364-2005 §12.2.2). A specparam
-    /// is resolved and given when `in_specparam` is set, and withheld else.
-    fn find_constant(
-        &mut self,
-        design: &super::Plan,
-        scope: ScopeId,
-        name: &str,
-        at: Option<&SyntaxNode>,
-        in_specparam: bool,
-    ) -> Option<Found> {
-        let (id, declared) = self.declaration(design, scope, name)?;
-        match declared {
-            const_fn::Declaration::Index(value) => Some(Found::Index(value)),
-            const_fn::Declaration::Parameter(index) => {
-                self.resolve(design, id, index, at);
-                let param = &self.scopes[id].params[index];
-                param
-                    .resolved
-                    .clone()
-                    .map(|value| Found::Parameter(value, param.ty.clone()))
-            }
-            // A specparam gives a delay its value. Only the expression of
-            // another specparam reads it (IEEE 1364-2005 §3.12); where any
-            // other constant expression reads it, the caller reports it.
-            const_fn::Declaration::Specparam(index) => {
-                if !in_specparam {
-                    return None;
-                }
-                self.resolve_specparam(design, id, index, at);
-                let specparam = &self.scopes[id].specparams[index];
-                specparam.resolved.clone().map(|value| {
-                    Found::Parameter(value, specparam.ty.clone().unwrap_or(ResolvedType::Error))
-                })
-            }
-            _ => None,
-        }
-    }
-
     fn declaration(
         &self,
         design: &super::Plan,
@@ -508,15 +479,13 @@ impl Builder {
     ) -> Option<(ScopeId, const_fn::Declaration)> {
         const_fn::find_declaration(design, scope, name, |id| {
             let state = &self.scopes[id];
-            let parameter = state
-                .params
-                .iter()
-                .position(|param| param.declared.name == name);
-            let specparam = state
-                .specparams
-                .iter()
-                .position(|specparam| specparam.declared.name == name);
-            (&state.scope, parameter, specparam)
+            let constant = const_fn::named_constant(
+                name,
+                state.scope.file,
+                state.params.iter().map(|p| &p.declared),
+                state.specparams.iter().map(|p| &p.declared),
+            );
+            (&state.scope, constant)
         })
     }
 

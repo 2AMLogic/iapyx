@@ -53,8 +53,8 @@ fn a_specparam_takes_its_value_from_its_declaration_in_each_instance() {
         "  parameter W = 8;\n",
         "  function integer twice(input integer v); twice = 2 * v; endfunction\n",
         "  specparam d = W / 2, e = twice(d) + 1;\n",
-        "  specparam later = early * 2;\n",
         "  specparam early = 3;\n",
+        "  specparam later = early * 2;\n",
         "  specparam [3:0] f = 257;\n",
         "  specparam r = 1.5, t = 1:2:3;\n",
         "  leaf a(); leaf #(2) b();\n",
@@ -90,6 +90,36 @@ fn a_specparam_takes_its_value_from_its_declaration_in_each_instance() {
         design.specparam(top, "f").expect("`f`").ty.range(),
         Some((3, 0))
     );
+}
+
+#[test]
+fn specparam_initializers_use_earlier_values_in_size_queries_and_escaped_names() {
+    let design = design(concat!(
+        "module top;\n",
+        "  parameter P = 1;\n",
+        "  specparam [7:0] \\D = \\P +1;\n",
+        "  specparam X = D+1, Y = \\X +1, Z = \\D +1;\n",
+        "  specparam R=$bits({D{1'b1}}), L=$bits(D[D:0]), H=$bits(D[7:D]);\n",
+        "  specparam U=$bits(D[0+:D]), V=$bits(D[7-:D]);\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, value) in [
+        ("X", "3"),
+        ("Y", "4"),
+        ("Z", "3"),
+        ("R", "2"),
+        ("L", "3"),
+        ("H", "6"),
+        ("U", "2"),
+        ("V", "2"),
+    ] {
+        assert_eq!(specparam_decimal(&design, "top", name), value, "{name}");
+    }
 }
 
 /// A specparam is not read where a constant expression gives a parameter, a

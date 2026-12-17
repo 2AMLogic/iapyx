@@ -270,6 +270,8 @@ fn check_path(
         format!("`{name}` names a block, not a value")
     } else if local.is_some() {
         return Ok(());
+    } else if let Some(message) = scope.reference_error(name, node.text_range()) {
+        message
     } else {
         match scope.constant_name(name) {
             ConstantName::Variable if access == Access::Read => {

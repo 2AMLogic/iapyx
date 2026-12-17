@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 
 use iapyx_syntax::ast::FunctionDecl;
+use iapyx_syntax::TextRange;
 
 use crate::typing::data_type::DataType;
 use crate::typing::time::TimeScale;
@@ -87,6 +88,11 @@ pub trait Resolver {
     /// scope does not know the path.
     fn lookup(&self, path: &[&str]) -> Option<Binding>;
 
+    /// Reports an ordering error when a declaration must precede this reference.
+    fn reference_error(&self, _name: &str, _at: TextRange) -> Option<String> {
+        None
+    }
+
     /// Looks up a binding for a type-only expression. Lazy resolvers can
     /// leave initializers unevaluated when the declaration supplies a type.
     fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
@@ -138,6 +144,10 @@ pub trait Resolver {
 }
 
 impl Resolver for &dyn Resolver {
+    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
+        (**self).reference_error(name, at)
+    }
+
     fn lookup_type(&self, path: &[&str]) -> Option<Binding> {
         (*self).lookup_type(path)
     }

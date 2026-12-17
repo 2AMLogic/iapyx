@@ -14,14 +14,14 @@ use std::collections::HashSet;
 
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::{self, PATH_EXPR, PATH_NAME};
-use iapyx_syntax::SyntaxNode;
+use iapyx_syntax::{SyntaxNode, TextRange};
 use iapyx_value::Sign;
 
 use super::{Builder, Context, GenerateKind, Item, Scope, ScopeId, ScopeKind};
 use crate::design::{Code, Diagnostic, Element, Loc, Section, Type};
 use crate::elab::decl::inherits_port_type;
 use crate::elab::interface_port;
-use crate::elab::plan::param::ResolvedType;
+use crate::elab::plan::param::{Declared, ResolvedType};
 use crate::elab::plan::{loc, simple_name, Plan, Value};
 use crate::typing::data_type::{
     ArrayDimension, ArrayType, DataType, ElementType, Range, VectorType,
@@ -38,7 +38,10 @@ pub(super) enum Declaration {
     Parameter(usize),
     /// A specparam of the module body (IEEE 1364-2005 §3.12). It gives a
     /// delay its value; where a constant expression reads it, it is reported.
-    Specparam(usize),
+    Specparam {
+        index: usize,
+        declared: Loc,
+    },
     Function {
         function: ast::FunctionDecl,
         in_generate: bool,
@@ -180,24 +183,39 @@ fn generate_item_declaration(
     }
 }
 
+pub(super) fn named_constant<'a>(
+    name: &str,
+    file: usize,
+    mut params: impl Iterator<Item = &'a Declared>,
+    specparams: impl Iterator<Item = &'a Declared>,
+) -> Option<Declaration> {
+    if let Some(index) = params.position(|param| param.name == name) {
+        return Some(Declaration::Parameter(index));
+    }
+    let (index, param) = specparams
+        .enumerate()
+        .find(|(_, param)| param.name == name)?;
+    Some(Declaration::Specparam {
+        index,
+        declared: loc(file, param.decl.text_range()),
+    })
+}
+
 /// Finds the nearest declaration before deciding how a name can be used.
 /// An instance is a lexical boundary even when it is inside a generate block.
 pub(super) fn find_declaration<'a>(
     plan: &Plan,
     mut id: ScopeId,
     name: &str,
-    scope_and_constants: impl Fn(ScopeId) -> (&'a Scope, Option<usize>, Option<usize>),
+    scope_and_constant: impl Fn(ScopeId) -> (&'a Scope, Option<Declaration>),
 ) -> Option<(ScopeId, Declaration)> {
     loop {
-        let (scope, parameter, specparam) = scope_and_constants(id);
+        let (scope, constant) = scope_and_constant(id);
         if let Some(index) = scope.loop_index(name) {
             return Some((id, Declaration::Index(index)));
         }
-        if let Some(parameter) = parameter {
-            return Some((id, Declaration::Parameter(parameter)));
-        }
-        if let Some(specparam) = specparam {
-            return Some((id, Declaration::Specparam(specparam)));
+        if let Some(constant) = constant {
+            return Some((id, constant));
         }
         if let Some(definition) = definition(plan, scope) {
             let definition = &plan.definitions[definition];
@@ -263,12 +281,13 @@ impl Scopes<'_, '_> {
         } else {
             find_declaration(self.plan, id, name, |id| {
                 let scope = &self.plan.scopes[id];
-                let parameter = scope.params.iter().position(|param| param.name == name);
-                let specparam = scope
-                    .specparams
-                    .iter()
-                    .position(|specparam| specparam.name == name);
-                (scope, parameter, specparam)
+                let constant = named_constant(
+                    name,
+                    scope.file,
+                    scope.params.iter().map(|p| &p.declared),
+                    scope.specparams.iter().map(|p| &p.declared),
+                );
+                (scope, constant)
             })
         }
     }
@@ -352,15 +371,25 @@ impl ScopeView<'_, '_> {
 }
 
 impl Resolver for ScopeView<'_, '_> {
+    fn reference_error(&self, name: &str, at: TextRange) -> Option<String> {
+        let name = simple_name(name);
+        let (_, Declaration::Specparam { declared, .. }) =
+            self.scopes.declaration(self.id, &name)?
+        else {
+            return None;
+        };
+        crate::elab::plan::specparam_order_error(&name, declared, loc(self.file, at))
+    }
+
     fn constant_name(&self, name: &str) -> ConstantName {
         match self.scopes.declaration(self.id, &simple_name(name)) {
             Some((_, Declaration::Parameter(_) | Declaration::Index(_))) => {
                 ConstantName::ConstantOrType
             }
-            Some((_, Declaration::Specparam(_))) if self.scopes.in_specparam => {
+            Some((_, Declaration::Specparam { .. })) if self.scopes.in_specparam => {
                 ConstantName::ConstantOrType
             }
-            Some((_, Declaration::Specparam(_))) => ConstantName::Specparam,
+            Some((_, Declaration::Specparam { .. })) => ConstantName::Specparam,
             Some((_, Declaration::Object { .. })) => ConstantName::Variable,
             _ => ConstantName::Other,
         }
@@ -394,7 +423,7 @@ impl Resolver for ScopeView<'_, '_> {
                 ))
             }
             Declaration::Parameter(index) => self.scopes.parameter(id, index),
-            Declaration::Specparam(index) => self.scopes.specparam(id, index),
+            Declaration::Specparam { index, .. } => self.scopes.specparam(id, index),
             Declaration::Function { function, .. } => Some(Binding::Function(function)),
             Declaration::Object { base, declarator } => Some(Binding::variable(self.object_type(
                 id,
@@ -618,13 +647,13 @@ fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
 pub(super) fn specparam_bits(
     cx: &mut Context<'_>,
     node: &SyntaxNode,
-) -> Option<Result<u32, String>> {
+) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
     let builder = RefCell::new(&mut *cx.builder);
     bits(
         Scopes {
             plan: cx.design,
             building: Some(&builder),
-            in_specparam: false,
+            in_specparam: cx.in_specparam,
         },
         cx.scope,
         node,
@@ -635,7 +664,7 @@ pub(in crate::elab) fn specparam_bits_resolved(
     plan: &Plan,
     scope: ScopeId,
     node: &SyntaxNode,
-) -> Option<Result<u32, String>> {
+) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
     bits(
         Scopes {
             plan,
@@ -647,7 +676,11 @@ pub(in crate::elab) fn specparam_bits_resolved(
     )
 }
 
-fn bits(scopes: Scopes<'_, '_>, id: ScopeId, node: &SyntaxNode) -> Option<Result<u32, String>> {
+fn bits(
+    scopes: Scopes<'_, '_>,
+    id: ScopeId,
+    node: &SyntaxNode,
+) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
     // Expressions without specparams keep the existing evaluator's behavior.
     let mentions_specparam = std::iter::once(node.clone())
         .chain(node.descendants())
@@ -664,7 +697,7 @@ fn bits(scopes: Scopes<'_, '_>, id: ScopeId, node: &SyntaxNode) -> Option<Result
         .any(|name| {
             matches!(
                 scopes.declaration(id, &name),
-                Some((_, Declaration::Specparam(_)))
+                Some((_, Declaration::Specparam { .. }))
             )
         });
     if !mentions_specparam {
@@ -681,10 +714,13 @@ fn bits(scopes: Scopes<'_, '_>, id: ScopeId, node: &SyntaxNode) -> Option<Result
     };
     let mut diagnostics = Diagnostics::new();
     let ty = Evaluator::new(&view, &mut diagnostics).type_of(node);
+    if let Some(error) = diagnostics.errors().first() {
+        return Some(Err(error.clone()));
+    }
     Some(crate::typing::bits_of(&ty).ok_or_else(|| {
-        diagnostics.errors().first().map_or_else(
-            || "`$bits` requires a fixed-size bit-stream type at elaboration".to_owned(),
-            |diagnostic| diagnostic.message.clone(),
+        iapyx_syntax::Diagnostic::error(
+            node.text_range(),
+            "`$bits` requires a fixed-size bit-stream type at elaboration",
         )
     }))
 }
