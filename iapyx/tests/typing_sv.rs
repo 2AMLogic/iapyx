@@ -2278,6 +2278,105 @@ fn a_constant_function_assigns_an_element_of_an_array() {
     );
 }
 
+/// Assignment checks see the declared source type before conversion, in both
+/// constant evaluation and type-only initializers (§6.16, §6.19.3, §10.9).
+#[test]
+fn declarations_check_assignment_compatibility_before_conversion() {
+    let declarations = r#"localparam string S = "12";
+                          typedef enum { RED, BLUE } color_t;
+                          typedef struct { int n; } rec_t;
+                          function automatic int f(input int v); return v; endfunction"#;
+    for (declaration, offending, diagnostic) in [
+        (
+            "localparam color_t P = 7;",
+            "7",
+            "the target has type `enum int { RED, BLUE }`",
+        ),
+        ("localparam int P = S;", "S", "the target has type `int`"),
+        ("localparam real P = S;", "S", "the target has type `real`"),
+        (
+            "localparam string P = 2.5;",
+            "2.5",
+            "the target has type `string`",
+        ),
+        ("localparam int P = f(S);", "S", "the port has type `int`"),
+        (
+            "localparam int P[1] = '{default: S};",
+            "S",
+            "assignment pattern has type `int`",
+        ),
+        (
+            "localparam rec_t P = '{default: S};",
+            "S",
+            "assignment pattern has type `int`",
+        ),
+        ("string s; int P = s;", "s", "the target has type `int`"),
+        ("string s; int P = f(s);", "s", "the port has type `int`"),
+    ] {
+        let parse = Language::SystemVerilog
+            .parse(&format!("module m; {declarations} {declaration} endmodule"));
+        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        let [error] = diagnostics.errors() else {
+            panic!("{declaration}: {:?}", diagnostics.all());
+        };
+        assert!(
+            error.message.contains(diagnostic),
+            "{declaration}: {error:?}"
+        );
+        let (start, end) = error.range.as_usize();
+        assert_eq!(&parse.source()[start..end], offending, "{declaration}");
+        assert!(
+            scope.get("P").and_then(Binding::value).is_none(),
+            "{declaration}"
+        );
+    }
+
+    let scope = scope_of_sv(&format!(
+        r#"{declarations}
+           localparam color_t C = color_t'(7), B = BLUE;
+           localparam int I = int'(S), L = "12", F = f(int'(S));
+           localparam real R = int'(S);
+           localparam int A[1] = '{{default: int'(S)}};
+           localparam rec_t T = '{{default: "12"}};"#
+    ));
+    assert_eq!(eval_sv(&scope, "C").to_i128(), Some(7));
+    assert_eq!(eval_sv(&scope, "B").to_i128(), Some(1));
+    for name in ["I", "L", "F", "A[0]", "T.n"] {
+        assert_eq!(eval_sv(&scope, name).to_i128(), Some(0x3132), "{name}");
+    }
+    assert_eq!(eval_sv(&scope, "R"), Value::Real(12594.0));
+}
+
+#[test]
+fn writes_to_members_of_local_struct_arrays_report_the_member_assignment() {
+    for (variable, target) in [
+        ("rec_t p", "p.x"),
+        ("rec_t a[2]", "a[0].x"),
+        ("rec_t a[2][2]", "a[1][0].x"),
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef struct {{ int x; }} rec_t; function automatic int f(); \
+             {variable}; {target} = 5; return 1; endfunction"
+        ));
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, "f()", &mut diagnostics), None);
+        let [unsupported] = diagnostics.unsupported_constructs() else {
+            panic!("{target}: {:?}", diagnostics.all());
+        };
+        assert!(
+            unsupported
+                .message
+                .contains("an assignment to a struct member"),
+            "{target}: {unsupported:?}"
+        );
+    }
+}
+
 #[test]
 fn array_element_writes_check_assignment_compatibility_even_when_the_index_misses() {
     let enums = "typedef enum { RED, BLUE } color_t; typedef enum { OTHER = 4 } other_t;";

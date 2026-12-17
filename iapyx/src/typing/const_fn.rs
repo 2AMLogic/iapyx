@@ -1064,17 +1064,19 @@ impl Frame {
         let segments: Vec<String> = path.segments().collect();
         let name = match segments.as_slice() {
             [name] => name,
-            [base, member, ..]
-                if self
-                    .binding(base)
-                    .and_then(Binding::ty)
-                    .and_then(|ty| ty.member(member))
-                    .is_some() =>
+            [base, _, ..]
+                if matches!(
+                    self.bindings.get(identifier_key(base)),
+                    Some(Local::Variable(..) | Local::FunctionResult(..))
+                ) =>
             {
-                evaluator.diags.unsupported(
-                    expression.text_range(),
-                    "an assignment to a struct member in a constant function",
-                );
+                // Resolve selects and members in source order, as for a read of a[0].x.
+                if self.read(evaluator, |inner| inner.type_of(&expression)) != DataType::Error {
+                    evaluator.diags.unsupported(
+                        expression.text_range(),
+                        "an assignment to a struct member in a constant function",
+                    );
+                }
                 return Err(());
             }
             _ => {
@@ -1213,11 +1215,12 @@ impl Frame {
                 "the left-hand side of the assignment is not a value",
             );
         };
-        for position in path.elements.iter().flatten() {
+        for position in &path.elements {
+            let position = position.expect("selected_value requires a reachable target");
             let Value::Array(elements) = value else {
                 return Err(());
             };
-            value = elements.get(*position).ok_or(())?;
+            value = elements.get(position).ok_or(())?;
         }
         let mut value = value.clone();
         for selection in &path.bits {
