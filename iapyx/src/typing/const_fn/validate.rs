@@ -126,6 +126,35 @@ pub(super) fn body(
         }
         let start = pending.len();
         match node.kind() {
+            FOREACH_STMT => {
+                // The loop variables are variables of the body alone. Visits
+                // pushed here run in the order pushed, all before the body
+                // and all before the scope they opened is left.
+                let foreach = ast::ForeachStmt::from_syntax(node.clone());
+                let mut names: Vec<String> = Vec::new();
+                for variable in super::loop_variable_slots(foreach.syntax())
+                    .into_iter()
+                    .flatten()
+                {
+                    let name = variable.text().to_owned();
+                    if names
+                        .iter()
+                        .any(|seen| identifier_key(seen) == identifier_key(&name))
+                    {
+                        return Err(BodyError::Invalid(
+                            variable.text_range(),
+                            format!("`{name}` is declared twice in the header of this `foreach`"),
+                        ));
+                    }
+                    names.push(name);
+                }
+                pending.extend(
+                    names
+                        .into_iter()
+                        .map(|name| Visit::Declare(name, Local::Variable)),
+                );
+                pending.extend(node.children().map(|child| Visit::Node(child, access)));
+            }
             CALL => call_children(
                 ast::Call::from_syntax(node),
                 access,
