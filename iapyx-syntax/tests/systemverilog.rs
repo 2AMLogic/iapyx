@@ -6736,7 +6736,8 @@ fn a_concatenation_takes_one_select_and_an_lvalue_none() {
         "  int a, b, c;\n",
         "  initial begin\n",
         "    a = {b, c}[9:2];\n",
-        "    a = {2{b}}[6:3];\n",
+        "    a = {2{b, c}}[6:3];\n",
+        "    a = {2{{b, a}[3:0]}};\n",
         "    a = { {b, c}[3:0], 1'b1 };\n",
         "  end\n",
         "endmodule\n",
@@ -6748,9 +6749,15 @@ fn a_concatenation_takes_one_select_and_an_lvalue_none() {
             .find(|node| node.kind() == kind && node.text() == text)
             .unwrap_or_else(|| panic!("no {kind:?} with the text {text:?}"))
     };
-    for (text, kind) in [("{b, c}[9:2]", CONCAT), ("{2{b}}[6:3]", REPLICATION)] {
+    for (text, kind) in [("{b, c}[9:2]", CONCAT), ("{2{b, c}}[6:3]", REPLICATION)] {
         assert_eq!(found(text, kind).child_nodes(SELECT).count(), 1, "{text}");
     }
+    let repeated = found("{2{{b, a}[3:0]}}", REPLICATION);
+    let list = repeated.child_node(CONCAT).unwrap();
+    assert!(list.child_node(SELECT).is_none());
+    let operand = found("{b, a}[3:0]", CONCAT);
+    assert!(list.descendants().any(|node| node == operand));
+    assert!(operand.child_node(SELECT).is_some());
     let outer = found("{ {b, c}[3:0], 1'b1 }", CONCAT);
     let inner = found("{b, c}[3:0]", CONCAT);
     assert!(outer.descendants().any(|node| node == inner));
@@ -6793,6 +6800,22 @@ fn a_concatenation_takes_one_select_and_an_lvalue_none() {
     }
 
     for (source, message) in [
+        (
+            "module m; int a, b, y; assign y = {2{a, b}[3:0]}; endmodule",
+            "expected `}`, found `[`",
+        ),
+        (
+            "module m; specparam D = 3; localparam N = $bits({2{D, D}[3:0]}); endmodule",
+            "expected `}`, found `[`",
+        ),
+        (
+            "module m; int a; initial a = '{2{4'hf}[1:0]}; endmodule",
+            "expected `}`, found `[`",
+        ),
+        (
+            "module m({a, b}[0]); input a, b; endmodule",
+            "expected `)`, found `[`",
+        ),
         (
             "module m; int a, b, c; assign {a, b}[3:0] = c; endmodule",
             "expected `=`, found `[`",

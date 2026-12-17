@@ -1161,6 +1161,37 @@ fn a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector() {
 }
 
 #[test]
+fn concatenation_selects_preserve_the_state_type_of_the_operands() {
+    let scope =
+        scope_of_sv("localparam bit [3:0] A = 4'hA, B = 4'h3; localparam logic [3:0] L = 4'h3;");
+    for (operand, element, outside, partial) in [
+        ("{A, B}", ElementType::Bit, "1'b0", "3'b001"),
+        ("{2{A}}", ElementType::Bit, "1'b0", "3'b001"),
+        ("{A, L}", ElementType::Logic, "1'bx", "3'bxx1"),
+        ("{L, A}", ElementType::Logic, "1'bx", "3'bxx0"),
+        ("{1{A, L}}", ElementType::Logic, "1'bx", "3'bxx1"),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, &format!("{operand}[7:4]")),
+            vector(element, Sign::Unsigned, &[Range::new(3, 0)]),
+            "{operand}"
+        );
+        for (select, expected) in [("[8]", outside), ("[1'bx]", outside), ("[7+:3]", partial)] {
+            let expression = format!("{operand}{select}");
+            assert_eq!(
+                eval_sv(&scope, &expression).to_string(),
+                expected,
+                "{expression}"
+            );
+        }
+    }
+
+    // A one-bit concatenation has no explicit packed dimension.
+    assert_eq!(typed_sv(&scope, "{A[0]}[0]"), DataType::bit());
+    assert_eq!(typed_sv(&scope, "{1{A[0]}}[0]"), DataType::bit());
+}
+
+#[test]
 fn packed_struct_array_slice_queries_propagate_evaluation_limits() {
     let scope = scope_of_sv(
         "typedef struct packed { logic [3:0] x; } S; typedef S [3:2] T; localparam T V = 8'hA5; int pos; \

@@ -1082,7 +1082,11 @@ impl PackedLayout {
     fn of_bits(ty: &DataType) -> Self {
         Self {
             range: Range::new(i128::from(ty.bit_width().unwrap_or(1).max(1)) - 1, 0),
-            element: DataType::logic(),
+            element: if ty.is_two_state() {
+                DataType::bit()
+            } else {
+                DataType::logic()
+            },
             rest: Vec::new(),
             element_width: 1,
             bits: true,

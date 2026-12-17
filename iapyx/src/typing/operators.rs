@@ -8,7 +8,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::constructs::flag;
-use crate::typing::data_type::{DataType, RealType, VectorType};
+use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
 use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, SELF};
 use crate::typing::expr::{
     class_of, integral_bits, real_of, signs_together, truth_of, wildcard_eq, Class, Index,
@@ -961,6 +961,7 @@ impl Evaluator<'_> {
         };
         let mut width = 0u32;
         let mut parts = Vec::with_capacity(operands.len());
+        let mut element = ElementType::Bit;
         let mut known = true;
         for operand in &operands {
             if is_unsized_literal(operand) {
@@ -986,6 +987,9 @@ impl Evaluator<'_> {
                 return self.error(node.text_range(), "the concatenation is too wide");
             };
             width = sum;
+            if !evaluated.ty.is_two_state() {
+                element = ElementType::Logic;
+            }
             match bits_of(&evaluated.value) {
                 Some(bits) => parts.push(bits),
                 None => known = false,
@@ -998,7 +1002,10 @@ impl Evaluator<'_> {
             )
         });
         let inner = Evaluated::new(
-            DataType::Vector(VectorType::of_width(width, Sign::Unsigned)),
+            DataType::Vector(VectorType {
+                element,
+                ..VectorType::of_width(width, Sign::Unsigned)
+            }),
             value,
         );
         self.selected(inner, node, ctx, want)
@@ -1058,10 +1065,10 @@ impl Evaluator<'_> {
             },
             want,
         );
-        if inner.ty == DataType::Error {
+        let DataType::Vector(unit) = inner.ty else {
             return Self::poison();
-        }
-        let width = inner.ty.bit_width().unwrap_or(0);
+        };
+        let width = unit.width();
         // A count that does not fit a `u32` is far past the widest value, so
         // saturate rather than narrow it: the product is then reported as too
         // wide instead of overflowing or wrapping to a different count.
@@ -1074,7 +1081,10 @@ impl Evaluator<'_> {
             .and_then(|value| integral_bits(&value))
             .map(|bits| Value::Int(bits.replicate(count), Sign::Unsigned));
         let replicated = Evaluated::new(
-            DataType::Vector(VectorType::of_width(width, Sign::Unsigned)),
+            DataType::Vector(VectorType {
+                element: unit.element,
+                ..VectorType::of_width(width, Sign::Unsigned)
+            }),
             value,
         );
         self.selected(replicated, node, ctx, want)

@@ -350,6 +350,9 @@ fn systemverilog_cases() -> Vec<Case> {
         // operands as one unsigned vector (IEEE 1800-2017 Annex A.8.1).
         "{u8, u12}[9:2]",
         "{2{u8}}[12:5]",
+        "{bit8, bit8}[16]",
+        "{2{bit8}}[16]",
+        "{2{{u8, u4}[3:0]}}",
         "{u8, u4}[3:0]",
         "{u8, u12}[9-:8]",
         "{u12, u4}[11:4]",
