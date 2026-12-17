@@ -21,6 +21,7 @@ use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 use super::param;
 use super::value::Value;
 use crate::typing::literal::digits;
+use crate::typing::system::clog2_of;
 
 /// What an expression may ask of the scope it is written in.
 pub trait Constants {
@@ -1174,7 +1175,10 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     match value {
         Value::Error => Value::Error,
         _ if name == "$clog2" => match value {
-            Value::Int(bits, _) => clog2(&bits),
+            Value::Int(bits, _) => match clog2_of(&bits) {
+                Some(logarithm) => Value::integer(logarithm),
+                None => Value::Int(Vec4::unknown(32), Sign::Signed),
+            },
             Value::Real(real) => Value::integer(
                 round_real(real)
                     .saturating_sub(1)
@@ -1205,22 +1209,6 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         },
         _ => unsupported(cx, node, &format!("the system function `{name}`")),
     }
-}
-
-/// The argument is unsigned. The highest set bit is the result for a power
-/// of two. Any lower set bit rounds the logarithm up by one.
-fn clog2(bits: &Vec4) -> Value {
-    if !bits.is_two_state() {
-        return Value::Int(Vec4::unknown(32), Sign::Signed);
-    }
-    let lanes = bits.one_plane();
-    let Some(index) = lanes.iter().rposition(|&lane| lane != 0) else {
-        return Value::integer(0);
-    };
-    let lane = lanes[index];
-    let high_bit = index as i128 * 64 + i128::from(lane.ilog2());
-    let round_up = !lane.is_power_of_two() || lanes[..index].iter().any(|&lower| lower != 0);
-    Value::integer(high_bit + i128::from(round_up))
 }
 
 #[cfg(test)]
