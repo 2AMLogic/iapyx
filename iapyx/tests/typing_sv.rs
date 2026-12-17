@@ -2258,7 +2258,7 @@ fn constant_functions_of_ieee_1800() {
         ("f()", "takes 1 to 3 arguments, not 0"),
         ("f(1, 2, 3, 4)", "at most 3 arguments"),
     ] {
-        let node = expr_sv(&scope, call);
+        let node = expr_sv(call);
         let mut diagnostics = Diagnostics::new();
         let value = common::with_scope(&scope, &mut diagnostics, |evaluator| {
             evaluator.evaluate(&node, None)
@@ -2292,7 +2292,7 @@ fn unsupported_constructs_report_a_diagnostic_with_their_location() {
     for (text, expected) in cases {
         let scope = scope_of_sv("localparam [7:0] a = 1;");
         let mut diagnostics = Diagnostics::new();
-        let node = expr_sv(&scope, text);
+        let node = expr_sv(text);
         let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
             evaluator.type_of(&node)
         });
@@ -2376,7 +2376,7 @@ fn methods_of_values_are_not_read_yet() {
         "typedef enum { e0, e1 } state_t; localparam string S = \"hi\"; localparam state_t E = e1; localparam real R = 1.5;",
     );
     for text in ["S.len()", "E.next", "R.num"] {
-        let node = expr_sv(&scope, text);
+        let node = expr_sv(text);
         let mut diagnostics = Diagnostics::new();
         let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
             evaluator.type_of(&node)
@@ -2398,7 +2398,7 @@ fn methods_of_values_are_not_read_yet() {
         );
     }
     // The diagnostic names the method, not the whole expression.
-    let node = expr_sv(&scope, "E.next");
+    let node = expr_sv("E.next");
     let mut diagnostics = Diagnostics::new();
     let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
         evaluator.type_of(&node)

@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-16T21:12:39Z (snapshot; compare against live labels)_
+_Generated: 2026-12-16T23:42:01Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -49,15 +49,16 @@ Issues currently being built (`loom:building`).
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
-- **#214**: typing: a net declaration's range and element type are dropped from its binding
-- **#216**: A string-literal generate condition is treated as unevaluable and reports a false error
-- **#221**: Simplify: integer literals are decoded twice, in elab and in typing
+- **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes
+- **#233**: Reuse the syntax expression-node filter in elaboration
+- **#235**: Simplify: typing test helpers expr and expr_sv take an unused scope argument
+- **#236**: A declared packed range over MAX_WIDTH is not checked, allocating a u32::MAX-bit value
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#222**: fix: give string literals their vector truth in elaboration constants
+- **#238**: test: drop the unused scope argument of the typing test helpers
 
 ## Approved (Awaiting Merge)
 
@@ -65,6 +66,8 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#74**: chore: add release workflow, changelog and version agreement check — closes #71 *(held: champion critical-file hold)*
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11 *(held: champion critical-file hold)*
+- **#215**: feat(typing): read assignment patterns of array and struct constants
+- **#234**: refactor: move the expression-node predicate into the syntax crate — closes #233
 
 ## Proposed
 
@@ -73,8 +76,8 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#214**: typing: a net declaration's range and element type are dropped from its binding *(curated)*
-- **#216**: A string-literal generate condition is treated as unevaluable and reports a false error *(curated)*
+- **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes *(curated)*
+- **#236**: A declared packed range over MAX_WIDTH is not checked, allocating a u32::MAX-bit value *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -97,10 +100,10 @@ Issues carrying `loom:curated`.
 | Very important | 0 |
 | Important | 1 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 9 |
+| In Progress (`loom:building`) | 10 |
 | Held, no other bucket | 0 |
 | PRs awaiting review | 1 |
-| Approved PRs awaiting merge | 2 |
+| Approved PRs awaiting merge | 4 |
 | Curated | 5 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
