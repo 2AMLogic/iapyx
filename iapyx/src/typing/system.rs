@@ -104,6 +104,11 @@ const FUNCTIONS: [&str; 44] = [
     "countbits",
 ];
 
+/// Whether the name (without its dollar prefix) denotes a constant system function.
+pub(super) fn is_constant_function(name: &str) -> bool {
+    FUNCTIONS.contains(&name)
+}
+
 /// Array inquiries read their first operand's type and an optional
 /// dimension number's value.
 pub(super) fn is_array_query(name: &str) -> bool {
@@ -354,7 +359,7 @@ impl Evaluator<'_> {
             |call| call.syntax().text_range(),
         );
         let args = call.map_or_else(Vec::new, Self::arguments);
-        if !FUNCTIONS.contains(&name.as_str()) {
+        if !is_constant_function(&name) {
             return self.non_constant_function(&name, &args, range, want);
         }
         // System function names are case-sensitive (IEEE 1800-2017 §5.6.3),

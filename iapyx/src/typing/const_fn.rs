@@ -155,6 +155,29 @@ fn case_match(selector: &Vec4, candidate: &Vec4, x_wildcard: bool, z_wildcard: b
 }
 
 impl Evaluator<'_> {
+    /// Check an untaken constant call's arguments and referenced bodies, then
+    /// determine its return type without executing it.
+    pub(crate) fn constant_call_type(
+        &mut self,
+        call: &ast::Call,
+        function: &ast::FunctionDecl,
+    ) -> Evaluated {
+        if let Err(error) = validate::call_tree(call, self.scope) {
+            return self.invalid_function_body(error);
+        }
+        self.call_function(call, function, false)
+    }
+
+    fn invalid_function_body(&mut self, error: validate::BodyError) -> Evaluated {
+        match error {
+            validate::BodyError::Invalid(range, message) => self.error(range, message),
+            validate::BodyError::VariableRead(range, message) => {
+                self.diags.runtime_value_error(range, message);
+                Self::poison()
+            }
+        }
+    }
+
     /// A call of a function the scope knows: its return type, and its value
     /// when the function runs to an end on constant arguments.
     pub(crate) fn call_function(
@@ -179,10 +202,10 @@ impl Evaluator<'_> {
         else {
             return Self::poison();
         };
-        if !want && !self.check_constant_calls {
+        if !want {
             return Evaluated::new(return_type, None);
         }
-        if want && self.spendings.calls.get() >= self.options.max_call_depth {
+        if self.spendings.calls.get() >= self.options.max_call_depth {
             self.diags.evaluation_limited = true;
             return self.error(
                 node.text_range(),
@@ -195,28 +218,13 @@ impl Evaluator<'_> {
         if let Err(message) = self.scope.enter_constant_function(function) {
             return self.error(node.text_range(), message);
         }
-        // Omitted directions default to input or inherit the preceding port.
-        // The first non-input direction must therefore be explicit.
-        for port in function.ports() {
-            if let Some(direction) = port.direction().filter(|&direction| direction != "input") {
-                let port_name = port.name().unwrap_or_default();
-                return self.error(
-                    port.syntax().text_range(),
-                    format!("constant function `{name}` requires input ports (`{port_name}` is `{direction}`)"),
-                );
-            }
+        if let Err(error) = validate::ports(function) {
+            return self.invalid_function_body(error);
         }
         let disable_targets = match validate::body(function, declaring_scope) {
             Ok(targets) => targets,
-            Err(validate::BodyError::Invalid(range, message)) => return self.error(range, message),
-            Err(validate::BodyError::VariableRead(range, message)) => {
-                self.diags.runtime_value_error(range, message);
-                return Self::poison();
-            }
+            Err(error) => return self.invalid_function_body(error),
         };
-        if !want {
-            return Evaluated::new(return_type, None);
-        }
         // A declaration's initializer can call another constant function too.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
         let result = self

@@ -41,6 +41,14 @@ enum Visit {
     LeaveScope(usize),
 }
 
+/// A statically referenced call and the defaults it uses.
+struct ReferencedCall {
+    function: ast::FunctionDecl,
+    range: TextRange,
+    defaults: Vec<SyntaxNode>,
+    access: Access,
+}
+
 /// Each disable statement and the enclosing block it exits.
 pub(super) type DisableTargets = HashMap<TextRange, TextRange>;
 
@@ -48,7 +56,71 @@ pub(super) fn body(
     function: &ast::FunctionDecl,
     scope: &dyn Resolver,
 ) -> Result<DisableTargets, BodyError> {
-    let mut disable_targets = DisableTargets::new();
+    function_body(function, scope, None)
+}
+
+/// Omitted directions default to input or inherit the preceding port.
+pub(super) fn ports(function: &ast::FunctionDecl) -> Result<(), BodyError> {
+    let name = function.name().unwrap_or_default();
+    for port in function.ports() {
+        if let Some(direction) = port.direction().filter(|&direction| direction != "input") {
+            let port_name = port.name().unwrap_or_default();
+            return Err(BodyError::Invalid(
+                port.syntax().text_range(),
+                format!("constant function `{name}` requires input ports (`{port_name}` is `{direction}`)"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check the calls in an untaken expression, including their transitively
+/// referenced bodies and any defaults they use, without running a body.
+/// Each function is visited once, even through mutual recursion.
+pub(super) fn call_tree(call: &ast::Call, site: &dyn Resolver) -> Result<(), BodyError> {
+    let declaring_scope = site.declaring_scope().unwrap_or(site);
+    let mut calls = Vec::new();
+    walk(
+        vec![Visit::Node(call.syntax().clone(), Access::Read)],
+        Vec::new(),
+        site,
+        Some(&mut calls),
+    )?;
+    let mut pending: Vec<_> = calls.into_iter().map(|call| (call, site)).collect();
+    let mut checked = Vec::new();
+    let mut checked_defaults = Vec::new();
+    while let Some((call, scope)) = pending.pop() {
+        let mut callees = Vec::new();
+        if !checked.contains(call.function.syntax()) {
+            scope
+                .enter_constant_function(&call.function)
+                .map_err(|message| BodyError::Invalid(call.range, message.into()))?;
+            checked.push(call.function.syntax().clone());
+            ports(&call.function)?;
+            function_body(&call.function, declaring_scope, Some(&mut callees))?;
+        }
+        for default in call.defaults {
+            let key = (default.clone(), call.access);
+            if !checked_defaults.contains(&key) {
+                checked_defaults.push(key);
+                walk(
+                    vec![Visit::Node(default, call.access)],
+                    Vec::new(),
+                    declaring_scope,
+                    Some(&mut callees),
+                )?;
+            }
+        }
+        pending.extend(callees.into_iter().map(|callee| (callee, declaring_scope)));
+    }
+    Ok(())
+}
+
+fn function_body(
+    function: &ast::FunctionDecl,
+    scope: &dyn Resolver,
+    calls: Option<&mut Vec<ReferencedCall>>,
+) -> Result<DisableTargets, BodyError> {
     let mut locals: Vec<_> = function
         .ports()
         .filter_map(|port| port.name().map(|s| (s.to_owned(), Local::Variable)))
@@ -65,6 +137,16 @@ pub(super) fn body(
         .map(|node| Visit::Node(node, Access::Read))
         .collect();
     pending.reverse();
+    walk(pending, locals, scope, calls)
+}
+
+fn walk(
+    mut pending: Vec<Visit>,
+    mut locals: Vec<(String, Local)>,
+    scope: &dyn Resolver,
+    mut calls: Option<&mut Vec<ReferencedCall>>,
+) -> Result<DisableTargets, BodyError> {
+    let mut disable_targets = DisableTargets::new();
     while let Some(visit) = pending.pop() {
         let (node, access) = match visit {
             Visit::Node(node, access) => (node, access),
@@ -116,7 +198,14 @@ pub(super) fn body(
                 continue;
             }
             TF_PORT | ATTRIBUTE => continue,
-            PATH_EXPR => check_path(&node, access, &locals, scope)?,
+            PATH_EXPR => {
+                let path = ast::PathExpr::from_syntax(node.clone());
+                if calls.is_some() && path.is_system() {
+                    check_system_call(&path, access)?;
+                } else {
+                    check_path(&node, access, &locals, scope)?;
+                }
+            }
             LVALUE => {
                 if let Some(path) = node.child_node(PATH_EXPR) {
                     check_path(&path, Access::Write, &locals, scope)?;
@@ -165,6 +254,7 @@ pub(super) fn body(
                 &locals,
                 scope,
                 &mut pending,
+                calls.as_deref_mut(),
             )?,
             PATTERN_ITEM => {
                 // The target type decides whether a bare key reads an index
@@ -263,6 +353,7 @@ fn call_children(
     locals: &[(String, Local)],
     scope: &dyn Resolver,
     pending: &mut Vec<Visit>,
+    calls: Option<&mut Vec<ReferencedCall>>,
 ) -> Result<(), BodyError> {
     let Some(callee) = call.callee() else {
         return Ok(());
@@ -271,7 +362,11 @@ fn call_children(
     let args = super::Evaluator::arguments(&call);
     if callee.segments().nth(1).is_some() {
         check_path(callee.syntax(), access, locals, scope)?;
-    } else if !callee.is_system() {
+    } else if callee.is_system() {
+        if calls.is_some() {
+            check_system_call(&callee, access)?;
+        }
+    } else {
         let binding = local(locals, name);
         let function = match binding {
             None | Some(Local::FunctionResult) => scope.function(&[name]),
@@ -286,7 +381,26 @@ fn call_children(
             (callee.syntax().text_range(), message)
         })?;
         let ports: Vec<_> = function.ports().collect();
-        match_arguments(name, &ports, &args, call.syntax().text_range())?;
+        let actuals = match_arguments(name, &ports, &args, call.syntax().text_range())?;
+        if let Some(calls) = calls {
+            let defaults = ports
+                .iter()
+                .zip(actuals)
+                .filter_map(|(port, actual)| {
+                    if actual.is_none() {
+                        port.default_value()
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            calls.push(ReferencedCall {
+                function,
+                range: call.syntax().text_range(),
+                defaults,
+                access,
+            });
+        }
     }
 
     let type_query = callee.is_system()
@@ -301,6 +415,18 @@ fn call_children(
             access
         };
         pending.push(Visit::Node(arg.syntax().clone(), operand));
+    }
+    Ok(())
+}
+
+fn check_system_call(path: &ast::PathExpr, access: Access) -> Result<(), BodyError> {
+    let name = path.name().unwrap_or_default();
+    let system_name = name.trim_start_matches('$').to_ascii_lowercase();
+    if access == Access::Read && !crate::typing::system::is_constant_function(&system_name) {
+        return Err(BodyError::Invalid(
+            path.syntax().text_range(),
+            format!("`{name}` is not a constant system function"),
+        ));
     }
     Ok(())
 }

@@ -2671,6 +2671,115 @@ fn an_untaken_constant_call_checks_its_type_without_running_its_body() {
     );
 }
 
+#[test]
+fn an_untaken_constant_call_checks_referenced_function_bodies() {
+    for expression in ["1 ? 42 : outer_fn()", "0 ? outer_fn() : 42"] {
+        let found = systemverilog(&format!(
+            "module top;
+               function automatic int inner(); return 7; endfunction
+               function automatic int outer_fn(); return inner(); endfunction
+               localparam P = {expression};
+             endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{expression}: {}",
+            found.render()
+        );
+        assert_eq!(top_parameter(&found, "P"), Some(Const::int(42, 32, true)));
+    }
+
+    let found = systemverilog(
+        "module top;
+           function automatic int first(); return second(); endfunction
+           function automatic int second(); return first(); endfunction
+           localparam P = 1 ? 42 : first();
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(42, 32, true)));
+
+    let found = systemverilog(
+        "module top;
+           function automatic int inner(); #1 return 7; endfunction
+           function automatic int outer_fn(); return inner(); endfunction
+           localparam P = 1 ? 42 : outer_fn();
+         endmodule",
+    );
+    assert!(
+        problems(&found, Severity::Error)
+            .iter()
+            .any(|error| error.contains("a timing control in a constant function")),
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn an_untaken_constant_call_checks_the_constancy_of_its_arguments() {
+    const DECLARATIONS: &str = "int runtime_signal;
+        function automatic int id(input int a); return a; endfunction";
+    for expression in [
+        "1 ? 42 : id(runtime_signal)",
+        "0 ? id(runtime_signal) : 42",
+        "1 ? 42 : id(id(runtime_signal))",
+        "1 ? 42 : id(runtime_signal + 1)",
+        "1 ? 42 : id(.a(runtime_signal))",
+    ] {
+        let found = systemverilog(&format!(
+            "module top; {DECLARATIONS} localparam P = {expression}; endmodule"
+        ));
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| error.contains("`runtime_signal` is a variable")),
+            "{expression}: {}",
+            found.render()
+        );
+    }
+
+    for (expression, message) in [
+        (
+            "id($random())",
+            "`$random` is not a constant system function",
+        ),
+        ("id($time)", "`$time` is not a constant system function"),
+        ("with_default()", "`runtime_signal` is a variable"),
+        ("id(with_default())", "`runtime_signal` is a variable"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; {DECLARATIONS}
+               function automatic int with_default(input int a = runtime_signal);
+                 return a;
+               endfunction
+               localparam P = 1 ? 42 : {expression};
+             endmodule"
+        ));
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| error.contains(message)),
+            "{expression}: {}",
+            found.render()
+        );
+    }
+
+    let found = systemverilog(&format!(
+        "module top; {DECLARATIONS}
+           function automatic int helper(); return 7; endfunction
+           function automatic int with_default(input int a = helper()); return a; endfunction
+           localparam P = 1 ? 42 : id($bits(runtime_signal));
+           localparam Q = 0 ? id($bits(id(runtime_signal))) : 42;
+           localparam R = 1 ? 42 : id($bits($time));
+           localparam S = 1 ? 42 : with_default();
+         endmodule"
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["P", "Q", "R", "S"] {
+        assert_eq!(top_parameter(&found, name), Some(Const::int(42, 32, true)));
+    }
+}
+
 /// The eight rows of
 /// `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`,
 /// read in a parameter, with the casts and the calls beside them: the

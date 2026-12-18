@@ -883,8 +883,11 @@ fn run(
     };
     let mut diagnostics = Diagnostics::new();
     let mut evaluator = Evaluator::new(&site, &mut diagnostics);
-    evaluator.check_constant_calls = !want_value;
-    let evaluated = evaluator.call_function(call, &function, want_value);
+    let evaluated = if want_value {
+        evaluator.call_function(call, &function, true)
+    } else {
+        evaluator.constant_call_type(call, &function)
+    };
     let mut reported: Vec<_> = diagnostics
         .errors()
         .iter()

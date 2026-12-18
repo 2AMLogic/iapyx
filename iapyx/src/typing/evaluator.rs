@@ -231,9 +231,6 @@ pub struct Evaluator<'a> {
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
-    /// An untaken elaboration call and calls nested in its arguments still
-    /// require legal constant functions while their values are skipped.
-    pub(crate) check_constant_calls: bool,
     pub(crate) diags: &'a mut Diagnostics,
     pub(crate) spendings: Rc<Spendings>,
     pub(crate) options: Options,
@@ -256,7 +253,6 @@ impl<'a> Evaluator<'a> {
             constant_scope: scope,
             probing_slice_base: false,
             in_type_reference: false,
-            check_constant_calls: false,
             diags,
             spendings: Rc::new(Spendings::default()),
             options,
@@ -365,7 +361,6 @@ impl<'a> Evaluator<'a> {
             constant_scope: scope,
             probing_slice_base: false,
             in_type_reference: false,
-            check_constant_calls: self.check_constant_calls,
             diags: self.diags,
             spendings: Rc::clone(&self.spendings),
             options: self.options,
