@@ -121,7 +121,6 @@ impl Probe<'_> {
             self.design
                 .scope_path(self.scope)
                 .into_iter()
-                .rev()
                 .map(|segment| {
                     let name = segment
                         .identifier
