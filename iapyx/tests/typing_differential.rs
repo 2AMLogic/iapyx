@@ -2813,6 +2813,262 @@ fn string_concatenations_in_constant_functions_match_verilator() {
     );
 }
 
+/// Parameter initializers that compare two strings with `<`, `<=`, `>` and
+/// `>=` (IEEE 1800-2017 §6.16, §11.4.4), written by both references. Icarus
+/// Verilog 13.0 compares the characters as vectors of one width. These
+/// cases are ones where that comparison agrees with lexicographic order,
+/// including some strings of different lengths.
+const STRING_RELATIONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string ra = \"ab\"; localparam string rb = \"B\"; \
+         localparam string rc = \"ho\"; localparam string re = \"\";",
+    functions: "",
+};
+
+/// The comparisons of strings of [`STRING_RELATIONS`] on which both
+/// references agree.
+fn string_relation_cases() -> Vec<Case> {
+    cases_of(&[
+        "ra <= \"ab\"",
+        "ra >= \"ab\"",
+        "ra < \"ab\"",
+        "ra > \"ab\"",
+        "ra < \"ho\"",
+        "ra <= \"ho\"",
+        "ra > \"ho\"",
+        "ra >= \"ho\"",
+        "\"ho\" > ra",
+        "\"ho\" <= ra",
+        "ra < rc",
+        "rc > ra",
+        "rc <= ra",
+        "rb < ra",
+        "rb <= ra",
+        "ra > rb",
+        "ra >= rb",
+        "re < ra",
+        "re <= ra",
+        "ra > re",
+        "ra >= re",
+        "re < rb",
+        "rb > re",
+        "ra == \"ab\"",
+        "ra != \"ho\"",
+        "{ra, \"c\"} < \"abd\"",
+        "{ra, \"c\"} >= \"abc\"",
+        "{ra, \"c\"} > \"abb\"",
+        "{ra, \"c\"} <= \"abc\"",
+    ])
+}
+
+#[test]
+fn string_relations_match_both_references() {
+    let needs_both = "the run compares a relation of two strings with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringrelations");
+    let cases = string_relation_cases();
+    let source = module(&STRING_RELATIONS, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "stringrelations", &source)),
+        ("verilator", run_verilator(&dir, "stringrelations", &source)),
+    ] {
+        let (found, count) = compare(name, &STRING_RELATIONS, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of a relation of two strings, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+/// Parameter initializers that compare strings in the order IEEE 1800-2017
+/// §6.16 gives them (§11.4.4): a prefix is less, the empty string is less
+/// than any other, and a byte that is 0 gives no character. Numeric
+/// values are explicitly converted to strings before ordering (Table
+/// 6-9). Icarus Verilog 13.0 compares the characters as vectors of one
+/// width, which can differ from lexicographic order; Verilator 5.054
+/// alone is the reference.
+const STRING_ORDERS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations:
+        "localparam string oa = \"ab\"; localparam string ob = \"\"; localparam int on = 99;",
+    functions: "",
+};
+
+/// The comparisons of strings of [`STRING_ORDERS`].
+fn string_order_cases() -> Vec<Case> {
+    cases_of(&[
+        "oa < \"b\"",
+        "\"b\" > oa",
+        "oa < \"abc\"",
+        "\"abc\" <= oa",
+        "\"abc\" < oa",
+        "oa > \"abc\"",
+        "oa <= \"abc\"",
+        "oa > \"a\"",
+        "oa >= \"abd\"",
+        "oa < \"ab \"",
+        "\"ab \" > oa",
+        "ob < \"a\"",
+        "ob <= \"\"",
+        "ob >= \"\"",
+        "ob > \"a\"",
+        "oa <= \"ab\\0\"",
+        "oa < \"ab\\0\"",
+        "\"a\\0\" < oa",
+        "oa < \"b\\0\"",
+        "oa < string'(8'h63)",
+        "oa > string'(8'h63)",
+        "oa < string'(on)",
+        "oa < string'(16'h6200)",
+        "oa <= string'(32'h616200)",
+        "oa > string'(32'h616200)",
+        "ob < string'(8'h63)",
+        "ob <= string'(8'h00)",
+        "oa > string'(32'sd1)",
+        "oa < string'(65)",
+        "oa > string'(65)",
+        "type(oa < ob) == type(bit)",
+        "type(oa <= ob) == type(bit)",
+        "type(oa > ob) == type(bit)",
+        "type(oa >= ob) == type(bit)",
+        "type(oa < ob) == type(logic)",
+    ])
+}
+
+#[test]
+fn string_orders_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 compares the characters of a string as vectors, not in the order §6.16 gives",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringorders");
+    let cases = string_order_cases();
+    let source = module(&STRING_ORDERS, &cases);
+    let output = run_verilator(&dir, "stringorders", &source);
+    let (mismatches, comparisons) =
+        compare("verilator", &STRING_ORDERS, &cases, &source, &output, true);
+    eprintln!(
+        "{comparisons} comparisons of the order of two strings, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
+/// Constant functions that compare strings (IEEE 1800-2017 §6.16, §13.4):
+/// two arguments, a local and an argument, an element of an array of
+/// strings and a member of a struct, a loop that counts the strings less
+/// than one, and a branch that keeps the least of three. Icarus Verilog
+/// 13.0 declines the unpacked struct of the fixture, and where it reads a
+/// constant function it compares the characters as vectors, so Verilator
+/// 5.054 alone is the reference.
+const STRING_ORDER_FUNCTIONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string sa = \"ab\"; localparam string se = \"\"; \
+         typedef struct { string name; int n; } so_item_t;",
+    functions: "function automatic int so_less(input string a, input string b); return a < b; endfunction \
+         function automatic int so_prefix(input string a); return a < \"abc\"; endfunction \
+         function automatic int so_local(input string a); string t = \"b\"; return t > a; endfunction \
+         function automatic int so_least(input string a, input string b, input string c); \
+         string m = a; if (b < m) m = b; if (m > c) m = c; return m.len(); endfunction \
+         function automatic int so_loop(); string names[3] = '{\"pear\", \"fig\", \"apple\"}; int i; int n = 0; \
+         for (i = 0; i < 3; i++) if (names[i] < \"grape\") n++; return n; endfunction \
+         function automatic int so_member(); so_item_t it; it.name = \"b\"; return it.name >= \"b\"; endfunction \
+         function automatic int so_element(); string names[2]; names[0] = \"ab\"; names[1] = \"abc\"; \
+         return names[0] < names[1]; endfunction \
+         function automatic int so_converted(input string a); return a < string'(8'h63); endfunction \
+         function automatic int so_order(input string a, input string b); \
+         return (a < b) * 100 + (a <= b) * 10 + (a > b); endfunction \
+         function automatic int so_grow(input string a); string s; s = a; s = {s, \"c\"}; \
+         return s >= \"abc\"; endfunction",
+};
+
+/// The calls of the constant functions of [`STRING_ORDER_FUNCTIONS`].
+fn string_order_function_cases() -> Vec<Case> {
+    cases_of(&[
+        "so_less(sa, \"b\")",
+        "so_less(\"b\", sa)",
+        "so_less(se, sa)",
+        "so_less(sa, sa)",
+        "so_less(sa, \"abc\")",
+        "so_prefix(sa)",
+        "so_prefix(se)",
+        "so_local(\"a\")",
+        "so_local(\"b\")",
+        "so_local(\"c\")",
+        "so_least(\"pear\", \"fig\", \"apple\")",
+        "so_least(\"b\", \"b\", \"b\")",
+        "so_least(se, \"a\", \"b\")",
+        "so_loop()",
+        "so_member()",
+        "so_element()",
+        "so_converted(sa)",
+        "so_order(sa, sa)",
+        "so_order(sa, \"abc\")",
+        "so_order(\"abc\", sa)",
+        "so_grow(sa)",
+        "so_grow(se)",
+    ])
+}
+
+#[test]
+fn string_orders_in_constant_functions_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 does not read the unpacked struct of the fixture, and compares the characters of a string as vectors in a constant function",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringorderfn");
+    let cases = string_order_function_cases();
+    let source = module(&STRING_ORDER_FUNCTIONS, &cases);
+    let output = run_verilator(&dir, "stringorderfn", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &STRING_ORDER_FUNCTIONS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{comparisons} comparisons of the order of two strings in a constant function, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
 /// A byte of a string at or above 0x80, read through both spellings,
 /// `getc` (IEEE 1800-2017 §6.16.3) and an index of a concatenation or of a
 /// replication (§6.16, Table 6-9). The standard gives `getc` as

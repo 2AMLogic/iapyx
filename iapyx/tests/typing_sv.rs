@@ -10506,28 +10506,10 @@ fn string_parameters() {
     assert_eq!(eval_sv(&scope, "S != U"), bit_value(true));
     assert_eq!(eval_sv(&scope, "S == \"hi\""), bit_value(true));
     assert_eq!(eval_sv(&scope, "S != \"hi\""), bit_value(false));
-    // A relational comparison of strings is not read: reported as
-    // unsupported at the comparison, and not as an error of the design.
-    let node = expr_sv("S < U");
-    let mut diagnostics = Diagnostics::new();
-    assert_eq!(
-        typed_sv_diags(&scope, "S < U", &mut diagnostics),
-        DataType::Error
-    );
-    assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
-    let [unsupported] = diagnostics.unsupported_constructs() else {
-        panic!("{:?}", diagnostics.all())
-    };
-    assert_eq!(
-        unsupported.message,
-        "a relational comparison of strings is not supported yet"
-    );
-    let offset = node.text_range().start.as_usize();
-    assert_eq!(
-        &node.text()[unsupported.range.start.as_usize() - offset
-            ..unsupported.range.end.as_usize() - offset],
-        "S < U"
-    );
+    // A relational comparison reads the same operands as strings
+    // (`strings_compare_in_lexicographic_order`).
+    assert_eq!(eval_sv(&scope, "S < U"), bit_value(true));
+    assert_eq!(typed_sv(&scope, "S >= U"), DataType::bit());
     let mut diagnostics = Diagnostics::new();
     assert_eq!(
         typed_sv_diags(&scope, "S + 1", &mut diagnostics),
@@ -13439,65 +13421,240 @@ fn a_string_replication_can_produce_an_empty_string() {
     assert_eq!(eval_sv(&scope, "letters(0, \"\")").to_i128(), Some(1));
 }
 
-/// Only `<`, `<=`, `>` and `>=` of strings are reported as a relational
-/// comparison not read; the case and wildcard equalities are not.
+/// A relational comparison of two strings reads their lexicographic order
+/// (IEEE 1800-2017 §6.16, §11.4.4): at the first byte where they differ the
+/// smaller byte is less, and a string that is a prefix of the other is
+/// less. A string literal beside a string is a string, and a byte of it
+/// that is 0 gives no character. The result is a two-state `bit`.
+/// Icarus Verilog 13.0 compares the characters as
+/// vectors of one width, and reads `"ab" < "b"` as 0; Verilator 5.054 and
+/// the standard read 1.
 #[test]
-fn only_a_relational_operator_of_strings_is_a_relational_comparison() {
-    let scope = scope_of_sv("localparam string S = \"hi\"; localparam string U = \"ho\";");
-    for (operator, relational) in [
-        ("<", true),
-        ("<=", true),
-        (">", true),
-        (">=", true),
-        ("===", false),
-        ("!==", false),
-        ("==?", false),
-        ("!=?", false),
+fn strings_compare_in_lexicographic_order() {
+    let scope = scope_of_sv(
+        "localparam string S = \"ab\"; localparam string T = \"abc\"; localparam string U = \"ho\"; \
+         localparam string E = \"\"; localparam string Same = \"ab\"; localparam string Big = \"B\"; \
+         localparam string Low = \"a \"; localparam string Inner = \"a\\0b\"; localparam R = S < \"b\";",
+    );
+    let one_bit = DataType::bit();
+    for (text, expected) in [
+        ("S < U", true),
+        ("S <= U", true),
+        ("U > S", true),
+        ("U >= S", true),
+        ("U < S", false),
+        ("S > U", false),
+        ("S >= U", false),
+        ("U <= S", false),
+        // A prefix is less.
+        ("S < T", true),
+        ("S <= T", true),
+        ("T > S", true),
+        ("T >= S", true),
+        ("T < S", false),
+        ("T <= S", false),
+        ("S > T", false),
+        ("S >= T", false),
+        ("S < \"abc\"", true),
+        ("\"abc\" <= S", false),
+        // Equal strings.
+        ("S < Same", false),
+        ("S <= Same", true),
+        ("S > Same", false),
+        ("S >= Same", true),
+        ("Same <= S", true),
+        ("S <= \"ab\"", true),
+        // The order of the bytes: `B` is less than `a`, and a space than
+        // `b`.
+        ("Big < S", true),
+        ("S > Big", true),
+        ("S > \"B\"", true),
+        ("Low < S", true),
+        ("S < \"a \"", false),
+        ("S > \"a \"", true),
+        ("S < \"b\"", true),
+        ("\"b\" > S", true),
+        // The empty string is less than any other.
+        ("E < S", true),
+        ("S > E", true),
+        ("S < E", false),
+        ("E >= S", false),
+        ("E < E", false),
+        ("E <= E", true),
+        ("E >= E", true),
+        ("E > E", false),
+        ("E < \"\"", false),
+        ("\"\" < S", true),
+        // A byte of a literal that is 0 gives no character.
+        ("S < \"ab\\0\"", false),
+        ("S <= \"ab\\0\"", true),
+        ("\"a\\0\" < S", true),
+        ("S < \"b\\0\"", true),
+        ("Inner <= Same", true),
+        ("Inner < Same", false),
+        // A literal in parentheses is a string beside a string.
+        ("(\"c\") >= S", true),
+        ("(S) < (U)", true),
     ] {
-        let mut diagnostics = Diagnostics::new();
-        let text = format!("S {operator} U");
-        let _ = eval_sv_diags(&scope, &text, &mut diagnostics);
-        let said = diagnostics
-            .all()
-            .iter()
-            .any(|item| item.message.contains("a relational comparison of strings"));
-        assert_eq!(said, relational, "{text}: {:?}", diagnostics.all());
+        assert_eq!(typed_sv(&scope, text), one_bit, "{text}");
+        assert_eq!(eval_sv(&scope, text), bit_value(expected), "{text}");
+    }
+    // One bit, as a parameter with no written type shows, and an operand
+    // of the logical operators.
+    assert_eq!(eval_sv(&scope, "$bits(R)").to_i128(), Some(1));
+    for (text, expected) in [
+        ("type(R) == type(bit)", true),
+        ("type(S < T) == type(bit)", true),
+        ("type(S < T) == type(logic)", false),
+    ] {
+        assert_eq!(eval_sv(&scope, text), bit_value(expected), "{text}");
+    }
+    assert_eq!(eval_sv(&scope, "(S < U) && (U > T)"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "(U < S) || (E < S)"), bit_value(true));
+    // Two literals alone are the unsigned constants they stand for (IEEE
+    // 1364-2005 §2.6.1), compared as vectors: `16'h6162` is not less than
+    // `8'h0062`.
+    assert_eq!(eval_sv(&scope, "\"ab\" < \"b\""), bit_value(false));
+    assert_eq!(eval_sv(&scope, "\"Ab\" < \"aB\""), bit_value(true));
+    assert_eq!(eval_sv(&scope, "\"ab\" < \"abd\""), bit_value(true));
+}
+
+/// Table 6-9 permits ordering two string expressions or a string
+/// expression with a string literal. Numeric operands require conversion
+/// to string before ordering. The existing string equality rule still
+/// accepts integral operands.
+#[test]
+fn string_ordering_requires_strings_or_string_literals() {
+    let scope = scope_of_sv(
+        "localparam string S = \"ab\"; localparam int N = 99; int n; real r; string v;",
+    );
+    for operator in ["<", "<=", ">", ">="] {
+        for other in ["8'h63", "65", "N", "n", "1.5", "r"] {
+            for text in [
+                format!("S {operator} {other}"),
+                format!("{other} {operator} S"),
+            ] {
+                let mut diagnostics = Diagnostics::new();
+                assert_eq!(
+                    typed_sv_diags(&scope, &text, &mut diagnostics),
+                    DataType::Error,
+                    "{text}"
+                );
+                assert!(diagnostics.unsupported_constructs().is_empty(), "{text}");
+                let [error] = diagnostics.errors() else {
+                    panic!("{text}: {diagnostics:?}")
+                };
+                assert!(
+                    error.message.contains("needs integral or real operands"),
+                    "{text}"
+                );
+            }
+        }
+        for text in [format!("S {operator} v"), format!("v {operator} \"b\"")] {
+            assert_eq!(typed_sv(&scope, &text), DataType::bit(), "{text}");
+            assert_eq!(
+                eval_sv(&scope, &format!("type({text}) == type(bit)")),
+                bit_value(true),
+                "{text}"
+            );
+        }
+    }
+    for (text, expected) in [
+        ("S < string'(8'h63)", true),
+        ("string'(8'h63) > S", true),
+        ("S <= string'(32'h616200)", true),
+        ("S == 16'h6162", true),
+        ("8'h63 != S", true),
+    ] {
+        assert_eq!(eval_sv(&scope, text), bit_value(expected), "{text}");
+    }
+
+    for expr in ["a < 8'h63", "8'h63 > a", "a <= n", "n >= a"] {
+        one_error_at(
+            &format!("function automatic bit f(input string a, input int n); return {expr}; endfunction localparam T = f(\"ab\", 99);"),
+            expr,
+            "needs integral or real operands",
+        );
     }
 }
 
+/// The case equalities `===` and `!==` and the wildcard equalities `==?`
+/// and `!=?` take integral operands (IEEE 1800-2017 §11.4.5, §11.4.6): two
+/// strings are an error at the comparison, as two reals are, and not a
+/// comparison of strings.
 #[test]
-fn string_relations_accept_literals_and_reject_integral_expressions() {
-    let scope = scope_of_sv("localparam string S = \"ab\"; int n;");
-    for text in ["S < S", "S < \"c\"", "(\"c\") >= S"] {
+fn the_case_and_wildcard_equalities_take_no_strings() {
+    let scope = scope_of_sv("localparam string S = \"hi\"; localparam string U = \"ho\";");
+    for operator in ["===", "!==", "==?", "!=?"] {
         let mut diagnostics = Diagnostics::new();
+        let text = format!("S {operator} U");
         assert_eq!(
-            typed_sv_diags(&scope, text, &mut diagnostics),
-            DataType::Error
+            typed_sv_diags(&scope, &text, &mut diagnostics),
+            DataType::Error,
+            "{text}"
         );
-        assert!(diagnostics.errors().is_empty(), "{text}: {diagnostics:?}");
-        let [unsupported] = diagnostics.unsupported_constructs() else {
-            panic!("{text}: {diagnostics:?}");
-        };
-        assert!(unsupported
-            .message
-            .contains("a relational comparison of strings"));
-    }
-    for text in ["S < n", "n >= S", "S > 8'h63"] {
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(
-            typed_sv_diags(&scope, text, &mut diagnostics),
-            DataType::Error
-        );
-        assert!(
-            diagnostics.unsupported_constructs().is_empty(),
-            "{text}: {diagnostics:?}"
-        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{text}");
         let [error] = diagnostics.errors() else {
-            panic!("{text}: {diagnostics:?}");
+            panic!("{text}: {diagnostics:?}")
         };
-        assert!(error.message.contains("needs integral or real operands"));
+        assert_eq!(
+            error.message,
+            format!("`{operator}` needs integral or real operands, not `string` and `string`")
+        );
     }
-    assert_eq!(eval_sv(&scope, "S == 16'h6162"), bit_value(true));
+}
+
+/// A relational comparison of strings in a constant function (IEEE
+/// 1800-2017 §6.16, §13.4): of two arguments, of a local and an argument,
+/// of an element of an array of strings and of a member of a struct, in a
+/// loop that counts the strings less than one, and in a branch that keeps
+/// the least of three.
+#[test]
+fn strings_compare_in_a_constant_function() {
+    let scope = scope_of_sv(
+        "localparam string S = \"ab\"; localparam string E = \"\"; \
+         typedef struct { string name; int n; } item_t; \
+         function automatic int sr_less(input string a, input string b); return a < b; endfunction \
+         function automatic int sr_order(input string a, input string b); \
+         return (a < b) * 100 + (a <= b) * 10 + (a > b); endfunction \
+         function automatic int sr_local(input string a); string t = \"b\"; return t > a; endfunction \
+         function automatic int sr_least(input string a, input string b, input string c); \
+         string m = a; if (b < m) m = b; if (m > c) m = c; return m.len(); endfunction \
+         function automatic int sr_loop(); string names[3] = '{\"pear\", \"fig\", \"apple\"}; int i; int n = 0; \
+         for (i = 0; i < 3; i++) if (names[i] < \"grape\") n++; return n; endfunction \
+         function automatic int sr_member(); item_t it; it.name = \"b\"; return it.name >= \"b\"; endfunction \
+         function automatic int sr_element(); string names[2]; names[0] = \"ab\"; names[1] = \"abc\"; \
+         return names[0] < names[1]; endfunction \
+         function automatic int sr_literal(input string a); return a < \"b\"; endfunction \
+         function automatic int sr_converted(input string a); return a < string'(8'h63); endfunction \
+         function automatic int sr_grow(input string a); string s; s = a; s = {s, \"c\"}; \
+         return s >= \"abc\"; endfunction",
+    );
+    for (call, expected) in [
+        ("sr_less(S, \"b\")", 1),
+        ("sr_less(\"b\", S)", 0),
+        ("sr_less(E, S)", 1),
+        ("sr_less(S, S)", 0),
+        ("sr_less(S, \"abc\")", 1),
+        ("sr_order(S, S)", 10),
+        ("sr_order(S, \"abc\")", 110),
+        ("sr_order(\"abc\", S)", 1),
+        ("sr_local(\"a\")", 1),
+        ("sr_local(\"b\")", 0),
+        ("sr_local(\"c\")", 0),
+        ("sr_least(\"pear\", \"fig\", \"apple\")", 5),
+        ("sr_least(\"b\", \"b\", \"b\")", 1),
+        ("sr_least(E, \"a\", \"b\")", 0),
+        ("sr_loop()", 2),
+        ("sr_member()", 1),
+        ("sr_element()", 1),
+        ("sr_literal(S)", 1),
+        ("sr_converted(S)", 1),
+        ("sr_grow(S)", 1),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+    }
 }
 
 #[test]
