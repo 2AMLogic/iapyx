@@ -17,8 +17,8 @@ use super::eval::{self, Called, Constant, Constants};
 use super::param::{self, Declared, ParamType, ResolvedType};
 use super::value::Value;
 use super::{
-    loc, render_path, Code, DefinitionKind, Diagnostic, GenerateConstruct, Loc, Origin, Parameter,
-    Scope, ScopeId, ScopeKind, ScopeSegment, Section, Specparam,
+    loc, render_path, scope_path, Code, DefinitionKind, Diagnostic, GenerateConstruct, Loc, Origin,
+    Parameter, Scope, ScopeId, ScopeKind, ScopeSegment, Section, Specparam,
 };
 
 /// The most iterations a loop generate construct may take, and the most
@@ -548,19 +548,16 @@ impl Builder {
         self.scopes.pop();
     }
 
-    fn scope_segments(&self, scope: ScopeId) -> Vec<ScopeSegment> {
-        let mut segments = Vec::new();
-        let mut current = Some(scope);
-        while let Some(id) = current {
-            segments.push(self.scopes[id].scope.segment.clone());
-            current = self.scopes[id].scope.parent;
-        }
-        segments.reverse();
-        segments
+    fn scope_path(&self, scope: ScopeId) -> Vec<&ScopeSegment> {
+        scope_path(scope, |id| &self.scopes[id].scope)
+    }
+
+    fn scope_key(&self, scope: ScopeId) -> Vec<ScopeSegment> {
+        self.scope_path(scope).into_iter().cloned().collect()
     }
 
     fn path(&self, scope: ScopeId) -> String {
-        render_path(self.scope_segments(scope))
+        render_path(self.scope_path(scope))
     }
 
     fn report(&mut self, node: &SyntaxNode, file: usize, message: String) {
@@ -1016,7 +1013,7 @@ impl Builder {
     }
 
     fn apply_defparams(&mut self, id: ScopeId) {
-        let Some(values) = self.defparam_values.get(&self.scope_segments(id)) else {
+        let Some(values) = self.defparam_values.get(&self.scope_key(id)) else {
             return;
         };
         let node = self.scopes[id].scope.node.clone();
@@ -2310,7 +2307,7 @@ impl Builder {
                 self.defparam_targets
                     .insert(index, self.scopes[target].scope.node.clone());
                 found
-                    .entry(self.scope_segments(target))
+                    .entry(self.scope_key(target))
                     .or_default()
                     .insert(last.clone(), (index, value));
             }

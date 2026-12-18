@@ -232,6 +232,21 @@ fn render_path(segments: impl IntoIterator<Item = impl fmt::Display>) -> String 
 
 pub type ScopeId = usize;
 
+/// The path of a scope from its root to it, borrowing the segments of the
+/// scopes `record` gives by ID. The builder and the finished plan keep the
+/// same scope record, so every path consumer reads one root-to-leaf order.
+fn scope_path<'a>(scope: ScopeId, record: impl Fn(ScopeId) -> &'a Scope) -> Vec<&'a ScopeSegment> {
+    let mut segments = Vec::new();
+    let mut current = Some(scope);
+    while let Some(id) = current {
+        let scope = record(id);
+        segments.push(&scope.segment);
+        current = scope.parent;
+    }
+    segments.reverse();
+    segments
+}
+
 /// The elaborated design.
 #[derive(Clone)]
 pub struct Plan {
@@ -439,17 +454,11 @@ impl Plan {
     /// identifier keeps its backslash and ends at the space that terminates
     /// it (IEEE 1364-2005 §2.7.1), so a dot inside it is not a separator.
     pub fn path(&self, scope: ScopeId) -> String {
-        render_path(self.scope_path(scope).into_iter().rev())
+        render_path(self.scope_path(scope))
     }
 
     fn scope_path(&self, scope: ScopeId) -> Vec<&ScopeSegment> {
-        let mut names = Vec::new();
-        let mut current = Some(scope);
-        while let Some(id) = current {
-            names.push(&self.scopes[id].segment);
-            current = self.scopes[id].parent;
-        }
-        names
+        scope_path(scope, |id| &self.scopes[id])
     }
 
     /// The scope a hierarchical name names, when the design has one.
