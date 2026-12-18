@@ -942,12 +942,14 @@ struct CellName {
 }
 
 /// What a clause of a configuration selects (§33.4.1.3, §33.4.1.4): the cell
-/// an instance or a cell clause is about, and for an instance the scope it
-/// is declared in.
-#[derive(Clone, Copy, Default)]
+/// an instance or a cell clause is about, and the scopes the names of its
+/// overrides are resolved starting in: for an instance, the scope it is
+/// declared in; for a cell, that of each design element that declares an
+/// instance of it (§33.4.3).
+#[derive(Clone, Default)]
 struct Selection {
     cell: Option<ElementId>,
-    parent: Option<ScopeId>,
+    parents: Vec<ScopeId>,
 }
 
 /// Whether `node` is a literal, a signed number included: the sign is one
@@ -3586,11 +3588,14 @@ impl Builder {
                                 selection,
                             )
                         });
-                        // What the values name is read where the instances
-                        // of the cell are, when they are all in one element.
+                        // What the values name is resolved starting in the
+                        // scope of each element that declares an instance
+                        // of the cell.
                         let selected = Selection {
+                            parents: selection
+                                .map(|cell| self.cell_parents(&tops, cell))
+                                .unwrap_or_default(),
                             cell: selection,
-                            parent: selection.and_then(|cell| self.cell_parent(&tops, cell)),
                         };
                         self.config_overrides(bound, selected, &use_clause, file, scope);
                         if let Some((cell, config)) = selection.zip(bound).filter(|(_, config)| {
@@ -3935,21 +3940,36 @@ impl Builder {
                         symbol.map(|id| &self.symbols[id].kind),
                         Some(SymbolKind::TypeParam { .. })
                     ) {
-                        let read = self.config_read_in(scope, selected.parent, &argument);
-                        self.check_type_value(read, file, &argument);
+                        let read = self.config_read_in(scope, &selected, &argument);
+                        if let Some(actual) = self.type_actual(file, &argument) {
+                            let read_in = self.config_name(
+                                &read,
+                                selected.cell,
+                                file,
+                                &actual,
+                                |this, read_in| {
+                                    let reference = this.type_reference(read_in, file, &actual);
+                                    this.references.push(reference);
+                                },
+                            );
+                            if read_in {
+                                self.typed.push(actual);
+                            }
+                        }
                     }
                 }
                 self.connection_reference(scope, file, name, symbol);
             }
             if let Some(value) = value {
-                self.config_value(scope, selected.parent, file, &value);
+                self.config_value(scope, &selected, file, &value);
             }
         }
     }
 
     /// The value of a parameter override (IEEE 1800 §33.4.3): a literal, a
-    /// local parameter of the configuration, a parameter identifier read in
-    /// `parent`, the scope the selected instance is in, a built-in constant
+    /// local parameter of the configuration, a parameter identifier resolved
+    /// starting in the scope the selected instance is in, its parent, or in
+    /// that of each instance of the selected cell, a built-in constant
     /// system function of those, or a hierarchical identifier of a design
     /// parameter, which stands alone. A name the configuration does not
     /// declare itself is the parent's: a declaration of the compilation unit
@@ -3957,10 +3977,11 @@ impl Builder {
     fn config_value(
         &mut self,
         scope: ScopeId,
-        parent: Option<ScopeId>,
+        selected: &Selection,
         file: FileId,
         value: &SyntaxNode,
     ) {
+        let parents = &selected.parents;
         let paths: Vec<SyntaxNode> = value
             .descendants()
             .filter(|node| node.kind() == PATH_EXPR)
@@ -3979,11 +4000,11 @@ impl Builder {
                     .is_some_and(|first| !first.system && first.keyword.is_none())
         };
         if let Some(node) = paths.first().filter(|node| alone && hierarchical(node)) {
-            self.config_path(scope, parent, file, node);
+            self.config_path(scope, selected, file, node);
             return;
         }
         let mut in_parent = Vec::new();
-        if parent.is_some() {
+        if !parents.is_empty() {
             for node in &paths {
                 let parsed = path::parse(node);
                 let Some(first) = parsed.segments.first() else {
@@ -4003,7 +4024,7 @@ impl Builder {
         if in_parent.is_empty() {
             self.walk(scope, file, value);
         } else {
-            self.walk_in_parent(scope, parent.unwrap_or(scope), file, value, &in_parent);
+            self.walk_in_parent(scope, selected, file, value, &in_parent);
         }
         // Only a built-in constant system function is called (§33.4.3).
         for call in value.descendants().filter(|node| node.kind() == CALL) {
@@ -4046,15 +4067,16 @@ impl Builder {
         }
     }
 
-    /// The scope the type `node`, the value of a type override, is read in:
-    /// the parent of the selected instance, unless the configuration declares
-    /// its name itself (§33.4.3).
+    /// The scopes the type `node`, the value of a type override, is resolved
+    /// starting in: those of the selected instance or of each instance of
+    /// the selected cell, unless the configuration declares its name itself
+    /// (§33.4.3).
     fn config_read_in(
         &self,
         scope: ScopeId,
-        parent: Option<ScopeId>,
+        selected: &Selection,
         node: &SyntaxNode,
-    ) -> ScopeId {
+    ) -> Vec<ScopeId> {
         let own = node
             .descendants()
             .find(|inner| inner.kind() == PATH_EXPR)
@@ -4062,21 +4084,23 @@ impl Builder {
                 matches!(path::parse(&inner).segments.as_slice(), [only]
                     if self.scopes[scope].symbols.contains_key(&only.text))
             });
-        match parent {
-            Some(parent) if !own => parent,
-            _ => scope,
+        if own || selected.parents.is_empty() {
+            vec![scope]
+        } else {
+            selected.parents.clone()
         }
     }
 
     /// A hierarchical identifier that is the whole value of an override
-    /// (IEEE 1800 §33.4.3): read from `parent`, the scope the selected
-    /// instance is in, it names a parameter of the design, not through an
-    /// arrayed instance or a generate block; an index it carries is a
-    /// literal or a local parameter of the configuration.
+    /// (IEEE 1800 §33.4.3): resolved starting in the scope the selected
+    /// instance is in, or in that of each instance of the selected cell, it
+    /// names a parameter of the design, not through an arrayed instance or a
+    /// generate block; an index it carries is a literal or a local parameter
+    /// of the configuration.
     fn config_path(
         &mut self,
         scope: ScopeId,
-        parent: Option<ScopeId>,
+        selected: &Selection,
         file: FileId,
         node: &SyntaxNode,
     ) {
@@ -4095,14 +4119,28 @@ impl Builder {
                 );
             }
         }
-        let read_in = parent.unwrap_or(scope);
+        let parents = match selected.parents.as_slice() {
+            [] => vec![scope],
+            parents => parents.to_vec(),
+        };
+        self.config_name(&parents, selected.cell, file, node, |this, read_in| {
+            this.config_path_in(read_in, file, node, &parsed)
+        });
+    }
+
+    /// A hierarchical identifier that is the whole value of an override, read
+    /// starting in `read_in` (IEEE 1800 §33.4.3): it names a parameter and
+    /// not another declaration, and does not resolve through an arrayed
+    /// instance or a generate block.
+    fn config_path_in(&mut self, read_in: ScopeId, file: FileId, node: &SyntaxNode, parsed: &Path) {
+        let text = parsed.text();
         let Resolved {
             target,
             instance,
             sites,
             through,
             ..
-        } = self.resolve_path(read_in, file, node, &parsed, PathUse::ConfigValue, None);
+        } = self.resolve_path(read_in, file, node, parsed, PathUse::ConfigValue, None);
         if let Some(through) = through {
             self.error(
                 file,
@@ -4168,20 +4206,28 @@ impl Builder {
             }))
     }
 
-    /// `walk`, with the names `in_parent` read in `parent`.
+    /// `walk`, with the names `in_parent` resolved starting in the scopes of
+    /// `selected`.
     fn walk_in_parent(
         &mut self,
         scope: ScopeId,
-        parent: ScopeId,
+        selected: &Selection,
         file: FileId,
         node: &SyntaxNode,
         in_parent: &[SyntaxNode],
     ) {
         for child in node.children() {
             if in_parent.contains(&child) {
-                self.reference(parent, file, child, false);
+                let reference = child.clone();
+                self.config_name(
+                    &selected.parents,
+                    selected.cell,
+                    file,
+                    &reference,
+                    |this, read_in| this.reference(read_in, file, reference.clone(), false),
+                );
             } else if child.descendants().any(|inner| in_parent.contains(&inner)) {
-                self.walk_in_parent(scope, parent, file, &child, in_parent);
+                self.walk_in_parent(scope, selected, file, &child, in_parent);
             } else {
                 self.walk_child(scope, file, node, child);
             }
@@ -4195,7 +4241,7 @@ impl Builder {
         let [.., parent, cell] = chain else {
             return Selection {
                 cell: chain.first().copied(),
-                parent: None,
+                ..Selection::default()
             };
         };
         let gate = names.last().is_some_and(|last| {
@@ -4211,16 +4257,18 @@ impl Builder {
         });
         Selection {
             cell: (!gate).then_some(*cell),
-            parent: Some(self.elements[*parent].scope),
+            parents: vec![self.elements[*parent].scope],
         }
     }
 
-    /// The scope the instances of `cell` are declared in, below the top-level
-    /// cells `tops` of the design, when all of them are declared in one
-    /// design element: the scope a cell clause of a configuration reads the
-    /// names of an override in (§33.4.3). `None` when the design has no
-    /// instance of the cell or they are in more than one element.
-    fn cell_parent(&self, tops: &[ElementId], cell: ElementId) -> Option<ScopeId> {
+    /// The scopes the instances of `cell` are declared in, below the top-level
+    /// cells `tops` of the design: one for each design element that declares
+    /// an instance of the cell, in the order of the elements, as a cell
+    /// clause overrides each instance (§33.4.1.4). These are the scopes a
+    /// cell clause of a configuration resolves the names of an override
+    /// starting in (§33.4.3); none when the design has no instance of the
+    /// cell.
+    fn cell_parents(&self, tops: &[ElementId], cell: ElementId) -> Vec<ScopeId> {
         let mut seen = vec![false; self.elements.len()];
         let mut pending = tops.to_vec();
         let mut owners: Vec<ElementId> = Vec::new();
@@ -4245,10 +4293,137 @@ impl Builder {
                 pending.push(target);
             }
         }
-        let [owner] = owners.as_slice() else {
-            return None;
+        owners.sort_unstable();
+        owners
+            .iter()
+            .map(|&owner| self.elements[owner].scope)
+            .collect()
+    }
+
+    /// Resolves the name `node` of an override starting in each scope of
+    /// `scopes` (IEEE 1800 §33.4.3), `resolve` reading it starting in one. One
+    /// scope is read as it is; several, the parents of the instances of a
+    /// cell clause's cell, are each read by [`Self::config_name_in_each`].
+    /// Whether a scope resolved the name.
+    fn config_name(
+        &mut self,
+        scopes: &[ScopeId],
+        cell: Option<ElementId>,
+        file: FileId,
+        node: &SyntaxNode,
+        resolve: impl Fn(&mut Self, ScopeId),
+    ) -> bool {
+        let [scope] = scopes else {
+            return self.config_name_in_each(scopes, cell, file, node, resolve);
         };
-        Some(self.elements[*owner].scope)
+        resolve(self, *scope);
+        true
+    }
+
+    /// The name `node`, resolved starting in each scope of `scopes` (IEEE
+    /// 1800 §33.4.3): a cell clause overrides each instance of `cell`, and a
+    /// parameter identifier in the value is resolved starting in the parent
+    /// scope of each. The references are those of the first scope that
+    /// resolves the name, or of the first that reads it when none does. The
+    /// diagnostics of a scope that resolves the name are kept unless one
+    /// repeats an earlier scope's; a scope where the name does not resolve
+    /// has its own replaced by [`Self::config_unresolved`], which names the
+    /// scopes. Whether a scope resolved the name.
+    fn config_name_in_each(
+        &mut self,
+        scopes: &[ScopeId],
+        cell: Option<ElementId>,
+        file: FileId,
+        node: &SyntaxNode,
+        resolve: impl Fn(&mut Self, ScopeId),
+    ) -> bool {
+        let mut read = Vec::new();
+        for &scope in scopes {
+            let references = self.references.len();
+            let diagnostics = self.diagnostics.len();
+            resolve(self, scope);
+            let produced = self.references.split_off(references);
+            let found = self.diagnostics.split_off(diagnostics);
+            let own = produced
+                .iter()
+                .position(|reference| reference.node == *node)
+                .map(|index| produced[index].target.is_some());
+            read.push((scope, own, produced, found));
+        }
+        let first =
+            |resolved: Option<bool>| read.iter().position(|(_, own, _, _)| *own == resolved);
+        let references = first(Some(true))
+            .or_else(|| first(Some(false)))
+            .or_else(|| first(None));
+        let unresolved_in: Vec<ScopeId> = read
+            .iter()
+            .filter(|(_, own, _, _)| *own == Some(false))
+            .map(|(scope, _, _, _)| *scope)
+            .collect();
+        let resolved = read.iter().any(|(_, own, _, _)| *own == Some(true));
+        let mut reported = Vec::new();
+        for (index, (_, own, produced, found)) in read.into_iter().enumerate() {
+            if references == Some(index) {
+                self.references.extend(produced);
+            }
+            if own != Some(false) {
+                for diagnostic in found {
+                    if !reported.contains(&diagnostic) {
+                        reported.push(diagnostic.clone());
+                        self.diagnostics.push(diagnostic);
+                    }
+                }
+            }
+        }
+        if !unresolved_in.is_empty() {
+            let message = self.config_unresolved(node, cell, scopes, &unresolved_in);
+            self.error(file, node.text_range(), message);
+        }
+        resolved
+    }
+
+    /// The diagnostic of a name of an override that a scope of `scopes` does
+    /// not resolve (§33.4.3): it names the design elements that do not
+    /// resolve it, and those where `cell` is instantiated.
+    fn config_unresolved(
+        &self,
+        node: &SyntaxNode,
+        cell: Option<ElementId>,
+        scopes: &[ScopeId],
+        unresolved_in: &[ScopeId],
+    ) -> String {
+        let elements = |scopes: &[ScopeId]| -> Vec<String> {
+            scopes
+                .iter()
+                .filter_map(|&scope| self.element_of(scope))
+                .map(|element| {
+                    format!(
+                        "{} `{}`",
+                        self.elements[element].kind.as_str(),
+                        self.elements[element].name
+                    )
+                })
+                .collect()
+        };
+        let list = |parts: &[String], and: &str| match parts {
+            [] => String::new(),
+            [only] => only.clone(),
+            _ => format!(
+                "{} {and} {}",
+                parts[..parts.len() - 1].join(", "),
+                parts[parts.len() - 1]
+            ),
+        };
+        let cell = cell.map_or_else(
+            || "the cell".to_owned(),
+            |cell| format!("`{}`", self.elements[cell].name),
+        );
+        format!(
+            "`{}` is not declared in {}: a cell clause overrides each instance of {cell}, in {}, and the value of its override is resolved starting in the parent scope of each instance (§33.4.3)",
+            path::parse(node).text(),
+            list(&elements(unresolved_in), "or"),
+            list(&elements(scopes), "and")
+        )
     }
 
     /// A local parameter of a configuration is assigned a literal value
@@ -5788,42 +5963,54 @@ impl Builder {
     /// data type or the expression given to a type parameter, the argument
     /// of a `.name(value)`.
     fn check_type_value(&mut self, scope: ScopeId, file: FileId, argument: &SyntaxNode) {
-        let actual = if let Some(data_type) = argument.child_node(DATA_TYPE) {
-            data_type
+        let Some(actual) = self.type_actual(file, argument) else {
+            return;
+        };
+        let reference = self.type_reference(scope, file, &actual);
+        self.typed.push(actual);
+        self.references.push(reference);
+    }
+
+    /// The data type or the expression a type parameter is given, `argument`
+    /// holding one of them; a value that is neither is reported (§6.20.3).
+    fn type_actual(&mut self, file: FileId, argument: &SyntaxNode) -> Option<SyntaxNode> {
+        if let Some(data_type) = argument.child_node(DATA_TYPE) {
+            return data_type
                 .child_node(CLASS_TYPE)
                 .filter(|class| {
                     class
                         .first_token()
                         .is_some_and(|token| token.kind() != KW_virtual)
                 })
-                .and_then(|class| class.child_node(PATH_EXPR))
-        } else {
-            let expression = argument
-                .child_node(EXPR)
-                .and_then(|expr| expr.children().next());
-            match expression {
-                Some(node) if node.kind() == PATH_EXPR => Some(node),
-                Some(node) if matches!(node.kind(), TYPE_EXPR | MACRO_ITEM | ERROR) => None,
-                _ => {
-                    self.error(
-                        file,
-                        argument.text_range(),
-                        "a type parameter override requires a type".to_owned(),
-                    );
-                    None
-                }
+                .and_then(|class| class.child_node(PATH_EXPR));
+        }
+        let expression = argument
+            .child_node(EXPR)
+            .and_then(|expr| expr.children().next());
+        match expression {
+            Some(node) if node.kind() == PATH_EXPR => Some(node),
+            Some(node) if matches!(node.kind(), TYPE_EXPR | MACRO_ITEM | ERROR) => None,
+            _ => {
+                self.error(
+                    file,
+                    argument.text_range(),
+                    "a type parameter override requires a type".to_owned(),
+                );
+                None
             }
-        };
-        let Some(actual) = actual else {
-            return;
-        };
-        let parsed = path::parse(&actual);
+        }
+    }
+
+    /// What the type `actual` of an override resolves to, read starting in
+    /// `scope`: something that is not a type is reported (§6.20.3).
+    fn type_reference(&mut self, scope: ScopeId, file: FileId, actual: &SyntaxNode) -> Reference {
+        let parsed = path::parse(actual);
         let Resolved {
             mut target,
             instance,
             mut sites,
             ..
-        } = self.resolve_path(scope, file, &actual, &parsed, PathUse::Value, None);
+        } = self.resolve_path(scope, file, actual, &parsed, PathUse::Value, None);
         let wrong_kind = target.and_then(|target| self.require_type(target).err());
         if let Some(kind) = wrong_kind {
             let name = parsed.text();
@@ -5835,15 +6022,14 @@ impl Builder {
             target = None;
             sites.clear();
         }
-        self.typed.push(actual.clone());
-        self.references.push(Reference {
-            node: actual,
+        Reference {
+            node: actual.clone(),
             scope,
             file,
             target,
             instance,
             sites,
-        });
+        }
     }
 
     /// A bare `.x` connection reads `x` in the instantiating scope (IEEE 1800

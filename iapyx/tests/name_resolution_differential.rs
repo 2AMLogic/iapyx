@@ -4217,6 +4217,37 @@ fn configuration_parameters_follow_ieee_1800() {
     );
 }
 
+/// IEEE 1800-2017 §33.4.3: a cell clause overrides each instance of its
+/// cell, and a parameter identifier in the value is resolved starting in the
+/// parent scope of each instance. With the cell instantiated in two modules,
+/// a name one of them declares is reported at the value, naming the module
+/// where it is not declared. Neither reference reads a parameter override of
+/// a cell clause either: both refuse the program at syntax, as they refuse
+/// an instance clause's.
+#[test]
+fn a_cell_clause_override_for_a_cell_in_two_parents_is_read_by_neither_reference() {
+    check_configs(
+        "config-cell-parents",
+        concat!(
+            "module top; child a(); mid m(); endmodule\n",
+            "module mid; parameter SIZE = 3; child b(); endmodule\n",
+            "module child #(parameter W = 1); endmodule\n",
+        ),
+        &[Config {
+            name: "a_cell_clause_override_naming_a_parameter_of_one_parent",
+            program: concat!(
+                "config cfg;\n",
+                "  design top;\n",
+                "  cell child use child.W(SIZE);\n",
+                "endconfig\n",
+            ),
+            iverilog: "syntax error",
+            verilator: "syntax error, unexpected '('",
+            ours: &["`SIZE` is not declared in module `top`"],
+        }],
+    );
+}
+
 /// IEEE 1800-2017 A.1.5: the local parameters of a configuration come
 /// before its design statement. All three refuse one after it.
 #[test]

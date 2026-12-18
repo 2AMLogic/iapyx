@@ -6204,6 +6204,122 @@ fn an_override_reads_the_names_the_configuration_does_not_declare_in_the_parent_
 }
 
 #[test]
+fn a_cell_clause_override_is_resolved_starting_in_the_parent_scope_of_each_instance() {
+    // A cell clause overrides each instance of its cell, and a parameter
+    // identifier in the value is resolved starting in the parent scope of
+    // each instance (§33.4.3): instantiated in two elements, the cell has
+    // two parents, and the name shall resolve from both.
+    let program = concat!(
+        "config cfg;\n",
+        "  design top;\n",
+        "  cell leaf use leaf.W(SIZE);\n",
+        "endconfig\n",
+        "module top; leaf a(); mid m(); endmodule\n",
+        "module mid; parameter SIZE = 3; leaf b(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+    );
+    // Declared by one parent only: the other is named, at the value.
+    error_at(
+        program,
+        3,
+        "SIZE",
+        &[
+            "`SIZE` is not declared in module `top`: a cell clause overrides each instance of `leaf`, in module `top` and module `mid`, and the value of its override is resolved starting in the parent scope of each instance (§33.4.3)",
+        ],
+    );
+    // Where the parent declares it, the name resolves; an instance clause
+    // selects the one instance.
+    let design = resolve(program);
+    assert_eq!(
+        target(&design, "SIZE"),
+        Target::Symbol(symbol_of(&design, "mid", "SIZE"))
+    );
+    let instance = program.replace("cell leaf use", "instance top.m.b use");
+    clean(&resolve(&instance));
+    // Declared by the first parent only, or by neither.
+    let in_top = program
+        .replace("module top; leaf", "module top; parameter SIZE = 2; leaf")
+        .replace("parameter SIZE = 3; ", "");
+    an_error_at(
+        &in_top,
+        3,
+        "SIZE",
+        &["`SIZE` is not declared in module `mid`: "],
+    );
+    let neither = program.replace("parameter SIZE = 3; ", "");
+    an_error_at(
+        &neither,
+        3,
+        "SIZE",
+        &["`SIZE` is not declared in module `top` or module `mid`: "],
+    );
+    assert_eq!(reference(&resolve(&neither), "SIZE").target, None);
+    // Declared by each parent, by the compilation unit above them, or by the
+    // configuration itself, which is found first: one name, one reference.
+    let references = |design: &Design| {
+        design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == "SIZE")
+            .count()
+    };
+    let in_both = program.replace("module top; leaf", "module top; parameter SIZE = 2; leaf");
+    let above = format!("parameter SIZE = 5;\n{program}");
+    for with in [&in_both, &above] {
+        let design = resolve(with);
+        clean(&design);
+        assert_eq!(references(&design), 1);
+    }
+    let both = resolve(&in_both);
+    assert_eq!(
+        target(&both, "SIZE"),
+        Target::Symbol(symbol_of(&both, "top", "SIZE"))
+    );
+    let own = resolve(&program.replace("config cfg;\n", "config cfg;\n  localparam SIZE = 4;\n"));
+    clean(&own);
+    assert_eq!(
+        target(&own, "SIZE"),
+        Target::Symbol(symbol_of(&own, "cfg", "SIZE"))
+    );
+    // A name inside an expression and a hierarchical identifier are read
+    // starting in each parent scope too.
+    let sum = |with: &str| with.replace("leaf.W(SIZE)", "leaf.W(SIZE + 1)");
+    clean(&resolve(&sum(&in_both)));
+    an_error_at(
+        &sum(program),
+        3,
+        "SIZE",
+        &["`SIZE` is not declared in module `top`: "],
+    );
+    clean(&resolve(
+        &program.replace("leaf.W(SIZE)", "leaf.W(top.m.SIZE)"),
+    ));
+    an_error_at(
+        &program.replace("leaf.W(SIZE)", "leaf.W(top.NOSUCH.SIZE)"),
+        3,
+        "top.NOSUCH.SIZE",
+        &["`top.NOSUCH.SIZE` is not declared in module `top` or module `mid`: "],
+    );
+    // The type a type parameter is given is read the same way.
+    let typed = concat!(
+        "config cfg;\n",
+        "  design top;\n",
+        "  cell leaf use leaf.T(TT);\n",
+        "endconfig\n",
+        "module top; parameter type TT = bit; leaf a(); mid m(); endmodule\n",
+        "module mid; parameter type TT = int; leaf b(); endmodule\n",
+        "module leaf #(parameter type T = int) (); endmodule\n",
+    );
+    clean(&resolve(typed));
+    an_error_at(
+        &typed.replace("parameter type TT = int; ", ""),
+        3,
+        "TT",
+        &["`TT` is not declared in module `mid`: "],
+    );
+}
+
+#[test]
 fn a_hierarchical_identifier_in_an_override_names_a_design_parameter() {
     let program = concat!(
         "parameter UNIT_IDX = 1;\n",
