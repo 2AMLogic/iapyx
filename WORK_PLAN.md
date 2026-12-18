@@ -7,16 +7,14 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-18T19:46:42Z (snapshot; compare against live labels)_
+_Generated: 2026-12-18T22:44:05Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
 
 - **#74**: chore: add release workflow, changelog and version agreement check *(held: champion critical-file hold)*
 - **#136**: feat(status): add the pass-rate report and regenerate it on main *(held: champion critical-file hold)*
-- **#232**: fix: read a string literal's escapes with one decoder in every stage *(held: champion critical-file hold)*
-- **#253**: refactor(elab): take the conformance test's inputs from the runner *(held: champion critical-file hold)*
-- **#412**: test: share one PATH lookup for the reference simulators *(held: champion critical-file hold)*
+- **#463**: Bump Repo Skills 0.29.15 -> 0.29.23 *(held: champion merge-risk hold)*
 
 ## Very Important
 
@@ -53,19 +51,16 @@ Issues currently being built (`loom:building`).
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces
-- **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes
 - **#249**: Reuse the conformance runner’s resolved test inputs in the elaboration harness
-- **#277**: Interface connections are not distributed over an array of module instances (§25.3)
-- **#393**: Share one PATH lookup for reference simulators in test helpers
-- **#443**: typing: a byte read from a string is signed through getc and unsigned through an index (§6.16)
+- **#445**: A cell-clause override value is not read in a parent when the cell has several (§33.4.3)
 - **#446**: typing: an index of a named string is reported as `string has no bits to select` where Table 6-9 reads a byte (§6.16)
+- **#459**: Share simulator subprocess timeout cleanup between conformance and corpus
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
-- **#287**: fix(names): distribute interface arrays over arrays of instances *(held)*
-- **#447**: fix(typing): read a string index as the signed byte getc returns
+- **#455**: feat(names): read members in parameterized class specializations
 
 ## Approved (Awaiting Merge)
 
@@ -73,9 +68,8 @@ PRs that passed review (`loom:pr`); unmarked PRs are queued for Champion auto-me
 
 - **#74**: chore: add release workflow, changelog and version agreement check — closes #71 *(held: champion critical-file hold)*
 - **#136**: feat(status): add the pass-rate report and regenerate it on main — closes #11 *(held: champion critical-file hold)*
-- **#232**: fix: read a string literal's escapes with one decoder in every stage — closes #226 *(held: champion critical-file hold)*
-- **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249 *(held: champion critical-file hold)*
-- **#412**: test: share one PATH lookup for the reference simulators — closes #393 *(held: champion critical-file hold)*
+- **#253**: refactor(elab): take the conformance test's inputs from the runner — closes #249
+- **#463**: Bump Repo Skills 0.29.15 -> 0.29.23 *(held: champion merge-risk hold)*
 
 ## Proposed
 
@@ -84,9 +78,6 @@ Issues carrying `loom:curated`.
 - **#178**: [Epic #12] Phase 2: Hierarchy, parameters, defparam and generate elaboration *(curated)*
 - **#179**: [Epic #12] Phase 2: Type system, expression typing and constant evaluation *(curated)*
 - **#180**: [Epic #12] Phase 2: Name resolution: scopes, packages, hierarchical references, interfaces *(curated)*
-- **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes *(curated)*
-- **#277**: Interface connections are not distributed over an array of module instances (§25.3) *(curated)*
-- **#443**: typing: a byte read from a string is signed through getc and unsigned through an index (§6.16) *(curated)*
 - **#445**: A cell-clause override value is not read in a parent when the cell has several (§33.4.3) *(curated)*
 - **#446**: typing: an index of a named string is reported as `string has no bits to select` where Table 6-9 reads a byte (§6.16) *(curated)*
 
@@ -107,15 +98,15 @@ Issues carrying `loom:curated`.
 
 | Bucket | Count |
 |------|-------|
-| Operator merge-risk holds | 5 |
+| Operator merge-risk holds | 3 |
 | Very important | 0 |
 | Important | 2 |
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
-| In Progress (`loom:building`) | 12 |
-| Held, no other bucket | 0 |
-| PRs awaiting review | 2 |
-| Approved PRs awaiting merge | 5 |
-| Curated | 8 |
+| In Progress (`loom:building`) | 10 |
+| Held, no other bucket | 2 |
+| PRs awaiting review | 1 |
+| Approved PRs awaiting merge | 4 |
+| Curated | 5 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
