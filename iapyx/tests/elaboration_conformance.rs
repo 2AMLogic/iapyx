@@ -47,6 +47,11 @@ use rustix::process::{kill_process_group, Pid, Signal};
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
 
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
+use oracle_scratch::Scratch;
+
 const DOC: &str = "../docs/elaboration-conformance.md";
 const COVERAGE: &str = "../docs/elaboration-coverage.md";
 /// The clause tags of the selection, with `--type elaboration`: IEEE 1800
@@ -831,13 +836,6 @@ fn located(line: &str) -> Option<(&str, &str)> {
     Some((file, message))
 }
 
-fn scratch_directory(test: &str) -> PathBuf {
-    let work = env::temp_dir().join(format!("iapyx-elab-{test}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&work);
-    fs::create_dir_all(&work).expect("a scratch directory");
-    work
-}
-
 /// Every unsupported iapyx case must identify its gap in the coverage table.
 /// A rejected case may also identify a corresponding gap.
 fn coverage_reference_error(row: &Row, not_elaborated: &[String]) -> Option<String> {
@@ -899,11 +897,11 @@ fn every_selected_test_has_its_recorded_outcome_in_iapyx_and_both_references() {
         ));
     }
 
-    let work = scratch_directory("conformance");
+    let work = Scratch::new("iapyx-elab", "conformance");
     let mut counts = [[0; 6]; 3];
     let mut met = [0; 3];
     for (index, (test, row)) in tests.iter().zip(&rows).enumerate() {
-        let directory = work.join(format!("t{index}"));
+        let directory = work.path().join(format!("t{index}"));
         fs::create_dir_all(&directory).expect("the test's directory");
         let observations = [
             ours(test),
@@ -985,7 +983,6 @@ fn every_selected_test_has_its_recorded_outcome_in_iapyx_and_both_references() {
             _ => {}
         }
     }
-    let _ = fs::remove_dir_all(&work);
 
     let icarus_version = oracle_pin::pinned_version("iverilog");
     let verilator_version = oracle_pin::pinned_version("verilator");
@@ -1203,15 +1200,14 @@ fn backend_failures_do_not_meet_an_expected_rejection() {
 #[cfg(unix)]
 #[test]
 fn a_child_inheriting_output_cannot_extend_the_timeout() {
-    let work = scratch_directory("timeout");
+    let work = Scratch::new("iapyx-elab", "timeout");
     let started = Instant::now();
     let ran = run_bounded(
         Command::new("sh").args(["-c", "sleep 4 & printf '%s\n' \"$!\"; wait"]),
         Duration::from_millis(200),
-        &work.join("output.log"),
+        &work.path().join("output.log"),
     );
     let elapsed = started.elapsed();
-    fs::remove_dir_all(work).expect("remove the test's scratch directory");
     assert!(ran.timed_out);
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
 

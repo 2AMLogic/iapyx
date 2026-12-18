@@ -176,13 +176,11 @@ pub fn eval_sv_diags(scope: &MapScope, text: &str, diagnostics: &mut Diagnostics
     })
 }
 
-/// The value of `text` assigned to a target declared `target`, a
-/// declaration without its `;`, as in `reg [15:0] u`.
-pub fn eval_in(scope: &MapScope, text: &str, target: &str) -> Value {
-    let node = value_expression(Language::Verilog2005, text, |text| {
+fn eval_in_language(language: Language, scope: &MapScope, text: &str, target: &str) -> Value {
+    let node = value_expression(language, text, |text| {
         format!("module m;\n{target} = {text};\nendmodule\n")
     });
-    let item = declaration(Language::Verilog2005, target);
+    let item = declaration(language, target);
     let mut diagnostics = Diagnostics::new();
     let ty = with_scope(scope, &mut diagnostics, |evaluator| {
         evaluator.type_of_declaration(&item)
@@ -196,6 +194,12 @@ pub fn eval_in(scope: &MapScope, text: &str, target: &str) -> Value {
         diagnostics.messages().join("; ")
     );
     value.unwrap_or_else(|| panic!("`{text}` does not evaluate to a constant"))
+}
+
+/// The value of `text` assigned to a target declared `target`, a
+/// declaration without its `;`, as in `reg [15:0] u`.
+pub fn eval_in(scope: &MapScope, text: &str, target: &str) -> Value {
+    eval_in_language(Language::Verilog2005, scope, text, target)
 }
 
 /// The value of `text` evaluated in a context of `width` bits and `sign`.
@@ -262,23 +266,7 @@ pub fn dec(value: &Value) -> String {
 /// The value of `text` assigned to a target declared `target` (without its
 /// `;`), read as IEEE 1800.
 pub fn eval_in_sv(scope: &MapScope, text: &str, target: &str) -> Value {
-    let node = value_expression(Language::SystemVerilog, text, |text| {
-        format!("module m;\n{target} = {text};\nendmodule\n")
-    });
-    let item = declaration(Language::SystemVerilog, target);
-    let mut diagnostics = Diagnostics::new();
-    let ty = with_scope(scope, &mut diagnostics, |evaluator| {
-        evaluator.type_of_declaration(&item)
-    });
-    let value = with_scope(scope, &mut diagnostics, |evaluator| {
-        evaluator.evaluate(&node, Some(&ty))
-    });
-    assert!(
-        !diagnostics.has_errors(),
-        "`{text}` for `{target}`: {}",
-        diagnostics.messages().join("; ")
-    );
-    value.unwrap_or_else(|| panic!("`{text}` does not evaluate to a constant"))
+    eval_in_language(Language::SystemVerilog, scope, text, target)
 }
 
 /// The `EXPR` node of `text` read as IEEE 1800, with every diagnostic it
