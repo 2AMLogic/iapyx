@@ -152,9 +152,10 @@ impl Evaluator<'_> {
 
     /// The type a cast casts to: what stands before its apostrophe (IEEE
     /// 1800-2017 §6.24). A size alone is a vector of that many bits with the
-    /// signedness of the operand; a signing alone is the operand's type
-    /// with that signedness; `const'` is the operand's own type. The optional
-    /// sign identifies a cast that changes only the signing.
+    /// signedness of the operand, signed for a real; a signing alone is the
+    /// operand's type with that signedness; `const'` is the operand's own
+    /// type. The optional sign identifies a cast that changes only the
+    /// signing.
     pub(crate) fn cast_type(
         &mut self,
         node: &SyntaxNode,
@@ -191,14 +192,24 @@ impl Evaluator<'_> {
             };
         }
         // A size cast has the signedness of the expression it casts (IEEE
-        // 1800-2017 §6.24.1).
+        // 1800-2017 §6.24.1). The clause casts an integral expression, so it
+        // does not say what `N'(x)` is for a real `x`: Icarus Verilog 13.0
+        // refuses the cast, `Cast base expression must be a vector type.`,
+        // and Verilator 5.054 rounds `x` to the nearest integer and reads
+        // that integer signed. The cast is read as Verilator reads it, as the
+        // elaboration evaluator reads it (`size_cast` in `elab::plan::eval`),
+        // so the two agree: a real converted to an integer is rounded, away
+        // from zero at a half, and is signed (IEEE 1364-2005 §4.8.2).
         if parts.width.is_some()
             && parts.signing.is_none()
             && parts.element.is_none()
             && parts.record.is_none()
             && parts.named.is_none()
         {
-            parts.signing = operand.sign();
+            parts.signing = match operand {
+                DataType::Real(_) => Some(Sign::Signed),
+                operand => operand.sign(),
+            };
         }
         (self.type_of_parts(parts, node.text_range()), None)
     }

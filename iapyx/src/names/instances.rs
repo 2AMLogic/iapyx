@@ -1,18 +1,21 @@
-//! Instance sites for upward name lookup (IEEE 1800 §23.8 and clause 27).
+//! The static instance tree: instance sites for upward name lookup (IEEE
+//! 1800 §23.8 and clause 27), and the instances the `bind` directives place
+//! in it (§23.11).
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use iapyx_syntax::SyntaxKind::DECL_ITEM;
+use iapyx_syntax::SyntaxKind::{DECL_ITEM, INSTANTIATION, PATH_EXPR};
 
-use super::build::Builder;
+use super::build::{BindForm, Builder};
 use super::{
-    ElementId, Instance, InstanceId, ScopeId, ScopeKind, SymbolId, SymbolKind, TextRange, ROOT,
+    path, ElementId, Instance, InstanceId, ScopeId, ScopeKind, SymbolId, SymbolKind, TextRange,
+    ROOT,
 };
 use crate::elab::{self, plan};
 
 /// Source ranges here belong to a single definition. Two alternatives may
 /// have the same label but have different source ranges.
 #[derive(Default)]
-struct ActiveBody {
+pub(super) struct ActiveBody {
     /// The scopes of the plan that elaborate the instance: one for each
     /// element of an instance array and for each iteration of a generate loop
     /// that repeats its declaration. The parameters of a scope give the
@@ -55,11 +58,12 @@ impl ActiveBody {
 }
 
 /// What an instance is declared as.
-struct Declaration {
-    symbol: Option<SymbolId>,
-    scope: ScopeId,
-    name: String,
-    array: bool,
+#[derive(Clone)]
+pub(super) struct Declaration {
+    pub(super) symbol: Option<SymbolId>,
+    pub(super) scope: ScopeId,
+    pub(super) name: String,
+    pub(super) array: bool,
 }
 
 impl Builder {
@@ -67,6 +71,8 @@ impl Builder {
     /// program nothing else instantiates is a top-level instance, and each
     /// instance contains an instance per instantiation its element writes.
     pub(super) fn build_instances(&mut self) {
+        // An element a `bind` directive instantiates is instantiated too
+        // (§23.11), though its instances are placed once the tree stands.
         let instantiated: BTreeSet<ElementId> = self
             .symbols
             .iter()
@@ -77,6 +83,7 @@ impl Builder {
                 } => Some(element),
                 _ => None,
             })
+            .chain(self.elements_a_bind_instantiates())
             .collect();
         let roots: Vec<_> = (0..self.elements.len())
             .filter(|id| self.elements[*id].kind.is_instantiated() && !instantiated.contains(id))
@@ -114,6 +121,37 @@ impl Builder {
                 &bodies,
             );
         }
+        // The instances the `bind` directives declare go into the instances
+        // their targets name, which exist from here on (§23.11).
+        self.place_bound_instances(&bodies);
+        self.order_instances();
+        self.read_bound_instances();
+    }
+
+    /// The elements the `bind` directives that are read instantiate (IEEE
+    /// 1800 §23.11), so that none of them is a top-level instance.
+    fn elements_a_bind_instantiates(&self) -> impl Iterator<Item = ElementId> + '_ {
+        self.binds
+            .iter()
+            .filter(|bind| {
+                self.bind_allowed_in(bind.scope) && !matches!(bind.form, BindForm::Rejected)
+            })
+            .filter_map(|bind| {
+                let named = bind
+                    .node
+                    .child_node(INSTANTIATION)
+                    .and_then(|instantiation| instantiation.child_node(PATH_EXPR))
+                    .map(|node| path::parse(&node).text())?;
+                let SymbolKind::Element(element) =
+                    self.symbols[*self.definitions.get(&named)?].kind
+                else {
+                    return None;
+                };
+                self.elements[element]
+                    .kind
+                    .is_instantiated()
+                    .then_some(element)
+            })
     }
 
     /// The elaboration plan of the design, elaborated from the elements
@@ -199,7 +237,7 @@ impl Builder {
         bodies
     }
 
-    fn instantiate(
+    pub(super) fn instantiate(
         &mut self,
         element: ElementId,
         declaration: Declaration,
@@ -281,15 +319,21 @@ impl Builder {
                 else {
                     continue;
                 };
+                // An instance a bind declares is placed by its directive
+                // under the instances it is bound into, not by the element
+                // it is written in (§23.11).
+                if self.bound.contains_key(&symbol) {
+                    continue;
+                }
                 let declaration = Declaration {
                     symbol: Some(symbol),
                     scope,
                     name: decl.name.clone(),
                     array: decl.array,
                 };
-                // An instance a bind declares is written in another
-                // definition than the one the plan repeats.
-                let child_body = if self.bound.contains(&symbol) || decl.node.kind() == DECL_ITEM {
+                // A typed declarator, `bus b;`, becomes an instance during
+                // type lookup, for which the plan has no child node.
+                let child_body = if decl.node.kind() == DECL_ITEM {
                     defaults.get(&child)
                 } else {
                     body.and_then(|body| body.children.get(&decl.node.text_range()))
@@ -298,5 +342,76 @@ impl Builder {
             }
         }
         path.pop();
+    }
+
+    /// Puts the instances back in the order of the tree: `$root` first,
+    /// each parent before its children, and the instances a scope declares
+    /// in the order of their names. That is the order the tree is built in,
+    /// which the instances a `bind` directive places under instances that
+    /// were built before them would otherwise leave.
+    fn order_instances(&mut self) {
+        if self.bound.is_empty() {
+            return;
+        }
+        let mut children: Vec<Vec<InstanceId>> = vec![Vec::new(); self.instances.len()];
+        for (id, instance) in self.instances.iter().enumerate().skip(1) {
+            if let Some(parent) = instance.parent {
+                children[parent].push(id);
+            }
+        }
+        for (parent, siblings) in children.iter_mut().enumerate() {
+            if parent == ROOT {
+                continue;
+            }
+            // index_scopes lists each element's scopes in ScopeId order.
+            siblings.sort_by_key(|&id| {
+                let instance = &self.instances[id];
+                (instance.scope, instance.name.as_str())
+            });
+        }
+        let mut order = Vec::with_capacity(self.instances.len());
+        let mut stack = vec![ROOT];
+        while let Some(id) = stack.pop() {
+            order.push(id);
+            stack.extend(children[id].iter().rev().copied());
+        }
+        let mut new = vec![ROOT; self.instances.len()];
+        for (new_id, &old) in order.iter().enumerate() {
+            new[old] = new_id;
+        }
+        let instances = std::mem::take(&mut self.instances);
+        self.instances = order
+            .iter()
+            .map(|&old| {
+                let mut instance = instances[old].clone();
+                instance.parent = instance.parent.map(|parent| new[parent]);
+                instance
+            })
+            .collect();
+        let placed = std::mem::take(&mut self.instance_children);
+        self.instance_children = placed
+            .into_iter()
+            .map(|((parent, symbol), id)| ((new[parent], symbol), new[id]))
+            .collect();
+        for sites in &mut self.sites_of {
+            for site in sites.iter_mut() {
+                *site = new[*site];
+            }
+            sites.sort_unstable();
+        }
+        let mut scopes: Vec<Option<_>> = std::mem::take(&mut self.instance_scopes)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.instance_scopes = order
+            .iter()
+            .map(|&old| scopes[old].take().expect("every instance has its scopes"))
+            .collect();
+        for name in self.bound.values_mut() {
+            name.at = std::mem::take(&mut name.at)
+                .into_iter()
+                .map(|(parent, declaration)| (new[parent], declaration))
+                .collect();
+        }
     }
 }

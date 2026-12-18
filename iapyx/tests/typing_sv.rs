@@ -938,14 +938,47 @@ fn an_empty_string_literal_stays_empty_where_a_string_is_wanted() {
 /// A cast converts the self-determined value to the type it names: a size is
 /// a vector of that many bits with the signedness of the operand, a signing
 /// keeps the width, and `const'` is the operand's own type.
+///
+/// A real operand of a size cast is outside what IEEE 1800-2017 §6.24.1
+/// defines, as it casts an integral expression: Icarus Verilog 13.0 refuses
+/// the cast, `Cast base expression must be a vector type.`, and Verilator
+/// 5.054 rounds the real to the nearest integer (IEEE 1364-2005 §4.8.2) and
+/// reads that integer signed. The cast is read as Verilator reads it, as the
+/// elaboration evaluator does
+/// (`tests/elaboration.rs::size_casts_give_the_low_bits_of_the_operand_with_its_signedness`).
 #[test]
 fn casts_convert_to_the_cast_type() {
     let scope = scope_of_sv(
-        "typedef logic [7:0] byte_t; localparam real R = 3.7; localparam [7:0] V = 8'hA5; \
-         localparam signed [7:0] S = -8'sd1; localparam int I = -1;",
+        "typedef logic [7:0] byte_t; localparam real R = 3.7, NEGATIVE = -0.5; \
+         localparam [7:0] V = 8'hA5; localparam signed [7:0] S = -8'sd1; localparam int I = -1;",
     );
     assert_eq!(typed_sv(&scope, "int'(R)"), DataType::int());
     assert_eq!(eval_sv(&scope, "int'(R)").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "int'(NEGATIVE)").to_i128(), Some(-1));
+    for (real, rounded, negative, half) in [("R", 4, false, 2), ("NEGATIVE", -1, true, 0)] {
+        let cast = format!("4'({real})");
+        assert_eq!(
+            typed_sv(&scope, &cast),
+            DataType::vector(4, Sign::Signed),
+            "{real}"
+        );
+        assert_eq!(eval_sv(&scope, &cast).to_i128(), Some(rounded), "{real}");
+        assert_eq!(
+            eval_sv(&scope, &format!("{cast} < 0")),
+            bit_value(negative),
+            "{real}"
+        );
+        assert_eq!(
+            eval_sv(&scope, &format!("{cast} / 2")).to_i128(),
+            Some(half),
+            "{real}"
+        );
+    }
+    assert_eq!(
+        typed_sv(&scope, "12'(NEGATIVE)"),
+        DataType::vector(12, Sign::Signed)
+    );
+    assert_eq!(eval_sv(&scope, "12'(NEGATIVE)").to_i128(), Some(-1));
     assert_eq!(
         typed_sv(&scope, "4'(V)"),
         DataType::vector(4, Sign::Unsigned)
@@ -1060,8 +1093,8 @@ fn a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function() {
 #[test]
 fn a_size_cast_of_a_negative_real_is_extended_with_ones_beyond_128_bits() {
     let scope = scope_of_sv("localparam real R = -2.5; localparam real H = -0.5;");
-    // The signedness of a size cast of a real is issue #359's question; the
-    // bits do not depend on it.
+    // The bits do not depend on the signedness, which
+    // `casts_convert_to_the_cast_type` reads.
     assert_eq!(typed_sv(&scope, "200'(R)").bit_width(), Some(200));
     let hex_of = |text: &str| hex(&eval_sv(&scope, text));
     // All ones above the low bits of -3, of -2 and of -1.
@@ -10075,8 +10108,8 @@ fn countbits_typing_matches_the_name_as_written() {
 }
 
 /// System function names are case-sensitive (IEEE 1800-2017 §5.6.3): a
-/// constant system function is matched as written, in every family, and a
-/// name in another case is an error at the call that keeps the spelling.
+/// constant system function is matched as written, in every family, and
+/// a wrong case or an extra dollar sign is reported at the call.
 #[test]
 fn constant_system_functions_typing_match_the_name_as_written() {
     let scope = scope_of_sv("localparam logic [7:0] v = 8'h42;");
@@ -10089,6 +10122,8 @@ fn constant_system_functions_typing_match_the_name_as_written() {
         ("$SIGNED(v)", "$SIGNED", "$signed"),
         ("$LN(1)", "$LN", "$ln"),
         ("$CountOnes(v)", "$CountOnes", "$countones"),
+        ("$$clog2(8)", "$$clog2", "$clog2"),
+        ("$$$BiTs(v)", "$$$BiTs", "$bits"),
     ] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
@@ -10917,6 +10952,73 @@ fn an_unknown_name_in_an_index_is_reported_whatever_ends_the_path() {
             "{expression}: {diagnostics:?}"
         );
     }
+}
+
+/// A system function name is case-sensitive (IEEE 1800-2017 §5.6.3), so a
+/// misspelt one resolves to nothing. It is reported in an index with the
+/// same words whether the statement runs or not, through a nested call too.
+#[test]
+fn a_misspelt_system_function_in_an_index_is_reported_whether_or_not_the_statement_runs() {
+    let scope = scope_of_sv(
+        "function automatic int taken(); int c[2]; return c[$CLOG2(1)]; endfunction \
+         function automatic int untaken(); int c[2]; if (0) return c[$CLOG2(1)]; return 1; endfunction \
+         function automatic int nested(); return untaken(); endfunction \
+         function automatic int sized(); int c[2]; if (0) return c[$BITS(c)]; return 1; endfunction",
+    );
+    for (call, written, meant) in [
+        ("taken()", "$CLOG2", "$clog2"),
+        ("untaken()", "$CLOG2", "$clog2"),
+        ("nested()", "$CLOG2", "$clog2"),
+        ("sized()", "$BITS", "$bits"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{call}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message,
+            format!("`{written}` is not a system function; did you mean `{meant}`?"),
+            "{call}"
+        );
+    }
+}
+
+/// A runtime system function resolves, and a statement a call does not run
+/// excuses its value: a type query reads the declared type of its operand,
+/// and a call in an index is accepted. Where the statement runs, the index
+/// reads the value, which is not constant.
+#[test]
+fn a_runtime_system_function_in_an_index_of_an_untaken_statement_is_accepted() {
+    let scope = scope_of_sv(
+        "function automatic int query(); int c[2]; if (0) return c[$bits(c[$random()]) - 31]; \
+           return 1; endfunction \
+         function automatic int queried(); int c[2]; return c[$bits(c[$random()]) - 31]; endfunction \
+         function automatic int index(); int c[2]; if (0) return c[$random()]; return 1; endfunction \
+         function automatic int indexed(); int c[2]; return c[$random()]; endfunction",
+    );
+    for (call, value) in [("query()", 1), ("queried()", 0), ("index()", 1)] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(value),
+            "{call}"
+        );
+        assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
+    }
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(eval_sv_diags(&scope, "indexed()", &mut diagnostics), None);
+    assert!(
+        diagnostics
+            .messages()
+            .iter()
+            .any(|message| message.contains("`$random` is not a constant system function")),
+        "{diagnostics:?}"
+    );
 }
 
 /// Where the statement runs, the evaluator reads the index, and a module

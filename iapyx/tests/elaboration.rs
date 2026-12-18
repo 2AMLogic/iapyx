@@ -2774,7 +2774,7 @@ fn an_untaken_constant_call_checks_the_constancy_of_its_arguments() {
         ("id($time)", "`$time` is not a constant system function"),
         (
             "with_bad_system()",
-            "`$CLOG2` is not a constant system function",
+            "`$CLOG2` is not a system function; did you mean `$clog2`?",
         ),
         ("with_default()", "`runtime_signal` is a variable"),
         ("id(with_default())", "`runtime_signal` is a variable"),
@@ -7490,7 +7490,9 @@ fn bit_vector_queries_report_a_real_operand_as_an_error_at_the_operand_both_ways
 /// System function names are case-sensitive (IEEE 1800-2017 §5.6.3): a
 /// constant system function is matched as written, in every family, inside a
 /// constant function and directly in a constant expression, and a name in
-/// another case is rejected at the call with the spelling as written.
+/// another case or with extra dollar signs is rejected at the call, where
+/// the statement runs, where it does not, and where only the return type of
+/// the call is read.
 #[test]
 fn constant_system_functions_match_the_name_as_written() {
     for (call, written, meant) in [
@@ -7501,6 +7503,9 @@ fn constant_system_functions_match_the_name_as_written() {
         ("$RTOI(1.2)", "$RTOI", "$rtoi"),
         ("$SIGNED(v)", "$SIGNED", "$signed"),
         ("$LN(1)", "$LN", "$ln"),
+        ("$$clog2(8)", "$$clog2", "$clog2"),
+        ("$$bits(1)", "$$bits", "$bits"),
+        ("$$signed(8)", "$$signed", "$signed"),
     ] {
         let found = systemverilog(&format!(
             "module top;\n  localparam [7:0] V = 8'h42;\n  function automatic int f(input [7:0] v);\n    return {call};\n  endfunction\n  localparam P = f(V);\nendmodule"
@@ -7526,15 +7531,21 @@ fn constant_system_functions_match_the_name_as_written() {
             "{call}"
         );
 
-        // Reading only the return type still checks system function names,
-        // including calls inside a type query in a referenced body.
-        let expected = format!("`{written}` is not a constant system function");
+        // The same words where the statement is not run, and where only the
+        // return type is read: a call checks every statement of each body it
+        // references for its names, including inside a type query.
+        let expected = format!("`{written}` is not a system function; did you mean `{meant}`?");
         for body in [call.to_owned(), format!("$bits({call})")] {
-            for expression in ["1 ? 42 : f(V)", "0 ? f(V) : 42"] {
+            for (statement, expression) in [
+                (format!("if (0) return {body}; return 0;"), "f(V)"),
+                (format!("return {body};"), "1 ? 42 : f(V)"),
+                (format!("return {body};"), "0 ? f(V) : 42"),
+                (format!("if (0) return {body}; return 0;"), "1 ? 42 : f(V)"),
+            ] {
                 let found = systemverilog(&format!(
                     "module top;
                        localparam [7:0] V = 8'h42;
-                       function automatic int f(input [7:0] v); return {body}; endfunction
+                       function automatic int f(input [7:0] v); {statement} endfunction
                        localparam P = {expression};
                      endmodule"
                 ));
@@ -7542,7 +7553,7 @@ fn constant_system_functions_match_the_name_as_written() {
                     problems(&found, Severity::Error)
                         .iter()
                         .any(|error| error.contains(&expected)),
-                    "{body}, {expression}: {}",
+                    "{statement}, {expression}: {}",
                     found.render()
                 );
             }
@@ -8031,10 +8042,12 @@ fn a_cast_to_a_type_parameter_is_read_in_a_declaration_range() {
 /// of `x` (IEEE 1800 §6.24.1), read where a constant is: in a parameter,
 /// in a declaration range, in a generate condition, as an override and in
 /// a defparam. A real is rounded to the nearest integer, away from zero at
-/// a half (IEEE 1364-2005 §4.8.2), and a string literal is the unsigned
-/// constant it stands for (IEEE 1364-2005 §2.6.1). The values are those
-/// Icarus Verilog 13.0 and Verilator 5.054 give, except for a real operand,
-/// which Icarus Verilog rejects.
+/// a half (IEEE 1364-2005 §4.8.2), and that integer is signed, as the
+/// typing layer reads the same cast in
+/// `tests/typing_sv.rs::casts_convert_to_the_cast_type`; a string literal
+/// is the unsigned constant it stands for (IEEE 1364-2005 §2.6.1). The
+/// values are those Icarus Verilog 13.0 and Verilator 5.054 give, except for
+/// a real operand, which Icarus Verilog rejects.
 #[test]
 fn size_casts_give_the_low_bits_of_the_operand_with_its_signedness() {
     let found = systemverilog(concat!(
@@ -8048,6 +8061,8 @@ fn size_casts_give_the_low_bits_of_the_operand_with_its_signedness() {
         "  localparam MINUS = 4'(-3), FILLED = 8'('1), ZERO = 4'('0), UNKNOWN = 4'(4'bx1);\n",
         "  localparam TEXT = 16'(\"AB\"), TEXT_LOW = 8'(\"ABC\"), CONCAT = 4'({A[7:4], S[7:4]});\n",
         "  localparam REAL = 8'(1.5), REAL_NEGATIVE = 8'(-1.9), HALF = 4'(0.5), NEGATIVE_HALF = 4'(-0.5);\n",
+        "  localparam real REAL_PARAMETER = -0.5;\n",
+        "  localparam FROM_REAL = 4'(REAL_PARAMETER), REAL_LESS = 4'(REAL_PARAMETER) < 0, REAL_HALF = 4'(REAL_PARAMETER) / 2;\n",
         "  wire [4'(A)-1:0] w;\n",
         "  inner #(4'(A)) u();\n",
         "  inner #(.V(16'(\"AB\"))) named();\n",
@@ -8076,6 +8091,9 @@ fn size_casts_give_the_low_bits_of_the_operand_with_its_signedness() {
         ("REAL_NEGATIVE", Const::int(0xFE, 8, true)),
         ("HALF", Const::int(1, 4, true)),
         ("NEGATIVE_HALF", Const::int(0xF, 4, true)),
+        ("FROM_REAL", Const::int(0xF, 4, true)),
+        ("REAL_LESS", Const::int(1, 1, false)),
+        ("REAL_HALF", Const::int(0, 32, true)),
     ] {
         assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
     }
