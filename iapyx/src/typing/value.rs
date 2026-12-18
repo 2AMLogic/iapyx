@@ -497,7 +497,8 @@ fn collapse_unknown(bits: &Vec4) -> Vec4 {
 }
 
 /// The bytes of an integral value, most significant first, without the
-/// leading zero bytes a string does not hold (IEEE 1800-2017 §6.16).
+/// zero bytes a string does not hold (IEEE 1800-2017 §6.16): a byte that
+/// is 0 gives no character.
 fn bytes_of(bits: &Vec4) -> Vec<u8> {
     (0..bits.width())
         .rev()
@@ -508,7 +509,7 @@ fn bytes_of(bits: &Vec4) -> Vec<u8> {
                 byte << 1 | u8::from(bits.bit(top - offset) == Bit::One)
             })
         })
-        .skip_while(|byte| *byte == 0)
+        .filter(|byte| *byte != 0)
         .collect()
 }
 

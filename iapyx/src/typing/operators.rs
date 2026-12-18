@@ -9,7 +9,7 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::constructs::flag;
 use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
-use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, SELF};
+use crate::typing::evaluator::{checked_total, checked_width, Context, Evaluated, Evaluator, SELF};
 use crate::typing::expr::{
     class_of, integral_bits, real_of, signs_together, truth_of, wildcard_eq, Class, Index,
 };
@@ -595,7 +595,9 @@ impl Evaluator<'_> {
     /// `< <= > >= == != === !== ==? !=?`: one bit, from operands evaluated
     /// at the width of the wider one, outside the context (Table 5-22: one
     /// bit). The bit is `bit` when each operand is of a two-state type, and
-    /// `logic` otherwise, as it is for a real or a string operand.
+    /// `logic` otherwise, as it is for a real or a string operand. Two
+    /// strings, or a string and an integral value, compare as strings with
+    /// `==` and `!=`; a relational comparison of them is not read.
     fn comparison(
         &mut self,
         kind: SyntaxKind,
@@ -613,12 +615,9 @@ impl Evaluator<'_> {
             || (*second == DataType::String && first.is_integral())
         {
             if !matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE) {
-                return self.error(
+                return self.unsupported(
                     lhs.text_range().cover(rhs.text_range()),
-                    format!(
-                        "a string compares with `==` or `!=`, not `{}`",
-                        operator_name(kind)
-                    ),
+                    "a relational comparison of strings",
                 );
             }
             if !want {
@@ -991,10 +990,13 @@ impl Evaluator<'_> {
     // ---- concatenation and replication (§5.1.9, §5.1.10; §11.4.12) ----
 
     /// `{i, ..., j}`: every operand is self-determined and sized; the width
-    /// is their sum and the result unsigned (Table 5-22). The one select
-    /// after it (IEEE 1800-2017 Annex A.8.1) reads the operands as one
-    /// unsigned vector (§11.4.12), as a select reads a constant of a name
-    /// (§11.5.1).
+    /// is their sum and the result unsigned (Table 5-22). An operand of the
+    /// string type makes the whole a string (IEEE 1800-2017 §6.16): each
+    /// operand is then converted to a string as an assignment converts it,
+    /// and the characters are joined in order. The one select after it
+    /// (IEEE 1800-2017 Annex A.8.1) reads the operands as one unsigned
+    /// vector (§11.4.12), as a select reads a constant of a name (§11.5.1),
+    /// and names no bit of a string.
     pub(crate) fn concat(&mut self, concat: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let node = concat;
         let operands = operands_of(node);
@@ -1002,10 +1004,10 @@ impl Evaluator<'_> {
             zero_replication: ctx.zero_replication,
             ..SELF
         };
-        let mut width = 0u32;
-        let mut parts = Vec::with_capacity(operands.len());
-        let mut element = ElementType::Bit;
-        let mut known = true;
+        // Each operand is read once; how they are joined follows from whether
+        // one of them is a string.
+        let mut read = Vec::with_capacity(operands.len());
+        let mut string = false;
         for operand in &operands {
             if is_unsized_literal(operand) {
                 return self.error(
@@ -1017,23 +1019,38 @@ impl Evaluator<'_> {
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
-            let Some(part) = evaluated.ty.bit_width() else {
+            if evaluated.ty.bit_width().is_none() {
                 if evaluated.ty == DataType::String {
-                    // Both references read a string operand as its
-                    // characters (IEEE 1800-2017 §6.16, §11.4.12), a form
-                    // iapyx has yet to read: not an error of the design, and
-                    // reported as elaboration reports it, at the operand.
-                    return self
-                        .unsupported(operand.text_range(), "a string operand in a concatenation");
+                    string = true;
+                } else {
+                    return self.error(
+                        operand.text_range(),
+                        format!(
+                            "an operand of a concatenation shall be integral, and this is a {}",
+                            evaluated.ty
+                        ),
+                    );
                 }
-                return self.error(
-                    operand.text_range(),
-                    format!(
-                        "an operand of a concatenation shall be integral, and this is a {}",
-                        evaluated.ty
-                    ),
-                );
-            };
+            }
+            read.push(evaluated);
+        }
+        let inner = if string {
+            self.joined(node, read)
+        } else {
+            self.concatenated(node, read)
+        };
+        self.selected(inner, node, ctx, want)
+    }
+
+    /// Integral operands joined into one unsigned vector, the first operand
+    /// the most significant.
+    fn concatenated(&mut self, node: &SyntaxNode, read: Vec<Evaluated>) -> Evaluated {
+        let mut width = 0u32;
+        let mut parts = Vec::with_capacity(read.len());
+        let mut element = ElementType::Bit;
+        let mut known = true;
+        for evaluated in read {
+            let part = evaluated.ty.bit_width().expect("an integral operand");
             let Ok(sum) = checked_width(width.saturating_add(part), "the concatenation") else {
                 return self.error(node.text_range(), "the concatenation is too wide");
             };
@@ -1055,20 +1072,59 @@ impl Evaluator<'_> {
                 Sign::Unsigned,
             )
         });
-        let inner = Evaluated::new(
+        Evaluated::new(
             DataType::Vector(VectorType {
                 element,
                 ..VectorType::of_width(width, Sign::Unsigned)
             }),
             value,
-        );
-        self.selected(inner, node, ctx, want)
+        )
+    }
+
+    /// Operands of which one is a string, joined into one string (IEEE
+    /// 1800-2017 §6.16): a string as it stands, and an integral value as an
+    /// assignment converts it to a string, its bytes without the zero
+    /// bytes. The characters are bounded as the bits of a value are.
+    fn joined(&mut self, node: &SyntaxNode, read: Vec<Evaluated>) -> Evaluated {
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut known = true;
+        for evaluated in read {
+            let Some(value) = evaluated.value else {
+                known = false;
+                continue;
+            };
+            let Value::Str(part) = value.convert_to(&DataType::String) else {
+                unreachable!("an integral value converts to a string")
+            };
+            let bits = u128::from(bytes.len() as u64 + part.len() as u64) * 8;
+            if let Err(message) = checked_total(bits, "the concatenation") {
+                return self.error(node.text_range(), message);
+            }
+            bytes.extend_from_slice(&part);
+        }
+        Evaluated::new(DataType::String, known.then_some(Value::Str(bytes)))
+    }
+
+    /// A string a replication repeats `count` times, as a vector of a
+    /// replication is repeated: the characters are bounded as the bits of a
+    /// value are.
+    fn repeated(&mut self, inner: Evaluated, count: i128, node: &SyntaxNode) -> Evaluated {
+        let Some(Value::Str(bytes)) = inner.value else {
+            return Evaluated::new(DataType::String, None);
+        };
+        let bits = u128::from(bytes.len() as u64).saturating_mul(count as u128) * 8;
+        if let Err(message) = checked_total(bits, "the replication") {
+            return self.error(node.text_range(), message);
+        }
+        let copies = usize::try_from(count).unwrap_or(usize::MAX);
+        Evaluated::new(DataType::String, Some(Value::Str(bytes.repeat(copies))))
     }
 
     /// `{i {j, ..., k}}`: the count and the operands are self-determined; the
-    /// width is the count times the concatenation's (Table 5-22). The one
-    /// select after it reads the repetitions as one unsigned vector, as it
-    /// reads a concatenation.
+    /// width is the count times the concatenation's (Table 5-22). A list of
+    /// the string type gives its characters `i` times over, as one string
+    /// (IEEE 1800-2017 §6.16). The one select after it reads the repetitions
+    /// as one unsigned vector, as it reads a concatenation.
     pub(crate) fn replication(
         &mut self,
         replication: &ast::Replication,
@@ -1119,6 +1175,10 @@ impl Evaluator<'_> {
             },
             want,
         );
+        if inner.ty == DataType::String {
+            let repeated = self.repeated(inner, count, node);
+            return self.selected(repeated, node, ctx, want);
+        }
         let DataType::Vector(unit) = inner.ty else {
             return Self::poison();
         };

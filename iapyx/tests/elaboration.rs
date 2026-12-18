@@ -7809,15 +7809,19 @@ fn a_doubled_dollar_system_name_is_not_a_bit_vector_query_in_a_process_expressio
 }
 
 /// A parameter of the string type as an operand of a concatenation is a
-/// form both references read as its characters, and elaboration has yet to
-/// read: it is reported as not elaborated yet at the operand, directly and
-/// in a constant function, and not as an error of the design.
+/// form both references read as its characters. The elaborator's own
+/// evaluator has yet to read it: a parameter initializer that writes it is
+/// reported as not elaborated yet at the operand, and not as an error of
+/// the design. In a constant function it is read as a string (IEEE 1800-2017
+/// §6.16): a function that returns it from one declared `int` is an error
+/// at the expression, and one that stores it in a string reads its
+/// characters.
 #[test]
-fn a_string_operand_of_a_concatenation_is_reported_as_unread_at_the_operand_both_ways() {
+fn a_string_operand_of_a_concatenation_is_unread_in_an_initializer_and_read_in_a_constant_function()
+{
     for source in [
         "module top;\n  localparam string S = \"ab\";\n  localparam T = {S};\nendmodule",
         "module top;\n  localparam string S = \"ab\";\n  localparam T = {S, 8'h41};\nendmodule",
-        "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    return {S};\n  endfunction\n  localparam N = f();\nendmodule",
     ] {
         let found = systemverilog(source);
         let [diagnostic] = found.diagnostics.as_slice() else {
@@ -7850,6 +7854,38 @@ fn a_string_operand_of_a_concatenation_is_reported_as_unread_at_the_operand_both
     assert_eq!(
         top_parameter(&found, "T"),
         Some(Const::int(0x6162, 16, false))
+    );
+
+    // In a constant function the concatenation is a string, which a
+    // function declared `int` cannot return.
+    let found = systemverilog(
+        "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    return {S};\n  endfunction\n  localparam N = f();\nendmodule",
+    );
+    let [diagnostic] = found.diagnostics.as_slice() else {
+        panic!("{}", found.render());
+    };
+    assert_eq!(diagnostic.code, Code::Parameter, "{}", found.render());
+    assert_eq!(
+        diagnostic.message,
+        "`{S}` is a value of type `string`, and the target has type `int`",
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        found.design.sources().text(diagnostic.loc.unwrap()),
+        Some("{S}"),
+        "{}",
+        found.render()
+    );
+
+    // Stored in a string, it reads as its characters.
+    let found = systemverilog(
+        "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    string t;\n    t = {S, \"c\"};\n    return t.len() * 10 + t.getc(2);\n  endfunction\n  localparam N = f();\nendmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "N"),
+        Some(Const::int(3 * 10 + 99, 32, true))
     );
 }
 

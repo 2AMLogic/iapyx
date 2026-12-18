@@ -53,6 +53,16 @@ context it gives them (IEEE 1364-2005 §5.4.1, Table 5-22; IEEE 1800-2017
 - a comparison, a reduction and a logical operator give one unsigned bit
   whatever the context.
 
+A concatenation with an operand of the string type is a string (IEEE
+1800-2017 §6.16, §11.4.12): each operand is converted to a string as an
+assignment converts it, and the characters are joined in order; a
+replication repeats them, and the characters are bounded as the bits of a
+value are. The result initializes a string and compares as a string, and
+reaches an integral target only by an explicit conversion, as a value of
+the string type does. A string literal alone is the unsigned constant it
+stands for (IEEE 1364-2005 §2.6.1), and a concatenation of those alone is
+a vector. A relational comparison of two strings is not read.
+
 Three things the differential run settled, and the code follows:
 
 1. **The signedness of the whole expression reaches every operand.** In
@@ -218,12 +228,12 @@ error, and its type is `void`, as the cast `void'(expression)` is.
 A construct iapyx does not read is reported as *unsupported*, apart from
 the errors of the language, with the range of the construct; the
 [coverage table](typing-coverage.md) lists each with a test that proves
-it is reported where it is written. Today those are the assignment
+it is reported where it is written. Today those are a relational
+comparison of two strings, the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select), patterns,
-constants and `foreach` loops of dynamic, associative and queue types, a
-string as an operand of a concatenation,
+constants and `foreach` loops of dynamic, associative and queue types,
 classes, interfaces, tagged unions, randomize, and any name or type
 in another scope.
 
