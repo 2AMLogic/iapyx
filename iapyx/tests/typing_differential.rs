@@ -3798,7 +3798,8 @@ const STRING_SETS: Fixture = Fixture {
     language: Language::SystemVerilog,
     declarations:
         "localparam string ns = \"ab\"; localparam string ne = \"\"; localparam string nb = \"b\"; \
-         localparam string nl = \"aa\"; localparam string nh = \"ac\";",
+         localparam string nl = \"aa\"; localparam string nh = \"ac\"; \
+         localparam string nf = 16'hffff;",
     functions: "",
 };
 
@@ -3807,6 +3808,10 @@ fn string_set_cases() -> Vec<Case> {
     cases_of(&[
         "(4'hf + 4'h1) inside {4'h0, 8'h80}",
         "(4'hf + 4'h1) inside {4'h0, 8'h80, ns}",
+        "8'shff inside {nf}",
+        "8'shff inside {16'sh7fff}",
+        "8'shff inside {nf, 16'sh7fff}",
+        "8'shff inside {16'sh7fff, nf}",
         "ns inside {\"ab\", \"c\"}",
         "ns inside {\"c\"}",
         "ns inside {ns, \"c\"}",

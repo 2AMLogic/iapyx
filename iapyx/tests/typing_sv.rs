@@ -12752,6 +12752,20 @@ fn inside_sizes_integral_members_together_beside_a_string() {
 }
 
 #[test]
+fn inside_reads_the_selector_as_a_string_at_its_own_width() {
+    let scope = scope_of_sv("localparam string S = 16'hffff;");
+    for (expr, expected) in [
+        ("8'shff == S", false),
+        ("8'shff inside {S}", false),
+        ("8'shff inside {16'sh7fff}", false),
+        ("8'shff inside {S, 16'sh7fff}", false),
+        ("8'shff inside {16'sh7fff, S}", false),
+    ] {
+        assert_eq!(eval_sv(&scope, expr), Value::bit(expected), "{expr}");
+    }
+}
+
+#[test]
 fn inside_evaluates_its_selector_once_beside_a_string() {
     let scope = scope_of_sv(
         r#"localparam string S = "z";
