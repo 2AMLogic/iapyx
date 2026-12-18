@@ -714,6 +714,34 @@ fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
     }
 }
 
+/// Look at item types before comparing a generate case. Only the value pass
+/// reports an unread item, and only if the first-match search reaches it.
+pub(super) fn has_real_case_item(cx: &mut Context<'_>, generate: &ast::GenerateCase) -> bool {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes {
+        plan: cx.design,
+        building: Some(&builder),
+        in_specparam: cx.in_specparam,
+    };
+    scopes.with_evaluator(
+        cx.scope,
+        &Evaluation::default(),
+        &mut Diagnostics::new(),
+        |evaluator| {
+            generate
+                .arms()
+                .filter_map(ast::CaseItem::cast)
+                .flat_map(|arm| arm.patterns())
+                .any(
+                    |item| match ast::Number::cast(super::eval::unwrapped(&item)) {
+                        Some(number) => number.is_real(),
+                        None => evaluator.type_of(&item).is_real(),
+                    },
+                )
+        },
+    )
+}
+
 /// The width of the type of the operand of `$bits` in the scopes being
 /// built, when the operand names a specparam, a net or a variable.
 pub(super) fn operand_bits(

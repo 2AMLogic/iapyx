@@ -1688,6 +1688,28 @@ fn a_generate_block_declares_its_nets_variables_and_events_at_once() {
 }
 
 #[test]
+fn a_generate_case_stops_evaluating_items_at_the_first_match() {
+    for later in ["4097'hf0", "int'({<<{8'h0f}})"] {
+        let source = format!(
+            "module top;
+               localparam [7:0] MODE = 1;
+               case (MODE)
+                 1: begin : active wire w; end
+                 {later}: begin : other wire w; end
+                 default: begin : fallback wire w; end
+               endcase
+             endmodule"
+        );
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{later}: {}", found.render());
+        assert!(found.design.is_complete());
+        assert!(found.design.find("top.active.w").is_some());
+        assert!(found.design.find("top.other").is_none());
+        assert!(found.design.find("top.fallback").is_none());
+    }
+}
+
+#[test]
 fn a_generate_case_selects_by_a_real_selector() {
     let found = systemverilog(concat!(
         "module top;\n",
@@ -1710,6 +1732,7 @@ fn a_generate_case_selects_by_a_real_selector() {
         "  localparam signed [7:0] NEG = -1;\n",
         "  case (NEG) 8'hff: begin : control_match wire w; end default: begin : control_fallback wire w; end endcase\n",
         "  case (NEG) 8'hff: begin : int_match wire w; end 0.5: begin : half wire w; end default: begin : mixed_fallback wire w; end endcase\n",
+        "  case (NEG) 8'hff: begin : early wire w; end (R + 1): begin : sum wire w; end default: begin : sum_fallback wire w; end endcase\n",
         "  case (5.0) X: begin : real_selector_x wire w; end default: begin : real_selector_x_fallback wire w; end endcase\n",
         "  case (X) 5.0: begin : real_item_x wire w; end default: begin : real_item_x_fallback wire w; end endcase\n",
         "endmodule\n",
@@ -1747,6 +1770,9 @@ fn a_generate_case_selects_by_a_real_selector() {
         ("int_match", false),
         ("half", false),
         ("mixed_fallback", true),
+        ("early", false),
+        ("sum", false),
+        ("sum_fallback", true),
         ("real_selector_x", true),
         ("real_selector_x_fallback", false),
         ("real_item_x", true),
