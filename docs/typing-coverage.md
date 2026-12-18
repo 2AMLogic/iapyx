@@ -52,7 +52,7 @@ reported as unsupported where it is written.
 | 1364-2005 | §5.4.2, §5.5.1 | Signedness: signed when every context-determined operand is; the signedness of the whole expression reaches every operand; the assignment conversion | done | | `signs_together`, `convert_to` | `tests/typing.rs::an_expression_is_signed_only_when_every_context_determined_operand_is_signed`, `tests/typing.rs::a_target_signedness_does_not_change_the_expression`, `tests/typing.rs::a_signed_operand_of_an_unsigned_expression_is_zero_extended`, `tests/typing_sv.rs::a_real_that_initializes_a_wide_value_is_written_as_a_cast_writes_it`, `tests/typing_sv.rs::a_real_in_a_width_up_to_128_bits_reads_as_the_references_print_it` |
 | 1364-2005 | §5.5.2 | `$signed` and `$unsigned` | done | | `sign_function` | `tests/typing.rs::signed_and_unsigned_keep_the_bits_and_change_the_sign` |
 | 1364-2005 | §7.12 | `min:typ:max`, the typical value | done | | `min_typ_max` | `tests/typing.rs::min_typ_max_gives_the_typical_value` |
-| 1364-2005 | §10.3.5 | Constant functions: arguments, local variables, assignments, a whole array, an element of a fixed-size array at the index the declared range names, with a select inside the element, by a compound assignment or `++`, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain; an index outside the declared range, or one with an `x` or a `z`, gives no element a value | done | | `call_function` | `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`, `tests/typing.rs::a_constant_function_local_keeps_its_unpacked_range`, `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`, `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`, `tests/typing.rs::a_constant_function_that_does_not_end_is_reported`, `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`, `tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`, `tests/typing_differential.rs::array_element_assignments_match_both_references` |
+| 1364-2005 | §10.3.5 | Constant functions: arguments, local variables, assignments, a whole array, an element of a fixed-size array at the index the declared range names, with a select inside the element, by a compound assignment or `++`, `if`, `case`, the loops, the function's name, calls of other constant functions, an element of an array read, and what such a function may not contain; an index of a path in a statement the call does not run is checked for the names in it, and needs a constant value where the statement runs; an index outside the declared range, or one with an `x` or a `z`, gives no element a value | done | | `call_function` | `tests/typing.rs::a_constant_function_runs_its_body_on_constant_arguments`, `tests/typing.rs::a_constant_function_local_keeps_its_unpacked_range`, `tests/typing.rs::a_constant_function_reports_what_it_may_not_contain`, `tests/typing.rs::constant_functions_call_one_another_to_a_bounded_depth`, `tests/typing.rs::a_constant_function_that_does_not_end_is_reported`, `tests/typing_sv.rs::a_constant_function_reads_an_element_of_an_array`, `tests/typing_sv.rs::a_constant_function_assigns_an_element_of_an_array`, `tests/typing_differential.rs::array_element_assignments_match_both_references`, `tests/typing_sv.rs::an_index_in_an_untaken_branch_is_checked_for_names_alone`, `tests/typing_sv.rs::an_unknown_name_in_an_index_is_reported_whatever_ends_the_path`, `tests/typing_sv.rs::an_index_of_a_statement_a_constant_call_runs_needs_a_constant_value` |
 | 1364-2005 | §17.11, §4.8.2 | The mathematical functions and `$clog2`, of an integral argument or of a real one rounded to an integer first | done | | `math_function`, `clog2`, `clog2_of_real` | `tests/typing.rs::mathematical_functions`, `tests/typing.rs::clog2`, `tests/typing_sv.rs::clog2_reads_a_real_operand`, `tests/typing_differential.rs::clog2_of_a_real_matches_the_references` |
 | 1364-2005 | §17.4 | `$itor`, `$rtoi`, `$bitstoreal`, `$realtobits` | done | | `conversion_function` | `tests/typing.rs::conversion_functions` |
 | 1364-2005 | §4 | What a constant expression may hold; a variable is not a constant | done | | `path` | `tests/typing.rs::a_variable_is_not_a_constant`, `tests/typing.rs::a_non_constant_system_function_is_an_error` |
@@ -1024,6 +1024,74 @@ Where the references and the standard part:
   (above), so they are checked in `tests/typing_sv.rs` alone.
 
 Measured on 2026-12-18.
+
+### An index of a path in a statement a constant call does not run
+
+IEEE 1800-2017 §13.4.3 has a constant function call evaluated during
+elaboration, by running the function on its constant arguments. This crate
+reads the clause so that a value has to be constant only where that run
+reads it. A statement the run does not reach reads nothing, so an index of
+a path there has no value to be constant, whatever ends the path: a method
+that returns a value, a type query, a member, or nothing after the select.
+The names in the index shall still resolve, and the index needs a constant
+value where the statement runs.
+
+Measured on 2026-12-18 with the pinned builds, `verilator --binary
+-Wno-fatal -Wno-lint -Wno-style` and `iverilog -g2012`, on
+
+    module m;
+      int i;
+      typedef enum { A, B, C } e_t;
+      function automatic int f();
+        <locals>
+        <statement>
+        return 1;
+      endfunction
+      localparam int N = f();
+      initial $display("N=%0d", N);
+    endmodule
+
+for each `<statement>` below, with the locals the row names:
+
+| Statement | Icarus Verilog 13.0 | Verilator 5.054 | This crate |
+|---|---|---|---|
+| `if (0) return b[i].len();`, and the same with `b[i + 1]`, of `string b[2]` | accepts, `N` is 1 | accepts, `N` is 1 | accepts, `N` is 1 |
+| `if (0) return a[i].num();`, `a[i].num`, `a[i].first()`, `a[i].last()`, `a[i].next()`, `a[i].next` of `e_t a[2]` | accepts | accepts | accepts |
+| `if (0) return c[i];`, `c[i + 1]`, `c[d[i]]` of `int c[2]`, `d[2]`, and `if (0) c[i] = 1;` | accepts | accepts | accepts |
+| `if (0) return b[missing].len();`, `a[missing].next()`, `a[missing].next`, `a[missing].num()` | accepts | rejects: `Can't find definition of variable: 'missing'` | rejects: `` `missing` is not a name this scope knows `` |
+| `return b[i].len();` | aborts: `assert: net_func_eval.cc:1176: failed assertion id != NOT_BUILT_IN` | stops: `Internal Error: ../V3Simulate.h:331: No value found for node.` | rejects at `i`: `` `i` is a variable `` |
+| `return c[i];` | rejects: `` A reference to a non-local net or variable (`i') is not allowed in a constant function. `` | stops with the same internal error | rejects at `i` |
+| `if (0) return i;` | accepts | accepts | rejects at `i` |
+
+Icarus Verilog 13.0 checks none of a branch it does not take, so it
+also accepts the unknown name there. Verilator 5.054 resolves every name
+and accepts each statement it does not run. This crate follows Verilator
+5.054 on the name: an unknown name is an error wherever it is written. It
+still diagnoses a bare read of a module variable in a branch that is not
+run, where both references accept it;
+`tests/elaboration.rs::checking_untaken_paths_respects_local_scopes_and_does_not_evaluate_them`
+pins that.
+
+Outside an `if` whose condition is decided, Icarus Verilog 13.0 reads every
+statement of the body: after `return`, in a `case` arm that is not
+selected, in a loop body that is not entered, and in the arm of `?:` or
+the operand of `&&` that it does not read, it rejects `c[i]` as a
+reference to a non-local variable, as it rejects `i`. Verilator 5.054
+accepts each. This crate runs none of those statements either, so it
+checks the index of a path in them for its names alone.
+
+Verilator 5.054 alone reads an element of a local array of unpacked
+structs: it accepts `if (0) return s[i].c.len();` of `s_t s[2]` for
+`typedef struct { string c; } s_t;`. Icarus Verilog 13.0 refuses the struct
+type itself (`sorry: Unpacked structs not supported.`).
+
+`tests/typing_sv.rs::an_index_in_an_untaken_branch_is_checked_for_names_alone`
+checks the accepted statements against the standard,
+`tests/typing_sv.rs::an_unknown_name_in_an_index_is_reported_whatever_ends_the_path`
+and `tests/typing_sv.rs::local_receiver_indices_are_validated_in_untaken_branches`
+the unknown name, and
+`tests/typing_sv.rs::an_index_of_a_statement_a_constant_call_runs_needs_a_constant_value`
+the value that a statement the call runs reads.
 
 ### A real converted to an integral value
 
