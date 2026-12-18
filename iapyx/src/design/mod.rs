@@ -776,8 +776,16 @@ impl Design {
     }
 
     /// The hierarchical name of an instance, generate, or procedural scope.
+    /// A scope without a name, the scope of a loop's variables, is no
+    /// segment of a path.
     pub fn scope_path(&self, scope: ScopeId) -> String {
         let found = self.scope(scope);
+        if found.name.is_empty() {
+            return match found.parent {
+                Some(parent) => self.scope_path(parent),
+                None => self.instance_path(found.instance),
+            };
+        }
         if let Some(parent) = found.parent {
             let mut path = self.scope_path(parent);
             path.push('.');
@@ -788,9 +796,16 @@ impl Design {
         }
     }
 
-    /// The hierarchical name of an object, through its enclosing scopes.
+    /// The hierarchical name of an object, through its enclosing scopes. A
+    /// variable of a scope without a name, a loop's, has no place in the
+    /// hierarchy, so it has the name of the object alone.
     pub fn object_path(&self, object: ObjectId) -> String {
         let object = self.object(object);
+        if self.scope(object.scope).name.is_empty() {
+            let mut path = String::new();
+            Self::write_path_name(&mut path, &object.name);
+            return path;
+        }
         let mut path = self.scope_path(object.scope);
         path.push('.');
         Self::write_path_name(&mut path, &object.name);

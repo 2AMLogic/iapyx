@@ -22,7 +22,7 @@ syntax, so running one never looks at the text it came from.
 |---|---|---|
 | definitions | A module, a `macromodule`, an interface, a program, a built-in gate or switch type, or a user-defined primitive | name; kind; the ports and parameters of a module header, in order; where it was written |
 | instances | The instance tree: one entry per module instance and per gate instance | its definition, its name, its parent instance, its enclosing scope, its children, its own scope, its processes, its port connections, its parameter overrides, its time scale, where it was written |
-| scopes | An instance's own scope, a generate scope, or a named statement block | name; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
+| scopes | An instance's own scope, a generate scope, a named statement block, a block without a name that declares, or the scope of the variables a `for` header declares | name, empty for a loop's scope; the enclosing scope; the instance it belongs to; the objects it declares, in source order |
 | objects | A net, a variable, a parameter, a localparam, a specparam or an event | name; scope; kind; type; port direction; whether an implicit net declared it; a net's strength, charge and delay; where the name was written |
 | types | An element with its packed and unpacked dimensions | `reg`, `logic`, `bit`, `integer`, `time`, the integer and real atom types of IEEE 1800, `string`, `event`; the dimensions with their bounds resolved |
 | processes | What the kernel schedules | a static variable initializer, the construct (`initial`, `always`, `always_comb`, `always_ff`, `always_latch`, `final`), a continuous assignment, or a gate instance; the instance and scope it runs in |
@@ -450,6 +450,25 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   whether it is written as a literal or named by a parameter.
   [The reference results](elaboration-coverage.md#where-the-references-disagree)
   cover both forms and an integral match before a later real item.
+- **Declarations in blocks and in the header of a `for`.** A named block
+  opens a scope, and so does a block without a name that declares
+  something; its variables and its events declare there, a statement of the
+  block or of a block inside it names the nearest declaration, and the
+  names are not names after the block (IEEE 1364-2005 §9.8.1; IEEE 1800
+  §9.8.1). `%m` names each named block after the scope of its process, as
+  both references print it. A variable a block declares is static: its
+  declaration assignment initializes it once, before the processes start,
+  as one at the module level does (IEEE 1800 clause 6;
+  [scheduling.md](specs/scheduling.md) §S4). A `for` header that declares
+  opens a scope without a name for the loop, and each initializer is the
+  blocking assignment it stands for, the first statement of the loop, made
+  on each entry (IEEE 1800 §12.7.1). A loop variable has no place in the
+  hierarchy: its path is its name alone. A parameter or a localparam
+  declared in a block is reported. Read as Verilog-2005, a declaration
+  assignment in a block and a declaration in a block without a name are
+  errors where they stand, which Icarus Verilog 13.0 makes too.
+  [The reference results](elaboration-coverage.md#where-the-references-disagree)
+  record what Verilator 5.054 and Icarus Verilog 13.0 do with each.
 
 ## What is reported
 

@@ -279,10 +279,7 @@ fn probes() -> BTreeMap<&'static str, Probe> {
         ),
         (
             "local_declarations",
-            SV_UNREAD(concat!(
-                "module top; initial begin : b integer i; for (int j = 0; j < 2; j++) ; end\n",
-                "endmodule\n",
-            )),
+            SV_UNREAD("module top; initial begin : b localparam p = 1; end\nendmodule\n"),
         ),
         (
             "sv_statements",

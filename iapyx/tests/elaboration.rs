@@ -3980,7 +3980,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "    do x++; while (x); foreach (r[i]) ; break; continue; return;\n",
         "    wait_order(x, y); randcase 1: ; endcase\n",
         "    x = u1.x; fnc(x); tsk(x);\n",
-        "    begin : blk integer i; end\n",
+        "    begin : blk localparam lp = 1; end\n",
         "  end\n",
         "  initial unique if (x) ;\n",
         "  initial #1ns x = 1;\n",
@@ -10518,4 +10518,430 @@ fn instance_array_size_shorthand_is_specific_to_systemverilog() {
             }
         }
     }
+}
+
+/// The hierarchical name of the object an expression names.
+fn named(found: &Elaborated, id: ExprId) -> String {
+    match &expr(found, id).kind {
+        Ref(object) => found.design.object_path(*object),
+        kind => panic!("`{kind:?}` names no object"),
+    }
+}
+
+/// The objects an expression names, in source order.
+fn reads(found: &Elaborated, id: ExprId) -> Vec<iapyx::design::ObjectId> {
+    let mut ids = Vec::new();
+    expression(found, id, &mut ids);
+    ids
+}
+
+/// The names a scope declares, in source order.
+fn declared(found: &Elaborated, scope: iapyx::design::ScopeId) -> Vec<&str> {
+    found
+        .design
+        .scope(scope)
+        .objects
+        .iter()
+        .map(|id| found.design.object(*id).name.as_str())
+        .collect()
+}
+
+/// A named block declares its variables and its events in a scope of its
+/// own (IEEE 1364-2005 §9.8.1): the statements of the block name them, a
+/// name of the block hides one of an enclosing scope, and the enclosing
+/// scope does not see the names of the block.
+#[test]
+fn a_named_block_declares_its_variables_and_events_in_a_scope_of_its_own() {
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [3:0] r;\n",
+        "  integer i;\n",
+        "  initial begin : blk\n",
+        "    reg [7:0] r; integer n; real x; time t; event e;\n",
+        "    r = 8'h12; n = i + 1; x = 1.5;\n",
+        "    @(e) ;\n",
+        "  end\n",
+        "  initial r = 1;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    assert_eq!(names(&found, "top"), ["r", "i"]);
+    let Some(Found::Scope(block)) = found.design.find("top.blk") else {
+        panic!("no scope `top.blk`: {}", found.render());
+    };
+    assert_eq!(declared(&found, block), ["r", "n", "x", "t", "e"]);
+    assert_eq!(found.design.scope_path(block), "top.blk");
+    for (name, element, kind) in [
+        ("r", Element::Logic, ObjKind::Var),
+        ("n", Element::Integer, ObjKind::Var),
+        ("x", Element::Real, ObjKind::Var),
+        ("t", Element::Time, ObjKind::Var),
+        ("e", Element::Event, ObjKind::Event),
+    ] {
+        let object = found
+            .design
+            .object(object(&found, &format!("top.blk.{name}")));
+        assert_eq!(found.design.r#type(object.ty).element, element, "{name}");
+        assert_eq!(object.kind, kind, "{name}");
+    }
+    let r = found.design.object(object(&found, "top.blk.r"));
+    assert_eq!(found.design.r#type(r.ty).to_string(), "logic [7:0]");
+
+    let (construct, body) = procedural(&found, "top", 0);
+    assert_eq!(construct, Construct::Initial);
+    let StmtKind::Block { name, stmts } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    assert_eq!(name.as_deref(), Some("blk"));
+    assert_eq!(stmts.len(), 4);
+    for (statement, target, read) in [
+        (stmts[0], "top.blk.r", Vec::new()),
+        (stmts[1], "top.blk.n", vec![object(&found, "top.i")]),
+        (stmts[2], "top.blk.x", Vec::new()),
+    ] {
+        let StmtKind::Assign { lhs, rhs, .. } = &stmt(&found, statement).kind else {
+            panic!("an assignment: {}", found.design.stmt_text(statement));
+        };
+        assert_eq!(named(&found, *lhs), target);
+        assert_eq!(reads(&found, *rhs), read);
+    }
+    let StmtKind::Event { control, .. } = &stmt(&found, stmts[3]).kind else {
+        panic!("an event control");
+    };
+    assert_eq!(named(&found, control.items[0].expr), "top.blk.e");
+    let (_, later) = procedural(&found, "top", 1);
+    let StmtKind::Assign { lhs, .. } = &stmt(&found, later).kind else {
+        panic!("an assignment");
+    };
+    assert_eq!(named(&found, *lhs), "top.r");
+}
+
+/// The statements of a block statement of a design, each as Verilog
+/// writes it.
+fn statements_of(found: &Elaborated, body: StmtId) -> Vec<String> {
+    match &stmt(found, body).kind {
+        StmtKind::Block { stmts, .. } => {
+            stmts.iter().map(|id| found.design.stmt_text(*id)).collect()
+        }
+        _ => vec![found.design.stmt_text(body)],
+    }
+}
+
+/// A block inside a block declares in a scope of its own: its statements
+/// name its own declaration first, and a name it does not declare is the
+/// one of the nearest block that does.
+#[test]
+fn a_block_inside_a_block_declares_in_a_scope_of_its_own() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int v;\n",
+        "  initial begin : outer\n",
+        "    int v, w;\n",
+        "    v = 1;\n",
+        "    begin : inner\n",
+        "      int v;\n",
+        "      v = 3;\n",
+        "      w = v + 1;\n",
+        "    end\n",
+        "  end\n",
+        "  initial v = 9;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let [outer_v, inner_v, module_v] =
+        ["top.outer.v", "top.outer.inner.v", "top.v"].map(|path| object(&found, path));
+    assert_eq!(
+        found.design.scope_path(found.design.object(inner_v).scope),
+        "top.outer.inner"
+    );
+    let targets = |found: &Elaborated, statement: StmtId| {
+        let mut ids = Vec::new();
+        references(found, statement, &mut ids);
+        ids
+    };
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    assert_eq!(targets(&found, stmts[0]), [outer_v]);
+    let StmtKind::Block { stmts: inner, .. } = &stmt(&found, stmts[1]).kind else {
+        panic!("a sequential block");
+    };
+    assert_eq!(targets(&found, inner[0]), [inner_v]);
+    assert_eq!(
+        targets(&found, inner[1]),
+        [object(&found, "top.outer.w"), inner_v]
+    );
+    let (_, later) = procedural(&found, "top", 1);
+    assert_eq!(targets(&found, later), [module_v]);
+}
+
+/// A declaration assignment inside a block initializes a variable of the
+/// block's scope before the processes start, as one at the module level
+/// does (docs/specs/scheduling.md §S4). The assignment is a process of its
+/// own in the block's scope; the statements of the block do not repeat it.
+#[test]
+fn a_declaration_assignment_inside_a_block_initializes_the_block_variable() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int i = 2;\n",
+        "  initial begin : b\n",
+        "    int j = 5, k = i + 1;\n",
+        "    j = j + 1;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let [top] = found.design.roots()[..] else {
+        panic!("one top-level instance");
+    };
+    let processes: Vec<&iapyx::design::Process> = found
+        .design
+        .processes_of(top)
+        .map(|id| found.design.process(id))
+        .collect();
+    assert_eq!(processes.len(), 4);
+    let block = found.design.object(object(&found, "top.b.j")).scope;
+    let module = found.design.scope(block).parent.unwrap();
+    for (index, scope, target, text) in [
+        (0, module, "top.i", "i = 2;"),
+        (1, block, "top.b.j", "j = 5;"),
+        (2, block, "top.b.k", "k = i + 1;"),
+    ] {
+        assert_eq!(processes[index].scope, scope);
+        let ProcessKind::Procedural {
+            construct: Construct::VariableInit,
+            body,
+        } = &processes[index].kind
+        else {
+            panic!("a variable initialization: {:?}", processes[index].kind);
+        };
+        let StmtKind::Assign {
+            blocking: true,
+            lhs,
+            ..
+        } = &stmt(&found, *body).kind
+        else {
+            panic!("a blocking assignment");
+        };
+        assert_eq!(named(&found, *lhs), target);
+        assert_eq!(found.design.stmt_text(*body), text);
+    }
+    let ProcessKind::Procedural { construct, body } = &processes[3].kind else {
+        panic!("the initial block");
+    };
+    assert_eq!(*construct, Construct::Initial);
+    assert_eq!(statements_of(&found, *body), ["j = j + 1;"]);
+}
+
+/// A `for` header that declares opens a scope for the loop (IEEE 1800
+/// §12.7.1): the initializers are the first assignments of the loop, the
+/// condition, the step and the body name the loop's variables, a name of
+/// an enclosing scope is hidden inside the loop, and the loop's variables
+/// are not names after the loop.
+#[test]
+fn a_for_header_that_declares_opens_a_scope_for_the_loop() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int j, s;\n",
+        "  initial begin\n",
+        "    j = 7;\n",
+        "    for (int j = 0, k = 3; j < k; j++) s = s + j;\n",
+        "    s = s + j;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let module_j = object(&found, "top.j");
+    let module_s = object(&found, "top.s");
+    let (_, body) = procedural(&found, "top", 0);
+    assert_eq!(
+        statements_of(&found, body),
+        [
+            "j = 7;",
+            "for (begin j = 0; k = 3; end; j < k; j = j + 1) s = s + j;",
+            "s = s + j;"
+        ]
+    );
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    let StmtKind::For {
+        init,
+        cond,
+        step,
+        body: loop_body,
+    } = &stmt(&found, stmts[1]).kind
+    else {
+        panic!("a for statement");
+    };
+    let StmtKind::Block {
+        name: None,
+        stmts: initializers,
+    } = &stmt(&found, init.unwrap()).kind
+    else {
+        panic!(
+            "the initializers: {}",
+            found.design.stmt_text(init.unwrap())
+        );
+    };
+    let StmtKind::Assign {
+        lhs: first,
+        rhs: zero,
+        ..
+    } = &stmt(&found, initializers[0]).kind
+    else {
+        panic!("an assignment");
+    };
+    let StmtKind::Assign { lhs: second, .. } = &stmt(&found, initializers[1]).kind else {
+        panic!("an assignment");
+    };
+    let Ref(loop_j) = expr(&found, *first).kind else {
+        panic!("a name");
+    };
+    let Ref(loop_k) = expr(&found, *second).kind else {
+        panic!("a name");
+    };
+    let loop_scope = found.design.object(loop_j).scope;
+    assert_eq!(found.design.object(loop_k).scope, loop_scope);
+    assert_eq!(declared(&found, loop_scope), ["j", "k"]);
+    assert!(found.design.scope(loop_scope).name.is_empty());
+    assert_eq!(
+        found.design.scope(loop_scope).parent,
+        Some(found.design.object(module_j).scope)
+    );
+    assert_eq!(found.design.object_path(loop_j), "j");
+    let Const(Const::Int {
+        value,
+        signed: true,
+    }) = &expr(&found, *zero).kind
+    else {
+        panic!("the integer zero");
+    };
+    assert_eq!(*value, Vec4::from_u64(32, 0));
+
+    let mut condition = Vec::new();
+    expression(&found, cond.unwrap(), &mut condition);
+    assert_eq!(condition, [loop_j, loop_k]);
+    let mut stepped = Vec::new();
+    references(&found, step.unwrap(), &mut stepped);
+    assert_eq!(stepped, [loop_j, loop_j]);
+    let mut inside = Vec::new();
+    references(&found, *loop_body, &mut inside);
+    assert_eq!(inside, [module_s, module_s, loop_j]);
+    let mut after = Vec::new();
+    references(&found, stmts[2], &mut after);
+    assert_eq!(after, [module_s, module_s, module_j]);
+}
+
+/// A variable a `for` header declares, or a block without a name
+/// declares, is not a name after the loop or the block, as both references
+/// refuse each; a name a block declares twice is an error, as each refuses.
+#[test]
+fn a_block_variable_is_not_a_name_outside_its_block_and_is_declared_once() {
+    for (text, problem) in [
+        (
+            concat!(
+                "module top;\n  initial begin\n    for (int j = 0; j < 2; j++) ;\n",
+                "    j = 1;\n  end\nendmodule\n"
+            ),
+            "top.sv:4:5: nothing declares `j`",
+        ),
+        (
+            concat!(
+                "module top;\n  initial begin\n    int i;\n    i = 1;\n  end\n",
+                "  initial i = 2;\nendmodule\n"
+            ),
+            "top.sv:6:11: nothing declares `i`",
+        ),
+        (
+            "module top;\n  initial begin : b\n    integer i;\n    int i;\n  end\nendmodule\n",
+            "top.sv:4:9: `i` is declared twice in one scope",
+        ),
+    ] {
+        let found = systemverilog(text);
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [problem.to_owned()],
+            "{text}"
+        );
+    }
+}
+
+/// A declaration assignment inside a block, and a declaration in a block
+/// without a name, are of IEEE 1800 (IEEE 1364-2005 §9.8.1).
+/// Read as Verilog-2005 each is an error where it stands, as Icarus
+/// Verilog reports it; the rest of the block is read, and the initializer
+/// makes no process.
+#[test]
+fn a_block_declaration_assignment_and_an_unnamed_block_declaration_require_systemverilog() {
+    let assigned =
+        plain("module top;\n  initial begin : b integer i = 1; i = i + 1; end\nendmodule\n");
+    assert_eq!(
+        problems(&assigned, Severity::Error),
+        ["top.v:2:31: a variable declaration assignment inside a block requires SystemVerilog"],
+        "{}",
+        assigned.render()
+    );
+    assert_eq!(
+        assigned.design.stmt_text(procedural(&assigned, "top", 0).1),
+        "begin : b i = i + 1; end",
+        "{}",
+        assigned.render()
+    );
+    assert_eq!(
+        assigned
+            .design
+            .processes_of(instance(&assigned, "top"))
+            .count(),
+        1
+    );
+
+    let unnamed = plain("module top;\n  initial begin integer i; i = 1; end\nendmodule\n");
+    assert_eq!(
+        problems(&unnamed, Severity::Error),
+        ["top.v:2:17: a declaration in a block without a name requires SystemVerilog"],
+        "{}",
+        unnamed.render()
+    );
+    assert_eq!(
+        unnamed.design.stmt_text(procedural(&unnamed, "top", 0).1),
+        "begin i = 1; end",
+        "{}",
+        unnamed.render()
+    );
+    assert_eq!(names(&unnamed, "top"), Vec::<String>::new());
+}
+
+/// A parameter declared in a block is reported under the declarations of
+/// blocks, where a variable and an event are read.
+#[test]
+fn a_parameter_declared_in_a_block_is_reported_under_the_block_declarations() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  initial begin : blk\n",
+        "    localparam p = 1;\n",
+        "    parameter q = 2;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    let unread = " (IEEE 1364-2005 §9.8.1; IEEE 1800 §9.8.1) is not elaborated yet";
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            format!("top.sv:3:5: a parameter or a localparam declared in a block{unread}"),
+            format!("top.sv:4:5: a parameter or a localparam declared in a block{unread}"),
+        ],
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        found.unsupported().collect::<Vec<_>>(),
+        [Section::LocalDeclarations, Section::LocalDeclarations]
+    );
+    assert!(!found.design.is_complete());
 }

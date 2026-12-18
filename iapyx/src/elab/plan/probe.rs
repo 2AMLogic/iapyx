@@ -13,8 +13,9 @@
 //! gives it, per instance.
 
 use iapyx_syntax::ast::AstNode;
-use iapyx_syntax::SyntaxKind::CALL;
+use iapyx_syntax::SyntaxKind::{CALL, NAME, PAR_BLOCK, SEQ_BLOCK};
 use iapyx_syntax::SyntaxNode;
+use iapyx_syntax::TextRange;
 
 use super::eval::{self, Constant, Constants, Dimensions};
 use super::hierarchy::const_fn::Declaration;
@@ -40,9 +41,25 @@ impl Plan {
                         continue;
                     };
                     let mut arguments = args.exprs();
+                    // The named blocks the call stands in, outermost first:
+                    // `%m` names each after the scope of the process (IEEE
+                    // 1364-2005 §17.1.1.2, §9.8.1). A block without a name
+                    // is no segment of the path.
+                    let mut blocks: Vec<(TextRange, String)> = process
+                        .descendants()
+                        .filter(|node| matches!(node.kind(), SEQ_BLOCK | PAR_BLOCK))
+                        .filter_map(|node| {
+                            node.child_text(NAME)
+                                .map(|name| (node.text_range(), name.to_owned()))
+                        })
+                        .filter(|(range, _)| range.cover(call.syntax().text_range()) == *range)
+                        .collect();
+                    blocks.sort_by_key(|(range, _)| range.start);
+                    let blocks: Vec<String> = blocks.into_iter().map(|(_, name)| name).collect();
                     let mut cx = Probe {
                         design: self,
                         scope,
+                        blocks,
                         errors: Vec::new(),
                     };
                     let Some(format) = arguments.next().and_then(|argument| {
@@ -112,13 +129,15 @@ fn expand(
 struct Probe<'a> {
     design: &'a Plan,
     scope: ScopeId,
+    /// The named blocks that enclose the call, outermost first.
+    blocks: Vec<String>,
     errors: Vec<String>,
 }
 
 impl Probe<'_> {
     fn display_path(&self) -> String {
         // The simulators omit the escape markers when printing %m.
-        render_path(
+        let path = render_path(
             self.design
                 .scope_path(self.scope)
                 .into_iter()
@@ -132,7 +151,13 @@ impl Probe<'_> {
                         None => name.to_owned(),
                     }
                 }),
-        )
+        );
+        let mut path = path;
+        for block in &self.blocks {
+            path.push('.');
+            path.push_str(block.trim_start_matches('\\'));
+        }
+        path
     }
 
     fn string(&mut self, literal: &str) -> Vec<u8> {

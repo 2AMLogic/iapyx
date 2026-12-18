@@ -108,11 +108,15 @@ impl Elaborator<'_> {
     }
 
     /// A `begin ... end` or a `fork ... join` block. A named block opens a
-    /// scope; a block that declares something is reported (IEEE 1364-2005
-    /// §9.8.1, §9.8.2).
+    /// scope, and so does a block without a name that declares something:
+    /// the declarations at its start declare in that scope, and a name of
+    /// the block is not a name after it (IEEE 1364-2005 §9.8.1, §9.8.2).
+    /// A block without a name that declares is of IEEE 1800; read as
+    /// Verilog-2005 it is an error, as Icarus Verilog reports it.
     fn block(&mut self, ctx: Ctx, node: &SyntaxNode, join: Join) -> StmtId {
         let loc = self.loc(node);
         let name = node.child_text(NAME).map(str::to_owned);
+        let items: Vec<SyntaxNode> = node.child_nodes(BLOCK_ITEM).collect();
         let mut ctx = ctx;
         let id = self.builder.reserve_stmt();
         if let Some(name) = &name {
@@ -125,14 +129,24 @@ impl Elaborator<'_> {
             });
             ctx.scope = scope;
             self.blocks.push((name.clone(), id));
-        }
-        for item in node.child_nodes(BLOCK_ITEM) {
-            let loc = self.loc(&item);
-            self.unsupported(
-                Section::LocalDeclarations,
+        } else if let Some(first) = items.first() {
+            if !node.language().is_systemverilog() {
+                self.error(
+                    Code::Syntax,
+                    self.loc(first),
+                    "a declaration in a block without a name requires SystemVerilog".to_owned(),
+                );
+            }
+            ctx.scope = self.builder.add_scope(Scope {
+                name: String::new(),
+                parent: Some(ctx.scope),
+                instance: ctx.instance,
+                objects: Vec::new(),
                 loc,
-                "a declaration inside a block",
-            );
+            });
+        }
+        for item in &items {
+            self.block_item(ctx, item);
         }
         let mut stmts = Vec::new();
         for statement in self.branches(node) {
@@ -155,6 +169,68 @@ impl Elaborator<'_> {
         };
         self.builder.set_stmt(id, Stmt { kind, loc });
         id
+    }
+
+    /// The declaration at the start of a block (IEEE 1364-2005 §9.8.1; IEEE
+    /// 1800 §9.8.1). A variable and an event declare in the scope of the
+    /// block; a parameter, a typedef, an import and a `let` are reported
+    /// where they stand.
+    fn block_item(&mut self, ctx: Ctx, item: &SyntaxNode) {
+        let Some(decl) = item.children().next() else {
+            return;
+        };
+        let loc = self.loc(item);
+        match decl.kind() {
+            VAR_DECL => {
+                self.declare_var(ctx, None, &decl);
+                self.block_initializers(ctx, &decl);
+            }
+            EVENT_DECL => self.declare_event(ctx, None, &decl),
+            PARAM_DECL => self.unsupported(
+                Section::LocalDeclarations,
+                loc,
+                "a parameter or a localparam declared in a block",
+            ),
+            TYPEDEF_DECL => {
+                self.unsupported(Section::AggregateTypes, loc, "a typedef in a block");
+            }
+            IMPORT_DECL => {
+                self.unsupported(Section::Packages, loc, "an import in a block");
+            }
+            LET_DECL => self.unsupported(Section::SvExpressions, loc, "a `let` in a block"),
+            _ => self.unsupported(
+                Section::LocalDeclarations,
+                loc,
+                "a declaration inside a block",
+            ),
+        }
+    }
+
+    /// What a variable declaration of a block initializes. A variable of a
+    /// block is static, and its declaration assignment initializes it
+    /// before the processes start, as one at the module level does
+    /// (docs/specs/scheduling.md §S4). The assignment is of IEEE 1800: read
+    /// as Verilog-2005 it is an error at the `=`, as Icarus Verilog reports
+    /// it (IEEE 1364-2005 §9.8.1).
+    fn block_initializers(&mut self, ctx: Ctx, decl: &SyntaxNode) {
+        if decl.language().is_systemverilog() {
+            self.declaration_assignments(ctx, decl, true);
+            return;
+        }
+        for item in decl.child_nodes(DECL_ITEM) {
+            for token in item
+                .children_with_tokens()
+                .filter_map(SyntaxElement::into_token)
+                .filter(|token| token.kind() == EQ)
+            {
+                self.error(
+                    Code::Syntax,
+                    self.token_loc(&token),
+                    "a variable declaration assignment inside a block requires SystemVerilog"
+                        .to_owned(),
+                );
+            }
+        }
     }
 
     /// An `if` statement (IEEE 1364-2005 §9.4). A `unique`, `unique0` or
@@ -245,16 +321,53 @@ impl Elaborator<'_> {
     }
 
     /// A `for` statement: the assignments of its header, its condition and
-    /// its body (IEEE 1364-2005 §9.6). A declaration or an increment in
-    /// the header is of IEEE 1800 and is reported.
+    /// its body (IEEE 1364-2005 §9.6). A header that declares opens a scope
+    /// for the loop, its declarations declare there, and each initializer is
+    /// the blocking assignment it stands for, the first assignment of the
+    /// loop (IEEE 1800 §12.7.1). The loop's variables are not names after
+    /// the loop. Another clause of the header that is not an assignment is
+    /// of IEEE 1800 and is reported.
     fn for_stmt(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtKind {
         let statement = ast::ForStmt::from_syntax(node.clone());
+        let mut ctx = ctx;
         let (mut init, mut cond, mut step) = (None, None, None);
         if let Some(spec) = statement.spec() {
+            let declarations: Vec<SyntaxNode> = spec.child_nodes(VAR_DECL).collect();
+            if let Some(first) = declarations.first() {
+                let loc = self.loc(first);
+                let scope = self.builder.add_scope(Scope {
+                    name: String::new(),
+                    parent: Some(ctx.scope),
+                    instance: ctx.instance,
+                    objects: Vec::new(),
+                    loc,
+                });
+                ctx.scope = scope;
+                for decl in &declarations {
+                    self.declare_var(ctx, None, decl);
+                }
+                let initializers: Vec<StmtId> = declarations
+                    .iter()
+                    .flat_map(|decl| decl.child_nodes(DECL_ITEM))
+                    .filter_map(|item| self.header_initializer(ctx, &item))
+                    .collect();
+                init = match initializers.len() {
+                    0 => None,
+                    1 => initializers.into_iter().next(),
+                    _ => Some(self.builder.add_stmt(Stmt {
+                        kind: StmtKind::Block {
+                            name: None,
+                            stmts: initializers.into_boxed_slice(),
+                        },
+                        loc,
+                    })),
+                };
+            }
             let mut clause = 0;
             for child in spec.children_with_tokens() {
                 match child {
                     SyntaxElement::Token(token) if token.kind() == SEMI => clause += 1,
+                    SyntaxElement::Node(child) if child.kind() == VAR_DECL && clause == 0 => {}
                     SyntaxElement::Node(child) => {
                         if clause == 1 && cond.is_none() && ast::is_expr(&child) {
                             cond = Some(self.lower_expr(ctx, &child));
