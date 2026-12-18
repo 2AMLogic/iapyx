@@ -7919,17 +7919,17 @@ fn the_forms_of_an_assignment_pattern_are_reported_before_its_entries() {
         (
             "localparam int A[2] = '{int: '{1}, default: 0};",
             "'{1}",
-            "an assignment pattern for a value of type `int`",
+            "the assignment pattern has 1 value, and `int` has 32 elements",
         ),
         (
             "localparam int A[2] = '{0: '{1}, 2: 3};",
             "'{1}",
-            "an assignment pattern for a value of type `int`",
+            "the assignment pattern has 1 value, and `int` has 32 elements",
         ),
         (
             "localparam int A[2] = '{0: '{1}, default: 0};",
             "'{1}",
-            "an assignment pattern for a value of type `int`",
+            "the assignment pattern has 1 value, and `int` has 32 elements",
         ),
         (
             "localparam int A[2] = '{2, 3, '{1}};",
@@ -8281,10 +8281,11 @@ fn nested_assignment_patterns_of_struct_constants() {
 /// at the index or at the pattern, and a value that cannot take its type is
 /// an error at the value, as they are at the top of an initializer (IEEE
 /// 1800-2017 §10.9). A pattern written for an element of a type a pattern
-/// does not initialize is unsupported where it is written, and so is a
-/// pattern that mixes values with keys and values without,
-/// or a pattern for a packed struct. A `default` that is a pattern is read
-/// in the type of each member it fills.
+/// does not initialize, as a `real`, is unsupported where it is written,
+/// and so is a pattern that mixes values with keys and values without. A
+/// pattern for a packed member or element has that packed type and gives it
+/// its parts. A `default` that is a pattern is read in the type of each
+/// member it fills.
 #[test]
 fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
     let rows = [
@@ -8353,14 +8354,14 @@ fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
         (
             "localparam int A[2] = '{'{1}, 2};",
             "'{1}",
-            "unsupported",
-            "an assignment pattern for a value of type `int`",
+            "error",
+            "the assignment pattern has 1 value, and `int` has 32 elements",
         ),
         (
             "localparam int A[2] = '{2, '{3}};",
             "'{3}",
-            "unsupported",
-            "an assignment pattern for a value of type `int`",
+            "error",
+            "the assignment pattern has 1 value, and `int` has 32 elements",
         ),
         (
             "localparam int A[2][2] = '{'{0: 1, 2}, '{3, 4}};",
@@ -8375,17 +8376,10 @@ fn nested_assignment_pattern_errors_point_at_the_nested_pattern_or_its_value() {
             "an assignment pattern that mixes values with no key and entries with a key",
         ),
         (
-            "typedef struct packed { logic [3:0] hi, lo; } pair_t; \
-             typedef struct { pair_t p; int q; } outer_t; localparam outer_t O = '{'{1, 2}, 7};",
-            "'{1, 2}",
-            "unsupported",
-            "an assignment pattern for a value of type `struct packed { logic [3:0] hi, logic [3:0] lo }`",
-        ),
-        (
             "typedef struct { int a; int b[2]; } q_t; localparam q_t Q = '{default: '{1, 2}};",
             "'{1, 2}",
-            "unsupported",
-            "an assignment pattern for a value of type `int`",
+            "error",
+            "the assignment pattern has 2 values, and `int` has 32 elements",
         ),
     ];
     for (declarations, construct, kind, message) in rows {
@@ -9087,10 +9081,432 @@ fn replicated_assignment_patterns_count_a_nested_pattern_as_a_level() {
     );
 }
 
+/// A positional assignment pattern gives a packed struct one value per
+/// member, in order, each in its member's type, and assembles the members
+/// into one packed value (IEEE 1800-2017 §10.9, §7.2.1). A replication
+/// gives the members the values of its list as many times over. Icarus
+/// Verilog 13.0 and Verilator 5.054 read the positional form; a wrong
+/// count is an error at the pattern in both.
+#[test]
+fn positional_assignment_patterns_of_packed_struct_constants() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] a; logic [3:0] b; } p_t; localparam p_t P = '{4'h1, 4'h2}; \
+         typedef struct packed { bit [7:0] hi; byte lo; } q_t; localparam q_t Q = '{8'hAB, -1}; \
+         typedef struct packed signed { logic [3:0] a; logic [3:0] b; } r_t; localparam r_t R = '{4'hF, 4'hE}; \
+         typedef struct packed { p_t inner; logic [3:0] q; } n_t; \
+         localparam n_t N = '{'{4'h3, 4'h4}, 4'h5}; localparam n_t M = '{8'h34, 4'h5}; \
+         localparam p_t C = '{2{4'h6}}; localparam p_t X = '{1, 2}; localparam p_t Y = '{1'bx, 1'b0}; \
+         localparam p_t Z = '{2'b1x, 2'b00}; \
+         localparam int A = P.a; localparam int B = P.b;",
+    );
+    assert_eq!(
+        typed_sv(&scope, "P"),
+        scope.get("P").unwrap().ty().unwrap().clone()
+    );
+    for (expression, expected) in [
+        ("P", 0x12),
+        ("Q", 0xABFF),
+        ("R", 0xFE),
+        ("N", 0x345),
+        ("M", 0x345),
+        ("C", 0x66),
+        ("X", 0x12),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_u128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "Q.lo").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "Q.hi").to_string(), "8'b10101011");
+    assert_eq!(eval_sv(&scope, "N.inner.b").to_string(), "4'b0100");
+    assert_eq!(eval_sv(&scope, "N.q").to_string(), "4'b0101");
+    assert_eq!(eval_sv(&scope, "R < 0").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "A").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "B").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "$bits(N)").to_i128(), Some(12));
+    assert_eq!(eval_sv(&scope, "Y").to_string(), "8'b000x0000");
+    assert_eq!(eval_sv(&scope, "Z").to_string(), "8'b001x0000");
+    // A two-state member takes `x` as zero.
+    assert!(!eval_sv(&scope, "Q").is_unknown());
+    for (declarations, construct, message) in [
+        (
+            "typedef struct packed { logic [3:0] a; logic [3:0] b; } p_t; localparam p_t P = '{8'h12};",
+            "'{8'h12}",
+            "the assignment pattern has 1 value, and `struct packed { logic [3:0] a, logic [3:0] b }` has 2 members",
+        ),
+        (
+            "typedef struct packed { logic [3:0] a; logic [3:0] b; } p_t; localparam p_t P = '{1, 2, 3};",
+            "'{1, 2, 3}",
+            "the assignment pattern has 3 values, and `struct packed { logic [3:0] a, logic [3:0] b }` has 2 members",
+        ),
+        (
+            "typedef struct packed { logic [3:0] a; logic [3:0] b; } p_t; localparam int A[2] = '{1, 2}; \
+             localparam p_t P = '{A, 4'h2};",
+            "A",
+            "`A` is a value of type `int $ [0:1]`, and this element of the assignment pattern has type `logic [3:0]`",
+        ),
+        (
+            "typedef struct packed { logic [3:0] a; logic [3:0] b; } p_t; localparam p_t P = '{0{4'h1}};",
+            "0{4'h1}",
+            "a replication count shall be positive",
+        ),
+    ] {
+        let source = format!("module m;\n{declarations}\nendmodule\n");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{declarations}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0].message.contains(message),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert_eq!(
+            &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+            construct,
+            "{declarations}"
+        );
+    }
+}
+
+/// A keyed assignment pattern gives the members of a packed struct their
+/// values by name, by the last matching type key, and from a `default`,
+/// as for an unpacked struct, and assembles them into one packed value
+/// (IEEE 1800-2017 §10.9.2). Verilator 5.054 reads a name key and a
+/// `default`, and no type key of a struct, packed or not; Icarus Verilog
+/// 13.0 parses no keyed pattern.
+#[test]
+fn keyed_assignment_patterns_of_packed_struct_constants() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] a; logic [3:0] b; } p_t; \
+         localparam p_t K = '{b: 4'h2, a: 4'h1}; localparam p_t D = '{default: 4'h7}; \
+         localparam p_t O = '{a: 4'h3, default: 4'h1}; \
+         typedef logic [3:0] n_t; typedef struct packed { n_t a; n_t b; } m_t; \
+         localparam m_t T = '{n_t: 4'h9}; localparam m_t U = '{a: 4'h8, default: 0}; \
+         typedef struct packed { p_t inner; n_t q; } n_t2; \
+         localparam n_t2 V = '{q: 4'h1, default: '{4'h2, 4'h3}};",
+    );
+    for (expression, expected) in [
+        ("K", 0x12),
+        ("D", 0x77),
+        ("O", 0x31),
+        ("T", 0x99),
+        ("U", 0x80),
+        ("V", 0x231),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_u128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    for (declarations, construct, message) in [
+        (
+            "typedef struct packed { logic [3:0] a; logic [3:0] b; } p_t; localparam p_t P = '{c: 1, a: 2};",
+            "c",
+            "`c` does not name a member of `struct packed { logic [3:0] a, logic [3:0] b }`",
+        ),
+        (
+            "typedef struct packed { logic [3:0] a; logic [3:0] b; } p_t; localparam p_t P = '{a: 1};",
+            "'{a: 1}",
+            "the assignment pattern gives no value to member `b` of `struct packed { logic [3:0] a, logic [3:0] b }` and has no `default`",
+        ),
+        (
+            "typedef struct packed { logic [3:0] a; logic [3:0] b; } p_t; localparam p_t P = '{a: 1, a: 2};",
+            "a",
+            "two entries of the assignment pattern give a value to member `a` of `struct packed { logic [3:0] a, logic [3:0] b }`",
+        ),
+        (
+            "typedef struct packed { logic [3:0] a; logic [3:0] b; } p_t; localparam p_t P = '{default: 1, default: 2};",
+            "default: 2",
+            "the assignment pattern has a `default` entry already",
+        ),
+    ] {
+        let source = format!("module m;\n{declarations}\nendmodule\n");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{declarations}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0].message.contains(message),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert_eq!(
+            &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+            construct,
+            "{declarations}"
+        );
+    }
+}
+
+/// A positional assignment pattern gives a vector, a packed array and an
+/// integer atom type one value per element of the first packed dimension,
+/// or per bit of the atom's implicit range, each in the element's type,
+/// and assembles them into one packed value (IEEE 1800-2017 §10.9, §6.3.2,
+/// §7.4). Icarus Verilog 13.0 and Verilator 5.054 read a vector's bits;
+/// a replication, a packed array and an atom type are compared with
+/// Verilator alone in the differential tests.
+#[test]
+fn positional_assignment_patterns_of_vector_constants() {
+    let scope = scope_of_sv(
+        "localparam logic [3:0] V = '{1'b1, 1'b0, 1'b1, 1'b1}; \
+         localparam logic [0:3] U = '{1'b1, 1'b0, 1'b1, 1'b1}; \
+         localparam bit [7:0] B = '{4{1'b0, 1'b1}}; \
+         localparam logic [1:0][3:0] W = '{4'h1, 4'h2}; \
+         localparam logic [7:0] Z = '{8{1'bz}}; \
+         localparam int I = '{32{1'b1}}; localparam byte E = '{8{1'b0}}; \
+         localparam shortint S = '{16{1'b1}}; localparam longint L = '{64{1'b0}}; \
+         localparam integer G = '{32{1'b0}}; localparam time T = '{64{1'b1}}; \
+         localparam int unsigned W32 = '{8{1'b1, 1'b0, 1'b1, 1'b0}};",
+    );
+    assert_eq!(typed_sv(&scope, "V"), DataType::vector(4, Sign::Unsigned));
+    assert_eq!(typed_sv(&scope, "I"), DataType::int());
+    for (expression, expected) in [
+        ("V", 0b1011),
+        ("U", 0b1011),
+        ("B", 0b01010101),
+        ("W", 0x12),
+        ("I", 0xFFFF_FFFF),
+        ("E", 0),
+        ("S", 0xFFFF),
+        ("L", 0),
+        ("G", 0),
+        ("T", 0xFFFF_FFFF_FFFF_FFFF),
+        ("W32", 0xAAAAAAAA),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_u128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "U[0]").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "U[1]").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "U[3]").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "I").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "S").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "Z").to_string(), "8'bzzzzzzzz");
+    assert_eq!(eval_sv(&scope, "V[3]").to_string(), "1'b1");
+    assert_eq!(eval_sv(&scope, "V[2]").to_string(), "1'b0");
+    for (declarations, construct, message) in [
+        (
+            "localparam logic [3:0] V = '{1};",
+            "'{1}",
+            "the assignment pattern has 1 value, and `logic [3:0]` has 4 elements",
+        ),
+        (
+            "localparam int I = '{1};",
+            "'{1}",
+            "the assignment pattern has 1 value, and `int` has 32 elements",
+        ),
+        (
+            "localparam logic [3:0] V = '{1, 1, 1, 1, 1};",
+            "'{1, 1, 1, 1, 1}",
+            "the assignment pattern has 5 values, and `logic [3:0]` has 4 elements",
+        ),
+        (
+            "localparam logic [3:0] V = '{2'b11, 2'b00};",
+            "'{2'b11, 2'b00}",
+            "the assignment pattern has 2 values, and `logic [3:0]` has 4 elements",
+        ),
+        (
+            "localparam bit [7:0] V = '{4{2'b01}};",
+            "'{4{2'b01}}",
+            "the assignment pattern has 4 values, and `bit [7:0]` has 8 elements",
+        ),
+        (
+            "localparam int A[2] = '{1, 2}; localparam logic [3:0] V = '{A, 1, 1, 1};",
+            "A",
+            "`A` is a value of type `int $ [0:1]`, and this element of the assignment pattern has type `logic`",
+        ),
+        (
+            "localparam real R[2] = '{1.0, 2.0}; localparam bit [3:0] V = '{R, 1, 1, 1};",
+            "R",
+            "`R` is a value of type `real $ [0:1]`, and this element of the assignment pattern has type `bit`",
+        ),
+    ] {
+        let source = format!("module m;\n{declarations}\nendmodule\n");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{declarations}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0].message.contains(message),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert_eq!(
+            &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+            construct,
+            "{declarations}"
+        );
+    }
+}
+
+/// A keyed assignment pattern gives a vector and an integer atom type one
+/// value per element of the first packed dimension by index, by the last
+/// matching type key and from a `default`, as for an unpacked array, and
+/// assembles them into one packed value (IEEE 1800-2017 §10.9.2). Verilator
+/// 5.054 reads an index key and a `default`, and reports `Unsupported:
+/// Data-type key in array assignment pattern` for a type key; Icarus
+/// Verilog 13.0 parses no keyed pattern.
+#[test]
+fn keyed_assignment_patterns_of_vector_constants() {
+    let scope = scope_of_sv(
+        "localparam logic [3:0] V = '{3: 1'b1, default: 1'b0}; \
+         localparam logic [0:3] U = '{0: 1'b1, default: 1'b0}; \
+         localparam int I = '{0: 1'b1, default: 1'b0}; \
+         localparam logic [3:0] D = '{default: 1'b1}; \
+         localparam bit [7:0] B = '{2: 1'b1, 5: 1'b1, default: 1'b0}; \
+         localparam logic [1:0][3:0] W = '{1: 4'h2, 0: 4'h1}; \
+         localparam logic [3:0] A[2:3] = '{2: 4'h3, default: 4'h4};",
+    );
+    for (expression, expected) in [
+        ("V", 0b1000),
+        ("U", 0b1000),
+        ("I", 1),
+        ("D", 0b1111),
+        ("B", 0b00100100),
+        ("W", 0x21),
+        ("A[2]", 3),
+        ("A[3]", 4),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_u128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+    for (declarations, construct, message) in [
+        (
+            "localparam logic [3:0] V = '{4: 1'b1, default: 1'b0};",
+            "4",
+            "the index `4` is outside `[3:0]`, the declared range of `logic [3:0]`",
+        ),
+        (
+            "localparam int I = '{32: 1'b1, default: 1'b0};",
+            "32",
+            "the index `32` is outside `[31:0]`, the declared range of `int`",
+        ),
+        (
+            "localparam logic [3:0] V = '{3: 1'b1};",
+            "'{3: 1'b1}",
+            "the assignment pattern gives no value to elements `2`, `1` and `0` of `logic [3:0]` and has no `default`",
+        ),
+        (
+            "localparam logic [3:0] V = '{1: 1'b1, 1: 1'b0};",
+            "1",
+            "two entries of the assignment pattern give a value to element `1` of `logic [3:0]`",
+        ),
+    ] {
+        let source = format!("module m;\n{declarations}\nendmodule\n");
+        let parse = Language::SystemVerilog.parse(&source);
+        assert!(parse.is_ok(), "{declarations}: {}", parse.render("m.sv"));
+        let mut scope = MapScope::new();
+        let mut diagnostics = Diagnostics::new();
+        for item in common::module_items(&parse) {
+            scope.add_item(&item, &mut diagnostics);
+        }
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{declarations}: {:?}",
+            diagnostics.messages()
+        );
+        let errors = diagnostics.errors();
+        assert_eq!(errors.len(), 1, "{declarations}: {:?}", diagnostics.messages());
+        assert!(
+            errors[0].message.contains(message),
+            "{declarations}: {}",
+            errors[0].message
+        );
+        assert_eq!(
+            &source[errors[0].range.start.as_usize()..errors[0].range.end.as_usize()],
+            construct,
+            "{declarations}"
+        );
+    }
+}
+
+/// A pattern written for a packed member or element has that packed type
+/// and gives it its parts: inside a pattern for an unpacked aggregate, in
+/// the initializer of a variable, and in a local of a constant function
+/// (IEEE 1800-2017 §10.9.2).
+#[test]
+fn packed_patterns_inside_aggregates_variables_and_constant_functions() {
+    let scope = scope_of_sv(
+        "typedef struct packed { logic [3:0] hi, lo; } pair_t; \
+         typedef struct { pair_t p; int q; } outer_t; localparam outer_t O = '{'{4'h1, 4'h2}, 7}; \
+         localparam pair_t A[2] = '{'{4'h3, 4'h4}, '{lo: 4'h6, hi: 4'h5}}; \
+         localparam outer_t B[2] = '{O, '{q: 8, default: '{4'h7, 4'h8}}}; \
+         localparam logic [3:0] V[2] = '{'{1'b1, 1'b0, 1'b1, 1'b0}, '{default: 1'b1}}; \
+         pair_t W = '{4'h9, 4'hA}; logic [3:0] X = '{1'b1, 1'b1, 1'b0, 1'b1}; \
+         function automatic int f(); pair_t L = '{4'h5, 4'h6}; return L.hi * 16 + L.lo; endfunction \
+         function automatic int g(); int K = '{32{1'b1}}; return K; endfunction \
+         localparam int F = f(); localparam int G = g();",
+    );
+    let DataType::Array(ArrayType { element, .. }) = scope.get("A").unwrap().ty().unwrap() else {
+        unreachable!("`A` is an array")
+    };
+    assert_eq!(typed_sv(&scope, "W"), **element);
+    assert_eq!(typed_sv(&scope, "X"), DataType::vector(4, Sign::Unsigned));
+    for (expression, expected) in [
+        ("O.p", 0x12),
+        ("O.p.hi", 1),
+        ("O.q", 7),
+        ("A[0]", 0x34),
+        ("A[1]", 0x56),
+        ("B[1].p", 0x78),
+        ("V[0]", 0b1010),
+        ("V[1]", 0b1111),
+        ("F", 0x56),
+        ("G", -1),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+}
+
 /// The other forms of assignment pattern are not read yet: one that mixes
 /// values with no key and keyed entries, a type key written with a select,
-/// a pattern for a value of another type, and a pattern with no type from
-/// its context. Each is reported as unsupported where it is written.
+/// a pattern for a value of a type that has no parts, as a `real`, an enum
+/// or a scalar of one bit, and a pattern with no type from its context.
+/// Each is reported as unsupported where it is written.
 #[test]
 fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
     for (declarations, construct, message) in [
@@ -9145,14 +9561,19 @@ fn the_other_forms_of_assignment_pattern_are_not_read_yet() {
             "an assignment pattern for an associative array",
         ),
         (
-            "localparam int A = '{1};",
-            "'{1}",
-            "an assignment pattern for a value of type `int`",
+            "localparam real R = '{1.5};",
+            "'{1.5}",
+            "an assignment pattern for a value of type `real`",
         ),
         (
-            "typedef struct packed { logic [3:0] a, b; } p_t; localparam p_t P = '{1, 2};",
-            "'{1, 2}",
-            "an assignment pattern for a value of type `struct packed { logic [3:0] a, logic [3:0] b }`",
+            "typedef enum logic [1:0] { E0, E1 } e_t; localparam e_t E = '{1'b01};",
+            "'{1'b01}",
+            "an assignment pattern for a value of type `enum logic [1:0] { E0, E1 }`",
+        ),
+        (
+            "localparam logic V = '{1'b1};",
+            "'{1'b1}",
+            "an assignment pattern for a value of type `logic`",
         ),
         (
             "typedef union { int a; bit b; } u_t; localparam u_t U = '{1, 0};",

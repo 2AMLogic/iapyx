@@ -1854,6 +1854,184 @@ fn type_reference_comparisons_match_verilator() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// The cases of the texts, numbered in order.
+fn cases_of(texts: &[&str]) -> Vec<Case> {
+    texts
+        .iter()
+        .enumerate()
+        .map(|(id, &text)| Case {
+            id,
+            text: text.to_owned(),
+        })
+        .collect()
+}
+
+/// The assignment patterns for a packed value that both references read
+/// (IEEE 1800-2017 §10.9): a positional pattern for a packed struct, one
+/// value per member, and for a vector, one value per bit. Icarus Verilog
+/// 13.0 reads neither a replication nor a keyed pattern, and no member of
+/// a struct parameter in a constant expression.
+const PACKED_POSITIONAL: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef struct packed { logic [3:0] a; logic [3:0] b; } pp_t; \
+        localparam pp_t P = '{4'h1, 4'h2}; localparam pp_t Q = '{4'hF, 4'h0}; \
+        typedef struct packed { bit [7:0] hi; byte lo; } pq_t; localparam pq_t T = '{8'hAB, -1}; \
+        typedef struct packed signed { logic [3:0] a; logic [3:0] b; } pr_t; localparam pr_t R = '{4'hF, 4'hE}; \
+        localparam logic [3:0] V = '{1'b1, 1'b0, 1'b1, 1'b1}; localparam logic [0:3] U = '{1'b1, 1'b0, 1'b1, 1'b1}; \
+        typedef struct packed { pp_t inner; logic [3:0] q; } pn_t; localparam pn_t N = '{'{4'h3, 4'h4}, 4'h5};",
+    functions: "",
+};
+
+#[test]
+fn packed_positional_patterns_match_both_references() {
+    let needs_both = "the run compares positional assignment patterns for packed structs and vectors with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let cases = cases_of(&["P", "Q", "T", "R", "R < 0", "V", "V[3]", "V[2]", "N"]);
+    let dir = Scratch::new("iapyx-typing-differential", "packed-positional");
+    let source = module(&PACKED_POSITIONAL, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "packed_positional", &source)),
+        (
+            "verilator",
+            run_verilator(&dir, "packed_positional", &source),
+        ),
+    ] {
+        let (found, count) = compare(name, &PACKED_POSITIONAL, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of positional patterns for packed values, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+/// A positional pattern for a vector of an ascending range gives the first
+/// value to the left bound, as to the first element of an unpacked array
+/// (IEEE 1800-2017 §10.9, §7.4.1). Icarus Verilog 13.0 reads it so;
+/// Verilator 5.054 gives the first value to the right bound, so its
+/// `1101` for `'{1'b1, 1'b0, 1'b1, 1'b1}` is not compared.
+#[test]
+fn ascending_vector_patterns_match_icarus_verilog() {
+    if !have_reference(
+        "iverilog",
+        "Verilator 5.054 places the values of a pattern for an ascending range from its right bound",
+    ) {
+        return;
+    }
+    let cases = cases_of(&["U", "U[0]", "U[1]", "U[3]"]);
+    let dir = Scratch::new("iapyx-typing-differential", "packed-ascending");
+    let source = module(&PACKED_POSITIONAL, &cases);
+    let output = run_iverilog(&dir, "packed_ascending", &source);
+    let (mismatches, count) = compare(
+        "iverilog",
+        &PACKED_POSITIONAL,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{count} comparisons of patterns for a vector of an ascending range, {} mismatches",
+        mismatches.len()
+    );
+    assert_eq!(count, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// The assignment patterns for a packed value that Verilator 5.054 alone
+/// reads (IEEE 1800-2017 §10.9): a replication, a name key, a `default` and
+/// an index key, a packed array, an integer atom type, and a pattern for a
+/// packed member or element inside a pattern for an unpacked aggregate or
+/// in a local of a constant function. Icarus Verilog 13.0 parses no keyed
+/// pattern and no replication, and refuses an unpacked array parameter.
+const PACKED_KEYED: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "typedef struct packed { logic [3:0] a; logic [3:0] b; } pk_t; \
+        localparam pk_t A = '{b: 4'h2, a: 4'h1}; localparam pk_t B = '{default: 4'h7}; \
+        localparam pk_t C = '{a: 4'h3, default: 4'h1}; localparam pk_t D = '{2{4'h6}}; \
+        localparam logic [3:0] V = '{3: 1'b1, default: 1'b0}; localparam logic [3:0] X = '{default: 1'b1}; \
+        localparam bit [7:0] Y = '{2: 1'b1, 5: 1'b1, default: 1'b0}; localparam logic [7:0] Z = '{2{1'b1, 1'b0, 1'b0, 1'b1}}; \
+        localparam int I = '{32{1'b1}}; localparam byte Z8 = '{8{1'b0}}; localparam shortint S = '{16{1'b1}}; \
+        localparam longint L = '{64{1'b0}}; localparam integer G = '{32{1'b0}}; localparam time T = '{64{1'b1}}; \
+        localparam logic [1:0][3:0] M = '{4'h1, 4'h2}; localparam int J = '{0: 1'b1, default: 1'b0}; \
+        localparam int unsigned K = '{8{1'b1, 1'b0, 1'b1, 1'b0}}; \
+        typedef struct packed { pk_t inner; logic [3:0] q; } pn_t; localparam pn_t N = '{'{4'h1, 4'h2}, 4'h3}; \
+        localparam pk_t R[2] = '{'{4'h3, 4'h4}, '{4'h5, 4'h6}}; \
+        typedef struct { pk_t p; int q; } po_t; localparam po_t O = '{'{4'h9, 4'hA}, 7}; \
+        localparam logic [3:0] VV[2] = '{'{1'b1, 1'b0, 1'b1, 1'b0}, '{default: 1'b1}};",
+    functions: "function automatic int pk_fn(); pk_t L = '{4'h5, 4'h6}; return L; endfunction \
+        function automatic int pk_rep(); int K = '{32{1'b1}}; return K; endfunction",
+};
+
+#[test]
+fn keyed_and_replicated_patterns_of_packed_values_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 parses no keyed pattern and no replication",
+    ) {
+        return;
+    }
+    let cases = cases_of(&[
+        "A",
+        "B",
+        "C",
+        "D",
+        "V",
+        "X",
+        "Y",
+        "Z",
+        "I",
+        "Z8",
+        "S",
+        "L",
+        "G",
+        "T",
+        "M",
+        "J",
+        "K",
+        "N",
+        "N.inner.a",
+        "R[0]",
+        "R[1]",
+        "R[1].a",
+        "O.p",
+        "O.p.b",
+        "O.q",
+        "VV[0]",
+        "VV[1]",
+        "pk_fn()",
+        "pk_rep()",
+    ]);
+    let dir = Scratch::new("iapyx-typing-differential", "packed-keyed");
+    let source = module(&PACKED_KEYED, &cases);
+    let output = run_verilator(&dir, "packed_keyed", &source);
+    let (mismatches, count) = compare("verilator", &PACKED_KEYED, &cases, &source, &output, true);
+    eprintln!(
+        "{count} comparisons of keyed and replicated patterns for packed values, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert_eq!(count, cases.len());
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 #[test]
 fn size_casts_in_constant_functions_match_verilator() {
     if !have_reference(
