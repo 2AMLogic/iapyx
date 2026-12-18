@@ -33,6 +33,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::string::Undefined;
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken};
 use iapyx_value::Sign;
@@ -236,6 +237,8 @@ pub struct Evaluator<'a> {
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
     pub(crate) diags: &'a mut Diagnostics,
+    /// Elaboration reports these escapes and still uses the literal's value.
+    pub(crate) on_undefined_escape: Option<&'a dyn Fn(TextRange, Undefined)>,
     pub(crate) spendings: Rc<Spendings>,
     pub(super) function_returns: Cow<'a, FunctionReturnTypes>,
     pub(crate) options: Options,
@@ -259,6 +262,7 @@ impl<'a> Evaluator<'a> {
             probing_constant: false,
             in_type_reference: false,
             diags,
+            on_undefined_escape: None,
             spendings: Rc::new(Spendings::default()),
             function_returns: scope
                 .declaring_scope()
@@ -373,6 +377,7 @@ impl<'a> Evaluator<'a> {
             probing_constant: false,
             in_type_reference: false,
             diags: self.diags,
+            on_undefined_escape: self.on_undefined_escape,
             spendings: Rc::clone(&self.spendings),
             function_returns: Cow::Borrowed(
                 scope

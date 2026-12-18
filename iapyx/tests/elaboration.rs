@@ -723,6 +723,231 @@ fn an_escape_sequence_the_standard_does_not_define_is_reported() {
     assert_eq!(lines(&found).len(), 1);
 }
 
+#[test]
+fn display_probes_report_undefined_escapes_in_formats_and_arguments() {
+    for arguments in [r#""%m\q""#, r#""%m %0d", "\q""#, r#""%m %0d", ("\q")"#] {
+        let program = format!("module top; initial $display({arguments}); endmodule");
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&program),
+        )];
+        assert_eq!(
+            iapyx::elab::probe::lines(files, Some("top")).unwrap_err(),
+            "unknown escape sequence `\\q`",
+            "{arguments}"
+        );
+    }
+}
+
+#[test]
+fn display_probes_report_each_parameter_escape_once_across_instances() {
+    let program = concat!(
+        "module leaf; localparam S = \"\\q\\q\"; endmodule\n",
+        "module top; leaf a(); leaf b(); endmodule\n",
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    let errors = iapyx::elab::probe::lines(files, Some("top")).unwrap_err();
+    assert_eq!(
+        errors.lines().collect::<Vec<_>>(),
+        [
+            "top.sv:1:30: error: unknown escape sequence `\\q`",
+            "top.sv:1:32: error: unknown escape sequence `\\q`",
+        ]
+    );
+}
+
+#[test]
+fn an_undefined_escape_is_reported_once_per_occurrence_in_an_expression() {
+    // `\d` and `\x` with no digit are in neither table (IEEE 1364-2005
+    // §2.6.1; IEEE 1800-2017 §5.9.2): one report per occurrence, at its
+    // backslash, and the character after the backslash is what is held.
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [63:0] r;\n",
+        "  reg [7:0] s;\n",
+        "  initial begin r = \"a\\d\\db\"; s = \"\\x\"; end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:4:23: unknown escape sequence `\\d`".to_owned(),
+            "top.v:4:25: unknown escape sequence `\\d`".to_owned(),
+            "top.v:4:36: unknown escape sequence `\\x`".to_owned(),
+        ]
+    );
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a block");
+    };
+    for (id, held) in [stmts[0], stmts[1]]
+        .into_iter()
+        .zip([b"addb".to_vec(), b"x".to_vec()])
+    {
+        assert!(matches!(
+            &expr(&found, rhs_of(&found, id)).kind,
+            Const(Const::Str(bytes)) if *bytes == held
+        ));
+    }
+}
+
+#[test]
+fn typed_constant_expressions_report_each_undefined_escape_and_keep_their_values() {
+    let source = r#"module top;
+  wire x;
+  function automatic integer identity(input integer a);
+    identity = a;
+  endfunction
+  localparam W = $bits({x, "\q"});
+  localparam P = identity("\q");
+endmodule"#;
+    let found = systemverilog(source);
+    assert_eq!(top_parameter(&found, "W"), Some(Const::int(9, 32, true)));
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(113, 32, true)));
+    assert!(
+        found.diagnostics.iter().all(|d| d.code == Code::Literal),
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        lines(&found),
+        [
+            r#"top.sv:6:29: error: unknown escape sequence `\q`"#,
+            r#"top.sv:7:28: error: unknown escape sequence `\q`"#,
+        ]
+    );
+}
+
+#[test]
+fn a_width_query_and_a_declaration_report_shared_literal_escapes_once() {
+    let found = systemverilog(
+        r#"module top;
+  function automatic int width(input int n);
+    width = n + "\q";
+  endfunction
+  wire [width(0)+$bits("\q")-1:0] x;
+  wire [$bits({x, "\q\q"})-1:0] y;
+  localparam W = $bits(y);
+endmodule"#,
+    );
+    assert_eq!(top_parameter(&found, "W"), Some(Const::int(137, 32, true)));
+    assert!(
+        found.diagnostics.iter().all(|d| d.code == Code::Literal),
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        lines(&found),
+        [
+            r#"top.sv:3:18: error: unknown escape sequence `\q`"#,
+            r#"top.sv:5:25: error: unknown escape sequence `\q`"#,
+            r#"top.sv:6:20: error: unknown escape sequence `\q`"#,
+            r#"top.sv:6:22: error: unknown escape sequence `\q`"#,
+        ]
+    );
+}
+
+#[test]
+fn a_string_parameter_keeps_each_byte_of_its_literal() {
+    // `\377` and `\xff` are each the one byte 0xFF (IEEE 1364-2005 §2.6.1;
+    // IEEE 1800-2017 §5.9.2), in a parameter's value as in a literal: the
+    // plan's bytes reach the design's constant whole.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam string S = \"\\xff\";\n",
+        "  localparam T = \"\\377\";\n",
+        "  localparam U = \"\\400\";\n",
+        "  localparam V = \"\\xff\\377\";\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    for (name, held) in [
+        ("S", &[0xff][..]),
+        ("T", &[0xff][..]),
+        ("U", &[0x00][..]),
+        ("V", &[0xff, 0xff][..]),
+    ] {
+        let parameter = found.design.object(object(&found, &format!("top.{name}")));
+        // A `string` parameter holds the bytes; an untyped one is the packed
+        // vector of eight bits a character the literal is (IEEE 1364-2005
+        // §2.6.1).
+        let ObjKind::Param {
+            value: Some(value), ..
+        } = &parameter.kind
+        else {
+            panic!(
+                "`{name}` is not a parameter with a value: {:?}",
+                parameter.kind
+            );
+        };
+        let bytes = match value {
+            Const::Str(bytes) => bytes.clone(),
+            Const::Int { value, .. } if value.width() % 8 == 0 => {
+                let bits = value.to_u128().expect("a known value");
+                let count = (value.width() / 8) as usize;
+                bits.to_be_bytes()[16 - count..].to_vec()
+            }
+            other => panic!("`{name}` is neither a string nor a packed vector: {other:?}"),
+        };
+        assert_eq!(bytes, held, "{name}");
+    }
+}
+
+#[test]
+fn elaboration_and_typing_agree_on_the_bytes_of_a_string_literal() {
+    use iapyx::typing::{Diagnostics, Evaluator, MapScope, Value};
+    use iapyx_syntax::ast::AstNode;
+    use iapyx_syntax::SyntaxKind;
+
+    let scope = MapScope::new();
+    for (literal, held) in [
+        (r#""\x""#, &b"x"[..]),
+        (r#""\400""#, &b"\x00"[..]),
+        (r#""\d""#, &b"d"[..]),
+        (r#""\377""#, &b"\xff"[..]),
+        (r#""\xff""#, &b"\xff"[..]),
+        (r#""\101\x41""#, &b"AA"[..]),
+        ("\"a\\\nb\"", &b"ab"[..]),
+    ] {
+        let source = format!("module m; wire y = {literal}; endmodule");
+        let found = plain(&source);
+        let (_, rhs) = assigns(&found, "m")[0];
+        let Const(Const::Str(bytes)) = &expr(&found, rhs).kind else {
+            panic!("{literal:?} is not a string literal");
+        };
+        assert_eq!(bytes, held, "elaboration reads {literal:?}");
+
+        let item = parse(&source)
+            .syntax()
+            .descendant(SyntaxKind::DECL_ITEM)
+            .unwrap();
+        let node = iapyx_syntax::ast::DeclItem::cast(item)
+            .unwrap()
+            .value()
+            .unwrap();
+        let mut diagnostics = Diagnostics::new();
+        let typed = Evaluator::new(&scope, &mut diagnostics)
+            .evaluate(&node, None)
+            .unwrap_or_else(|| panic!("{literal:?} does not evaluate"));
+        let Value::Int(bits, _) = typed else {
+            panic!("{literal:?} is not an integral value in typing");
+        };
+        let number = held
+            .iter()
+            .fold(0u128, |number, &byte| number << 8 | u128::from(byte));
+        assert_eq!(
+            bits.width(),
+            8 * held.len() as u32,
+            "typing reads {literal:?}"
+        );
+        assert_eq!(bits.to_u128(), Some(number), "typing reads {literal:?}");
+        assert!(!diagnostics.has_errors(), "{literal:?}");
+    }
+}
+
 // ---- where a design came from -----------------------------------------------
 
 #[test]
