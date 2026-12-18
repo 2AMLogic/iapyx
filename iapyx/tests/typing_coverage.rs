@@ -67,8 +67,13 @@ const PROBES: [Probe; 27] = [
     },
     Probe {
         section: "§6.16",
-        construct: "len",
-        source: "localparam string S = \"ab\"; localparam N = S.len();",
+        construct: "putc",
+        source: "localparam string S = \"ab\"; localparam P = S.putc(0, 65);",
+    },
+    Probe {
+        section: "§6.16",
+        construct: "itoa",
+        source: "localparam string S = \"ab\"; localparam P = S.itoa(5);",
     },
     Probe {
         section: "§6.16",
@@ -79,11 +84,6 @@ const PROBES: [Probe; 27] = [
         section: "§5.6.3, §20.6.2, §20.9",
         construct: "unpacked operand of a bit-vector query",
         source: "localparam int A[2] = '{1, 2}; localparam N = $countones(A);",
-    },
-    Probe {
-        section: "§6.19",
-        construct: "next",
-        source: "typedef enum { a, b } e_t; localparam e_t E = a; localparam M = E.next;",
     },
     Probe {
         section: "§6.19",
