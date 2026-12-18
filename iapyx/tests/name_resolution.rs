@@ -5195,15 +5195,6 @@ fn this_and_super_are_read_in_the_class_a_name_is_written_in() {
 // ---- constructs name resolution does not read yet
 
 #[test]
-fn a_covergroup_reports_what_is_not_resolved_yet() {
-    let design = resolve("module top; endmodule covergroup cg; endgroup ");
-    one_error(
-        &design,
-        &["a covergroup is not resolved by name resolution yet"],
-    );
-}
-
-#[test]
 fn a_configuration_is_not_resolved_yet() {
     let design = resolve("config cfg; design top; endconfig module top; endmodule");
     let rendered = rendered(&design);
@@ -5214,6 +5205,929 @@ fn a_configuration_is_not_resolved_yet() {
         "{}",
         rendered.join("\n")
     );
+}
+
+// ---- covergroups (§19.3–§19.10)
+
+/// `one_error_at`, with the fragments of the diagnostic as literals.
+fn error_at(program: &str, line: usize, at: &str, expected: &[&str]) {
+    let expected: Vec<String> = expected
+        .iter()
+        .map(|fragment| fragment.to_string())
+        .collect();
+    one_error_at(program, line, at, &expected);
+}
+
+/// The scope of the body of the first covergroup of the design.
+fn covergroup_scope(design: &Design) -> usize {
+    design
+        .scopes()
+        .iter()
+        .position(|scope| scope.kind == ScopeKind::Covergroup)
+        .unwrap_or_else(|| panic!("no covergroup in the design"))
+}
+
+/// The coverage item `name` of the first covergroup, when it declares one.
+fn coverage_item(design: &Design, name: &str) -> Option<usize> {
+    design.scopes()[covergroup_scope(design)]
+        .coverage
+        .get(name)
+        .copied()
+}
+
+/// The kind of the coverage item `name` of the covergroup named `group`.
+fn coverage_kind_in(design: &Design, group: &str, name: &str) -> SymbolKind {
+    let scope = design
+        .scopes()
+        .iter()
+        .position(|scope| {
+            scope.kind == ScopeKind::Covergroup && scope.name.as_deref() == Some(group)
+        })
+        .unwrap_or_else(|| panic!("no covergroup {group:?} in the design"));
+    let symbol = design.scopes()[scope]
+        .coverage
+        .get(name)
+        .copied()
+        .unwrap_or_else(|| panic!("no coverage item {name:?} in {group:?}"));
+    design.symbol(symbol).kind.clone()
+}
+
+/// The kind of the coverage item `name` of the first covergroup.
+fn coverage_kind(design: &Design, name: &str) -> SymbolKind {
+    design
+        .symbol(coverage_item(design, name).unwrap_or_else(|| panic!("no coverage item {name:?}")))
+        .kind
+        .clone()
+}
+
+#[test]
+fn a_covergroup_is_a_scope_for_its_formals_and_what_it_covers() {
+    let design = resolve(concat!(
+        "module top; logic [3:0] x; logic clk;\n",
+        "  covergroup cg(ref logic [3:0] v, input int lim) @(posedge clk);\n",
+        "    option.goal = lim;\n",
+        "    cp: coverpoint v iff (lim > 0) { bins low = {[0:3]}; }\n",
+        "  endgroup\n",
+        "  cg c = new(x, 8);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let group = covergroup_scope(&design);
+    assert_eq!(design.scopes()[group].name.as_deref(), Some("cg"));
+    assert_eq!(design.scopes()[group].parent, Some(body(&design, "top")));
+    assert_eq!(
+        declared(&design, element(&design, "top"), "cg"),
+        SymbolKind::Covergroup
+    );
+    for name in ["v", "lim"] {
+        let symbol = design.lookup(group, name).unwrap();
+        assert_eq!(design.symbol(symbol).scope, group, "{name}");
+    }
+    for (name, written) in [("v", "v"), ("lim", "lim"), ("clk", "clk")] {
+        let symbol = design.lookup(group, name).unwrap();
+        let use_ = design
+            .references()
+            .iter()
+            .find(|reference| reference.scope == group && reference.node.text() == written)
+            .unwrap_or_else(|| panic!("no use of {name:?} in the covergroup"));
+        assert_eq!(use_.target, Some(Target::Symbol(symbol)), "{name}");
+    }
+    // The clocking event is in the scope of the covergroup (§19.3).
+    let event = design
+        .references()
+        .iter()
+        .find(|reference| reference.node.text() == "clk")
+        .unwrap();
+    assert_eq!(event.scope, group);
+}
+
+#[test]
+fn a_name_used_in_a_covergroup_is_resolved_in_the_scope_the_covergroup_is_declared_in() {
+    let design = resolve(concat!(
+        "package p; parameter W = 2; int pw; endpackage\n",
+        "module top; import p::*; int mw; logic clk;\n",
+        "  covergroup cg @(posedge clk);\n",
+        "    option.weight = W;\n",
+        "    a: coverpoint mw;\n",
+        "    b: coverpoint pw;\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let group = covergroup_scope(&design);
+    for name in ["W", "mw", "pw"] {
+        let symbol = design
+            .lookup(group, name)
+            .unwrap_or_else(|| panic!("{name}"));
+        assert_ne!(
+            design.symbol(symbol).scope,
+            group,
+            "{name} is declared outside"
+        );
+        assert_eq!(
+            read_in(&design, group, name),
+            Some(Target::Symbol(symbol)),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_name_no_scope_declares_is_reported_where_it_is_used_in_a_covergroup() {
+    let design = resolve(concat!(
+        "module top; logic clk;\n",
+        "  covergroup cg @(posedge clk);\n",
+        "    a: coverpoint nowhere;\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    error_at(
+        "module top; logic clk;\n  covergroup cg @(posedge clk);\n    a: coverpoint nowhere;\n  endgroup\nendmodule\n",
+        3,
+        "nowhere",
+        &["`nowhere` is not declared: no declaration in this scope"],
+    );
+    assert_eq!(read_in(&design, covergroup_scope(&design), "nowhere"), None);
+}
+
+#[test]
+fn a_covergroup_may_be_declared_in_a_package_an_interface_a_program_a_checker_or_the_unit() {
+    let design = resolve(concat!(
+        "package p; covergroup pg; coverpoint 8'hff; endgroup endpackage\n",
+        "interface ifc; logic clk; covergroup ig @(posedge clk); coverpoint clk; endgroup endinterface\n",
+        "program pgm; int v; covergroup qg; coverpoint v; endgroup endprogram\n",
+        "checker ck(int v); covergroup kg; coverpoint v; endgroup endchecker\n",
+        "int uv;\n",
+        "covergroup ug; coverpoint uv; endgroup\n",
+        "module top; pgm p(); ck k(1); ug u = new(); endmodule\n",
+    ));
+    clean(&design);
+    let groups: Vec<_> = design
+        .scopes()
+        .iter()
+        .filter(|scope| scope.kind == ScopeKind::Covergroup)
+        .map(|scope| scope.name.clone().unwrap())
+        .collect();
+    let mut sorted = groups.clone();
+    sorted.sort();
+    assert_eq!(sorted, ["ig", "kg", "pg", "qg", "ug"]);
+    let checker = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.kind == ScopeKind::Checker)
+        .unwrap();
+    let in_checker = design
+        .scopes()
+        .iter()
+        .position(|scope| {
+            scope.kind == ScopeKind::Covergroup && scope.name.as_deref() == Some("kg")
+        })
+        .unwrap();
+    // A covergroup in a checker reads the checker's names (§17.6).
+    assert_eq!(design.scopes()[in_checker].parent, Some(checker));
+    assert!(read_in(&design, in_checker, "v").is_some());
+}
+
+#[test]
+fn a_formal_argument_of_a_covergroup_is_an_input_or_a_ref() {
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg(output int a);\n",
+            "    cp: coverpoint a;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        2,
+        "output",
+        &[
+            "`output` is written before a formal argument of a covergroup: an output or an inout is illegal as a formal argument of a covergroup (§19.3)",
+        ],
+    );
+    error_at(
+        "module top; int a;\n  covergroup cg(inout int a);\n    cp: coverpoint a;\n  endgroup\nendmodule\n",
+        2,
+        "inout",
+        &["`inout` is written before a formal argument of a covergroup"],
+    );
+}
+
+#[test]
+fn the_formals_of_the_sample_method_belong_to_the_covergroup() {
+    error_at(
+        "module top; int v; bit b;\n  covergroup C1 (int v) with function sample (int v, bit b);\n    coverpoint v;\n  endgroup\nendmodule\n",
+        2,
+        "int v, bit b",
+        &["`v` is already declared in this scope as a variable; the first declaration is at 2:18"],
+    );
+    let design = resolve(concat!(
+        "module top; bit b;\n",
+        "  covergroup C1 (int w) with function sample (bit b);\n",
+        "    coverpoint b;\n",
+        "    cx: cross b, w;\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let group = covergroup_scope(&design);
+    for name in ["w", "b"] {
+        let symbol = design.lookup(group, name).unwrap();
+        assert_eq!(design.symbol(symbol).scope, group);
+    }
+    error_at(
+        "module top;\n  covergroup C1 with function sample (output int v);\n    coverpoint v;\n  endgroup\nendmodule\n",
+        2,
+        "output",
+        &[
+            "`output` is written before a formal argument of a covergroup: a formal argument of the sample method does not take an output direction (§19.8.1)",
+        ],
+    );
+}
+
+#[test]
+fn a_coverpoint_is_named_by_its_label_or_by_the_variable_it_covers() {
+    let design = resolve(concat!(
+        "module top; int x, y; logic clk;\n",
+        "  covergroup cg @(posedge clk);\n",
+        "    a: coverpoint x;\n",
+        "    coverpoint y;\n",
+        "    coverpoint x + y;\n",
+        "  endgroup\n",
+        "  cg c = new();\n",
+        "  initial $display(c.a, c.y);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(coverage_kind(&design, "a"), SymbolKind::Coverpoint);
+    assert_eq!(coverage_kind(&design, "y"), SymbolKind::Coverpoint);
+    // A coverpoint of an expression that is not one variable has no name
+    // the language can use (§19.5).
+    assert_eq!(coverage_item(&design, "x"), None);
+    assert!(matches!(
+        target(&design, "c.y"),
+        Target::Member(symbol) if design.symbol(symbol).kind == SymbolKind::Coverpoint
+    ));
+    // The label and the variable are in two name spaces.
+    let design = resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg; a: coverpoint a; b: cross a; endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_coverpoint_or_a_cross_declared_twice_in_a_covergroup_is_reported_at_the_second() {
+    let design = resolve(concat!(
+        "module top; int x, y;\n",
+        "  covergroup cg;\n",
+        "    a: coverpoint x;\n",
+        "    b: coverpoint y;\n",
+        "    a: cross x, y;\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`a` is already a coverpoint of this covergroup; the first declaration is at 3:5"],
+    );
+    let design = resolve(concat!(
+        "module top; int x;\n",
+        "  covergroup cg;\n",
+        "    coverpoint x;\n",
+        "    x: coverpoint x;\n",
+        "  endgroup\n",
+        "endgroup\n",
+    ));
+    one_error(
+        &design,
+        &["`x` is already a coverpoint of this covergroup; the first declaration is at 3:16"],
+    );
+}
+
+#[test]
+fn a_coverpoint_with_a_data_type_is_named_by_its_label() {
+    let design = resolve(concat!(
+        "module top; int x;\n",
+        "  covergroup cg;\n",
+        "    bit [7:0] d: coverpoint x[31:24];\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(coverage_kind(&design, "d"), SymbolKind::Coverpoint);
+    error_at(
+        "module top; int x;\n  covergroup cg;\n    bit [7:0] coverpoint x[31:24];\n  endgroup\nendmodule\n",
+        3,
+        "bit",
+        &["a coverpoint with a data type is named by its label (§19.5)"],
+    );
+}
+
+#[test]
+fn a_coverpoint_name_is_read_in_a_cross_in_a_hierarchical_name_and_after_scope_resolution_only() {
+    // In the expression of a coverpoint, `a` is not the coverpoint `a`.
+    error_at(
+        "module top; int x, w;\n  covergroup cg;\n    a: coverpoint x;\n    b: coverpoint a;\n  endgroup\nendmodule\n",
+        4,
+        "a;",
+        &["`a` is not declared"],
+    );
+    let design = resolve(concat!(
+        "module top; int x, w;\n",
+        "  covergroup cg;\n",
+        "    a: coverpoint x;\n",
+        "    b: cross a;\n",
+        "  endgroup\n",
+        "  cg c = new();\n",
+        "  initial begin\n",
+        "    w = c.a;\n",
+        "    w = c.a.get_inst_coverage();\n",
+        "    w = c.b.get_coverage();\n",
+        "    w = cg::a::get_coverage();\n",
+        "    cg::b::type_option.weight = 1;\n",
+        "    c.a.option.weight = 2;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let group = covergroup_scope(&design);
+    let item = coverage_item(&design, "a").unwrap();
+    assert_eq!(read_in(&design, group, "a"), Some(Target::Symbol(item)));
+    assert_eq!(target(&design, "c.a"), Target::Member(item));
+    for name in [
+        "c.a.get_inst_coverage",
+        "c.b.get_coverage",
+        "cg::a::get_coverage",
+        "cg::b::type_option.weight",
+        "c.a.option.weight",
+    ] {
+        assert_eq!(target(&design, name), Target::Builtin, "{name}");
+    }
+    // A covergroup variable reaches its coverage items only.
+    error_at(
+        concat!(
+            "module top; int x, w;\n",
+            "  covergroup cg; a: coverpoint x; endgroup\n",
+            "  cg c = new();\n",
+            "  initial c.zz.option.weight = 2;\n",
+            "endmodule\n",
+        ),
+        4,
+        "zz",
+        &["`c` is a variable and has no member `zz`"],
+    );
+}
+
+#[test]
+fn a_cross_lists_the_coverpoints_of_its_covergroup_and_variables() {
+    let design = resolve(concat!(
+        "module top; int x, y;\n",
+        "  covergroup cg;\n",
+        "    a: coverpoint x;\n",
+        "    xr: cross a, y;\n",
+        "  endgroup\n",
+        "  cg c = new();\n",
+        "  initial $display(c.y, c.xr);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let group = covergroup_scope(&design);
+    let a = coverage_item(&design, "a").unwrap();
+    assert_eq!(read_in(&design, group, "a"), Some(Target::Symbol(a)));
+    // A variable that is crossed gets a coverpoint named after it (§19.6).
+    let y = coverage_item(&design, "y").unwrap();
+    assert_ne!(y, design.lookup(group, "y").unwrap());
+    assert_eq!(read_in(&design, group, "y"), Some(Target::Symbol(y)));
+    assert_eq!(coverage_kind(&design, "y"), SymbolKind::Coverpoint);
+    assert_eq!(coverage_kind(&design, "xr"), SymbolKind::Cross);
+    assert!(
+        matches!(target(&design, "c.y"), Target::Member(symbol) if symbol == coverage_item(&design, "y").unwrap())
+    );
+    assert!(
+        matches!(target(&design, "c.xr"), Target::Member(symbol) if symbol == coverage_item(&design, "xr").unwrap())
+    );
+}
+
+#[test]
+fn a_cross_item_that_is_no_coverpoint_and_no_variable_is_reported() {
+    error_at(
+        concat!(
+            "module top; int x;\n",
+            "  covergroup cg;\n",
+            "    a: coverpoint x;\n",
+            "    xr: cross a, nowhere;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        4,
+        "nowhere",
+        &[
+            "`nowhere` is neither a coverpoint of covergroup `cg` nor a variable visible in it: a cross lists coverpoints of its own covergroup and variables (§19.6)",
+        ],
+    );
+    // A coverpoint of another covergroup does not take part (§19.6).
+    error_at(
+        concat!(
+            "module top; int x, y;\n",
+            "  covergroup cg1; p1: coverpoint x; endgroup\n",
+            "  covergroup cg2; p2: coverpoint y; xr: cross p1, p2; endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "p1, p2",
+        &["`p1` is neither a coverpoint of covergroup `cg2`"],
+    );
+    // Nor a name that is neither a coverpoint nor a variable.
+    error_at(
+        concat!(
+            "module top; int x;\n",
+            "  function f; return 1; endfunction\n",
+            "  covergroup cg; a: coverpoint x; xr: cross a, f; endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "f; endgroup",
+        &["`f` is a function; a cross of covergroup `cg` lists its coverpoints and variables (§19.6)"],
+    );
+}
+
+#[test]
+fn binsof_names_a_coverpoint_the_cross_lists_or_a_bin_of_one() {
+    let design = resolve(concat!(
+        "module top; logic [7:0] a, b;\n",
+        "  covergroup cg;\n",
+        "    coverpoint a { bins low[] = {[0:127]}; }\n",
+        "    coverpoint b { bins two[] = {[0:1]}; }\n",
+        "    X: cross a, b { bins c1 = binsof(a.low) || binsof(b); ignore_bins i = binsof(a); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let low = design
+        .symbol(coverage_item(&design, "a").unwrap())
+        .members
+        .map(|bins| design.symbols_of(bins)["low"])
+        .unwrap();
+    assert_eq!(target(&design, "a.low"), Target::Member(low));
+    let b = coverage_item(&design, "b").unwrap();
+    assert!(design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "b")
+        .any(|reference| reference.target == Some(Target::Symbol(b))));
+    error_at(
+        concat!(
+            "module top; logic [7:0] a, b;\n",
+            "  covergroup cg;\n",
+            "    coverpoint a { bins low[] = {[0:127]}; }\n",
+            "    coverpoint b;\n",
+            "    X: cross a, b { bins c1 = binsof(a.nosuch) || binsof(b); }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        5,
+        "nosuch",
+        &["`nosuch` is not a bin of coverpoint `a` of covergroup `cg` (a.nosuch)"],
+    );
+    error_at(
+        concat!(
+            "module top; logic [7:0] a, b, c;\n",
+            "  covergroup cg;\n",
+            "    coverpoint a;\n",
+            "    coverpoint c;\n",
+            "    X: cross a, b { bins c1 = binsof(c); }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        5,
+        "c);",
+        &[
+            "`c` is not a coverpoint cross `X` lists; `binsof` names a coverpoint of the cross, or a bin of one (c)",
+        ],
+    );
+}
+
+#[test]
+fn the_selection_of_a_bin_names_its_own_coverpoint_or_cross_only() {
+    let design = resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg;\n",
+        "    b: coverpoint a;\n",
+        "    b2: coverpoint a { bins f[] = b2 with (item % 2 == 0); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        read_in(&design, covergroup_scope(&design), "b2"),
+        Some(Target::Symbol(coverage_item(&design, "b2").unwrap()))
+    );
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    b: coverpoint a;\n",
+            "    b2: coverpoint a { bins f[] = b with (item % 2 == 0); }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        4,
+        "b with",
+        &[
+            "`b` is not the coverpoint this bin is declared in; the selection of a bin of a coverpoint names that coverpoint only (§19.5.1.1)",
+        ],
+    );
+    // In a cross, the selection names the cross itself (§19.6.1.2).
+    let design = resolve(concat!(
+        "module top; int a, b;\n",
+        "  covergroup cg;\n",
+        "    coverpoint a;\n",
+        "    coverpoint b;\n",
+        "    X: cross a, b { bins one = X with (a + b < 4); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        read_in(&design, covergroup_scope(&design), "X"),
+        Some(Target::Symbol(coverage_item(&design, "X").unwrap()))
+    );
+    error_at(
+        concat!(
+            "module top; int a, b;\n",
+            "  covergroup cg;\n",
+            "    coverpoint a;\n",
+            "    coverpoint b;\n",
+            "    Y: cross a, b;\n",
+            "    X: cross a, b { bins one = Y with (a + b < 4); }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        6,
+        "Y with",
+        &[
+            "`Y` is not the cross this bin is declared in; the selection of a bin of a cross names that cross only (§19.6.1.2)",
+        ],
+    );
+}
+
+#[test]
+fn item_in_the_filter_of_a_coverpoint_bin_is_the_candidate_value() {
+    let design = resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg;\n",
+        "    b: coverpoint a { bins m[] = {[0:255]} with (item % 3 == 0); }\n",
+        "    c: coverpoint a { bins n[] = {[0:255]} with (item % 2); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(target(&design, "item"), Target::Builtin);
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    b: coverpoint a { bins m[] = {[0:255]} with (itm % 3 == 0); }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "itm",
+        &["`itm` is not declared"],
+    );
+}
+
+#[test]
+fn a_coverage_option_is_read_at_its_level_specified_once_and_with_its_value() {
+    let design = resolve(concat!(
+        "module top; int a, w; string s;\n",
+        "  covergroup cg;\n",
+        "    option.comment = s;\n",
+        "    option.weight = w;\n",
+        "    type_option.strobe = 1;\n",
+        "    b: coverpoint a { option.auto_bin_max = 8; option.weight = 2; type_option.weight = 3; }\n",
+        "    X: cross a, b { option.cross_num_print_missing = 4; option.goal = 90; }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    assert!(design.lookup(covergroup_scope(&design), "w").is_some());
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    b: coverpoint a { option.name = \"b\"; }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "name",
+        &["`option.name` is an option of a covergroup, not of a coverpoint (§19.7)"],
+    );
+    let design = resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg;\n",
+        "    b: coverpoint a;\n",
+        "    X: cross a, b { option.auto_bin_max = 4; }\n",
+        "    b2: coverpoint a { type_option.strobe = 1; }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 2, "{}", rendered.join("\n"));
+    assert!(
+        rendered[0].contains("`option.auto_bin_max` is an option of a covergroup or a coverpoint, not of a cross (§19.7)"),
+        "{}",
+        rendered[0]
+    );
+    assert!(
+        rendered[1].contains(
+            "`type_option.strobe` is an option of a covergroup, not of a coverpoint (§19.7)"
+        ),
+        "{}",
+        rendered[1]
+    );
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    option.foo = 1;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "foo",
+        &["`option.foo` names no coverage option; `option` has the members name, weight, goal, comment, at_least, auto_bin_max"],
+    );
+    // An option is specified once for one item (§19.7).
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    option.weight = 1;\n",
+            "    option.weight = 2;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        4,
+        "weight",
+        &["`option.weight` is specified twice for this covergroup; an option is specified once (§19.7)"],
+    );
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    b: coverpoint a { option.goal = 1; option.goal = 2; }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "goal = 2",
+        &["`option.goal` is specified twice for this coverpoint; an option is specified once (§19.7)"],
+    );
+}
+
+#[test]
+fn an_embedded_covergroup_declares_an_instance_variable_that_reads_the_class() {
+    let design = resolve(concat!(
+        "class xyz;\n",
+        "  bit [3:0] m_x;\n",
+        "  int m_y;\n",
+        "  bit m_z;\n",
+        "  covergroup cov1 @m_z;\n",
+        "    coverpoint m_x;\n",
+        "    cp_y: coverpoint this.m_y;\n",
+        "    option.comment = \"c\";\n",
+        "  endgroup\n",
+        "  function new(); cov1 = new; endfunction\n",
+        "endclass\n",
+        "module top; xyz o = new(); initial begin o.cov1.sample(); $display(o.cov1.m_x); end endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        declared(&design, element(&design, "xyz"), "cov1"),
+        SymbolKind::Var
+    );
+    let group = design
+        .scopes()
+        .iter()
+        .position(|scope| scope.kind == ScopeKind::Covergroup)
+        .unwrap();
+    assert_eq!(design.scopes()[group].parent, Some(body(&design, "xyz")));
+    for name in ["m_x", "m_z"] {
+        assert!(read_in(&design, group, name).is_some(), "{name}");
+    }
+    assert!(matches!(target(&design, "this.m_y"), Target::Symbol(_)));
+    assert_eq!(target(&design, "o.cov1.sample"), Target::Builtin);
+    assert!(matches!(target(&design, "o.cov1.m_x"), Target::Member(_)));
+}
+
+#[test]
+fn a_covergroup_variable_has_the_methods_of_a_covergroup() {
+    let design = resolve(concat!(
+        "module top; int a, r;\n",
+        "  covergroup cg(ref int a);\n",
+        "    option.per_instance = 1;\n",
+        "    b: coverpoint a;\n",
+        "  endgroup\n",
+        "  cg c = new(a);\n",
+        "  initial begin\n",
+        "    c.sample();\n",
+        "    c.set_inst_name(\"n\");\n",
+        "    c.start();\n",
+        "    c.stop();\n",
+        "    r = c.get_coverage();\n",
+        "    r = c.get_inst_coverage();\n",
+        "    r = c.b.get_inst_coverage();\n",
+        "    c.b.start();\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    for name in [
+        "c.sample",
+        "c.set_inst_name",
+        "c.start",
+        "c.stop",
+        "c.get_coverage",
+        "c.get_inst_coverage",
+        "c.b.get_inst_coverage",
+        "c.b.start",
+    ] {
+        assert_eq!(target(&design, name), Target::Builtin, "{name}");
+    }
+    // A method a covergroup does not have is reported.
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg; b: coverpoint a; endgroup\n",
+            "  cg c = new();\n",
+            "  initial c.b.sample();\n",
+            "endmodule\n",
+        ),
+        4,
+        "sample",
+        &["`b` is a coverpoint and has no member `sample` (c.b.sample)"],
+    );
+}
+
+#[test]
+fn a_formal_argument_of_a_covergroup_is_not_reached_by_a_hierarchical_name() {
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg(ref int r);\n",
+            "    cp: coverpoint r;\n",
+            "  endgroup\n",
+            "  cg c = new(a);\n",
+            "  initial $display(c.r);\n",
+            "endmodule\n",
+        ),
+        6,
+        "r);",
+        &["`c` is a variable and has no member `r` (c.r)"],
+    );
+}
+
+#[test]
+fn the_bins_of_a_coverpoint_are_declared_in_its_own_scope() {
+    let design = resolve(concat!(
+        "module top; int a, lo;\n",
+        "  covergroup cg;\n",
+        "    b: coverpoint a { bins lo = {[0:3]}; bins hi[] = {[lo:9]}; ignore_bins ig = {7}; }\n",
+        "    c: coverpoint a { bins lo = {1}; }\n",
+        "  endgroup\n",
+        "  cg obj = new();\n",
+        "  initial $display(obj.b.hi);\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let b = coverage_item(&design, "b").unwrap();
+    let bins = design.symbol(b).members.unwrap();
+    assert_eq!(design.scopes()[bins].kind, ScopeKind::Coverpoint);
+    let kinds: Vec<_> = design
+        .symbols_of(bins)
+        .values()
+        .map(|&symbol| design.symbol(symbol).kind.clone())
+        .collect();
+    assert!(kinds.iter().all(|kind| *kind == SymbolKind::Bin));
+    assert_eq!(design.symbols_of(bins).len(), 3);
+    assert!(
+        matches!(target(&design, "obj.b.hi"), Target::Member(symbol) if design.symbol(symbol).kind == SymbolKind::Bin)
+    );
+    // A bin name is not visible to an expression (§19.5.1.2).
+    assert_eq!(
+        read_in(&design, covergroup_scope(&design), "lo").map(|t| match t {
+            Target::Symbol(symbol) => design.symbol(symbol).scope,
+            _ => usize::MAX,
+        }),
+        Some(body(&design, "top"))
+    );
+    // The same bin name in two coverpoints is two bins.
+    let c = coverage_item(&design, "c").unwrap();
+    assert_ne!(b, c);
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    b: coverpoint a { bins lo = {[0:3]}; bins lo = {[4:9]}; }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "lo = {[4:9]}",
+        &["`lo` is already declared in this scope as a bins; the first declaration is at 3:28"],
+    );
+}
+
+#[test]
+fn the_covergroup_of_the_standard_crosses_coverpoints_and_selects_bins() {
+    // The example of §19.6.1.2, with its `intersect` in parentheses left
+    // out, which the parser does not read yet.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  logic [0:7] a, b;\n",
+        "  parameter [0:7] mask = 8'h0f;\n",
+        "  covergroup cg;\n",
+        "    coverpoint a\n",
+        "    {\n",
+        "      bins low[] = {[0:127]};\n",
+        "      bins high = {[128:255]};\n",
+        "    }\n",
+        "    coverpoint b\n",
+        "    {\n",
+        "      bins two[] = b with (item % 2 == 0);\n",
+        "      bins three[] = b with (item % 3 == 0);\n",
+        "    }\n",
+        "    X: cross a,b\n",
+        "    {\n",
+        "      bins apple = X with (a+b < 257) matches 127;\n",
+        "      bins cherry = binsof(b) intersect {[0:50]} && binsof(a.low) intersect {[0:50]} with (a==b);\n",
+        "      bins plum = binsof(b.two) with (b > 12)\n",
+        "               || binsof(a.low) with (a & b & mask);\n",
+        "    }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let group = covergroup_scope(&design);
+    for name in ["a", "b", "X"] {
+        assert!(coverage_item(&design, name).is_some(), "{name}");
+    }
+    assert_eq!(
+        read_in(&design, group, "X"),
+        Some(Target::Symbol(coverage_item(&design, "X").unwrap()))
+    );
+    assert!(matches!(target(&design, "b.two"), Target::Member(_)));
+    assert!(matches!(target(&design, "mask"), Target::Symbol(_)));
+}
+
+#[test]
+fn the_covergroup_of_the_standard_with_arguments_and_implicit_coverpoints() {
+    // The examples of §19.3 and §19.5.
+    let design = resolve(concat!(
+        "module top;\n",
+        "  bit [3:0] pixel_adr, pixel_offset, pixel_hue;\n",
+        "  enum { red, green, blue } color;\n",
+        "  logic clk;\n",
+        "  int c;\n",
+        "  covergroup g2 @(posedge clk);\n",
+        "    Hue: coverpoint pixel_hue;\n",
+        "    Offset: coverpoint pixel_offset;\n",
+        "    AxC: cross color, pixel_adr;\n",
+        "    all: cross color, Hue, Offset;\n",
+        "  endgroup\n",
+        "  covergroup cg (ref int x, ref int y, input int c);\n",
+        "    coverpoint x;\n",
+        "    b: coverpoint y;\n",
+        "    cx: coverpoint x;\n",
+        "    option.weight = c;\n",
+        "    bit [7:0] d: coverpoint y[31:24];\n",
+        "    e: coverpoint x { option.weight = 2; }\n",
+        "    cross x, y { option.weight = c; }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    for name in ["x", "y", "cx", "d", "e"] {
+        assert_eq!(
+            coverage_kind_in(&design, "cg", name),
+            SymbolKind::Coverpoint,
+            "{name}"
+        );
+    }
+    for name in ["Hue", "Offset", "AxC", "all", "color", "pixel_adr"] {
+        assert_eq!(
+            coverage_kind_in(&design, "g2", name),
+            if matches!(name, "AxC" | "all") {
+                SymbolKind::Cross
+            } else {
+                SymbolKind::Coverpoint
+            },
+            "{name}"
+        );
+    }
 }
 
 // ---- checkers (§17.2, §17.3)
@@ -8965,4 +9879,236 @@ fn a_name_of_a_bound_element_is_read_through_the_instance_it_is_bound_in() {
     clean(&design);
     assert!(matches!(target(&design, "top.q"), Target::Symbol(_)));
     assert!(matches!(target(&design, "c.a"), Target::Symbol(_)));
+}
+
+// ---- covergroup review findings (§19.5–§19.10)
+
+#[test]
+fn an_unnamed_coverpoint_keeps_the_scope_and_the_context_of_its_bins() {
+    clean(&resolve(concat!(
+        "module top; int a, b;\n",
+        "  covergroup cg;\n",
+        "    coverpoint a + b { bins evens[] = {[0:7]} with (item % 2 == 0); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "module top; int a, b;\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a; pb: coverpoint b;\n",
+        "    cross pa, pb { bins low = binsof(pa); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    coverpoint a + 1 { bins lo = {1}; bins lo = {2}; }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "lo = {2}",
+        &["`lo` is already declared in this scope as a bins"],
+    );
+}
+
+#[test]
+fn a_cross_filter_reads_the_crossed_values_by_their_labels() {
+    clean(&resolve(concat!(
+        "module top; int a, b;\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a; pb: coverpoint b;\n",
+        "    X: cross pa, pb {\n",
+        "      bins pos = X with (pa > pb);\n",
+        "      bins q = binsof(pa) with (pa > pb);\n",
+        "    }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn item_in_a_filter_is_the_head_of_a_path() {
+    clean(&resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a { bins x[] = pa with (item[0] == 1); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg;\n",
+        "    \\pa : coverpoint a { bins x[] = \\pa  with (\\item  > 1); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn an_imported_variable_crossed_is_a_coverpoint_a_hierarchical_name_reaches() {
+    for import in ["import p::x;", "import p::*;"] {
+        clean(&resolve(&format!(
+            concat!(
+                "package p; int x; endpackage\n",
+                "module top; {} int y;\n",
+                "  covergroup cg; py: coverpoint y; X: cross x, py; endgroup\n",
+                "  cg c = new();\n",
+                "  initial c.x.get_coverage();\n",
+                "endmodule\n",
+            ),
+            import
+        )));
+    }
+}
+
+#[test]
+fn a_cross_lists_coverpoints_and_variables_only() {
+    error_at(
+        concat!(
+            "module top; int a, b;\n",
+            "  covergroup cg;\n",
+            "    pa: coverpoint a; pb: coverpoint b;\n",
+            "    ab: cross pa, pb;\n",
+            "    bad: cross ab, pb;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        5,
+        "ab",
+        &["`ab` is a cross of covergroup `cg`"],
+    );
+    error_at(
+        concat!(
+            "module top; parameter P = 1; int b;\n",
+            "  covergroup cg;\n",
+            "    pb: coverpoint b;\n",
+            "    bad: cross P, pb;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        4,
+        "P",
+        &["`P` is a parameter; a cross of covergroup `cg` lists its coverpoints and variables"],
+    );
+}
+
+#[test]
+fn a_member_of_option_is_checked_on_a_hierarchical_path() {
+    for (written, member) in [
+        ("c.option.unknown_option = 0;", "unknown_option"),
+        ("c.pa.option.unknown_option = 0;", "unknown_option"),
+        ("cg::type_option.unknown_option = 0;", "unknown_option"),
+        ("c.pa.option.name = \"x\";", "name"),
+    ] {
+        let program = format!(
+            concat!(
+                "module top; int a;\n",
+                "  covergroup cg; pa: coverpoint a; endgroup\n",
+                "  cg c = new();\n",
+                "  initial begin {} end\n",
+                "endmodule\n",
+            ),
+            written
+        );
+        error_at(&program, 4, member, &["option"]);
+    }
+    clean(&resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg; pa: coverpoint a; endgroup\n",
+        "  cg c = new();\n",
+        "  initial begin\n",
+        "    c.option.weight = 1; c.pa.option.auto_bin_max = 2;\n",
+        "    cg::type_option.strobe = 1; c.option.name = \"x\";\n",
+        "  end\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn the_type_and_the_label_of_a_typed_coverpoint_are_checked() {
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    bit [3:0] coverpoint a;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "bit",
+        &["a coverpoint with a data type is named by its label"],
+    );
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    bit [BAD:0] pa: coverpoint a;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "BAD",
+        &["`BAD` is not declared"],
+    );
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    absent_t pa: coverpoint a;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "absent_t",
+        &["`absent_t` is not declared"],
+    );
+}
+
+#[test]
+fn the_whole_argument_of_binsof_is_checked_and_names_are_canonical() {
+    for (argument, shown) in [
+        ("pa.lo.missing", "pa.lo.missing"),
+        ("pa + nowhere", "pa + nowhere"),
+    ] {
+        let program = format!(
+            concat!(
+                "module top; int a, b;\n",
+                "  covergroup cg;\n",
+                "    pa: coverpoint a {{ bins lo = {{1}}; }} pb: coverpoint b;\n",
+                "    X: cross pa, pb {{ bins z = binsof({}); }}\n",
+                "  endgroup\n",
+                "endmodule\n",
+            ),
+            argument
+        );
+        error_at(&program, 4, "(", &[shown]);
+    }
+    clean(&resolve(concat!(
+        "module top; int a, b;\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a { bins lo = {1}; } pb: coverpoint b;\n",
+        "    cross \\pa , pb { bins z = binsof(pa.lo); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn a_duplicate_coverage_name_is_reported_at_the_second_declaration() {
+    error_at(
+        concat!(
+            "module top; int a, b;\n",
+            "  covergroup cg;\n",
+            "    X: cross a, b;\n",
+            "    X: coverpoint a;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        4,
+        "X",
+        &["`X` is already a cross of this covergroup"],
+    );
 }

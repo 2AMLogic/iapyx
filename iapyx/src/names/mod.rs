@@ -362,6 +362,7 @@ pub(crate) fn opens_scope(kind: SyntaxKind) -> bool {
             | INTERFACE_DECL
             | PROGRAM_DECL
             | CHECKER_DECL
+            | COVERGROUP_DECL
             | SEQUENCE_DECL
             | PROPERTY_DECL
             | LET_DECL

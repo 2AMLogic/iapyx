@@ -45,6 +45,15 @@
 //! `checker_disagreements_with_verilator_follow_the_standard`,
 //! the resolver follows the standard.
 //!
+//! The programs with a covergroup (IEEE 1800 §19.3) have Verilator 5.054
+//! as their one reference as well, Icarus Verilog 13.0 reading no
+//! covergroup. It resolves a covergroup's formals, its event, its
+//! coverpoints, their bins and filters, its crosses and its options in the
+//! covergroup, then in the scope it is declared in, and refuses the names
+//! the standard refuses. Where it differs from the standard, in
+//! `covergroup_disagreements_with_verilator_follow_the_standard`, the
+//! resolver follows the standard.
+//!
 //! The programs with a `bind` directive (IEEE 1800 §23.11) have Verilator
 //! 5.054 as their one reference as well, Icarus Verilog 13.0 reading no
 //! `bind`. It reads the ports and the parameters of the instantiation from
@@ -3520,6 +3529,424 @@ fn bind_disagreements_with_verilator_follow_the_standard() {
                 ),
                 verilator: "",
                 ours: &["port `y` is not declared by `sub`"],
+            },
+        ],
+    );
+}
+
+/// Icarus Verilog 13.0 reads no covergroup: `covergroup cg; endgroup` is a
+/// syntax error to it, so Verilator 5.054 is the one reference for them. It
+/// reads a covergroup (IEEE 1800 §19.3) as a scope: its formal arguments,
+/// the clocking event, the expressions of its coverpoints and of their
+/// bins, its options and its crosses are resolved in the covergroup, then
+/// in the scope the covergroup is declared in, a class included for an
+/// embedded covergroup (§19.4). It refuses an `output` formal, a formal
+/// named in both argument lists, a coverpoint label declared twice, a name
+/// no scope declares, a `binsof` of a coverpoint the cross does not list
+/// and of a bin a coverpoint does not declare, a bin filter naming another
+/// coverpoint, an option that is none and a member a covergroup instance
+/// does not have.
+#[test]
+fn covergroups_agree_with_verilator() {
+    check_ports(
+        "covergroups-agree",
+        &[
+            Port {
+                name: "formals_an_event_coverpoints_and_options",
+                program: concat!(
+                    "module top;\n",
+                    "  logic [3:0] a; logic clk; localparam L = 3;\n",
+                    "  covergroup cg (ref logic [3:0] v, input int lim) @(posedge clk);\n",
+                    "    option.goal = lim;\n",
+                    "    type_option.strobe = 1;\n",
+                    "    cp: coverpoint v iff (lim > 0) { bins low = {[0:L]}; bins high[] = {[4:15]}; ignore_bins ig = {9}; }\n",
+                    "  endgroup\n",
+                    "  cg c = new(a, L);\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "crosses_bins_and_filters",
+                program: concat!(
+                    "module top;\n",
+                    "  logic [7:0] a, b; parameter [7:0] mask = 8'h0f;\n",
+                    "  covergroup cg;\n",
+                    "    coverpoint a { bins low[] = {[0:127]}; bins high = {[128:255]}; }\n",
+                    "    coverpoint b { bins two[] = b with (item % 2 == 0); bins three[] = b with (item % 3 == 0); }\n",
+                    "    X: cross a, b\n",
+                    "    {\n",
+                    "      bins apple = X with (a + b < 257) matches 127;\n",
+                    "      bins plum = binsof(b.two) with (b > 12) || binsof(a.low) with (a & b & mask);\n",
+                    "      ignore_bins ign = binsof(a.high);\n",
+                    "    }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_cross_of_variables_and_a_coverpoint_declared_after_it",
+                program: concat!(
+                    "module top;\n",
+                    "  int x, y, z;\n",
+                    "  covergroup cg;\n",
+                    "    xr: cross x, py;\n",
+                    "    py: coverpoint y;\n",
+                    "  endgroup\n",
+                  "  cg c = new();\n",
+                  "endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_label_that_is_the_name_of_a_formal",
+                program: concat!(
+                    "module top;\n",
+                    "  covergroup cg(int a);\n",
+                    "    a: coverpoint a;\n",
+                    "    b: coverpoint a;\n",
+                    "  endgroup\n",
+                    "  cg c = new(1);\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "an_embedded_covergroup",
+                program: concat!(
+                    "class xyz;\n",
+                    "  bit [3:0] m_x;\n",
+                    "  int m_y;\n",
+                    "  bit m_z;\n",
+                    "  covergroup cov1 @m_z;\n",
+                    "    coverpoint m_x;\n",
+                    "    cp_y: coverpoint this.m_y;\n",
+                    "    option.comment = \"c\";\n",
+                    "  endgroup\n",
+                    "  function new(); cov1 = new; endfunction\n",
+                    "endclass\n",
+                    "module top; xyz o = new(); initial o.cov1.sample(); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "covergroups_of_a_package_and_of_a_checker",
+                program: concat!(
+                    "package p; parameter W = 2; covergroup pg; option.weight = W; coverpoint W; endgroup endpackage\n",
+                    "checker ck(logic clk, int v);\n",
+                    "  covergroup cg @(posedge clk);\n",
+                    "    option.weight = 1;\n",
+                    "    cp: coverpoint v;\n",
+                    "  endgroup\n",
+                    "  cg c = new();\n",
+                    "endchecker\n",
+                    "module top; logic clk; int v; import p::*; ck ck1(clk, v); pg g = new(); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "the_methods_and_options_of_an_instance",
+                program: concat!(
+                    "module top;\n",
+                    "  int a, w;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a;\n",
+                    "  endgroup\n",
+                    "  cg c = new();\n",
+                    "  initial begin\n",
+                    "    c.sample();\n",
+                    "    c.set_inst_name(\"n\");\n",
+                    "    c.start();\n",
+                    "    c.stop();\n",
+                    "    w = c.get_coverage();\n",
+                    "    w = c.cp.get_inst_coverage();\n",
+                    "    c.option.comment = \"x\";\n",
+                    "    cg::type_option.comment = \"y\";\n",
+                    "  end\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_coverpoint_of_a_name_no_scope_declares",
+                program: concat!(
+                    "module top;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint b;\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Can't find definition of variable: 'b'",
+                ours: &["`b` is not declared"],
+            },
+            Port {
+                name: "a_bin_range_of_a_name_no_scope_declares",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a { bins lo = {x}; }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Can't find definition of variable: 'x'",
+                ours: &["`x` is not declared"],
+            },
+            Port {
+                name: "binsof_of_a_coverpoint_the_cross_does_not_list",
+                program: concat!(
+                    "module top;\n",
+                    "  int a, b, c;\n",
+                    "  covergroup cg;\n",
+                    "    coverpoint a;\n",
+                    "    coverpoint b;\n",
+                    "    coverpoint c;\n",
+                    "    X: cross a, b { bins one = binsof(c); }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "is not an item of cross",
+                ours: &["`c` is not a coverpoint cross `X` lists"],
+            },
+            Port {
+                name: "binsof_of_a_bin_the_coverpoint_does_not_declare",
+                program: concat!(
+                    "module top;\n",
+                    "  int a, b;\n",
+                    "  covergroup cg;\n",
+                    "    coverpoint a { bins low[] = {[0:1]}; }\n",
+                    "    coverpoint b;\n",
+                    "    X: cross a, b { bins one = binsof(a.nosuch); }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Cannot find bin 'nosuch' in coverpoint",
+                ours: &["`nosuch` is not a bin of coverpoint `a` of covergroup `cg`"],
+            },
+            Port {
+                name: "a_coverpoint_label_declared_twice",
+                program: concat!(
+                    "module top;\n",
+                    "  int a, b;\n",
+                    "  covergroup cg;\n",
+                    "    a: coverpoint a;\n",
+                    "    a: coverpoint b;\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Duplicate declaration of member name",
+                ours: &["`a` is already a coverpoint of this covergroup"],
+            },
+            Port {
+                name: "a_bin_filter_naming_another_coverpoint",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a;\n",
+                    "    cp2: coverpoint a { bins f[] = cp with (item % 2 == 0); }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "A bin 'with' filter may name only its own coverpoint",
+                ours: &["`cp` is not the coverpoint this bin is declared in"],
+            },
+            Port {
+                name: "an_output_formal",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg(output int a);\n",
+                    "    cp: coverpoint a;\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Covergroup formal arguments cannot be output or inout",
+                ours: &["`output` is written before a formal argument of a covergroup"],
+            },
+            Port {
+                name: "a_formal_named_in_both_argument_lists",
+                program: concat!(
+                    "module top;\n",
+                    "  covergroup C1 (int v) with function sample (int v, bit b);\n",
+                    "    coverpoint v;\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Duplicate declaration of signal: 'v'",
+                ours: &["`v` is already declared in this scope as a variable"],
+            },
+            Port {
+                name: "an_option_that_is_none",
+                program: concat!(
+                    "module top;\n",
+                    "  covergroup cg;\n",
+                    "    option.foo = 1;\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Unknown coverage option name 'option.foo'",
+                ours: &["`option.foo` names no coverage option"],
+            },
+            Port {
+                name: "item_misspelt_in_a_bin_filter",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a { bins m[] = {[0:255]} with (itm % 3 == 0); }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "Can't find definition of variable: 'itm'",
+                ours: &["`itm` is not declared"],
+            },
+            Port {
+                name: "a_member_a_covergroup_instance_does_not_have",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a;\n",
+                    "  endgroup\n",
+                    "  cg c = new();\n",
+                    "  initial c.zz.option.weight = 2;\n",
+                    "endmodule\n",
+                ),
+                verilator: "Member 'zz' not found in covergroup",
+                ours: &["`c` is a variable and has no member `zz`"],
+            },
+        ],
+    );
+}
+
+/// Where Verilator 5.054 differs from IEEE 1800-2017 on a covergroup, the
+/// resolver follows the standard. §19.3: "The formal arguments of a
+/// covergroup cannot be accessed using a hierarchical name." §19.6: a
+/// cross lists coverpoints of its own covergroup and variables, and
+/// "Attempts to cross items from different coverage groups shall result in
+/// a compiler error." §19.5, §19.6: a coverpoint and a cross are named
+/// "following `::`, where the left operand of the scope resolution
+/// operator refers to a covergroup", `covtype :: cp :: type_option.weight`
+/// among others. §19.7: "Specifying a value for the same option more than
+/// once within the same covergroup definition shall be an error", and
+/// Tables 19-2 and 19-4 list the level each option may be written at.
+/// §19.7.1: `g1.a.option.weight = 3;` sets the weight of a coverpoint of
+/// an instance. Verilator reads none of `cg::cp::...`, refuses the option
+/// of a coverpoint, and accepts the rest, the cross of a coverpoint of
+/// another covergroup with `COVERIGN`.
+#[test]
+fn covergroup_disagreements_with_verilator_follow_the_standard() {
+    check_ports(
+        "covergroups-differ",
+        &[
+            Port {
+                name: "an_option_specified_twice",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    option.weight = 1;\n",
+                    "    option.weight = 2;\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`option.weight` is specified twice for this covergroup"],
+            },
+            Port {
+                name: "a_formal_reached_through_the_instance",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg(ref int r);\n",
+                    "    cp: coverpoint r;\n",
+                    "  endgroup\n",
+                    "  cg c = new(a);\n",
+                    "  initial $display(c.r);\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`c` is a variable and has no member `r` (c.r)"],
+            },
+            Port {
+                name: "a_coverpoint_of_another_covergroup_crossed",
+                program: concat!(
+                    "module top;\n",
+                    "  int x, y;\n",
+                    "  covergroup cg1; p1: coverpoint x; endgroup\n",
+                    "  covergroup cg2; p2: coverpoint y; xr: cross p1, p2; endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`p1` is neither a coverpoint of covergroup `cg2`"],
+            },
+            Port {
+                name: "a_cross_item_no_scope_declares",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a;\n",
+                    "    xr: cross cp, nowhere;\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`nowhere` is neither a coverpoint of covergroup `cg`"],
+            },
+            Port {
+                name: "an_option_at_a_level_it_is_not_written_at",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a { option.name = \"b\"; }\n",
+                    "  endgroup\n",
+                    "endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`option.name` is an option of a covergroup, not of a coverpoint"],
+            },
+            Port {
+                name: "a_coverpoint_read_after_the_scope_resolution_of_its_type",
+                program: concat!(
+                    "module top;\n",
+                    "  int a, w;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a;\n",
+                    "  endgroup\n",
+                    "  initial begin\n",
+                    "    w = cg::cp::get_coverage();\n",
+                    "    cg::cp::type_option.weight = 3;\n",
+                    "  end\n",
+                    "endmodule\n",
+                ),
+                verilator: "Package/class for ':: reference' not found: 'cp'",
+                ours: &[],
+            },
+            Port {
+                name: "the_option_of_a_coverpoint_of_an_instance",
+                program: concat!(
+                    "module top;\n",
+                    "  int a;\n",
+                    "  covergroup cg;\n",
+                    "    cp: coverpoint a;\n",
+                    "  endgroup\n",
+                    "  cg c = new();\n",
+                    "  initial c.cp.option.weight = 2;\n",
+                    "endmodule\n",
+                ),
+                verilator: "Unsupported: 'option' of coverpoint or cross",
+                ours: &[],
             },
         ],
     );
