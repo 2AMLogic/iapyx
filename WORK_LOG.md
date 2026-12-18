@@ -12,6 +12,18 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-18
 
+- **PR #414**: fix(typing): name-check an index of a path in an unexecuted statement
+- **PR #411**: refactor: share tar.gz creation across tool test fixtures
+- **PR #406**: feat(typing): compare type references in constant expressions
+- **PR #408**: test: share one body between the eval_in and eval_in_sv helpers
+- **PR #407**: test: move three test files onto the shared Scratch helper
+- **PR #399**: fix: read a conditional's arm left and an untyped parameter one way
+- **PR #403**: feat(names): resolve the names of a bind directive in its target scope
+- **Issue #410** (closed): Share one tar.gz-and-digest builder across the tools' test fixtures
+- **Issue #405** (closed): Share one body between the eval_in and eval_in_sv typing test helpers
+- **Issue #404** (closed): Use the shared Scratch in the elaboration and name-resolution differential tests
+- **Issue #400** (closed): typing: a constant function requires a constant index in an untaken branch, where both references only require the names to resolve
+- **Issue #387** (closed): typing/elab: a conditional's untaken arm and an untyped parameter still read a select two ways
 - **PR #376**: feat(typing): read string and enum methods in constant expressions
 - **PR #384**: feat(names): resolve the names inside a checker and its instances
 - **PR #398**: refactor(elab): share one scope-path walk between builder and plan
