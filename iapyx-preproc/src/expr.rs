@@ -105,16 +105,6 @@ fn number(text: &str, pos: &mut usize) -> Result<Value, String> {
     let span = crate::scan::number_span(&text[start..]);
     *pos = start + span.end;
     let literal = &text[start..*pos];
-    let width = if span.width_end > 0 {
-        Some(
-            text[start..start + span.width_end]
-                .replace('_', "")
-                .parse::<u32>()
-                .map_err(|_| "a literal is too wide".to_string())?,
-        )
-    } else {
-        None
-    };
     match span.kind {
         crate::scan::NumberKind::Plain { real } => {
             let digits = literal.replace('_', "");
@@ -134,8 +124,20 @@ fn number(text: &str, pos: &mut usize) -> Result<Value, String> {
             signed,
             base,
             digits,
-        } => based(width, signed, base, &literal[digits])
-            .map_err(|_| format!("bad based literal `{literal}`")),
+        } => {
+            let width = if span.width_end > 0 {
+                Some(
+                    text[start..start + span.width_end]
+                        .replace('_', "")
+                        .parse::<u32>()
+                        .map_err(|_| "a literal is too wide".to_string())?,
+                )
+            } else {
+                None
+            };
+            based(width, signed, base, &literal[digits])
+                .map_err(|_| format!("bad based literal `{literal}`"))
+        }
         crate::scan::NumberKind::BadRadix => Err(format!("bad based literal `{literal}`")),
     }
 }
