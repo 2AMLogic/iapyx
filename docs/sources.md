@@ -40,7 +40,7 @@ and the new row names the revision read and the specification it produced.
 | Source | What it is | Licence | Access | Read on | Revision | Spec |
 |---|---|---|---|---|---|---|
 | IEEE 1364 | The Verilog hardware description language standard, IEEE 1364-2005 | n/a | open to all | 2026-12-14 | — | — |
-| IEEE 1800 | The SystemVerilog language reference manual | n/a | open to all | 2026-12-14 | — | — |
+| IEEE 1800 | The SystemVerilog language reference manual | n/a | open to all | 2026-12-18 | — | — |
 | IEEE 1497 | The delay and power calculation standard, which specifies Standard Delay Format (SDF) | n/a | open to all | 2026-12-14 | — | — |
 | Papers, textbooks and tool manuals | Published methods and vendor documentation | n/a | open to all | 2026-12-14 | — | — |
 | [slang](https://github.com/MikePopoloski/slang) | A SystemVerilog compiler and language services | MIT | open to all | 2026-12-16 | — | — |
@@ -59,11 +59,11 @@ and the new row names the revision read and the specification it produced.
 | [Verilator](https://github.com/verilator/verilator) | Read for the scheduling specification: the compiled, two-state oracle, observed at the revision read, which is earlier than the pinned Verilator 5.054 | LGPL-3.0 or Artistic-2.0, per its own notice | spec route only | 2026-12-15 | `v5.050`, commit `848d926ebd4addacacd294dc84e35d9d4ae8078c` | [scheduling.md](specs/scheduling.md) |
 
 The rows dated 2026-12-14 carry the day their facts were first written
-down in `CONTRIBUTING.md`: the four with no licence to read, and Verilator,
-whose dual licence comes from its own notice. The rows dated 2026-12-15 were
-checked that day against GitHub's licence detection for the repository
-linked. The slang and Verible rows dated 2026-12-16 record when their
-licence files were read for the comparison of `randsequence` grammar in
+down in `CONTRIBUTING.md`. They include standards and manuals with no licence
+to read and Verilator, whose dual licence comes from its own notice. The rows
+dated 2026-12-15 were checked that day against GitHub's licence detection for
+the repository linked. The slang and Verible rows dated 2026-12-16 record
+when their licence files were read for the comparison of `randsequence` grammar in
 [`syntax.md`](syntax.md). The three rows with a revision record when the
 licence notices were read for the scheduling specification and the
 elaborated design note. Icarus Verilog's notice offers version 2 of the
