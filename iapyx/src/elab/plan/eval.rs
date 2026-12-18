@@ -22,7 +22,7 @@ use super::param;
 use super::value::Value;
 use crate::typing::literal::digits;
 use crate::typing::system::{
-    clog2_of, control_bit, count_matching_bits, BitQuery, COUNTBITS_ARGUMENTS,
+    clog2_of, control_bit, count_matching_bits, string_operand, BitQuery, COUNTBITS_ARGUMENTS,
 };
 
 /// The constant a name denotes in a scope, with what a select of it reads
@@ -1582,9 +1582,10 @@ fn bit_query(
             Value::Int(bits, sign)
         }
         Value::Error => Value::Error,
-        Value::Array { .. } | Value::Str(_) => {
-            unsupported(cx, at, &format!("`{name}` of an unpacked value"))
-        }
+        Value::Array { .. } => unsupported(cx, at, &format!("`{name}` of an unpacked value")),
+        // A string operand is an error of the design at the operand, as the
+        // typing evaluator reports it.
+        Value::Str(_) => invalid(cx, at, &string_operand(name.trim_start_matches('$'))),
         Value::Real(_) | Value::Type(_) => invalid(
             cx,
             at,
@@ -1637,9 +1638,10 @@ fn count_bits(cx: &mut impl Constants, call: &iapyx_syntax::ast::Call) -> Value 
     let bits = match value {
         Value::Int(bits, _) => bits,
         Value::Error => return Value::Error,
-        Value::Array { .. } | Value::Str(_) => {
+        Value::Array { .. } => {
             return unsupported(cx, at, "`$countbits` of an unpacked value");
         }
+        Value::Str(_) => return invalid(cx, at, &string_operand("countbits")),
         Value::Real(_) | Value::Type(_) => {
             return invalid(cx, at, "`$countbits` requires a bit-stream expression");
         }
