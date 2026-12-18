@@ -127,7 +127,7 @@ pub(crate) struct Builder {
     pub(super) out_of_block: Vec<(ScopeId, FileId, SyntaxNode, ScopeKind)>,
     /// The scope of each method whose body is written outside its class,
     /// and that body with its file.
-    pub(super) out_of_block_bodies: BTreeMap<ScopeId, (SyntaxNode, FileId)>,
+    pub(super) out_of_block_bodies: BTreeMap<ScopeId, (SyntaxNode, FileId, ScopeId)>,
     /// The prototypes a class declares with `extern`, whose body a
     /// declaration outside the class gives (IEEE 1800 §8.24).
     pub(super) extern_methods: BTreeSet<SymbolId>,
@@ -1385,7 +1385,7 @@ impl Builder {
                 ast::ClassItemKind::Class(nested) => {
                     // A nested class is a member of the outer class,
                     // declared in its scope and named through it outside
-                    // it, `C::D` (IEEE 1800 §8.9).
+                    // it, `C::D` (IEEE 1800 §8.23).
                     let name = nested.name().unwrap_or_default();
                     let node = nested.syntax().clone();
                     let element = self.new_element(ElementKind::Class, name, scope, node, file);

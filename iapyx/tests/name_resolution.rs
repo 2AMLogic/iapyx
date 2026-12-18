@@ -5871,7 +5871,7 @@ fn nested_class(design: &Design, class: usize, name: &str) -> usize {
 }
 
 // A nested class is a member of the outer class and is named through it
-// outside the outer class, `C::D` (IEEE 1800 §8.9).
+// outside the outer class, `C::D` (IEEE 1800 §8.23).
 #[test]
 fn a_nested_class_is_a_member_of_its_outer_class() {
     let design = resolve(concat!(
@@ -5939,19 +5939,22 @@ fn a_nested_class_is_a_member_of_its_outer_class() {
 
 #[test]
 fn a_method_declared_outside_a_nested_class_is_read_in_the_nested_class() {
+    // The definition is in the scope that declares the nested class, as
+    // `D::m` after `endclass` of `D`; a static property of the outer class
+    // is read by its name (IEEE 1800 §8.24, §8.23).
     let design = resolve(concat!(
         "class C;\n",
-        "  int q = 1;\n",
+        "  static int q = 1;\n",
         "  class D;\n",
         "    int r = 2;\n",
         "    extern function int m(int i, int j = 2);\n",
         "    int later;\n",
         "  endclass\n",
+        "  function int D::m(int i, int j = 2);\n",
+        "    int k = 1;\n",
+        "    return i + j + k + r + q + later;\n",
+        "  endfunction\n",
         "endclass\n",
-        "function int C::D::m(int i, int j = 2);\n",
-        "  int k = 1;\n",
-        "  return i + j + k + r + q + later;\n",
-        "endfunction\n",
         "module top; C::D d; int z = d.m(1); endmodule",
     ));
     clean(&design);
@@ -5973,18 +5976,18 @@ fn a_method_declared_outside_a_nested_class_is_read_in_the_nested_class() {
     }
     // The name of the nested class is a reference to it.
     assert_eq!(
-        reference(&design, "C::D::m").target,
+        reference(&design, "D::m").target,
         Some(Target::Symbol(c["D"]))
     );
     // A class nested twice, and the same name nested in two classes: each
     // body is read in the class its name says.
     let design = resolve(concat!(
-        "class A; class D; int v = 1; extern function int m(); endclass endclass\n",
-        "class B; class D; int v = 2; extern function int m(); endclass endclass\n",
-        "class C; class D; class E; int w = 3; extern task t(); endclass endclass endclass\n",
-        "function int A::D::m(); return v; endfunction\n",
-        "function int B::D::m(); return v; endfunction\n",
-        "task C::D::E::t(); $display(w); endtask\n",
+        "class A; class D; int v = 1; extern function int m(); endclass\n",
+        "  function int D::m(); return v; endfunction endclass\n",
+        "class B; class D; int v = 2; extern function int m(); endclass\n",
+        "  function int D::m(); return v; endfunction endclass\n",
+        "class C; class D; class E; int w = 3; extern task t(); endclass\n",
+        "  task E::t(); $display(w); endtask endclass endclass\n",
     ));
     clean(&design);
     let a = design.symbols_of(
@@ -5997,32 +6000,119 @@ fn a_method_declared_outside_a_nested_class_is_read_in_the_nested_class() {
             .element_by_id(nested_class(&design, body(&design, "B"), "D"))
             .scope,
     );
-    let e = nested_class(
-        &design,
-        design
-            .element_by_id(nested_class(&design, body(&design, "C"), "D"))
-            .scope,
-        "E",
-    );
+    let d_of_c = design
+        .element_by_id(nested_class(&design, body(&design, "C"), "D"))
+        .scope;
+    let e = nested_class(&design, d_of_c, "E");
     let e_members = design.symbols_of(design.element_by_id(e).scope);
     assert_eq!(nth_reference(&design, "v", 0), Some(Target::Symbol(a["v"])));
     assert_eq!(nth_reference(&design, "v", 1), Some(Target::Symbol(b["v"])));
     assert_eq!(target(&design, "w"), Target::Symbol(e_members["w"]));
-    for (written, class) in [("A::D::m", "A"), ("B::D::m", "B")] {
+    for (index, class) in ["A", "B"].into_iter().enumerate() {
         let outer = design.symbols_of(body(&design, class));
         assert_eq!(
-            reference(&design, written).target,
+            nth_reference(&design, "D::m", index),
             Some(Target::Symbol(outer["D"])),
-            "{written}"
+            "{class}"
         );
     }
-    let c_scope = design
-        .element_by_id(nested_class(&design, body(&design, "C"), "D"))
-        .scope;
     assert_eq!(
-        reference(&design, "C::D::E::t").target,
-        Some(Target::Symbol(design.symbols_of(c_scope)["E"]))
+        reference(&design, "E::t").target,
+        Some(Target::Symbol(design.symbols_of(d_of_c)["E"]))
     );
+}
+
+// The definition of a method of a nested class is in the scope that
+// declares the class (IEEE 1800 §8.24): `D::m` in `C`, not `C::D::m` after
+// both classes.
+#[test]
+fn a_method_of_a_nested_class_is_not_declared_outside_the_class_that_declares_it() {
+    for (program, line, at, written, class) in [
+        (
+            "class C; class D; extern function int m(); endclass endclass\n\
+             function int C::D::m(); return 1; endfunction\n",
+            2,
+            "C::D::m",
+            "C::D::m",
+            "D",
+        ),
+        (
+            "class C; class D; class E; extern task t(); endclass endclass endclass\n\
+             task C::D::E::t(); endtask\n",
+            2,
+            "C::D::E::t",
+            "C::D::E::t",
+            "E",
+        ),
+        (
+            "class C; class D; class E; extern task t(); endclass endclass\n\
+             task D::E::t(); endtask endclass\n",
+            2,
+            "D::E::t",
+            "D::E::t",
+            "E",
+        ),
+    ] {
+        one_error_at(
+            program,
+            line,
+            at,
+            &[format!(
+                "`{written}` is declared in another scope than the class `{class}`: \
+                 a declaration outside the class shall be in the scope of the class \
+                 ({written})"
+            )],
+        );
+    }
+}
+
+// A nested class has no handle to an instance of its outer class: a bare
+// name of a non-static property of the outer class is an error, and a
+// static property or a property through a handle is not (IEEE 1800 §8.23).
+#[test]
+fn a_nested_class_does_not_read_an_instance_property_of_its_outer_class_by_name() {
+    let message =
+        "`q` is a property of the class `C`, which a nested class reads through an object";
+    one_error_at(
+        concat!(
+            "class C;\n",
+            "  int q = 1;\n",
+            "  class D;\n",
+            "    extern function int m();\n",
+            "  endclass\n",
+            "  function int D::m();\n",
+            "    return q;\n",
+            "  endfunction\n",
+            "endclass\n",
+        ),
+        7,
+        "q;",
+        &[message.to_owned()],
+    );
+    one_error_at(
+        concat!(
+            "class C;\n",
+            "  int q = 1;\n",
+            "  class D; function int f(); return q; endfunction endclass\n",
+            "endclass\n",
+        ),
+        3,
+        "q;",
+        &[message.to_owned()],
+    );
+    clean(&resolve(concat!(
+        "class C;\n",
+        "  int q = 1;\n",
+        "  static int s = 2;\n",
+        "  class D;\n",
+        "    C outer;\n",
+        "    function int f(); return outer.q + s; endfunction\n",
+        "  endclass\n",
+        "  function int g(); return q; endfunction\n",
+        "endclass\n",
+        "class B; int q; endclass\n",
+        "class E extends B; class F; endclass function int h(); return q; endfunction endclass\n",
+    )));
 }
 
 #[test]
@@ -6030,38 +6120,38 @@ fn a_method_declared_outside_a_nested_class_is_checked_against_its_prototype() {
     for (prototype, outside, message) in [
         (
             "extern function int m();",
-            "function int C::D::none(); return 1; endfunction",
-            "`C::D` declares no method `none` for the declaration outside the class to give a body (C::D::none)",
+            "function int D::none(); return 1; endfunction",
+            "`D` declares no method `none` for the declaration outside the class to give a body (D::none)",
         ),
         (
             "function int m(); return 1; endfunction",
-            "function int C::D::m(); return 2; endfunction",
-            "the method `m` of `C::D` has its body in the class, and `C::D::m` declares it again (C::D::m)",
+            "function int D::m(); return 2; endfunction",
+            "the method `m` of `D` has its body in the class, and `D::m` declares it again (D::m)",
         ),
         (
             "extern function int m();",
-            "task C::D::m(); endtask",
-            "the prototype of `m` in `C::D` is a function and `C::D::m` a task; the declaration outside the class shall match the prototype (C::D::m)",
+            "task D::m(); endtask",
+            "the prototype of `m` in `D` is a function and `D::m` a task; the declaration outside the class shall match the prototype (D::m)",
         ),
         (
             "extern function int m(int i);",
-            "function int C::D::m(int i, int j); return j; endfunction",
-            "`C::D::m` declares 2 arguments where the prototype of `m` declares 1; the declaration outside the class shall match the prototype (C::D::m)",
+            "function int D::m(int i, int j); return j; endfunction",
+            "`D::m` declares 2 arguments where the prototype of `m` declares 1; the declaration outside the class shall match the prototype (D::m)",
         ),
         (
             "extern function int m();",
-            "function int C::D::m(); return 1; endfunction function int C::D::m(); return 2; endfunction",
-            "`C::D::m` is declared outside the class again: the first declaration is at 2:1 (C::D::m)",
+            "function int D::m(); return 1; endfunction function int D::m(); return 2; endfunction",
+            "`D::m` is declared outside the class again: the first declaration is at 2:1 (D::m)",
         ),
     ] {
         let design = resolve(&format!(
-            "class C; class D; {prototype} endclass endclass\n{outside}"
+            "class C; class D; {prototype} endclass\n{outside} endclass"
         ));
         one_error(
             &design,
             &[&format!(
                 "t.sv:2:{}: error: {message}",
-                outside.rfind("C::").unwrap() + 1
+                outside.rfind("D::").unwrap() + 1
             )],
         );
     }
@@ -6110,22 +6200,13 @@ fn a_method_declared_outside_a_nested_class_is_checked_against_its_prototype() {
                 .to_owned(),
         ],
     );
-    // A second body names the file of the first.
-    let design = Design::resolve(vec![
-        SourceFile::systemverilog(
-            "a.sv",
-            "class C; class D; extern function int m(); endclass endclass\n",
-        ),
-        SourceFile::systemverilog("b.sv", "function int C::D::m(); return 1; endfunction\n"),
-        SourceFile::systemverilog("c.sv", "function int C::D::m(); return 2; endfunction\n"),
-    ]);
-    one_error(&design, &["c.sv:1:14: error: `C::D::m` is declared outside the class again: the first declaration is at b.sv:1:1 (C::D::m)"]);
 }
 
-// The types in the header of a declaration outside the class are read in
-// the class, as the names of its body are, so a type the class declares is
-// written in the scope of the class, `function C::T C::f()` (IEEE 1800
-// §8.24, A.1.4, A.2.2.2).
+// The types in the header of a declaration outside the class: the type
+// before the name is read where the declaration is, so a type the class
+// declares is written in the scope of the class, `function C::T C::f()`;
+// the arguments and the body are read in the class (IEEE 1800 §8.24, A.1.4,
+// A.2.2.2).
 #[test]
 fn a_type_of_the_class_is_written_in_its_scope_in_a_declaration_outside_the_class() {
     let design = resolve(concat!(
@@ -6137,10 +6218,10 @@ fn a_type_of_the_class_is_written_in_its_scope_in_a_declaration_outside_the_clas
         "  endclass\n",
         "  extern function T f();\n",
         "  extern function D g();\n",
+        "  function D::U D::m(); return 2; endfunction\n",
         "endclass\n",
         "function C::T C::f(); return 1; endfunction\n",
         "function C::D C::g(); C::D d; return d; endfunction\n",
-        "function C::D::U C::D::m(); return 2; endfunction\n",
         "module top; initial $display(1); endmodule",
     ));
     clean(&design);
@@ -6153,7 +6234,7 @@ fn a_type_of_the_class_is_written_in_its_scope_in_a_declaration_outside_the_clas
         Some(Target::Symbol(c["T"]))
     );
     assert_eq!(
-        reference(&design, "C::D::U").target,
+        reference(&design, "D::U").target,
         Some(Target::Symbol(nested["U"]))
     );
     // The nested class is a type of the class: as the type of what `g`
@@ -6187,22 +6268,28 @@ fn a_type_of_the_class_is_written_in_its_scope_in_a_declaration_outside_the_clas
             "`T` is not declared in class `C` (C::T)".to_owned(),
         ],
     );
-    // An argument's type too, and the same type written without the scope
-    // of the class, which is read in the class; Verilator 5.054 accepts
-    // both forms.
-    clean(&resolve(concat!(
-        "class C; class D; typedef int T; extern function int f(T x, D d); endclass endclass\n",
-        "function int C::D::f(C::D::T x, C::D d); return x; endfunction\n",
-    )));
+    // The type before the name is not read in the class: `T` is reported
+    // where the declaration is, and `C::T` is the form that names it.
     let design = resolve(concat!(
         "class C; typedef int T; extern function T f(); endclass\n",
         "function T C::f(); return 1; endfunction\n",
     ));
-    clean(&design);
-    assert_eq!(
-        reference(&design, "T").target,
-        Some(Target::Symbol(design.symbols_of(body(&design, "C"))["T"]))
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 1, "{}", rendered.join("\n"));
+    assert!(
+        rendered[0].starts_with("t.sv:2:10: error:"),
+        "{}",
+        rendered[0]
     );
+    // The types of the arguments are read in the class, written with or
+    // without its scope, and the body too.
+    clean(&resolve(concat!(
+        "class C; class D; typedef int T; extern function int f(T x, D d);\n",
+        "  extern function int g(D::T x); endclass\n",
+        "  function int D::f(T x, D d); T y = x; return y; endfunction\n",
+        "  function int D::g(D::T x); return x; endfunction\n",
+        "endclass\n",
+    )));
 }
 
 #[test]
@@ -7228,5 +7315,19 @@ fn a_path_through_an_interface_array_reports_the_first_generate_block() {
                 )],
             );
         }
+    }
+}
+
+// A qualified method name the parser recovers from has no class to look up;
+// name resolution leaves it to the syntax diagnostic and does not stop.
+#[test]
+fn an_incomplete_qualified_method_name_does_not_stop_name_resolution() {
+    for program in [
+        "class C; extern function int f(); endclass\nfunction int ::f(); return 1; endfunction\n",
+        "class C; extern function int f(); endclass\nfunction int C::(); return 1; endfunction\n",
+        "class C; extern function int f(); endclass\nfunction int ::::f(); return 1; endfunction\n",
+        "class C; class D; extern function int m(); endclass endclass\nfunction int C::::m(); return 1; endfunction\n",
+    ] {
+        let _ = resolve(program);
     }
 }

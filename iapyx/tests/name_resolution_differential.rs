@@ -2210,15 +2210,16 @@ fn interface_ports_agree_with_verilator() {
 /// so Verilator 5.054 is their one reference. It and the resolver accept the
 /// external definition of an extern prototype and reject a definition with
 /// no matching prototype or a second body for a method defined in the class.
-/// They agree on a method of a nested class, `C::D::m` (§8.9, §8.24): each
-/// accepts a body after the class, in the scope of the class, and one inside
-/// the module that declares the class; each refuses a name through a class
-/// the outer class does not declare, a method the class does not declare, a
-/// method with its body in the class, a body in another scope than the class
-/// and one before the class. They agree on a type written in the scope of
-/// the class in the header of the definition, `function C::T C::f()`, and on
-/// the same type written without it: each accepts both, and each refuses
-/// `C::T` when the class declares no `T`.
+/// They agree on a method of a nested class, `D::m` in the scope of the
+/// class that declares `D` (§8.23, §8.24): each accepts a body there, and each
+/// refuses a name through a class the outer class does not declare, a method
+/// the class does not declare, a method with its body in the class, a body in
+/// another scope than the class and one before the class. They agree on a
+/// static property of the outer class read by name and on an instance
+/// property read through a handle (§8.23), and on a type written in the scope
+/// of the class in the header of the definition, `function C::T C::f()`: each
+/// accepts it, and each refuses `C::T` when the class declares no `T`. Where
+/// they differ is the next test.
 #[test]
 fn out_of_block_methods_agree_with_verilator() {
     let Some((_, _, version)) = references()
@@ -2259,40 +2260,45 @@ fn out_of_block_methods_agree_with_verilator() {
             &["Duplicate declaration of function: 'm'"],
         ),
         (
-            "body_of_a_nested_class_method_outside_the_class",
+            "body_of_a_nested_class_method_in_the_scope_of_the_outer_class",
             concat!(
-                "class C; int q = 1; class D; int r = 2; extern function int m(); endclass endclass\n",
-                "function int C::D::m(); return q + r; endfunction\n",
-                "module top; initial begin automatic C c = new; automatic C::D d = new;",
-                " $display(d.m()); end endmodule\n",
+                "class C; static int q = 1; class D; int r = 2; extern function int m(); endclass\n",
+                "  function int D::m(); return q + r; endfunction endclass\n",
+                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
             ),
             &[],
         ),
         (
-            "body_of_a_nested_class_method_inside_the_module_of_the_class",
+            "body_of_a_nested_class_method_inside_the_module_in_the_scope_of_the_outer_class",
             concat!(
-                "module top; class C; class D; extern function int m(); endclass endclass\n",
-                "function int C::D::m(); return 5; endfunction\n",
+                "module top; class C; class D; extern function int m(); endclass\n",
+                "  function int D::m(); return 5; endfunction endclass\n",
                 "initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "static_property_of_the_outer_class_read_by_name",
+            concat!(
+                "class C; static int q = 1; class D; function int f(); return q; endfunction endclass endclass\n",
+                "module top; initial begin automatic C::D d = new; $display(d.f()); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "property_of_the_outer_class_read_through_a_handle",
+            concat!(
+                "class C; int q = 1; class D; C outer; function int f(); return outer.q; endfunction endclass endclass\n",
+                "module top; initial begin automatic C::D d = new; d.outer = new; $display(d.f()); end endmodule\n",
             ),
             &[],
         ),
         (
             "return_type_written_in_the_scope_of_the_class",
             concat!(
-                "class C; typedef int T; extern function T f(int i); extern function T g(int i); endclass\n",
+                "class C; typedef int T; extern function T f(int i); endclass\n",
                 "function C::T C::f(int i); return i + 1; endfunction\n",
-                "function T C::g(int i); return i + 2; endfunction\n",
-                "module top; initial begin automatic C c = new; $display(c.f(1), c.g(1)); end endmodule\n",
-            ),
-            &[],
-        ),
-        (
-            "type_of_the_nested_class_written_without_its_scope",
-            concat!(
-                "class C; class D; typedef int T; extern function T m(); endclass endclass\n",
-                "function T C::D::m(); return 5; endfunction\n",
-                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+                "module top; initial begin automatic C c = new; $display(c.f(1)); end endmodule\n",
             ),
             &[],
         ),
@@ -2319,8 +2325,8 @@ fn out_of_block_methods_agree_with_verilator() {
         (
             "nested_class_body_with_no_prototype",
             concat!(
-                "class C; class D; endclass endclass\n",
-                "function int C::D::m(); return 5; endfunction\n",
+                "class C; class D; endclass\n",
+                "  function int D::m(); return 5; endfunction endclass\n",
                 "module top; initial begin $display(1); end endmodule\n",
             ),
             &["extern not found that declares 'm'"],
@@ -2328,8 +2334,8 @@ fn out_of_block_methods_agree_with_verilator() {
         (
             "second_body_for_a_nested_class_method",
             concat!(
-                "class C; class D; function int m(); return 1; endfunction endclass endclass\n",
-                "function int C::D::m(); return 2; endfunction\n",
+                "class C; class D; function int m(); return 1; endfunction endclass\n",
+                "  function int D::m(); return 2; endfunction endclass\n",
                 "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
             ),
             &["Duplicate declaration of function: 'm'"],
@@ -2376,7 +2382,7 @@ fn out_of_block_methods_agree_with_verilator() {
         eprintln!("case {index} ({name}): {ours:?}");
         let as_expected = match (&ours, errors.is_empty()) {
             (Ok(diagnostics), true) => diagnostics.is_empty(),
-            (Ok(diagnostics), false) => diagnostics.len() == 1 && diagnostics[0].contains("C::"),
+            (Ok(diagnostics), false) => diagnostics.len() == 1 && diagnostics[0].contains("::"),
             (Err(_), _) => false,
         };
         if !as_expected {
@@ -2392,6 +2398,91 @@ fn out_of_block_methods_agree_with_verilator() {
         if !as_expected {
             failures.push(format!(
                 "case {index} ({name}): Verilator {version} {verdict:?}"
+            ));
+        }
+    }
+    fs::remove_dir_all(&work).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Where Verilator 5.054 differs from IEEE 1800-2017 on a method of a nested
+/// class, the resolver follows the standard. §8.24: the definition of `D::m`
+/// is in the scope that declares `D`, so `function int C::D::m()` after both
+/// classes, or inside the module that declares them, is outside that scope;
+/// Verilator lints both. §8.23: a nested class has no handle to an instance
+/// of its outer class, so a bare name of a non-static property of the outer
+/// class does not name it; Verilator's lint passes it, and building it fails
+/// on the access to a non-static member. §8.24: the type before the name of
+/// the method is read in the scope of the declaration, so a type the class
+/// declares is written `C::T`; Verilator accepts `T`.
+#[test]
+fn nested_class_disagreements_with_verilator_follow_the_standard() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let programs: &[(&str, &str, &str)] = &[
+        (
+            "body_of_a_nested_class_method_after_both_classes",
+            concat!(
+                "class C; static int q = 1; class D; int r = 2; extern function int m(); endclass endclass\n",
+                "function int C::D::m(); return q + r; endfunction\n",
+                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            "`C::D::m` is declared in another scope than the class `D`",
+        ),
+        (
+            "body_of_a_nested_class_method_inside_the_module_of_the_class",
+            concat!(
+                "module top; class C; class D; extern function int m(); endclass endclass\n",
+                "function int C::D::m(); return 5; endfunction\n",
+                "initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            "`C::D::m` is declared in another scope than the class `D`",
+        ),
+        (
+            "instance_property_of_the_outer_class_read_by_name",
+            concat!(
+                "class C; int q = 1; class D; function int f(); return q; endfunction endclass endclass\n",
+                "module top; initial begin automatic C::D d = new; $display(d.f()); end endmodule\n",
+            ),
+            "`q` is a property of the class `C`, which a nested class reads through an object",
+        ),
+        (
+            "return_type_written_without_the_scope_of_the_class",
+            concat!(
+                "class C; typedef int T; extern function T g(int i); endclass\n",
+                "function T C::g(int i); return i + 2; endfunction\n",
+                "module top; initial begin automatic C c = new; $display(c.g(1)); end endmodule\n",
+            ),
+            "`T`",
+        ),
+        (
+            "return_type_of_a_nested_class_written_without_the_scope_of_the_class",
+            concat!(
+                "class C; class D; typedef int T; extern function T m(); endclass\n",
+                "  function T D::m(); return 5; endfunction endclass\n",
+                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            "`T`",
+        ),
+    ];
+    let work = scratch_directory("nested-class-differs");
+    let mut failures = Vec::new();
+    for (index, &(name, program, message)) in programs.iter().enumerate() {
+        let source = work.join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        let ours = ours(program);
+        eprintln!("case {index} ({name}): {ours:?}");
+        match &ours {
+            Ok(diagnostics) if diagnostics.len() == 1 && diagnostics[0].contains(message) => {}
+            _ => failures.push(format!("case {index} ({name}): iapyx {ours:?}")),
+        }
+        if let Err(error) = verilator(&source) {
+            failures.push(format!(
+                "case {index} ({name}): Verilator {version}: {error}"
             ));
         }
     }
