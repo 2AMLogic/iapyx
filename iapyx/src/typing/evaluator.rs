@@ -229,9 +229,9 @@ pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
     /// The same lexical scope with only declaration-time values visible.
     pub(crate) constant_scope: &'a dyn Resolver,
-    /// A runtime system call can supply a variable slice base. A called
-    /// function checks its own declarations and body in a fresh scope.
-    pub(super) probing_slice_base: bool,
+    /// An optional constant fold may encounter a runtime system call.
+    /// Expressions that require constants are checked with this flag clear.
+    pub(super) probing_constant: bool,
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.
     pub(super) in_type_reference: bool,
@@ -256,7 +256,7 @@ impl<'a> Evaluator<'a> {
         Self {
             scope,
             constant_scope: scope,
-            probing_slice_base: false,
+            probing_constant: false,
             in_type_reference: false,
             diags,
             spendings: Rc::new(Spendings::default()),
@@ -370,7 +370,7 @@ impl<'a> Evaluator<'a> {
         Evaluator {
             scope,
             constant_scope: scope,
-            probing_slice_base: false,
+            probing_constant: false,
             in_type_reference: false,
             diags: self.diags,
             spendings: Rc::clone(&self.spendings),
@@ -383,6 +383,14 @@ impl<'a> Evaluator<'a> {
             ),
             options: self.options,
         }
+    }
+
+    /// Read a declaration-time constant in the current type-reference context.
+    pub(super) fn in_constant_scope(&mut self) -> Evaluator<'_> {
+        let in_type_reference = self.in_type_reference;
+        let mut inner = self.in_scope(self.constant_scope);
+        inner.in_type_reference = in_type_reference;
+        inner
     }
 
     pub(crate) fn error(&mut self, range: TextRange, message: impl Into<String>) -> Evaluated {

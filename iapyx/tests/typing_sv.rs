@@ -10506,15 +10506,27 @@ fn string_parameters() {
     assert_eq!(eval_sv(&scope, "S != U"), bit_value(true));
     assert_eq!(eval_sv(&scope, "S == \"hi\""), bit_value(true));
     assert_eq!(eval_sv(&scope, "S != \"hi\""), bit_value(false));
+    // A relational comparison of strings is not read: reported as
+    // unsupported at the comparison, and not as an error of the design.
+    let node = expr_sv("S < U");
     let mut diagnostics = Diagnostics::new();
     assert_eq!(
         typed_sv_diags(&scope, "S < U", &mut diagnostics),
         DataType::Error
     );
-    assert!(
-        diagnostics.messages()[0].contains("compares with `==` or `!=`"),
-        "{:?}",
-        diagnostics.messages()
+    assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+    let [unsupported] = diagnostics.unsupported_constructs() else {
+        panic!("{:?}", diagnostics.all())
+    };
+    assert_eq!(
+        unsupported.message,
+        "a relational comparison of strings is not supported yet"
+    );
+    let offset = node.text_range().start.as_usize();
+    assert_eq!(
+        &node.text()[unsupported.range.start.as_usize() - offset
+            ..unsupported.range.end.as_usize() - offset],
+        "S < U"
     );
     let mut diagnostics = Diagnostics::new();
     assert_eq!(
@@ -11720,60 +11732,276 @@ fn a_void_cast_has_the_type_and_no_value() {
     }
 }
 
-/// A parameter of the string type as an operand of a concatenation is a
-/// form both references read as its characters and iapyx has yet to read:
-/// reported as unsupported at the operand, as elaboration reports it, and
-/// not as an error of the design. A real operand is an error, and a string
-/// literal is the unsigned constant it stands for (IEEE 1800-2017 §5.9,
-/// §6.16, §11.4.12).
+/// A concatenation with an operand of the string type is a string (IEEE
+/// 1800-2017 §6.16, §11.4.12): each operand is converted to a string as an
+/// assignment converts it, a string as it stands and an integral value as
+/// its bytes without the zero bytes, and the characters are joined
+/// in order; a replication repeats them. The result has the type `string`:
+/// it initializes a string and compares as a string, and reaches an
+/// integral target only by an explicit conversion. A string literal alone
+/// is still the unsigned constant it stands for (IEEE 1364-2005 §2.6.1).
 #[test]
-fn a_string_operand_of_a_concatenation_is_not_read_yet() {
-    let scope = scope_of_sv("localparam string S = \"ab\"; localparam real R = 1.5;");
-    for expression in ["{S}", "{S, 8'h41}", "{\"A\", S}", "{2{S}}"] {
-        let node = expr_sv(expression);
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(
-            typed_sv_diags(&scope, expression, &mut diagnostics),
-            DataType::Error,
-            "{expression}"
-        );
-        assert!(
-            diagnostics.errors().is_empty(),
-            "{expression}: {:?}",
-            diagnostics.all()
-        );
-        let [unsupported] = diagnostics.unsupported_constructs() else {
-            panic!("{expression}: {:?}", diagnostics.all());
-        };
-        assert_eq!(
-            unsupported.message, "a string operand in a concatenation is not supported yet",
-            "{expression}"
-        );
-        // The range is the operand `S`, and not the whole concatenation.
-        let offset = node.text_range().start.as_usize();
-        let text = &node.text()[unsupported.range.start.as_usize() - offset
-            ..unsupported.range.end.as_usize() - offset];
-        assert_eq!(text, "S", "{expression}");
+fn a_string_operand_makes_a_concatenation_a_string() {
+    let scope = scope_of_sv(
+        "localparam string S = \"ab\"; localparam string E = \"\"; \
+         localparam string T = {S}; localparam string U = {S, \"c\"}; localparam V = {S, \"c\"}; \
+         localparam string W = {\"A\", S}; localparam string X = {S, 8'h41}; \
+         localparam string N = {S, 32'h41}; localparam string Y = {S, E}; \
+         localparam string Z = {E, \"x\"}; localparam string Q = {E}; \
+         localparam string O = {8'h00, S, 8'h00}; localparam string K = {S, 8'h00}; \
+         localparam string Inner0 = {16'h6100, S}; localparam string Tail0 = 16'h6100; \
+         localparam byte B = \"!\"; localparam string P = {S, B}; \
+         localparam string Rep = {2{S}}; localparam string Triple = {2{S, \"c\"}}; \
+         localparam string Twice = {S, S}; localparam string Upper = {S.toupper(), \"x\"}; \
+         localparam string Mixed = {\"ab\", 8'h41, S};",
+    );
+    for text in [
+        "{S}",
+        "{S, \"c\"}",
+        "{\"A\", S}",
+        "{S, 8'h41}",
+        "{E}",
+        "{2{S}}",
+        "{2{S, \"c\"}}",
+    ] {
+        assert_eq!(typed_sv(&scope, text), DataType::String, "{text}");
     }
-
-    // A real operand is an error of the design at the operand.
-    let mut diagnostics = Diagnostics::new();
+    for (name, text) in [
+        ("T", "ab"),
+        ("U", "abc"),
+        ("V", "abc"),
+        ("W", "Aab"),
+        ("X", "abA"),
+        ("N", "abA"),
+        ("Y", "ab"),
+        ("Z", "x"),
+        ("Q", ""),
+        ("O", "ab"),
+        ("K", "ab"),
+        ("Inner0", "aab"),
+        ("Tail0", "a"),
+        ("P", "ab!"),
+        ("Rep", "abab"),
+        ("Triple", "abcabc"),
+        ("Twice", "abab"),
+        ("Upper", "ABx"),
+        ("Mixed", "abAab"),
+    ] {
+        assert_eq!(eval_sv(&scope, name).as_str(), Some(text), "{name}");
+    }
+    // A parameter with no written type takes the string of its expression.
+    assert_eq!(scope.get("V").unwrap().ty(), Some(&DataType::String));
+    assert_eq!(eval_sv(&scope, "Q.len()").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "Q == E").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "Z.getc(0)").to_i128(), Some(120));
+    assert_eq!(eval_sv(&scope, "U.getc(1)").to_i128(), Some(98));
+    assert_eq!(eval_sv(&scope, "{S, \"c\"} == \"abc\""), bit_value(true));
     assert_eq!(
-        typed_sv_diags(&scope, "{R, 4'hF}", &mut diagnostics),
-        DataType::Error
+        eval_sv(&scope, "{S, \"c\"} == {\"a\", \"bc\"}"),
+        bit_value(true)
     );
-    assert!(diagnostics.unsupported_constructs().is_empty());
-    let [error] = diagnostics.errors() else {
-        panic!("{:?}", diagnostics.all());
-    };
+    assert_eq!(eval_sv(&scope, "U == {S, \"c\"}"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "{S, \"c\"} == S"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "{S, E} == \"ab\""), bit_value(true));
+    assert_eq!(eval_sv(&scope, "{E, \"x\"} != \"x\""), bit_value(false));
+    assert_eq!(hex(&eval_sv(&scope, "24'({S, \"c\"})")), "24'h616263");
     assert_eq!(
-        error.message,
-        "an operand of a concatenation shall be integral, and this is a real"
+        eval_sv(&scope, "int'({S, \"c\"})"),
+        Value::int(0x616263, 32, Sign::Signed)
     );
-    // A string literal stands for its bytes.
+    assert_eq!(hex(&eval_sv(&scope, "16'({\"\", S})")), "16'h6162");
+    assert_eq!(
+        eval_in_sv(&scope, "{S, \"c\"}", "string s").as_str(),
+        Some("abc")
+    );
+    assert_eq!(
+        eval_in_sv(&scope, "24'({S, \"c\"})", "logic [23:0] v").to_i128(),
+        Some(0x616263)
+    );
+    // A string literal alone stands for its bytes, and an integral value
+    // without a string operand is joined as bits.
     assert_eq!(
         typed_sv(&scope, "{\"ab\", 8'h41}"),
         DataType::vector(24, Sign::Unsigned)
+    );
+    assert_eq!(hex(&eval_sv(&scope, "{\"\", \"a\", 8'h41}")), "24'h006141");
+    // The type is read from a variable that has no value.
+    let runtime = scope_of_sv("string s; byte b;");
+    assert_eq!(typed_sv(&runtime, "{s, \"c\"}"), DataType::String);
+    assert_eq!(typed_sv(&runtime, "{b, s}"), DataType::String);
+    assert_eq!(typed_sv(&runtime, "{2{s}}"), DataType::String);
+    assert_eq!(
+        typed_sv(&runtime, "{b, \"c\"}"),
+        DataType::vector(16, Sign::Unsigned)
+    );
+
+    // An integral target takes it only by an explicit conversion, as it
+    // takes a string (§6.16, §10.8), a string target takes it, and a
+    // select after it names no bit, since a string has none to select.
+    one_error_at(
+        "localparam string S = \"ab\"; localparam [23:0] V = {S, \"c\"};",
+        "{S, \"c\"}",
+        "`{S, \"c\"}` is a value of type `string`, and the target has type `logic [23:0]`",
+    );
+    one_error_at(
+        "localparam string S = \"ab\"; localparam int N = {S, \"c\"};",
+        "{S, \"c\"}",
+        "is a value of type `string`, and the target has type `int`",
+    );
+    one_error_at(
+        "localparam string S = \"ab\"; localparam V = {S, \"c\"}[23:16];",
+        "[23:16]",
+        "`string` has no bits to select",
+    );
+    // A real operand is an error of the design at the operand, and an
+    // unsized number is one where it stands.
+    one_error_at(
+        "localparam string S = \"ab\"; localparam real R = 1.5; localparam X = {S, R};",
+        "R",
+        "an operand of a concatenation shall be integral, and this is a real",
+    );
+    one_error_at(
+        "localparam real R = 1.5; localparam string S = \"ab\"; localparam X = {R, S};",
+        "R",
+        "an operand of a concatenation shall be integral, and this is a real",
+    );
+    one_error_at(
+        "localparam string S = \"ab\"; localparam X = {S, 5};",
+        "5",
+        "an operand of a concatenation shall be sized",
+    );
+}
+
+/// A string a concatenation builds is bounded as a value is: no more than
+/// 1,048,576 bits of characters, the widest a value may be, and a
+/// replication of one as well.
+#[test]
+fn a_string_concatenation_is_bounded_as_a_value_is() {
+    // 65536 bytes fit twice over; a byte more does not.
+    let scope = scope_of_sv(
+        "localparam string A = {65536{\"a\"}}; localparam string B = {65536{\"b\"}}; \
+         localparam string Both = {A, B}; localparam string Twice = {131072{\"d\"}}; \
+         localparam string E = \"e\";",
+    );
+    let mut diagnostics = Diagnostics::new();
+    let length = |text: &str, diagnostics: &mut Diagnostics| {
+        eval_sv_diags(&scope, text, diagnostics).and_then(|value| value.to_i128())
+    };
+    assert_eq!(length("Both.len()", &mut diagnostics), Some(131072));
+    assert_eq!(length("Twice.len()", &mut diagnostics), Some(131072));
+    assert!(diagnostics.all().is_empty(), "{:?}", diagnostics.all());
+    for text in [
+        "{Both, 8'h00}",
+        "{8'h00, Both}",
+        "{1048576'd0, 8'h00, Both}",
+    ] {
+        assert_eq!(eval_sv(&scope, text), eval_sv(&scope, "Both"), "{text}");
+    }
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "{1048576'd0, 8'h00}", &mut diagnostics).is_none());
+    assert_eq!(diagnostics.messages(), ["the concatenation is too wide"]);
+    for (text, what, bits) in [
+        ("{Both, 8'h41}", "the concatenation", 8 * 131073),
+        ("{8'h41, Both}", "the concatenation", 8 * 131073),
+        ("{A, B, \"c\"}", "the concatenation", 8 * 131073),
+        ("{131073{E}}", "the replication", 8 * 131073),
+        ("{131073{A}}", "the replication", 8_u128 * 131073 * 65536),
+        ("{Both, Both}", "the concatenation", 8_u128 * 131072 * 2),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, text, &mut diagnostics).is_none(),
+            "{text} is too long to read"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{text}: {:?}", diagnostics.all())
+        };
+        assert_eq!(
+            error.message,
+            format!("{what} would be {bits} bits wide: the widest a value may be is 1048576"),
+            "{text}"
+        );
+    }
+}
+
+/// A concatenation with an operand of the string type in a constant
+/// function joins the string of a local, of an argument and of an element
+/// or a member of one, as it does a constant's (IEEE 1800-2017 §6.16,
+/// §11.4.12, §13.4), and a string grows by it in a loop. An integral
+/// target takes it only by an explicit conversion, as it takes a string.
+#[test]
+fn a_string_concatenation_in_a_constant_function() {
+    let scope = scope_of_sv(
+        "localparam string S = \"ab\"; localparam string E = \"\"; \
+         typedef struct { string name; int n; } item_t; \
+         function automatic int sc_local(); string s = \"ab\"; string t; t = {s, \"c\"}; \
+         return t.len() * 100 + t.getc(0); endfunction \
+         function automatic int sc_arg(input string a); return {a, \"c\"} == \"abc\"; endfunction \
+         function automatic int sc_two(input string a, input string b); string t; t = {a, \"-\", b}; \
+         return t.len() * 1000 + t.getc(0); endfunction \
+         function automatic int sc_grow(input string a); string s; s = a; s = {s, s}; s = {s, s}; \
+         return s.len(); endfunction \
+         function automatic int sc_loop(input int n); string s; int i; \
+         for (i = 0; i < n; i++) s = {s, \"ab\"}; return s.len(); endfunction \
+         function automatic int sc_replicated(input string a); string t; t = {3{a}}; return t.len(); endfunction \
+         function automatic int sc_empty(input string a); string t; t = {a, \"\"}; return t.len(); endfunction \
+         function automatic int sc_byte(input string a); byte c = \"C\"; string t; t = {a, c, \"d\"}; \
+         return t.len() * 100 + t.getc(1); endfunction \
+         function automatic int sc_select(); string t = \"xy\"; string u; u = {t, \"z\"}; return u.getc(2); endfunction \
+         function automatic int sc_member(); string t; item_t it; it.name = \"ab\"; t = {it.name, \"c\"}; \
+         return t.len(); endfunction \
+         function automatic int sc_element(); string names[2]; string t; names[1] = \"ab\"; t = {names[1], \"c\"}; \
+         return t.len(); endfunction \
+         function automatic int sc_compare(input string a); string t; t = {a, \"c\"}; \
+         return (t == \"abc\") * 10 + (t == a); endfunction \
+         function automatic int sc_cast(input string a); return 24'({a, \"c\"}); endfunction \
+         function automatic int sc_named_cast(input string a); return int'({a, \"c\"}); endfunction \
+         function automatic int sc_literal(input string a); string t; t = {\"x\", a}; return t.getc(0); endfunction \
+         function automatic int sc_whole(input string a); string t; t = {a, \"cd\"}; t = {t}; \
+         return t.len() * 10 + (t == \"abcd\"); endfunction",
+    );
+    for (call, expected) in [
+        ("sc_local()", 397),
+        ("sc_arg(S)", 1),
+        ("sc_arg(E)", 0),
+        ("sc_two(S, E)", 3000 + 97),
+        ("sc_two(E, S)", 3045),
+        ("sc_grow(\"ab\")", 8),
+        ("sc_grow(E)", 0),
+        ("sc_loop(5)", 10),
+        ("sc_loop(0)", 0),
+        ("sc_replicated(S)", 6),
+        ("sc_replicated(E)", 0),
+        ("sc_empty(E)", 0),
+        ("sc_byte(S)", 498),
+        ("sc_select()", 122),
+        ("sc_member()", 3),
+        ("sc_element()", 3),
+        ("sc_compare(S)", 10),
+        ("sc_cast(S)", 0x616263),
+        ("sc_named_cast(S)", 6382179),
+        ("sc_literal(S)", 120),
+        ("sc_whole(S)", 41),
+    ] {
+        assert_eq!(eval_sv(&scope, call).to_i128(), Some(expected), "{call}");
+        assert_eq!(typed_sv(&scope, call), DataType::int(), "{call}");
+    }
+    one_error_at(
+        "function automatic int sc_int(); string s = \"ab\"; int n; n = {s, \"c\"}; return n; endfunction \
+         localparam P = sc_int();",
+        "{s, \"c\"}",
+        "is a value of type `string`",
+    );
+    // A string that grows past the bound is an error where it grows.
+    let long = scope_of_sv(
+        "localparam string A = {65536{\"a\"}}; \
+         function automatic int sc_too_long(); string s = A; s = {s, s}; s = {s, \"x\"}; return s.len(); endfunction",
+    );
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&long, "sc_too_long()", &mut diagnostics).is_none());
+    assert_eq!(
+        diagnostics.errors()[0].message,
+        "the concatenation would be 1048584 bits wide: the widest a value may be is 1048576"
     );
 }
 
@@ -12891,4 +13119,250 @@ fn casting_an_aggregate_is_reported() {
 fn struct_member_defaults_are_reported() {
     let errors = declaration_errors("typedef struct { int i = 9; } field_t;");
     assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+/// A count past what the bits of a string can hold is over the widest value
+/// as a count just past it is, and is no overflow.
+#[test]
+fn a_string_replication_count_past_every_width_is_reported_not_overflowed() {
+    let scope = scope_of_sv("localparam string E = \"e\";");
+    for text in [
+        "{128'h7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff{E}}",
+        "{128'h2000_0000_0000_0000_0000_0000_0000_0000{E}}",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, text, &mut diagnostics).is_none(),
+            "{text}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{text}: {:?}", diagnostics.all())
+        };
+        assert!(
+            error.message.starts_with("the replication would be "),
+            "{text}: {}",
+            error.message
+        );
+    }
+}
+
+/// An integral operand converted to a string is aligned at bit zero: a
+/// short group of bits is the high end of the first byte (§6.16).
+#[test]
+fn a_partial_byte_of_an_integral_operand_is_padded_at_the_high_end() {
+    let scope = scope_of_sv("localparam string E = \"\"; localparam string T = 9'h041;");
+    for text in ["{E, 9'h041}", "{E, 12'h041}", "T"] {
+        let value = eval_sv(&scope, text);
+        assert_eq!(value.as_str(), Some("A"), "{text}");
+    }
+    assert_eq!(eval_sv(&scope, "{E, 13'h1041}").as_str(), Some("\u{10}A"));
+}
+
+/// A string replication takes a count that is not constant and is typed
+/// `string` without a value; a packed one still needs a constant count.
+#[test]
+fn a_string_replication_with_a_runtime_count_is_typed_without_a_value() {
+    let scope = scope_of_sv(
+        "int n; string v; localparam N = 2; localparam logic [3:0] V = 4'b1010; \
+         function automatic int k(); return 3; endfunction \
+         function automatic int copies(); return $urandom(); endfunction \
+         function automatic int with_default(int i = $urandom()); return i; endfunction \
+         function automatic int bad(); return missing; endfunction \
+         function automatic int bad_width(); return V[0 +: $time()]; endfunction",
+    );
+    for text in [
+        "{n{v}}",
+        "{n{\"Q\"}}",
+        "{n+1{\"Q\", (\"R\")}}",
+        "{$urandom(){\"Q\"}}",
+        "{copies(){\"Q\"}}",
+        "{copies()+1{\"Q\", \"R\"}}",
+        "{with_default(){\"Q\"}}",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::String,
+            "{text}"
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    for (text, width) in [("{N{\"Q\"}}", 16), ("{k(){\"Q\"}}", 24)] {
+        assert_eq!(
+            typed_sv(&scope, text),
+            DataType::vector(width, Sign::Unsigned)
+        );
+    }
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "{n{8'h41}}", &mut diagnostics),
+        DataType::Error
+    );
+    assert!(diagnostics.errors()[0]
+        .message
+        .contains("`n` is a variable"));
+    for (text, message) in [
+        ("{copies(1){\"Q\"}}", "argument"),
+        ("{bad(){\"Q\"}}", "missing"),
+        ("{bad_width(){\"Q\"}}", "not a constant system function"),
+        ("{$realtime(){\"Q\"}}", "not an integer"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::Error,
+            "{text}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|error| error.contains(message)),
+            "{text}: {diagnostics:?}"
+        );
+    }
+    one_error_at(
+        "function automatic int packed_count(int n); return {n{8'h41}}; endfunction localparam T = packed_count(2);",
+        "n",
+        "is a variable",
+    );
+    one_error_at("int n; localparam T = {n{\"Q\"}};", "n", "is a variable");
+    one_error_at(
+        "function automatic int copies(); return $urandom(); endfunction localparam T = {copies(){\"Q\"}};",
+        "$urandom()",
+        "not a constant system function",
+    );
+}
+
+#[test]
+fn a_string_replication_count_is_checked_before_building_the_string() {
+    let decl = "localparam string S = \"X\";";
+    for count in [
+        "128'h8000_0000_0000_0000_0000_0000_0000_0000",
+        "129'h1_0000_0000_0000_0000_0000_0000_0000_0000",
+    ] {
+        let expr = format!("{{{count}{{S}}}}");
+        one_error_at(
+            &format!("{decl} localparam T = {expr};"),
+            &expr,
+            "the replication would be",
+        );
+    }
+    for count in ["1'bx", "1'bz"] {
+        one_error_at(
+            &format!("{decl} localparam T = {{{count}{{S}}}};"),
+            count,
+            "x or z",
+        );
+    }
+}
+
+#[test]
+fn a_string_replication_can_produce_an_empty_string() {
+    let scope = scope_of_sv(
+        "localparam string S = \"X\"; localparam T = {0{S}}; localparam U = {129'd2{S}}; \
+         localparam string E = \"\"; localparam V = {129'h1_0000_0000_0000_0000_0000_0000_0000_0000{E}}; \
+         function automatic int copies(int n, string s); string t = {n{s}}; return t.len(); endfunction \
+         function automatic int letters(int n, string expected); string t = {n{\"Q\"}}; return t == expected; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "T").as_str(), Some(""));
+    assert_eq!(eval_sv(&scope, "U").as_str(), Some("XX"));
+    assert_eq!(eval_sv(&scope, "V").as_str(), Some(""));
+    assert_eq!(eval_sv(&scope, "copies(0, S)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "copies(1, S)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "letters(3, \"QQQ\")").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "letters(0, \"\")").to_i128(), Some(1));
+}
+
+/// Only `<`, `<=`, `>` and `>=` of strings are reported as a relational
+/// comparison not read; the case and wildcard equalities are not.
+#[test]
+fn only_a_relational_operator_of_strings_is_a_relational_comparison() {
+    let scope = scope_of_sv("localparam string S = \"hi\"; localparam string U = \"ho\";");
+    for (operator, relational) in [
+        ("<", true),
+        ("<=", true),
+        (">", true),
+        (">=", true),
+        ("===", false),
+        ("!==", false),
+        ("==?", false),
+        ("!=?", false),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let text = format!("S {operator} U");
+        let _ = eval_sv_diags(&scope, &text, &mut diagnostics);
+        let said = diagnostics
+            .all()
+            .iter()
+            .any(|item| item.message.contains("a relational comparison of strings"));
+        assert_eq!(said, relational, "{text}: {:?}", diagnostics.all());
+    }
+}
+
+#[test]
+fn string_relations_accept_literals_and_reject_integral_expressions() {
+    let scope = scope_of_sv("localparam string S = \"ab\"; int n;");
+    for text in ["S < S", "S < \"c\"", "(\"c\") >= S"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::Error
+        );
+        assert!(diagnostics.errors().is_empty(), "{text}: {diagnostics:?}");
+        let [unsupported] = diagnostics.unsupported_constructs() else {
+            panic!("{text}: {diagnostics:?}");
+        };
+        assert!(unsupported
+            .message
+            .contains("a relational comparison of strings"));
+    }
+    for text in ["S < n", "n >= S", "S > 8'h63"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::Error
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{text}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{text}: {diagnostics:?}");
+        };
+        assert!(error.message.contains("needs integral or real operands"));
+    }
+    assert_eq!(eval_sv(&scope, "S == 16'h6162"), bit_value(true));
+}
+
+#[test]
+fn a_string_concatenation_or_replication_can_be_indexed_by_character() {
+    let scope = scope_of_sv("localparam string S = \"ab\"; string v; int n; byte unsigned b;");
+    let byte_type = typed_sv(&scope, "b");
+    assert_eq!(typed_sv(&scope, "{v, \"Q\"}[n]"), byte_type);
+    assert_eq!(typed_sv(&scope, "{n{\"Q\"}}[n]"), byte_type);
+    for (text, expected) in [
+        ("{S, \"Q\"}[0]", 97),
+        ("{S, \"Q\"}[1]", 98),
+        ("{S, 8'hff}[2]", 255),
+        ("{2{S}}[2]", 97),
+        ("{S, \"Q\"}[3]", 0),
+        ("{2{S}}[-1]", 0),
+        ("{0{S}}[0]", 0),
+        ("{S, \"Q\"}[1'bx]", 0),
+    ] {
+        assert_eq!(typed_sv(&scope, text), byte_type, "{text}");
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    assert_eq!(eval_sv(&scope, "int'({S, 8'hff}[2])").to_i128(), Some(255));
+    one_error_at(
+        "localparam string S = \"ab\"; localparam V = {2{S}}[1.5];",
+        "1.5",
+        "not an integer",
+    );
+    one_error_at(
+        "localparam string S = \"ab\"; localparam V = {2{S}}[0+:1];",
+        "[0+:1]",
+        "`string` has no bits to select",
+    );
 }

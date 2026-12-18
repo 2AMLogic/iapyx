@@ -67,8 +67,8 @@ const PROBES: [Probe; 27] = [
     },
     Probe {
         section: "§6.16",
-        construct: "a string operand of a concatenation",
-        source: "localparam string S = \"ab\"; localparam T = {S};",
+        construct: "a relational comparison of strings",
+        source: "localparam string S = \"ab\"; localparam C = S < \"ac\";",
     },
     Probe {
         section: "§5.6.3, §20.6.2, §20.9",

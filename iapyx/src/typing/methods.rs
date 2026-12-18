@@ -554,7 +554,7 @@ fn second_int(args: &[Option<Value>]) -> i128 {
 
 /// The byte at `index` of a string (IEEE 1800-2017 §6.16.3): 0 when the
 /// index is negative or past the end of the string.
-fn getc(bytes: &[u8], index: i128) -> u8 {
+pub(super) fn getc(bytes: &[u8], index: i128) -> u8 {
     usize::try_from(index)
         .ok()
         .and_then(|index| bytes.get(index).copied())
