@@ -3942,7 +3942,7 @@ impl Builder {
                     ) {
                         let read = self.config_read_in(scope, &selected, &argument);
                         if let Some(actual) = self.type_actual(file, &argument) {
-                            let read_in = self.config_name(
+                            self.config_name(
                                 &read,
                                 selected.cell,
                                 file,
@@ -3952,9 +3952,13 @@ impl Builder {
                                     this.references.push(reference);
                                 },
                             );
-                            if read_in {
-                                self.typed.push(actual);
+                            // `config_name` records the name's reference
+                            // last: what is not a type has no target.
+                            if let Some(reference) = self.references.pop() {
+                                let reference = self.checked_type(reference);
+                                self.references.push(reference);
                             }
+                            self.typed.push(actual);
                         }
                     }
                 }
@@ -4304,7 +4308,6 @@ impl Builder {
     /// `scopes` (IEEE 1800 §33.4.3), `resolve` reading it starting in one. One
     /// scope is read as it is; several, the parents of the instances of a
     /// cell clause's cell, are each read by [`Self::config_name_in_each`].
-    /// Whether a scope resolved the name.
     fn config_name(
         &mut self,
         scopes: &[ScopeId],
@@ -4312,12 +4315,12 @@ impl Builder {
         file: FileId,
         node: &SyntaxNode,
         resolve: impl Fn(&mut Self, ScopeId),
-    ) -> bool {
+    ) {
         let [scope] = scopes else {
-            return self.config_name_in_each(scopes, cell, file, node, resolve);
+            self.config_name_in_each(scopes, cell, file, node, resolve);
+            return;
         };
         resolve(self, *scope);
-        true
     }
 
     /// The name `node`, resolved starting in each scope of `scopes` (IEEE
@@ -4328,7 +4331,7 @@ impl Builder {
     /// diagnostics of a scope that resolves the name are kept unless one
     /// repeats an earlier scope's; a scope where the name does not resolve
     /// has its own replaced by [`Self::config_unresolved`], which names the
-    /// scopes. Whether a scope resolved the name.
+    /// scopes.
     fn config_name_in_each(
         &mut self,
         scopes: &[ScopeId],
@@ -4336,7 +4339,7 @@ impl Builder {
         file: FileId,
         node: &SyntaxNode,
         resolve: impl Fn(&mut Self, ScopeId),
-    ) -> bool {
+    ) {
         let mut read = Vec::new();
         for &scope in scopes {
             let references = self.references.len();
@@ -4360,7 +4363,6 @@ impl Builder {
             .filter(|(_, own, _, _)| *own == Some(false))
             .map(|(scope, _, _, _)| *scope)
             .collect();
-        let resolved = read.iter().any(|(_, own, _, _)| *own == Some(true));
         let mut reported = Vec::new();
         for (index, (_, own, produced, found)) in read.into_iter().enumerate() {
             if references == Some(index) {
@@ -4379,7 +4381,6 @@ impl Builder {
             let message = self.config_unresolved(node, cell, scopes, &unresolved_in);
             self.error(file, node.text_range(), message);
         }
-        resolved
     }
 
     /// The diagnostic of a name of an override that a scope of `scopes` does
@@ -5967,6 +5968,7 @@ impl Builder {
             return;
         };
         let reference = self.type_reference(scope, file, &actual);
+        let reference = self.checked_type(reference);
         self.typed.push(actual);
         self.references.push(reference);
     }
@@ -6002,25 +6004,23 @@ impl Builder {
     }
 
     /// What the type `actual` of an override resolves to, read starting in
-    /// `scope`: something that is not a type is reported (§6.20.3).
+    /// `scope`: something that is not a type is reported, and keeps its
+    /// target until [`Self::checked_type`] reads it (§6.20.3).
     fn type_reference(&mut self, scope: ScopeId, file: FileId, actual: &SyntaxNode) -> Reference {
         let parsed = path::parse(actual);
         let Resolved {
-            mut target,
+            target,
             instance,
-            mut sites,
+            sites,
             ..
         } = self.resolve_path(scope, file, actual, &parsed, PathUse::Value, None);
-        let wrong_kind = target.and_then(|target| self.require_type(target).err());
-        if let Some(kind) = wrong_kind {
+        if let Some(kind) = target.and_then(|target| self.require_type(target).err()) {
             let name = parsed.text();
             let range = parsed
                 .segments
                 .last()
                 .map_or(actual.text_range(), |segment| segment.node.text_range());
             self.error(file, range, format!("`{name}` is {kind}, not a type"));
-            target = None;
-            sites.clear();
         }
         Reference {
             node: actual.clone(),
@@ -6030,6 +6030,20 @@ impl Builder {
             instance,
             sites,
         }
+    }
+
+    /// The reference of a type an override is given, with no target when what
+    /// the name resolved to is not a type, which was reported where the name
+    /// was read (§6.20.3).
+    fn checked_type(&self, mut reference: Reference) -> Reference {
+        if reference
+            .target
+            .is_some_and(|target| self.require_type(target).is_err())
+        {
+            reference.target = None;
+            reference.sites.clear();
+        }
+        reference
     }
 
     /// A bare `.x` connection reads `x` in the instantiating scope (IEEE 1800

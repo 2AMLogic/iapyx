@@ -6317,6 +6317,34 @@ fn a_cell_clause_override_is_resolved_starting_in_the_parent_scope_of_each_insta
         "TT",
         &["`TT` is not declared in module `mid`: "],
     );
+    // Declared by neither parent: reported once. A parameter of one parent
+    // is not a type there, and is not declared in the other.
+    error_at(
+        &typed
+            .replace("parameter type TT = bit; ", "")
+            .replace("parameter type TT = int; ", ""),
+        3,
+        "TT",
+        &["`TT` is not declared in module `top` or module `mid`: "],
+    );
+    let rendered = rendered(&resolve(
+        &typed
+            .replace("parameter type TT = bit;", "parameter TT = 1;")
+            .replace("parameter type TT = int; ", ""),
+    ));
+    assert_eq!(rendered.len(), 2, "{rendered:#?}");
+    assert!(
+        rendered
+            .iter()
+            .any(|line| line.contains("is a parameter, not a type")),
+        "{rendered:#?}"
+    );
+    assert!(
+        rendered
+            .iter()
+            .any(|line| line.contains("`TT` is not declared in module `mid`: ")),
+        "{rendered:#?}"
+    );
 }
 
 #[test]
