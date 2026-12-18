@@ -378,6 +378,39 @@ fn elsif_takes_a_constant_expression_with_macros_expanded() {
 }
 
 #[test]
+fn an_unsized_integer_or_real_above_32_bits_is_not_read_as_a_width() {
+    let memory = Memory::default();
+    for condition in [
+        "5000000000 > 1",
+        "5000000000 - 1 == 4999999999",
+        "5000000000.0 > 1",
+        "4294967295 > 1",
+        "33'd5000000000 > 1",
+    ] {
+        let out = memory.one(&format!(
+            "`ifdef NOPE\n`elsif ({condition})\nwire taken;\n`endif\n"
+        ));
+        assert!(!out.has_errors(), "{condition}: {:?}", out.diagnostics);
+        assert_eq!(squeezed(&out.text), "wire taken;", "{condition}");
+    }
+    assert_eq!(
+        memory.errors("`ifdef NOPE\n`elsif (5000000000'd1 > 0)\n`endif\n"),
+        ["top.v:2:1: error: in this `elsif`: a literal is too wide"]
+    );
+    assert_eq!(
+        memory.errors(concat!(
+            "`ifdef NOPE\n",
+            "`elsif (170141183460469231731687303715884105728 > 1)\n",
+            "`endif\n"
+        )),
+        [concat!(
+            "top.v:2:1: error: in this `elsif`: integer literal ",
+            "`170141183460469231731687303715884105728` is too large"
+        )]
+    );
+}
+
+#[test]
 fn includes_are_inlined_and_found_by_the_search_order() {
     let text = concat!(
         "`include \"sub/a.vh\"\n",
