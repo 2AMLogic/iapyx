@@ -518,7 +518,7 @@ fn string_result(method: StringMethod, bytes: &[u8], args: &[Option<Value>]) -> 
         | StringMethod::Bintoa
         | StringMethod::Realtoa => unreachable!("a method that writes its string gives no value"),
         StringMethod::Len => Value::int(bytes.len() as i128, 32, Sign::Signed),
-        StringMethod::Getc => Value::int(i128::from(getc(bytes, int_of(args))), 8, Sign::Signed),
+        StringMethod::Getc => string_byte(getc(bytes, int_of(args))),
         StringMethod::Toupper => Value::Str(fold_case(bytes, true)),
         StringMethod::Tolower => Value::Str(fold_case(bytes, false)),
         StringMethod::Compare | StringMethod::Icompare => {
@@ -559,6 +559,16 @@ pub(super) fn getc(bytes: &[u8], index: i128) -> u8 {
         .ok()
         .and_then(|index| bytes.get(index).copied())
         .unwrap_or(0)
+}
+
+/// A byte read from a string, as both spellings read it: `getc` returns a
+/// `byte` (IEEE 1800-2017 §6.16.3), an index of a string returns a byte and
+/// is equivalent to `getc` (§6.16, Table 6-9), and `byte` is signed
+/// (§6.11.1). A byte at or above 0x80 is negative, and a wider type takes
+/// it extended with its sign bit (§6.11.2). Its type is the type of the
+/// `byte` keyword, `VectorType::scalar(ElementType::Byte)`.
+pub(super) fn string_byte(byte: u8) -> Value {
+    Value::int(i128::from(byte), 8, Sign::Signed)
 }
 
 /// A copy of the string with its ASCII letters in the other case
