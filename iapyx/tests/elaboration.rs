@@ -10447,3 +10447,75 @@ fn a_relation_of_two_strings_is_unread_in_an_initializer_and_read_in_a_constant_
     assert_eq!(top_parameter(&found, "M"), Some(Const::int(0, 32, true)));
     assert_eq!(top_parameter(&found, "K"), Some(Const::int(1, 32, true)));
 }
+
+#[test]
+fn an_instance_array_written_as_a_size_elaborates_from_zero() {
+    // "[size] becomes the same as [0:size-1]" (IEEE 1800-2017 §7.4.2).
+    let found = systemverilog(
+        "module leaf; wire q; endmodule
+module top;
+  leaf sized[3](), descending[2:0]();
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for path in [
+        "top.sized[0]",
+        "top.sized[2]",
+        "top.descending[0]",
+        "top.descending[2]",
+    ] {
+        assert!(found.design.find(path).is_some(), "{path}");
+    }
+    assert!(found.design.find("top.sized[3]").is_none());
+    // A size that is not positive declares no element.
+    let found = systemverilog(
+        "module leaf; wire q; endmodule
+module top; leaf none[0](); endmodule",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:2:22: an instance array whose size is not positive".to_owned()],
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn instance_array_size_shorthand_is_specific_to_systemverilog() {
+    let source = concat!(
+        "module leaf; endmodule\n",
+        "module top; wire q, a;\n",
+        "  leaf u[3](), v[2:0]();\n",
+        "  buf b[3](q, a), c[2:0](q, a);\n",
+        "endmodule"
+    );
+    for (found, shorthand) in [(plain(source), false), (systemverilog(source), true)] {
+        let errors = problems(&found, Severity::Error);
+        let missing_bounds: Vec<_> = errors
+            .iter()
+            .filter(|error| error.contains("an instance array without both its bounds"))
+            .map(String::as_str)
+            .collect();
+        if shorthand {
+            assert!(missing_bounds.is_empty(), "{}", found.render());
+        } else {
+            assert_eq!(
+                missing_bounds,
+                [
+                    "top.v:3:9: an instance array without both its bounds",
+                    "top.v:4:8: an instance array without both its bounds",
+                ]
+            );
+        }
+        for index in 0..3 {
+            for name in ["u", "b"] {
+                let path = format!("top.{name}[{index}]");
+                assert_eq!(found.design.find(&path).is_some(), shorthand, "{path}");
+            }
+            for name in ["v", "c"] {
+                let path = format!("top.{name}[{index}]");
+                assert!(found.design.find(&path).is_some(), "{path}");
+            }
+        }
+    }
+}
