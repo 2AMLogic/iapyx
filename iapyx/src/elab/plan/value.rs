@@ -151,18 +151,13 @@ impl Value {
     }
 
     /// The value as `$display` writes it with `%0d`: an integer in decimal,
-    /// with its sign, and `x` or `z` for a value that is not two-state
-    /// (IEEE 1364-2005 §17.1.1.2).
+    /// with its sign (IEEE 1364-2005 §17.1.1.2), and, for a value that is
+    /// not two-state, [`unknown_letter`].
     pub fn format_decimal(&self) -> String {
         match self {
             Value::Int(bits, sign) => {
                 if !bits.is_two_state() {
-                    return if bits.to_bits().contains(&Bit::Z) && !bits.to_bits().contains(&Bit::X)
-                    {
-                        "z".to_owned()
-                    } else {
-                        "x".to_owned()
-                    };
+                    return unknown_letter(&bits.to_bits()).to_owned();
                 }
                 let negative = *sign == Sign::Signed
                     && bits.width() > 0
@@ -207,5 +202,26 @@ impl Value {
             }
             Value::Error => "<error>".to_owned(),
         }
+    }
+}
+
+/// The letter `$display` writes with `%0d` for the bits of a value that is
+/// not two-state, as Icarus Verilog 13.0 and Verilator 5.054 write it: `x`
+/// when every bit is `x`, `X` when some are, `z` when every bit is `z` and
+/// `Z` when some are and none is `x`, so that a value with `x` and `z`
+/// prints `X`.
+fn unknown_letter(bits: &[Bit]) -> &'static str {
+    let x_bits = bits.iter().filter(|&&bit| bit == Bit::X).count();
+    let z_bits = bits.iter().filter(|&&bit| bit == Bit::Z).count();
+    if x_bits > 0 {
+        if x_bits == bits.len() {
+            "x"
+        } else {
+            "X"
+        }
+    } else if z_bits == bits.len() {
+        "z"
+    } else {
+        "Z"
     }
 }
