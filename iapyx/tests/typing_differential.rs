@@ -552,6 +552,41 @@ fn systemverilog_cases() -> Vec<Case> {
         "AG_TYPED.tag",
         "AGXTK(3)",
         "AGXTK(0)",
+        // Elements of arrays that a replication in a positional pattern
+        // gives their values, alone, beside other values, in a nested
+        // pattern and in a local of a constant function.
+        "AGRPA[0]",
+        "AGRPA[1]",
+        "AGRPA[3]",
+        "AGRPA[1] + AGRPA[2]",
+        "$size(AGRPA)",
+        "AGRPB[0]",
+        "AGRPB[4]",
+        "AGRPB[2] + AGRPB[3]",
+        "AGRPC[0]",
+        "AGRPC[5]",
+        "AGRPC[4] * 10 + AGRPC[2]",
+        "AGRPD[7]",
+        "AGRPD[3]",
+        "AGRPD[4] + AGRPD[1]",
+        "$size(AGRPD)",
+        "AGRPE[0]",
+        "AGRPE[1]",
+        "AGRPF[1].a",
+        "AGRPF[0].c",
+        "AGRPF[1].b",
+        "AGRPG[1][1]",
+        "AGRPG[0][0] + AGRPG[1][0]",
+        "AGRPH[0]",
+        "AGRPH[1]",
+        "AGRPI[1]",
+        "AGRPI[3]",
+        "AGRJ2[1][1]",
+        "AGRJ2[0][1]",
+        "AGRJ3[1][0]",
+        "AGRK()",
+        "AGRL()",
+        "AGRM()",
         // Elements of packed arrays of an enum, a named vector, a signed
         // vector, an integer atom type and a packed union, and the bounds
         // and dimensions of the arrays.
@@ -794,7 +829,21 @@ const AGGREGATES: &str = "typedef struct { int a; byte b; logic [7:0] c; } agg_t
     function automatic int AGMW(); agg_t s = '{1, 2, 3}; agg_t t = '{9, 9, 9}; s = t; s.a = 5; \
     return s.a * 100 + s.b * 10 + s.c; endfunction \
     function automatic int AGMV(); agg_t s = '{1, 2, 3}; s.a = 5; s = '{9, 8, 7}; \
-    return s.a * 100 + s.b * 10 + s.c; endfunction";
+    return s.a * 100 + s.b * 10 + s.c; endfunction \
+    typedef struct { int a; byte b; int c; byte d; } agg_four_t; \
+    localparam int AGRPA[4] = '{2{1, 2}}; localparam int AGRPB[5] = '{1, 2{3, 4}}; \
+    localparam int AGRPC[6] = '{2{1, 2}, 3, 4}; localparam int AGRPD[8] = '{2{1, 2}, 2{3, 4}}; \
+    localparam byte AGRPE[4] = '{2{300, -1}}; localparam agg_t AGRPF[2] = '{2{'{5, 6, 8'hAA}}}; \
+    localparam int AGRPG[2][2] = '{2{'{7, 8}}}; localparam int AGRPH[2] = '{1'b1 ? 2 : 0{9}}; \
+    localparam logic [3:0] AGRPI[4] = '{2{9, '1}}; \
+    localparam int AGRJ2[2][2] = '{0: '{2{3}}, default: '{2{4}}}; \
+    localparam int AGRJ3[2][2] = '{default: '{2{5}}}; \
+    function automatic int AGRK(); int L[4] = '{2{1, 2}}; \
+    return L[0] * 1000 + L[1] * 100 + L[2] * 10 + L[3]; endfunction \
+    function automatic int AGRL(); agg_four_t S = '{2{5, 6}}; \
+    return S.a * 1000 + S.b * 100 + S.c * 10 + S.d; endfunction \
+    function automatic int AGRM(); int L[2][2] = '{2{'{3, 4}}}; \
+    return L[0][0] * 1000 + L[0][1] * 100 + L[1][0] * 10 + L[1][1]; endfunction";
 
 const SV_DECLARATIONS: &str = "typedef logic [7:0] byte_t; typedef logic [1:0][3:0] nib_t; \
     typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t; \

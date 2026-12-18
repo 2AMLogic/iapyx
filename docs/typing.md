@@ -87,7 +87,8 @@ An assignment pattern has the type of its target (IEEE 1800-2017 §10.9),
 so it is read where a target is known: at the top of an initializer, in
 [`Evaluator::evaluate`] and [`Evaluator::check_assignment`]. A positional
 pattern gives a fixed-size unpacked array or an unpacked struct one value
-per element or member; a keyed pattern gives a fixed-size unpacked array
+per element or member, with a replication `N { value, ... }` giving the
+values of its list `N` times over where it is written; a keyed pattern gives a fixed-size unpacked array
 the value of each `index: value` entry to the element its index names in
 the declared range, and the value of a `default` entry to every element no
 entry names. The declared element type applies to every entry, including
@@ -97,7 +98,11 @@ needs to fill an element. Each value takes the conversion of an assignment
 invalid index is diagnosed at its key, a repeated index at the second key,
 and a repeated `default` at the second `default` entry. A positional
 pattern with the wrong number of values or a keyed pattern with a missing
-element is diagnosed at the whole pattern. The other forms of pattern, and
+element is diagnosed at the whole pattern. The count of a replication is a
+constant, known, nonnegative integer, read before any value as the count of
+a replicated concatenation is (§11.4.12), and a count of zero gives no value
+where another entry gives one. A value of its list is read once for each
+type its copies give a value to, and each copy is charged. The other forms of pattern, and
 a pattern for a value of another type, are reported as unsupported at the
 element that has the form.
 
@@ -199,7 +204,7 @@ the errors of the language, with the range of the construct; the
 it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
-values without, a type key written with a select, a replication), patterns,
+values without, a type key written with a select), patterns,
 constants and `foreach` loops of dynamic, associative and queue types, the
 methods of strings and enums, `type ( ... )` as a data type,
 classes, interfaces, tagged unions, randomize, and any name or type in
