@@ -956,6 +956,20 @@ endmodule"#,
         "Icarus Verilog 13.0 prints 0; Verilator 5.054 gives the fixed width of 32 (IEEE 1800-2017 §20.7).",
     ),
     (
+        "array query of the declared bounds of a function return and a cast",
+        r#"module top;
+  function automatic logic [2:9] asc(input int n); return n; endfunction
+  function automatic logic [3:2][2:5] two(input int n); return '0; endfunction
+  function automatic int left_of(input int n); return $left(asc(n)); endfunction
+  parameter type pair_t = logic [3:2][2:5];
+  localparam int OUTER = $left(asc(1)), INNER = left_of(1);
+  localparam int CD = $dimensions(two(1)), KD = $dimensions(pair_t'(0));
+  wire [OUTER:INNER] w;
+  initial $display("%m outer=%0d inner=%0d cd=%0d kd=%0d", OUTER, INNER, CD, KD);
+endmodule"#,
+        "Icarus Verilog 13.0 prints 0 for all four values; Verilator 5.054 keeps the declared left bound of 2 and counts two dimensions for both operands (IEEE 1800-2017 §20.7).",
+    ),
+    (
         "array query of an empty string literal",
         r#"module top;
   localparam N = $size(""), B = $bits("");

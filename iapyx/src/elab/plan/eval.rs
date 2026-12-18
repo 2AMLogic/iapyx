@@ -159,6 +159,10 @@ impl Constant {
 pub struct Called {
     pub value: Value,
     pub two_state: Option<bool>,
+    /// The fixed dimensions of the declared return type, which the array
+    /// query functions read (IEEE 1800-2017 §20.7); `None` when the call
+    /// did not read the type or a dimension has no fixed bounds.
+    pub dimensions: Option<Dimensions>,
 }
 
 /// What an expression may ask of the scope it is written in.
@@ -204,6 +208,7 @@ pub trait Constants {
         Called {
             value: Value::Error,
             two_state: None,
+            dimensions: None,
         }
     }
 
@@ -219,6 +224,7 @@ pub trait Constants {
         Called {
             value: Value::Error,
             two_state: None,
+            dimensions: None,
         }
     }
 
@@ -2476,7 +2482,9 @@ fn call(cx: &mut Preparation<'_, impl Constants>, node: &SyntaxNode) -> (Value, 
                 State::FOUR_STATE,
             );
         }
-        let Called { value, two_state } = if cx.want_value {
+        let Called {
+            value, two_state, ..
+        } = if cx.want_value {
             cx.scope.constant_function(node, &call, name)
         } else {
             cx.scope.constant_function_type(node, &call, name)
@@ -2932,10 +2940,21 @@ fn array_query(
                     "the dimension shall be a positive constant",
                 );
             };
-            // In an untaken arm, an integral argument may be only the
-            // shape of a function's return value. The query's type does
-            // not depend on which dimension it reads.
-            if !cx.want_value && matches!(number, Value::Int(..)) {
+            // In an untaken arm, an integral argument that reads a
+            // function's result may be only the shape of that value. The
+            // query's type does not depend on which dimension it reads, and
+            // any other dimension is checked as in a taken arm.
+            if !cx.want_value
+                && matches!(number, Value::Int(..))
+                && std::iter::once(at.clone())
+                    .chain(at.descendants())
+                    .any(|inner| {
+                        inner.kind() == CALL
+                            && iapyx_syntax::ast::Call::from_syntax(inner)
+                                .callee()
+                                .is_some_and(|callee| !callee.is_system())
+                    })
+            {
                 return Value::int32(0);
             }
             match number.to_i128() {
@@ -2999,7 +3018,10 @@ fn queried_dimensions(
     if matches!(value, Value::Error) {
         return None;
     }
-    let dimensions = match declared_dimensions(cx.scope, &node) {
+    let declared = declared_dimensions(cx.scope, &node)
+        .or_else(|| call_dimensions(cx, &node))
+        .or_else(|| cast_dimensions(cx, &node));
+    let dimensions = match declared {
         Some(mut dimensions) => {
             // A select of an array of strings reads the width of the
             // string it selects, not that of the first one the array
@@ -3015,6 +3037,54 @@ fn queried_dimensions(
         None => Dimensions::of_value(&value),
     };
     Some(dimensions)
+}
+
+/// The declared dimensions of the return type of a call of a function, read
+/// without running its body; `None` for any other expression.
+fn call_dimensions(
+    cx: &mut Preparation<'_, impl Constants>,
+    node: &SyntaxNode,
+) -> Option<Dimensions> {
+    let node = unwrapped(node);
+    if node.kind() != CALL {
+        return None;
+    }
+    let call = iapyx_syntax::ast::Call::from_syntax(node.clone());
+    let callee = call.callee()?;
+    if callee.is_system() || callee.segments().count() != 1 {
+        return None;
+    }
+    let name = callee.name()?;
+    // A call that reported an error gave `Value::Error` and never reaches
+    // here, so reading its type again reports nothing a second time.
+    cx.scope
+        .constant_function_type(&node, &call, name)
+        .dimensions
+}
+
+/// The dimensions of the type a cast to a named type gives its operand.
+fn cast_dimensions(
+    cx: &mut Preparation<'_, impl Constants>,
+    node: &SyntaxNode,
+) -> Option<Dimensions> {
+    let node = unwrapped(node);
+    if node.kind() != CAST_EXPR {
+        return None;
+    }
+    let type_text: String = node
+        .children_with_tokens()
+        .filter(|element| !element.is_trivia())
+        .take_while(|element| element.kind() != APOSTROPHE)
+        .map(|element| match element {
+            SyntaxElement::Token(token) => token.text().to_owned(),
+            SyntaxElement::Node(inner) => inner.text().to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    match cx.scope.lookup(type_text.trim()) {
+        Some(Value::Type(ty)) => Some(Dimensions::of_type(&ty)),
+        _ => None,
+    }
 }
 
 /// The string a value holds, through the first elements of its arrays.

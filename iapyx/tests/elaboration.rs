@@ -9254,6 +9254,65 @@ fn array_queries_read_fixed_function_return_shapes_without_running_them() {
     );
 }
 
+/// A call and a cast to a type read the declared dimensions of that type,
+/// not those of the flattened value (IEEE 1800-2017 §20.7), and a lookup of
+/// them does not run the function.
+#[test]
+fn array_queries_keep_the_declared_bounds_of_returns_and_casts() {
+    let found = systemverilog(
+        r#"module top;
+      parameter type pair_t = logic [3:2][2:5];
+      function automatic logic [2:9] asc(input int n); return n; endfunction
+      function automatic logic [3:2][2:5] two(input int n); return '0; endfunction
+      function automatic int left_of(input int n); return $left(asc(n)); endfunction
+      localparam int OUTER = $left(asc(1)), INNER = left_of(1);
+      localparam int CD = $dimensions(two(1)), CS = $size(two(1)), CL = $left(two(1), 2);
+      localparam int KD = $dimensions(pair_t'(0)), KS = $size(pair_t'(0));
+      wire [OUTER:INNER] w;
+    endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("OUTER", 2),
+        ("INNER", 2),
+        ("CD", 2),
+        ("CS", 2),
+        ("CL", 2),
+        ("KD", 2),
+        ("KS", 2),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected, 32, true)),
+            "{name}"
+        );
+    }
+}
+
+/// A dimension that is statically invalid is diagnosed in an untaken
+/// branch as in a taken one (IEEE 1800-2017 §20.7).
+#[test]
+fn array_query_dimension_is_checked_in_an_untaken_branch() {
+    for text in [
+        "localparam [7:0] A = '1; localparam int X = 1 ? 4 : $size(A, 0);",
+        "localparam [7:0] A = '1; localparam int X = 1 ? 4 : $size(A, 2);",
+    ] {
+        let found = systemverilog(&format!("module top;\n{text}\nendmodule\n"));
+        assert!(
+            !problems(&found, Severity::Error).is_empty(),
+            "{text}: {}",
+            found.render()
+        );
+    }
+    let found = systemverilog(
+        "module top;\n\
+         localparam [7:0] A = '1;\n\
+         localparam int X = 1 ? 4 : $size(A, 1);\n\
+         endmodule\n",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
 #[test]
 fn array_queries_of_empty_strings_use_the_packed_string_width() {
     let found = systemverilog(

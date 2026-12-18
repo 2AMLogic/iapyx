@@ -988,6 +988,7 @@ impl RangeConstants<'_, '_> {
         eval::Called {
             value: result.value,
             two_state: result.two_state,
+            dimensions: result.dimensions,
         }
     }
 

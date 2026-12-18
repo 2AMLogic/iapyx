@@ -507,6 +507,21 @@ fn query_dimensions(mut ty: &DataType) -> (Vec<Dimension>, usize) {
     (dimensions, unpacked)
 }
 
+/// The fixed dimensions an array query reads of `ty`, as `(left, right)`
+/// bounds with the unpacked ones first, and how many are unpacked; `None`
+/// when a dimension has no fixed bounds.
+pub(crate) fn fixed_dimensions(ty: &DataType) -> Option<(Vec<(i128, i128)>, usize)> {
+    let (dimensions, unpacked) = query_dimensions(ty);
+    let ranges = dimensions
+        .iter()
+        .map(|dimension| match dimension {
+            Dimension::Fixed(range) => Some((range.left, range.right)),
+            Dimension::Unbounded => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((ranges, unpacked))
+}
+
 impl Evaluator<'_> {
     pub(crate) fn system_function(
         &mut self,
@@ -788,7 +803,15 @@ impl Evaluator<'_> {
                 .value
                 .and_then(|value| value.to_i128())
             {
-                Some(number) if number >= 1 => Some(number as usize),
+                Some(number) if number >= 1 => match usize::try_from(number) {
+                    Ok(number) => Some(number),
+                    Err(_) => {
+                        return self.error(
+                            arg.syntax().text_range(),
+                            "the dimension shall be a positive constant",
+                        )
+                    }
+                },
                 _ => {
                     return self.error(
                         arg.syntax().text_range(),

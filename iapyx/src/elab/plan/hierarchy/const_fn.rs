@@ -752,6 +752,8 @@ fn bits(
 pub(in crate::elab) struct CallResult {
     pub value: Value,
     pub two_state: Option<bool>,
+    /// The fixed dimensions of the declared return type.
+    pub dimensions: Option<super::super::eval::Dimensions>,
     pub diagnostics: Vec<Diagnostic>,
     pub ran: HashSet<Loc>,
 }
@@ -779,6 +781,7 @@ pub(super) fn call(
     super::Called {
         value: result.value,
         two_state: result.two_state,
+        dimensions: result.dimensions,
     }
 }
 
@@ -818,6 +821,7 @@ fn run(
     let error = |message| CallResult {
         value: Value::Error,
         two_state: None,
+        dimensions: None,
         diagnostics: vec![Diagnostic::error(Code::Parameter, location, message)],
         ran: HashSet::new(),
     };
@@ -949,7 +953,11 @@ fn run(
             Value::Error
         }
     };
+    let dimensions = crate::typing::system::fixed_dimensions(&evaluated.ty)
+        .filter(|_| !matches!(value, Value::Error))
+        .map(|(ranges, unpacked)| super::super::eval::Dimensions { ranges, unpacked });
     CallResult {
+        dimensions,
         two_state: two_state.filter(|_| !matches!(value, Value::Error)),
         value,
         diagnostics: reported,
