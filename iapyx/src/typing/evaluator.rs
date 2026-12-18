@@ -29,7 +29,8 @@
 //! not read yet is reported as unsupported with its source range.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use iapyx_syntax::ast::{self, AstNode};
@@ -87,7 +88,7 @@ pub(crate) struct Spendings {
 
 /// The width and the signedness an expression takes from its context.
 /// `None` is a self-determined operand: it keeps what it has.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Context {
     pub width: Option<u32>,
     pub sign: Option<Sign>,
@@ -225,6 +226,20 @@ impl Evaluated {
     }
 }
 
+/// A read of a syntax node within the two contexts of one mixed `inside`
+/// selector. Keep the context and the kind of scope/read in the key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct SelectorRead {
+    pub range: TextRange,
+    pub context: Context,
+    pub want: bool,
+    pub declaration_scope: bool,
+    pub probing_constant: bool,
+    pub in_type_reference: bool,
+}
+
+pub(super) type SelectorReads = Rc<RefCell<HashMap<SelectorRead, Vec<(SyntaxNode, Evaluated)>>>>;
+
 /// Types and evaluates expressions in a scope.
 pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
@@ -240,6 +255,9 @@ pub struct Evaluator<'a> {
     /// Elaboration reports these escapes and still uses the literal's value.
     pub(crate) on_undefined_escape: Option<&'a dyn Fn(TextRange, Undefined)>,
     pub(crate) spendings: Rc<Spendings>,
+    /// Shared only while reading a mixed `inside` selector. A new function
+    /// frame has its own values and must never reuse these reads.
+    pub(super) selector_reads: Option<SelectorReads>,
     pub(super) function_returns: Cow<'a, FunctionReturnTypes>,
     pub(crate) options: Options,
 }
@@ -264,6 +282,7 @@ impl<'a> Evaluator<'a> {
             diags,
             on_undefined_escape: None,
             spendings: Rc::new(Spendings::default()),
+            selector_reads: None,
             function_returns: scope
                 .declaring_scope()
                 .unwrap_or(scope)
@@ -379,6 +398,7 @@ impl<'a> Evaluator<'a> {
             diags: self.diags,
             on_undefined_escape: self.on_undefined_escape,
             spendings: Rc::clone(&self.spendings),
+            selector_reads: None,
             function_returns: Cow::Borrowed(
                 scope
                     .declaring_scope()
@@ -393,7 +413,9 @@ impl<'a> Evaluator<'a> {
     /// Read a declaration-time constant in the current type-reference context.
     pub(super) fn in_constant_scope(&mut self) -> Evaluator<'_> {
         let in_type_reference = self.in_type_reference;
+        let selector_reads = self.selector_reads.clone();
         let mut inner = self.in_scope(self.constant_scope);
+        inner.selector_reads = selector_reads;
         inner.in_type_reference = in_type_reference;
         inner
     }

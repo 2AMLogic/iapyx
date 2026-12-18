@@ -12753,13 +12753,26 @@ fn inside_sizes_integral_members_together_beside_a_string() {
 
 #[test]
 fn inside_reads_the_selector_as_a_string_at_its_own_width() {
-    let scope = scope_of_sv("localparam string S = 16'hffff;");
+    let scope = scope_of_sv(
+        r#"localparam string S = 16'hffff, mark = "!", empty = "", ff = 8'hff, half = 8'h7f;"#,
+    );
     for (expr, expected) in [
         ("8'shff == S", false),
         ("8'shff inside {S}", false),
         ("8'shff inside {16'sh7fff}", false),
         ("8'shff inside {S, 16'sh7fff}", false),
         ("8'shff inside {16'sh7fff, S}", false),
+        ("((8'h61 << 10) >> 10) == mark", false),
+        ("((8'h61 << 10) >> 10) inside {mark}", false),
+        ("((8'h61 << 10) >> 10) inside {16'h7fff}", false),
+        ("((8'h61 << 10) >> 10) inside {mark, 16'h7fff}", false),
+        ("((8'h61 << 10) >> 10) inside {16'h7fff, mark}", false),
+        ("((8'h61 << 10) >> 10) inside {empty, 16'h7fff}", true),
+        ("((8'h61 << 10) >> 10) inside {16'h7fff, empty}", true),
+        ("((8'h61 << 10) >> 10) inside {mark, 16'h21}", true),
+        ("(8'shff >>> 1) inside {ff, 8'h80}", true),
+        ("(8'shff >>> 1) inside {half, 8'h80}", false),
+        ("(8'shff >>> 1) inside {ff, 8'h7f}", true),
     ] {
         assert_eq!(eval_sv(&scope, expr), Value::bit(expected), "{expr}");
     }
@@ -12768,12 +12781,15 @@ fn inside_reads_the_selector_as_a_string_at_its_own_width() {
 #[test]
 fn inside_evaluates_its_selector_once_beside_a_string() {
     let scope = scope_of_sv(
-        r#"localparam string S = "z";
-           function automatic int f(); return 0; endfunction"#,
+        r#"localparam string S = "z", mark = "!";
+           function automatic int f(); return 0; endfunction
+           function automatic logic [7:0] g(); return 8'h61; endfunction"#,
     );
     for (expr, expected) in [
         ("f() inside {S, S, S}", false),
         ("f() inside {S, [0:1], S}", true),
+        ("((g() << 10) >> 10) inside {mark, 16'h7fff}", false),
+        ("((g() << 10) >> 10) inside {16'h21, mark}", true),
         (r#"string'(f() + 8'h62) inside {S, ["a":"c"], S}"#, true),
     ] {
         let mut diagnostics = Diagnostics::new();

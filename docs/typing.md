@@ -71,12 +71,14 @@ differs the smaller byte is less, and a string that is a prefix of the
 other is less. Numeric operands require conversion to string before
 ordering.
 
-`inside` evaluates its selector once (IEEE 1800-2017 §11.4.13). All
-integral comparisons in the set share a width and signedness, including
-when another member is a string. Each integral singleton is the right
-operand of wildcard equality, and a range includes both bounds.
-Comparisons with a string use the character equality and ordering rules
-above. An invalid bound is diagnosed where it appears.
+All integral comparisons in an `inside` set share a width and signedness
+(IEEE 1800-2017 §11.4.13), including when another member is a string.
+Each integral singleton is the right operand of wildcard equality, and a
+range includes both bounds. Comparisons with a string use the character
+equality and ordering rules above, with the selector evaluated at its own
+width and signedness. A mixed set shares the selector's self-determined
+reads across both contexts, including the result of a constant function
+call. An invalid bound is diagnosed where it appears.
 The operand and the members are read as elements, nodes or string-literal
 tokens, since the parser wraps a literal operand in no node. `$bits` of a
 value of the string type reads the value, 8 for each of its characters

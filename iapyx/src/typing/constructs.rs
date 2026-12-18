@@ -197,8 +197,7 @@ impl Evaluator<'_> {
         };
         let string_operand = operand_type == DataType::String;
         let mut saw_string = string_operand;
-        let own_width = operand_type.bit_width();
-        let mut width = own_width.unwrap_or(0);
+        let mut width = operand_type.bit_width().unwrap_or(0);
         let mut sign = operand_type.sign().unwrap_or(Sign::Signed);
         let mut integral_comparison = false;
         // Classify each comparison before evaluating the selector so even a
@@ -261,8 +260,27 @@ impl Evaluator<'_> {
             sign: Some(sign),
             zero_replication: false,
         };
+        // The arithmetic of an integral selector must be read at its own
+        // width and sign beside a string (§6.16), and at the common width
+        // and sign beside an integral member (§11.4.13). Resizing the result
+        // of one computation cannot recover bits lost by the other. Reuse
+        // self-determined reads (including function calls) in both contexts.
+        let mixed = integral_comparison && saw_string;
+        let owns_reads = mixed && self.selector_reads.is_none();
+        if owns_reads {
+            self.selector_reads = Some(Default::default());
+        }
         let selector_context = if integral_comparison { at } else { SELF };
-        let Some(value) = self.eval_element(&operand, selector_context, true).value else {
+        let value = self.eval_element(&operand, selector_context, true).value;
+        let own_value = if mixed && value.is_some() {
+            self.eval_element(&operand, SELF, true).value
+        } else {
+            None
+        };
+        if owns_reads {
+            self.selector_reads = None;
+        }
+        let Some(value) = value else {
             return Self::poison();
         };
         let selector_bits = if integral_comparison {
@@ -270,15 +288,15 @@ impl Evaluator<'_> {
         } else {
             None
         };
-        // A string comparison reads the selector at its own width, not at the
-        // width a sibling integral member widened it to (IEEE 1800-2017
-        // §6.16); the one evaluation above is cut back to that width.
-        let selector_string = if !saw_string {
-            None
-        } else if let (true, Some(own)) = (integral_comparison, own_width) {
-            string_of(&value.resized(own, Sign::Unsigned))
-        } else {
+        let selector_string = if mixed {
+            let Some(own_value) = own_value else {
+                return Self::poison();
+            };
+            string_of(&own_value)
+        } else if saw_string {
             string_of(&value)
+        } else {
+            None
         };
         let mut compare = |(member, as_string): &(SyntaxElement, bool), kind| {
             let ctx = if *as_string { SELF } else { at };

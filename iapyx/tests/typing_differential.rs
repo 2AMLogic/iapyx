@@ -3799,7 +3799,7 @@ const STRING_SETS: Fixture = Fixture {
     declarations:
         "localparam string ns = \"ab\"; localparam string ne = \"\"; localparam string nb = \"b\"; \
          localparam string nl = \"aa\"; localparam string nh = \"ac\"; \
-         localparam string nf = 16'hffff;",
+         localparam string nf = 16'hffff; localparam string mark = \"!\";",
     functions: "",
 };
 
@@ -3812,6 +3812,8 @@ fn string_set_cases() -> Vec<Case> {
         "8'shff inside {16'sh7fff}",
         "8'shff inside {nf, 16'sh7fff}",
         "8'shff inside {16'sh7fff, nf}",
+        "((8'h61 << 10) >> 10) inside {mark, 16'h7fff}",
+        "((8'h61 << 10) >> 10) inside {16'h7fff, mark}",
         "ns inside {\"ab\", \"c\"}",
         "ns inside {\"c\"}",
         "ns inside {ns, \"c\"}",
