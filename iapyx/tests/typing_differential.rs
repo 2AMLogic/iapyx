@@ -1791,6 +1791,122 @@ fn size_casts_in_constant_functions_match_verilator() {
     );
 }
 
+/// The declarations the calls of `$clog2` with a real operand stand on.
+const REAL_CLOG2: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam real R = 1e40;",
+    functions: "",
+};
+
+/// The calls of `$clog2` with a real operand: those both references read
+/// alike, an operand that rounds to an integer below 2^32; and those of a
+/// larger operand, of a NaN and of an infinity, which only Icarus Verilog
+/// 13.0 reads as this crate does. The ids differ between the two.
+fn clog2_real_cases() -> (Vec<Case>, Vec<Case>) {
+    fn cases(texts: &[&str], first: usize) -> Vec<Case> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(offset, &text)| Case {
+                id: first + offset,
+                text: text.to_owned(),
+            })
+            .collect()
+    }
+    let both = [
+        "$clog2(0.0)",
+        "$clog2(0.5)",
+        "$clog2(1.5)",
+        "$clog2(2.5)",
+        "$clog2(3.5)",
+        "$clog2(7.0)",
+        "$clog2(9.0)",
+        "$clog2(2.0**31)",
+        "$clog2(2.0**31 + 2.0**30)",
+    ];
+    let icarus = [
+        "$clog2(2.0**32)",
+        "$clog2(2.0**65)",
+        "$clog2(2.0**127)",
+        "$clog2(1e40)",
+        "$clog2(R)",
+        "$clog2(1e308)",
+        "$clog2(1.0/0.0)",
+        "$clog2(0.0/0.0)",
+    ];
+    (cases(&both, 0), cases(&icarus, both.len()))
+}
+
+/// `$clog2` of a real is rounded to the nearest integer, away from zero at
+/// a half, and the bits of that integer are counted at any magnitude (IEEE
+/// 1364-2005 §17.11, §4.8.2). Icarus Verilog 13.0 reads it so, and prints
+/// `x` for a NaN or an infinity. Verilator 5.054 agrees below 2^32 and
+/// parts ways from there on, with `0` for a NaN or an infinity: those
+/// calls are compared with Icarus Verilog alone, and
+/// `docs/typing-coverage.md` records the disagreement.
+#[test]
+fn clog2_of_a_real_matches_the_references() {
+    let needs_both = "the run compares `$clog2` of a real with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("clog2real");
+    let (both, icarus_alone) = clog2_real_cases();
+    let both_source = module(&REAL_CLOG2, &both);
+    let icarus_alone_source = module(&REAL_CLOG2, &icarus_alone);
+    let icarus_both = run_iverilog(&dir, "clog2real", &both_source);
+    let verilator_both = run_verilator(&dir, "clog2real", &both_source);
+    let icarus_alone_output = run_iverilog(&dir, "clog2realicarus", &icarus_alone_source);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, cases, source, output) in [
+        ("iverilog", &both, &both_source, &icarus_both),
+        ("verilator", &both, &both_source, &verilator_both),
+        (
+            "iverilog",
+            &icarus_alone,
+            &icarus_alone_source,
+            &icarus_alone_output,
+        ),
+    ] {
+        let (found, count) = compare(name, &REAL_CLOG2, cases, source, output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    let (icarus_seen, verilator_seen) = (parse_output(&icarus_both), parse_output(&verilator_both));
+    let disagreements: Vec<String> = both
+        .iter()
+        .filter(|case| icarus_seen.get(&case.id) != verilator_seen.get(&case.id))
+        .map(|case| {
+            format!(
+                "case {} `{}`: iverilog {:?}, verilator {:?}",
+                case.id,
+                case.text,
+                icarus_seen.get(&case.id),
+                verilator_seen.get(&case.id)
+            )
+        })
+        .collect();
+    eprintln!(
+        "{comparisons} comparisons of `$clog2` of a real, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        disagreements.is_empty(),
+        "the references disagree: {disagreements:?}"
+    );
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
 #[test]
 fn constant_expressions_match_icarus_verilog() {
     if !have_reference(
