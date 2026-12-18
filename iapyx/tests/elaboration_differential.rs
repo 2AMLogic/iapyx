@@ -31,9 +31,12 @@
 //! refuses at the control bit. An eighth pins a system function name written
 //! in another case, which both references reject in a parameter initializer
 //! and inside a constant function, and which elaboration rejects at the call.
-//! A ninth pins a real operand of a size cast, which Icarus Verilog refuses
-//! and Verilator rounds, and which elaboration rounds as Verilator does. A
-//! tenth pins a `string` parameter given to `$signed`, which Icarus Verilog
+//! A ninth pins what Verilator 5.054 prints
+//! for a real operand of a size cast wider than 128 bits, which Icarus
+//! Verilog refuses; elaboration does not read that operand yet.
+//! A tenth pins a real operand of a size cast, which Icarus Verilog refuses
+//! and Verilator rounds, and which elaboration rounds as Verilator does. An
+//! eleventh pins a `string` parameter given to `$signed`, which Icarus Verilog
 //! refuses and Verilator reads as 0, and which elaboration refuses at the
 //! argument.
 //!
@@ -611,6 +614,30 @@ module top;
 endmodule"#,
         Language::SystemVerilog,
     ),
+    (
+        "reals converted to integral parameters wider than 128 bits",
+        concat!(
+            "module top;\n",
+            "  localparam signed [199:0] A = -2.5;\n",
+            "  localparam [199:0] B = -2.5;\n",
+            "  localparam signed [128:0] C = -2.5;\n",
+            "  localparam signed [129:0] D = -0.5;\n",
+            "  localparam signed [64:0] E = -2.5;\n",
+            "  localparam signed [255:0] F = 2.5;\n",
+            "  localparam [199:0] G = 2.5;\n",
+            "  localparam signed [199:0] H = 1e40;\n",
+            "  localparam signed [199:0] I = -1e40;\n",
+            "  localparam signed [199:0] J = -(2.0**128);\n",
+            "  localparam [199:0] K = 2.0**128;\n",
+            "  localparam [39:0] N = 1e40;\n",
+            "  localparam signed [199:0] W = 4503599627370497.0, X = 4503599627370494.5;\n",
+            "  localparam signed [255:0] V = 2.0**200 + 2.0**150, NEG = -(2.0**200 + 2.0**150);\n",
+            "  initial $display(\"%m A=%0d B=%0d C=%0d D=%0d E=%0d F=%0d G=%0d H=%0d I=%0d J=%0d K=%0d N=%0d W=%0d X=%0d V=%0d NEG=%0d\",\n",
+            "                   A, B, C, D, E, F, G, H, I, J, K, N, W, X, V, NEG);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
 ];
 
 /// Programs where iapyx follows Icarus Verilog and Verilator rejects the
@@ -802,6 +829,19 @@ endmodule"#,
         endmodule"#,
         "Icarus Verilog 13.0 selects the matching string and the fallback (IEEE 1800 §6.16, §27.5). Verilator 5.054 rejects an x in a generate case item.",
     ),
+    (
+        "a NaN or an infinity converted to an integer",
+        concat!(
+            "module top;\n",
+            "  localparam signed [199:0] PI = 1.0/0.0;\n",
+            "  localparam signed [199:0] NI = -1.0/0.0;\n",
+            "  localparam [199:0] PN = 0.0/0.0;\n",
+            "  localparam [8:0] SHORT = 1.0/0.0;\n",
+            "  initial $display(\"%m PI=%0d NI=%0d PN=%0d SHORT=%0d\", PI, NI, PN, SHORT);\n",
+            "endmodule\n",
+        ),
+        "Verilator 5.054 prints 0 for each of the four: it holds no `x`.",
+    ),
 ];
 
 /// Programs where iapyx follows Verilator and Icarus Verilog rejects the
@@ -912,6 +952,23 @@ endmodule"#,
             "endmodule\n",
         ),
         "IEEE 1364-2005 §5.5.1 and §5.5.2 make an expression signed when each operand is, and `$signed(v)` is (§5.5.2). Verilator 5.054 and iapyx read `-28`, `-1`, `1` and `-255`. Icarus Verilog 13.0 divides, takes the remainder of and compares `$signed(v)` as unsigned inside a constant function, `1431655737`, `0` and `0`, where it reads `-28` for the same division outside one",
+    ),
+    (
+        "a real of exactly 2**127 converted to a wider integer",
+        r#"module top;
+  localparam signed [199:0] P = -2.0**127, Q = 2.0**127;
+  initial $display("%m P=%0d Q=%0d", P, Q);
+endmodule"#,
+        "Icarus Verilog 13.0 prints both as -170141183460469231731687303715884105728.",
+    ),
+    (
+        "a NaN or an infinity converted to a two-state integer",
+        r#"module top;
+  localparam bit signed [199:0] T = 1.0/0.0;
+  localparam bit [7:0] U = 0.0/0.0;
+  initial $display("%m T=%0d U=%0d", T, U);
+endmodule"#,
+        "Icarus Verilog 13.0 prints x for each; a two-state type holds no x (IEEE 1800 §6.11.2).",
     ),
 ];
 
@@ -1618,6 +1675,57 @@ fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_i
     }
     fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A size cast of a real rounds the real and gives the low `N` bits of the
+/// integer, extended with ones above bit 127 for a negative value, as below
+/// it (IEEE 1364-2005 §4.8.2; IEEE 1800 §6.24.1). Icarus Verilog 13.0
+/// refuses a real operand, so Verilator 5.054 is the reference, and what it
+/// prints is recorded here. The conversion a parameter of an integral type
+/// reads a real with gives the same bits
+/// (`elab::plan::tests::a_negative_real_is_extended_with_ones_in_a_parameter_wider_than_128_bits`);
+/// elaboration does not read a size cast of a real operand yet.
+#[test]
+fn a_negative_real_operand_of_a_size_cast_is_pinned_as_verilator_prints_it() {
+    let references = references();
+    let work = scratch_directory("size-cast-real");
+    let program = r#"module top;
+  localparam logic signed [199:0] X = 200'(-2.5), Y = 200'(2.5), A = 200'(-0.5);
+  localparam logic signed [128:0] B = 129'(-2.5);
+  localparam logic signed [64:0] C = 65'(-2.5);
+  localparam logic signed [127:0] D = 128'(-2.5);
+  localparam logic signed [199:0] K = 200'(-2.0**127), H = 200'(2.0**127);
+  initial $display("%m X=%0d Y=%0d A=%0d B=%0d C=%0d D=%0d K=%0d H=%0d", X, Y, A, B, C, D, K, H);
+endmodule"#;
+    let source = work.join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in &references {
+        let changed = format!(
+            "{simulator} {version} reads a size cast of a real otherwise than \
+             docs/elaboration-coverage.md records; make the record again"
+        );
+        if *simulator == "iverilog" {
+            let Err(error) = run_iverilog(&source, &work, 0) else {
+                panic!("{changed}: the program was accepted");
+            };
+            assert!(
+                error.contains("Cast base expression must be a vector type."),
+                "{changed}: {error}"
+            );
+        } else {
+            let printed = run_verilator(&source, &work, 0)
+                .unwrap_or_else(|error| panic!("{changed}: {error}"));
+            assert_eq!(
+                lines(&printed),
+                ["top X=-3 Y=3 A=-1 B=-3 C=-3 D=-3 \
+                     K=-170141183460469231731687303715884105728 \
+                     H=170141183460469231731687303715884105728"],
+                "{changed}: {:?}",
+                lines(&printed)
+            );
+        }
+    }
+    fs::remove_dir_all(&work).ok();
 }
 
 /// The width of an indexed part select shall be a positive constant integer

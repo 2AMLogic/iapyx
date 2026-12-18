@@ -691,6 +691,16 @@ impl Tables<'_> {
     }
 }
 
+/// The class a symbol names, when it names a class.
+fn class_named(t: &Tables, symbol: Option<SymbolId>) -> Option<ElementId> {
+    symbol
+        .and_then(|symbol| match t.symbols[symbol].kind {
+            SymbolKind::Element(element) => Some(element),
+            _ => None,
+        })
+        .filter(|&element| t.elements[element].kind == ElementKind::Class)
+}
+
 /// Whether the declaration of `symbol`, in the names `scope` holds, is
 /// visible to a name used at `used`. A net or a variable is declared before
 /// it is used (IEEE 1800 §6.5). In the compilation unit, only a task or a
@@ -1166,7 +1176,13 @@ impl Builder {
     /// names are read in the class, then in the scopes that enclose it. The
     /// declaration shall follow the class and be in the scope of the class,
     /// shall match the prototype, and shall be the only one for the method.
-    /// Each it is not is reported at the declaration.
+    /// A method of a nested class is defined in the scope that declares the
+    /// nested class, `D::m` inside `C` after `endclass` of `D` (§8.23,
+    /// §8.24); `C::D::m` after both classes is outside that scope. Each name
+    /// before the last is a class declared in the class before it. The type
+    /// before the name of the method is read in the scope of the declaration,
+    /// and the arguments and the body in the class. Each rule the
+    /// declaration breaks is reported at the declaration.
     pub(super) fn resolve_out_of_block(&mut self) {
         for (scope, file, node, kind) in std::mem::take(&mut self.out_of_block) {
             let Some(name) = node.child_node(NAME) else {
@@ -1176,64 +1192,100 @@ impl Builder {
                 continue;
             };
             let parsed = path::parse(&path);
-            if parsed.links.first() != Some(&path::Link::Scope) {
+            if parsed.links.is_empty()
+                || !parsed.links.iter().all(|&link| link == path::Link::Scope)
+            {
                 continue;
             }
-            if parsed.segments.len() > 2 {
-                // The class of a nested method is found through its outer
-                // class; resolving that is deferred (#180), so say so.
-                let written = parsed.text();
-                self.error(
-                    file,
-                    path.text_range(),
-                    format!("the declaration of `{written}` outside a nested class is not resolved by name resolution yet"),
-                );
+            // A qualifier can be missing on a recovery path; the syntax
+            // diagnostic stands for it.
+            let Some((last, [first, nested @ ..])) = parsed.segments.split_last() else {
                 continue;
-            }
-            if parsed.segments.len() != 2 {
-                continue;
-            }
+            };
+            let classes = &parsed.segments[..parsed.segments.len() - 1];
             let written = parsed.text();
             let at = path.text_range();
-            let class = &parsed.segments[0].text;
-            let method = &parsed.segments[1].text;
-            let declared = self.scopes[scope].symbols.get(class).copied();
-            let class_element = declared.and_then(|symbol| match self.symbols[symbol].kind {
-                SymbolKind::Element(element) => Some(element),
-                _ => None,
-            });
-            let Some(element) =
-                class_element.filter(|&element| self.elements[element].kind == ElementKind::Class)
-            else {
+            let outer = &first.text;
+            let method = &last.text;
+            let declared = self.scopes[scope].symbols.get(outer).copied();
+            let Some(outer_element) = class_named(&self.tables(), declared) else {
                 let elsewhere = self
                     .elements
                     .iter()
-                    .any(|element| element.kind == ElementKind::Class && &element.name == class);
+                    .any(|element| element.kind == ElementKind::Class && &element.name == outer);
                 let rule = if elsewhere {
                     "a declaration outside the class shall be in the scope of the class"
                 } else {
                     "a declaration outside the class names the class that declares the method"
                 };
                 let what = if elsewhere {
-                    format!("is declared in another scope than the class `{class}`")
+                    format!("is declared in another scope than the class `{outer}`")
                 } else {
-                    format!("names `{class}`, which the scope does not declare as a class")
+                    format!("names `{outer}`, which the scope does not declare as a class")
                 };
                 self.error(file, at, format!("`{written}` {what}: {rule} ({written})"));
                 continue;
             };
-            let class_file = self.elements[element].file;
-            let class_end = self.elements[element].node.text_range().end;
-            if (class_file, class_end) > (file, node.text_range().start) {
+            let outer_file = self.elements[outer_element].file;
+            let outer_end = self.elements[outer_element].node.text_range().end;
+            if (outer_file, outer_end) > (file, node.text_range().start) {
                 self.error(
                     file,
                     at,
                     format!(
-                        "`{written}` is declared before the class `{class}`: a declaration outside the class shall follow the class declaration ({written})"
+                        "`{written}` is declared before the class `{outer}`: a declaration outside the class shall follow the class declaration ({written})"
                     ),
                 );
                 continue;
             }
+            let mut element = outer_element;
+            let mut owner = None;
+            let mut class_symbol = declared;
+            let mut missing = None;
+            for class in nested {
+                let found = self.tables().class_member(element, &class.text);
+                match class_named(&self.tables(), found) {
+                    Some(nested) => {
+                        owner = Some(element);
+                        element = nested;
+                        class_symbol = found;
+                    }
+                    None => {
+                        missing = Some((class.text.clone(), self.elements[element].name.clone()));
+                        break;
+                    }
+                }
+            }
+            if let Some((missing, owner)) = missing {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` names `{missing}`, which the class `{owner}` does not declare as a class: a declaration outside the class names the class that declares the method ({written})"
+                    ),
+                );
+                continue;
+            }
+            // The class is defined in the scope that declares it (§8.24): for
+            // `C::D::m`, the scope of the class `C`, as `D::m` there.
+            if let Some(owner) = owner {
+                if self.elements[owner].scope != scope {
+                    let last_class = &classes[classes.len() - 1].text;
+                    self.error(
+                        file,
+                        at,
+                        format!(
+                            "`{written}` is declared in another scope than the class `{last_class}`: a declaration outside the class shall be in the scope of the class ({written})"
+                        ),
+                    );
+                    continue;
+                }
+            }
+            let class = classes
+                .iter()
+                .map(|class| class.text.as_str())
+                .collect::<Vec<_>>()
+                .join("::");
             let class_scope = self.elements[element].scope;
             let prototype = self.scopes[class_scope].symbols.get(method).copied();
             let (symbol, prototype_kind) = match prototype
@@ -1280,7 +1332,7 @@ impl Builder {
             let Some(inner) = self.symbols[symbol].members else {
                 continue;
             };
-            if let Some((first, first_file)) = self.out_of_block_bodies.get(&inner) {
+            if let Some((first, first_file, _)) = self.out_of_block_bodies.get(&inner) {
                 let mut where_ = self.position(*first_file, first.text_range());
                 if *first_file != file {
                     where_ = format!("{}:{where_}", self.files[*first_file].name);
@@ -1306,17 +1358,19 @@ impl Builder {
             }
             // The body is the body of the prototype: its locals belong to
             // the scope of the method, whose parent is the class.
-            self.out_of_block_bodies.insert(inner, (node.clone(), file));
+            self.out_of_block_bodies
+                .insert(inner, (node.clone(), file, scope));
             for item in node.child_nodes(BLOCK_ITEM) {
                 self.declare_item(inner, file, ast::Item::from_node(item));
             }
             self.walk_statements(inner, file, &node);
-            // The name of the class is a reference to the class.
+            // The name of the class is a reference to the class the method
+            // is declared in.
             self.references.push(Reference {
                 node: path.clone(),
                 scope,
                 file,
-                target: declared.map(Target::Symbol),
+                target: class_symbol.map(Target::Symbol),
                 instance: None,
                 sites: Vec::new(),
             });
@@ -2299,9 +2353,21 @@ impl Builder {
         };
         let prototype_start = self.references.len();
         self.walk(scope, file, &node);
-        if let Some((body, body_file)) = self.out_of_block_bodies.get(&scope).cloned() {
+        if let Some((body, body_file, declared_in)) = self.out_of_block_bodies.get(&scope).cloned()
+        {
             let definition_start = self.references.len();
-            self.walk(scope, body_file, &body);
+            // The type written before the name of the method is read where
+            // the declaration is, not in the class: `function C::T C::f()`
+            // (§8.24). The rest of the header and the body are read in the
+            // class.
+            let name_start = body
+                .child_node(NAME)
+                .map_or(body.text_range().start, |name| name.text_range().start);
+            for child in body.children() {
+                let leading = child.text_range().end <= name_start;
+                let at = if leading { declared_in } else { scope };
+                self.walk_child(at, body_file, &body, child);
+            }
             if self.wildcard_uses.is_none() {
                 self.check_external_defaults(
                     scope,
@@ -2407,74 +2473,78 @@ impl Builder {
     /// own.
     fn walk(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode) {
         for child in node.children() {
-            match child.kind() {
-                PATH_EXPR => self.reference(scope, file, child, false),
-                CALL => {
-                    let mut callees = Callees::default();
-                    for inner in child.children() {
-                        if inner.kind() == PATH_EXPR {
-                            let before = self.references.len();
-                            self.reference(scope, file, inner, true);
-                            callees = self.references[before..]
-                                .last()
-                                .map(callees_of)
-                                .unwrap_or_default();
-                        } else {
-                            if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
-                                self.named_arguments(scope, file, &inner, &callees);
-                            }
-                            self.walk(scope, file, &inner);
-                        }
-                    }
-                }
-                GENERATE_ITEM if matches!(node.kind(), GENERATE_IF | CASE_ITEM | CASE_DEFAULT) => {
-                    for conditional in child
-                        .children()
-                        .filter(|node| matches!(node.kind(), GENERATE_IF | GENERATE_CASE))
-                    {
-                        self.walk(scope, file, &conditional);
-                    }
-                }
-                GENERATE_FOR => {
-                    if let Some(inner) = self.loop_scope(&child) {
-                        self.walk(inner, file, &child);
-                    }
-                }
-                MODULE_HEADER => self.walk_header(scope, file, &child),
-                NET_ASSIGN if self.wildcard_uses.is_none() => {
-                    self.walk_net_assignment(scope, file, &child);
-                }
-                INSTANTIATION => {
-                    self.check_connections(scope, file, &child);
-                    if self.wildcard_uses.is_some() {
-                        // The instantiated module name is in the definition
-                        // namespace. Its parameters and connections are lexical.
-                        for item in child.children().filter(|item| item.kind() != PATH_EXPR) {
-                            self.walk(scope, file, &item);
-                        }
+            self.walk_child(scope, file, node, child);
+        }
+    }
+
+    fn walk_child(&mut self, scope: ScopeId, file: FileId, node: &SyntaxNode, child: SyntaxNode) {
+        match child.kind() {
+            PATH_EXPR => self.reference(scope, file, child, false),
+            CALL => {
+                let mut callees = Callees::default();
+                for inner in child.children() {
+                    if inner.kind() == PATH_EXPR {
+                        let before = self.references.len();
+                        self.reference(scope, file, inner, true);
+                        callees = self.references[before..]
+                            .last()
+                            .map(callees_of)
+                            .unwrap_or_default();
                     } else {
-                        self.walk(scope, file, &child);
+                        if inner.kind() == ARG_LIST && self.wildcard_uses.is_none() {
+                            self.named_arguments(scope, file, &inner, &callees);
+                        }
+                        self.walk(scope, file, &inner);
                     }
                 }
-                PORT_CONNECTION => self.implicit_connection(scope, file, &child),
-                BIND_DECL | COVERGROUP_DECL => {
-                    if self.wildcard_uses.is_none() {
-                        let construct = if child.kind() == BIND_DECL {
-                            "a `bind` directive"
-                        } else {
-                            "a covergroup"
-                        };
-                        self.error(
-                            file,
-                            child.text_range(),
-                            format!("{construct} is not resolved by name resolution yet"),
-                        );
-                    }
-                }
-                kind if opens_scope(kind) => {}
-                IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
-                _ => self.walk(scope, file, &child),
             }
+            GENERATE_ITEM if matches!(node.kind(), GENERATE_IF | CASE_ITEM | CASE_DEFAULT) => {
+                for conditional in child
+                    .children()
+                    .filter(|node| matches!(node.kind(), GENERATE_IF | GENERATE_CASE))
+                {
+                    self.walk(scope, file, &conditional);
+                }
+            }
+            GENERATE_FOR => {
+                if let Some(inner) = self.loop_scope(&child) {
+                    self.walk(inner, file, &child);
+                }
+            }
+            MODULE_HEADER => self.walk_header(scope, file, &child),
+            NET_ASSIGN if self.wildcard_uses.is_none() => {
+                self.walk_net_assignment(scope, file, &child);
+            }
+            INSTANTIATION => {
+                self.check_connections(scope, file, &child);
+                if self.wildcard_uses.is_some() {
+                    // The instantiated module name is in the definition
+                    // namespace. Its parameters and connections are lexical.
+                    for item in child.children().filter(|item| item.kind() != PATH_EXPR) {
+                        self.walk(scope, file, &item);
+                    }
+                } else {
+                    self.walk(scope, file, &child);
+                }
+            }
+            PORT_CONNECTION => self.implicit_connection(scope, file, &child),
+            BIND_DECL | COVERGROUP_DECL => {
+                if self.wildcard_uses.is_none() {
+                    let construct = if child.kind() == BIND_DECL {
+                        "a `bind` directive"
+                    } else {
+                        "a covergroup"
+                    };
+                    self.error(
+                        file,
+                        child.text_range(),
+                        format!("{construct} is not resolved by name resolution yet"),
+                    );
+                }
+            }
+            kind if opens_scope(kind) => {}
+            IMPORT_DECL | EXPORT_DECL | NAME | MACRO_ITEM | ATTRIBUTE => {}
+            _ => self.walk(scope, file, &child),
         }
     }
 
@@ -3076,6 +3146,89 @@ impl Builder {
         ))
     }
 
+    /// A nested class has no handle to an instance of the class that
+    /// declares it, so its code reads a property of that class through an
+    /// object, or reads a static one by name (IEEE 1800 §8.23): a bare name
+    /// that is a non-static property of an enclosing class is an error.
+    fn check_outer_instance_property(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        symbol: SymbolId,
+        name: &str,
+    ) {
+        let declared = &self.symbols[symbol];
+        if !matches!(
+            declared.kind,
+            SymbolKind::Var | SymbolKind::Function | SymbolKind::Task
+        ) {
+            return;
+        }
+        let Some(owner) = self.scopes[declared.scope]
+            .element
+            .filter(|&element| self.elements[element].kind == ElementKind::Class)
+        else {
+            return;
+        };
+        // The classes that enclose the reference, innermost first.
+        let mut classes = Vec::new();
+        let mut at = Some(scope);
+        while let Some(current) = at {
+            if let Some(element) = self.scopes[current]
+                .element
+                .filter(|&element| self.elements[element].kind == ElementKind::Class)
+            {
+                classes.push(element);
+            }
+            at = self.scopes[current].parent;
+        }
+        let Some((&inner, outer)) = classes.split_first() else {
+            return;
+        };
+        // A member the innermost class declares or inherits is its own.
+        if self.tables().class_member(inner, name) == Some(symbol) {
+            return;
+        }
+        // Lookup found it through an enclosing class, declared there or in
+        // a base class of it.
+        let tables = self.tables();
+        let Some(&through) = outer
+            .iter()
+            .find(|&&class| tables.class_member(class, name) == Some(symbol))
+        else {
+            return;
+        };
+        // The declaration is the declarator; the qualifiers are on the
+        // declaration that holds it.
+        let range = self.symbols[symbol].node.text_range();
+        let is_static = self.elements[owner].node.descendants().any(|holder| {
+            matches!(
+                holder.kind(),
+                VAR_DECL | FUNCTION_DECL | TASK_DECL | CLASS_METHOD
+            ) && holder.text_range().contains(range.start)
+                && holder
+                    .children_with_tokens()
+                    .any(|part| part.kind() == KW_static)
+        });
+        if is_static {
+            return;
+        }
+        let class = self.elements[through].name.clone();
+        let what = if self.symbols[symbol].kind == SymbolKind::Var {
+            "property"
+        } else {
+            "method"
+        };
+        self.error(
+            file,
+            node.text_range(),
+            format!(
+                "`{name}` is a {what} of the class `{class}`, which a nested class reads through an object: a nested class has no handle to an instance of its outer class, so a name that is not static does not name it ({name})"
+            ),
+        );
+    }
+
     fn resolve_path(
         &mut self,
         scope: ScopeId,
@@ -3095,6 +3248,7 @@ impl Builder {
                 _ if first.system => Resolved::single(Some(Target::Builtin), None),
                 _ => match self.lookup(scope, &first.text, self.used(file, node)) {
                     Ok(symbol) => {
+                        self.check_outer_instance_property(scope, file, node, symbol, &first.text);
                         let array = self
                             .cursor_of(symbol, site)
                             .and_then(|cursor| self.array_at(&cursor, first));
@@ -4097,6 +4251,9 @@ impl Builder {
         site: Option<InstanceId>,
     ) -> Head {
         let found = self.lookup(scope, &first.text, self.used(file, &first.node));
+        if let Ok(symbol) = found {
+            self.check_outer_instance_property(scope, file, &first.node, symbol, &first.text);
+        }
         match found {
             Ok(symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Element(id) if self.elements[id].kind.is_instantiated()) => {
                 Head::Each(self.upward(scope, file, text, first, &Miss::NotFound, site))
