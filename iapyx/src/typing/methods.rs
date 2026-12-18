@@ -590,8 +590,9 @@ fn fold_case(bytes: &[u8], upper: bool) -> Vec<u8> {
 /// the first byte that differs, the difference of the two, the byte of the
 /// first less the byte of the second, a byte past the end of a string
 /// being 0; 0 when no byte differs. The standard fixes the sign alone; the
-/// size is this crate's, as the pinned Verilator's.
-fn compare(first: &[u8], second: &[u8], fold: bool) -> i32 {
+/// size is this crate's, as the pinned Verilator's. The relational
+/// operators of two strings read that sign.
+pub(super) fn compare(first: &[u8], second: &[u8], fold: bool) -> i32 {
     let end = first.len().max(second.len());
     let at = |bytes: &[u8], index: usize| -> i32 {
         i32::from(bytes.get(index).copied().map_or(0, |byte| {
