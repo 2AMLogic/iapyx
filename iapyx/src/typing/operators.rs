@@ -14,7 +14,7 @@ use crate::typing::expr::{
     class_of, integral_bits, real_of, signs_together, truth_of, wildcard_eq, Class, Index,
 };
 use crate::typing::literal::MAX_WIDTH;
-use crate::typing::methods::{compare, getc};
+use crate::typing::methods::{compare, getc, string_byte};
 use crate::typing::value::Value;
 
 /// The type of `i ? j : k`: a real when a branch is one, a string when both
@@ -1352,15 +1352,12 @@ impl Evaluator<'_> {
                 let value = match evaluated.value {
                     Some(Value::Str(bytes)) if want => {
                         let byte = index.map_or(0, |index| getc(&bytes, index));
-                        Some(Value::int(i128::from(byte), 8, Sign::Unsigned))
+                        Some(string_byte(byte))
                     }
                     _ => None,
                 };
                 Evaluated::new(
-                    DataType::Vector(VectorType {
-                        sign: Sign::Unsigned,
-                        ..VectorType::scalar(ElementType::Byte)
-                    }),
+                    DataType::Vector(VectorType::scalar(ElementType::Byte)),
                     value,
                 )
             } else {
