@@ -2467,6 +2467,181 @@ fn string_methods_that_write_their_string_match_verilator() {
     );
 }
 
+/// Parameter initializers that compare a concatenation with an operand of
+/// the string type (IEEE 1800-2017 §6.16, §11.4.12), written by both
+/// references: Icarus Verilog 13.0 reads the characters as a vector, and
+/// Verilator 5.054 as a string. A string that the concatenation gives is
+/// read in constant functions, where Icarus Verilog 13.0 stops on it.
+const STRING_CONCATENATIONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string sa = \"ab\"; localparam string sl = \"The quick brown fox\";",
+    functions: "",
+};
+
+/// The comparisons of a concatenation with a string operand, and its cast
+/// to a named integral type: each comparison with two sides of as many
+/// characters, since Icarus Verilog 13.0 stops on an assertion where a
+/// comparison joins vectors of different widths.
+fn string_concatenation_cases() -> Vec<Case> {
+    cases_of(&[
+        "int'({sa, \"c\"})",
+        "({sa, \"c\"} == \"abc\")",
+        "({sa, \"c\"} != \"abc\")",
+        "({sa} == sa)",
+        "({sa, 8'h41} == \"abA\")",
+        "({\"A\", sa} == \"Aab\")",
+        "({\"a\", sa} != \"aab\")",
+        "({2{sa}} == \"abab\")",
+        "({3{sa}} == \"ababab\")",
+        "({sa, \"c\"} == {\"a\", \"bc\"})",
+        "({sa, \"c\"} != {\"a\", \"bc\"})",
+        "({sa, \"c\"} == {sa, \"c\"})",
+        "({\"x\", sa, \"y\"} == \"xaby\")",
+        "({sa, \"-\", sl} == \"ab-The quick brown fox\")",
+        "({sa, sl, sa} == \"abThe quick brown foxab\")",
+        "({sa, sl} == \"abThe quick brown fox\")",
+        "({2{sa, \"c\"}} == \"abcabc\")",
+        "({\"ab\", \"c\", sl} == {sa, \"c\", sl})",
+    ])
+}
+
+#[test]
+fn string_concatenations_match_both_references() {
+    let needs_both = "the run compares a concatenation with a string operand with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringconcat");
+    let cases = string_concatenation_cases();
+    let source = module(&STRING_CONCATENATIONS, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "stringconcat", &source)),
+        ("verilator", run_verilator(&dir, "stringconcat", &source)),
+    ] {
+        let (found, count) = compare(name, &STRING_CONCATENATIONS, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of a concatenation with a string operand, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+/// Constant functions that read a string a concatenation with an operand
+/// of the string type gives, of a local, of an argument, and of a local
+/// that grows by it in a loop (IEEE 1800-2017 §6.16, §11.4.12, §13.4). Each
+/// returns what its string holds: its length and its characters. A byte of
+/// an integral operand that is 0 gives no character, as an assignment of an
+/// integral value to a string drops it. Icarus
+/// Verilog 13.0 stops on an assertion where a constant function compares
+/// or assigns such a string, so Verilator 5.054 alone is the reference. A
+/// size cast of the string, which Verilator 5.054 does not read, is in
+/// `tests/typing_sv.rs` alone.
+const STRING_CONCATENATION_FUNCTIONS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string sa = \"ab\"; localparam string sl = \"The quick brown fox\"; \
+        localparam string se = \"\";",
+    functions: "function automatic int sf_joined(input string a, input string b); string t; t = {a, b}; \
+        return t.len() * 1000 + t.getc(0); endfunction \
+        function automatic int sf_last(input string a, input string b); string t; t = {a, b}; \
+        return t.getc(t.len() - 1); endfunction \
+        function automatic int sf_literal(input string a); string t; t = {a, \"c\"}; return t.len() * 100 + t.getc(1); endfunction \
+        function automatic int sf_first(input string a); string t; t = {\"x\", a}; return t.len() * 100 + t.getc(0); endfunction \
+        function automatic int sf_byte(input string a); byte c = \"C\"; string t; t = {a, c, \"d\"}; \
+        return t.len() * 100 + t.getc(1); endfunction \
+        function automatic int sf_leading(input string a); string t; t = {32'h41, a}; return t.len() * 100 + t.getc(0); endfunction \
+        function automatic int sf_nul(input string a); string t; t = {a, 8'h00}; return t.len() * 100 + t.getc(0); endfunction \
+        function automatic int sf_grow(input string a); string s; s = a; s = {s, s}; s = {s, s}; return s.len(); endfunction \
+        function automatic int sf_loop(input int n); string s; int i; for (i = 0; i < n; i++) s = {s, \"ab\"}; \
+        return s.len(); endfunction \
+        function automatic int sf_replicated(input string a); string t; t = {3{a}}; return t.len() * 100 + t.getc(2); endfunction \
+        function automatic int sf_whole(input string a); string t; t = {a, \"cd\"}; t = {t}; \
+        return t.len() * 10 + (t == \"abcd\"); endfunction \
+        function automatic int sf_argument(input string a); return {a, \"c\"} == \"abc\"; endfunction \
+        function automatic int sf_cast(input string a); return int'({a, \"c\"}); endfunction \
+        function automatic int sf_inner_nul(input string a); string t; t = {16'h6100, a}; return t.len() * 100 + t.getc(0); endfunction \
+        function automatic int sf_assigned(); string t; t = 16'h6100; return t.len(); endfunction \
+        function automatic int sf_method(); string t; t = {sa.toupper(), \"x\"}; return (t == \"ABx\") * 10 + t.len(); endfunction",
+};
+
+/// The calls of the constant functions of [`STRING_CONCATENATION_FUNCTIONS`].
+fn string_concatenation_function_cases() -> Vec<Case> {
+    cases_of(&[
+        "sf_joined(sa, sl)",
+        "sf_joined(se, sl)",
+        "sf_joined(sa, se)",
+        "sf_last(sa, sl)",
+        "sf_last(sl, sa)",
+        "sf_literal(sa)",
+        "sf_literal(se)",
+        "sf_first(sa)",
+        "sf_first(se)",
+        "sf_byte(sa)",
+        "sf_leading(sa)",
+        "sf_nul(sa)",
+        "sf_grow(sa)",
+        "sf_grow(se)",
+        "sf_loop(5)",
+        "sf_loop(0)",
+        "sf_replicated(sa)",
+        "sf_replicated(se)",
+        "sf_whole(sa)",
+        "sf_argument(sa)",
+        "sf_argument(se)",
+        "sf_cast(sa)",
+        "sf_inner_nul(sa)",
+        "sf_assigned()",
+        "sf_method()",
+    ])
+}
+
+#[test]
+fn string_concatenations_in_constant_functions_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 stops on a concatenation with a string operand in a constant function",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringconcatfn");
+    let cases = string_concatenation_function_cases();
+    let source = module(&STRING_CONCATENATION_FUNCTIONS, &cases);
+    let output = run_verilator(&dir, "stringconcatfn", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &STRING_CONCATENATION_FUNCTIONS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{comparisons} comparisons of a string a concatenation gives in a constant function, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
 /// The declarations the calls of `$clog2` with a real operand stand on.
 const REAL_CLOG2: Fixture = Fixture {
     language: Language::SystemVerilog,

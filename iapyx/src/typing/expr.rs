@@ -390,7 +390,10 @@ impl Evaluator<'_> {
 
     /// Reads a constant index expression on its own.
     pub(crate) fn index(&mut self, node: &SyntaxNode) -> Index {
-        self.index_element(&SyntaxElement::Node(node.clone()))
+        let probing_constant = std::mem::take(&mut self.probing_constant);
+        let index = self.index_element(&SyntaxElement::Node(node.clone()));
+        self.probing_constant = probing_constant;
+        index
     }
 
     /// Reads a constant index expression on its own, from an operand.
@@ -1124,21 +1127,29 @@ impl Evaluator<'_> {
     /// for the result type, even when only typing a query such as `$left`.
     /// The caller checks a nonconstant base in the normal expression scope.
     fn constant_slice_base(&mut self, base: &SyntaxNode) -> Result<Option<i128>, Evaluated> {
+        let index = self.probe_constant(|probe| probe.index_for(base, true))?;
+        Ok(match index {
+            Some(Index::Known { number }) => Some(number),
+            _ => None,
+        })
+    }
+
+    /// Try a declaration-time value when the type of an expression depends
+    /// on whether it is constant. Only a runtime read permits a fallback.
+    pub(super) fn probe_constant<T>(
+        &mut self,
+        read: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> Result<Option<T>, Evaluated> {
         let mut diagnostics = Diagnostics::new();
-        let in_type_reference = self.in_type_reference;
-        let mut probe = self.in_scope(self.constant_scope);
-        probe.probing_slice_base = true;
-        probe.in_type_reference = in_type_reference;
+        let mut probe = self.in_constant_scope();
+        probe.probing_constant = true;
         probe.diags = &mut diagnostics;
-        let index = probe.index_for(base, true);
+        let result = read(&mut probe);
         if diagnostics.failed_constant_probe() {
             self.diags.extend(diagnostics);
             return Err(Self::poison());
         }
-        Ok(match index {
-            Index::Known { number } if diagnostics.is_empty() => Some(number),
-            _ => None,
-        })
+        Ok(diagnostics.is_empty().then_some(result))
     }
 }
 
