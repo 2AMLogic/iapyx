@@ -630,7 +630,7 @@ fn unary_op(text: &str) -> Option<UnaryOp> {
 }
 
 /// A binary operator's token.
-fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
+pub(super) fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
     Some(match kind {
         PLUS => BinaryOp::Add,
         DASH => BinaryOp::Sub,

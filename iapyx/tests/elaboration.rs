@@ -3464,6 +3464,150 @@ fn the_data_types_of_ieee_1800_are_read_and_the_rest_is_reported() {
     assert!(!found.design.is_complete());
 }
 
+/// An operator assignment and an increment or a decrement, as statements,
+/// stand for blocking assignments (IEEE 1800 §11.4.1): `a op= b` for
+/// `a = a op b`, and `++a`, `a++`, `--a` and `a--` for `a = a + 1` and
+/// `a = a - 1`. Each form of the left column lowers to the tree of the
+/// statement beside it, which is written out.
+#[test]
+fn operator_assignments_and_increments_lower_to_the_assignments_they_stand_for() {
+    let forms = [
+        ("x += y * 2;", "x = x + y * 2;"),
+        ("x -= y;", "x = x - y;"),
+        ("x *= y;", "x = x * y;"),
+        ("x /= y;", "x = x / y;"),
+        ("x %= 3;", "x = x % 3;"),
+        ("x &= y;", "x = x & y;"),
+        ("x |= y;", "x = x | y;"),
+        ("x ^= y;", "x = x ^ y;"),
+        ("x <<= 2;", "x = x << 2;"),
+        ("x >>= 2;", "x = x >> 2;"),
+        ("x <<= y;", "x = x << y;"),
+        ("x >>>= y;", "x = x >>> y;"),
+        ("x <<<= y;", "x = x <<< y;"),
+        ("++x;", "x = x + 1;"),
+        ("x++;", "x = x + 1;"),
+        ("--x;", "x = x - 1;"),
+        ("x--;", "x = x - 1;"),
+        ("v[3:0] += 1;", "v[3:0] = v[3:0] + 1;"),
+        ("v[i]++;", "v[i] = v[i] + 1;"),
+        ("--v[i + 1];", "v[i + 1] = v[i + 1] - 1;"),
+        ("{a, b} += 1;", "{a, b} = {a, b} + 1;"),
+    ];
+    let lowered = |statement: &str| {
+        let found = systemverilog(&format!(
+            "module top;\n  int x, y, i;\n  logic [7:0] v, a, b;\n  initial begin {statement} end\nendmodule\n"
+        ));
+        assert!(!found.has_errors(), "{statement}: {}", found.render());
+        assert!(found.design.is_complete(), "{statement}");
+        let (_, body) = procedural(&found, "top", 0);
+        found.design.stmt_text(body)
+    };
+    for (written, stands_for) in forms {
+        assert_eq!(lowered(written), lowered(stands_for), "{written}");
+    }
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  int x, y, i;\n",
+        "  initial begin\n",
+        "    x += y;\n",
+        "    x++;\n",
+        "    for (i = 0; i < 4; i++) x--;\n",
+        "    for (++i; i > 0; --i) x++;\n",
+        "  end\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let position = |id: ExprId| {
+        found
+            .design
+            .position(expr(&found, id).loc)
+            .map(|position| position.to_string())
+    };
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a sequential block");
+    };
+    let [sum, bump, r#loop, prefix, ..] = &stmts[..] else {
+        panic!("four statements, found {stmts:?}")
+    };
+
+    let StmtKind::Assign {
+        blocking,
+        lhs,
+        rhs,
+        control,
+    } = &stmt(&found, *sum).kind
+    else {
+        panic!("`x += y` is an assignment");
+    };
+    assert!(*blocking && control.is_none());
+    let Binary {
+        op: BinaryOp::Add,
+        lhs: current,
+        rhs: operand,
+    } = &expr(&found, *rhs).kind
+    else {
+        panic!("`x += y` adds");
+    };
+    assert_ne!(*lhs, *current, "the target and the operand are two nodes");
+    assert_eq!(refers(&found, *lhs), "x");
+    assert_eq!(refers(&found, *current), "x");
+    assert_eq!(refers(&found, *operand), "y");
+    assert_eq!(position(*rhs).as_deref(), Some("top.sv:4:7"));
+
+    let StmtKind::Assign {
+        blocking: true,
+        lhs,
+        rhs,
+        control: None,
+    } = &stmt(&found, *bump).kind
+    else {
+        panic!("`x++` is a blocking assignment");
+    };
+    assert_eq!(refers(&found, *lhs), "x");
+    let Binary {
+        op: BinaryOp::Add,
+        lhs: current,
+        rhs: one,
+    } = &expr(&found, *rhs).kind
+    else {
+        panic!("`x++` adds");
+    };
+    assert_ne!(*lhs, *current);
+    assert_eq!(refers(&found, *current), "x");
+    assert_eq!(integer(&found, *one), (32, "0".repeat(31) + "1", true));
+    assert_eq!(position(*one).as_deref(), Some("top.sv:5:6"));
+
+    let StmtKind::For {
+        init: Some(init),
+        step: Some(step),
+        body,
+        ..
+    } = &stmt(&found, *r#loop).kind
+    else {
+        panic!("a `for` statement");
+    };
+    assert_eq!(found.design.stmt_text(*init), "i = 0;");
+    assert_eq!(found.design.stmt_text(*step), "i = i + 1;");
+    assert_eq!(found.design.stmt_text(*body), "x = x - 1;");
+
+    let StmtKind::For {
+        init: Some(init),
+        step: Some(step),
+        body,
+        ..
+    } = &stmt(&found, *prefix).kind
+    else {
+        panic!("a `for` statement");
+    };
+    assert_eq!(found.design.stmt_text(*init), "i = i + 1;");
+    assert_eq!(found.design.stmt_text(*step), "i = i - 1;");
+    assert_eq!(found.design.stmt_text(*body), "x = x + 1;");
+}
+
 #[test]
 fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
     let found = systemverilog(concat!(
@@ -3496,7 +3640,7 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
         "    x = int'(y); x = x inside {1}; if (x matches 1) ; x = {>>{y}}; x = new [4];\n",
         "    case (x) inside 1: ; endcase\n",
         "    do x++; while (x); foreach (r[i]) ; break; continue; return;\n",
-        "    x++; x += 1; wait_order(x, y); randcase 1: ; endcase\n",
+        "    wait_order(x, y); randcase 1: ; endcase\n",
         "    x = u1.x; fnc(x); tsk(x);\n",
         "    begin : blk integer i; end\n",
         "  end\n",
@@ -3535,7 +3679,6 @@ fn every_construct_elaboration_does_not_read_is_reported_under_its_section() {
             "parameters",
             "programs",
             "specify",
-            "sv_assignments",
             "sv_expressions",
             "sv_statements",
             "tasks_functions",

@@ -6,12 +6,14 @@
 
 use iapyx_syntax::ast::{self, AstNode, Stmt as Written, StmtKind as WrittenKind};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::{SyntaxElement, SyntaxNode};
+use iapyx_syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
+use iapyx_value::Vec4;
 
+use super::expr::binary_op;
 use super::{Ctx, Elaborator};
 use crate::design::{
-    Callee, CaseArm, CaseKind, Delay, Edge, EventControl, Expr, ExprId, ExprKind, Join, Loc,
-    ProcdAssignKind, Scope, Section, Sensitivity, Stmt, StmtId, StmtKind, TimingControl,
+    BinaryOp, Callee, CaseArm, CaseKind, Const, Delay, Edge, EventControl, Expr, ExprId, ExprKind,
+    Join, Loc, ProcdAssignKind, Scope, Section, Sensitivity, Stmt, StmtId, StmtKind, TimingControl,
 };
 
 impl Elaborator<'_> {
@@ -77,6 +79,9 @@ impl Elaborator<'_> {
             }
             WrittenKind::Nonblocking(statement) => {
                 return self.assignment(ctx, statement.syntax(), false);
+            }
+            WrittenKind::IncDec(statement) => {
+                return self.increment(ctx, statement.syntax());
             }
             WrittenKind::Task(statement) => self.task(ctx, statement.syntax()),
             WrittenKind::Null => StmtKind::Null,
@@ -355,35 +360,61 @@ impl Elaborator<'_> {
     }
 
     /// A blocking or a nonblocking assignment, with the timing control
-    /// after its operator when it has one (IEEE 1364-2005 §6.2).
+    /// after its operator when it has one (IEEE 1364-2005 §6.2). An
+    /// operator assignment `a op= b` stands for `a = a op b`, and an
+    /// increment or a decrement in the header of a `for`, `i++` and `--i`,
+    /// for `i = i + 1` and `i = i - 1` (IEEE 1800 §11.4.1).
     fn assignment(&mut self, ctx: Ctx, node: &SyntaxNode, blocking: bool) -> StmtId {
         let loc = self.loc(node);
-        let expected = if blocking { EQ } else { LE };
-        let mut after_lvalue = false;
-        let operator = node
-            .children_with_tokens()
-            .find_map(|element| match element {
-                SyntaxElement::Node(node) => {
-                    after_lvalue |= node.kind() == LVALUE;
-                    None
-                }
-                SyntaxElement::Token(token) => {
-                    (after_lvalue && !token.is_trivia()).then(|| token.kind())
-                }
-            });
-        if operator != Some(expected) {
-            self.unsupported(Section::SvAssignments, loc, "an operator assignment");
-            return self.unread_stmt(loc);
-        }
         let value = if blocking {
             ast::BlockingAssign::from_syntax(node.clone()).value()
         } else {
             ast::NonblockingAssign::from_syntax(node.clone()).value()
         };
+        // The operator after the left-hand side, or the `++` or `--` a
+        // clause of a `for` header may put before it.
+        let operator = node
+            .children_with_tokens()
+            .filter_map(SyntaxElement::into_token)
+            .find(|token| !token.is_trivia())
+            .filter(|token| matches!(token.kind(), PLUS2 | DASH2))
+            .or_else(|| {
+                let mut after_lvalue = false;
+                node.children_with_tokens()
+                    .find_map(|element| match element {
+                        SyntaxElement::Node(node) => {
+                            after_lvalue |= node.kind() == LVALUE;
+                            None
+                        }
+                        SyntaxElement::Token(token) => {
+                            (after_lvalue && !token.is_trivia()).then(|| token.clone())
+                        }
+                    })
+            });
+        let Some(operator) = operator else {
+            self.unsupported(Section::SvAssignments, loc, "an operator assignment");
+            return self.unread_stmt(loc);
+        };
+        // Whether the assignment blocks, and the operator its right-hand
+        // side applies to the left-hand side as it was.
+        let (blocking, stands_for) = match (operator.kind(), blocking, value.is_some()) {
+            (EQ, true, _) | (LE, false, _) => (blocking, None),
+            (kind, true, true) if kind.compound_assignment_operator().is_some() => (
+                true,
+                kind.compound_assignment_operator().and_then(binary_op),
+            ),
+            (PLUS2, true, false) => (true, Some(BinaryOp::Add)),
+            (DASH2, true, false) => (true, Some(BinaryOp::Sub)),
+            _ => {
+                self.unsupported(Section::SvAssignments, loc, "an operator assignment");
+                return self.unread_stmt(loc);
+            }
+        };
         let lhs = self.lvalue_of(ctx, node);
-        let rhs = match value {
-            Some(value) => self.lower_expr(ctx, &value),
-            None => {
+        let rhs = match (stands_for, value) {
+            (Some(op), value) => return self.stands_for(ctx, node, lhs, &operator, op, value),
+            (None, Some(value)) => self.lower_expr(ctx, &value),
+            (None, None) => {
                 self.unsupported(Section::Statements, loc, "an assignment without a value");
                 self.unread_expr(loc)
             }
@@ -396,6 +427,87 @@ impl Elaborator<'_> {
             control,
         };
         self.builder.add_stmt(Stmt { kind, loc })
+    }
+
+    /// `++lvalue;` or `lvalue--;`: the left-hand side takes its value plus
+    /// or minus one, as `lvalue = lvalue + 1` and `lvalue = lvalue - 1` do
+    /// (IEEE 1800 §11.4.1).
+    fn increment(&mut self, ctx: Ctx, node: &SyntaxNode) -> StmtId {
+        let loc = self.loc(node);
+        let operator = node
+            .children_with_tokens()
+            .filter_map(SyntaxElement::into_token)
+            .find(|token| matches!(token.kind(), PLUS2 | DASH2));
+        // A left-hand side the parser could not read has no token.
+        let (Some(operator), Some(_)) = (
+            operator,
+            ast::IncDecStmt::from_syntax(node.clone())
+                .lvalue()
+                .filter(|lvalue| lvalue.syntax().first_token().is_some()),
+        ) else {
+            self.unsupported(
+                Section::SvAssignments,
+                loc,
+                "an increment or a decrement without a left-hand side",
+            );
+            return self.unread_stmt(loc);
+        };
+        let op = if operator.kind() == PLUS2 {
+            BinaryOp::Add
+        } else {
+            BinaryOp::Sub
+        };
+        let lhs = self.lvalue_of(ctx, node);
+        self.stands_for(ctx, node, lhs, &operator, op, None)
+    }
+
+    /// The blocking assignment an operator assignment or an increment
+    /// stands for (IEEE 1800 §11.4.1): the left-hand side `lhs` takes its
+    /// own value with `op` applied to `value`, or to one when there is no
+    /// value. The operation stands where the `operator` was written.
+    fn stands_for(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        lhs: ExprId,
+        operator: &SyntaxToken,
+        op: BinaryOp,
+        value: Option<SyntaxNode>,
+    ) -> StmtId {
+        let loc = self.loc(node);
+        let current = self.lvalue_value(ctx, node);
+        let rhs = match value {
+            Some(value) => self.lower_expr(ctx, &value),
+            None => self.one(operator),
+        };
+        let rhs = self.builder.add_expr(Expr {
+            kind: ExprKind::Binary {
+                op,
+                lhs: current,
+                rhs,
+            },
+            loc: self.token_loc(operator),
+        });
+        let kind = StmtKind::Assign {
+            blocking: true,
+            lhs,
+            rhs,
+            control: self.timing_control(ctx, node),
+        };
+        self.builder.add_stmt(Stmt { kind, loc })
+    }
+
+    /// The one an increment adds to the left-hand side or subtracts from
+    /// it: the unsized literal `1`, standing where the operator was written.
+    fn one(&mut self, operator: &SyntaxToken) -> ExprId {
+        let loc = self.token_loc(operator);
+        self.builder.add_expr(Expr {
+            kind: ExprKind::Const(Const::Int {
+                value: Vec4::from_u64(32, 1),
+                signed: true,
+            }),
+            loc,
+        })
     }
 
     /// A task call as a statement: a system task by name; a task of the
@@ -479,13 +591,24 @@ impl Elaborator<'_> {
         statement.map(|statement| self.lower_stmt(ctx, statement.syntax()))
     }
 
+    /// The expression on the left of an assignment.
+    fn lvalue_node(&self, node: &SyntaxNode) -> Option<SyntaxNode> {
+        node.child_node(LVALUE)
+            .and_then(|lvalue| lvalue.children().next())
+    }
+
     /// The left side of an assignment.
     fn lvalue_of(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
-        match node
-            .child_node(LVALUE)
-            .and_then(|lvalue| lvalue.children().next())
-        {
+        match self.lvalue_node(node) {
             Some(target) => self.assignment_target(ctx, &target, false),
+            None => self.unread_expr(self.loc(node)),
+        }
+    }
+
+    /// The left side of an assignment, read for its value.
+    fn lvalue_value(&mut self, ctx: Ctx, node: &SyntaxNode) -> ExprId {
+        match self.lvalue_node(node) {
+            Some(target) => self.lvalue(ctx, &target, false),
             None => self.unread_expr(self.loc(node)),
         }
     }
@@ -621,7 +744,6 @@ fn unread_statement(kind: &WrittenKind) -> (Section, &'static str) {
         WrittenKind::ClockingBlock(_) => (Section::SvStatements, "a clocking block statement"),
         WrittenKind::Cycle(..) => (Section::SvStatements, "a cycle delay"),
         WrittenKind::Expr(_) => (Section::SvStatements, "an expression statement"),
-        WrittenKind::IncDec(_) => (Section::SvAssignments, "an increment or a decrement"),
         WrittenKind::Assertion(_) | WrittenKind::Immediate(_) => {
             (Section::Assertions, "an assertion")
         }

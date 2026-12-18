@@ -51,7 +51,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use iapyx::design::{Code, Found, Section};
+use iapyx::design::{Code, Found, ProcessKind, Section};
 use iapyx::elab::{elaborate, probe, SourceFile};
 use iapyx_syntax::Language;
 
@@ -2698,6 +2698,367 @@ fn rtoi_beyond_32_bits_wraps_as_icarus_wraps_it() {
                 "{simulator} {version} reads case {index} otherwise than \
                  docs/elaboration-coverage.md records; make the record again: {printed}"
             );
+        }
+    }
+}
+
+/// Each line of the operator assignment program, written twice: with an
+/// operator assignment or with an increment or a decrement, and as the
+/// blocking assignment it stands for (IEEE 1800 §11.4.1). A line sets what
+/// its second column says, runs the statement, and prints the third column
+/// as `label value`; a line of a `for` header prints inside its loop.
+const OPERATOR_ASSIGNMENTS: &[(&str, &str, &str, &str, &str)] = &[
+    ("add", "a = 5; b = 3;", "a", "a += b;", "a = a + b;"),
+    ("sub", "a = 5; b = 3;", "a", "a -= b;", "a = a - b;"),
+    ("mul", "a = 5; b = 3;", "a", "a *= b;", "a = a * b;"),
+    ("div", "a = 5; b = 3;", "a", "a /= b;", "a = a / b;"),
+    ("rem", "a = 5; b = 3;", "a", "a %= b;", "a = a % b;"),
+    ("and", "a = 5; b = 3;", "a", "a &= b;", "a = a & b;"),
+    ("or", "a = 5; b = 3;", "a", "a |= b;", "a = a | b;"),
+    ("xor", "a = 5; b = 3;", "a", "a ^= b;", "a = a ^ b;"),
+    ("shl", "a = 5; b = 3;", "a", "a <<= b;", "a = a << b;"),
+    ("shr", "a = 40; b = 3;", "a", "a >>= b;", "a = a >> b;"),
+    ("ashr", "a = -40; b = 3;", "a", "a >>>= b;", "a = a >>> b;"),
+    ("ashl", "a = -40; b = 3;", "a", "a <<<= b;", "a = a <<< b;"),
+    ("pre", "a = 5;", "a", "++a;", "a = a + 1;"),
+    ("post", "a = 5;", "a", "a++;", "a = a + 1;"),
+    ("pred", "a = 5;", "a", "--a;", "a = a - 1;"),
+    ("postd", "a = 5;", "a", "a--;", "a = a - 1;"),
+    (
+        "wadd",
+        "v = 4'd15; w = 16'd1;",
+        "v",
+        "v += w;",
+        "v = v + w;",
+    ),
+    (
+        "wdiv",
+        "v = 4'd7; w = 16'd16;",
+        "v",
+        "v /= w;",
+        "v = v / w;",
+    ),
+    (
+        "wrem",
+        "v = 4'd7; w = 16'd16;",
+        "v",
+        "v %= w;",
+        "v = v % w;",
+    ),
+    (
+        "wand",
+        "v = 4'd7; w = 16'd16;",
+        "v",
+        "v &= w;",
+        "v = v & w;",
+    ),
+    ("wor", "v = 4'd7; w = 16'd16;", "v", "v |= w;", "v = v | w;"),
+    (
+        "wshl",
+        "v = 4'd3; w = 16'd2;",
+        "v",
+        "v <<= w;",
+        "v = v << w;",
+    ),
+    ("wmul", "v = 4'd3; w = 16'd2;", "v", "v *= w;", "v = v * w;"),
+    (
+        "wshr",
+        "v = 4'd3; w = 16'd2;",
+        "v",
+        "v >>= w;",
+        "v = v >> w;",
+    ),
+    (
+        "wshl16",
+        "u = 8'h10; w = 16'h8000;",
+        "u",
+        "u <<= w;",
+        "u = u << w;",
+    ),
+    (
+        "washr",
+        "v = 4'hf; w = 16'h8000;",
+        "v",
+        "v >>>= w;",
+        "v = v >>> w;",
+    ),
+    (
+        "wshr16",
+        "u = 8'h10; w = 16'h8000;",
+        "u",
+        "u >>= w;",
+        "u = u >> w;",
+    ),
+    (
+        "washl",
+        "u = 8'h10; w = 16'h8000;",
+        "u",
+        "u <<<= w;",
+        "u = u <<< w;",
+    ),
+    (
+        "negshift",
+        "n = 7; t = -4'sd3;",
+        "n",
+        "n <<= t;",
+        "n = n << t;",
+    ),
+    ("wrap", "v = 4'hf;", "v", "v++;", "v = v + 1;"),
+    (
+        "part",
+        "u = 8'h10;",
+        "u",
+        "u[3:0] += 1;",
+        "u[3:0] = u[3:0] + 1;",
+    ),
+    (
+        "bitsel",
+        "u = 8'h10;",
+        "u",
+        "u[7:4]++;",
+        "u[7:4] = u[7:4] + 1;",
+    ),
+    ("onebit", "u = 8'h10;", "u", "u[2]++;", "u[2] = u[2] + 1;"),
+    ("onebitd", "u = 8'h02;", "u", "--u[1];", "u[1] = u[1] - 1;"),
+    ("trunc", "u = 8'h10;", "u", "u += 8'hff;", "u = u + 8'hff;"),
+    ("sdiv", "s = -8'sd9; a = 3;", "s", "s /= a;", "s = s / a;"),
+    ("smul", "s = -8'sd5; a = 3;", "s", "s *= a;", "s = s * a;"),
+    (
+        "sshr",
+        "s = -8'sd40; a = 2;",
+        "s",
+        "s >>>= a;",
+        "s = s >>> a;",
+    ),
+    ("sdec", "s = -8'sd3;", "s", "s--;", "s = s - 1;"),
+    ("realadd", "r = 1.5;", "r", "r += 2.25;", "r = r + 2.25;"),
+    ("realdiv", "r = 8.0;", "r", "r /= 3;", "r = r / 3;"),
+    ("realinc", "r = 3.5;", "r", "r++;", "r = r + 1;"),
+    ("realmul", "r = 1.5;", "r", "r *= 4;", "r = r * 4;"),
+    ("timeadd", "tm = 3;", "tm", "tm += 4;", "tm = tm + 4;"),
+    ("timedec", "tm = 3;", "tm", "tm--;", "tm = tm - 1;"),
+    (
+        "concat",
+        "a = 1; b = 2;",
+        "a",
+        "{a, b} *= 2;",
+        "{a, b} = {a, b} * 2;",
+    ),
+    (
+        "loop1",
+        "",
+        "",
+        "for (k = 0; k < 4; k++) $display(\"loop1 %0d\", k);",
+        "for (k = 0; k < 4; k = k + 1) $display(\"loop1 %0d\", k);",
+    ),
+    (
+        "loop2",
+        "",
+        "",
+        "for (k = 0; k < 8; k += 3) $display(\"loop2 %0d\", k);",
+        "for (k = 0; k < 8; k = k + 3) $display(\"loop2 %0d\", k);",
+    ),
+    (
+        "loop3",
+        "",
+        "",
+        "for (k = 8; k > 4; --k) $display(\"loop3 %0d\", k);",
+        "for (k = 8; k > 4; k = k - 1) $display(\"loop3 %0d\", k);",
+    ),
+    (
+        "loop4",
+        "",
+        "",
+        "for (k = 8; k > 4; k--) $display(\"loop4 %0d\", k);",
+        "for (k = 8; k > 4; k = k - 1) $display(\"loop4 %0d\", k);",
+    ),
+    (
+        "loop5",
+        "",
+        "",
+        "for (k = 0; k < 2; ++k) $display(\"loop5 %0d\", k);",
+        "for (k = 0; k < 2; k = k + 1) $display(\"loop5 %0d\", k);",
+    ),
+    (
+        "loop6",
+        "",
+        "",
+        "for (k = 2; k < 8; k <<= 1) $display(\"loop6 %0d\", k);",
+        "for (k = 2; k < 8; k = k << 1) $display(\"loop6 %0d\", k);",
+    ),
+];
+
+/// The operator assignment program. `written_out` writes each statement as
+/// the blocking assignment it stands for.
+fn operator_assignment_program(written_out: bool) -> String {
+    let mut text = String::from(
+        "module top;\n  int a, b, k;\n  reg [3:0] v;\n  reg [7:0] u;\n  reg [15:0] w;\n\
+         reg signed [7:0] s;\n  reg signed [3:0] t;\n  longint n;\n  real r;\n  time tm;\n  initial begin\n",
+    );
+    for (label, set, shown, with_operator, written) in OPERATOR_ASSIGNMENTS {
+        text.push_str("    ");
+        text.push_str(set);
+        if !set.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(if written_out { written } else { with_operator });
+        if !shown.is_empty() {
+            text.push_str(&format!(" $display(\"{label} %0d\", {shown});"));
+        }
+        text.push('\n');
+    }
+    text.push_str(
+        "    $display(\"final a=%0d b=%0d v=%0d u=%0d k=%0d\", a, b, v, u, k);\n  end\nendmodule\n",
+    );
+    text
+}
+
+/// The statement of each procedural process of a design read as IEEE 1800
+/// and elaborated whole.
+fn lowered_statements(source: &str) -> Vec<String> {
+    let parsed = Language::SystemVerilog.parse(source);
+    if !parsed.is_ok() {
+        panic!("the parser reports: {}", parsed.render("top.sv"));
+    }
+    let elaborated = elaborate(vec![SourceFile::new("top.sv", parsed)], None);
+    assert!(!elaborated.has_errors(), "{}", elaborated.render());
+    assert!(elaborated.design.is_complete());
+    let [root] = elaborated.design.roots() else {
+        panic!(
+            "one top-level instance, found {:?}",
+            elaborated.design.roots()
+        );
+    };
+    elaborated
+        .design
+        .processes_of(*root)
+        .filter_map(|process| match &elaborated.design.process(process).kind {
+            ProcessKind::Procedural { body, .. } => Some(elaborated.design.stmt_text(*body)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// An operator assignment and an increment or a decrement as a statement
+/// stand for blocking assignments (IEEE 1800 §11.4.1): `a op= b` for
+/// `a = a op b`, and `++a`, `a++`, `--a` and `a--` for `a = a + 1` and
+/// `a = a - 1`. Elaboration lowers each form to the statement written out,
+/// and Verilator 5.054 prints the same for the two programs. Icarus Verilog
+/// 13.0 reads the same except for `/=`, `%=` and the four shift assignments
+/// with a right-hand side wider than the left-hand side, and for a shift by
+/// a signed count narrower than it: it reads each operand as wide as the
+/// left-hand side, which is the disagreement `elaboration-coverage.md`
+/// records.
+#[test]
+fn operator_assignments_and_increments_read_as_the_assignments_they_stand_for() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "operator-assignments");
+    let sources = [false, true].map(|written_out| {
+        let source = operator_assignment_program(written_out);
+        let path = work
+            .path()
+            .join(format!("case{}.sv", usize::from(written_out)));
+        fs::write(&path, &source).expect("the source");
+        path
+    });
+    assert_eq!(
+        lowered_statements(&operator_assignment_program(false)),
+        lowered_statements(&operator_assignment_program(true))
+    );
+    for (simulator, _path, version) in &references {
+        let read = |index: usize| {
+            let ran = if *simulator == "iverilog" {
+                run_iverilog(&sources[index], work.path(), index)
+            } else {
+                run_verilator(&sources[index], work.path(), index)
+            };
+            lines(&ran.unwrap_or_else(|error| panic!("{simulator} {version}: {error}")))
+        };
+        let operator_lines = read(0);
+        let written_lines = read(1);
+        assert_eq!(
+            operator_lines.len(),
+            written_lines.len(),
+            "{simulator} {version}"
+        );
+        // What the reference prints with the operator where the statement
+        // written out prints something else.
+        let differences: Vec<String> = operator_lines
+            .iter()
+            .zip(&written_lines)
+            .filter(|(with_operator, written_out)| with_operator != written_out)
+            .map(|(with_operator, written_out)| format!("{with_operator} for {written_out}"))
+            .collect();
+        let recorded: &[&str] = if *simulator == "iverilog" {
+            &[
+                "negshift 0 for negshift 57344",
+                "washl 16 for washl 0",
+                "washr 15 for washr 0",
+                "wdiv x for wdiv 0",
+                "wrem x for wrem 7",
+                "wshl16 16 for wshl16 0",
+                "wshr16 16 for wshr16 0",
+            ]
+        } else {
+            &[]
+        };
+        assert_eq!(
+            differences, recorded,
+            "{simulator} {version} reads an operator assignment otherwise than \
+             docs/elaboration-coverage.md records; make the record again"
+        );
+    }
+}
+
+/// `{a, b}++` is an increment of a concatenation of left-hand sides, which
+/// an increment statement takes (IEEE 1800 Annex A.6). Icarus Verilog 13.0
+/// reads it as `{a, b} = {a, b} + 1`; Verilator 5.054 reports a syntax
+/// error, which `elaboration-coverage.md` records. Elaboration lowers it
+/// as it lowers `a++`.
+#[test]
+fn an_increment_of_a_concatenation_is_lowered_as_icarus_reads_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "increment-concatenation");
+    let sources = ["{a, b}++;", "{a, b} = {a, b} + 1;"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, statement)| {
+            let source = format!(
+                "module top;\n  int a, b;\n  initial begin\n    a = 1; b = 2; {statement} \
+                 $display(\"concat %0d %0d\", a, b);\n  end\nendmodule\n",
+            );
+            let lowered = lowered_statements(&source);
+            let path = work.path().join(format!("case{index}.sv"));
+            fs::write(&path, &source).expect("the source");
+            (path, lowered)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(sources[0].1, sources[1].1);
+    for (simulator, _path, version) in &references {
+        let read = |index: usize| {
+            if *simulator == "iverilog" {
+                run_iverilog(&sources[index].0, work.path(), index)
+            } else {
+                run_verilator(&sources[index].0, work.path(), index)
+            }
+        };
+        assert_eq!(lines(&read(1).unwrap()), ["concat 1 3"]);
+        match read(0) {
+            Ok(output) => {
+                assert_eq!(
+                    *simulator, "iverilog",
+                    "{simulator} {version} reads `{{a, b}}++`"
+                );
+                assert_eq!(lines(&output), ["concat 1 3"]);
+            }
+            Err(rejected) => {
+                assert_eq!(*simulator, "verilator");
+                assert!(
+                    rejected.contains("syntax error, unexpected ++"),
+                    "Verilator {version} refuses `{{a, b}}++` otherwise than \
+                     docs/elaboration-coverage.md records: {rejected}"
+                );
+            }
         }
     }
 }
