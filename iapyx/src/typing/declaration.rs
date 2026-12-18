@@ -135,15 +135,15 @@ impl Evaluator<'_> {
     }
 
     /// The type a cast casts to: what stands before its apostrophe (IEEE
-    /// 1800-2017 §6.24). A size alone is a vector of that many bits; a
-    /// signing alone is the operand's type with that signedness; `const'`
-    /// is the operand's own type.
+    /// 1800-2017 §6.24). A size alone is a vector of that many bits with the
+    /// signedness of the operand; a signing alone is the operand's type
+    /// with that signedness; `const'` is the operand's own type.
     pub(crate) fn cast_type(&mut self, node: &SyntaxNode, operand: &DataType) -> DataType {
         let const_cast = node
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .any(|token| token.kind() == SyntaxKind::KW_const);
-        let (parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::APOSTROPHE);
+        let (mut parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::APOSTROPHE);
         if !started || const_cast {
             return operand.clone();
         }
@@ -166,6 +166,16 @@ impl Evaluator<'_> {
                     .ty
                 }
             };
+        }
+        // A size cast has the signedness of the expression it casts (IEEE
+        // 1800-2017 §6.24.1).
+        if parts.width.is_some()
+            && parts.signing.is_none()
+            && parts.element.is_none()
+            && parts.record.is_none()
+            && parts.named.is_none()
+        {
+            parts.signing = operand.sign();
         }
         self.type_of_parts(parts, node.text_range())
     }
