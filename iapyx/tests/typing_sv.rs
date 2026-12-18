@@ -12734,6 +12734,50 @@ fn inside_keeps_wildcards_on_the_set_member_beside_a_string() {
     }
 }
 
+#[test]
+fn inside_sizes_integral_members_together_beside_a_string() {
+    let scope = scope_of_sv(r#"localparam string S = "z";"#);
+    for (operand, members, expected) in [
+        ("(4'hf + 4'h1)", "4'h0, 8'h80", false),
+        ("4'h0", "(4'hf + 4'h1), 8'h80", false),
+        ("(4'hf + 4'h1)", "[4'h0:4'h1], 8'h80", false),
+        ("(4'hf + 4'h1)", "[4'h1:(4'hf + 4'h1)], 8'h80", true),
+        ("8'shff", "4'shf, 8'h80", false),
+    ] {
+        for set in [members.to_owned(), format!("{members}, S")] {
+            let expr = format!("{operand} inside {{{set}}}");
+            assert_eq!(eval_sv(&scope, &expr), Value::bit(expected), "{expr}");
+        }
+    }
+}
+
+#[test]
+fn inside_evaluates_its_selector_once_beside_a_string() {
+    let scope = scope_of_sv(
+        r#"localparam string S = "z";
+           function automatic int f(); return 0; endfunction"#,
+    );
+    for (expr, expected) in [
+        ("f() inside {S, S, S}", false),
+        ("f() inside {S, [0:1], S}", true),
+        (r#"string'(f() + 8'h62) inside {S, ["a":"c"], S}"#, true),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let options = Options {
+            max_steps: 1,
+            ..Options::default()
+        };
+        let mut evaluator = Evaluator::with_options(&scope, &mut diagnostics, options);
+        assert_eq!(
+            evaluator.evaluate(&expr_sv(expr), None),
+            Some(Value::bit(expected)),
+            "{expr}: {:?}",
+            diagnostics.messages()
+        );
+        assert!(diagnostics.messages().is_empty(), "{expr}");
+    }
+}
+
 /// Beside a string, `inside` takes a string or an integral value as its
 /// operand and as each member: a real or an aggregate after a string of
 /// the string type is an error at it. A range orders its bounds with the
@@ -13907,6 +13951,37 @@ fn a_string_case_reports_the_arm_that_cannot_compare() {
         "A",
         selector,
     );
+}
+
+#[test]
+fn case_rejects_a_type_name_before_selecting_an_arm() {
+    for argument in [r#""ok""#, r#""other""#] {
+        one_error_at(
+            &format!(
+                r#"typedef string text_t;
+                   function automatic int f(input string s);
+                     case (s) "ok": return 7; text_t: return 1; default: return 0; endcase
+                   endfunction localparam P = f({argument});"#
+            ),
+            "text_t",
+            "is a type, not a value",
+        );
+    }
+    for (selector, arms, name) in [
+        ("text_t", r#""ok": return 7;"#, "text_t"),
+        ("0", "0: return 7; word_t: return 1;", "word_t"),
+    ] {
+        one_error_at(
+            &format!(
+                "typedef string text_t; typedef int word_t;
+                 function automatic int f();
+                   case ({selector}) {arms} default: return 0; endcase
+                 endfunction localparam P = f();"
+            ),
+            name,
+            "is a type, not a value",
+        );
+    }
 }
 
 /// A range in an arm of `case ... inside` (IEEE 1800-2017 §12.5.2) is not

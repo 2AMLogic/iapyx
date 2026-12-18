@@ -71,13 +71,12 @@ differs the smaller byte is less, and a string that is a prefix of the
 other is less. Numeric operands require conversion to string before
 ordering.
 
-`inside` compares its operand with each member of its list by `==` and
-with each range by its two bounds (IEEE 1800-2017 §11.4.13). Integral
-operands are compared at the width of the widest, with the wildcard
-equality. Where the operand or a member is of the string type, each
-comparison is the one those operators make of the two operands, so a
-member or a bound they do not take is an error at it (`comparison_in`
-places the report where the operand of `inside` is not beside the member).
+`inside` evaluates its selector once (IEEE 1800-2017 §11.4.13). All
+integral comparisons in the set share a width and signedness, including
+when another member is a string. Each integral singleton is the right
+operand of wildcard equality, and a range includes both bounds.
+Comparisons with a string use the character equality and ordering rules
+above. An invalid bound is diagnosed where it appears.
 The operand and the members are read as elements, nodes or string-literal
 tokens, since the parser wraps a literal operand in no node. `$bits` of a
 value of the string type reads the value, 8 for each of its characters

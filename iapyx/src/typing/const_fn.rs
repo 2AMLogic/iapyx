@@ -1227,7 +1227,9 @@ impl Frame {
             "casez" => (false, true),
             _ => (false, false),
         };
-        let selector_type = self.read(evaluator, |inner| inner.type_of(&selector));
+        let selector_type = self.read(evaluator, |inner| {
+            inner.value_of_node(&selector, SELF, false).ty
+        });
         if selector_type == DataType::Error || Self::range_arm(evaluator, statement) {
             return Err(());
         }
@@ -1251,7 +1253,9 @@ impl Frame {
                 default = Some(arm);
             } else if let Some(item) = ast::CaseItem::cast(arm) {
                 for pattern in item.patterns() {
-                    let ty = self.read(evaluator, |inner| inner.type_of(&pattern));
+                    let ty = self.read(evaluator, |inner| {
+                        inner.value_of_node(&pattern, SELF, false).ty
+                    });
                     let Some(bits) = ty.bit_width() else {
                         if ty == DataType::Error {
                             return Err(());
@@ -1352,7 +1356,9 @@ impl Frame {
                 default = Some(arm);
             } else if let Some(item) = ast::CaseItem::cast(arm) {
                 for pattern in item.patterns() {
-                    let ty = self.read(evaluator, |inner| inner.type_of(&pattern));
+                    let ty = self.read(evaluator, |inner| {
+                        inner.value_of_node(&pattern, SELF, false).ty
+                    });
                     if ty == DataType::Error {
                         return Err(());
                     }

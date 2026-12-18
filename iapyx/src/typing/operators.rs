@@ -609,26 +609,7 @@ impl Evaluator<'_> {
         rhs: &SyntaxElement,
         want: bool,
     ) -> Evaluated {
-        self.comparison_in(
-            kind,
-            lhs,
-            rhs,
-            lhs.text_range().cover(rhs.text_range()),
-            want,
-        )
-    }
-
-    /// [`Self::comparison`] with what it reports placed at `range`: the
-    /// operand of `inside` and a member of its list are compared without
-    /// standing beside each other.
-    pub(super) fn comparison_in(
-        &mut self,
-        kind: SyntaxKind,
-        lhs: &SyntaxElement,
-        rhs: &SyntaxElement,
-        range: TextRange,
-        want: bool,
-    ) -> Evaluated {
+        let range = lhs.text_range().cover(rhs.text_range());
         let first_operand = self.value_of_element(lhs, SELF, false);
         let second_operand = self.value_of_element(rhs, SELF, false);
         let (first, second) = (&first_operand.ty, &second_operand.ty);
@@ -640,8 +621,7 @@ impl Evaluator<'_> {
         let string_order = matches!(
             kind,
             SyntaxKind::LT | SyntaxKind::LE | SyntaxKind::GT | SyntaxKind::GE
-        ) && ((left_string && (right_string || is_string_literal(rhs)))
-            || (right_string && is_string_literal(lhs)));
+        ) && can_order_strings(lhs, first, rhs, second);
         let string_equality = matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE)
             && ((left_string && (right_string || second.is_integral()))
                 || (right_string && first.is_integral()));
@@ -655,17 +635,7 @@ impl Evaluator<'_> {
                 left.value.as_ref().and_then(string_of),
                 right.value.as_ref().and_then(string_of),
             ) {
-                (Some(left), Some(right)) => {
-                    let sign = compare(&left, &right, false);
-                    Some(Bit::from_bool(match kind {
-                        SyntaxKind::LT => sign < 0,
-                        SyntaxKind::LE => sign <= 0,
-                        SyntaxKind::GT => sign > 0,
-                        SyntaxKind::GE => sign >= 0,
-                        SyntaxKind::EQ2 => sign == 0,
-                        _ => sign != 0,
-                    }))
-                }
+                (Some(left), Some(right)) => Some(compare_strings(kind, &left, &right)),
                 _ => None,
             };
             return flag(value, string_order);
@@ -1428,6 +1398,20 @@ pub(super) fn string_of(value: &Value) -> Option<Vec<u8>> {
     }
 }
 
+/// Compare the characters of two operands using a string equality or ordering operator.
+pub(super) fn compare_strings(kind: SyntaxKind, first: &[u8], second: &[u8]) -> Bit {
+    let order = compare(first, second, false);
+    Bit::from_bool(match kind {
+        SyntaxKind::LT => order < 0,
+        SyntaxKind::LE => order <= 0,
+        SyntaxKind::GT => order > 0,
+        SyntaxKind::GE => order >= 0,
+        SyntaxKind::EQ2 => order == 0,
+        SyntaxKind::NE => order != 0,
+        _ => unreachable!("a string comparison operator"),
+    })
+}
+
 /// Whether two values are equal as `==` compares them beside a string, by
 /// their characters (IEEE 1800-2017 §6.16); `None` when either gives no
 /// string.
@@ -1436,6 +1420,17 @@ pub(super) fn strings_equal(first: &Value, second: &Value) -> Option<bool> {
         (Some(first), Some(second)) => Some(compare(&first, &second, false) == 0),
         _ => None,
     }
+}
+
+/// String ordering permits a string on both sides, or a string and a string literal.
+pub(super) fn can_order_strings(
+    lhs: &SyntaxElement,
+    first: &DataType,
+    rhs: &SyntaxElement,
+    second: &DataType,
+) -> bool {
+    (*first == DataType::String && (*second == DataType::String || is_string_literal(rhs)))
+        || (*second == DataType::String && is_string_literal(lhs))
 }
 
 /// A string literal, including one surrounded by grouping parentheses.

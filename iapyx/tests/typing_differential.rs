@@ -3805,6 +3805,8 @@ const STRING_SETS: Fixture = Fixture {
 /// The `inside` of the strings of [`STRING_SETS`].
 fn string_set_cases() -> Vec<Case> {
     cases_of(&[
+        "(4'hf + 4'h1) inside {4'h0, 8'h80}",
+        "(4'hf + 4'h1) inside {4'h0, 8'h80, ns}",
         "ns inside {\"ab\", \"c\"}",
         "ns inside {\"c\"}",
         "ns inside {ns, \"c\"}",
