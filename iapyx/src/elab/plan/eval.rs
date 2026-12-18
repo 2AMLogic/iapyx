@@ -342,7 +342,7 @@ fn known(value: &Value) -> bool {
 
 /// The node an expression stands for: through the `EXPR` a parser may wrap
 /// it in and through its parentheses.
-fn unwrapped(node: &SyntaxNode) -> SyntaxNode {
+pub(super) fn unwrapped(node: &SyntaxNode) -> SyntaxNode {
     let mut node = node.clone();
     while matches!(node.kind(), EXPR | PAREN_EXPR) {
         let Some(inner) = node.children().find(|child| child.kind() != ATTRIBUTE) else {

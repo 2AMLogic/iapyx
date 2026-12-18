@@ -1820,6 +1820,155 @@ fn type_array_and_string_parameters_are_read_into_the_design() {
     assert!(written("top.n").is_empty());
 }
 
+/// An assignment pattern gives a parameter its values in the type of each
+/// element: by position, by index key with a `default`, by a replication,
+/// and, for a packed parameter, a vector or an integer atom type, one value
+/// per bit from the left bound (IEEE 1800 §10.9). Each instance reads its
+/// own, with its overrides.
+#[test]
+fn assignment_patterns_are_read_in_the_types_of_their_elements() {
+    let top = concat!(
+        "module leaf #(parameter int A[4] = '{default: 1, 1: 5}, ",
+        "parameter int B[4] = '{2{1, 2}}, parameter logic [3:0] P = '{0: 1, default: 0}) ();\n",
+        "endmodule\n",
+        "module top;\n",
+        "  parameter W = 2;\n",
+        "  leaf u0();\n",
+        "  leaf #(.A('{0: 9, default: 3}), .B('{4{7}}), .P('{3: 1, default: 0})) u1();\n",
+        "  leaf #('{0: 1, default: 2}, '{0, 0, 2{1}}, '{default: 1'bx}) u2();\n",
+        "  localparam int C[3] = '{default: 4};\n",
+        "  localparam int D[0:2] = '{2: 8, 0: 6, default: 1};\n",
+        "  localparam int R[2:0] = '{default: 5, 2: 1, 0: 7};\n",
+        "  localparam logic [1:0] F [2] = '{2{2'b01}};\n",
+        "  localparam int G[2][2] = '{'{default: 1}, '{default: 2}};\n",
+        "  localparam int E[4] = '{W{W, W}};\n",
+        "  localparam byte T = '{8{1'b1}};\n",
+        "  localparam int N = '{default: 1'b0};\n",
+        "  localparam logic [3:0] K = '{default: 1'bx};\n",
+        "  localparam signed [3:0] S = '{4'd3, 4'd2, 4'd1, 4'd0};\n",
+        "  localparam bit [7:0] B2 = '{8'hff, 8'h00, 8'hff, 8'h00, 8'hff, 8'h00, 8'hff, 8'h00};\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let value = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param { value, .. } => value.clone().unwrap_or_else(|| panic!("`{path}`")),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    let bits = |path: &str| match value(path) {
+        Const::Int { value, .. } => value.to_string(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    let numbers = |path: &str| match value(path) {
+        Const::Array(elements) => elements
+            .iter()
+            .map(|element| match element {
+                Const::Int { value, .. } => value.to_u128().expect("a known value"),
+                other => panic!("`{path}` holds {other:?}"),
+            })
+            .collect::<Vec<_>>(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    let element_bits = |path: &str| match value(path) {
+        Const::Array(elements) => elements
+            .iter()
+            .map(|element| match element {
+                Const::Int { value, .. } => value.to_string(),
+                other => panic!("`{path}` holds {other:?}"),
+            })
+            .collect::<Vec<_>>(),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    assert_eq!(numbers("top.u0.A"), [1, 5, 1, 1]);
+    assert_eq!(numbers("top.u1.A"), [9, 3, 3, 3]);
+    assert_eq!(numbers("top.u2.A"), [1, 2, 2, 2]);
+    assert_eq!(numbers("top.u0.B"), [1, 2, 1, 2]);
+    assert_eq!(numbers("top.u1.B"), [7; 4]);
+    assert_eq!(numbers("top.u2.B"), [0, 0, 1, 1]);
+    assert_eq!(bits("top.u0.P"), "0001");
+    assert_eq!(bits("top.u1.P"), "1000");
+    assert_eq!(bits("top.u2.P"), "xxxx");
+    assert_eq!(numbers("top.C"), [4; 3]);
+    assert_eq!(numbers("top.D"), [6, 1, 8]);
+    // From the left bound of the range: `R[2]`, `R[1]`, `R[0]`.
+    assert_eq!(numbers("top.R"), [1, 5, 7]);
+    assert_eq!(element_bits("top.F"), ["01", "01"]);
+    match value("top.G") {
+        Const::Array(rows) => {
+            let rows: Vec<Vec<u128>> = rows
+                .iter()
+                .map(|row| match row {
+                    Const::Array(elements) => elements
+                        .iter()
+                        .map(|element| match element {
+                            Const::Int { value, .. } => value.to_u128().unwrap(),
+                            other => panic!("an element is {other:?}"),
+                        })
+                        .collect(),
+                    other => panic!("a row is {other:?}"),
+                })
+                .collect();
+            assert_eq!(rows, [vec![1, 1], vec![2, 2]]);
+        }
+        other => panic!("`top.G` is {other:?}"),
+    }
+    assert_eq!(numbers("top.E"), [2; 4]);
+    assert_eq!(bits("top.T"), "11111111");
+    assert_eq!(bits("top.N"), (0..32).map(|_| "0").collect::<String>());
+    assert_eq!(bits("top.K"), "xxxx");
+    assert_eq!(bits("top.S"), "1010");
+    assert_eq!(bits("top.B2"), "10101010");
+}
+
+#[test]
+fn assignment_patterns_follow_declared_bounds_through_groups_and_defaults() {
+    let found = systemverilog(
+        r#"module top;
+  localparam logic [0:3] P = '{1'b1, 1'b0, 1'b0, 1'b0};
+  localparam logic [0:3] K = '{0: 1'b1, default: 1'b0};
+  localparam logic [3:0] G = (('{1'b1, 1'b0, 1'b0, 1'b0}));
+  localparam logic [0:0] V = '{1'b1};
+  localparam int A[2][2] = ('{default: 5});
+  localparam int ROW[4:3] = '{3, 7};
+  localparam int B[2][2] = '{default: ROW};
+  localparam int C[2][2] = '{default: ('{4, 8})};
+  localparam int D[2][2][2] = '{default: 9};
+  localparam logic [7:0] F[2][2] = '{default: '1};
+  localparam int E[1] = '{0: 1, default: ROW[4]};
+  localparam BIT_ORDER = P[0] && !P[3] && K[0] && !K[3];
+  localparam FILLED = A[0][0] == 5 && A[0][1] == 5 && A[1][0] == 5 && A[1][1] == 5;
+  localparam WHOLE_ROWS = B[0][0] == 3 && B[1][1] == 7 && C[0][0] == 4 && C[1][1] == 8;
+  localparam DEEP_ROWS = D[0][0][0] == 9 && D[1][1][1] == 9;
+  localparam FILLED_BITS = F[0][0] == 8'hff && F[1][1] == 8'hff;
+  localparam EXPLICIT = E[0] == 1;
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    for (path, expected) in [
+        ("top.P", "1000"),
+        ("top.K", "1000"),
+        ("top.G", "1000"),
+        ("top.V", "1"),
+        ("top.BIT_ORDER", "1"),
+        ("top.FILLED", "1"),
+        ("top.WHOLE_ROWS", "1"),
+        ("top.DEEP_ROWS", "1"),
+        ("top.FILLED_BITS", "1"),
+        ("top.EXPLICIT", "1"),
+    ] {
+        let ObjKind::Param {
+            value: Some(Const::Int { value, .. }),
+            ..
+        } = &found.design.object(object(&found, path)).kind
+        else {
+            panic!("`{path}` has no integer value");
+        };
+        assert_eq!(value.to_string(), expected, "{path}");
+    }
+}
+
 /// A select of a two-state constant reads `0` where one of a four-state
 /// constant reads `x`: a bit past the declared range, a part of it, inside
 /// or beyond either end of it, an index with an `x` or a `z`, and an
