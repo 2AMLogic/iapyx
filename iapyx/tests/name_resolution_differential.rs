@@ -2589,6 +2589,47 @@ fn parameterized_classes_agree_with_verilator() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The out-of-block declaration of a parameterized class method may name
+/// a type of the class without a specialization before `::` (§8.24, §8.25.1).
+/// Treat Verilator's NONSTD warning as an error to verify the exemption.
+#[test]
+fn parameterized_external_method_return_types_agree_with_verilator() {
+    let Some((_, _, version)) = references()
+        .into_iter()
+        .find(|(name, _, _)| *name == "verilator")
+    else {
+        return;
+    };
+    let program = concat!(
+        "class C #(int p = 1); typedef int T; class D; endclass\n",
+        "  extern function T f(); extern function D g(); endclass\n",
+        "function C::T C::f(); return 1; endfunction\n",
+        "function C::D C::g(); C::D d; return d; endfunction\n",
+        "module top; initial $display(1); endmodule\n",
+    );
+    let work = Scratch::new("iapyx-names", "parameterized-method-return-types");
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).expect("the source");
+    let linted = Command::new("verilator")
+        .args([
+            "--lint-only",
+            "--timing",
+            "-Wno-fatal",
+            "-Werror-NONSTD",
+            "--top-module",
+            "top",
+        ])
+        .arg(&source)
+        .output()
+        .expect("run Verilator");
+    assert!(
+        linted.status.success(),
+        "Verilator {version}: {}",
+        String::from_utf8_lossy(&linted.stderr)
+    );
+    assert_eq!(ours(program), Ok(Vec::new()));
+}
+
 /// Where Verilator 5.054 differs from IEEE 1800-2017 on a method of a nested
 /// class, the resolver follows the standard. §8.24: the definition of `D::m`
 /// is in the scope that declares `D`, so `function int C::D::m()` after both

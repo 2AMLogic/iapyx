@@ -8682,7 +8682,7 @@ impl Builder {
                     // (§8.25.1).
                     if !self.class_parameters(element).is_empty()
                         && path::parameter_assignment(path, first).is_none()
-                        && !self.written_in_class(scope, element)
+                        && !self.written_in_class(scope, file, &first.node, element)
                     {
                         self.error(
                             file,
@@ -8752,13 +8752,31 @@ impl Builder {
         }
     }
 
-    /// Whether a name written in `scope` is inside the class `element`,
-    /// whose scope or one nested in it, the body of a method declared
-    /// outside the class included.
-    fn written_in_class(&self, scope: ScopeId, element: ElementId) -> bool {
-        std::iter::successors(Some(scope), |&id| self.scopes[id].parent).any(|id| {
-            self.scopes[id].kind == ScopeKind::Class && self.scopes[id].element == Some(element)
-        })
+    /// Whether a name is inside the class `element` or a declaration of
+    /// one of its methods outside the class (§8.25.1). The leading type of
+    /// an external method is read in the enclosing lexical scope (§8.24),
+    /// so use its declaration's location to identify that exception.
+    fn written_in_class(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        element: ElementId,
+    ) -> bool {
+        let in_class = |scope: ScopeId| {
+            std::iter::successors(Some(scope), |&id| self.scopes[id].parent).any(|id| {
+                self.scopes[id].kind == ScopeKind::Class && self.scopes[id].element == Some(element)
+            })
+        };
+        in_class(scope)
+            || self.out_of_block_bodies.iter().any(
+                |(&method, (definition, defined_file, declared_in))| {
+                    *declared_in == scope
+                        && *defined_file == file
+                        && definition.text_range().contains(node.text_range().start)
+                        && in_class(method)
+                },
+            )
     }
 
     fn scope_member(

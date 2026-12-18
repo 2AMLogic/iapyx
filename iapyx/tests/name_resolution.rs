@@ -11443,3 +11443,44 @@ fn a_parameterized_class_is_not_named_by_its_bare_name_before_the_scope_operator
         ],
     );
 }
+
+// The return type of an out-of-block method is read in the scope of its
+// declaration (§8.24), but the declaration is exempt from the requirement
+// to specialize a parameterized class before `::` (§8.25.1).
+#[test]
+fn a_parameterized_class_names_its_types_in_external_method_return_types() {
+    let class = concat!(
+        "class C #(int p = 1);\n",
+        "  typedef int T;\n",
+        "  class D; endclass\n",
+        "  extern function T f();\n",
+        "  extern function D g();\n",
+        "endclass\n",
+    );
+    let design = resolve(&format!(
+        "{class}function C::T C::f(); return 1; endfunction\nfunction C::D C::g(); return null; endfunction\n"
+    ));
+    clean(&design);
+    let class_scope = body(&design, "C");
+    assert_eq!(
+        target(&design, "C::T"),
+        Target::Symbol(design.symbols_of(class_scope)["T"])
+    );
+    let nested = nested_class(&design, class_scope, "D");
+    assert_eq!(
+        target(&design, "C::D"),
+        Target::Scope(design.element_by_id(nested).scope)
+    );
+
+    // The exception belongs to C's methods. The leading type of a method
+    // of another class still requires a specialization of C.
+    let unrelated = format!(
+        "{class}class E; extern function int f(); endclass\nfunction C::T E::f(); return 1; endfunction\n"
+    );
+    error_at(
+        &unrelated,
+        8,
+        "C::T",
+        &["`C` is a parameterized class; outside the class, `::` needs a specialization"],
+    );
+}
