@@ -28,6 +28,7 @@
 //! its target's type. Names come from a [`Resolver`]; a construct iapyx does
 //! not read yet is reported as unsupported with its source range.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -39,7 +40,7 @@ use iapyx_value::Sign;
 use crate::typing::data_type::{DataType, Range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::literal::MAX_WIDTH;
-use crate::typing::scope::Resolver;
+use crate::typing::scope::{FunctionReturnTypes, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
@@ -233,6 +234,7 @@ pub struct Evaluator<'a> {
     pub(super) in_type_reference: bool,
     pub(crate) diags: &'a mut Diagnostics,
     pub(crate) spendings: Rc<Spendings>,
+    pub(super) function_returns: Cow<'a, FunctionReturnTypes>,
     pub(crate) options: Options,
 }
 
@@ -255,6 +257,12 @@ impl<'a> Evaluator<'a> {
             in_type_reference: false,
             diags,
             spendings: Rc::new(Spendings::default()),
+            function_returns: scope
+                .declaring_scope()
+                .unwrap_or(scope)
+                .function_return_types()
+                .map(Cow::Borrowed)
+                .unwrap_or_default(),
             options,
         }
     }
@@ -363,6 +371,13 @@ impl<'a> Evaluator<'a> {
             in_type_reference: false,
             diags: self.diags,
             spendings: Rc::clone(&self.spendings),
+            function_returns: Cow::Borrowed(
+                scope
+                    .declaring_scope()
+                    .unwrap_or(scope)
+                    .function_return_types()
+                    .unwrap_or(&self.function_returns),
+            ),
             options: self.options,
         }
     }

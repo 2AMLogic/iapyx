@@ -296,9 +296,11 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   A timing control, parallel block, nonblocking assignment, hierarchical
   value reference, or read of a module variable is diagnosed at its source
   even in an untaken branch. A type query such as `$bits(v)` can use a
-  module variable's declared width. An untaken branch still has to resolve
-  names and match user-function arguments to their ports. It does not
-  evaluate the arguments or their defaults. A `disable` can exit an
+  module variable's declared width. In a statement the call does not run,
+  an index of a path is checked for the names in it alone, and needs a
+  constant value where the statement runs. An untaken branch still has to
+  resolve names and match user-function arguments to their ports. It does
+  not evaluate the arguments or their defaults. A `disable` can exit an
   enclosing named block. Disabling the function itself is an error.
   Icarus Verilog 13.0 also rejects a constant function that reads a parameter declared after
   the function; Verilator 5.054 and iapyx read it, as they read a

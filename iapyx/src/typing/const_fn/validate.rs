@@ -30,10 +30,16 @@ enum Local {
     Block(TextRange),
 }
 
+/// What a statement uses a name for, which decides what the name needs.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Access {
+    /// A value is read, so a variable of the scope is an error.
     Read,
-    Type,
+    /// A name shall resolve and need not have a constant value: a type
+    /// reference, or a select of a path, whose index has a value only where
+    /// the statement runs.
+    Names,
+    /// A value is assigned.
     Write,
 }
 
@@ -155,7 +161,7 @@ fn walk(
 ) -> Result<DisableTargets, BodyError> {
     let mut disable_targets = DisableTargets::new();
     while let Some(visit) = pending.pop() {
-        let (node, mut access) = match visit {
+        let (node, access) = match visit {
             Visit::Node(node, access) => (node, access),
             Visit::Declare(name, kind) => {
                 locals.push((name, kind));
@@ -208,11 +214,10 @@ fn walk(
             PATH_EXPR => {
                 let path = ast::PathExpr::from_syntax(node.clone());
                 if calls.is_some() && path.is_system() {
-                    // A system call names no declaration, so it leaves the
-                    // access the siblings are visited under unchanged.
+                    // A system call names no declaration.
                     check_system_call(&path, access)?;
                 } else {
-                    access = check_path(&node, access, &locals, scope)?;
+                    check_path(&node, access, &locals, scope)?;
                 }
             }
             LVALUE => {
@@ -226,8 +231,21 @@ fn walk(
         match node.kind() {
             TYPE_EXPR => pending.extend(
                 node.children()
-                    .map(|child| Visit::Node(child, Access::Type)),
+                    .map(|child| Visit::Node(child, Access::Names)),
             ),
+            PATH_EXPR => {
+                // The selects of a path are checked for the names in them.
+                // The value of an index is required only where the statement
+                // runs, which the evaluator checks.
+                pending.extend(node.children().map(|child| {
+                    let access = if child.kind() == SELECT {
+                        Access::Names
+                    } else {
+                        access
+                    };
+                    Visit::Node(child, access)
+                }))
+            }
             FOREACH_STMT => {
                 // The loop variables are variables of the body alone. Visits
                 // pushed here run in the order pushed, all before the body
@@ -436,13 +454,14 @@ fn call_children(
     let name = callee.name().unwrap_or_default();
     let args = super::Evaluator::arguments(&call);
     if callee.segments().nth(1).is_some() {
-        // Visit the receiver's selects under the access its path allows, so a
-        // name in an index is checked even when the branch is not run.
-        let receiver_access = check_path(callee.syntax(), access, locals, scope)?;
+        check_path(callee.syntax(), access, locals, scope)?;
+        // A name in an index of the receiver is checked even when the branch
+        // is not run; the value of the index is required only where the
+        // statement runs.
         pending.extend(
             callee
                 .selects()
-                .map(|node| Visit::Node(node, receiver_access)),
+                .map(|node| Visit::Node(node, Access::Names)),
         );
     } else if callee.is_system() {
         if calls.is_some() {
@@ -491,7 +510,7 @@ fn call_children(
             .is_some_and(|name| name == "bits" || crate::typing::system::is_array_query(name));
     for (index, arg) in args.into_iter().enumerate() {
         let operand = if type_query && index == 0 {
-            Access::Type
+            Access::Names
         } else {
             access
         };
@@ -518,14 +537,16 @@ fn check_system_call(path: &ast::PathExpr, access: Access) -> Result<(), BodyErr
     Ok(())
 }
 
+/// Checks the first name of a path for what the statement uses it for. A
+/// select that follows is checked for the names in it, by the caller.
 fn check_path(
     node: &SyntaxNode,
     access: Access,
     locals: &[(String, Local)],
     scope: &dyn Resolver,
-) -> Result<Access, BodyError> {
+) -> Result<(), BodyError> {
     let Some(name) = node.child_text(PATH_NAME) else {
-        return Ok(access);
+        return Ok(());
     };
     let local = local(locals, name);
     if matches!(
@@ -550,27 +571,19 @@ fn check_path(
                 super::invalid_target(name)
             }
         } else {
-            return Ok(access);
+            return Ok(());
         }
     } else if matches!(local, Some(Local::Block(_))) {
         format!("`{name}` names a block, not a value")
     } else if local.is_some() {
-        // An enum query on an element of a local array reads the declared
-        // type, so its indices need names but not values.
-        if access == Access::Read
-            && matches!(local, Some(Local::Variable | Local::ConstVariable))
-            && type_query_receiver(node)
-        {
-            return Ok(Access::Type);
-        }
-        return Ok(access);
+        return Ok(());
     } else if let Some(message) = scope.reference_error(name, node.text_range()) {
         message
     } else {
         match scope.constant_name(name) {
             ConstantName::Variable if access == Access::Read => {
                 if enum_type_query(node, name, scope) {
-                    return Ok(Access::Type);
+                    return Ok(());
                 }
                 return Err(BodyError::VariableRead(
                     node.text_range(),
@@ -587,21 +600,10 @@ fn check_path(
                 format!("`{name}` names a function: call it with parentheses")
             }
             ConstantName::Other => format!("`{name}` is not a name this scope knows"),
-            _ => return Ok(access),
+            _ => return Ok(()),
         }
     };
     Err(BodyError::Invalid(node.text_range(), message))
-}
-
-/// Whether a path ends in a method that an enum answers from its type.
-fn type_query_receiver(node: &SyntaxNode) -> bool {
-    let path = ast::PathExpr::from_syntax(node.clone());
-    dotted_method_name(&path).is_some_and(|method| {
-        EnumMethod::type_query(identifier_key(
-            method.first_token_text().unwrap_or_default(),
-        ))
-        .is_some()
-    })
 }
 
 /// Whether a free variable is the receiver of an enum query that uses
