@@ -69,6 +69,19 @@
 //! syntax error to it; those the rule tests of `name_resolution.rs` cover
 //! and these programs hold it to what it says.
 //!
+//! The programs with a configuration (IEEE 1800 §33.4) have no oracle for
+//! what a configuration names. Icarus Verilog 13.0 skips one, `sorry:
+//! config declarations are not supported and will be skipped`, and Verilator
+//! 5.054 reads one and says nothing of the cells, the libraries and the
+//! instance paths it names, but for the first name of an instance path,
+//! which it compares with the design statement. Both parsers refuse a
+//! second design statement, a design statement after a rule and `*` in an
+//! instance path, which the resolver reports as well, and Verilator refuses
+//! a `use` clause with `:config` as unsupported. Where the references
+//! differ from the standard, in
+//! `configuration_disagreements_with_the_references_follow_the_standard`,
+//! the resolver follows the standard.
+//!
 //! The programs with an instance select (IEEE 1800 §23.6, §27.4) have no
 //! interface port either. Both references refuse an index of an instance
 //! array or of a loop generate block that selects no element, in each
@@ -3965,6 +3978,247 @@ fn covergroup_disagreements_with_verilator_follow_the_standard() {
                     "endmodule\n",
                 ),
                 verilator: "Unsupported: 'option' of coverpoint or cross",
+                ours: &[],
+            },
+        ],
+    );
+}
+
+/// A program with a configuration (IEEE 1800 §33.4), and what Verilator
+/// 5.054 says of it against what name resolution says.
+struct Config<'a> {
+    name: &'a str,
+    program: &'a str,
+    verilator: &'a str,
+    ours: &'a [&'a str],
+}
+
+/// Runs each program, followed by the design `cells`, through name
+/// resolution and both references, and holds each to what the program says
+/// of it. Icarus Verilog 13.0 reads no configuration: it skips one and
+/// accepts the program, so it is held to accepting it or to refusing it at
+/// syntax, and is no oracle for the names.
+fn check_configs(scratch: &str, cells: &str, programs: &[Config<'_>]) {
+    let references = references();
+    let work = Scratch::new("iapyx-names", scratch);
+    let mut failures = Vec::new();
+    for (index, config) in programs.iter().enumerate() {
+        let program = format!("{}{cells}", config.program);
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        let ours = ours(&program);
+        eprintln!("case {index} ({}): {ours:?}", config.name);
+        match &ours {
+            Err(error) => {
+                failures.push(format!("case {index} ({}): iapyx: {error}", config.name));
+            }
+            Ok(diagnostics) => {
+                let as_expected = diagnostics.len() == config.ours.len()
+                    && config
+                        .ours
+                        .iter()
+                        .all(|fragment| diagnostics.iter().any(|line| line.contains(fragment)));
+                if !as_expected {
+                    failures.push(format!(
+                        "case {index} ({}): iapyx {diagnostics:?}",
+                        config.name
+                    ));
+                }
+            }
+        }
+        for (simulator, _path, version) in &references {
+            let reference = match *simulator {
+                "iverilog" => iverilog(&source, work.path(), index),
+                _ => verilator(&source),
+            };
+            let as_expected = match (*simulator, &reference) {
+                ("iverilog", Ok(())) => true,
+                ("iverilog", Err(error)) => error.contains("syntax error"),
+                (_, Ok(())) => config.verilator.is_empty(),
+                (_, Err(error)) => error.contains(config.verilator) && !config.verilator.is_empty(),
+            };
+            if !as_expected {
+                failures.push(format!(
+                    "case {index} ({}): {simulator} {version} {reference:?}",
+                    config.name
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Icarus Verilog 13.0 reads no configuration and Verilator 5.054 reads one
+/// without checking what it names, but for the first name of an instance
+/// path (IEEE 1800 §33.4.1.3), `Can't find top-level module for instance
+/// path`. Both parsers refuse a second design statement, a design statement
+/// after a config rule (§33.4.1.1) and `*` in an instance path (A.1.5), and
+/// Verilator refuses a `use` clause with `:config` as unsupported. These
+/// are the programs all three elaborate and the programs all three refuse.
+#[test]
+fn configurations_agree_with_the_references() {
+    check_configs(
+        "config-agree",
+        "module top; child a(); endmodule\nmodule child; endmodule\n",
+        &[
+            Config {
+                name: "a_configuration_naming_cells_libraries_and_instances",
+                program: concat!(
+                    "config cfg;\n",
+                    "  design work.top;\n",
+                    "  default liblist work;\n",
+                    "  instance top.a liblist work;\n",
+                    "  instance top.a use work.child;\n",
+                    "  cell child use work.child;\n",
+                    "endconfig\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Config {
+                name: "a_configuration_named_as_a_module",
+                program: "config top;\n  design top;\n  default liblist work;\nendconfig\n",
+                verilator: "",
+                ours: &[],
+            },
+            Config {
+                name: "a_second_design_statement",
+                program: "config cfg;\n  design top;\n  design top;\nendconfig\n",
+                verilator: "syntax error, unexpected design",
+                ours: &["configuration `cfg` has a second design statement"],
+            },
+            Config {
+                name: "a_design_statement_after_a_config_rule",
+                program: "config cfg;\n  default liblist work;\n  design top;\nendconfig\n",
+                verilator: "syntax error, unexpected default, expecting design",
+                ours: &["the design statement shall appear before any config rule statement"],
+            },
+            Config {
+                name: "an_instance_path_through_every_instance",
+                program:
+                    "config cfg;\n  design top;\n  instance top.*.a liblist work;\nendconfig\n",
+                verilator: "syntax error, unexpected .*",
+                ours: &["`*` names no instance"],
+            },
+            Config {
+                name: "an_instance_clause_starting_at_a_cell_the_design_statement_does_not_name",
+                program:
+                    "config cfg;\n  design top;\n  instance nosuchtop.a liblist work;\nendconfig\n",
+                verilator: "Can't find top-level module for instance path: 'nosuchtop.a'",
+                ours: &[
+                    "`nosuchtop` is not a cell the design statement of configuration `cfg` names",
+                ],
+            },
+            Config {
+                name: "config_after_a_module",
+                program:
+                    "config cfg;\n  design top;\n  instance top.a use top:config;\nendconfig\n",
+                verilator: "Unsupported: hierarchical config rule",
+                ours: &["`top` is a module: `:config` names a configuration"],
+            },
+        ],
+    );
+}
+
+/// IEEE 1800 §33.4: a design statement names "the library and cell of the
+/// top-level module or modules", which "cannot be configurations
+/// themselves" (§33.4.1.1); "there cannot be more than one default clause
+/// that specifies the expansion clause" (§33.4.1.2); "It is an error if a
+/// library name is included in a cell selection clause and the
+/// corresponding expansion clause is a library list expansion clause"
+/// (§33.4.1.4). Icarus Verilog 13.0 and Verilator 5.054 accept each of
+/// these programs; both parsers also refuse several top-level cells in a
+/// design statement, which §33.4.1.1 allows, "multiple top-level modules
+/// can be listed in the design statement", and Verilator refuses an
+/// instance bound to a configuration (§33.4.2) as unsupported. The
+/// resolver follows the standard.
+#[test]
+fn configuration_disagreements_with_the_references_follow_the_standard() {
+    check_configs(
+        "config-differ",
+        concat!(
+            "module top; child a(); wire w; endmodule\nmodule child; endmodule\n",
+            "package pk; endpackage\n",
+        ),
+        &[
+            Config {
+                name: "a_design_statement_naming_no_cell",
+                program: "config cfg;\n  design nosuchtop;\nendconfig\n",
+                verilator: "",
+                ours: &["`nosuchtop` is not a cell of the compilation"],
+            },
+            Config {
+                name: "a_design_statement_naming_a_configuration",
+                program: concat!(
+                    "config other; design top; endconfig\n",
+                    "config cfg;\n  design other;\nendconfig\n",
+                ),
+                verilator: "",
+                ours: &[
+                    "`other` is a configuration: the cells a design statement names cannot be configurations",
+                ],
+            },
+            Config {
+                name: "a_design_statement_naming_a_package",
+                program: "config cfg;\n  design pk;\nendconfig\n",
+                verilator: "",
+                ours: &["`pk` is a package: the design statement names a top-level module"],
+            },
+            Config {
+                name: "a_cell_clause_naming_no_cell",
+                program: "config cfg;\n  design top;\n  cell nosuch liblist work;\nendconfig\n",
+                verilator: "",
+                ours: &["`nosuch` is not a cell of the compilation"],
+            },
+            Config {
+                name: "a_cell_clause_with_a_library_name_and_a_liblist",
+                program: "config cfg;\n  design top;\n  cell lib1.top liblist work;\nendconfig\n",
+                verilator: "",
+                ours: &[
+                    "a cell clause that names a library shall not have a liblist clause",
+                    "library `lib1` is not `work`",
+                ],
+            },
+            Config {
+                name: "a_second_default_clause_for_a_liblist",
+                program: concat!(
+                    "config cfg;\n  design top;\n",
+                    "  default liblist work;\n  default liblist work;\nendconfig\n",
+                ),
+                verilator: "",
+                ours: &["a second default clause for a liblist in configuration `cfg`"],
+            },
+            Config {
+                name: "an_instance_path_naming_a_net",
+                program: "config cfg;\n  design top;\n  instance top.w liblist work;\nendconfig\n",
+                verilator: "",
+                ours: &["`w` is a net, not an instance"],
+            },
+            Config {
+                name: "an_instance_path_naming_what_the_element_does_not_declare",
+                program: "config cfg;\n  design top;\n  instance top.nosuch liblist work;\nendconfig\n",
+                verilator: "",
+                ours: &["`nosuch` is not declared in module `top`"],
+            },
+            Config {
+                name: "a_use_clause_naming_a_library_other_than_work",
+                program: "config cfg;\n  design top;\n  instance top.a use rtlLib.child;\nendconfig\n",
+                verilator: "",
+                ours: &["library `rtlLib` is not `work`"],
+            },
+            Config {
+                name: "several_top_level_cells_in_the_design_statement",
+                program: "config cfg;\n  design top, child;\n  instance child liblist work;\nendconfig\n",
+                verilator: "syntax error, unexpected ','",
+                ours: &[],
+            },
+            Config {
+                name: "an_instance_bound_to_a_configuration",
+                program: concat!(
+                    "config other; design child; endconfig\n",
+                    "config cfg;\n  design top;\n  instance top.a use work.other:config;\nendconfig\n",
+                ),
+                verilator: "Unsupported: hierarchical config rule",
                 ours: &[],
             },
         ],

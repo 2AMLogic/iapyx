@@ -5194,17 +5194,512 @@ fn this_and_super_are_read_in_the_class_a_name_is_written_in() {
 
 // ---- constructs name resolution does not read yet
 
+// ---- configurations (§33.4)
+
+/// The element the name `text` of a configuration resolved to.
+fn cell_of(design: &Design, text: &str) -> usize {
+    match target(design, text) {
+        Target::Symbol(symbol) => match &design.symbol(symbol).kind {
+            SymbolKind::Element(element) => *element,
+            kind => panic!("{text:?} resolved to {kind:?}, not to a design element"),
+        },
+        found => panic!("{text:?} resolved to {found:?}, not to a symbol"),
+    }
+}
+
+/// A configuration around a design of `top`, `leaf` and `leaf2`, with the
+/// rules `clauses` written after its design statement.
+fn configuration(clauses: &str) -> String {
+    format!(
+        concat!(
+            "config cfg;\n",
+            "  design top;\n",
+            "{}",
+            "endconfig\n",
+            "module top; leaf a(); leaf2 b(); endmodule\n",
+            "module leaf; endmodule\n",
+            "module leaf2; endmodule\n",
+        ),
+        clauses
+    )
+}
+
 #[test]
-fn a_configuration_is_not_resolved_yet() {
-    let design = resolve("config cfg; design top; endconfig module top; endmodule");
-    let rendered = rendered(&design);
-    assert!(
-        rendered
-            .iter()
-            .any(|line| line.contains("a configuration is not resolved")),
-        "{}",
-        rendered.join("\n")
+fn a_configuration_names_the_cells_of_its_design_statement() {
+    let design = resolve(concat!(
+        "config cfg;\n",
+        "  design work.top, leaf;\n",
+        "  default liblist work;\n",
+        "endconfig\n",
+        "module top; endmodule\n",
+        "module leaf; endmodule\n",
+    ));
+    clean(&design);
+    for cell in ["top", "leaf"] {
+        assert_eq!(cell_of(&design, cell), element(&design, cell));
+    }
+    // The cells a cell clause and a use clause name resolve too.
+    let design = resolve(&configuration(
+        "  cell leaf liblist work;\n  instance top.a use work.leaf2;\n",
+    ));
+    clean(&design);
+    assert_eq!(cell_of(&design, "leaf"), element(&design, "leaf"));
+    assert_eq!(cell_of(&design, "leaf2"), element(&design, "leaf2"));
+}
+
+#[test]
+fn a_configuration_shall_have_one_design_statement_before_its_rules() {
+    error_at(
+        "config cfg;\n  default liblist work;\nendconfig\nmodule top; endmodule\n",
+        1,
+        "cfg",
+        &["configuration `cfg` has no design statement: there shall be one and only one (§33.4.1.1)"],
     );
+    error_at(
+        &configuration("  design top;\n"),
+        3,
+        "design",
+        &["configuration `cfg` has a second design statement: there shall be one and only one, and the first is at 2:3 (§33.4.1.1)"],
+    );
+    error_at(
+        "config cfg;\n  default liblist work;\n  design top;\nendconfig\nmodule top; endmodule\n",
+        3,
+        "design",
+        &["the design statement shall appear before any config rule statement (§33.4.1.1)"],
+    );
+    error_at(
+        "config cfg;\n  design ;\nendconfig\nmodule top; endmodule\n",
+        2,
+        "design",
+        &["the design statement of configuration `cfg` names no cell (§33.4.1.1)"],
+    );
+}
+
+#[test]
+fn a_design_statement_names_top_level_cells_that_are_not_configurations() {
+    error_at(
+        "config cfg;\n  design nosuch;\nendconfig\nmodule top; endmodule\n",
+        2,
+        "nosuch",
+        &[
+            "`nosuch` is not a cell of the compilation: no module, interface, program, primitive or configuration is declared with that name (§33.2.1)",
+        ],
+    );
+    error_at(
+        concat!(
+            "config other; design top; endconfig\n",
+            "config cfg;\n  design other;\nendconfig\n",
+            "module top; endmodule\n",
+        ),
+        3,
+        "other",
+        &["`other` is a configuration: the cells a design statement names cannot be configurations (§33.4.1.1)"],
+    );
+    for (cell, declared, what) in [
+        ("pk", "package pk; endpackage", "a package"),
+        (
+            "u1",
+            "primitive u1(out, a); output out; input a; table 0 : 0; endtable endprimitive",
+            "a primitive",
+        ),
+        ("c", "class c; endclass", "a class"),
+        ("chk", "checker chk; endchecker", "a checker"),
+    ] {
+        let expected = format!(
+            "`{cell}` is {what}: the design statement names a top-level module, an interface or a program of the design (§33.4.1.1)"
+        );
+        error_at(
+            &format!(
+                "config cfg;\n  design {cell};\nendconfig\nmodule top; endmodule\n{declared}\n"
+            ),
+            2,
+            cell,
+            &[&expected],
+        );
+    }
+    clean(&resolve(concat!(
+        "config cfg;\n  design top, itf, prog;\nendconfig\n",
+        "module top; endmodule\ninterface itf; endinterface\nprogram prog; endprogram\n",
+    )));
+}
+
+#[test]
+fn a_cell_of_a_configuration_is_named_in_the_library_work_only() {
+    clean(&resolve(&configuration(concat!(
+        "  cell work.leaf use work.leaf2;\n",
+        "  instance top.a use work.leaf2;\n",
+        "  default liblist work;\n",
+    ))));
+    let library = "library `rtlLib` is not `work`: iapyx reads no library map file, so every cell of a compilation is in the library `work` (§33.3.1)";
+    error_at(
+        "config cfg;\n  design rtlLib.top;\nendconfig\nmodule top; endmodule\n",
+        2,
+        "rtlLib",
+        &[library],
+    );
+    error_at(
+        &configuration("  cell rtlLib.leaf use work.leaf2;\n"),
+        3,
+        "rtlLib",
+        &[library],
+    );
+    error_at(
+        &configuration("  instance top.a use rtlLib.leaf2;\n"),
+        3,
+        "rtlLib",
+        &[library],
+    );
+    error_at(
+        &configuration("  default liblist rtlLib;\n"),
+        3,
+        "rtlLib",
+        &[library],
+    );
+}
+
+#[test]
+fn a_default_clause_takes_one_liblist_only() {
+    error_at(
+        &configuration("  default use leaf2;\n"),
+        3,
+        "use",
+        &["the use expansion clause cannot be used with a default selection clause (§33.4.1.2)"],
+    );
+    error_at(
+        &configuration("  default liblist work;\n  default liblist work;\n"),
+        4,
+        "default",
+        &["a second default clause for a liblist in configuration `cfg`: there cannot be more than one default clause that specifies the expansion clause, and the first is at 3:3 (§33.4.1.2)"],
+    );
+}
+
+#[test]
+fn a_cell_clause_with_a_library_name_shall_not_have_a_liblist() {
+    error_at(
+        &configuration("  cell work.leaf liblist work;\n"),
+        3,
+        "work",
+        &["a cell clause that names a library shall not have a liblist clause (§33.4.1.4)"],
+    );
+    clean(&resolve(&configuration(
+        "  cell work.leaf use work.leaf2;\n",
+    )));
+}
+
+#[test]
+fn a_use_clause_binds_to_a_module_a_primitive_an_interface_a_program_or_a_configuration() {
+    let bound = configuration(concat!(
+        "  cell leaf liblist work;\n",
+        "  cell leaf use leaf2;\n",
+        "  instance top.a use leaf2;\n",
+        "  instance top.a use other;\n",
+        "  instance top.a use other:config;\n",
+    )) + "config other; design top; endconfig\n";
+    clean(&resolve(&bound));
+    error_at(
+        &configuration("  instance top.a use leaf:config;\n"),
+        3,
+        "leaf",
+        &["`leaf` is a module: `:config` names a configuration (§33.4.1.6)"],
+    );
+    // A module of the same name does not hide the configuration.
+    let with_config = configuration("  instance top.a use leaf:config;\n")
+        + "config leaf; design top; endconfig\n";
+    let design = resolve(&with_config);
+    clean(&design);
+    assert_eq!(
+        design.element("leaf").map(|element| element.kind),
+        Some(ElementKind::Module)
+    );
+    assert!(
+        design.references().iter().any(|reference| {
+            reference.node.text() == "leaf"
+                && matches!(reference.target, Some(Target::Symbol(symbol)) if matches!(
+                    design.symbol(symbol).kind,
+                    SymbolKind::Element(found) if design.element_by_id(found).kind == ElementKind::Config
+                ))
+        }),
+        "no name `leaf` resolves to the configuration: {design}"
+    );
+    error_at(
+        &configuration("  instance top.a use nosuch:config;\n"),
+        3,
+        "nosuch",
+        &["`nosuch` is not a cell of the compilation"],
+    );
+    for (clause, cell, declared, what) in [
+        (
+            "  instance top.a use pk;\n",
+            "pk",
+            "package pk; endpackage",
+            "a package",
+        ),
+        (
+            "  cell pk liblist work;\n",
+            "pk",
+            "package pk; endpackage",
+            "a package",
+        ),
+        (
+            "  instance top.a use klass;\n",
+            "klass",
+            "class klass; endclass",
+            "a class",
+        ),
+        (
+            "  cell klass liblist work;\n",
+            "klass",
+            "class klass; endclass",
+            "a class",
+        ),
+    ] {
+        let rule = if clause.contains("use") {
+            "a use clause binds an instance to a module, a primitive, an interface, a program or a configuration (§33.4, §33.4.1.6)"
+        } else {
+            "a cell clause selects instances of a module, a primitive, an interface or a program (§33.4, §33.4.1.4)"
+        };
+        error_at(
+            &(configuration(clause) + declared + "\n"),
+            3,
+            cell,
+            &[&format!("`{cell}` is {what}: {rule}")],
+        );
+    }
+}
+
+#[test]
+fn an_instance_clause_starts_at_a_cell_of_the_design_statement() {
+    clean(&resolve(&configuration(concat!(
+        "  instance top.a liblist work;\n",
+        "  instance top use leaf2;\n",
+    ))));
+    error_at(
+        &configuration("  instance tb.a liblist work;\n"),
+        3,
+        "tb",
+        &["`tb` is not a cell the design statement of configuration `cfg` names: an instance clause starts at a top-level cell it names, `top` (§33.4.1.3)"],
+    );
+    error_at(
+        &configuration("  instance top.*.a liblist work;\n"),
+        3,
+        "*",
+        &["`*` names no instance: the instance name of an instance clause is a path of instance identifiers (top.*.a) (A.1.5)"],
+    );
+    error_at(
+        &configuration("  instance * liblist work;\n"),
+        3,
+        "*",
+        &["`*` names no instance: an instance clause starts at a top-level cell the design statement names, `top` (§33.4.1.3)"],
+    );
+    error_at(
+        &configuration("  instance liblist work;\n"),
+        3,
+        "instance",
+        &["an instance clause of configuration `cfg` names no instance (§33.4.1.3)"],
+    );
+}
+
+#[test]
+fn each_name_of_an_instance_path_is_an_instance_declared_in_the_element_before() {
+    const DESIGN: &str = concat!(
+        "module top; leaf a(); leaf u[3:0](); and g(); wire w; generate if (1) begin : gen leaf n(); end endgenerate endmodule\n",
+        "module leaf; leaf2 l(); endmodule\nmodule leaf2; endmodule\n",
+    );
+    let design = resolve(&format!(
+        "config cfg;\n  design top;\n  instance top.a.l liblist work;\n  instance top.u liblist work;\n  instance top.g liblist work;\nendconfig\n{DESIGN}"
+    ));
+    clean(&design);
+    let top = body(&design, "top");
+    let instance = |name: &str| {
+        design
+            .references()
+            .iter()
+            .find(|reference| {
+                reference.node.text() == name
+                    && matches!(reference.target, Some(Target::Symbol(symbol)) if design.symbol(symbol).scope == top)
+            })
+            .unwrap_or_else(|| panic!("no reference to the instance `{name}` of `top`"))
+    };
+    for name in ["a", "u", "g"] {
+        assert!(
+            matches!(instance(name).target, Some(Target::Symbol(symbol)) if matches!(design.symbol(symbol).kind, SymbolKind::Instance { .. }))
+        );
+    }
+    for (path, name, expected) in [
+        ("top.nosuch", "nosuch", "`nosuch` is not declared in module `top` (top.nosuch): the instance name of an instance clause is a path of instances (§33.4.1.3)"),
+        ("top.a.nosuch", "nosuch", "`nosuch` is not declared in module `leaf` (top.a.nosuch): the instance name of an instance clause is a path of instances (§33.4.1.3)"),
+        ("top.w", "w", "`w` is a net, not an instance (top.w) (§33.4.1.3)"),
+        ("top.gen.n", "gen", "`gen` is a generate block, not an instance (top.gen.n) (§33.4.1.3)"),
+        ("top.g.q", "g", "`g` is a gate instance, which has no instance in it (top.g.q) (§33.4.1.3)"),
+    ] {
+        error_at(
+            &format!("config cfg;\n  design top;\n  instance {path} liblist work;\nendconfig\n{DESIGN}"),
+            3,
+            name,
+            &[expected],
+        );
+    }
+}
+
+#[test]
+fn an_instance_clause_does_not_reach_into_a_hierarchy_another_configuration_specifies() {
+    const DESIGN: &str = "module top; bot bot(); leaf a(); endmodule\nmodule bot; leaf a1(); endmodule\nmodule leaf; leaf2 l(); endmodule\nmodule leaf2; endmodule\n";
+    const NOT_REACHED: &str = "names an instance within the hierarchy configuration `bot` specifies for `top.bot`: an instance clause shall not specify a hierarchical path to an instance that occurs within a hierarchy specified by another config (§33.4.2)";
+    error_at(
+        &format!(
+            "{}{DESIGN}",
+            concat!(
+                "config bot; design bot; endconfig\n",
+                "config cfg;\n",
+                "  design top;\n",
+                "  instance top.bot use work.bot:config;\n",
+                "  instance top.bot.a1 liblist work;\n",
+                "endconfig\n",
+            )
+        ),
+        5,
+        "a1",
+        &["`top.bot.a1`", NOT_REACHED],
+    );
+    // The order of the two clauses does not matter.
+    error_at(
+        &format!(
+            "{}{DESIGN}",
+            concat!(
+                "config bot; design bot; endconfig\n",
+                "config cfg;\n",
+                "  design top;\n",
+                "  instance top.bot.a1 liblist work;\n",
+                "  instance top.bot use work.bot:config;\n",
+                "endconfig\n",
+            )
+        ),
+        4,
+        "a1",
+        &["`top.bot.a1`", NOT_REACHED],
+    );
+    // An instance of a cell a cell clause binds to a configuration is in
+    // that hierarchy too.
+    error_at(
+        &format!(
+            "{}{DESIGN}",
+            concat!(
+                "config sub2; design leaf; endconfig\n",
+                "config cfg;\n",
+                "  design top;\n",
+                "  cell leaf use sub2:config;\n",
+                "  instance top.a.l liblist work;\n",
+                "endconfig\n",
+            )
+        ),
+        5,
+        "l",
+        &["`top.a.l` names an instance within the hierarchy configuration `sub2` specifies for `top.a`"],
+    );
+    clean(&resolve(&format!(
+        "{}{DESIGN}",
+        concat!(
+            "config bot; design bot; endconfig\n",
+            "config cfg;\n",
+            "  design top;\n",
+            "  instance top.bot use work.bot:config;\n",
+            "  instance top.a liblist work;\n",
+            "endconfig\n",
+        )
+    )));
+}
+
+#[test]
+fn a_configuration_shares_its_name_with_a_module_and_not_with_another_configuration() {
+    clean(&resolve(concat!(
+        "config top;\n  design top;\n  default liblist work;\nendconfig\n",
+        "module top; leaf l(); endmodule\nmodule leaf; endmodule\n",
+    )));
+    error_at(
+        "config cfg; design top; endconfig\nconfig cfg;\n  design top;\nendconfig\nmodule top; endmodule\n",
+        2,
+        "config",
+        &["`cfg` is already declared in this scope as a design element; the first declaration is at 1:1"],
+    );
+}
+
+#[test]
+fn a_clause_of_a_configuration_that_names_nothing_is_reported() {
+    error_at(
+        &configuration("  cell liblist work;\n"),
+        3,
+        "cell",
+        &["a cell clause of configuration `cfg` names no cell (§33.4.1.4)"],
+    );
+    error_at(
+        &configuration("  instance top.a use ;\n"),
+        3,
+        "use",
+        &["a use clause of a configuration names no cell (§33.4.1.6)"],
+    );
+    error_at(
+        &configuration("  instance lib1.lib2.top liblist work;\n"),
+        3,
+        "lib1",
+        &["`lib1` is not a cell the design statement of configuration `cfg` names"],
+    );
+}
+
+#[test]
+fn an_asterisk_names_no_cell_of_a_configuration() {
+    let star =
+        "`*` names no cell: a cell of a configuration is named `cell` or `library.cell` (§33.4.1)";
+    error_at(
+        "config cfg;\n  design *;\nendconfig\nmodule top; endmodule\n",
+        2,
+        "*",
+        &[star],
+    );
+    error_at(
+        "config cfg;\n  design work.*;\nendconfig\nmodule top; endmodule\n",
+        2,
+        "*",
+        &[star],
+    );
+    error_at(&configuration("  instance top.a use *;\n"), 3, "*", &[star]);
+    error_at(
+        &configuration("  cell work.* use work.leaf2;\n"),
+        3,
+        "*",
+        &[star],
+    );
+    error_at(
+        &configuration("  cell *.* use work.leaf2;\n"),
+        3,
+        "*",
+        &["`*` names no library: a cell of a configuration is named `cell` or `library.cell` (§33.4.1)"],
+    );
+}
+
+#[test]
+fn a_configuration_names_the_cells_declared_in_every_file_of_the_compilation() {
+    let configuration = SourceFile::systemverilog(
+        "cfg.sv",
+        "config cfg;\n  design top;\n  instance top.a use leaf;\nendconfig\n",
+    );
+    let design_text = "module top; leaf a(); endmodule\nmodule leaf; endmodule\n";
+    for files in [
+        vec![
+            configuration.clone(),
+            SourceFile::systemverilog("top.sv", design_text),
+        ],
+        vec![
+            SourceFile::systemverilog("top.sv", design_text),
+            configuration,
+        ],
+    ] {
+        let design = Design::resolve(files);
+        clean(&design);
+        assert_eq!(
+            design.element("cfg").map(|element| element.kind),
+            Some(ElementKind::Config)
+        );
+    }
 }
 
 // ---- covergroups (§19.3–§19.10)
