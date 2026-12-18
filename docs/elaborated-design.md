@@ -420,6 +420,19 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `-g2005`, and refuses `{a, b}++`, which
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records.
+- **Generate constructs.** The initialization and the step of a loop
+  generate construct are one assignment each (IEEE 1364-2005 §12.4.1 and
+  A.4.2 `genvar_assignment`; IEEE 1800 §27.4 and A.4.2
+  `genvar_initialization`, `genvar_iteration`): a second assignment is a
+  syntax error at its comma, which both references make too. A case
+  generate construct takes `case` alone, and `casez` or `casex` there is a
+  syntax error at the keyword, which both references make too. In a generate
+  case, a real selector or item makes every numeric comparison real. Item
+  values are evaluated in source order until the first match. An integral
+  operand converts by its own signedness with each X or Z bit read as zero,
+  whether it is written as a literal or named by a parameter.
+  [The reference results](elaboration-coverage.md#where-the-references-disagree)
+  cover both forms and an integral match before a later real item.
 
 ## What is reported
 
