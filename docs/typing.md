@@ -57,9 +57,10 @@ A concatenation with an operand of the string type is a string (IEEE
 1800-2017 §6.16, §11.4.12): each operand is converted to a string as an
 assignment converts it, and the characters are joined in order; a
 replication repeats them, and the characters are bounded as the bits of a
-value are. The result initializes a string and compares as a string, and
-reaches an integral target only by an explicit conversion, as a value of
-the string type does. A string literal alone is the unsigned constant it
+value are. A single index reads an unsigned byte from the result, with zero
+for an index outside the string. The result initializes a string and
+compares as a string. An integral target requires an explicit conversion.
+A string literal alone is the unsigned constant it
 stands for (IEEE 1364-2005 §2.6.1), and a concatenation of those alone is
 a vector. A relational comparison of two strings is not read.
 

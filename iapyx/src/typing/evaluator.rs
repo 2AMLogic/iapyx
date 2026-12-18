@@ -229,8 +229,8 @@ pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
     /// The same lexical scope with only declaration-time values visible.
     pub(crate) constant_scope: &'a dyn Resolver,
-    /// An optional constant fold may encounter a runtime system call. A called
-    /// function checks its own declarations and body in a fresh scope.
+    /// An optional constant fold may encounter a runtime system call.
+    /// Expressions that require constants are checked with this flag clear.
     pub(super) probing_constant: bool,
     /// Inside the operand of a type reference (§6.23), hierarchical names
     /// and selections from dynamic objects are illegal even in a type query.

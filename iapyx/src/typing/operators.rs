@@ -14,6 +14,7 @@ use crate::typing::expr::{
     class_of, integral_bits, real_of, signs_together, truth_of, wildcard_eq, Class, Index,
 };
 use crate::typing::literal::MAX_WIDTH;
+use crate::typing::methods::getc;
 use crate::typing::value::Value;
 
 /// The type of `i ? j : k`: a real when a branch is one, a string when both
@@ -598,7 +599,8 @@ impl Evaluator<'_> {
     /// bit). The bit is `bit` when each operand is of a two-state type, and
     /// `logic` otherwise, as it is for a real or a string operand. Two
     /// strings, or a string and an integral value, compare as strings with
-    /// `==` and `!=`; a relational comparison of them is not read.
+    /// `==` and `!=`. A relational comparison of two strings or a string and
+    /// a string literal is not read.
     fn comparison(
         &mut self,
         kind: SyntaxKind,
@@ -612,30 +614,23 @@ impl Evaluator<'_> {
         if first == &DataType::Error || second == &DataType::Error {
             return Self::poison();
         }
-        // `===`, `!==`, `==?` and `!=?` of a string fall through to the
-        // check of the operand types below, as they did before a string was
-        // read as an operand of a comparison.
-        if ((*first == DataType::String && (*second == DataType::String || second.is_integral()))
-            || (*second == DataType::String && first.is_integral()))
-            && matches!(
-                kind,
-                SyntaxKind::EQ2
-                    | SyntaxKind::NE
-                    | SyntaxKind::LT
-                    | SyntaxKind::LE
-                    | SyntaxKind::GT
-                    | SyntaxKind::GE
-            )
+        let left_string = *first == DataType::String;
+        let right_string = *second == DataType::String;
+        if matches!(
+            kind,
+            SyntaxKind::LT | SyntaxKind::LE | SyntaxKind::GT | SyntaxKind::GE
+        ) && ((left_string && (right_string || is_string_literal(rhs)))
+            || (right_string && is_string_literal(lhs)))
         {
-            if matches!(
-                kind,
-                SyntaxKind::LT | SyntaxKind::LE | SyntaxKind::GT | SyntaxKind::GE
-            ) {
-                return self.unsupported(
-                    lhs.text_range().cover(rhs.text_range()),
-                    "a relational comparison of strings",
-                );
-            }
+            return self.unsupported(
+                lhs.text_range().cover(rhs.text_range()),
+                "a relational comparison of strings",
+            );
+        }
+        if matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE)
+            && ((left_string && (right_string || second.is_integral()))
+                || (right_string && first.is_integral()))
+        {
             if !want {
                 return flag(None, false);
             }
@@ -1010,9 +1005,8 @@ impl Evaluator<'_> {
     /// string type makes the whole a string (IEEE 1800-2017 §6.16): each
     /// operand is then converted to a string as an assignment converts it,
     /// and the characters are joined in order. The one select after it
-    /// (IEEE 1800-2017 Annex A.8.1) reads the operands as one unsigned
-    /// vector (§11.4.12), as a select reads a constant of a name (§11.5.1),
-    /// and names no bit of a string.
+    /// (IEEE 1800-2017 Annex A.8.1) reads an unsigned vector (§11.4.12)
+    /// or one byte of a string (§6.16).
     pub(crate) fn concat(&mut self, concat: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let node = concat;
         let operands = operands_of(node);
@@ -1160,8 +1154,9 @@ impl Evaluator<'_> {
         node: &SyntaxNode,
         want: bool,
     ) -> Evaluated {
+        let errors = self.diags.error_count();
         let evaluated = self.value_of_element(count, SELF, want);
-        if evaluated.ty == DataType::Error {
+        if evaluated.ty == DataType::Error || self.diags.error_count() != errors {
             return Self::poison();
         }
         if !evaluated.ty.is_integral() {
@@ -1225,8 +1220,8 @@ impl Evaluator<'_> {
     /// `{i {j, ..., k}}`: the count and the operands are self-determined; the
     /// width is the count times the concatenation's (Table 5-22). A list of
     /// the string type gives its characters `i` times over, as one string
-    /// (IEEE 1800-2017 §6.16). The one select after it reads the repetitions
-    /// as one unsigned vector, as it reads a concatenation.
+    /// (IEEE 1800-2017 §6.16). A select reads the result as it reads a
+    /// concatenation.
     pub(crate) fn replication(
         &mut self,
         replication: &ast::Replication,
@@ -1344,7 +1339,33 @@ impl Evaluator<'_> {
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
-            evaluated = self.select(&evaluated.ty, evaluated.value, &select, want);
+            evaluated = if evaluated.ty == DataType::String {
+                let indices = operands(&select);
+                let [SyntaxElement::Node(index)] = indices.as_slice() else {
+                    return self.error(select.text_range(), "`string` has no bits to select");
+                };
+                let index = match self.index_for(index, want) {
+                    Index::Known { number } => Some(number),
+                    Index::Unknown => None,
+                    Index::Broken => return Self::poison(),
+                };
+                let value = match evaluated.value {
+                    Some(Value::Str(bytes)) if want => {
+                        let byte = index.map_or(0, |index| getc(&bytes, index));
+                        Some(Value::int(i128::from(byte), 8, Sign::Unsigned))
+                    }
+                    _ => None,
+                };
+                Evaluated::new(
+                    DataType::Vector(VectorType {
+                        sign: Sign::Unsigned,
+                        ..VectorType::scalar(ElementType::Byte)
+                    }),
+                    value,
+                )
+            } else {
+                self.select(&evaluated.ty, evaluated.value, &select, want)
+            };
         }
         self.leaf(evaluated.ty, evaluated.value, ctx)
     }

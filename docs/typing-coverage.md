@@ -1254,10 +1254,19 @@ A concatenation with an operand of the string type is a string (IEEE
 assignment converts it, a string as it stands and an integral value as its
 bytes without the zero bytes, and the characters are joined in
 order. The width limit applies to the bytes left after conversion. A string
-replication accepts an integral variable as its count. A literal such as
-`"Q"` gives a string in `{n{"Q"}}` when `n` is a variable and a packed
-value when the count is constant (Table 6-9). Zero copies of a string give
-the empty string. The evaluator diagnoses a count containing X or Z.
+replication accepts an integral runtime expression as its count. A literal
+such as `"Q"` gives a string in `{n{"Q"}}` when `n` is a variable or a
+nonconstant function call, and a packed value when the count is constant
+(Table 6-9). Zero copies of a string give the empty string. The evaluator
+diagnoses a count containing X or Z. A single index after either expression
+reads an unsigned byte starting at index zero and gives zero outside the
+string.
+
+Verilator 5.054 requires a constant result from a function call used as
+the count, including `{copies(){"Q"}}` where `copies` returns `$urandom()`.
+The typing evaluator accepts the call in a runtime expression and
+diagnoses it in a constant initializer.
+
 The result initializes a string, is read by the methods of a string and
 compares as a string, and reaches an integral
 target only by an explicit conversion, as a value of the string type does
@@ -1308,9 +1317,10 @@ value. Of `localparam string S = "ab"`, `S < "abc"` is 1 in both, while
 `S < "b"` is 0 in Icarus Verilog 13.0, which compares vectors of
 characters, and 1 in Verilator 5.054, which compares them as strings; in
 a constant function Icarus Verilog reads `"ab" <= "ab"` as 0, where
-Verilator reads 1. The elaborator's own evaluator still reports
-the operand as not elaborated yet in a parameter initializer, and a
-constant function reads it as a string;
+Verilator reads 1. An integral operand other than a string literal is
+incompatible with a string in a relational comparison. The elaborator's own
+evaluator reports the operand as unavailable in a parameter initializer.
+A constant function reads it as a string.
 [elaboration-coverage.md](elaboration-coverage.md) records both. Measured
 on 2026-12-18.
 

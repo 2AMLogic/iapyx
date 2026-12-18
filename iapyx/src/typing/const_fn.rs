@@ -327,8 +327,10 @@ impl Evaluator<'_> {
             let evaluated = if let Some(argument) = supplied {
                 self.argument(argument, ctx, want)
             } else {
-                self.in_scope(declaring_scope)
-                    .value_of_node(&port.default_value()?, ctx, want)
+                let probing_constant = self.probing_constant;
+                let mut default = self.in_scope(declaring_scope);
+                default.probing_constant = probing_constant;
+                default.value_of_node(&port.default_value()?, ctx, want)
             };
             if evaluated.ty == DataType::Error {
                 return None;
@@ -611,8 +613,10 @@ impl Frame {
             read_values: false,
             ..locals
         };
+        let probing_constant = evaluator.probing_constant;
         let mut inner = evaluator.in_scope(&locals);
         inner.constant_scope = &declarations;
+        inner.probing_constant = probing_constant;
         body(&mut inner)
     }
 

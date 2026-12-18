@@ -390,7 +390,10 @@ impl Evaluator<'_> {
 
     /// Reads a constant index expression on its own.
     pub(crate) fn index(&mut self, node: &SyntaxNode) -> Index {
-        self.index_element(&SyntaxElement::Node(node.clone()))
+        let probing_constant = std::mem::take(&mut self.probing_constant);
+        let index = self.index_element(&SyntaxElement::Node(node.clone()));
+        self.probing_constant = probing_constant;
+        index
     }
 
     /// Reads a constant index expression on its own, from an operand.

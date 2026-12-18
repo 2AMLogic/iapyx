@@ -13163,13 +13163,21 @@ fn a_partial_byte_of_an_integral_operand_is_padded_at_the_high_end() {
 #[test]
 fn a_string_replication_with_a_runtime_count_is_typed_without_a_value() {
     let scope = scope_of_sv(
-        "int n; string v; localparam N = 2; function automatic int k(); return 3; endfunction",
+        "int n; string v; localparam N = 2; localparam logic [3:0] V = 4'b1010; \
+         function automatic int k(); return 3; endfunction \
+         function automatic int copies(); return $urandom(); endfunction \
+         function automatic int with_default(int i = $urandom()); return i; endfunction \
+         function automatic int bad(); return missing; endfunction \
+         function automatic int bad_width(); return V[0 +: $time()]; endfunction",
     );
     for text in [
         "{n{v}}",
         "{n{\"Q\"}}",
         "{n+1{\"Q\", (\"R\")}}",
         "{$urandom(){\"Q\"}}",
+        "{copies(){\"Q\"}}",
+        "{copies()+1{\"Q\", \"R\"}}",
+        "{with_default(){\"Q\"}}",
     ] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
@@ -13193,12 +13201,37 @@ fn a_string_replication_with_a_runtime_count_is_typed_without_a_value() {
     assert!(diagnostics.errors()[0]
         .message
         .contains("`n` is a variable"));
+    for (text, message) in [
+        ("{copies(1){\"Q\"}}", "argument"),
+        ("{bad(){\"Q\"}}", "missing"),
+        ("{bad_width(){\"Q\"}}", "not a constant system function"),
+        ("{$realtime(){\"Q\"}}", "not an integer"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::Error,
+            "{text}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|error| error.contains(message)),
+            "{text}: {diagnostics:?}"
+        );
+    }
     one_error_at(
         "function automatic int packed_count(int n); return {n{8'h41}}; endfunction localparam T = packed_count(2);",
         "n",
         "is a variable",
     );
     one_error_at("int n; localparam T = {n{\"Q\"}};", "n", "is a variable");
+    one_error_at(
+        "function automatic int copies(); return $urandom(); endfunction localparam T = {copies(){\"Q\"}};",
+        "$urandom()",
+        "not a constant system function",
+    );
 }
 
 #[test]
@@ -13265,4 +13298,71 @@ fn only_a_relational_operator_of_strings_is_a_relational_comparison() {
             .any(|item| item.message.contains("a relational comparison of strings"));
         assert_eq!(said, relational, "{text}: {:?}", diagnostics.all());
     }
+}
+
+#[test]
+fn string_relations_accept_literals_and_reject_integral_expressions() {
+    let scope = scope_of_sv("localparam string S = \"ab\"; int n;");
+    for text in ["S < S", "S < \"c\"", "(\"c\") >= S"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::Error
+        );
+        assert!(diagnostics.errors().is_empty(), "{text}: {diagnostics:?}");
+        let [unsupported] = diagnostics.unsupported_constructs() else {
+            panic!("{text}: {diagnostics:?}");
+        };
+        assert!(unsupported
+            .message
+            .contains("a relational comparison of strings"));
+    }
+    for text in ["S < n", "n >= S", "S > 8'h63"] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::Error
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{text}: {diagnostics:?}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{text}: {diagnostics:?}");
+        };
+        assert!(error.message.contains("needs integral or real operands"));
+    }
+    assert_eq!(eval_sv(&scope, "S == 16'h6162"), bit_value(true));
+}
+
+#[test]
+fn a_string_concatenation_or_replication_can_be_indexed_by_character() {
+    let scope = scope_of_sv("localparam string S = \"ab\"; string v; int n; byte unsigned b;");
+    let byte_type = typed_sv(&scope, "b");
+    assert_eq!(typed_sv(&scope, "{v, \"Q\"}[n]"), byte_type);
+    assert_eq!(typed_sv(&scope, "{n{\"Q\"}}[n]"), byte_type);
+    for (text, expected) in [
+        ("{S, \"Q\"}[0]", 97),
+        ("{S, \"Q\"}[1]", 98),
+        ("{S, 8'hff}[2]", 255),
+        ("{2{S}}[2]", 97),
+        ("{S, \"Q\"}[3]", 0),
+        ("{2{S}}[-1]", 0),
+        ("{0{S}}[0]", 0),
+        ("{S, \"Q\"}[1'bx]", 0),
+    ] {
+        assert_eq!(typed_sv(&scope, text), byte_type, "{text}");
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    assert_eq!(eval_sv(&scope, "int'({S, 8'hff}[2])").to_i128(), Some(255));
+    one_error_at(
+        "localparam string S = \"ab\"; localparam V = {2{S}}[1.5];",
+        "1.5",
+        "not an integer",
+    );
+    one_error_at(
+        "localparam string S = \"ab\"; localparam V = {2{S}}[0+:1];",
+        "[0+:1]",
+        "`string` has no bits to select",
+    );
 }
