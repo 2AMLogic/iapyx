@@ -242,6 +242,11 @@ node_type!(
     ConfigDecl = CONFIG_DECL
 );
 node_type!(
+    /// One parameter override of a use clause of a configuration, as IEEE
+    /// 1800 writes it (§A.1.5): `.parameter_identifier([expression])`.
+    ConfigParam = CONFIG_PARAM
+);
+node_type!(
     /// A text macro substitution kept as an item.
     MacroItem = MACRO_ITEM
 );
@@ -1983,9 +1988,19 @@ impl UdpEntry {
 }
 
 impl ConfigDecl {
-    /// The configuration's name, when it has one.
+    /// The configuration's name, when it has one: the name before the
+    /// first `;`, not a label after `endconfig`.
     pub fn name(&self) -> Option<&str> {
-        name_of(&self.0)
+        let name = self
+            .0
+            .children_with_tokens()
+            .take_while(|element| element.kind() != SEMI)
+            .filter_map(|element| match element {
+                SyntaxElement::Node(node) if node.kind() == NAME => Some(node),
+                _ => None,
+            })
+            .next()?;
+        Some(self.0.text_at(name.first_token()?.text_range()))
     }
 
     /// The clauses of the configuration.
@@ -1993,6 +2008,52 @@ impl ConfigDecl {
         self.0
             .children()
             .filter(|node| matches!(node.kind(), CONFIG_DESIGN | CONFIG_INSTANCE | CONFIG_CELL))
+    }
+
+    /// The local parameters the configuration declares (§A.1.5, §33.4.3).
+    pub fn localparams(&self) -> impl Iterator<Item = ParamDecl> + use<> {
+        self.0.child_nodes(PARAM_DECL).map(ParamDecl::from_syntax)
+    }
+
+    /// The `: name` after `endconfig`, when there is one (IEEE 1800).
+    pub fn end_label(&self) -> Option<&str> {
+        let label = self
+            .0
+            .children_with_tokens()
+            .skip_while(|element| element.kind() != KW_endconfig)
+            .filter_map(|element| match element {
+                SyntaxElement::Node(node) if node.kind() == NAME => Some(node),
+                _ => None,
+            })
+            .next()?;
+        Some(self.0.text_at(label.first_token()?.text_range()))
+    }
+}
+
+impl ConfigParam {
+    /// The parameter overrides in a `CONFIG_PARAM_LIST` node.
+    pub fn from_list(list: &SyntaxNode) -> impl Iterator<Item = Self> + use<> {
+        list.child_nodes(CONFIG_PARAM).map(Self::from_syntax)
+    }
+
+    /// The name of the parameter.
+    pub fn name(&self) -> Option<&str> {
+        name_of(&self.0)
+    }
+
+    /// The node that holds the value, the argument of `.name(value)`; `None`
+    /// for `.name()`.
+    pub fn argument(&self) -> Option<SyntaxNode> {
+        self.0.child_node(ARG_LIST)?.child_node(ARG)
+    }
+
+    /// The value: an expression, or the data type a type parameter takes;
+    /// `None` for `.name()`.
+    pub fn value(&self) -> Option<SyntaxNode> {
+        let argument = self.argument()?;
+        exprs(&argument)
+            .next()
+            .or_else(|| argument.child_node(DATA_TYPE))
     }
 }
 

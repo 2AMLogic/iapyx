@@ -80,7 +80,17 @@
 //! a `use` clause with `:config` as unsupported. Where the references
 //! differ from the standard, in
 //! `configuration_disagreements_with_the_references_follow_the_standard`,
-//! the resolver follows the standard.
+//! the resolver follows the standard. Of the local parameters of a
+//! configuration, the parameter overrides of its use clauses (§33.4.3) and
+//! the label of `endconfig` (A.1.5), Verilator reads the label and a local
+//! parameter before the design statement: it accepts the name of the
+//! configuration after `endconfig` and refuses another, and it refuses the
+//! local parameter as `Unsupported: config localparam declaration`. It
+//! refuses a local parameter after the design statement and every
+//! parameter override at syntax, and Icarus Verilog refuses each of them
+//! at syntax; the rule tests of `name_resolution.rs` cover those, and
+//! `configuration_parameters_follow_ieee_1800` holds the references to
+//! what they say.
 //!
 //! The programs with an instance select (IEEE 1800 §23.6, §27.4) have no
 //! interface port either. Both references refuse an index of an instance
@@ -4122,8 +4132,116 @@ fn configurations_agree_with_the_references() {
                 verilator: "Unsupported: hierarchical config rule",
                 ours: &["`top` is a module: `:config` names a configuration"],
             },
+            // `endconfig [ : config_identifier ]` (A.1.5): the label is the
+            // name of the configuration it closes.
+            Config {
+                name: "a_configuration_named_after_endconfig",
+                program: "config cfg;\n  design top;\nendconfig : cfg\n",
+                iverilog: "syntax error",
+                verilator: "",
+                ours: &[],
+            },
+            Config {
+                name: "a_label_after_endconfig_that_is_not_the_name_of_the_configuration",
+                program: "config cfg;\n  design top;\nendconfig : other\n",
+                iverilog: "syntax error",
+                verilator: "End label 'other' does not match begin label 'cfg'",
+                ours: &["`other` does not name the configuration `cfg` it closes"],
+            },
         ],
     );
+}
+
+/// IEEE 1800-2017 §33.4.3 and A.1.5: a configuration declares local
+/// parameters before its design statement, and each named parameter
+/// assignment of its use clauses names a parameter of the cell the clause
+/// binds to, its value being read in the configuration. Neither reference
+/// reads a parameter override, and Verilator 5.054 reads a local parameter
+/// only to refuse it as unsupported; Icarus Verilog 13.0 refuses each of
+/// these programs at syntax. The resolver follows the standard.
+#[test]
+fn configuration_parameters_follow_ieee_1800() {
+    check_configs(
+        "config-params",
+        concat!(
+            "module top; child a(); endmodule\n",
+            "module child #(parameter W = 1); localparam L = 2; endmodule\n",
+        ),
+        &[
+            Config {
+                name: "a_local_parameter_read_in_an_override",
+                program: concat!(
+                    "config cfg;\n",
+                    "  localparam P = 4;\n",
+                    "  design top;\n",
+                    "  instance top.a use child.W(P);\n",
+                    "endconfig\n",
+                ),
+                iverilog: "syntax error",
+                verilator: "Unsupported: config localparam declaration",
+                ours: &[],
+            },
+            Config {
+                name: "a_use_clause_overriding_a_parameter",
+                program:
+                    "config cfg;\n  design top;\n  instance top.a use child.W(4);\nendconfig\n",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected '('",
+                ours: &[],
+            },
+            Config {
+                name: "an_override_naming_no_parameter_of_the_cell",
+                program:
+                    "config cfg;\n  design top;\n  instance top.a use child.NOSUCH(4);\nendconfig\n",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected '('",
+                ours: &["parameter `NOSUCH` is not declared by `child`"],
+            },
+            Config {
+                name: "an_override_naming_a_local_parameter_of_the_cell",
+                program:
+                    "config cfg;\n  design top;\n  instance top.a use child.L(4);\nendconfig\n",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected '('",
+                ours: &["local parameter `L` of `child` cannot be overridden"],
+            },
+            Config {
+                name: "an_override_whose_value_names_nothing",
+                program:
+                    "config cfg;\n  design top;\n  instance top.a use child.W(NOSUCH);\nendconfig\n",
+                iverilog: "syntax error",
+                verilator: "syntax error, unexpected '('",
+                ours: &["`NOSUCH` is not declared"],
+            },
+        ],
+    );
+}
+
+/// IEEE 1800-2017 A.1.5: the local parameters of a configuration come
+/// before its design statement. All three refuse one after it.
+#[test]
+fn a_local_parameter_after_the_design_statement_is_refused_by_all_three() {
+    let program =
+        "config cfg;\n  design top;\n  localparam P = 4;\nendconfig\nmodule top; endmodule\n";
+    assert!(ours(program)
+        .unwrap_err()
+        .contains("expected a configuration clause, found `localparam`"));
+    let work = Scratch::new("iapyx-names", "config-after-design");
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in references() {
+        let reference = match simulator {
+            "iverilog" => iverilog(&source, work.path(), 0),
+            _ => verilator(&source),
+        };
+        let error = reference.expect_err("the configuration is refused");
+        let expected = if simulator == "iverilog" {
+            "syntax error"
+        } else {
+            "unexpected localparam"
+        };
+        assert!(error.contains(expected), "{simulator} {version}: {error}");
+    }
 }
 
 /// IEEE 1800 §33.4: a design statement names "the library and cell of the

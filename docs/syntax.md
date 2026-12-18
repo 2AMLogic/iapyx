@@ -166,9 +166,28 @@ the file still parses.
   statement and may name several ports.
 - `pullup` and `pulldown` take one strength or a pair (A.3.1); every
   other gate needs a pair.
-- A configuration's `use` clause ends in the keyword `config` after a
-  colon (`use lib.cell:config`, A.1.5), never a name after it. `cell` is a
-  keyword (Annex B), so `use lib.cell` names no cell and is reported.
+- A configuration's `use` clause takes the keyword `config` after a
+  colon (`use lib.cell:config`, A.1.5), never a name after the colon.
+  IEEE 1364-2005 ends the clause there (§13.3.1.6): a parameter list after
+  the cell is a syntax error. IEEE 1800-2017 may override the parameters of
+  its cell with named parameter assignments before the colon
+  (`use lib.cell.W(4), .X(1)`, `use lib.cell.W(4):config`), alone or after
+  no cell (`use .W(4)`), so a `.` that a named parameter assignment
+  follows does not continue the cell, and an entry without its dot is
+  reported.
+  `cell` is a keyword (Annex B), so `use lib.cell` names no cell and is
+  reported.
+- A configuration declares local parameters before its design statement
+  (A.1.5 `{ local_parameter_declaration ; }`), which the parameter
+  overrides of its use clauses read, and may end with its name
+  (`endconfig : cfg`); both are IEEE 1800's, and a local parameter after
+  the design statement is not read. Two transcriptions of Annex A were
+  read for this, the grammar of Verible at `18044dc` and the grammar of
+  slang at `d958dd0` ([`sources.md`](sources.md)), and the pinned
+  Verilator 5.054, which reads a local parameter before the design
+  statement and refuses it as `Unsupported: config localparam
+  declaration`, and refuses one after it ("expecting cell or default or
+  endconfig or instance").
 
 - A module instance array needs no parameter override: `DFF u[7:0] (...)`
   is an instance (A.4.1 `name_of_instance`), while `logic b [3:0];` stays
