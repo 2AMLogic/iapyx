@@ -7,9 +7,10 @@
 //! [`MapScope`] answers from a table of names, which the tests use and which
 //! a flat scope, a constant function's locals or a package's items, is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 
-use iapyx_syntax::ast::FunctionDecl;
+use iapyx_syntax::ast::{AstNode, FunctionDecl};
 use iapyx_syntax::TextRange;
 
 use crate::typing::data_type::DataType;
@@ -102,6 +103,35 @@ pub enum ConstantName {
     Other,
 }
 
+/// Anonymous return types belong to their function declaration in its scope.
+#[derive(Debug, Default)]
+pub struct FunctionReturnTypes {
+    by_range: Mutex<HashMap<TextRange, Vec<(FunctionDecl, DataType)>>>,
+}
+
+impl Clone for FunctionReturnTypes {
+    fn clone(&self) -> Self {
+        Self {
+            by_range: Mutex::new(self.by_range.lock().unwrap().clone()),
+        }
+    }
+}
+
+impl FunctionReturnTypes {
+    pub(super) fn bind(&self, function: &FunctionDecl, ty: DataType) -> DataType {
+        let mut types = self.by_range.lock().unwrap();
+        let declarations = types.entry(function.syntax().text_range()).or_default();
+        // The same range in two separately parsed sources is two declarations.
+        for (decl, bound) in declarations.iter() {
+            if decl == function && *bound == ty {
+                return bound.clone();
+            }
+        }
+        declarations.push((function.clone(), ty.clone()));
+        ty
+    }
+}
+
 /// What a path names in a scope.
 pub trait Resolver {
     /// What `path` names, its segments outermost first: `top.u1.P` is
@@ -138,6 +168,12 @@ pub trait Resolver {
     fn function(&self, path: &[&str]) -> Option<FunctionDecl> {
         self.lookup(path)
             .and_then(|binding| binding.function().cloned())
+    }
+
+    /// The function types owned by this declaring scope. Without persistent
+    /// storage, an evaluator keeps the types for the duration of its calls.
+    fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
+        None
     }
 
     /// Records a function whose body is being checked for a constant call, or rejects a function
@@ -191,6 +227,10 @@ impl Resolver for &dyn Resolver {
         (**self).function(path)
     }
 
+    fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
+        (**self).function_return_types()
+    }
+
     fn enter_constant_function(&self, function: &FunctionDecl) -> Result<(), &'static str> {
         (**self).enter_constant_function(function)
     }
@@ -205,10 +245,17 @@ impl Resolver for &dyn Resolver {
 }
 
 /// A scope that answers from a table of single names.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct MapScope {
     names: BTreeMap<String, Binding>,
+    function_returns: FunctionReturnTypes,
     time_scale: Option<TimeScale>,
+}
+
+impl PartialEq for MapScope {
+    fn eq(&self, other: &Self) -> bool {
+        self.names == other.names && self.time_scale == other.time_scale
+    }
 }
 
 impl MapScope {
@@ -250,6 +297,10 @@ impl Resolver for MapScope {
             return None;
         };
         self.get(name).cloned()
+    }
+
+    fn function_return_types(&self) -> Option<&FunctionReturnTypes> {
+        Some(&self.function_returns)
     }
 
     fn time_scale(&self) -> TimeScale {

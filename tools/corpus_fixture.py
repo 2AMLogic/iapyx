@@ -10,11 +10,10 @@ put the pinned binaries, or the recording simulators below. Standard library
 only.
 """
 
-import hashlib
-import io
 import json
 import sys
-import tarfile
+
+from testsupport import tar_gz
 
 REFERENCES = ("icarus", "verilator")
 
@@ -34,15 +33,8 @@ samples = "one run"
 
 def archive(directory, files, root="repo-abc123"):
     """A .tar.gz of one top-level directory holding `files`."""
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "design.tar.gz"
-    with tarfile.open(path, "w:gz") as tar:
-        for name, text in files.items():
-            data = text.encode()
-            info = tarfile.TarInfo(f"{root}/{name}")
-            info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-    return path, hashlib.sha256(path.read_bytes()).hexdigest()
+    members = {f"{root}/{name}": text for name, text in files.items()}
+    return tar_gz(directory / "design.tar.gz", members)
 
 
 def design(name="tiny", **overrides):

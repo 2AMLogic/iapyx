@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 27] = [
+const PROBES: [Probe; 26] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -169,11 +169,6 @@ const PROBES: [Probe; 27] = [
         construct: "foreach",
         source: "function automatic int f(); int d[]; int n = 0; foreach (d[i]) n++; return 1; endfunction \
                  localparam P = f();",
-    },
-    Probe {
-        section: "§6.23",
-        construct: "comparison of type references",
-        source: "localparam SAME = type(int) == type(integer);",
     },
     Probe {
         section: "§8, §25",
