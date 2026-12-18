@@ -2486,6 +2486,8 @@ fn a_select_after_a_concatenation_reads_only_the_arm_a_known_condition_selects()
         ("{YES ? A : {A, A / ZERO}, B}[17:9]", "000101101"),
         ("{YES ? A : ((A / ZERO) == A), B}[8+:2]", "10"),
         ("{YES ? A : $clog2(X), B}[40+:8]", "00000000"),
+        ("{YES ? A : $signed($clog2(X)), B}[40+:8]", "00000000"),
+        ("{NO ? $unsigned($clog2(X)) : A, B}[40+:8]", "00000000"),
         ("{NO ? $clog2(X) : A, B}[40+:8]", "00000000"),
         ("{YES ? A : B, B}[9+:8]", "00101101"),
         ("{NO ? A : B, B}[9+:8]", "01010010"),
@@ -2598,6 +2600,75 @@ fn a_select_after_a_concatenation_reads_only_the_arm_a_known_condition_selects()
         };
         assert_eq!(value, Vec4::parse("01011010").unwrap(), "{name}");
     }
+}
+
+#[test]
+fn an_untaken_constant_call_checks_its_type_without_running_its_body() {
+    const DECLARATIONS: &str = "localparam bit [7:0] A = 8'h5a, B = 8'ha5;
+        localparam bit Y = 1;
+        function automatic int tally(input int n);
+          if (n == 0) return 0;
+          return 1 + tally(n-1);
+        endfunction";
+    let found = systemverilog(&format!(
+        "module top; {DECLARATIONS}
+           localparam L = {{Y ? A : tally(64), B}}[40+:8];
+           localparam R = {{!Y ? tally(64) : A, B}}[40+:8];
+           localparam Nested = {{Y ? A : {{tally(64)}}, B}}[39:32];
+           localparam W = Y ? A : {{tally(2){{A}}}};
+           function automatic int inner(input int n); return tally(n); endfunction
+           localparam S = Y ? -8'sd1 : tally(inner(64));
+           wire [(Y ? 3 : tally(64)):0] data;
+         endmodule"
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for name in ["L", "R", "Nested"] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(0, 8, false)),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        top_parameter(&found, "W"),
+        Some(Const::int(0x5a, 16, false))
+    );
+    assert_eq!(
+        top_parameter(&found, "S"),
+        Some(Const::int(u32::MAX.into(), 32, true))
+    );
+
+    for (expr, message) in [
+        ("Y ? A : tally(1, 2)", "takes at most 1 argument"),
+        ("Y ? A : tally(missing)", "`missing` is not a name"),
+        ("Y ? tally(64) : A", "deeper than 64 levels"),
+        ("1'bx ? A : tally(64)", "deeper than 64 levels"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; {DECLARATIONS} localparam P = {expr}; endmodule"
+        ));
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|error| error.contains(message)),
+            "{expr}: {}",
+            found.render()
+        );
+    }
+
+    let found = systemverilog(
+        "module top;
+           function automatic int timed(); #1 return 0; endfunction
+           localparam P = 1 ? 42 : timed();
+         endmodule",
+    );
+    assert!(
+        problems(&found, Severity::Error)
+            .iter()
+            .any(|error| error.contains("a timing control in a constant function")),
+        "{}",
+        found.render()
+    );
 }
 
 /// The eight rows of
@@ -2723,6 +2794,11 @@ fn an_untyped_parameter_takes_the_state_of_its_value_in_elaboration() {
         ("A + B", "[9]", "0"),
         ("A", "[9]", "0"),
         ("{A, B}", "[16]", "0"),
+        ("{A + 8'd0, B}", "[16]", "0"),
+        ("{2{A + 8'd0}}", "[16]", "0"),
+        ("{(A / ZERO) & ZERO, B}", "[16]", "0"),
+        ("$signed(A + 8'd0)", "[9]", "x"),
+        ("$unsigned(A + 8'd0)", "[9]", "x"),
         ("A ? B : A", "[9]", "0"),
         ("Y ? A : (A / 8'd0)", "[9]", "0"),
         ("A == B", "[2]", "0"),

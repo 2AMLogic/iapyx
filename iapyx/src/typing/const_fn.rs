@@ -179,10 +179,10 @@ impl Evaluator<'_> {
         else {
             return Self::poison();
         };
-        if !want {
+        if !want && !self.check_constant_calls {
             return Evaluated::new(return_type, None);
         }
-        if self.spendings.calls.get() >= self.options.max_call_depth {
+        if want && self.spendings.calls.get() >= self.options.max_call_depth {
             self.diags.evaluation_limited = true;
             return self.error(
                 node.text_range(),
@@ -214,6 +214,9 @@ impl Evaluator<'_> {
                 return Self::poison();
             }
         };
+        if !want {
+            return Evaluated::new(return_type, None);
+        }
         // A declaration's initializer can call another constant function too.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
         let result = self

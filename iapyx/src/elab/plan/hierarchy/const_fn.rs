@@ -746,7 +746,7 @@ fn bits(
     }))
 }
 
-/// The value of a call, with any diagnostics and the declarations it ran,
+/// The value of a call, with any diagnostics and the declarations it checked,
 /// and whether the function's return type is two-state when the call read
 /// it.
 pub(in crate::elab) struct CallResult {
@@ -758,24 +758,28 @@ pub(in crate::elab) struct CallResult {
 
 /// [`run`] in the scopes being built: the value of the call and whether the
 /// function's return type is two-state, with its diagnostics and the
-/// declarations it ran recorded in the builder.
+/// declarations it checked recorded in the builder.
 pub(super) fn call(
     cx: &mut Context<'_>,
     node: &SyntaxNode,
     call: &ast::Call,
     name: &str,
-) -> (Value, Option<bool>) {
+    want_value: bool,
+) -> super::Called {
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
         plan: cx.design,
         building: Some(&builder),
         in_specparam: cx.in_specparam,
     };
-    let result = run(scopes, cx.scope, node, call, name);
+    let result = run(scopes, cx.scope, node, call, name, want_value);
     let builder = builder.into_inner();
     builder.diagnostics.extend(result.diagnostics);
     builder.ran.extend(result.ran);
-    (result.value, result.two_state)
+    super::Called {
+        value: result.value,
+        two_state: result.two_state,
+    }
 }
 
 pub(in crate::elab) fn call_resolved(
@@ -784,6 +788,7 @@ pub(in crate::elab) fn call_resolved(
     node: &SyntaxNode,
     call: &ast::Call,
     name: &str,
+    want_value: bool,
 ) -> CallResult {
     run(
         Scopes {
@@ -795,6 +800,7 @@ pub(in crate::elab) fn call_resolved(
         node,
         call,
         name,
+        want_value,
     )
 }
 
@@ -804,6 +810,7 @@ fn run(
     node: &SyntaxNode,
     call: &ast::Call,
     name: &str,
+    want_value: bool,
 ) -> CallResult {
     let name = simple_name(name);
     let file = scopes.with_scope(id, |scope| scope.file);
@@ -875,7 +882,9 @@ fn run(
         ..declared
     };
     let mut diagnostics = Diagnostics::new();
-    let evaluated = Evaluator::new(&site, &mut diagnostics).call_function(call, &function, true);
+    let mut evaluator = Evaluator::new(&site, &mut diagnostics);
+    evaluator.check_constant_calls = !want_value;
+    let evaluated = evaluator.call_function(call, &function, want_value);
     let mut reported: Vec<_> = diagnostics
         .errors()
         .iter()
@@ -904,13 +913,17 @@ fn run(
                 .in_section(Section::Typing)
             }),
     );
-    // The return type is the one the function declares; a call that gave
-    // no value has none to read.
-    let two_state = evaluated
-        .value
+    // Preparation needs the return shape for an untaken arm. Its default
+    // supplies that shape without executing the body or its arguments.
+    let value = if want_value || diagnostics.has_errors() {
+        evaluated.value
+    } else {
+        Typed::initial(&evaluated.ty)
+    };
+    let two_state = value
         .as_ref()
         .map(|_| evaluated.ty.is_integral() && evaluated.ty.is_two_state());
-    let value = match evaluated.value {
+    let value = match value {
         Some(value) => value_of(&evaluated.ty, value).unwrap_or_else(|what| {
             reported.push(
                 Diagnostic::error(

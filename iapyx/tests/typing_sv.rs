@@ -1618,6 +1618,7 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         "localparam bit [7:0] A = 8'h5A, B = 8'hA5, ZERO = 0; localparam logic [7:0] C = 8'h5A; \
          localparam logic [7:0] X = 8'hx0; localparam bit Y = 1'b1, N = 1'b0; \
          function automatic bit [7:0] mask(); mask = 8'h5A; endfunction \
+         function automatic int tally(input int n); if (n == 0) return 0; return 1 + tally(n-1); endfunction \
          function automatic logic [7:0] wide(); wide = 8'h5A; endfunction",
     );
     let eight = [Range::new(7, 0)];
@@ -1757,6 +1758,12 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         ("{Y ? A : {A / 8'd0}, B}[9+:8]", "8'b00101101"),
         ("{N ? (A / 8'd0) : A, B}[9+:8]", "8'b00101101"),
         ("{Y ? A : $clog2(X), B}[40+:8]", "8'b00000000"),
+        ("{Y ? A : tally(64), B}[40+:8]", "8'b00000000"),
+        ("{N ? tally(64) : A, B}[40+:8]", "8'b00000000"),
+        ("{Y ? A : {tally(64)}, B}[39:32]", "8'b00000000"),
+        ("{Y ? A : {tally(2){A}}, B}[23:16]", "8'b00000000"),
+        ("{Y ? A : $signed($clog2(X)), B}[40+:8]", "8'b00000000"),
+        ("{N ? $unsigned($clog2(X)) : A, B}[40+:8]", "8'b00000000"),
         ("{N ? $clog2(X) : A, B}[40+:8]", "8'b00000000"),
     ] {
         let ty = typed_sv(&scope, expression);
@@ -1950,6 +1957,8 @@ fn an_untyped_parameter_takes_a_two_state_type_only_from_a_known_value() {
          localparam bit Y = 1'b1; \
          localparam P = A + B; localparam Q = A / Z; localparam S = A + C; localparam T = A == B; \
          localparam P0 = A, PC = {A, B}, PW = A ? B : A, PT = Y ? A : (A / 8'd0); \
+         localparam CC = {A + 8'd0, B}, CR = {2{A + 8'd0}}, CM = {(A / Z) & Z, B}; \
+         localparam PS = $signed(A + 8'd0), PU = $unsigned(A + 8'd0); \
          localparam PL = A + 8'd0, N = $clog2(X), NI = int'(X); \
          specparam SP = A + B, SQ = A / Z, SN = $clog2(X);",
     );
@@ -1970,6 +1979,11 @@ fn an_untyped_parameter_takes_a_two_state_type_only_from_a_known_value() {
     for (select, expected) in [
         ("P[9]", "1'b0"),
         ("P0[9]", "1'b0"),
+        ("CC[16]", "1'b0"),
+        ("CR[16]", "1'b0"),
+        ("CM[16]", "1'b0"),
+        ("PS[9]", "1'bx"),
+        ("PU[9]", "1'bx"),
         ("PC[16]", "1'b0"),
         ("PW[9]", "1'b0"),
         ("PT[9]", "1'b0"),

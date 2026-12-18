@@ -439,8 +439,16 @@ impl Constants for Context<'_> {
     }
 
     fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Called {
-        let (value, two_state) = const_fn::call(self, node, call, name);
-        Called { value, two_state }
+        const_fn::call(self, node, call, name, true)
+    }
+
+    fn constant_function_type(
+        &mut self,
+        node: &SyntaxNode,
+        call: &ast::Call,
+        name: &str,
+    ) -> Called {
+        const_fn::call(self, node, call, name, false)
     }
 
     fn report_range(&mut self, range: TextRange, message: String) {
@@ -490,7 +498,7 @@ struct Builder {
     /// Whether defparams are applied rather than collected: the second pass.
     applying: bool,
     depth: usize,
-    /// The functions a constant expression ran, so that elaboration reads
+    /// The functions checked by a constant expression, so that elaboration reads
     /// a function declaration it called and reports one it did not.
     ran: HashSet<Loc>,
 }

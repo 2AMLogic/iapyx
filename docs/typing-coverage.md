@@ -339,7 +339,9 @@ A conditional evaluates the branch its condition selects and not the other
 would produce is not seen, whether an operator, a nested concatenation or a
 call would produce it. The branch left is still typed: its width and its
 signedness count for the result, and a name it does not declare is
-reported. For `localparam bit Y = 1'b1, N = 1'b0;` and the `A`, `B`, `C`
+reported. A call in this branch contributes its declared return type without
+running its body. A replication count still supplies the width of the branch.
+For `localparam bit Y = 1'b1, N = 1'b0;` and the `A`, `B`, `C`
 and `X` above:
 
 | Expression | Type | Value |
@@ -368,8 +370,11 @@ bit gives it a four-state type, since a two-state type would turn the `x`
 into `0` (§11.4.3, §6.11.2): `localparam Q = A / 8'd0` is `logic [7:0]`,
 and so is an `int` result that holds an unknown bit, as `localparam N =
 $clog2(X)` is `logic signed [31:0]` and `x`. A number literal is of a
-four-state type, so `localparam P = A + 8'd0` is `logic [7:0]`. A specparam
-reads the same.
+four-state type, so `localparam P = A + 8'd0` is `logic [7:0]`.
+`$signed(P)` and `$unsigned(P)` preserve that state. The concatenation
+`{A + 8'd0, B}` and the replication `{2{A + 8'd0}}` each infer
+`bit [15:0]` from the state their operands contribute. A specparam reads
+the same.
 
 Icarus Verilog 13.0 prints `xxxxxxxx` for `Q` and `x` for `N`, and so does
 Verilator 5.054: both keep the unknown bits in an untyped parameter. A

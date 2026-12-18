@@ -159,8 +159,7 @@ pub(crate) struct Elaborator<'a> {
     /// The diagnostics already reported, by severity, code, position and
     /// message.
     reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
-    /// The function declarations a constant expression ran; their bodies
-    /// were read as constant functions.
+    /// The declarations whose bodies were checked as constant functions.
     constant_functions: std::collections::HashSet<Loc>,
     function_declarations: Vec<Loc>,
 }
