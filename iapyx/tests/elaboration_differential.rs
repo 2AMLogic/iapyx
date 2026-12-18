@@ -28,7 +28,9 @@
 //! an interface and reads it in a program, where the standard is with
 //! Verilator. A seventh pins a real control bit of `$countbits`, which
 //! Icarus Verilog refuses and Verilator converts, and which elaboration
-//! refuses at the control bit.
+//! refuses at the control bit. An eighth pins a system function name written
+//! in another case, which both references reject in a parameter initializer
+//! and inside a constant function, and which elaboration rejects at the call.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
@@ -1408,6 +1410,118 @@ fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
         );
     }
     fs::remove_dir_all(&work).ok();
+}
+
+/// A system function name is case-sensitive (IEEE 1800-2017 §5.6.3). Icarus
+/// Verilog 13.0 and Verilator 5.054 each reject a constant system function
+/// written in another case, in a parameter initializer and inside a constant
+/// function, as `elaboration-coverage.md` records. Elaboration rejects each
+/// at the call and keeps the spelling as written.
+#[test]
+fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_it() {
+    let references = references();
+    let work = scratch_directory("mis-cased");
+    let mut failures = Vec::new();
+    let mut index = 0;
+    for call in [
+        "$COUNTONES(v)",
+        "$BITS(v)",
+        "$CLOG2(8)",
+        "$SIZE(v)",
+        "$RTOI(1.2)",
+        "$SIGNED(v)",
+        "$LN(1)",
+    ] {
+        let written = call.split('(').next().expect("the name");
+        let meant = written.to_ascii_lowercase();
+        for (form, in_function, program, ours_at) in [
+            (
+                "a parameter initializer",
+                false,
+                format!(
+                    "module top;\n  localparam [7:0] v = 8'h42;\n  localparam n = {call};\n\
+                     initial $display(\"%m n=%0d\", n);\nendmodule\n"
+                ),
+                format!("top.sv:3:18: error: the system function `{written}`"),
+            ),
+            (
+                "a constant function",
+                true,
+                format!(
+                    "module top;\n  localparam [7:0] v = 8'h42;\n\
+                     function automatic int f(input [7:0] x);\n    return {};\n  endfunction\n\
+                     localparam n = f(v);\n  initial $display(\"%m n=%0d\", n);\nendmodule\n",
+                    call.replace("(v)", "(x)")
+                ),
+                format!(
+                    "top.sv:4:12: error: `{written}` is not a system function; did you mean `{meant}`?"
+                ),
+            ),
+        ] {
+            let source = work.join(format!("case{index}.sv"));
+            let model = work.join(format!("case{index}.vvp"));
+            index += 1;
+            fs::write(&source, &program).expect("the source");
+            match ours(&program, Language::SystemVerilog, false) {
+                Err(error) if error.contains(&ours_at) => {}
+                Err(error) => failures.push(format!(
+                    "{call} in {form}: iapyx reports otherwise: {error}"
+                )),
+                Ok(lines) => failures.push(format!(
+                    "{call} in {form}: iapyx accepted the program: {lines:?}"
+                )),
+            }
+            for (simulator, _path, version) in &references {
+                // What each reference prints for the program, so that a moved
+                // pin which changes either reading makes the record be
+                // written again.
+                let (flags, expected): (&[&str], String) = if *simulator == "iverilog" {
+                    (
+                        ["-g2012", "-s", "top"].as_slice(),
+                        if in_function {
+                            format!(
+                                "{written} is not a built-in function, so cannot be used in \
+                                 a constant function"
+                            )
+                        } else {
+                            "Unable to evaluate parameter n value".to_owned()
+                        },
+                    )
+                } else {
+                    (
+                        [
+                            "--lint-only",
+                            "--timing",
+                            "-Wno-fatal",
+                            "--top-module",
+                            "top",
+                        ]
+                        .as_slice(),
+                        format!("Unsupported or unknown PLI call: '{written}'"),
+                    )
+                };
+                let mut command = Command::new(*simulator);
+                command.args(flags);
+                if *simulator == "iverilog" {
+                    command.arg("-o").arg(&model);
+                }
+                let ran = command
+                    .arg(&source)
+                    .output()
+                    .map_err(|error| format!("{simulator}: {error}"))
+                    .expect("run the reference");
+                let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+                if ran.status.success() || !printed.contains(&expected) {
+                    failures.push(format!(
+                        "{call} in {form} against {simulator} {version}: expected a rejection \
+                         with `{expected}`: {printed}"
+                    ));
+                }
+            }
+        }
+    }
+    fs::remove_dir_all(&work).ok();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// The width of an indexed part select shall be a positive constant integer
