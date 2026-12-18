@@ -14,7 +14,7 @@ use crate::typing::expr::{
     class_of, integral_bits, real_of, signs_together, truth_of, wildcard_eq, Class, Index,
 };
 use crate::typing::literal::MAX_WIDTH;
-use crate::typing::methods::getc;
+use crate::typing::methods::{compare, getc};
 use crate::typing::value::Value;
 
 /// The type of `i ? j : k`: a real when a branch is one, a string when both
@@ -598,9 +598,10 @@ impl Evaluator<'_> {
     /// at the width of the wider one, outside the context (Table 5-22: one
     /// bit). The bit is `bit` when each operand is of a two-state type, and
     /// `logic` otherwise, as it is for a real or a string operand. Two
-    /// strings, or a string and an integral value, compare as strings with
-    /// `==` and `!=`. A relational comparison of two strings or a string and
-    /// a string literal is not read.
+    /// strings, or a string and an integral value, compare as strings: by
+    /// their characters with `==` and `!=`, and in lexicographic order with
+    /// `<`, `<=`, `>` and `>=`, the order the sign of `compare` gives
+    /// (§6.16.6).
     fn comparison(
         &mut self,
         kind: SyntaxKind,
@@ -618,18 +619,14 @@ impl Evaluator<'_> {
         let right_string = *second == DataType::String;
         if matches!(
             kind,
-            SyntaxKind::LT | SyntaxKind::LE | SyntaxKind::GT | SyntaxKind::GE
-        ) && ((left_string && (right_string || is_string_literal(rhs)))
-            || (right_string && is_string_literal(lhs)))
-        {
-            return self.unsupported(
-                lhs.text_range().cover(rhs.text_range()),
-                "a relational comparison of strings",
-            );
-        }
-        if matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE)
-            && ((left_string && (right_string || second.is_integral()))
-                || (right_string && first.is_integral()))
+            SyntaxKind::LT
+                | SyntaxKind::LE
+                | SyntaxKind::GT
+                | SyntaxKind::GE
+                | SyntaxKind::EQ2
+                | SyntaxKind::NE
+        ) && ((left_string && (right_string || second.is_integral()))
+            || (right_string && first.is_integral()))
         {
             if !want {
                 return flag(None, false);
@@ -640,11 +637,14 @@ impl Evaluator<'_> {
                 |value: Option<Value>| value.map(|value| value.convert_to(&DataType::String));
             let value = match (as_string(left.value), as_string(right.value)) {
                 (Some(Value::Str(left)), Some(Value::Str(right))) => {
-                    let equal = left == right;
-                    Some(Bit::from_bool(if kind == SyntaxKind::EQ2 {
-                        equal
-                    } else {
-                        !equal
+                    let sign = compare(&left, &right, false);
+                    Some(Bit::from_bool(match kind {
+                        SyntaxKind::LT => sign < 0,
+                        SyntaxKind::LE => sign <= 0,
+                        SyntaxKind::GT => sign > 0,
+                        SyntaxKind::GE => sign >= 0,
+                        SyntaxKind::EQ2 => sign == 0,
+                        _ => sign != 0,
                     }))
                 }
                 _ => None,

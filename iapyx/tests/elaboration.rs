@@ -9914,3 +9914,55 @@ fn array_queries_of_empty_strings_use_the_packed_string_width() {
         );
     }
 }
+
+/// A relational comparison of two strings is a form both references read,
+/// and read differently: Icarus Verilog 13.0 compares the characters as
+/// vectors, Verilator 5.054 in the order IEEE 1800-2017 §6.16 gives. The
+/// elaborator's own evaluator has yet to read it: a parameter initializer
+/// that writes it is reported as not elaborated yet, and not as an error of
+/// the design. In a constant function, which the typing evaluator runs, it
+/// is read as §6.16 gives it.
+#[test]
+fn a_relation_of_two_strings_is_unread_in_an_initializer_and_read_in_a_constant_function() {
+    for (source, text, message) in [
+        (
+            "module top;\n  localparam string S = \"ab\";\n  localparam T = S < \"b\";\nendmodule",
+            "S < \"b\"",
+            "an incomplete binary expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
+        ),
+        (
+            "module top;\n  localparam string S = \"ab\";\n  localparam string U = \"ho\";\n  localparam T = S < U;\nendmodule",
+            "S < U",
+            "a string operand of this operator (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
+        ),
+    ] {
+        let found = systemverilog(source);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render())
+        };
+        assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+        assert_eq!(
+            diagnostic.section,
+            Some(Section::Typing),
+            "{}",
+            found.render()
+        );
+        assert_eq!(diagnostic.message, message, "{}", found.render());
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some(text),
+            "{}",
+            found.render()
+        );
+    }
+
+    // In a constant function the comparison is read in the order of the
+    // strings: a prefix is less.
+    let found = systemverilog(
+        "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    return S < \"b\";\n  endfunction\n  function automatic int g(input string a, input string b);\n    return a < b;\n  endfunction\n  localparam N = f();\n  localparam M = g(\"b\", S);\n  localparam K = g(S, \"b\");\nendmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "N"), Some(Const::int(1, 32, true)));
+    assert_eq!(top_parameter(&found, "M"), Some(Const::int(0, 32, true)));
+    assert_eq!(top_parameter(&found, "K"), Some(Const::int(1, 32, true)));
+}

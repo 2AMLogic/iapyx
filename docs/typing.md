@@ -62,7 +62,11 @@ for an index outside the string. The result initializes a string and
 compares as a string. An integral target requires an explicit conversion.
 A string literal alone is the unsigned constant it
 stands for (IEEE 1364-2005 §2.6.1), and a concatenation of those alone is
-a vector. A relational comparison of two strings is not read.
+a vector. Two strings, or a string and an integral value, compare as
+strings (IEEE 1800-2017 §6.16): `==` and `!=` by their characters, and
+`<`, `<=`, `>` and `>=` in lexicographic order, where at the first byte
+that differs the smaller byte is less and a string that is a prefix of
+the other is less.
 
 Three things the differential run settled, and the code follows:
 
@@ -229,8 +233,7 @@ error, and its type is `void`, as the cast `void'(expression)` is.
 A construct iapyx does not read is reported as *unsupported*, apart from
 the errors of the language, with the range of the construct; the
 [coverage table](typing-coverage.md) lists each with a test that proves
-it is reported where it is written. Today those are a relational
-comparison of two strings, the assignment
+it is reported where it is written. Today those are the assignment
 patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select), patterns,
