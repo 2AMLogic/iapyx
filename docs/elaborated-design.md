@@ -163,7 +163,10 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   For a part-select, §11.5.1 specifies `x` for out-of-range bits. iapyx
   reads those bits as `0` in a two-state result, consistent with §6.11.2.
   A concatenation joins bits into an unsigned packed vector, and a
-  replication repeats its contents (§11.4.12, §11.4.12.1, §11.8.1).
+  replication repeats its contents (§11.4.12, §11.4.12.1, §11.8.1). A
+  replication with a count of zero has no bits and is ignored beside an
+  operand of a positive size, leaving the state type of the vector to the
+  operands that remain; alone in its braces or outside them it is reported.
   §11.3.4 describes the possible result values. iapyx interprets the
   vector's type as two-state when every operand is two-state and four-state
   when any operand is four-state. The evaluator reads the type of each
