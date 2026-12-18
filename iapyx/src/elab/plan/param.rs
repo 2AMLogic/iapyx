@@ -1033,9 +1033,7 @@ pub(crate) fn to_integer(
             crate::typing::value::convert_bits(&bits, width, value_sign, two_state),
             sign,
         ),
-        Value::Real(real) => {
-            Value::Int(Vec4::from_u128(width, eval::round_real(real) as u128), sign)
-        }
+        Value::Real(real) => Value::Int(eval::real_bits(real, width, two_state), sign),
         Value::Str(text) => Value::Int(string_bits(&text, width), sign),
         value => mismatch(cx, value, node, "an integer parameter given"),
     }
