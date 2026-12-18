@@ -640,6 +640,29 @@ fn casts_convert_to_the_cast_type() {
     assert_eq!(eval_sv(&scope, "shortint'(70000)").to_i128(), Some(4464));
 }
 
+/// A string cast to an integral type is the unsigned constant of its
+/// bytes: the type keeps its low bytes when it is narrower, with the low
+/// bits of the byte its width cuts, zeros extend it at the left when the
+/// type is wider, and the cast's own signing reads the result (IEEE
+/// 1800-2017 §5.9, §6.24.1). The bits are what Icarus Verilog 13.0 and
+/// Verilator 5.050 print with `%h` for the same string literal given to a
+/// parameter of the same width; Icarus Verilog 13.0 refuses a cast whose
+/// operand is a string, `Cast base expression must be a vector type.`
+#[test]
+fn a_string_cast_to_an_integral_type_keeps_its_low_bytes() {
+    let scope = scope_of_sv("localparam string S = \"abcd\";");
+    for (expression, expected) in [
+        ("byte'(S)", Value::int(0x64, 8, Sign::Signed)),
+        ("shortint'(S)", Value::int(0x6364, 16, Sign::Signed)),
+        ("int'(S)", Value::int(0x61626364, 32, Sign::Signed)),
+        ("longint'(S)", Value::int(0x61626364, 64, Sign::Signed)),
+        ("12'(S)", Value::int(0x364, 12, Sign::Unsigned)),
+        ("64'(S)", Value::int(0x61626364, 64, Sign::Unsigned)),
+    ] {
+        assert_eq!(eval_sv(&scope, expression), expected, "{expression}");
+    }
+}
+
 /// A size cast keeps the signedness of its operand in a constant function
 /// too: `4'(v)` of a negative `v` reads negative there, as `4'(S)` does in
 /// the initializer of a parameter (IEEE 1800-2017 §6.24.1, §13.4).

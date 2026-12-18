@@ -646,6 +646,37 @@ mod tests {
     }
 
     #[test]
+    fn a_string_takes_the_low_bits_of_an_integral_type() {
+        let unsigned = |width: u32| DataType::vector(width, Sign::Unsigned);
+        assert_eq!(
+            Value::string("abcd").convert_to(&unsigned(8)).to_string(),
+            "8'b01100100"
+        );
+        assert_eq!(
+            Value::string("abcd").convert_to(&unsigned(12)).to_string(),
+            "12'b001101100100"
+        );
+        assert_eq!(
+            Value::string("A").convert_to(&unsigned(16)).to_string(),
+            "16'b0000000001000001"
+        );
+        assert_eq!(
+            Value::string("").convert_to(&unsigned(16)).to_string(),
+            "16'b0000000000000000"
+        );
+        assert_eq!(
+            Value::Str(vec![0x80])
+                .convert_to(&DataType::vector(8, Sign::Signed))
+                .to_i128(),
+            Some(-128)
+        );
+        assert_eq!(
+            Value::Str(vec![0x80]).convert_to(&unsigned(8)).to_i128(),
+            Some(128)
+        );
+    }
+
+    #[test]
     fn converted_bits_follow_the_value_sign_and_the_two_state_rule() {
         let value = Value::from_bits(iapyx_value::Vec4::parse("1x01").unwrap(), Sign::Signed);
         let bits = value.bits().unwrap();
