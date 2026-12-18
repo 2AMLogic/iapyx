@@ -495,11 +495,12 @@ impl Builder {
     }
 
     /// A checker is a scope (IEEE 1800 §17.2): its formal arguments and what
-    /// its body declares are its names. A formal takes the direction written
-    /// before it, or that of the formal before it; the first is an input. A
-    /// formal with no type of its own has the type of the formal before it,
-    /// and the first is untyped. Each formal is a port an instantiation
-    /// connects (§17.3).
+    /// its body declares are its names. An omitted direction inherits from
+    /// the previous formal and defaults to input for the first formal.
+    /// When neither direction nor type is written, the formal inherits the
+    /// previous type and defaults to untyped for the first formal. An
+    /// explicit direction requires a type. Each formal is a port an
+    /// instantiation connects (§17.3).
     fn build_checker(
         &mut self,
         element: ElementId,

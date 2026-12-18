@@ -2704,11 +2704,6 @@ impl Builder {
                 None => return,
             },
         };
-        if !self.elements[element].kind.is_instantiated()
-            && self.elements[element].kind != ElementKind::Checker
-        {
-            return;
-        }
         if let Some(uses) = &mut self.wildcard_uses {
             for instance in inst.child_nodes(INSTANCE) {
                 let Some(connections) = ast::Instance::from_syntax(instance).connections() else {

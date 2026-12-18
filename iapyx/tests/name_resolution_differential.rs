@@ -42,7 +42,7 @@
 //! checker's instance as a module's ports are connected, and resolves a
 //! name used in the checker in the checker, then in the scope the checker
 //! is declared in. Where it differs from the standard, in
-//! `a_hierarchical_reference_into_a_checker_follows_the_standard_not_verilator`,
+//! `checker_disagreements_with_verilator_follow_the_standard`,
 //! the resolver follows the standard.
 //!
 //! The programs with an instance select (IEEE 1800 §23.6, §27.4) have no
@@ -2955,6 +2955,25 @@ fn checkers_agree_with_verilator() {
                 ours: &[],
             },
             Port {
+                name: "two_formals_with_explicit_struct_types",
+                program: concat!(
+                    "typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t;\n",
+                    "checker c(pair_t p, pair_t q); a1: assert #0 (p.hi == 0 || q.lo == 0); endchecker\n",
+                    "module top(input pair_t x, y); c ck(x, y); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "two_formals_with_explicit_output_directions",
+                program: concat!(
+                    "checker c(input logic a, output bit f, output bit g); assign f = a; assign g = ~a; endchecker\n",
+                    "module top(input logic x); c ck(x); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
                 name: "a_clocking_event_a_function_and_a_property_declared_in_the_checker",
                 program: concat!(
                     "checker c(logic a, event clock);\n",
@@ -3058,9 +3077,12 @@ fn checkers_agree_with_verilator() {
 /// rules from the scope in which the checker is declared." A checker of the
 /// compilation unit has no enclosing instance, so an upward name written in
 /// it finds none (§23.8); Verilator 5.054 resolves the name in the module
-/// that instantiates the checker and accepts the program.
+/// that instantiates the checker and accepts the program. §17.2 also
+/// specifies inheritance of an omitted formal direction and of the type
+/// when both direction and type are omitted. Verilator 5.054 treats `q`
+/// as `logic` and `g` as an input in the corresponding probes.
 #[test]
-fn a_hierarchical_reference_into_a_checker_follows_the_standard_not_verilator() {
+fn checker_disagreements_with_verilator_follow_the_standard() {
     check_ports(
         "checkers-differ",
         &[
@@ -3084,6 +3106,25 @@ fn a_hierarchical_reference_into_a_checker_follows_the_standard_not_verilator() 
                 ),
                 verilator: "",
                 ours: &["`u` is not declared"],
+            },
+            Port {
+                name: "a_formal_inheriting_a_struct_type",
+                program: concat!(
+                    "typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t;\n",
+                    "checker c(pair_t p, q); a1: assert #0 (p.hi == 0 || q.lo == 0); endchecker\n",
+                    "module top(input pair_t x, y); c ck(x, y); endmodule\n",
+                ),
+                verilator: "Member call on object 'VARREF 'q'' which is a 'BASICDTYPE 'logic''",
+                ours: &[],
+            },
+            Port {
+                name: "a_formal_inheriting_the_output_direction",
+                program: concat!(
+                    "checker c(input logic a, output bit f, g); assign f = a; assign g = ~a; endchecker\n",
+                    "module top(input logic x); c ck(x); endmodule\n",
+                ),
+                verilator: "Assigning to input/const variable: 'g'",
+                ours: &[],
             },
         ],
     );
