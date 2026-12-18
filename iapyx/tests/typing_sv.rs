@@ -8694,7 +8694,7 @@ fn countbits_typing_reports_invalid_calls() {
         ("$countbits(v, , '1)", "takes no empty argument"),
         ("$countbits(v, '1,)", "takes no empty argument"),
         ("$countbits(v, 0.5)", "needs an integral argument"),
-        ("$countbits(0.5, '1)", "needs an integral argument"),
+        ("$countbits(0.5, '1)", "requires a bit-stream expression"),
         (
             "$countbits(v, '1) with (item)",
             "does not accept a `with` clause",
@@ -8859,6 +8859,158 @@ fn countbits_typing_reports_an_unpacked_operand_as_unsupported() {
     // The range is the operand `A`, one character, and not the whole call.
     let (start, end) = unsupported.range.as_usize();
     assert_eq!(end - start, 1);
+}
+
+/// An unpacked operand of each bit-vector query is a form iapyx has yet to
+/// read, reported at the operand and not as an invalid design: as `$countbits`
+/// reads it, and as elaboration reports it.
+#[test]
+fn bit_query_typing_reports_an_unpacked_operand_as_unsupported() {
+    let scope = scope_of_sv("localparam int A[2] = '{1, 2};");
+    for (expression, name) in [
+        ("$countones(A)", "countones"),
+        ("$onehot(A)", "onehot"),
+        ("$onehot0(A)", "onehot0"),
+        ("$isunknown(A)", "isunknown"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{expression}: {:?}",
+            diagnostics.all()
+        );
+        let [unsupported] = diagnostics.unsupported_constructs() else {
+            panic!("{expression}: {:?}", diagnostics.all());
+        };
+        assert_eq!(
+            unsupported.message,
+            format!("`${name}` of an unpacked value is not supported yet"),
+            "{expression}"
+        );
+        // The range is the operand `A`, one character, and not the whole call.
+        let (start, end) = unsupported.range.as_usize();
+        assert_eq!(end - start, 1, "{expression}");
+    }
+}
+
+/// An unpacked aggregate may be deferred only when all its elements and
+/// members have fixed-size bit-stream types (IEEE 1800-2017 §6.24.3, §20.9).
+#[test]
+fn bit_query_typing_checks_the_types_inside_aggregate_operands() {
+    for (declaration, valid) in [
+        ("localparam int A[2] = '{1, 2};", true),
+        ("localparam real A[2] = '{1.5, 3.0};", false),
+        (r#"localparam string A[2] = '{"a", "bc"};"#, false),
+        ("typedef real row_t[2]; row_t A[2];", false),
+        ("chandle A[2];", false),
+        ("event A[2];", false),
+        ("struct { real r; } A;", false),
+        ("struct { real r; } A[2];", false),
+        ("struct { string s[2]; int i; } A;", false),
+        ("struct { int i; bit b[2]; } A;", true),
+        ("struct { int i; bit b[2]; } A[2];", true),
+        ("int A[2][2];", true),
+        ("union packed { int i; int j; } A[2];", true),
+        ("union { int i; int j; } A;", false),
+        ("int A[];", false),
+        ("int A[$];", false),
+        ("int A[int];", false),
+        ("struct { int i[]; } A;", false),
+    ] {
+        let scope = scope_of_sv(declaration);
+        for (expression, name) in [
+            ("$countbits(A, '1)", "countbits"),
+            ("$countones(A)", "countones"),
+            ("$onehot(A)", "onehot"),
+            ("$onehot0(A)", "onehot0"),
+            ("$isunknown(A)", "isunknown"),
+        ] {
+            let node = expr_sv(expression);
+            let mut diagnostics = Diagnostics::new();
+            assert_eq!(
+                typed_sv_diags(&scope, expression, &mut diagnostics),
+                DataType::Error,
+                "{declaration}: {expression}"
+            );
+            let diagnostic = if valid {
+                assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+                let [unsupported] = diagnostics.unsupported_constructs() else {
+                    panic!("{declaration}: {expression}: {:?}", diagnostics.all());
+                };
+                assert_eq!(
+                    unsupported.message,
+                    format!("`${name}` of an unpacked value is not supported yet")
+                );
+                unsupported
+            } else {
+                assert!(
+                    diagnostics.unsupported_constructs().is_empty(),
+                    "{declaration}: {expression}: {:?}",
+                    diagnostics.all()
+                );
+                let [error] = diagnostics.errors() else {
+                    panic!("{declaration}: {expression}: {:?}", diagnostics.all());
+                };
+                assert_eq!(
+                    error.message,
+                    format!("`${name}` requires a bit-stream expression")
+                );
+                error
+            };
+            let offset = node.text_range().start.as_usize();
+            let (start, end) = diagnostic.range.as_usize();
+            let text = &node.text()[start - offset..end - offset];
+            assert_eq!(text, "A", "{declaration}: {expression}");
+        }
+    }
+}
+
+/// A real operand of a bit-vector query is an error of the design at the
+/// operand, in the words elaboration reports and not at the call (IEEE
+/// 1800-2017 §20.9): `real` is not a bit-stream type.
+#[test]
+fn bit_query_typing_reports_a_real_operand_at_the_operand() {
+    let scope = scope_of_sv("localparam real R = 1.5;");
+    for (expression, name, operand) in [
+        ("$countbits(1.5, '1)", "countbits", "1.5"),
+        ("$countones(1.5)", "countones", "1.5"),
+        ("$onehot(1.5)", "onehot", "1.5"),
+        ("$onehot0(1.5)", "onehot0", "1.5"),
+        ("$isunknown(1.5)", "isunknown", "1.5"),
+        ("$countones(R)", "countones", "R"),
+        ("$countbits(R, '1)", "countbits", "R"),
+    ] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{expression}: {:?}",
+            diagnostics.all()
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all());
+        };
+        assert_eq!(
+            error.message,
+            format!("`${name}` requires a bit-stream expression"),
+            "{expression}"
+        );
+        // The range is the operand, wherever in the call it stands.
+        let offset = node.text_range().start.as_usize();
+        let text = &node.text()
+            [error.range.start.as_usize() - offset..error.range.end.as_usize() - offset];
+        assert_eq!(text, operand, "{expression}");
+    }
 }
 
 // ---- operators of IEEE 1800 (§11.4) -----------------------------------------------
@@ -9037,6 +9189,63 @@ fn string_parameters() {
         DataType::Error
     );
     assert_eq!(eval_in_sv(&scope, "65", "string s").as_str(), Some("A"));
+}
+
+/// A parameter of the string type as an operand of a concatenation is a
+/// form both references read as its characters and iapyx has yet to read:
+/// reported as unsupported at the operand, as elaboration reports it, and
+/// not as an error of the design. A real operand is an error, and a string
+/// literal is the unsigned constant it stands for (IEEE 1800-2017 §5.9,
+/// §6.16, §11.4.12).
+#[test]
+fn a_string_operand_of_a_concatenation_is_not_read_yet() {
+    let scope = scope_of_sv("localparam string S = \"ab\"; localparam real R = 1.5;");
+    for expression in ["{S}", "{S, 8'h41}", "{\"A\", S}", "{2{S}}"] {
+        let node = expr_sv(expression);
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.errors().is_empty(),
+            "{expression}: {:?}",
+            diagnostics.all()
+        );
+        let [unsupported] = diagnostics.unsupported_constructs() else {
+            panic!("{expression}: {:?}", diagnostics.all());
+        };
+        assert_eq!(
+            unsupported.message, "a string operand in a concatenation is not supported yet",
+            "{expression}"
+        );
+        // The range is the operand `S`, and not the whole concatenation.
+        let offset = node.text_range().start.as_usize();
+        let text = &node.text()[unsupported.range.start.as_usize() - offset
+            ..unsupported.range.end.as_usize() - offset];
+        assert_eq!(text, "S", "{expression}");
+    }
+
+    // A real operand is an error of the design at the operand.
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "{R, 4'hF}", &mut diagnostics),
+        DataType::Error
+    );
+    assert!(diagnostics.unsupported_constructs().is_empty());
+    let [error] = diagnostics.errors() else {
+        panic!("{:?}", diagnostics.all());
+    };
+    assert_eq!(
+        error.message,
+        "an operand of a concatenation shall be integral, and this is a real"
+    );
+    // A string literal stands for its bytes.
+    assert_eq!(
+        typed_sv(&scope, "{\"ab\", 8'h41}"),
+        DataType::vector(24, Sign::Unsigned)
+    );
 }
 
 // ---- constant functions in IEEE 1800 (§13.4) ---------------------------------------
