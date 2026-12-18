@@ -2206,10 +2206,19 @@ fn interface_ports_agree_with_verilator() {
     ]);
 }
 
-/// Icarus Verilog 13.0 lacks support for external methods (IEEE 1800 §8.24).
-/// Verilator 5.054 and the resolver accept the external definition of an
-/// extern prototype and reject a definition with no matching prototype
-/// or a second body for a method defined in the class.
+/// Icarus Verilog 13.0 lacks support for external methods (IEEE 1800 §8.24),
+/// so Verilator 5.054 is their one reference. It and the resolver accept the
+/// external definition of an extern prototype and reject a definition with
+/// no matching prototype or a second body for a method defined in the class.
+/// They agree on a method of a nested class, `C::D::m` (§8.9, §8.24): each
+/// accepts a body after the class, in the scope of the class, and one inside
+/// the module that declares the class; each refuses a name through a class
+/// the outer class does not declare, a method the class does not declare, a
+/// method with its body in the class, a body in another scope than the class
+/// and one before the class. They agree on a type written in the scope of
+/// the class in the header of the definition, `function C::T C::f()`, and on
+/// the same type written without it: each accepts both, and each refuses
+/// `C::T` when the class declares no `T`.
 #[test]
 fn out_of_block_methods_agree_with_verilator() {
     let Some((_, _, version)) = references()
@@ -2248,6 +2257,114 @@ fn out_of_block_methods_agree_with_verilator() {
                 "module top; initial begin C c = new; end endmodule\n",
             ),
             &["Duplicate declaration of function: 'm'"],
+        ),
+        (
+            "body_of_a_nested_class_method_outside_the_class",
+            concat!(
+                "class C; int q = 1; class D; int r = 2; extern function int m(); endclass endclass\n",
+                "function int C::D::m(); return q + r; endfunction\n",
+                "module top; initial begin automatic C c = new; automatic C::D d = new;",
+                " $display(d.m()); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "body_of_a_nested_class_method_inside_the_module_of_the_class",
+            concat!(
+                "module top; class C; class D; extern function int m(); endclass endclass\n",
+                "function int C::D::m(); return 5; endfunction\n",
+                "initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "return_type_written_in_the_scope_of_the_class",
+            concat!(
+                "class C; typedef int T; extern function T f(int i); extern function T g(int i); endclass\n",
+                "function C::T C::f(int i); return i + 1; endfunction\n",
+                "function T C::g(int i); return i + 2; endfunction\n",
+                "module top; initial begin automatic C c = new; $display(c.f(1), c.g(1)); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "type_of_the_nested_class_written_without_its_scope",
+            concat!(
+                "class C; class D; typedef int T; extern function T m(); endclass endclass\n",
+                "function T C::D::m(); return 5; endfunction\n",
+                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "argument_type_written_in_the_scope_of_the_class",
+            concat!(
+                "class C; typedef int T; extern function int f(T x); endclass\n",
+                "function int C::f(C::T x); return x + 1; endfunction\n",
+                "module top; initial begin automatic C c = new; $display(c.f(1)); end endmodule\n",
+            ),
+            &[],
+        ),
+        (
+            "nested_class_method_through_a_class_the_outer_class_does_not_declare",
+            concat!(
+                "class C; class D; extern function int m(); endclass endclass\n",
+                "function int C::E::m(); return 5; endfunction\n",
+                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            &[
+                "Package/class for 'External definition :: reference' not found: 'E'",
+            ],
+        ),
+        (
+            "nested_class_body_with_no_prototype",
+            concat!(
+                "class C; class D; endclass endclass\n",
+                "function int C::D::m(); return 5; endfunction\n",
+                "module top; initial begin $display(1); end endmodule\n",
+            ),
+            &["extern not found that declares 'm'"],
+        ),
+        (
+            "second_body_for_a_nested_class_method",
+            concat!(
+                "class C; class D; function int m(); return 1; endfunction endclass endclass\n",
+                "function int C::D::m(); return 2; endfunction\n",
+                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            &["Duplicate declaration of function: 'm'"],
+        ),
+        (
+            "nested_class_body_in_another_scope_than_the_class",
+            concat!(
+                "module m; class C; class D; extern function int m(); endclass endclass endmodule\n",
+                "module n; function int C::D::m(); return 5; endfunction endmodule\n",
+                "module top; m u(); n v(); endmodule\n",
+            ),
+            &[
+                "Package/class for 'External definition :: reference' not found: 'C'",
+                "Definition not found for extern prototype 'm'",
+            ],
+        ),
+        (
+            "nested_class_body_before_the_class",
+            concat!(
+                "function int C::D::m(); return 5; endfunction\n",
+                "class C; class D; extern function int m(); endclass endclass\n",
+                "module top; initial begin automatic C::D d = new; $display(d.m()); end endmodule\n",
+            ),
+            &[
+                "Package/class for 'External definition :: reference' not found: 'C'",
+            ],
+        ),
+        (
+            "return_type_the_class_does_not_declare",
+            concat!(
+                "class C; extern function int f(); endclass\n",
+                "function C::T C::f(); return 1; endfunction\n",
+                "module top; initial begin automatic C c = new; $display(c.f()); end endmodule\n",
+            ),
+            &["Can't find typedef/interface: 'T'"],
         ),
     ];
     let work = scratch_directory("out-of-block");

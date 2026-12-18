@@ -691,6 +691,16 @@ impl Tables<'_> {
     }
 }
 
+/// The class a symbol names, when it names a class.
+fn class_named(t: &Tables, symbol: Option<SymbolId>) -> Option<ElementId> {
+    symbol
+        .and_then(|symbol| match t.symbols[symbol].kind {
+            SymbolKind::Element(element) => Some(element),
+            _ => None,
+        })
+        .filter(|&element| t.elements[element].kind == ElementKind::Class)
+}
+
 /// Whether the declaration of `symbol`, in the names `scope` holds, is
 /// visible to a name used at `used`. A net or a variable is declared before
 /// it is used (IEEE 1800 §6.5). In the compilation unit, only a task or a
@@ -1166,7 +1176,11 @@ impl Builder {
     /// names are read in the class, then in the scopes that enclose it. The
     /// declaration shall follow the class and be in the scope of the class,
     /// shall match the prototype, and shall be the only one for the method.
-    /// Each it is not is reported at the declaration.
+    /// A method of a nested class is named through the classes it is
+    /// declared in, `C::D::m` (§8.9): the outer class is looked up in the
+    /// scope of the declaration and each next name is a class declared in
+    /// the class before it. Each rule the declaration breaks is reported at
+    /// the declaration.
     pub(super) fn resolve_out_of_block(&mut self) {
         for (scope, file, node, kind) in std::mem::take(&mut self.out_of_block) {
             let Some(name) = node.child_node(NAME) else {
@@ -1176,64 +1190,80 @@ impl Builder {
                 continue;
             };
             let parsed = path::parse(&path);
-            if parsed.links.first() != Some(&path::Link::Scope) {
+            if parsed.links.is_empty()
+                || !parsed.links.iter().all(|&link| link == path::Link::Scope)
+            {
                 continue;
             }
-            if parsed.segments.len() > 2 {
-                // The class of a nested method is found through its outer
-                // class; resolving that is deferred (#180), so say so.
-                let written = parsed.text();
-                self.error(
-                    file,
-                    path.text_range(),
-                    format!("the declaration of `{written}` outside a nested class is not resolved by name resolution yet"),
-                );
+            let Some((last, classes)) = parsed.segments.split_last() else {
                 continue;
-            }
-            if parsed.segments.len() != 2 {
-                continue;
-            }
+            };
             let written = parsed.text();
             let at = path.text_range();
-            let class = &parsed.segments[0].text;
-            let method = &parsed.segments[1].text;
-            let declared = self.scopes[scope].symbols.get(class).copied();
-            let class_element = declared.and_then(|symbol| match self.symbols[symbol].kind {
-                SymbolKind::Element(element) => Some(element),
-                _ => None,
-            });
-            let Some(element) =
-                class_element.filter(|&element| self.elements[element].kind == ElementKind::Class)
-            else {
+            let outer = &classes[0].text;
+            let method = &last.text;
+            let declared = self.scopes[scope].symbols.get(outer).copied();
+            let Some(outer_element) = class_named(&self.tables(), declared) else {
                 let elsewhere = self
                     .elements
                     .iter()
-                    .any(|element| element.kind == ElementKind::Class && &element.name == class);
+                    .any(|element| element.kind == ElementKind::Class && &element.name == outer);
                 let rule = if elsewhere {
                     "a declaration outside the class shall be in the scope of the class"
                 } else {
                     "a declaration outside the class names the class that declares the method"
                 };
                 let what = if elsewhere {
-                    format!("is declared in another scope than the class `{class}`")
+                    format!("is declared in another scope than the class `{outer}`")
                 } else {
-                    format!("names `{class}`, which the scope does not declare as a class")
+                    format!("names `{outer}`, which the scope does not declare as a class")
                 };
                 self.error(file, at, format!("`{written}` {what}: {rule} ({written})"));
                 continue;
             };
-            let class_file = self.elements[element].file;
-            let class_end = self.elements[element].node.text_range().end;
-            if (class_file, class_end) > (file, node.text_range().start) {
+            let outer_file = self.elements[outer_element].file;
+            let outer_end = self.elements[outer_element].node.text_range().end;
+            if (outer_file, outer_end) > (file, node.text_range().start) {
                 self.error(
                     file,
                     at,
                     format!(
-                        "`{written}` is declared before the class `{class}`: a declaration outside the class shall follow the class declaration ({written})"
+                        "`{written}` is declared before the class `{outer}`: a declaration outside the class shall follow the class declaration ({written})"
                     ),
                 );
                 continue;
             }
+            let mut element = outer_element;
+            let mut class_symbol = declared;
+            let mut missing = None;
+            for class in &classes[1..] {
+                let found = self.tables().class_member(element, &class.text);
+                match class_named(&self.tables(), found) {
+                    Some(nested) => {
+                        element = nested;
+                        class_symbol = found;
+                    }
+                    None => {
+                        missing = Some((class.text.clone(), self.elements[element].name.clone()));
+                        break;
+                    }
+                }
+            }
+            if let Some((missing, owner)) = missing {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "`{written}` names `{missing}`, which the class `{owner}` does not declare as a class: a declaration outside the class names the class that declares the method ({written})"
+                    ),
+                );
+                continue;
+            }
+            let class = classes
+                .iter()
+                .map(|class| class.text.as_str())
+                .collect::<Vec<_>>()
+                .join("::");
             let class_scope = self.elements[element].scope;
             let prototype = self.scopes[class_scope].symbols.get(method).copied();
             let (symbol, prototype_kind) = match prototype
@@ -1311,12 +1341,13 @@ impl Builder {
                 self.declare_item(inner, file, ast::Item::from_node(item));
             }
             self.walk_statements(inner, file, &node);
-            // The name of the class is a reference to the class.
+            // The name of the class is a reference to the class the method
+            // is declared in.
             self.references.push(Reference {
                 node: path.clone(),
                 scope,
                 file,
-                target: declared.map(Target::Symbol),
+                target: class_symbol.map(Target::Symbol),
                 instance: None,
                 sites: Vec::new(),
             });

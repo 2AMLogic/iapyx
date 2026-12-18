@@ -1382,13 +1382,14 @@ impl Builder {
                 ast::ClassItemKind::Param(param) => self.declare_params(scope, file, &param, false),
                 ast::ClassItemKind::Typedef(typedef) => self.declare_typedef(scope, file, &typedef),
                 ast::ClassItemKind::Import(import) => self.declare_import(scope, file, &import),
-                ast::ClassItemKind::Class(_) => {
-                    let nested = ClassDecl::from_syntax(item.syntax().clone());
+                ast::ClassItemKind::Class(nested) => {
+                    // A nested class is a member of the outer class,
+                    // declared in its scope and named through it outside
+                    // it, `C::D` (IEEE 1800 §8.9).
                     let name = nested.name().unwrap_or_default();
                     let node = nested.syntax().clone();
-                    let element =
-                        self.new_element(ElementKind::Class, name, scope, node.clone(), file);
-                    self.build_class(self.elements[element].scope, &ClassDecl::from_syntax(node));
+                    let element = self.new_element(ElementKind::Class, name, scope, node, file);
+                    self.build_class(self.elements[element].scope, &nested);
                 }
                 ast::ClassItemKind::Covergroup(covergroup) => {
                     let name = covergroup.name().unwrap_or_default();
