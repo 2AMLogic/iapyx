@@ -2255,7 +2255,8 @@ impl<'s> Parser<'s> {
 
     /// The rest of a list of assignments after the one a loop generate
     /// construct takes in a clause of its header: reported at the comma and
-    /// skipped to the `end` of the clause inside an `ERROR` node.
+    /// skipped to the `end` of the clause inside an `ERROR` node. Only a
+    /// closing parenthesis outside the skipped expressions ends the step.
     fn skip_assignment_list(&mut self, clause: &str, end: SyntaxKind) {
         if !self.at(COMMA) {
             return;
@@ -2265,7 +2266,15 @@ impl<'s> Parser<'s> {
             self.found()
         ));
         let mark = self.start(ERROR);
-        while !self.at_any(&[end, EOF]) {
+        let mut depth = 0usize;
+        loop {
+            match self.kind() {
+                EOF => break,
+                kind if kind == end && (end != RPAREN || depth == 0) => break,
+                LPAREN => depth += 1,
+                RPAREN => depth = depth.saturating_sub(1),
+                _ => {}
+            }
             self.bump();
         }
         self.complete(mark);

@@ -1883,7 +1883,43 @@ fn a_loop_generate_header_takes_one_assignment_in_each_clause() {
             concat!(
                 "module m;\n",
                 "  genvar j;\n",
+                "  for (genvar i = 0,@j = (0; i < 2; i++) wire w;\n",
+                "  wire v;\n",
+                "endmodule\n"
+            ),
+            "the initialization",
+            "genvar i = 0",
+            "i++",
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  genvar j;\n",
                 "  for (genvar i = 0; i < 2; i++,@j++) wire w;\n",
+                "  wire v;\n",
+                "endmodule\n"
+            ),
+            "the step",
+            "genvar i = 0",
+            "i++",
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  genvar j;\n",
+                "  for (genvar i = 0; i < 2; i++,@j = (1)) wire w;\n",
+                "  wire v;\n",
+                "endmodule\n"
+            ),
+            "the step",
+            "genvar i = 0",
+            "i++",
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  genvar j;\n",
+                "  for (genvar i = 0; i < 2; i++,@j = f((i + 1), 2)) wire w;\n",
                 "  wire v;\n",
                 "endmodule\n"
             ),
@@ -1922,6 +1958,20 @@ fn a_loop_generate_header_takes_one_assignment_in_each_clause() {
                 "  genvar i, j;\n",
                 "  generate\n",
                 "    for (i = 0; i < 2; i = i + 1,@j = j + 1) wire w;\n",
+                "  endgenerate\n",
+                "  wire v;\n",
+                "endmodule\n"
+            ),
+            "the step",
+            "i = 0",
+            "i = i + 1",
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  genvar i, j;\n",
+                "  generate\n",
+                "    for (i = 0; i < 2; i = i + 1,@j = (j + 1)) wire w;\n",
                 "  endgenerate\n",
                 "  wire v;\n",
                 "endmodule\n"
