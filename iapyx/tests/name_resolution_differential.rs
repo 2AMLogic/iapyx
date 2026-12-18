@@ -45,6 +45,18 @@
 //! `checker_disagreements_with_verilator_follow_the_standard`,
 //! the resolver follows the standard.
 //!
+//! The programs with a `bind` directive (IEEE 1800 §23.11) have Verilator
+//! 5.054 as their one reference as well, Icarus Verilog 13.0 reading no
+//! `bind`. It reads the ports and the parameters of the instantiation from
+//! the viewpoint of the target, checks the connections as those of any
+//! instantiation, and refuses an instance name that clashes with a name of
+//! the target. Where it differs from the standard, in
+//! `bind_disagreements_with_verilator_follow_the_standard`, the resolver
+//! follows the standard. Verilator refuses the forms that name target
+//! instances, `Unsupported: Bind with instance list` and a syntax error for
+//! a hierarchical identifier, and a directive in a program or a package as
+//! a syntax error; those the rule tests of `name_resolution.rs` cover.
+//!
 //! The programs with an instance select (IEEE 1800 §23.6, §27.4) have no
 //! interface port either. Both references refuse an index of an instance
 //! array or of a loop generate block that selects no element, in each
@@ -3125,6 +3137,294 @@ fn checker_disagreements_with_verilator_follow_the_standard() {
                 ),
                 verilator: "Assigning to input/const variable: 'g'",
                 ours: &[],
+            },
+        ],
+    );
+}
+
+/// Icarus Verilog 13.0 reads no `bind`: it is a syntax error to the
+/// compiler. Verilator 5.054 reads `bind scope instantiation ;` (IEEE 1800
+/// §23.11): the ports and the parameters of the instantiation refer to
+/// objects from the viewpoint of the target, so a name of the scope the
+/// directive is written in is not seen and a hierarchical name is read
+/// from the target; the connections are checked as those of any
+/// instantiation; and an instance name that clashes with a name of the
+/// target is refused.
+#[test]
+fn bind_directives_agree_with_verilator() {
+    check_ports(
+        "bind-agree",
+        &[
+            Port {
+                name: "a_program_bound_into_a_module",
+                program: concat!(
+                    "program fpu_props(input a, b, c); initial $display(\"hi\"); endprogram\n",
+                    "module cpu; logic a, b, c; endmodule\n",
+                    "module top; cpu cpu1(); endmodule\n",
+                    "bind cpu fpu_props fpu_rules_1(a, b, c);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "an_actual_read_in_the_target",
+                program: concat!(
+                    "module sub(input int x); endmodule\n",
+                    "module cpu; struct {int m;} a; endmodule\n",
+                    "module top; int a; cpu c(); endmodule\n",
+                    "bind cpu sub s(a.m);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "an_actual_of_the_scope_of_the_directive",
+                program: concat!(
+                    "module sub(input int x); endmodule\n",
+                    "module cpu; int a; endmodule\n",
+                    "module top; struct {int m;} a; cpu c(); endmodule\n",
+                    "bind cpu sub s(a.m);\n",
+                ),
+                verilator: "Member call on object 'VARREF 'a'' which is a 'BASICDTYPE 'int''",
+                ours: &["`a` is a variable and has no member `m` (a.m)"],
+            },
+            Port {
+                name: "a_hierarchical_actual_from_the_target",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; logic z; cpu c(); endmodule\n",
+                    "bind cpu sub s(top.z);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_hierarchical_actual_the_target_does_not_reach",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(top.z);\n",
+                ),
+                verilator: "Can't find definition of 'z' in dotted variable/method: 'top.z'",
+                ours: &["`z` is not declared in `top` (top.z)"],
+            },
+            Port {
+                name: "the_parameter_of_the_target_and_its_wildcard_import",
+                program: concat!(
+                    "module sub #(parameter W = 1)(input x); endmodule\n",
+                    "package p; logic V; endpackage\n",
+                    "module cpu; parameter P = 4; import p::*; endmodule\n",
+                    "module top; parameter P = 8; cpu c(); endmodule\n",
+                    "bind cpu sub #(.W(P)) s(V);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_checker_bound_into_every_instance",
+                program: concat!(
+                    "checker c(logic a); a1: assert #0 (a == 0); endchecker\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c0(); endmodule\n",
+                    "bind cpu c ck(a);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "an_interface_bound_into_an_interface",
+                program: concat!(
+                    "interface sub(input x); logic y; endinterface\n",
+                    "interface bus; logic a; endinterface\n",
+                    "module top; bus b(); endmodule\n",
+                    "bind bus sub s(a);\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "two_instances_and_a_directive_before_its_target",
+                program: concat!(
+                    "bind cpu sub s1(a), s2(a);\n",
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_directive_in_a_module",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); bind cpu sub s(a); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_port_the_bound_element_does_not_declare",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(.y(a));\n",
+                ),
+                verilator: "Pin not found: 'y'",
+                ours: &["port `y` is not declared by `sub`"],
+            },
+            Port {
+                name: "an_ordered_connection_past_the_last_port",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(a, a);\n",
+                ),
+                verilator: "Pin not found: '__pinNumber2'",
+                ours: &["ordered connection 2 (`a`) has no port"],
+            },
+            Port {
+                name: "positional_and_named_connections_in_one_bind",
+                program: concat!(
+                    "module sub(input x, input y); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(a, .y(a));\n",
+                ),
+                verilator: "Mixing positional and .*/named instantiation connection",
+                ours: &["positional and named port connections shall not be mixed in one instantiation of `sub`"],
+            },
+            Port {
+                name: "a_parameter_the_bound_element_does_not_declare",
+                program: concat!(
+                    "module sub #(parameter W = 1)(); endmodule\n",
+                    "module cpu; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub #(.Z(1)) s();\n",
+                ),
+                verilator: "Parameter not found: 'Z'",
+                ours: &["parameter `Z` is not declared by `sub`"],
+            },
+            Port {
+                name: "an_element_that_is_not_declared",
+                program: concat!(
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu nosuch s(a);\n",
+                ),
+                verilator: "Cannot find file containing module: 'nosuch'",
+                ours: &["unknown module type `nosuch`"],
+            },
+            Port {
+                name: "an_instance_name_that_clashes_with_a_variable_of_the_target",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; logic s; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(a);\n",
+                ),
+                verilator: "Instance has the same name as variable: 's'",
+                ours: &["`s` clashes with a variable in the module name space of `cpu`"],
+            },
+            Port {
+                name: "an_instance_name_two_directives_introduce",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(a);\n",
+                    "bind cpu sub s(a);\n",
+                ),
+                verilator: "Duplicate declaration of instance: 's'",
+                ours: &["`s` clashes with an instance in the module name space of `cpu`"],
+            },
+        ],
+    );
+}
+
+/// IEEE 1800 §23.11: "Declarations present or imported into $unit are not
+/// visible in the bind statement"; "A bind target scope shall be a module
+/// or an interface"; and a bind into an interface instantiates an interface
+/// or a checker (Syntax 23-9). Verilator 5.054 reads a declaration of
+/// `$unit` in a bind, a program and a package as a target scope, a module
+/// bound into an interface, and says nothing of a target scope that is not
+/// declared or that names a variable; the resolver reports each.
+#[test]
+fn bind_disagreements_with_verilator_follow_the_standard() {
+    check_ports(
+        "bind-differ",
+        &[
+            Port {
+                name: "a_declaration_of_the_compilation_unit",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "logic q;\n",
+                    "module cpu; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind cpu sub s(q);\n",
+                ),
+                verilator: "",
+                ours: &["`q` is declared in the compilation unit"],
+            },
+            Port {
+                name: "a_program_as_the_target_scope",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "program prog; logic a; endprogram\n",
+                    "module top; prog p(); endmodule\n",
+                    "bind prog sub s(a);\n",
+                ),
+                verilator: "",
+                ours: &["`prog` is a program: a bind target scope shall be a module or an interface"],
+            },
+            Port {
+                name: "a_package_as_the_target_scope",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; endmodule\n",
+                    "package pk; endpackage\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind pk sub s(a);\n",
+                ),
+                verilator: "",
+                ours: &["`pk` is a package, not a module or an interface"],
+            },
+            Port {
+                name: "a_target_scope_that_is_not_declared",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "module cpu; logic a; endmodule\n",
+                    "module top; cpu c(); endmodule\n",
+                    "bind nosuch sub s(a);\n",
+                ),
+                verilator: "",
+                ours: &["`nosuch` is not declared: a bind target scope shall be a module or an interface"],
+            },
+            Port {
+                name: "a_variable_named_as_the_target_scope",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "logic v;\n",
+                    "module top; endmodule\n",
+                    "bind v sub s(1);\n",
+                ),
+                verilator: "",
+                ours: &["`v` is a variable, not a module or an interface"],
+            },
+            Port {
+                name: "a_module_bound_into_an_interface",
+                program: concat!(
+                    "module sub(input x); endmodule\n",
+                    "interface bus; logic a; endinterface\n",
+                    "module top; bus b(); endmodule\n",
+                    "bind bus sub s(a);\n",
+                ),
+                verilator: "",
+                ours: &["`sub` is a module: a bind into an interface shall instantiate an interface or a checker"],
             },
         ],
     );

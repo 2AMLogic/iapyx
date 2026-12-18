@@ -1779,13 +1779,20 @@ impl<'s> Parser<'s> {
     /// `name [#(params)] instance {, instance} ;` (§A.4.1.1... §12.1.2).
     fn instantiation(&mut self) {
         let mark = self.start(INSTANTIATION);
+        self.instantiation_body();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// The `name [#(params)] instance {, instance }` of an instantiation,
+    /// without its `;`: as a module item writes it, or as the
+    /// `bind_instantiation` of a `bind` directive does (§23.11).
+    fn instantiation_body(&mut self) {
         self.instantiated_name();
         if self.at(HASH) {
             self.param_value_assignment();
         }
         self.instances();
-        self.expect(SEMI);
-        self.complete(mark);
     }
 
     /// The type name of an instance, with any scope qualifiers.
