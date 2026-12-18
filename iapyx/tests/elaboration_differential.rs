@@ -31,9 +31,8 @@
 //! refuses at the control bit. An eighth pins a system function name written
 //! in another case, which both references reject in a parameter initializer
 //! and inside a constant function, and which elaboration rejects at the call.
-//! A ninth pins what Verilator 5.054 prints
-//! for a real operand of a size cast wider than 128 bits, which Icarus
-//! Verilog refuses; elaboration does not read that operand yet.
+//! A ninth checks wide size casts of real operands against Verilator.
+//! Icarus Verilog refuses these casts.
 //! A tenth pins a real operand of a size cast, which Icarus Verilog refuses
 //! and Verilator rounds, and which elaboration rounds as Verilator does. An
 //! eleventh pins a `string` parameter given to `$signed`, which Icarus Verilog
@@ -1681,10 +1680,7 @@ fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_i
 /// integer, extended with ones above bit 127 for a negative value, as below
 /// it (IEEE 1364-2005 §4.8.2; IEEE 1800 §6.24.1). Icarus Verilog 13.0
 /// refuses a real operand, so Verilator 5.054 is the reference, and what it
-/// prints is recorded here. The conversion a parameter of an integral type
-/// reads a real with gives the same bits
-/// (`elab::plan::tests::a_negative_real_is_extended_with_ones_in_a_parameter_wider_than_128_bits`);
-/// elaboration does not read a size cast of a real operand yet.
+/// prints is compared with the elaborated parameter values here.
 #[test]
 fn a_negative_real_operand_of_a_size_cast_is_pinned_as_verilator_prints_it() {
     let references = references();
@@ -1697,6 +1693,13 @@ fn a_negative_real_operand_of_a_size_cast_is_pinned_as_verilator_prints_it() {
   localparam logic signed [199:0] K = 200'(-2.0**127), H = 200'(2.0**127);
   initial $display("%m X=%0d Y=%0d A=%0d B=%0d C=%0d D=%0d K=%0d H=%0d", X, Y, A, B, C, D, K, H);
 endmodule"#;
+    let expected = ["top X=-3 Y=3 A=-1 B=-3 C=-3 D=-3 \
+         K=-170141183460469231731687303715884105728 \
+         H=170141183460469231731687303715884105728"];
+    assert_eq!(
+        ours(program, Language::SystemVerilog, false).unwrap(),
+        expected
+    );
     let source = work.join("case0.sv");
     fs::write(&source, program).expect("the source");
     for (simulator, _path, version) in &references {
@@ -1717,9 +1720,7 @@ endmodule"#;
                 .unwrap_or_else(|error| panic!("{changed}: {error}"));
             assert_eq!(
                 lines(&printed),
-                ["top X=-3 Y=3 A=-1 B=-3 C=-3 D=-3 \
-                     K=-170141183460469231731687303715884105728 \
-                     H=170141183460469231731687303715884105728"],
+                expected,
                 "{changed}: {:?}",
                 lines(&printed)
             );
@@ -2175,7 +2176,7 @@ fn a_forward_specparam_reference_is_rejected_even_when_the_references_accept_it(
 #[test]
 fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
     let references = references();
-    let work = scratch_directory("size-cast-real");
+    let work = scratch_directory("size-cast-real-rounding");
     let program = concat!(
         "module top;\n",
         "  localparam real R = -2.5;\n",

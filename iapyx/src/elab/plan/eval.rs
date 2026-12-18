@@ -1728,7 +1728,7 @@ fn size_cast(cx: &mut impl Constants, inner: &SyntaxNode, operand: Prepared, wid
             Sign::Unsigned,
         ),
         Prepared::Value(Value::Real(real)) => Value::Int(
-            Vec4::from_u128(width, round_real(real) as u128),
+            real_bits(real, width, false),
             Sign::Signed,
         ),
         Prepared::Value(value @ (Value::Str(_) | Value::Type(_) | Value::Array { .. })) => invalid(
