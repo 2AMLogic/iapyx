@@ -1013,6 +1013,14 @@ impl Evaluator<'_> {
                 return Self::poison();
             }
             let Some(part) = evaluated.ty.bit_width() else {
+                if evaluated.ty == DataType::String {
+                    // Both references read a string operand as its
+                    // characters (IEEE 1800-2017 §6.16, §11.4.12), a form
+                    // iapyx has yet to read: not an error of the design, and
+                    // reported as elaboration reports it, at the operand.
+                    return self
+                        .unsupported(operand.text_range(), "a string operand in a concatenation");
+                }
                 return self.error(
                     operand.text_range(),
                     format!(

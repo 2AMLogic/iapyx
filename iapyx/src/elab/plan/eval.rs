@@ -21,7 +21,7 @@
 use iapyx_syntax::ast::{AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{Language, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
-use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
+use iapyx_value::{vec4::lanes_for, width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
 use super::value::Value;
@@ -1434,11 +1434,21 @@ fn operands(
         two_state &= operand_two_state;
         match value {
             Value::Int(bits, _) => parts.push(bits),
-            Value::Real(_) | Value::Str(_) => {
+            // Both references read a string operand as its characters (IEEE
+            // 1800-2017 §6.16, §11.4.12), a form elaboration has yet to read;
+            // the typing evaluator defers to the same words.
+            Value::Str(_) => {
                 return Err(unsupported(
                     cx,
                     &operand,
-                    &format!("a real or a string operand in {list}"),
+                    &format!("a string operand in {list}"),
+                ))
+            }
+            Value::Real(_) => {
+                return Err(unsupported(
+                    cx,
+                    &operand,
+                    &format!("a real operand in {list}"),
                 ))
             }
             Value::Error => return Err(Value::Error),
@@ -1668,6 +1678,54 @@ pub fn round_real(real: f64) -> i128 {
     }
 }
 
+/// The bits of a real converted to an integral value `width` bits wide:
+/// rounded to the nearest integer, away from zero at a half (IEEE
+/// 1364-2005 §4.8.2), then written in two's complement, which extends a
+/// negative value with ones and keeps the low `width` bits (§5.4.1). The
+/// integer is taken from the real's significand, so it is exact at every
+/// width and is never cut off at 128 bits; the reference simulators
+/// convert a real without that limit too. A NaN or an infinity is no
+/// integer: every bit is `x`, or `0` in a two-state type (IEEE 1800
+/// §6.11.2).
+pub fn real_bits(real: f64, width: u32, two_state: bool) -> Vec4 {
+    if !real.is_finite() {
+        return if two_state {
+            Vec4::zero(width)
+        } else {
+            Vec4::unknown(width)
+        };
+    }
+    let magnitude = real.round().abs();
+    // A real of a magnitude below 2^53 is the rounded integer itself; a
+    // larger one is an integer already, its significand times a power of
+    // two.
+    let (significand, shift) = if magnitude < 9_007_199_254_740_992.0 {
+        (magnitude as u64, 0)
+    } else {
+        let bits = magnitude.to_bits();
+        (
+            (1u64 << 52) | bits & ((1u64 << 52) - 1),
+            ((bits >> 52) & 0x7ff) - 1075,
+        )
+    };
+    let mut limbs = vec![0u64; lanes_for(width)];
+    let (whole, part) = (shift / 64, shift % 64);
+    if let Some(limb) = limbs.get_mut(whole as usize) {
+        *limb = significand << part;
+    }
+    if part != 0 {
+        if let Some(limb) = limbs.get_mut(whole as usize + 1) {
+            *limb = significand >> (64 - part);
+        }
+    }
+    let bits = Vec4::from_value(width, &limbs);
+    if real < 0.0 {
+        bits.neg(width, Sign::Unsigned)
+    } else {
+        bits
+    }
+}
+
 /// The token of the string literal an argument is, alone or in its
 /// parentheses; `None` for any other argument, a parameter of the string
 /// type among them.
@@ -1705,6 +1763,17 @@ fn string_constant(mut bytes: Vec<u8>) -> Value {
     let bits = crate::typing::integral_bits(&crate::typing::Value::Str(bytes))
         .expect("the bits of a string");
     Value::Int(bits, Sign::Unsigned)
+}
+
+/// An elaborated array has fixed bounds, and its converted elements
+/// preserve their declared type. It is a bit-stream value only when every
+/// element (including those of nested arrays) is integral.
+fn is_fixed_bit_stream(value: &Value) -> bool {
+    match value {
+        Value::Int(..) => true,
+        Value::Array { elements, .. } => elements.iter().all(is_fixed_bit_stream),
+        _ => false,
+    }
 }
 
 fn bit_query(
@@ -1755,11 +1824,13 @@ fn bit_query(
             Value::Int(bits, sign)
         }
         Value::Error => Value::Error,
-        Value::Array { .. } => unsupported(cx, at, &format!("`{name}` of an unpacked value")),
+        Value::Array { .. } if is_fixed_bit_stream(&value) => {
+            unsupported(cx, at, &format!("`{name}` of an unpacked value"))
+        }
         // A string operand is an error of the design at the operand, as the
         // typing evaluator reports it.
         Value::Str(_) => invalid(cx, at, &string_operand(name.trim_start_matches('$'))),
-        Value::Real(_) | Value::Type(_) => invalid(
+        Value::Real(_) | Value::Type(_) | Value::Array { .. } => invalid(
             cx,
             at,
             &format!("`{name}` requires a bit-stream expression"),
@@ -1811,11 +1882,11 @@ fn count_bits(cx: &mut impl Constants, call: &iapyx_syntax::ast::Call) -> Value 
     let bits = match value {
         Value::Int(bits, _) => bits,
         Value::Error => return Value::Error,
-        Value::Array { .. } => {
+        Value::Array { .. } if is_fixed_bit_stream(&value) => {
             return unsupported(cx, at, "`$countbits` of an unpacked value");
         }
         Value::Str(_) => return invalid(cx, at, &string_operand("countbits")),
-        Value::Real(_) | Value::Type(_) => {
+        Value::Real(_) | Value::Type(_) | Value::Array { .. } => {
             return invalid(cx, at, "`$countbits` requires a bit-stream expression");
         }
     };

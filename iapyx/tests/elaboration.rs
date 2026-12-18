@@ -2179,7 +2179,7 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
         (
             "{ {0{1.5}}, 4'hF }",
             "1.5",
-            "a real or a string operand in a replication",
+            "a real operand in a replication",
         ),
         (
             "{ {0{A}}[3], 4'hF }",
@@ -6468,31 +6468,162 @@ endmodule"#,
     assert!(!found.diagnostics.is_empty(), "{}", found.render());
 }
 
-/// An unpacked operand of `$countbits` is reported as not supported yet at
-/// the operand, directly and in a constant function.
+/// An unpacked operand of a bit-vector query is a form elaboration has yet
+/// to read, reported as such at the operand for each of the five queries
+/// alike, directly and in a constant function, and not as an error of the
+/// design.
 #[test]
-fn countbits_reports_an_unpacked_operand_the_same_in_a_constant_function() {
-    for source in [
-        "module top;\n  localparam int A[2] = '{1, 2};\n  localparam N = $countbits(A, '1);\nendmodule",
-        "module top;\n  localparam int A[2] = '{1, 2};\n  function automatic int f(input int x);\n    return $countbits(A, '1);\n  endfunction\n  localparam N = f(0);\nendmodule",
+fn bit_vector_queries_report_an_unpacked_operand_as_unread_at_the_operand_both_ways() {
+    for (call, name) in [
+        ("$countbits(A, '1)", "countbits"),
+        ("$countones(A)", "countones"),
+        ("$onehot(A)", "onehot"),
+        ("$onehot0(A)", "onehot0"),
+        ("$isunknown(A)", "isunknown"),
     ] {
-        let found = systemverilog(source);
-        let [diagnostic] = found.diagnostics.as_slice() else {
-            panic!("{}", found.render());
-        };
-        assert!(
-            diagnostic
-                .message
-                .contains("`$countbits` of an unpacked value"),
-            "{}",
-            found.render()
-        );
-        assert_eq!(
-            found.design.sources().text(diagnostic.loc.unwrap()),
-            Some("A"),
-            "{}",
-            found.render()
-        );
+        for source in [
+            format!(
+                "module top;\n  localparam int A[2] = '{{1, 2}};\n  localparam N = {call};\nendmodule"
+            ),
+            format!(
+                "module top;\n  localparam int A[2] = '{{1, 2}};\n  function automatic int f(input int x);\n    return {call};\n  endfunction\n  localparam N = f(0);\nendmodule"
+            ),
+        ] {
+            let found = systemverilog(&source);
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{call}: {}", found.render());
+            };
+            assert_eq!(
+                diagnostic.code,
+                Code::Unsupported,
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                diagnostic.section,
+                Some(Section::Typing),
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                diagnostic.message,
+                format!(
+                    "`${name}` of an unpacked value (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"
+                ),
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some("A"),
+                "{call}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// An unpacked array containing reals or strings cannot be a fixed-size
+/// bit-stream operand (IEEE 1800-2017 §6.24.3, §20.9). Both evaluators report
+/// the error at the operand, including for arrays nested in other arrays.
+#[test]
+fn bit_vector_queries_report_invalid_array_operands_at_the_operand_both_ways() {
+    for declaration in [
+        "localparam real A[2] = '{1.5, 3.0};",
+        r#"localparam string A[2] = '{"a", "bc"};"#,
+        "localparam real A[2][2] = '{'{1.5, 3.0}, '{4.0, 5.0}};",
+        r#"localparam string A[2][2] = '{'{"a", "b"}, '{"c", "d"}};"#,
+    ] {
+        for (call, name) in [
+            ("$countbits(A, '1)", "countbits"),
+            ("$countones(A)", "countones"),
+            ("$onehot(A)", "onehot"),
+            ("$onehot0(A)", "onehot0"),
+            ("$isunknown(A)", "isunknown"),
+        ] {
+            for source in [
+                format!("module top;\n  {declaration}\n  localparam N = {call};\nendmodule"),
+                format!(
+                    "module top;\n  {declaration}\n  function automatic int f();\n    return {call};\n  endfunction\n  localparam N = f();\nendmodule"
+                ),
+            ] {
+                let found = systemverilog(&source);
+                let [diagnostic] = found.diagnostics.as_slice() else {
+                    panic!("{source}: {}", found.render());
+                };
+                assert_eq!(
+                    diagnostic.code,
+                    Code::Parameter,
+                    "{source}: {}",
+                    found.render()
+                );
+                assert_eq!(diagnostic.section, None, "{source}: {}", found.render());
+                assert_eq!(
+                    diagnostic.message,
+                    format!("`${name}` requires a bit-stream expression"),
+                    "{source}: {}",
+                    found.render()
+                );
+                assert_eq!(
+                    found.design.sources().text(diagnostic.loc.unwrap()),
+                    Some("A"),
+                    "{source}: {}",
+                    found.render()
+                );
+            }
+        }
+    }
+}
+
+/// A real operand of a bit-vector query is an error of the design at the
+/// operand: the operand shall be of a bit-stream type, and `real` is not
+/// one (IEEE 1800-2017 §20.9, §6.24.3). Elaboration and the evaluator of a
+/// constant function report each query the same. Icarus Verilog 13.0 refuses
+/// the call, and Verilator 5.054 converts the real and warns.
+#[test]
+fn bit_vector_queries_report_a_real_operand_as_an_error_at_the_operand_both_ways() {
+    for (call, name) in [
+        ("$countbits(1.5, '1)", "countbits"),
+        ("$countones(1.5)", "countones"),
+        ("$onehot(1.5)", "onehot"),
+        ("$onehot0(1.5)", "onehot0"),
+        ("$isunknown(1.5)", "isunknown"),
+    ] {
+        for source in [
+            format!("module top;\n  localparam N = {call};\nendmodule"),
+            format!(
+                "module top;\n  function automatic int f();\n    return {call};\n  endfunction\n  localparam N = f();\nendmodule"
+            ),
+        ] {
+            let found = systemverilog(&source);
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{call}: {}", found.render());
+            };
+            assert_eq!(
+                diagnostic.code,
+                Code::Parameter,
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                diagnostic.section,
+                None,
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                diagnostic.message,
+                format!("`${name}` requires a bit-stream expression"),
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some("1.5"),
+                "{call}: {}",
+                found.render()
+            );
+        }
     }
 }
 
@@ -6653,6 +6784,180 @@ fn bit_vector_queries_report_a_string_operand_as_an_error_at_the_operand_both_wa
         assert!(found.diagnostics.is_empty(), "{}", found.render());
         assert_eq!(top_parameter(&found, "N"), Some(Const::int(6, 32, true)));
     }
+}
+
+/// A bit-vector query of a parameter of the string type in a process
+/// expression reports its operand, as the constant evaluators do, instead of
+/// elaborating silently: in a continuous assignment and in the initializer
+/// of a declaration, for a name in parentheses and for a variable of the
+/// string type too. An integral operand, a string literal and a character of
+/// a string are still read (IEEE 1800-2017 §20.9, §5.9, §6.16).
+#[test]
+fn bit_vector_queries_report_a_string_operand_as_an_error_at_the_operand_in_a_process_expression() {
+    for (call, name) in [
+        ("$countbits(S, '1)", "countbits"),
+        ("$countones(S)", "countones"),
+        ("$onehot(S)", "onehot"),
+        ("$onehot0(S)", "onehot0"),
+        ("$isunknown(S)", "isunknown"),
+    ] {
+        let expected = format!(
+            "`${name}` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string"
+        );
+        for source in [
+            format!(
+                "module top;\n  localparam string S = \"ab\";\n  logic y;\n  assign y = {call};\nendmodule"
+            ),
+            format!(
+                "module top;\n  localparam string S = \"ab\";\n  int y = {call};\nendmodule"
+            ),
+        ] {
+            let found = systemverilog(&source);
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{call}: {}", found.render());
+            };
+            assert_eq!(
+                diagnostic.code,
+                Code::Parameter,
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(
+                diagnostic.section,
+                None,
+                "{call}: {}",
+                found.render()
+            );
+            assert_eq!(diagnostic.message, expected, "{call}: {}", found.render());
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some("S"),
+                "{call}: {}",
+                found.render()
+            );
+        }
+    }
+    for source in [
+        "module top;\n  localparam string S = \"ab\";\n  logic y;\n  assign y = $countones((S));\nendmodule",
+        "module top;\n  string S = \"ab\";\n  logic y;\n  assign y = $countones(S);\nendmodule",
+    ] {
+        let found = systemverilog(source);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Parameter, "{}", found.render());
+        assert_eq!(
+            diagnostic.message,
+            "`$countones` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string",
+            "{}",
+            found.render()
+        );
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some("S"),
+            "{}",
+            found.render()
+        );
+    }
+
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam string S = \"ab\";\n  localparam [7:0] P = 8'hA5;\n",
+        "  parameter T = \"ab\";\n",
+        "  logic y, z, w, v, u;\n",
+        "  assign y = $countones(P), z = $countones(\"ab\"), w = $countbits(P, '1),\n",
+        "         v = $isunknown(S[0]), u = $countones(T);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+}
+
+/// The callee of a doubled-dollar call is a name with a further dollar
+/// sign, not the built-in: a process expression reads only the first sigil
+/// as the system prefix, so the string operand is not diagnosed as a
+/// bit-vector query operand, while the ordinary spelling still is.
+#[test]
+fn a_doubled_dollar_system_name_is_not_a_bit_vector_query_in_a_process_expression() {
+    for name in ["countbits", "countones", "onehot", "onehot0", "isunknown"] {
+        let args = if name == "countbits" { "S, '1" } else { "S" };
+        for (before, after) in [
+            (
+                "module top;\n  localparam string S = \"ab\";\n  logic y;\n  assign y = ",
+                ";\nendmodule",
+            ),
+            (
+                "module top;\n  localparam string S = \"ab\";\n  int y = ",
+                ";\nendmodule",
+            ),
+        ] {
+            let doubled = format!("{before}$${name}({args}){after}");
+            let found = systemverilog(&doubled);
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .all(|d| !d.message.contains("bit-stream operand")),
+                "$${name}: {}",
+                found.render()
+            );
+            // The control: the single-dollar spelling is still reported.
+            let single = format!("{before}${name}({args}){after}");
+            let found = systemverilog(&single);
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message.contains("bit-stream operand")),
+                "${name}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
+/// A parameter of the string type as an operand of a concatenation is a
+/// form both references read as its characters, and elaboration has yet to
+/// read: it is reported as not elaborated yet at the operand, directly and
+/// in a constant function, and not as an error of the design.
+#[test]
+fn a_string_operand_of_a_concatenation_is_reported_as_unread_at_the_operand_both_ways() {
+    for source in [
+        "module top;\n  localparam string S = \"ab\";\n  localparam T = {S};\nendmodule",
+        "module top;\n  localparam string S = \"ab\";\n  localparam T = {S, 8'h41};\nendmodule",
+        "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    return {S};\n  endfunction\n  localparam N = f();\nendmodule",
+    ] {
+        let found = systemverilog(source);
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{}", found.render());
+        };
+        assert_eq!(diagnostic.code, Code::Unsupported, "{}", found.render());
+        assert_eq!(
+            diagnostic.section,
+            Some(Section::Typing),
+            "{}",
+            found.render()
+        );
+        assert_eq!(
+            diagnostic.message,
+            "a string operand in a concatenation (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet",
+            "{}",
+            found.render()
+        );
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some("S"),
+            "{}",
+            found.render()
+        );
+    }
+
+    // A string literal is the unsigned constant it stands for, and is read.
+    let found = systemverilog("module top; localparam [15:0] T = {\"ab\"}; endmodule");
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(
+        top_parameter(&found, "T"),
+        Some(Const::int(0x6162, 16, false))
+    );
 }
 
 /// A string literal of zero characters given to `$bits` or `$clog2` is the

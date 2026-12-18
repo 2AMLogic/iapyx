@@ -223,6 +223,18 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (IEEE 1364-2005 §2.6.1), and to a real parameter that value as a real.
   Icarus Verilog 13.0 rejects an integer given to a `string` parameter;
   Verilator 5.054 takes its bytes, as elaboration does.
+- **A real given to an integer parameter.** The real is rounded to the
+  nearest integer, away from zero at a half, and written in two's
+  complement in the parameter's width (IEEE 1364-2005 §4.8.2, §5.4.1): a
+  negative value is extended with ones above bit 127 as below it, so
+  `localparam signed [199:0] X = -2.5;` is −3, and a value beyond 128
+  bits keeps every bit of the integer it rounds to, as `1e40` does in a
+  parameter of 200 bits. A NaN or an infinity is unknown: `x` in a
+  four-state parameter and `0` in a two-state one (IEEE 1800 §6.11.2).
+  Icarus Verilog 13.0 and Verilator 5.054 give the same values, with the
+  disagreements
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records.
 - **Constant functions.** A function called in a constant expression runs
   on its arguments, read where the call is written, and the free names of
   its body are read where the function was declared, each in the instance
