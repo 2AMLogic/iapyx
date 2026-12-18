@@ -954,6 +954,31 @@ struct Selection {
     shadowed: bool,
 }
 
+/// Instance clauses indexed by their path from a design top. A rule may keep
+/// the declared cell (e.g. `liblist work`) and still supersede a cell clause.
+#[derive(Default)]
+struct InstanceRules {
+    selected: bool,
+    bound: Option<ElementId>,
+    children: BTreeMap<String, InstanceRules>,
+}
+
+#[derive(Default)]
+struct ConfigBindings {
+    instances: InstanceRules,
+    cells: BTreeMap<ElementId, ElementId>,
+}
+
+impl ConfigBindings {
+    /// The definition to enter at this instance (§33.4.1, §33.4.2).
+    fn effective(&self, declared: ElementId, path: Option<&InstanceRules>) -> ElementId {
+        match path {
+            Some(rule) if rule.selected => rule.bound.unwrap_or(declared),
+            _ => self.cells.get(&declared).copied().unwrap_or(declared),
+        }
+    }
+}
+
 /// Whether `node` is a literal, a signed number included: the sign is one
 /// operator on a number, so `- -1`, which applies two, is not (§33.4.3).
 fn is_literal(node: &SyntaxNode) -> bool {
@@ -3409,11 +3434,8 @@ impl Builder {
             self.walk(scope, file, param.syntax());
         }
         let mut default_liblist: Option<TextRange> = None;
-        // The instance paths a use clause binds to a configuration, and the
-        // cells whose instances one binds (§33.4.2).
-        let mut configured: Vec<(Vec<String>, ElementId)> = Vec::new();
-        let mut cells_configured: Vec<(ElementId, ElementId)> = Vec::new();
-        let mut paths: Vec<(Vec<CellName>, Vec<ElementId>, String)> = Vec::new();
+        let mut bindings = ConfigBindings::default();
+        let mut instance_clauses = Vec::new();
         let mut cell_overrides = Vec::new();
         for clause in &clauses {
             match clause.first_token().map(|token| token.kind()) {
@@ -3457,86 +3479,11 @@ impl Builder {
                     let bound = clause.child_node(CONFIG_USE).and_then(|use_clause| {
                         self.config_use(keyword(clause, KW_use), &use_clause, file, scope)
                     });
-                    let mut selected = Selection::default();
-                    'path: {
-                        let names = clause
-                            .child_node(CELL_REF)
-                            .map(|cell| cell_names(&cell))
-                            .unwrap_or_default();
-                        let Some(first) = names.first() else {
-                            self.error(
-                                file,
-                                start(clause),
-                                format!(
-                                    "an instance clause of configuration `{name}` names no instance (§33.4.1.3)"
-                                ),
-                            );
-                            break 'path;
-                        };
-                        let text = CellName::path(&names);
-                        // Nothing is under a top the design statement does not name.
-                        if tops.is_empty() {
-                            break 'path;
-                        }
-                        let Some(&top) = tops
-                            .iter()
-                            .find(|&&top| self.elements[top].name == first.text)
-                        else {
-                            let cells = join(
-                                &tops
-                                    .iter()
-                                    .map(|&top| self.elements[top].name.as_str())
-                                    .collect::<Vec<_>>(),
-                            );
-                            if first.node.is_none() {
-                                self.error(
-                                    file,
-                                    first.range,
-                                    format!(
-                                        "`*` names no instance: an instance clause starts at a top-level cell the design statement names, {cells} (§33.4.1.3)"
-                                    ),
-                                );
-                            } else {
-                                self.error(
-                                    file,
-                                    first.range,
-                                    format!(
-                                        "`{}` is not a cell the design statement of configuration `{name}` names: an instance clause starts at a top-level cell it names, {cells} (§33.4.1.3)",
-                                        first.text
-                                    ),
-                                );
-                            }
-                            break 'path;
-                        };
-                        if let Some(symbol) = self.element_symbol(top) {
-                            self.config_reference(first, symbol, file, scope);
-                        }
-                        let Some(chain) =
-                            self.config_instances(top, &names[1..], file, scope, &text)
-                        else {
-                            break 'path;
-                        };
-                        selected = self.instance_selection(&chain, &names);
-                        let bound = bound.or_else(|| {
-                            clause.child_node(CONFIG_USE).and_then(|use_clause| {
-                                self.implicit_config(
-                                    keyword(clause, KW_use),
-                                    &use_clause,
-                                    file,
-                                    selected.cell,
-                                )
-                            })
-                        });
-                        if let Some(config) = bound
-                            .filter(|&config| self.elements[config].kind == ElementKind::Config)
-                        {
-                            configured.push((Self::texts(&names), config));
-                        }
-                        paths.push((names, chain, text));
-                    }
-                    if let Some(use_clause) = clause.child_node(CONFIG_USE) {
-                        self.config_overrides(bound, selected, &use_clause, file, scope);
-                    }
+                    let names = clause
+                        .child_node(CELL_REF)
+                        .map(|cell| cell_names(&cell))
+                        .unwrap_or_default();
+                    instance_clauses.push((names, bound, clause));
                 }
                 Some(KW_cell) => {
                     let names = clause
@@ -3593,24 +3540,100 @@ impl Builder {
                         });
                         // Instance selection takes precedence over a cell
                         // rule, including instance rules written later.
-                        cell_overrides.push((bound, selection, use_clause));
-                        if let Some((cell, config)) = selection.zip(bound).filter(|(_, config)| {
-                            self.elements[*config].kind == ElementKind::Config
-                        }) {
-                            cells_configured.push((cell, config));
+                        if use_clause.child_node(CONFIG_PARAM_LIST).is_some() {
+                            cell_overrides.push((bound, selection, use_clause));
+                        }
+                        if let Some((cell, bound)) = selection.zip(bound) {
+                            bindings.cells.insert(cell, bound);
                         }
                     }
                 }
                 _ => {}
             }
         }
-        let instance_paths: Vec<Vec<String>> = paths
-            .iter()
-            .map(|(names, _, _)| Self::texts(names))
-            .collect();
+        // Resolve ancestors before descendants, even when a rule appears
+        // later in the source. A binding can introduce a different set of children.
+        instance_clauses.sort_by_key(|(names, _, _)| names.len());
+        for (names, mut bound, clause) in instance_clauses {
+            let mut selected = Selection::default();
+            'path: {
+                let Some(first) = names.first() else {
+                    self.error(
+                        file,
+                        start(clause),
+                        format!(
+                            "an instance clause of configuration `{name}` names no instance (§33.4.1.3)"
+                        ),
+                    );
+                    break 'path;
+                };
+                let text = CellName::path(&names);
+                // Nothing is under a top the design statement does not name.
+                if tops.is_empty() {
+                    break 'path;
+                }
+                let Some(&top) = tops
+                    .iter()
+                    .find(|&&top| self.elements[top].name == first.text)
+                else {
+                    let cells = join(
+                        &tops
+                            .iter()
+                            .map(|&top| self.elements[top].name.as_str())
+                            .collect::<Vec<_>>(),
+                    );
+                    if first.node.is_none() {
+                        self.error(
+                            file,
+                            first.range,
+                            format!(
+                                "`*` names no instance: an instance clause starts at a top-level cell the design statement names, {cells} (§33.4.1.3)"
+                            ),
+                        );
+                    } else {
+                        self.error(
+                            file,
+                            first.range,
+                            format!(
+                                "`{}` is not a cell the design statement of configuration `{name}` names: an instance clause starts at a top-level cell it names, {cells} (§33.4.1.3)",
+                                first.text
+                            ),
+                        );
+                    }
+                    break 'path;
+                };
+                if let Some(symbol) = self.element_symbol(top) {
+                    self.config_reference(first, symbol, file, scope);
+                }
+                let Some(found) = self.config_instances(top, &names, &bindings, file, scope, &text)
+                else {
+                    break 'path;
+                };
+                selected = found;
+                if let Some(use_clause) = clause.child_node(CONFIG_USE) {
+                    bound = bound.or_else(|| {
+                        self.implicit_config(
+                            keyword(clause, KW_use),
+                            &use_clause,
+                            file,
+                            selected.cell,
+                        )
+                    });
+                }
+                let mut rule = &mut bindings.instances;
+                for name in &names {
+                    rule = rule.children.entry(name.text.clone()).or_default();
+                }
+                rule.selected = true;
+                rule.bound = bound;
+            }
+            if let Some(use_clause) = clause.child_node(CONFIG_USE) {
+                self.config_overrides(bound, selected, &use_clause, file, scope);
+            }
+        }
         for (bound, cell, use_clause) in cell_overrides {
             let parents = match cell {
-                Some(cell) => self.cell_parents(&tops, cell, &instance_paths),
+                Some(cell) => self.cell_parents(&tops, cell, &bindings),
                 None => Some(Vec::new()),
             };
             let selected = Selection {
@@ -3619,32 +3642,6 @@ impl Builder {
                 cell,
             };
             self.config_overrides(bound, selected, &use_clause, file, scope);
-        }
-        for (names, chain, text) in &paths {
-            for index in 1..chain.len() {
-                let prefix = Self::texts(&names[..index]);
-                let by_instance = configured
-                    .iter()
-                    .find(|(path, _)| *path == prefix)
-                    .map(|(_, config)| *config);
-                let by_cell = cells_configured
-                    .iter()
-                    .find(|(cell, _)| *cell == chain[index - 1])
-                    .map(|(_, config)| *config);
-                let Some(config) = by_instance.or(by_cell) else {
-                    continue;
-                };
-                self.error(
-                    file,
-                    names[index].range,
-                    format!(
-                        "`{text}` names an instance within the hierarchy configuration `{}` specifies for `{}`: an instance clause shall not specify a hierarchical path to an instance that occurs within a hierarchy specified by another config (§33.4.2)",
-                        self.elements[config].name,
-                        prefix.join(".")
-                    ),
-                );
-                break;
-            }
         }
         // `endconfig [ : config_identifier ]` (A.1.5): the label is the name
         // of the configuration it closes.
@@ -4066,10 +4063,8 @@ impl Builder {
                 );
             }
         }
-        if alone {
-            return;
-        }
-        for node in &paths {
+        // A select on a standalone name can still contain a nested path.
+        for node in paths.iter().skip(usize::from(alone)) {
             if path::parse(node).links.contains(&Link::Member) {
                 self.error(
                     file,
@@ -4167,7 +4162,7 @@ impl Builder {
                 ),
             );
         } else if let Some(found) = target {
-            if let Some(what) = self.config_non_parameter(found) {
+            if let Some(what) = self.config_non_parameter(found, None) {
                 self.error(
                     file,
                     parsed
@@ -4191,10 +4186,30 @@ impl Builder {
     }
 
     /// What an override name denotes when it resolves to a non-parameter.
-    fn config_non_parameter(&self, target: Target) -> Option<&'static str> {
+    fn config_non_parameter(
+        &self,
+        target: Target,
+        lexical_scope: Option<ScopeId>,
+    ) -> Option<&'static str> {
         match target {
             Target::Symbol(symbol) => match &self.symbols[symbol].kind {
                 SymbolKind::Param { .. } | SymbolKind::TypeParam { .. } => None,
+                SymbolKind::Genvar => {
+                    // The loop index is an implicit localparam in every
+                    // iteration (§27.4), including for a separately declared genvar.
+                    let declaration = &self.symbols[symbol];
+                    let mut scope = lexical_scope;
+                    while let Some(id) = scope {
+                        if self.loop_indices.get(&id) == Some(&declaration.name) {
+                            return None;
+                        }
+                        if id == declaration.scope {
+                            break;
+                        }
+                        scope = self.scopes[id].parent;
+                    }
+                    Some(declaration.kind.as_str())
+                }
                 kind => Some(kind.as_str()),
             },
             Target::Instance(_) => Some("an instance"),
@@ -4237,34 +4252,41 @@ impl Builder {
         in_parent: &[SyntaxNode],
     ) {
         for child in node.children() {
-            if in_parent.contains(&child) {
-                let reference = child.clone();
+            if child.kind() == PATH_EXPR {
+                // Each index is an expression of its own. Resolve it once,
+                // with the same per-name choice of configuration or parent scope.
+                for select in child.child_nodes(SELECT) {
+                    self.walk_in_parent(scope, selected, file, &select, in_parent);
+                }
+                let callee =
+                    node.kind() == CALL && node.child_node(PATH_EXPR).as_ref() == Some(&child);
+                if !in_parent.contains(&child) {
+                    self.reference_path(scope, file, child, callee);
+                    continue;
+                }
+                let parsed = path::parse(&child);
                 self.config_name(
                     &selected.parents,
                     selected.cell,
                     file,
-                    &reference,
+                    &child,
                     |this, read_in| {
-                        let before = this.references.len();
-                        this.reference(read_in, file, reference.clone(), false);
-                        let parsed = path::parse(&reference);
-                        let callee = node.kind() == CALL
-                            && node.child_node(PATH_EXPR).as_ref() == Some(&reference);
-                        if parsed.segments.len() == 1 && !callee {
-                            let target = this.references[before..]
-                                .iter()
-                                .find(|read| read.node == reference)
-                                .and_then(|read| read.target);
-                            if let Some(what) = target.and_then(|found| this.config_non_parameter(found)) {
-                                this.error(
-                                    file,
-                                    reference.text_range(),
-                                    format!(
-                                        "`{}` is {what}, not a parameter: a parameter identifier in an override names a parameter (§33.4.3)",
-                                        parsed.text()
-                                    ),
-                                );
-                            }
+                        let target = this.reference_path(read_in, file, child.clone(), callee);
+                        let Some(found) = target.filter(|_| !callee) else {
+                            return;
+                        };
+                        let [name] = parsed.segments.as_slice() else {
+                            return;
+                        };
+                        if let Some(what) = this.config_non_parameter(found, Some(read_in)) {
+                            this.error(
+                                file,
+                                name.node.text_range(),
+                                format!(
+                                    "`{}` is {what}, not a parameter: a parameter identifier in an override names a parameter (§33.4.3)",
+                                    name.text
+                                ),
+                            );
                         }
                     },
                 );
@@ -4276,61 +4298,39 @@ impl Builder {
         }
     }
 
-    /// The instance a path of an instance clause selects and the scope it
-    /// is in: `chain` holds the elements of the path, the top first, and a
-    /// gate instance, which has no parameters, selects nothing.
-    fn instance_selection(&self, chain: &[ElementId], names: &[CellName]) -> Selection {
-        let [.., parent, cell] = chain else {
-            return Selection {
-                cell: chain.first().copied(),
-                ..Selection::default()
-            };
-        };
-        let gate = names.last().is_some_and(|last| {
-            self.scopes[self.elements[*parent].scope]
-                .symbols
-                .get(&last.text)
-                .is_some_and(|&symbol| {
-                    matches!(
-                        self.symbols[symbol].kind,
-                        SymbolKind::Instance { gate: true, .. }
-                    )
-                })
-        });
-        Selection {
-            cell: (!gate).then_some(*cell),
-            parents: vec![self.elements[*parent].scope],
-            ..Selection::default()
-        }
-    }
-
     /// The declaring scopes of instances of `cell` below the design tops,
     /// except instances selected by a more specific instance rule (§33.4.1).
     /// A declaration can be reached by several paths, only some of which
     /// are selected by an instance rule. Visit an element separately for
-    /// each set of remaining instance paths; with no matching paths, visit
-    /// it only once (including in a recursive design). `None` means every
-    /// instance of the cell is selected by an instance rule.
+    /// each matching path prefix. Once there are no more instance rules
+    /// below a path, each effective definition only needs visiting once,
+    /// even in a recursive design. `None` means all instances were shadowed.
     fn cell_parents(
         &self,
         tops: &[ElementId],
         cell: ElementId,
-        instance_paths: &[Vec<String>],
+        bindings: &ConfigBindings,
     ) -> Option<Vec<ScopeId>> {
         let mut seen = BTreeSet::new();
         let mut pending = Vec::new();
         for &top in tops {
-            let matching: Vec<&[String]> = instance_paths
-                .iter()
-                .filter(|path| path.first() == Some(&self.elements[top].name))
-                .map(|path| &path[1..])
-                .collect();
-            pending.push((top, matching));
+            let path = bindings.instances.children.get(&self.elements[top].name);
+            pending.push((top, path, true));
         }
         let mut parents = Vec::new();
         let mut instantiated = false;
-        while let Some((owner, matching)) = pending.pop() {
-            if !seen.insert((owner, matching.clone())) {
+        while let Some((declared, path, active)) = pending.pop() {
+            let owner = if active {
+                bindings.effective(declared, path)
+            } else {
+                declared
+            };
+            if owner != declared {
+                // Remember instances removed by an ancestor binding. An
+                // override with every instance excluded has no value to read.
+                pending.push((declared, None, false));
+            }
+            if path.is_none() && !seen.insert((owner, active)) {
                 continue;
             }
             for symbol in &self.symbols {
@@ -4345,21 +4345,16 @@ impl Builder {
                     continue;
                 }
                 // Instance paths name instances directly in their element.
-                let remaining: Vec<&[String]> = matching
-                    .iter()
-                    .filter(|path| {
-                        symbol.scope == self.elements[owner].scope
-                            && path.first() == Some(&symbol.name)
-                    })
-                    .map(|path| &path[1..])
-                    .collect();
+                let child = path
+                    .filter(|_| symbol.scope == self.elements[owner].scope)
+                    .and_then(|rule| rule.children.get(&symbol.name));
                 if target == cell {
                     instantiated = true;
-                    if !remaining.iter().any(|path| path.is_empty()) {
+                    if active && !child.is_some_and(|rule| rule.selected) {
                         parents.push(symbol.scope);
                     }
                 }
-                pending.push((target, remaining));
+                pending.push((target, child, active));
             }
         }
         parents.sort_unstable_by_key(|&scope| (self.element_of(scope), scope));
@@ -4546,21 +4541,36 @@ impl Builder {
         }
     }
 
-    /// The instance path of an instance clause after its first name (IEEE
-    /// 1800 §33.4.1.3): each name shall be an instance declared in the
-    /// element the name before it denotes. The elements the path names, the
-    /// top first; `None` where the path stops.
+    /// Resolve each component of an instance path in the definition its
+    /// ancestor rules bind (§33.4.1.3, §33.4.2). The last component selects
+    /// the declared cell; its own binding is what the clause will specify.
     fn config_instances(
         &mut self,
         top: ElementId,
         names: &[CellName],
+        bindings: &ConfigBindings,
         file: FileId,
         scope: ScopeId,
         text: &str,
-    ) -> Option<Vec<ElementId>> {
-        let mut chain = vec![top];
-        let mut element = top;
-        for (index, name) in names.iter().enumerate() {
+    ) -> Option<Selection> {
+        let mut selected = Selection {
+            cell: Some(top),
+            ..Selection::default()
+        };
+        let mut path = bindings.instances.children.get(&names[0].text);
+        for (index, name) in names.iter().enumerate().skip(1) {
+            let element = bindings.effective(selected.cell?, path);
+            if self.elements[element].kind == ElementKind::Config {
+                self.error(
+                    file,
+                    name.range,
+                    format!(
+                        "`{text}` names an instance within the hierarchy configuration `{}` specifies for `{}`: an instance clause shall not specify a hierarchical path to an instance that occurs within a hierarchy specified by another config (§33.4.2)",
+                        self.elements[element].name, CellName::path(&names[..index])
+                    ),
+                );
+                return None;
+            }
             if name.node.is_none() {
                 self.error(
                     file,
@@ -4584,13 +4594,14 @@ impl Builder {
                 );
                 return None;
             };
+            selected.parents = vec![owner.scope];
             let kind = self.symbols[symbol].kind.clone();
-            match kind {
+            selected.cell = match kind {
                 SymbolKind::Instance {
                     target: Some(child),
                     gate: false,
-                } => element = child,
-                SymbolKind::Instance { gate: true, .. } if index == names.len() - 1 => {}
+                } => Some(child),
+                SymbolKind::Instance { gate: true, .. } if index == names.len() - 1 => None,
                 SymbolKind::Instance { gate: true, .. } => {
                     self.error(
                         file,
@@ -4622,11 +4633,11 @@ impl Builder {
                     );
                     return None;
                 }
-            }
+            };
             self.config_reference(name, symbol, file, scope);
-            chain.push(element);
+            path = path.and_then(|rule| rule.children.get(&name.text));
         }
-        Some(chain)
+        Some(selected)
     }
 
     /// A name of a configuration that resolved to `symbol`.
@@ -4686,10 +4697,6 @@ impl Builder {
         let &symbol = self.scopes[self.unit].symbols.get(name)?;
         matches!(self.symbols[symbol].kind, SymbolKind::Element(element) if self.elements[element].kind == ElementKind::Config)
             .then_some(symbol)
-    }
-
-    fn texts(names: &[CellName]) -> Vec<String> {
-        names.iter().map(|name| name.text.clone()).collect()
     }
 
     /// Whether `scope` is the body of a checker or a scope nested in one.
@@ -6241,8 +6248,19 @@ impl Builder {
         for select in node.child_nodes(SELECT) {
             self.walk(scope, file, &select);
         }
+        self.reference_path(scope, file, node, is_call);
+    }
+
+    /// Resolve the path itself after its select expressions have been read.
+    fn reference_path(
+        &mut self,
+        scope: ScopeId,
+        file: FileId,
+        node: SyntaxNode,
+        is_call: bool,
+    ) -> Option<Target> {
         if self.typed.contains(&node) || node.children().any(|child| self.typed.contains(&child)) {
-            return;
+            return None;
         }
         let parsed = path::parse(&node);
         // `item` in the `with` filter of a coverpoint's bin is the
@@ -6278,7 +6296,7 @@ impl Builder {
         });
         if let Some(target) = bound {
             if self.wildcard_uses.is_some() {
-                return;
+                return None;
             }
             self.references.push(Reference {
                 node,
@@ -6288,13 +6306,13 @@ impl Builder {
                 instance: None,
                 sites: Vec::new(),
             });
-            return;
+            return Some(target);
         }
         if let Some(uses) = &mut self.wildcard_uses {
             if !self.binding_ports {
                 uses.extend(Self::lexical_path_use(self.unit, scope, file, &parsed));
             }
-            return;
+            return None;
         }
         let usage = if is_call {
             PathUse::Call
@@ -6317,6 +6335,7 @@ impl Builder {
             instance,
             sites,
         });
+        target
     }
 
     fn lexical_path_use(

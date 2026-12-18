@@ -5544,10 +5544,15 @@ fn a_cell_clause_selects_instances_of_a_module_a_primitive_an_interface_or_a_pro
 
 #[test]
 fn an_instance_clause_starts_at_a_cell_of_the_design_statement() {
-    clean(&resolve(&configuration(concat!(
-        "  instance top.a liblist work;\n",
-        "  instance top use leaf2;\n",
-    ))));
+    clean(&resolve(&configuration("  instance top.a liblist work;\n")));
+    clean(&resolve(&configuration("  instance top use leaf2;\n")));
+    // Rebinding the top also changes where its children are looked up.
+    error_at(
+        &configuration("  instance top.a liblist work;\n  instance top use leaf2;\n"),
+        3,
+        "a liblist",
+        &["`a` is not declared in module `leaf2` (top.a)"],
+    );
     error_at(
         &configuration("  instance tb.a liblist work;\n"),
         3,
@@ -6478,6 +6483,101 @@ fn a_cell_override_checks_the_kind_and_lookup_failure_in_each_parent() {
             .any(|line| line.contains("used before its declaration")
                 && line.contains("module `top`")),
         "{messages:#?}"
+    );
+}
+
+#[test]
+fn a_cell_override_follows_the_binding_of_each_ancestor() {
+    let program = concat!(
+        "module top; parameter SIZE=1; leaf a(); mid m(); endmodule\n",
+        "module mid; leaf b(); endmodule\n",
+        "module other; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top;\n",
+        "  cell leaf use leaf.W(SIZE);\n",
+        "  RULE\n",
+        "endconfig\n",
+    );
+    for rule in ["instance top.m use other;", "cell mid use other;"] {
+        let removed = program.replace("RULE", rule);
+        clean(&resolve(&removed));
+        clean(&resolve(&removed.replace("leaf a(); ", "")));
+        let added = program
+            .replace("mid; leaf b();", "mid;")
+            .replace("other; endmodule", "other; leaf c(); endmodule")
+            .replace("RULE", rule);
+        error_at(&added, 6, "SIZE", &["is not declared in module `other`"]);
+        // A more specific rule can name a child introduced by the binding.
+        clean(&resolve(&added.replace(
+            "config cfg; design top;",
+            "config cfg; design top; instance top.m.c liblist work;",
+        )));
+    }
+    // A specific instance rule retaining the declared cell wins over a cell binding.
+    clean(&resolve(
+        &program
+            .replace("RULE", "cell mid use other; instance top.m liblist work;")
+            .replace("mid; leaf b();", "mid; parameter SIZE=2; leaf b();")
+            .replace("other; endmodule", "other; leaf c(); endmodule"),
+    ));
+}
+
+#[test]
+fn a_cell_override_checks_parameter_names_inside_selects() {
+    let program = concat!(
+        "module top; parameter [3:0] MASK=15; parameter IDX=1; leaf a(); mid m(); endmodule\n",
+        "module mid; parameter [3:0] MASK=15; logic IDX; leaf b(); endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; cell leaf use leaf.W(VALUE); endconfig\n",
+    );
+    for value in [
+        "MASK[IDX]",
+        "MASK[IDX +: 1]",
+        "MASK[IDX:0]",
+        "MASK[MASK[IDX]]",
+    ] {
+        let selected = program.replace("VALUE", value);
+        error_at(
+            &selected,
+            4,
+            "IDX",
+            &["is a variable", "not a parameter", "module `mid`"],
+        );
+        clean(&resolve(&selected.replace("logic IDX", "parameter IDX=1")));
+        clean(&resolve(
+            &selected.replace("config cfg;", "config cfg; localparam IDX=1;"),
+        ));
+    }
+    error_at(
+        &program.replace("VALUE", "MASK[top.IDX]"),
+        4,
+        "top.IDX",
+        &["hierarchical identifier", "stands alone"],
+    );
+}
+
+#[test]
+fn a_cell_override_recognizes_only_the_enclosing_generate_loop_index_as_a_parameter() {
+    let program = concat!(
+        "module top; for (genvar k=0; k<2; k++) begin : g if (1) begin : h leaf a(); end end mid m(); endmodule\n",
+        "module mid; parameter k=1; leaf b(); endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; cell leaf use leaf.W(k); endconfig\n",
+    );
+    clean(&resolve(program));
+    let separate = program.replace("for (genvar k", "genvar k; for (k");
+    clean(&resolve(&separate));
+    let outside = separate.replace("mid m();", "leaf outside(); mid m();");
+    error_at(&outside, 4, "k)", &["is a genvar", "module `top`"]);
+    let unrelated = separate
+        .replace("genvar k;", "genvar j, k;")
+        .replace("W(k)", "W(j)")
+        .replace("parameter k", "parameter j");
+    error_at(
+        &unrelated,
+        4,
+        "j)",
+        &["is a genvar", "loop generate block `g`"],
     );
 }
 
