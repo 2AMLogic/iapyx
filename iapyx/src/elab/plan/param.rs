@@ -1053,31 +1053,9 @@ pub(crate) fn convert(
             two_state,
             ..
         } => to_integer(cx, value, *width, *sign, *two_state, node),
-        ResolvedType::Real => match value {
-            Value::Real(_) => value,
-            Value::Int(_, _) | Value::Str(_) => {
-                let real = match &value {
-                    // The whole literal, as an unsigned value (IEEE 1364-2005 §2.6.1).
-                    Value::Str(bytes) => Some(
-                        bytes
-                            .iter()
-                            .copied()
-                            .fold(0f64, |value, byte| value * 256.0 + f64::from(byte)),
-                    ),
-                    _ => value.to_f64(),
-                };
-                match real {
-                    Some(real) => Value::Real(real),
-                    None => {
-                        cx.report(
-                            node,
-                            "a real parameter given a value with x or z bits".to_owned(),
-                        );
-                        Value::Error
-                    }
-                }
-            }
-            value => mismatch(cx, value, node, "a real parameter given"),
+        ResolvedType::Real => match eval::real_of(&value) {
+            Some(real) => Value::Real(real),
+            None => mismatch(cx, value, node, "a real parameter given"),
         },
     }
 }
