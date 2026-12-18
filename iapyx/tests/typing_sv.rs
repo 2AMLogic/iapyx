@@ -11783,6 +11783,12 @@ fn an_index_of_a_string_reads_the_byte_that_getc_returns() {
         ("S[S[1] - 97]", 98),
         ("si_byte(H, 2)", -1),
         ("si_byte(S, 1)", 98),
+        // The select after a concatenation or a replication of strings is
+        // read by the same path.
+        ("{S, \"Q\"}[1]", 98),
+        ("{2{S}}[2]", 97),
+        ("{S, 8'hff}[2]", -1),
+        ("{S, \"Q\"}[3]", 0),
     ] {
         assert_eq!(typed_sv(&scope, text), byte, "{text}");
         assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");

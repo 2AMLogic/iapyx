@@ -1370,10 +1370,11 @@ read where the string is a constant, a parameter, or a local, an argument,
 an element of an array or a member of a struct of a constant function; a
 variable has the type alone. A wider type takes the byte extended with its
 sign bit (§6.11.2), a second select reads a bit of it, and a type reference
-reads its type. A string has no other select: a range or a part select is
-an error at the select, `` `string` has no bits to select ``. Before this
-reading the index itself was that error, which named no construct the
-language does not have.
+reads its type. The select after a concatenation or a replication with an
+operand of the string type is read by the same path (see
+[A string as an operand of a concatenation](#a-string-as-an-operand-of-a-concatenation)).
+A string has no other select: a range or a part select is an error at the
+select, `` `string` has no bits to select ``.
 
 A write through an index of a string, `s[i] = c;`, which §6.16.11 makes the
 equivalent of `s.putc(i, c)`, is not read in a constant function: it is
@@ -1384,11 +1385,12 @@ Verilator 5.054 reads the index as this crate does in the 17 calls of
 the byte of a string parameter, of the empty string and of an index outside
 the string, of a local, of an argument and of a local a loop indexes, in
 constant functions too, and the byte cast to `byte` and to `int`. It reads
-the byte unsigned, as it reads `getc`: for `nh[2]` of
-`localparam string nh = 24'h6162ff` it prints 255, where this crate, reading
-the signed `byte` of the standard, prints -1. The four calls whose byte is
-at or above 0x80 are not compared: what each side prints for them is
-recorded in the same test.
+the byte unsigned, as it reads `getc` (see
+[The sign of a byte read from a string](#the-sign-of-a-byte-read-from-a-string)):
+for `nh[2]` of `localparam string nh = 24'h6162ff` it gives 255, where this
+crate, reading the signed `byte` of the standard, gives -1. The four calls
+whose byte is at or above 0x80 are not compared: what each side prints for
+them is recorded in the same test.
 
 Icarus Verilog 13.0 reads `S[1]` in a parameter initializer as one bit of
 the vector of the characters, `16'h6162`: `$bits` is 1 and `S[1]` is 1,
