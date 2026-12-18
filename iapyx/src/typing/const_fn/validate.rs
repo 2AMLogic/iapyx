@@ -6,7 +6,9 @@ use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::text::TextRange;
 use iapyx_syntax::{SyntaxKind::*, SyntaxNode};
 
-use crate::typing::scope::{identifier_key, ConstantName, Resolver};
+use crate::typing::data_type::DataType;
+use crate::typing::methods::{dotted_method_name, EnumMethod};
+use crate::typing::scope::{identifier_key, Binding, ConstantName, Resolver};
 
 pub(super) enum BodyError {
     Invalid(TextRange, String),
@@ -66,7 +68,7 @@ pub(super) fn body(
         .collect();
     pending.reverse();
     while let Some(visit) = pending.pop() {
-        let (node, access) = match visit {
+        let (node, mut access) = match visit {
             Visit::Node(node, access) => (node, access),
             Visit::Declare(name, kind) => {
                 locals.push((name, kind));
@@ -116,7 +118,7 @@ pub(super) fn body(
                 continue;
             }
             TF_PORT | ATTRIBUTE => continue,
-            PATH_EXPR => check_path(&node, access, &locals, scope)?,
+            PATH_EXPR => access = check_path(&node, access, &locals, scope)?,
             LVALUE => {
                 if let Some(path) = node.child_node(PATH_EXPR) {
                     check_path(&path, Access::Write, &locals, scope)?;
@@ -270,7 +272,14 @@ fn call_children(
     let name = callee.name().unwrap_or_default();
     let args = super::Evaluator::arguments(&call);
     if callee.segments().nth(1).is_some() {
-        check_path(callee.syntax(), access, locals, scope)?;
+        // Visit the receiver's selects under the access its path allows, so a
+        // name in an index is checked even when the branch is not run.
+        let receiver_access = check_path(callee.syntax(), access, locals, scope)?;
+        pending.extend(
+            callee
+                .selects()
+                .map(|node| Visit::Node(node, receiver_access)),
+        );
     } else if !callee.is_system() {
         let binding = local(locals, name);
         let function = match binding {
@@ -310,9 +319,9 @@ fn check_path(
     access: Access,
     locals: &[(String, Local)],
     scope: &dyn Resolver,
-) -> Result<(), BodyError> {
+) -> Result<Access, BodyError> {
     let Some(name) = node.child_text(PATH_NAME) else {
-        return Ok(());
+        return Ok(access);
     };
     let local = local(locals, name);
     if matches!(
@@ -337,17 +346,28 @@ fn check_path(
                 super::invalid_target(name)
             }
         } else {
-            return Ok(());
+            return Ok(access);
         }
     } else if matches!(local, Some(Local::Block(_))) {
         format!("`{name}` names a block, not a value")
     } else if local.is_some() {
-        return Ok(());
+        // An enum query on an element of a local array reads the declared
+        // type, so its indices need names but not values.
+        if access == Access::Read
+            && matches!(local, Some(Local::Variable | Local::ConstVariable))
+            && type_query_receiver(node)
+        {
+            return Ok(Access::Type);
+        }
+        return Ok(access);
     } else if let Some(message) = scope.reference_error(name, node.text_range()) {
         message
     } else {
         match scope.constant_name(name) {
             ConstantName::Variable if access == Access::Read => {
+                if enum_type_query(node, name, scope) {
+                    return Ok(Access::Type);
+                }
                 return Err(BodyError::VariableRead(
                     node.text_range(),
                     crate::typing::expr::variable_read(name),
@@ -363,10 +383,71 @@ fn check_path(
                 format!("`{name}` names a function: call it with parentheses")
             }
             ConstantName::Other => format!("`{name}` is not a name this scope knows"),
-            _ => return Ok(()),
+            _ => return Ok(access),
         }
     };
     Err(BodyError::Invalid(node.text_range(), message))
+}
+
+/// Whether a path ends in a method that an enum answers from its type.
+fn type_query_receiver(node: &SyntaxNode) -> bool {
+    let path = ast::PathExpr::from_syntax(node.clone());
+    dotted_method_name(&path).is_some_and(|method| {
+        EnumMethod::type_query(identifier_key(
+            method.first_token_text().unwrap_or_default(),
+        ))
+        .is_some()
+    })
+}
+
+/// Whether a free variable is the receiver of an enum query that uses
+/// only its declared type. Follow declared member and element types without
+/// evaluating indices: an index may name a local of the function that has
+/// not been executed yet. A struct member named `num` is still a value read.
+fn enum_type_query(node: &SyntaxNode, root: &str, scope: &dyn Resolver) -> bool {
+    let path = ast::PathExpr::from_syntax(node.clone());
+    let Some(method) = dotted_method_name(&path) else {
+        return false;
+    };
+    if EnumMethod::type_query(identifier_key(
+        method.first_token_text().unwrap_or_default(),
+    ))
+    .is_none()
+    {
+        return false;
+    }
+    let Some(Binding::Value { mut ty, .. }) = scope.lookup_type(&[root]) else {
+        return false;
+    };
+    for step in super::value_selections(node, 1) {
+        let Ok(step) = step else {
+            return false;
+        };
+        if step == method {
+            return matches!(ty, DataType::Enum(_));
+        }
+        ty = match (&ty, step.kind()) {
+            (DataType::Struct(record), PATH_NAME) => {
+                let Some(index) = record.member_index(step.first_token_text().unwrap_or_default())
+                else {
+                    return false;
+                };
+                record.members[index].ty.clone()
+            }
+            (DataType::Array(array), SELECT) if ast::exprs(&step).count() == 1 => {
+                array.element_type()
+            }
+            (DataType::PackedArray(array), SELECT) => match ast::exprs(&step).count() {
+                1 => array.row(),
+                // A packed part-select changes the bounds, retaining the
+                // dimension and its element type.
+                2 => continue,
+                _ => return false,
+            },
+            _ => return false,
+        };
+    }
+    false
 }
 
 /// Place actual arguments in declaration order. An empty slot may
