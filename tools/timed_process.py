@@ -125,8 +125,13 @@ class _Children:
                     os.waitpid(proc.pid, 0)
                 except ChildProcessError:
                     pass
-            signal.signal(self.cancelled, signal.SIG_DFL)
-            os.kill(os.getpid(), self.cancelled)
+        if self.cancelled == signal.SIGINT:
+            # Let the caller unwind: its `finally` blocks remove the scratch,
+            # staging and extraction directories, and Python's own exit for an
+            # uncaught KeyboardInterrupt ends the process with SIGINT's status.
+            raise KeyboardInterrupt
+        signal.signal(self.cancelled, signal.SIG_DFL)
+        os.kill(os.getpid(), self.cancelled)
 
 
 _children = _Children()
@@ -134,7 +139,9 @@ _children = _Children()
 
 def install_cancellation_handlers():
     """For a CLI's main thread, clean up the detached groups on termination
-    and preserve its signal exit status. Respect inherited ignored signals
+    and preserve its signal exit status. SIGINT then raises KeyboardInterrupt
+    in the main thread so the runner's own cleanup runs; SIGTERM and SIGHUP
+    end the process at once. Respect inherited ignored signals
     and leave other application-installed handlers in place.
     """
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):

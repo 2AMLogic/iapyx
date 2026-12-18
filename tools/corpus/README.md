@@ -88,6 +88,8 @@ Every command runs under a time limit taken from `--timeout`. One that
 outlives it is killed together with the processes it started, and the design
 does not complete. Cancelling the runner with SIGTERM, SIGHUP or SIGINT
 also kills its active simulator process groups before the runner exits.
+SIGINT then unwinds the runner, so its staging and scratch directories are
+removed and it exits with SIGINT's status.
 
 ## Environment
 
