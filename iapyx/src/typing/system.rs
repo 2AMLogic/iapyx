@@ -602,7 +602,7 @@ impl Evaluator<'_> {
         };
         if want {
             let message = format!("`${name}` is not a constant system function");
-            if self.probing_slice_base && ty.is_some() {
+            if self.probing_constant && ty.is_some() {
                 self.diags.runtime_value_error(range, message);
             } else {
                 self.diags.error(range, message);

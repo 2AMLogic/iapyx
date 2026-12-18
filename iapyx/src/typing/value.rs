@@ -497,18 +497,21 @@ fn collapse_unknown(bits: &Vec4) -> Vec4 {
 }
 
 /// The bytes of an integral value, most significant first, without the
-/// leading zero bytes a string does not hold (IEEE 1800-2017 §6.16).
+/// zero bytes a string does not hold (IEEE 1800-2017 §6.16): a byte that
+/// is 0 gives no character.
 fn bytes_of(bits: &Vec4) -> Vec<u8> {
-    (0..bits.width())
+    // Bytes are aligned at bit zero, so a short group stands at the high end
+    // and is padded with zeros there.
+    (0..bits.width().div_ceil(8))
         .rev()
-        .step_by(8)
-        .map(|top| {
-            let count = 8.min(top + 1);
-            (0..count).fold(0u8, |byte, offset| {
-                byte << 1 | u8::from(bits.bit(top - offset) == Bit::One)
+        .map(|group| {
+            let low = group * 8;
+            let high = (low + 8).min(bits.width());
+            (low..high).rev().fold(0u8, |byte, index| {
+                byte << 1 | u8::from(bits.bit(index) == Bit::One)
             })
         })
-        .skip_while(|byte| *byte == 0)
+        .filter(|byte| *byte != 0)
         .collect()
 }
 
