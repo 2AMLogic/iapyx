@@ -966,6 +966,31 @@ fn scalar(value: &Const) -> Value {
 }
 
 impl RangeConstants<'_, '_> {
+    fn read_function(
+        &mut self,
+        node: &SyntaxNode,
+        call: &ast::Call,
+        name: &str,
+        want_value: bool,
+    ) -> eval::Called {
+        let result = super::plan::call_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            node,
+            call,
+            name,
+            want_value,
+        );
+        self.elaborator.constant_functions.extend(result.ran);
+        for diagnostic in &result.diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
+        }
+        eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+        }
+    }
+
     /// The parameter a name denotes in the declaration's scope, with its
     /// declared packed bounds and whether its type is two-state; reports
     /// nothing.
@@ -1058,21 +1083,16 @@ impl eval::Constants for RangeConstants<'_, '_> {
         call: &ast::Call,
         name: &str,
     ) -> eval::Called {
-        let result = super::plan::call_resolved(
-            self.elaborator.hierarchy,
-            self.ctx.plan_scope,
-            node,
-            call,
-            name,
-        );
-        self.elaborator.constant_functions.extend(result.ran);
-        for diagnostic in &result.diagnostics {
-            self.elaborator.hierarchy_diagnostic(diagnostic);
-        }
-        eval::Called {
-            value: result.value,
-            two_state: result.two_state,
-        }
+        self.read_function(node, call, name, true)
+    }
+
+    fn constant_function_type(
+        &mut self,
+        node: &SyntaxNode,
+        call: &ast::Call,
+        name: &str,
+    ) -> eval::Called {
+        self.read_function(node, call, name, false)
     }
 
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {

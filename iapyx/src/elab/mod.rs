@@ -159,8 +159,7 @@ pub(crate) struct Elaborator<'a> {
     /// The diagnostics already reported, by severity, code, position and
     /// message.
     reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
-    /// The function declarations a constant expression ran; their bodies
-    /// were read as constant functions.
+    /// The declarations whose bodies were checked as constant functions.
     constant_functions: std::collections::HashSet<Loc>,
     function_declarations: Vec<Loc>,
 }
@@ -923,7 +922,7 @@ impl Elaborator<'_> {
                     loc,
                 },
                 &plan::Value::integer(*value),
-                &plan::param::ResolvedType::Inferred,
+                &plan::param::ResolvedType::Inferred { two_state: false },
             );
         }
         // The parameters and the specparams are declared as they are written,
@@ -1059,16 +1058,25 @@ impl Elaborator<'_> {
             plan::Value::Int(bits, sign) => {
                 let signed = *sign == Sign::Signed;
                 // A value that takes its type from its expression is a
-                // vector as wide as the value.
+                // vector as wide as the value, and keeps the state the
+                // expression's type had, so a select past its end reads
+                // as the parameter evaluator read it (IEEE 1800 §11.5.1).
                 let ty = match ty {
                     ResolvedType::Integral { .. } => ty.clone(),
-                    _ => ResolvedType::Integral {
-                        width: bits.width(),
-                        sign: *sign,
-                        range: None,
-                        two_state: false,
-                        element: Element::Logic,
-                    },
+                    _ => {
+                        let two_state = ty.two_state();
+                        ResolvedType::Integral {
+                            width: bits.width(),
+                            sign: *sign,
+                            range: None,
+                            two_state,
+                            element: if two_state {
+                                Element::Bit
+                            } else {
+                                Element::Logic
+                            },
+                        }
+                    }
                 };
                 let mut ty = self.parameter_type(&ty, loc);
                 ty.signed = signed;
@@ -1167,7 +1175,7 @@ impl Elaborator<'_> {
             ResolvedType::String => Type::of(Element::String),
             ResolvedType::Type
             | ResolvedType::Error
-            | ResolvedType::Inferred
+            | ResolvedType::Inferred { .. }
             | ResolvedType::Signing(_) => Type::ERROR,
         }
     }

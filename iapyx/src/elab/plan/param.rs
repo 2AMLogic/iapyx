@@ -273,7 +273,15 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
 /// The type a parameter takes in one scope, once its dimensions are read.
 #[derive(Clone, Debug)]
 pub(crate) enum ResolvedType {
-    Inferred,
+    /// The parameter has the type of its final value (IEEE 1364-2005
+    /// §3.11; IEEE 1800-2017 §6.20.2). Of an integral value, `two_state`
+    /// says whether that type has a two-state element: it has one when the
+    /// type of the value's expression has one, as the typing layer reads it,
+    /// and the value holds no unknown bit. It is false until the value is
+    /// read.
+    Inferred {
+        two_state: bool,
+    },
     Signing(Sign),
     Real,
     String,
@@ -321,7 +329,7 @@ impl ResolvedType {
     /// (IEEE 1800-2017 §11.5.1).
     pub(crate) fn two_state(&self) -> bool {
         match self {
-            Self::Integral { two_state, .. } => *two_state,
+            Self::Integral { two_state, .. } | Self::Inferred { two_state } => *two_state,
             Self::Array { element, .. } => element.two_state(),
             _ => false,
         }
@@ -358,9 +366,20 @@ impl ResolvedType {
                 unpacked: 0,
             },
             Self::Real => eval::Dimensions::default(),
-            Self::Inferred | Self::Signing(_) | Self::String | Self::Type | Self::Error => {
+            Self::Inferred { .. } | Self::Signing(_) | Self::String | Self::Type | Self::Error => {
                 eval::Dimensions::of_value(value)
             }
+        }
+    }
+
+    /// The type once the parameter's value is read: an untyped parameter
+    /// takes the state of its value's type with the value (IEEE 1364-2005
+    /// §3.11; IEEE 1800-2017 §6.20.2). `two_state` is what `evaluate` read
+    /// of the value, `None` for any other parameter.
+    pub(crate) fn with_value(self, two_state: Option<bool>) -> Self {
+        match (self, two_state) {
+            (Self::Inferred { .. }, Some(two_state)) => Self::Inferred { two_state },
+            (ty, _) => ty,
         }
     }
 
@@ -627,7 +646,7 @@ pub(crate) fn resolve_type(
     node: &SyntaxNode,
 ) -> ResolvedType {
     match ty {
-        ParamType::Inferred => ResolvedType::Inferred,
+        ParamType::Inferred => ResolvedType::Inferred { two_state: false },
         ParamType::Unsupported(what) => {
             cx.unsupported_type(node, what);
             ResolvedType::Error
@@ -719,13 +738,16 @@ fn is_a_name(node: &SyntaxNode) -> bool {
 }
 
 /// The value a default or an instance override gives a parameter, in the
-/// parameter's type.
+/// parameter's type. For a parameter with no written type, the second of
+/// the pair says whether the type it takes from its value is two-state, as
+/// the typing layer reads it (IEEE 1364-2005 §3.11; IEEE 1800-2017 §6.20.2,
+/// §6.11.2); it is `None` for any other parameter.
 pub(crate) fn evaluate(
     cx: &mut impl Constants,
     node: &SyntaxNode,
     ty: &ResolvedType,
     of: Subject,
-) -> Value {
+) -> (Value, Option<bool>) {
     evaluate_value(cx, node, ty, of, false)
 }
 
@@ -736,7 +758,7 @@ pub(super) fn evaluate_defparam(
     node: &SyntaxNode,
     ty: &ResolvedType,
     of: Subject,
-) -> Value {
+) -> (Value, Option<bool>) {
     evaluate_value(cx, node, ty, of, true)
 }
 
@@ -748,7 +770,8 @@ fn evaluate_value(
     ty: &ResolvedType,
     of: Subject,
     defer_integral_conversion: bool,
-) -> Value {
+) -> (Value, Option<bool>) {
+    let plain = |value| (value, None);
     let (name, module) = of;
     let takes_a_type = format!("the type parameter `{name}` of `{module}` takes a data type");
     // The parser wraps an expression in an `EXPR` node; its form is the
@@ -756,44 +779,44 @@ fn evaluate_value(
     let inner = node.children().next().filter(|_| node.kind() == EXPR);
     let form = inner.as_ref().map_or(node.kind(), SyntaxNode::kind);
     match ty {
-        ResolvedType::Error => eval::eval(cx, node),
+        ResolvedType::Error => plain(eval::eval(cx, node)),
         ResolvedType::Type => match form {
-            DATA_TYPE => data_type(cx, node),
+            DATA_TYPE => plain(data_type(cx, node)),
             _ => {
                 // The name of another type parameter is the type it names.
                 let found = eval::eval(cx, node);
                 match found {
-                    Value::Type(_) | Value::Error => found,
+                    Value::Type(_) | Value::Error => plain(found),
                     _ if is_a_name(node) => {
                         let report = format!(
                             "`{}` is a value parameter, not a type: {takes_a_type}",
                             written(node)
                         );
                         cx.report(node, report);
-                        Value::Error
+                        plain(Value::Error)
                     }
                     _ => {
                         let report = format!("`{}` is not a type: {takes_a_type}", written(node));
                         cx.report(node, report);
-                        Value::Error
+                        plain(Value::Error)
                     }
                 }
             }
         },
         ResolvedType::Array { .. } => {
             if form == ASSIGN_PATTERN {
-                pattern(cx, inner.as_ref().unwrap_or(node), ty, of)
+                plain(pattern(cx, inner.as_ref().unwrap_or(node), ty, of))
             } else {
                 let value = eval::eval(cx, node);
                 match value {
-                    Value::Array { .. } | Value::Error => convert(cx, value, ty, node),
+                    Value::Array { .. } | Value::Error => plain(convert(cx, value, ty, node)),
                     _ => {
                         let report = format!(
                             "the array parameter `{name}` of `{module}` takes an array, not `{}`",
                             written(node)
                         );
                         cx.report(node, report);
-                        Value::Error
+                        plain(Value::Error)
                     }
                 }
             }
@@ -805,14 +828,23 @@ fn evaluate_value(
                     written(node)
                 );
                 cx.report(node, report);
-                return Value::Error;
+                return (Value::Error, None);
             }
             if form == ASSIGN_PATTERN {
-                return pattern(cx, inner.as_ref().unwrap_or(node), ty, of);
+                return plain(pattern(cx, inner.as_ref().unwrap_or(node), ty, of));
             }
             let width = ty.width();
-            let value = eval::eval_with_width(cx, node, width);
-            match value {
+            // A parameter with no written type takes the type of its value.
+            // The state of that type is read as the typing layer reads it,
+            // and a value with an unknown bit gives it a four-state type,
+            // which keeps the unknown bit (IEEE 1800-2017 §6.11.2).
+            let (value, of_type) = if matches!(ty, ResolvedType::Inferred { .. }) {
+                let (value, state) = eval::eval_with_state(cx, node);
+                (value, Some(state.of_two_state_type()))
+            } else {
+                (eval::eval_with_width(cx, node, width), None)
+            };
+            let value = match value {
                 Value::Type(_) => {
                     let report = if is_a_name(node) {
                         format!("`{}` is a type parameter and is not a value", written(node))
@@ -831,7 +863,9 @@ fn evaluate_value(
                 }
                 value if defer_integral_conversion && width.is_some() => value,
                 value => convert(cx, value, ty, node),
-            }
+            };
+            let known = matches!(&value, Value::Int(bits, _) if bits.is_two_state());
+            (value, of_type.map(|of_type| of_type && known))
         }
     }
 }
@@ -891,7 +925,7 @@ fn pattern(cx: &mut impl Constants, node: &SyntaxNode, ty: &ResolvedType, of: Su
     }
     let elements: Vec<Value> = values
         .iter()
-        .map(|value| evaluate(cx, value, element, of))
+        .map(|value| evaluate(cx, value, element, of).0)
         .collect();
     // An element that could not be evaluated leaves the array without a value.
     if elements.iter().any(|value| matches!(value, Value::Error)) {
@@ -951,7 +985,7 @@ pub(crate) fn convert(
     node: &SyntaxNode,
 ) -> Value {
     match ty {
-        ResolvedType::Inferred => match value {
+        ResolvedType::Inferred { .. } => match value {
             Value::Array { .. } => {
                 cx.report(node, "an untyped parameter given an array".to_owned());
                 Value::Error
