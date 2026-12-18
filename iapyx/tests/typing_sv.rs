@@ -9871,6 +9871,47 @@ fn enum_queries_read_declared_types_in_constant_functions() {
 }
 
 #[test]
+fn enum_queries_on_local_arrays_read_declared_types() {
+    let scope = scope_of_sv(
+        "typedef enum { A, B, C } e_t; int i; \
+         function automatic int bare(); e_t a[2]; return a[i].num; endfunction \
+         function automatic int called(); e_t a[2]; return a[i].num(); endfunction \
+         localparam int N = bare();",
+    );
+    for expression in ["N", "bare()", "called()"] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(3),
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn local_receiver_indices_are_validated_in_untaken_branches() {
+    for call in ["a[missing].next()", "a[missing].next", "a[missing].num()"] {
+        let scope = scope_of_sv(&format!(
+            "typedef enum {{ A, B, C }} e_t; \
+             function automatic int bad(); e_t a[2]; \
+             if (0) return {call}; return 1; endfunction"
+        ));
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, "bad()", &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("missing")),
+            "{call}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
 fn method_arguments_must_be_values() {
     let scope = scope_of_sv(
         "typedef int index_t; typedef string text_t; localparam string S = \"ab\"; \

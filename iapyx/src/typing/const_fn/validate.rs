@@ -272,14 +272,14 @@ fn call_children(
     let name = callee.name().unwrap_or_default();
     let args = super::Evaluator::arguments(&call);
     if callee.segments().nth(1).is_some() {
+        // Visit the receiver's selects under the access its path allows, so a
+        // name in an index is checked even when the branch is not run.
         let receiver_access = check_path(callee.syntax(), access, locals, scope)?;
-        if receiver_access != access {
-            pending.extend(
-                callee
-                    .selects()
-                    .map(|node| Visit::Node(node, receiver_access)),
-            );
-        }
+        pending.extend(
+            callee
+                .selects()
+                .map(|node| Visit::Node(node, receiver_access)),
+        );
     } else if !callee.is_system() {
         let binding = local(locals, name);
         let function = match binding {
@@ -351,6 +351,14 @@ fn check_path(
     } else if matches!(local, Some(Local::Block(_))) {
         format!("`{name}` names a block, not a value")
     } else if local.is_some() {
+        // An enum query on an element of a local array reads the declared
+        // type, so its indices need names but not values.
+        if access == Access::Read
+            && matches!(local, Some(Local::Variable | Local::ConstVariable))
+            && type_query_receiver(node)
+        {
+            return Ok(Access::Type);
+        }
         return Ok(access);
     } else if let Some(message) = scope.reference_error(name, node.text_range()) {
         message
@@ -379,6 +387,17 @@ fn check_path(
         }
     };
     Err(BodyError::Invalid(node.text_range(), message))
+}
+
+/// Whether a path ends in a method that an enum answers from its type.
+fn type_query_receiver(node: &SyntaxNode) -> bool {
+    let path = ast::PathExpr::from_syntax(node.clone());
+    dotted_method_name(&path).is_some_and(|method| {
+        EnumMethod::type_query(identifier_key(
+            method.first_token_text().unwrap_or_default(),
+        ))
+        .is_some()
+    })
 }
 
 /// Whether a free variable is the receiver of an enum query that uses
