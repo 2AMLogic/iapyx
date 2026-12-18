@@ -123,7 +123,7 @@ pub struct Element {
     pub base: Option<ElementId>,
     /// What the `extends` clause gives the type parameters of the base
     /// class (§8.25.1, §8.26): the specialization its members are read in.
-    pub base_arguments: Vec<(SymbolId, TypeRef)>,
+    pub(super) base_arguments: Vec<(SymbolId, TypeRef)>,
 }
 
 /// What a scope belongs to.
