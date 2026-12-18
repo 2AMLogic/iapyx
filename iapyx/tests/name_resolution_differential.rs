@@ -16,9 +16,11 @@
 //! example marks illegal.
 //!
 //! The programs with an interface port are about what the expression
-//! connected to the port denotes (IEEE 1800 §25.3) and about a generic
+//! connected to the port denotes (IEEE 1800 §25.3), about a generic
 //! interface port, which has the interface its connection names in each
-//! instance of the element that declares it (§25.3.3). Icarus Verilog 13.0
+//! instance of the element that declares it (§25.3.3), and about an array
+//! of instances that takes one element or subarray of an interface array
+//! to each instance (§23.3.3.5). Icarus Verilog 13.0
 //! reads no interface port, so Verilator 5.054 is their one reference: it
 //! agrees on the programs of `interface_ports_agree_with_verilator`, those
 //! connected by position (§23.3.2.1) included, and where it differs from
@@ -947,7 +949,12 @@ fn check_ports(scratch: &str, programs: &[Port<'_>]) {
 /// connect to (§23.3.2.1). It compares the dimensions of an array of
 /// interface ports with those of its actual as the resolver does (§25.3),
 /// and the size of each of them, which is the value of a dimension
-/// expression in the instance (§23.3.3.5). It refuses an index of an array
+/// expression in the instance (§23.3.3.5). An array of instances takes one
+/// element or subarray of an interface array to each instance, or the whole
+/// actual to each where it has the dimensions of the port, and Verilator
+/// 5.054 refuses a dimension count or size that fits neither, as the
+/// resolver does (§23.3.3.5).
+/// It refuses an index of an array
 /// of interface ports that selects no element of the dimension the port
 /// declares, in each instance and iteration in which it does so, as §23.6
 /// requires, and after an index of a loop generate block, from the extent
@@ -1274,6 +1281,267 @@ fn interface_ports_agree_with_verilator() {
             ),
             verilator: "",
             ours: &[],
+        },
+        // An array of instances takes one element or subarray of an
+        // interface array to each of its instances, or the whole actual to
+        // each where it has the dimensions of the port (§23.3.3.5, §25.3).
+        Port {
+            name: "instance_array_takes_an_interface_array_by_position",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[4](); leaf u[4](a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_takes_an_interface_array_by_name",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[4](); leaf u[4](.p(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "two_dimensional_instance_array_takes_a_two_dimensional_interface_array",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2][2](); leaf u[2][2](a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_takes_one_interface_each",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a(); leaf u[2](a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_takes_an_element_each",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2](); leaf u[2](.p(a[0])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_takes_a_slice",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2](); leaf u[2](.p(a[0:1])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_takes_a_subarray",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2][2](); leaf u[2](.p(a[0])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "two_dimensional_instance_array_takes_a_two_dimensional_slice",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2][2](); leaf u[2][2](.p(a[0:1][0:1])); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        // An array of interface ports takes one subarray to each instance,
+        // or the whole array where the port alone has its dimensions.
+        Port {
+            name: "instance_array_takes_subarrays_to_an_array_port_by_position",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u[2](a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_takes_subarrays_to_an_array_port_by_name",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2](); leaf u[2](.p(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_takes_a_modport_of_an_interface_array",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(bus.m p); wire w = p.x; endmodule\n",
+                "module top; bus a[4](); leaf u[4](a.m); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_of_a_port_forwarded_through_an_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module mid(bus q[2]); leaf u[2](q); endmodule\n",
+                "module top; bus a[2](); mid v(.q(a)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        Port {
+            name: "instance_array_with_an_implicit_name_connection",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p, input logic c); wire w = p.x & c; endmodule\n",
+                "module top; bus p[2](); logic c; leaf u[2](.p, .c(c)); endmodule\n",
+            ),
+            verilator: "",
+            ours: &[],
+        },
+        // The dimensions the instance array takes match it in count and in
+        // size (§23.3.3.5). Verilator 5.054 reports each at the actual, as
+        // the resolver does.
+        Port {
+            name: "instance_array_takes_dimensions_neither_it_nor_the_port_takes",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2][2](); leaf u[2](a); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 2 dimensions; the instance array `u` of `leaf` takes 1 dimension and the port `p` of `leaf` takes none (a)"],
+        },
+        Port {
+            name: "instance_array_with_more_dimensions_than_the_actual",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2](); leaf u[2][2](a); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 1 dimension; the instance array `u` of `leaf` takes 2 dimensions and the port `p` of `leaf` takes none (a)"],
+        },
+        Port {
+            name: "instance_array_leaves_a_dimension_at_an_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[2][2][2](); leaf u[2](a); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 3 dimensions; the instance array `u` of `leaf` takes 1 dimension and the port `p` of `leaf` takes 1 dimension (a)"],
+        },
+        Port {
+            name: "two_dimensional_instance_array_at_a_two_dimensional_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2][2]); wire w = p[0][0].x; endmodule\n",
+                "module top; bus a[2][2][2](); leaf u[2][2](.p(a)); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 3 dimensions; the instance array `u` of `leaf` takes 2 dimensions and the port `p` of `leaf` takes 2 dimensions (a)"],
+        },
+        Port {
+            name: "two_dimensional_instance_array_at_a_one_dimensional_interface_array",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[4](); leaf u[2][2](.p(a)); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 1 dimension; the instance array `u` of `leaf` takes 2 dimensions and the port `p` of `leaf` takes none (a)"],
+        },
+        Port {
+            name: "instance_array_with_fewer_instances_than_interfaces",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[4](); leaf u[3](a); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 4 elements; the instance array `u` of `leaf` has 3 instances (a)"],
+        },
+        Port {
+            name: "instance_array_with_more_instances_than_interfaces",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2](); leaf u[4](a); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 2 elements; the instance array `u` of `leaf` has 4 instances (a)"],
+        },
+        Port {
+            name: "instance_array_with_another_size_than_a_modport_of_an_interface_array",
+            program: concat!(
+                "interface bus; wire x; modport m(input x); endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[4](); leaf u[3](a.m); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a.m` is an array of 4 elements; the instance array `u` of `leaf` has 3 instances (a.m)"],
+        },
+        Port {
+            name: "instance_array_with_another_size_at_an_array_port",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p[2]); wire w = p[0].x; endmodule\n",
+                "module top; bus a[4][2](); leaf u[2](.p(a)); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 4 elements; the instance array `u` of `leaf` has 2 instances (a)"],
+        },
+        Port {
+            name: "instance_array_sized_by_a_parameter",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; parameter N = 3; bus a[4](); leaf u[N](a); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 4 elements; the instance array `u` of `leaf` has 3 instances (a)"],
+        },
+        Port {
+            name: "interface_array_sized_by_a_parameter_at_an_instance_array",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; parameter M = 4; bus a[M](); leaf u[3](a); endmodule\n",
+            ),
+            verilator: "as part of a module instance array requires the connection's leading unpacked dimensions to match the instance array dimensions",
+            ours: &["`a` is an array of 4 elements; the instance array `u` of `leaf` has 3 instances (a)"],
+        },
+        // An index needs a dimension of the actual, at an array of
+        // instances as elsewhere.
+        Port {
+            name: "excess_index_on_an_interface_array_at_an_instance_array",
+            program: concat!(
+                "interface bus; wire x; endinterface\n",
+                "module leaf(bus p); wire w = p.x; endmodule\n",
+                "module top; bus a[2](); leaf u[2](.p(a[0][1])); endmodule\n",
+            ),
+            verilator: "Illegal bit or array select",
+            ours: &["instance array `a` requires 1 index, found 2 (a[0][1])"],
         },
         // An array of interface ports takes an actual with as many
         // dimensions as it declares (§25.3): a whole array, a subarray its
@@ -2811,6 +3079,20 @@ fn interface_port_disagreements_with_verilator_follow_the_standard() {
                 "module holder; bus_a a(); endmodule\n",
                 "module leaf(bus_a p); assign p.x = 1; endmodule\n",
                 "module top; holder h[2](); leaf u(h[0].a); endmodule\n",
+            ),
+            verilator: "",
+            ours: &["`h[0].a` resolves through the arrayed instance `h`; the actual of the interface port `p` of `leaf`"],
+        },
+        // The same at an array of instances: taking one element of an
+        // interface array to each instance does not let the actual resolve
+        // through an arrayed instance (§25.3, §23.3.3.5).
+        Port {
+            name: "typed_port_through_an_arrayed_instance_at_an_instance_array",
+            program: concat!(
+                "interface bus_a; logic x; endinterface\n",
+                "module holder; bus_a a(); endmodule\n",
+                "module leaf(bus_a p); assign p.x = 1; endmodule\n",
+                "module top; holder h[2](); leaf u[4](.p(h[0].a)); endmodule\n",
             ),
             verilator: "",
             ours: &["`h[0].a` resolves through the arrayed instance `h`; the actual of the interface port `p` of `leaf`"],
