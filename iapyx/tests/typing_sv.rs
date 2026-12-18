@@ -1358,9 +1358,10 @@ fn concatenation_selects_preserve_the_state_type_of_the_operands() {
 /// §11.5.1, §6.11.2), so the two layers read one select the same way. An
 /// operator, a conditional (its predicate too) or a replication gives a
 /// two-state type to the vector when each of its operands does and its
-/// value holds no unknown bit; a cast has the type it casts to, and a call
-/// its return type. A number literal standing as an operand of the
-/// concatenation is four-state whatever its digits (§5.7); inside an
+/// value holds no unknown bit. A data type cast uses the state of its type,
+/// a signing cast keeps the operand's concatenation state, and a call
+/// uses the state of its return type. A bare number literal in a
+/// concatenation is four-state whatever its digits (§5.7). Inside an
 /// operator it is two-state when its value holds no unknown bit. The first
 /// eight rows are those of the issue, for `localparam bit [7:0] A = 8'h5A,
 /// B = 8'hA5`, and
@@ -1369,7 +1370,7 @@ fn concatenation_selects_preserve_the_state_type_of_the_operands() {
 #[test]
 fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands() {
     let scope = scope_of_sv(
-        "localparam bit [7:0] A = 8'h5A, B = 8'hA5; localparam logic [7:0] C = 8'h5A; \
+        "localparam bit [7:0] A = 8'h5A, B = 8'hA5, ZERO = 0; localparam logic [7:0] C = 8'h5A; \
          localparam logic [7:0] X = 8'hx0; localparam bit Y = 1'b1; \
          function automatic bit [7:0] mask(); mask = 8'h5A; endfunction \
          function automatic logic [7:0] wide(); wide = 8'h5A; endfunction",
@@ -1420,12 +1421,18 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         ("{2{A + 8'd0}}[17:9]", "9'b000101101"),
         ("{2{A == B}}[2:1]", "2'b00"),
         ("{ {A + 8'd0, B} }[9+:8]", "8'b00101101"),
-        // A cast has the type it casts to, and a call its return type.
+        // Data type casts and calls use their result type. Signing casts
+        // keep the state their operand would give a concatenation.
         ("{byte'(8'h5A), B}[9+:8]", "8'b00101101"),
         ("{byte'(C), B}[9+:8]", "8'b00101101"),
         ("{bit'(8'hx0), B}[9+:8]", "8'b00000000"),
         ("{int'(C), B}[40+:8]", "8'b00000000"),
         ("{unsigned'(A), B}[9+:8]", "8'b00101101"),
+        ("{signed'(A + 8'd0), B}[9+:8]", "8'b00101101"),
+        ("{signed'(A << 8'd1), B}[9+:8]", "8'b01011010"),
+        ("{signed'(8'd1 + 8'd2), B}[9+:8]", "8'b00000001"),
+        ("{unsigned'(A + 8'd0), B}[9+:8]", "8'b00101101"),
+        ("{unsigned'(signed'(A + 8'd0)), B}[9+:8]", "8'b00101101"),
         ("{$bits(A), B}[40+:8]", "8'b00000000"),
         ("{$clog2(B), B}[40+:8]", "8'b00000000"),
         ("{$countones(A), B}[40+:8]", "8'b00000000"),
@@ -1443,6 +1450,8 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         ("{logic'(A), B}[9+:8]", "8'bxxxxxxxx"),
         ("{integer'(A), B}[40+:8]", "8'bxxxxxxxx"),
         ("{signed'(8'h5A), B}[9+:8]", "8'bx0101101"),
+        ("{signed'(8'h5A) + 8'd0, B}[9+:8]", "8'bx0101101"),
+        ("{signed'(A + C), B}[9+:8]", "8'bx1011010"),
         ("{$onehot(A), B}[8+:2]", "2'bx0"),
         ("{wide(), B}[9+:8]", "8'bx0101101"),
     ] {
@@ -1520,6 +1529,8 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         ("{$clog2(X), B}[40+:8]", "8'bxxxxxxxx"),
         ("{A / 8'd0, B}[9+:8]", "8'bxxxxxxxx"),
         ("{(A / 8'd0) & 8'd0, B}[9+:8]", "8'bx0000000"),
+        ("{signed'((A / 8'd0) & 8'd0), B}[9+:8]", "8'bx0000000"),
+        ("{signed'(A / ZERO), B}[9+:8]", "8'bxxxxxxxx"),
         ("{(A / 8'd0) ? A : A, B}[9+:8]", "8'bx0101101"),
     ] {
         assert_eq!(
@@ -1556,6 +1567,8 @@ fn computed_operands_without_a_value_take_their_state_from_their_types() {
         "{~a, b}[9+:8]",
         "{&a, b}[9+:8]",
         "{bit'(a), b}[9+:8]",
+        "{signed'(a + 8'd0), b}[9+:8]",
+        "{unsigned'(a << 8'd1), b}[9+:8]",
     ] {
         assert_eq!(typed_sv(&scope, expression), bit_vector, "{expression}");
     }
@@ -1578,6 +1591,10 @@ fn computed_operands_without_a_value_take_their_state_from_their_types() {
         DataType::vector(8, Sign::Unsigned)
     );
     assert_eq!(typed_sv(&scope, "a + b"), bit_vector);
+    assert_eq!(
+        typed_sv(&scope, "signed'(a + 8'd0)"),
+        DataType::vector(8, Sign::Signed)
+    );
     assert_eq!(typed_sv(&scope, "a == b"), DataType::bit());
     assert_eq!(typed_sv(&scope, "a ? b : a"), bit_vector);
 

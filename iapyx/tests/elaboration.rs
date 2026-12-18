@@ -2504,13 +2504,13 @@ fn a_select_after_a_concatenation_accounts_for_both_conditional_arms() {
 /// `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`,
 /// read in a parameter, with the casts and the calls beside them: the
 /// constant evaluator reads a select as the typing layer does (IEEE
-/// 1800-2017 §11.4.12, §11.5.1, §6.11.2). A cast has the state of the type
-/// it casts to, so a two-state cast reads `0` outside where it read `x`. A
+/// 1800-2017 §11.4.12, §11.5.1, §6.11.2). A data type cast uses the state
+/// of that type, so a cast to a two-state type reads `0` outside. A
 /// system function has the state of the type the typing layer gives it,
 /// `int` for `$bits`, `$clog2` and `$countones`, and a constant function the
-/// state of its declared return type. A number literal that a cast to a
-/// signing alone keeps as its operand stays four-state, as the typing layer
-/// types it.
+/// state of its declared return type. A signing cast keeps the state its
+/// operand would give a concatenation, including that of a computed
+/// operand or a bare literal.
 #[test]
 fn a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it() {
     for (expression, expected) in [
@@ -2528,6 +2528,11 @@ fn a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it(
         ("{bit'(8'hx0), B}[9+:8]", "00000000"),
         ("{int'(C), B}[40+:8]", "00000000"),
         ("{unsigned'(A), B}[9+:8]", "00101101"),
+        ("{signed'(A + 8'd0), B}[9+:8]", "00101101"),
+        ("{signed'(A << 8'd1), B}[9+:8]", "01011010"),
+        ("{signed'(8'd1 + 8'd2), B}[9+:8]", "00000001"),
+        ("{unsigned'(A + 8'd0), B}[9+:8]", "00101101"),
+        ("{unsigned'(signed'(A + 8'd0)), B}[9+:8]", "00101101"),
         ("{$bits(A), B}[40+:8]", "00000000"),
         ("{$clog2(B), B}[40+:8]", "00000000"),
         ("{$countones(A), B}[40+:8]", "00000000"),
@@ -2536,6 +2541,8 @@ fn a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it(
         ("{logic'(A), B}[9+:8]", "xxxxxxxx"),
         ("{integer'(A), B}[40+:8]", "xxxxxxxx"),
         ("{signed'(8'h5A), B}[9+:8]", "x0101101"),
+        ("{signed'(8'h5A) + 8'd0, B}[9+:8]", "x0101101"),
+        ("{signed'(A + C), B}[9+:8]", "x1011010"),
         ("{$onehot(A), B}[8+:2]", "x0"),
         ("{$clog2(X), B}[40+:8]", "xxxxxxxx"),
         ("{wide(), B}[9+:8]", "x0101101"),
@@ -2545,6 +2552,8 @@ fn a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it(
         ("{A + C, B}[9+:8]", "x1011010"),
         ("{A / 8'd0, B}[9+:8]", "xxxxxxxx"),
         ("{(A / 8'd0) & 8'd0, B}[9+:8]", "x0000000"),
+        ("{signed'((A / 8'd0) & 8'd0), B}[9+:8]", "x0000000"),
+        ("{signed'(A / ZERO), B}[9+:8]", "xxxxxxxx"),
         ("{'1, A}[8+:2]", "x1"),
         ("{A & 'x, B}[9+:8]", "x0x0xx0x"),
         ("{(A:A:A), B}[9+:8]", "00101101"),
@@ -2570,7 +2579,7 @@ fn a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it(
         .join("\n");
         let found = systemverilog(&format!(
             "module top;
-                localparam bit [7:0] A = 8'h5a, B = 8'ha5;
+                localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
                 localparam logic [7:0] C = 8'h5a, X = 8'hx0;
                 localparam bit Y = 1'b1;
                 {functions}

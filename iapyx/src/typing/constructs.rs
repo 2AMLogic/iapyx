@@ -128,7 +128,7 @@ impl Evaluator<'_> {
         if typed.ty == DataType::Error {
             return Self::poison();
         }
-        let cast_type = self.cast_type(node, &typed.ty);
+        let (cast_type, signing) = self.cast_type(node, &typed.ty);
         if cast_type == DataType::Error {
             return Self::poison();
         }
@@ -154,10 +154,18 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
-        Evaluated::new(
-            cast_type.clone(),
-            evaluated.value.map(|value| value.convert_to(&cast_type)),
-        )
+        if let Some(sign) = signing {
+            // A signing cast preserves the operand's bits and the state it
+            // would give a concatenation, including a bare literal's state.
+            let two_state = evaluated.concatenated_two_state();
+            let value = evaluated.value.map(|value| match value {
+                Value::Int(bits, _) => Value::Int(bits, sign),
+                other => other.convert_to(&cast_type),
+            });
+            return Evaluated::new(cast_type, value).computed(two_state);
+        }
+        let value = evaluated.value.map(|value| value.convert_to(&cast_type));
+        Evaluated::new(cast_type, value)
     }
 
     /// Integral set membership (IEEE 1800-2017 §11.4.13). Size the operands

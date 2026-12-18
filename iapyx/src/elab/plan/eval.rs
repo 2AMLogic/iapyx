@@ -1598,9 +1598,9 @@ fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<(Vec
 /// A cast (IEEE 1800-2017 §6.24.1), with the state of the type it casts to:
 /// two-state for `bit`, `byte`, `shortint`, `int` and `longint` and for a
 /// type parameter of a two-state type, four-state for the other integer
-/// types. A cast to `signed` or to `unsigned` alone keeps the type of its
-/// operand, so the operand is read as one standing in a concatenation is:
-/// a number literal is of a four-state type whatever its digits (§5.7).
+/// types. A cast to `signed` or `unsigned` keeps the state its operand
+/// would give a concatenation, so a bare number literal is four-state
+/// whatever its digits (§5.7).
 fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
     let cast = iapyx_syntax::ast::CastExpr::from_syntax(node.clone());
     let type_text = cast
@@ -1647,7 +1647,10 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
         let value = param::convert(cx, value, &resolved, node);
         return (value.clone(), resolved.two_state() && known(&value));
     }
-    let value = operand.literal_as_string().evaluate(width);
+    let mut operand_two_state = operand_two_state && matches!(type_name, "signed" | "unsigned");
+    let value = operand
+        .literal_as_string()
+        .evaluate_with_state(width, &mut operand_two_state);
     match (type_name, value, integer) {
         (_, Value::Error, _) => (Value::Error, false),
         ("signed", Value::Int(bits, _), _) => (Value::Int(bits, Sign::Signed), operand_two_state),

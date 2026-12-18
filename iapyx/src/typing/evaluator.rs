@@ -129,8 +129,8 @@ pub(crate) enum OperandState {
     /// (§5.7): two-state inside an operator when its value holds no unknown
     /// bit, and four-state standing as an operand of a concatenation.
     Literal,
-    /// The result of an operator, two-state when each of its operands gave
-    /// a two-state type to the result.
+    /// The state carried forward from operands by an operator or a signing
+    /// cast.
     Computed(bool),
 }
 
@@ -158,8 +158,7 @@ impl Evaluated {
         }
     }
 
-    /// The result as an operator's, which each operand gave a two-state
-    /// type to when `two_state` is set.
+    /// Records the state carried forward from the operands.
     pub(crate) fn computed(mut self, two_state: bool) -> Self {
         self.state = OperandState::Computed(two_state);
         self

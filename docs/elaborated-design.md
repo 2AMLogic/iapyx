@@ -171,12 +171,13 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   vector's type as two-state when every operand is two-state and four-state
   when any operand is four-state. The evaluator reads the type of each
   operand's expression: a named constant, a select of one, an operator over
-  two-state operands, or a nested concatenation or replication; a cast has
-  the state of the type it casts to, and a call the state of its result, an
-  `int` for `$bits`, `$clog2` and the bit counts and a constant function's
-  declared return type. A number literal standing as an operand is
-  four-state (§5.7), including when selected by a min:typ:max expression or
-  kept by a cast to a signing alone. An operand is also four-state if its
+  two-state operands, or a nested concatenation or replication. A cast to
+  a data type has that type's state. A `signed'` or `unsigned'` cast keeps
+  the state its operand would give a concatenation. A call has the state
+  of its result, an `int` for `$bits`, `$clog2` and the bit counts and a
+  constant function's declared return type. A bare number literal gives
+  four-state behavior (§5.7), including when selected by a min:typ:max
+  expression or kept by a signing cast. An operand is also four-state if its
   evaluation produces an unknown bit that a later operation may mask, or if
   the scope reports its call, since its type is then not read. The typing
   layer reads the same operands by the same rule, which

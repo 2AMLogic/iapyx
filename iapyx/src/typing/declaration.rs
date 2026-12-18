@@ -149,33 +149,40 @@ impl Evaluator<'_> {
     /// The type a cast casts to: what stands before its apostrophe (IEEE
     /// 1800-2017 §6.24). A size alone is a vector of that many bits with the
     /// signedness of the operand; a signing alone is the operand's type
-    /// with that signedness; `const'` is the operand's own type.
-    pub(crate) fn cast_type(&mut self, node: &SyntaxNode, operand: &DataType) -> DataType {
+    /// with that signedness; `const'` is the operand's own type. The optional
+    /// sign identifies a cast that changes only the signing.
+    pub(crate) fn cast_type(
+        &mut self,
+        node: &SyntaxNode,
+        operand: &DataType,
+    ) -> (DataType, Option<Sign>) {
         let const_cast = node
             .children_with_tokens()
             .filter_map(|element| element.into_token())
             .any(|token| token.kind() == SyntaxKind::KW_const);
         let (mut parts, started) = self.scan_type(node, |kind| kind == SyntaxKind::APOSTROPHE);
         if !started || const_cast {
-            return operand.clone();
+            return (operand.clone(), None);
         }
-        if parts.signing.is_some()
-            && parts.element.is_none()
-            && parts.record.is_none()
-            && parts.named.is_none()
-            && parts.width.is_none()
-        {
-            let sign = parts.signing.unwrap_or_default();
+        let signing = parts.signing.filter(|_| {
+            parts.element.is_none()
+                && parts.record.is_none()
+                && parts.named.is_none()
+                && parts.width.is_none()
+        });
+        if let Some(sign) = signing {
             return match operand {
                 DataType::Vector(_)
                 | DataType::PackedArray(_)
-                | DataType::Struct(StructType { packed: true, .. }) => operand.with_sign(sign),
+                | DataType::Struct(StructType { packed: true, .. }) => {
+                    (operand.with_sign(sign), Some(sign))
+                }
                 _ => {
-                    self.error(
+                    let error = self.error(
                         node.text_range(),
                         format!("`{operand}` has no bits to sign or to unsign"),
-                    )
-                    .ty
+                    );
+                    (error.ty, None)
                 }
             };
         }
@@ -189,7 +196,7 @@ impl Evaluator<'_> {
         {
             parts.signing = operand.sign();
         }
-        self.type_of_parts(parts, node.text_range())
+        (self.type_of_parts(parts, node.text_range()), None)
     }
 
     /// A keyword type key is a simple_type (§10.9, §A.2.2.1). Also accept
