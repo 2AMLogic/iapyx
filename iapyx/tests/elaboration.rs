@@ -5998,6 +5998,65 @@ endmodule"#,
     }
 }
 
+/// A string wider than the integer parameter it is given to keeps its low
+/// bytes: the bytes the width cannot hold are dropped at the left, a width
+/// that is not a multiple of eight keeps the low bits of the byte it cuts,
+/// and the parameter reads the bits with its own signing (IEEE 1364-2005
+/// §2.6.1; IEEE 1800-2017 §5.9). The bits are what Icarus Verilog 13.0
+/// and Verilator 5.050 print with `%h` for the same string literal in a
+/// parameter of the same width.
+#[test]
+fn a_string_keeps_its_low_bytes_in_an_integer_parameter() {
+    let found = systemverilog(
+        r#"module top;
+  localparam string S = "abcd";
+  localparam [7:0] B = S;
+  localparam [15:0] W = S;
+  localparam [11:0] N = "ab";
+  localparam [31:0] L = S;
+  localparam [63:0] X = S;
+  localparam byte Y = S;
+  localparam [0:0] Z = "ab";
+  localparam [23:0] T = S;
+  localparam [127:0] H = "abcdefghijklmnop";
+  localparam [129:0] V = "abcdefghijklmnopq";
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected, signed) in [
+        ("top.B", Vec4::from_u64(8, 0x64), false),
+        ("top.W", Vec4::from_u64(16, 0x6364), false),
+        ("top.N", Vec4::from_u64(12, 0x162), false),
+        ("top.L", Vec4::from_u128(32, 0x61626364), false),
+        ("top.X", Vec4::from_u128(64, 0x61626364), false),
+        ("top.Y", Vec4::from_u64(8, 0x64), true),
+        ("top.Z", Vec4::from_u64(1, 0), false),
+        ("top.T", Vec4::from_u64(24, 0x626364), false),
+        (
+            "top.H",
+            Vec4::from_u128(128, 0x6162636465666768696a6b6c6d6e6f70),
+            false,
+        ),
+        (
+            "top.V",
+            Vec4::from_value(130, &[0x6a6b6c6d6e6f7071, 0x6263646566676869, 0x1]),
+            false,
+        ),
+    ] {
+        let ObjKind::Param { value, .. } = &found.design.object(object(&found, name)).kind else {
+            panic!("{name} is not a parameter");
+        };
+        assert_eq!(
+            value.as_ref(),
+            Some(&Const::Int {
+                value: expected,
+                signed
+            }),
+            "{name}"
+        );
+    }
+}
+
 /// A string literal given whole to `$bits` or `$clog2` is the unsigned
 /// constant it stands for, eight bits a character (IEEE 1364-2005 §2.6.1,
 /// §17.11; IEEE 1800-2017 §5.9, §20.6.2): `$bits` gives its width and
