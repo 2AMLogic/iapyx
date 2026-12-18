@@ -3062,3 +3062,62 @@ fn an_increment_of_a_concatenation_is_lowered_as_icarus_reads_it() {
         }
     }
 }
+
+/// An operator assignment is of IEEE 1800 (§11.4.1) and not of
+/// Verilog-2005. Read as Verilog-2005, `x += 1;` is an error here and
+/// Verilator 5.054 reports a syntax error; Icarus Verilog 13.0 reads it
+/// under `-g2005` as it does under `-g2012`, which
+/// `elaboration-coverage.md` records.
+#[test]
+fn an_operator_assignment_requires_systemverilog() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "operator-assignment-verilog");
+    let program = "module top;\n  integer x;\n  initial x += 1;\nendmodule\n";
+    let parsed = Language::Verilog2005.parse(program);
+    assert!(
+        parsed.is_ok(),
+        "the parser reports: {}",
+        parsed.render("top.v")
+    );
+    let elaborated = elaborate(vec![SourceFile::new("top.v", parsed)], None);
+    let [diagnostic] = elaborated.diagnostics.as_slice() else {
+        panic!("one diagnostic, found {}", elaborated.render());
+    };
+    assert_eq!(diagnostic.code, Code::Syntax);
+    assert_eq!(diagnostic.message, "`+=` requires SystemVerilog");
+    assert_eq!(
+        elaborated.design.sources().text(diagnostic.loc.unwrap()),
+        Some("+=")
+    );
+    let source = work.path().join("case0.v");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in &references {
+        let mut command = Command::new(*simulator);
+        let (accepts, expected) = match *simulator {
+            "iverilog" => {
+                command
+                    .args(["-g2005", "-s", "top", "-o"])
+                    .arg(work.path().join("case0.vvp"));
+                (true, "")
+            }
+            _ => {
+                command.args([
+                    "--lint-only",
+                    "--default-language",
+                    "1364-2005",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]);
+                (false, "syntax error, unexpected '='")
+            }
+        };
+        let ran = command.arg(&source).output().expect("run the reference");
+        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert!(
+            ran.status.success() == accepts && printed.contains(expected),
+            "{simulator} {version} reads `x += 1` as Verilog-2005 otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+}

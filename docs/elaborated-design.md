@@ -410,12 +410,14 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `a++`, `--a` and `a--` as statements to `a = a + 1` and `a = a - 1` (IEEE
   1800 §11.4.1): the left-hand side is read again as the operand, the
   operation stands where the operator was written, and the same forms in
-  the header of a `for` lower the same way. An increment or a decrement
-  inside an expression, `y = x++`, is not read. Verilator 5.054 prints the
-  same for the two writings; Icarus Verilog 13.0 reads `/=`, `%=` and the
-  shift assignments otherwise than the assignments written out when the
-  right-hand side is wider, or signed and narrower, and refuses `{a, b}++`,
-  which
+  the header of a `for` lower the same way. Neither is of Verilog-2005:
+  read as Verilog-2005, the operator is an error, `` `+=` requires
+  SystemVerilog ``. An increment or a decrement inside an expression,
+  `y = x++`, is not read. Verilator 5.054 prints the same for the two
+  writings; Icarus Verilog 13.0 reads `/=`, `%=` and the shift assignments
+  otherwise than the assignments written out when the right-hand side is
+  wider, or signed and narrower, reads an operator assignment under
+  `-g2005`, and refuses `{a, b}++`, which
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records.
 

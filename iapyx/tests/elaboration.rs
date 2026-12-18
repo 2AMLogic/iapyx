@@ -3606,6 +3606,19 @@ fn operator_assignments_and_increments_lower_to_the_assignments_they_stand_for()
     assert_eq!(found.design.stmt_text(*init), "i = i + 1;");
     assert_eq!(found.design.stmt_text(*step), "i = i - 1;");
     assert_eq!(found.design.stmt_text(*body), "x = x + 1;");
+
+    // Neither is of Verilog-2005, where the operator is an error.
+    let verilog = plain("module top;\n  integer x;\n  initial x += 1;\nendmodule\n");
+    let [diagnostic] = verilog.diagnostics.as_slice() else {
+        panic!("{}", verilog.render());
+    };
+    assert_eq!(diagnostic.code, Code::Syntax);
+    assert_eq!(diagnostic.message, "`+=` requires SystemVerilog");
+    assert_eq!(
+        verilog.design.sources().text(diagnostic.loc.unwrap()),
+        Some("+=")
+    );
+    assert!(verilog.has_errors());
 }
 
 #[test]

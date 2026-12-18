@@ -12,8 +12,9 @@ use iapyx_value::Vec4;
 use super::expr::binary_op;
 use super::{Ctx, Elaborator};
 use crate::design::{
-    BinaryOp, Callee, CaseArm, CaseKind, Const, Delay, Edge, EventControl, Expr, ExprId, ExprKind,
-    Join, Loc, ProcdAssignKind, Scope, Section, Sensitivity, Stmt, StmtId, StmtKind, TimingControl,
+    BinaryOp, Callee, CaseArm, CaseKind, Code, Const, Delay, Edge, EventControl, Expr, ExprId,
+    ExprKind, Join, Loc, ProcdAssignKind, Scope, Section, Sensitivity, Stmt, StmtId, StmtKind,
+    TimingControl,
 };
 
 impl Elaborator<'_> {
@@ -464,7 +465,8 @@ impl Elaborator<'_> {
     /// The blocking assignment an operator assignment or an increment
     /// stands for (IEEE 1800 §11.4.1): the left-hand side `lhs` takes its
     /// own value with `op` applied to `value`, or to one when there is no
-    /// value. The operation stands where the `operator` was written.
+    /// value. The operation stands where the `operator` was written. Neither
+    /// is of Verilog-2005, where the operator is an error.
     fn stands_for(
         &mut self,
         ctx: Ctx,
@@ -475,6 +477,14 @@ impl Elaborator<'_> {
         value: Option<SyntaxNode>,
     ) -> StmtId {
         let loc = self.loc(node);
+        if !node.language().is_systemverilog() {
+            self.error(
+                Code::Syntax,
+                self.token_loc(operator),
+                format!("`{}` requires SystemVerilog", operator.text()),
+            );
+            return self.unread_stmt(loc);
+        }
         let current = self.lvalue_value(ctx, node);
         let rhs = match value {
             Some(value) => self.lower_expr(ctx, &value),
