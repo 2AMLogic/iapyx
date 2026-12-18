@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 26] = [
+const PROBES: [Probe; 25] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -94,11 +94,6 @@ const PROBES: [Probe; 26] = [
         section: "§10.9",
         construct: "mixed",
         source: "localparam int A[2] = '{1, default: 0};",
-    },
-    Probe {
-        section: "§10.9",
-        construct: "replication",
-        source: "localparam int A[4] = '{2{1, 2}};",
     },
     Probe {
         section: "§10.9",

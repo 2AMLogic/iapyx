@@ -12,6 +12,9 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-17
 
+- **PR #343**: feat(elab): evaluate $countbits in constant expressions
+- **PR #342**: fix(elab): type a select after a concatenation from its operands
+- **Issue #335** (closed): A select of a concatenation of two-state operands fills out-of-range positions with x
 - **PR #336**: feat(typing): iterate with foreach in constant functions
 - **PR #327**: feat(elab): evaluate bit-vector queries on packed constants
 - **PR #340**: refactor: share one cocotb build call between runner and profiler
