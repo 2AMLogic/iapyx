@@ -10845,6 +10845,121 @@ fn local_receiver_indices_are_validated_in_untaken_branches() {
     }
 }
 
+/// An index of a path in a statement a constant call does not run is
+/// checked for the names in it alone, whatever ends the path (IEEE 1800-2017
+/// §13.4.3). Verilator 5.054 accepts each of these. Icarus Verilog 13.0
+/// accepts those of a branch it does not take, and refuses the struct.
+#[test]
+fn an_index_in_an_untaken_branch_is_checked_for_names_alone() {
+    let scope = scope_of_sv(
+        "typedef enum { A, B, C } e_t; typedef struct { string text; } s_t; int i; \
+         function automatic int len(); string b[2]; if (0) return b[i].len(); \
+           if (0) return b[i + 1].len(); return 1; endfunction \
+         function automatic int next(); e_t a[2]; if (0) return a[i].next(); return 1; endfunction \
+         function automatic int bare(); e_t a[2]; if (0) return a[i].next; return 1; endfunction \
+         function automatic int member(); s_t s[2]; if (0) return s[i].text != \"\"; return 1; endfunction \
+         function automatic int query(); e_t a[2]; if (0) return a[i].num(); \
+           if (0) return a[i].num; return 1; endfunction \
+         function automatic int ends(); e_t a[2]; if (0) return a[i].first(); \
+           if (0) return a[i].last(); return 1; endfunction \
+         function automatic int element(); int c[2]; int d[2]; if (0) return c[i]; \
+           if (0) return c[i + 1]; if (0) return c[d[i]]; return 1; endfunction \
+         function automatic int store(); int c[2]; if (0) c[i] = 1; return 1; endfunction \
+         function automatic int after(); int c[2]; return 1; return c[i]; endfunction",
+    );
+    for call in [
+        "len()",
+        "next()",
+        "bare()",
+        "member()",
+        "query()",
+        "ends()",
+        "element()",
+        "store()",
+        "after()",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics).and_then(|value| value.to_i128()),
+            Some(1),
+            "{call}"
+        );
+        assert!(diagnostics.is_empty(), "{call}: {diagnostics:?}");
+    }
+}
+
+/// A name the scope does not know is an error in an index of a branch that
+/// is not run, whatever ends the path.
+#[test]
+fn an_unknown_name_in_an_index_is_reported_whatever_ends_the_path() {
+    for expression in [
+        "b[missing].len()",
+        "a[missing].next",
+        "s[missing].text",
+        "c[missing]",
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef enum {{ A, B, C }} e_t; typedef struct {{ string text; }} s_t; \
+             function automatic int bad(); string b[2]; e_t a[2]; s_t s[2]; int c[2]; \
+             if (0) return {expression}; return 1; endfunction"
+        ));
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, "bad()", &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("missing")),
+            "{expression}: {diagnostics:?}"
+        );
+    }
+}
+
+/// Where the statement runs, the evaluator reads the index, and a module
+/// variable there is reported as a bare read of it is. A type query reads
+/// the declared type alone.
+#[test]
+fn an_index_of_a_statement_a_constant_call_runs_needs_a_constant_value() {
+    let scope = scope_of_sv(
+        "typedef enum { A, B, C } e_t; typedef struct { string text; } s_t; int i; \
+         function automatic int len(); string b[2]; return b[i].len(); endfunction \
+         function automatic int next(); e_t a[2]; return a[i].next(); endfunction \
+         function automatic int bare(); e_t a[2]; return a[i].next; endfunction \
+         function automatic int member(); s_t s[2]; return s[i].text != \"\"; endfunction \
+         function automatic int element(); int c[2]; return c[i + 1]; endfunction \
+         function automatic int store(); int c[2]; c[i] = 1; return 1; endfunction \
+         function automatic int query(); e_t a[2]; return a[i].num(); endfunction",
+    );
+    for call in [
+        "len()",
+        "next()",
+        "bare()",
+        "member()",
+        "element()",
+        "store()",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, call, &mut diagnostics),
+            None,
+            "{call}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("`i` is a variable")),
+            "{call}: {:?}",
+            diagnostics.messages()
+        );
+    }
+    assert_eq!(eval_sv(&scope, "query()").to_i128(), Some(3));
+}
+
 #[test]
 fn method_arguments_must_be_values() {
     let scope = scope_of_sv(
@@ -11947,6 +12062,48 @@ fn bits_requires_a_bit_stream_type() {
         .messages()
         .iter()
         .any(|msg| msg.contains("bit-stream") && msg.contains("real")));
+}
+
+/// `$bits` of a net or a variable is the width of its declared type: the
+/// operand is typed and not evaluated (IEEE 1800-2017 §11.2.1, §20.6.2),
+/// alone, selected, concatenated, an unpacked array and an integer atom type.
+#[test]
+fn bits_of_a_net_or_a_variable_reads_the_declared_type() {
+    let scope = scope_of_sv(
+        "parameter W = 8; wire [7:0] n; logic [4:0] v; wire [W-1:0] wide; \
+         wire [3:0] a [0:2]; wire scalar; int i; byte b; time t; longint l;",
+    );
+    for (expression, bits) in [
+        ("$bits(n)", 8),
+        ("$bits(v)", 5),
+        ("$bits(wide)", 8),
+        ("$bits(n[3:1])", 3),
+        ("$bits({n, v})", 13),
+        ("$bits(n + v)", 8),
+        ("$bits(a)", 12),
+        ("$bits(a[1])", 4),
+        ("$bits(scalar)", 1),
+        ("$bits(i)", 32),
+        ("$bits(b)", 8),
+        ("$bits(t)", 64),
+        ("$bits(l)", 64),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::int(),
+            "{expression}"
+        );
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(bits),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "$bits(n) * 2").to_i128(), Some(16));
+    // The value of a net or a variable is not a constant expression.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "v", &mut diagnostics).is_none());
+    assert!(!diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
 }
 
 /// A system function that is not a constant one still has a type, so a
