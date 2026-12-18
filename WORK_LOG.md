@@ -12,6 +12,20 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-18
 
+- **Issue #277** (closed): Interface connections are not distributed over an array of module instances (§25.3)
+- **PR #287**: fix(names): distribute interface arrays over arrays of instances
+- **Issue #226** (closed): Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes
+- **PR #232**: fix: read a string literal's escapes with one decoder in every stage
+- **Issue #393** (closed): Share one PATH lookup for reference simulators in test helpers
+- **PR #412**: test: share one PATH lookup for the reference simulators
+- **PR #452**: feat(elab): read real generate case selectors and tighten headers
+- **Issue #450** (closed): Share the X/Z-to-zero bit conversion between typing and elaboration
+- **PR #457**: refactor(elab): share the x/z-to-zero collapse with typing
+- **PR #448**: feat(typing): read a relational comparison of two strings
+- **Issue #453** (closed): CI flake: actions/checkout cannot reach github.com on the CodeQL Analyze (rust) and Analyze (c-cpp) jobs
+- **Issue #451** (closed): CI flake in actions/checkout on the ARM preprocessor fuzz job
+- **Issue #443** (closed): typing: a byte read from a string is signed through getc and unsigned through an index (§6.16)
+- **PR #447**: fix(typing): read a string index as the signed byte getc returns
 - **PR #442**: feat(names): resolve the parameters of a configuration
 - **PR #444**: feat(elab): lower operator assignments and increments
 - **PR #441**: fix(names): report a configuration named as a cell-clause selection
