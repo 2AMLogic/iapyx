@@ -6436,6 +6436,115 @@ fn countbits_reports_an_unpacked_operand_the_same_in_a_constant_function() {
     }
 }
 
+/// System function names are case-sensitive (IEEE 1800-2017 §5.6.3): a
+/// constant system function is matched as written, in every family, inside a
+/// constant function and directly in a constant expression, and a name in
+/// another case is rejected at the call with the spelling as written.
+#[test]
+fn constant_system_functions_match_the_name_as_written() {
+    for (call, written, meant) in [
+        ("$COUNTONES(v)", "$COUNTONES", "$countones"),
+        ("$BITS(v)", "$BITS", "$bits"),
+        ("$CLOG2(8)", "$CLOG2", "$clog2"),
+        ("$SIZE(v)", "$SIZE", "$size"),
+        ("$RTOI(1.2)", "$RTOI", "$rtoi"),
+        ("$SIGNED(v)", "$SIGNED", "$signed"),
+        ("$LN(1)", "$LN", "$ln"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;\n  localparam [7:0] V = 8'h42;\n  function automatic int f(input [7:0] v);\n    return {call};\n  endfunction\n  localparam P = f(V);\nendmodule"
+        ));
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{call}: {}", found.render())
+        };
+        assert_eq!(
+            diagnostic.code,
+            Code::Parameter,
+            "{call}: {}",
+            found.render()
+        );
+        assert_eq!(
+            diagnostic.message,
+            format!("`{written}` is not a system function; did you mean `{meant}`?"),
+            "{call}: {}",
+            found.render()
+        );
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some(call),
+            "{call}"
+        );
+
+        // Directly in a constant expression the operand is the module's `V`.
+        let direct = call.replace("(v)", "(V)");
+        let found = systemverilog(&format!(
+            "module top;\n  localparam [7:0] V = 8'h42;\n  localparam P = {direct};\nendmodule"
+        ));
+        let [diagnostic] = found.diagnostics.as_slice() else {
+            panic!("{direct}: {}", found.render())
+        };
+        assert_eq!(diagnostic.severity, Severity::Error, "{direct}");
+        assert!(
+            diagnostic.message.contains(&format!("`{written}`")),
+            "{direct}: {}",
+            found.render()
+        );
+        assert_eq!(
+            found.design.sources().text(diagnostic.loc.unwrap()),
+            Some(direct.as_str()),
+            "{direct}"
+        );
+    }
+
+    let found = systemverilog(
+        r#"module top;
+  localparam [7:0] V = 8'h42;
+  function automatic int q_countones(input [7:0] v);
+    return $countones(v);
+  endfunction
+  function automatic int q_bits(input [7:0] v);
+    return $bits(v);
+  endfunction
+  function automatic int q_clog2();
+    return $clog2(8);
+  endfunction
+  function automatic int q_size(input [7:0] v);
+    return $size(v);
+  endfunction
+  function automatic int q_rtoi();
+    return $rtoi(1.2);
+  endfunction
+  function automatic int q_signed(input [7:0] v);
+    return $signed(v);
+  endfunction
+  function automatic int q_ln();
+    return $ln(1);
+  endfunction
+  localparam A = q_countones(V), B = q_bits(V), C = q_clog2(), D = q_size(V), E = q_rtoi(), F = q_signed(V), G = q_ln();
+  localparam H = $countones(V), I = $bits(V), J = $clog2(8);
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, value) in [
+        ("A", 2),
+        ("B", 8),
+        ("C", 3),
+        ("D", 8),
+        ("E", 1),
+        ("F", 66),
+        ("G", 0),
+        ("H", 2),
+        ("I", 8),
+        ("J", 3),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(value, 32, true)),
+            "top.{name}"
+        );
+    }
+}
+
 /// A parameter of the string type given to a bit-vector query is an error of
 /// the design at the operand: the operand shall be a fixed-size bit-stream
 /// type, which `string` is not (IEEE 1800-2017 §20.9, §11.4.14). Elaboration

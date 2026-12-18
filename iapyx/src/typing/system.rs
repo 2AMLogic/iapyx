@@ -300,22 +300,20 @@ impl Evaluator<'_> {
         if !FUNCTIONS.contains(&name.as_str()) {
             return self.non_constant_function(&name, &args, range, want);
         }
+        // System function names are case-sensitive (IEEE 1800-2017 §5.6.3),
+        // and a constant one is matched as written.
+        if written_name.strip_prefix('$') != Some(name.as_str()) {
+            return self.error(
+                range,
+                format!("`{written_name}` is not a system function; did you mean `${name}`?"),
+            );
+        }
         let result = if let Some(query) = BitQuery::from_name(&name) {
             if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
                 return self.error(diagnostic.range, diagnostic.message);
             }
             self.bit_query(query, &name, &args, range, want)
         } else if name == "countbits" {
-            // System function names are case-sensitive (IEEE 1800-2017
-            // §5.6.3), and this built-in is matched as written.
-            if written_name != "$countbits" {
-                return self.error(
-                    range,
-                    format!(
-                        "`{written_name}` is not a system function; did you mean `$countbits`?"
-                    ),
-                );
-            }
             if let Err(diagnostic) = BitQuery::validate_call(callee, call, written_name) {
                 return self.error(diagnostic.range, diagnostic.message);
             }
