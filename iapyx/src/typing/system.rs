@@ -23,6 +23,20 @@ fn int(number: i128) -> Evaluated {
     Evaluated::new(DataType::int(), Some(Value::int(number, 32, Sign::Signed)))
 }
 
+/// The type a system function gives its result in a constant expression,
+/// which elaboration reads beside the value: `int` for `$bits`, `$clog2`,
+/// `$countones` and `$countbits` (IEEE 1800-2017 §20.6, §20.8, §20.9; IEEE
+/// 1364-2005 §17.11), and one `logic` bit for `$onehot`, `$onehot0` and
+/// `$isunknown` (§20.9). `name` is the function's without its `$`. `None`
+/// for a function the typing layer types another way or not at all.
+pub(crate) fn constant_result_type(name: &str) -> Option<DataType> {
+    Some(match name {
+        "bits" | "clog2" | "countones" | "countbits" => DataType::int(),
+        "onehot" | "onehot0" | "isunknown" => DataType::logic(),
+        _ => return None,
+    })
+}
+
 /// The mathematical functions of two arguments.
 const TWO_ARGUMENTS: [&str; 3] = ["pow", "atan2", "hypot"];
 
@@ -809,11 +823,7 @@ impl Evaluator<'_> {
         let Some(bits) = self.integral_argument(name, &evaluated, range) else {
             return Evaluated::error();
         };
-        let result_type = if query == BitQuery::CountOnes {
-            DataType::int()
-        } else {
-            DataType::logic()
-        };
+        let result_type = constant_result_type(name).expect("the type of a bit-vector query");
         Evaluated::new(
             result_type,
             bits.map(|bits| {
