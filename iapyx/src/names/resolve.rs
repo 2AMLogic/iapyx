@@ -1042,6 +1042,42 @@ fn binsof_argument(node: &SyntaxNode) -> Option<SyntaxNode> {
     node.child_node(ARG_LIST)
 }
 
+/// The only child of `node` that is not trivia, when it is a node and
+/// there is no other.
+fn only_child(node: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut children = node
+        .children_with_tokens()
+        .filter(|element| !element.is_trivia());
+    match (children.next(), children.next()) {
+        (Some(SyntaxElement::Node(only)), None) => Some(only),
+        _ => None,
+    }
+}
+
+/// The one argument of an argument list `( ... )`, when the list holds
+/// nothing else between its parentheses: no second argument and no comma.
+fn only_argument(list: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut children = list
+        .children_with_tokens()
+        .filter(|element| !element.is_trivia());
+    match (
+        children.next(),
+        children.next(),
+        children.next(),
+        children.next(),
+    ) {
+        (
+            Some(SyntaxElement::Token(open)),
+            Some(SyntaxElement::Node(argument)),
+            Some(SyntaxElement::Token(close)),
+            None,
+        ) if open.kind() == LPAREN && argument.kind() == ARG && close.kind() == RPAREN => {
+            Some(argument)
+        }
+        _ => None,
+    }
+}
+
 /// A call written `name with (...)`: the selection of a bin that is the
 /// name of the item the bin belongs to, with its filter (IEEE 1800
 /// §19.5.1.1, §19.6.1.2). Returns where the name is written, the name, and
@@ -3901,12 +3937,13 @@ impl Builder {
             return;
         }
         // The argument is the coverpoint, or the coverpoint and a bin of it,
-        // and nothing else.
+        // and nothing else: the list holds one argument, which is the path
+        // alone, its white space and comments aside.
         let written = list.text().trim().to_owned();
-        let whole = written
-            .strip_prefix('(')
-            .and_then(|inner| inner.strip_suffix(')'))
-            .is_some_and(|inner| inner.trim() == path.text().trim());
+        let whole = only_argument(list)
+            .and_then(|argument| only_child(&argument))
+            .and_then(|expression| only_child(&expression))
+            .is_some_and(|alone| alone == path);
         if !whole || parsed.segments.len() > 2 || parsed.links.contains(&Link::Scope) {
             self.error(
                 file,
