@@ -423,30 +423,23 @@ fn selection(suite: &Path) -> Vec<Test> {
         .collect()
 }
 
-/// The version a reference prints, read as `tools/oracle/pin.rs` reads it.
-fn reported_version(name: &str, stdout: &str) -> Option<String> {
-    let label = match name {
-        "iverilog" => "Icarus Verilog version ",
-        _ => "Verilator ",
-    };
-    let at = stdout.find(label)? + label.len();
-    stdout[at..].split_whitespace().next().map(str::to_owned)
-}
-
 /// A reference: the binary its variable names, else the first one on `PATH`,
 /// when it reports the version `tools/oracle/pins.toml` pins: the record
 /// holds for that version and no other. `None` when it cannot be run or
 /// reports another version, which fails the test with `IAPYX_REQUIRE_ORACLES`
 /// set and skips it otherwise.
-fn oracle(name: &str, version_flag: &str, variable: &str) -> Option<PathBuf> {
+fn oracle(name: &str, variable: &str) -> Option<PathBuf> {
     let program = env::var_os(variable)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(name));
-    let output = Command::new(&program).arg(version_flag).output().ok()?;
+    let output = Command::new(&program)
+        .arg(oracle_pin::version_flag(name))
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
-    let reported = reported_version(name, &String::from_utf8_lossy(&output.stdout));
+    let reported = oracle_pin::reported_version(name, &String::from_utf8_lossy(&output.stdout));
     let pinned = oracle_pin::pinned_version(name);
     if reported.as_deref() != Some(pinned.as_str()) {
         if env::var_os("IAPYX_REQUIRE_ORACLES").is_some() {
@@ -878,8 +871,8 @@ fn every_selected_test_has_its_recorded_outcome_in_iapyx_and_both_references() {
         return;
     };
     let (Some(icarus_binary), Some(verilator_binary)) = (
-        oracle("iverilog", "-V", "IAPYX_CONFORMANCE_IVERILOG"),
-        oracle("verilator", "--version", "IAPYX_CONFORMANCE_VERILATOR"),
+        oracle("iverilog", "IAPYX_CONFORMANCE_IVERILOG"),
+        oracle("verilator", "IAPYX_CONFORMANCE_VERILATOR"),
     ) else {
         eprintln!("skipped: Icarus Verilog or Verilator is not on PATH at the pinned version");
         assert!(
@@ -1420,7 +1413,7 @@ fn the_counts_of_the_states_are_one_sentence() {
 #[test]
 fn a_reference_s_version_is_read_from_its_banner() {
     assert_eq!(
-        reported_version(
+        oracle_pin::reported_version(
             "iverilog",
             "Icarus Verilog version 13.0 (stable) (v13_0)\nCopyright ...\n"
         )
@@ -1428,8 +1421,12 @@ fn a_reference_s_version_is_read_from_its_banner() {
         Some("13.0")
     );
     assert_eq!(
-        reported_version("verilator", "Verilator 5.054 2026-11-01 rev vUNKNOWN\n").as_deref(),
+        oracle_pin::reported_version("verilator", "Verilator 5.054 2026-11-01 rev vUNKNOWN\n")
+            .as_deref(),
         Some("5.054")
     );
-    assert_eq!(reported_version("iverilog", "nothing here\n"), None);
+    assert_eq!(
+        oracle_pin::reported_version("iverilog", "nothing here\n"),
+        None
+    );
 }

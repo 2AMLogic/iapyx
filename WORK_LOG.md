@@ -12,6 +12,14 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-18
 
+- **PR #370**: fix(elab): sign extend a real converted to a value wider than 128 bits
+- **Issue #362** (closed): elab: a negative real converted to an integral value wider than 128 bits is zero extended, not sign extended
+- **PR #364**: feat(names): resolve external methods of nested classes in their declaring scope
+- **PR #366**: fix(typing): reject a mis-cased constant system function name
+- **Issue #347** (closed): The shared constant evaluator accepts a mis-cased system function name except for $countbits
+- **PR #365**: feat(typing): resolve SystemVerilog type references in declarations
+- **PR #351**: fix(elab): read the state type of every concatenation operand
+- **Issue #341** (closed): A select after a concatenation reads `x` outside it for two-state operands that are not names of a constant
 - **PR #360**: fix(elab): print X or Z for a value with some unknown bits
 - **Issue #356** (closed): elab: the probe prints x for a value with some unknown bits where both references print X
 - **PR #361**: fix(typing): give a size cast the signedness of its operand
