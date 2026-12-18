@@ -12,6 +12,11 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-18
 
+- **PR #442**: feat(names): resolve the parameters of a configuration
+- **PR #444**: feat(elab): lower operator assignments and increments
+- **PR #441**: fix(names): report a configuration named as a cell-clause selection
+- **PR #437**: feat(typing): read a string as an operand of a concatenation
+- **Issue #439** (closed): Diagnose configuration names used as cell-clause selections
 - **PR #438**: feat(names): resolve the names inside a configuration
 - **PR #430**: feat(elab): read keyed and replicated assignment patterns
 - **PR #435**: fix(names): accept a comment inside the parentheses of binsof
