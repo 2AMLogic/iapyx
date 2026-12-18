@@ -938,14 +938,47 @@ fn an_empty_string_literal_stays_empty_where_a_string_is_wanted() {
 /// A cast converts the self-determined value to the type it names: a size is
 /// a vector of that many bits with the signedness of the operand, a signing
 /// keeps the width, and `const'` is the operand's own type.
+///
+/// A real operand of a size cast is outside what IEEE 1800-2017 §6.24.1
+/// defines, as it casts an integral expression: Icarus Verilog 13.0 refuses
+/// the cast, `Cast base expression must be a vector type.`, and Verilator
+/// 5.054 rounds the real to the nearest integer (IEEE 1364-2005 §4.8.2) and
+/// reads that integer signed. The cast is read as Verilator reads it, as the
+/// elaboration evaluator does
+/// (`tests/elaboration.rs::size_casts_give_the_low_bits_of_the_operand_with_its_signedness`).
 #[test]
 fn casts_convert_to_the_cast_type() {
     let scope = scope_of_sv(
-        "typedef logic [7:0] byte_t; localparam real R = 3.7; localparam [7:0] V = 8'hA5; \
-         localparam signed [7:0] S = -8'sd1; localparam int I = -1;",
+        "typedef logic [7:0] byte_t; localparam real R = 3.7, NEGATIVE = -0.5; \
+         localparam [7:0] V = 8'hA5; localparam signed [7:0] S = -8'sd1; localparam int I = -1;",
     );
     assert_eq!(typed_sv(&scope, "int'(R)"), DataType::int());
     assert_eq!(eval_sv(&scope, "int'(R)").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "int'(NEGATIVE)").to_i128(), Some(-1));
+    for (real, rounded, negative, half) in [("R", 4, false, 2), ("NEGATIVE", -1, true, 0)] {
+        let cast = format!("4'({real})");
+        assert_eq!(
+            typed_sv(&scope, &cast),
+            DataType::vector(4, Sign::Signed),
+            "{real}"
+        );
+        assert_eq!(eval_sv(&scope, &cast).to_i128(), Some(rounded), "{real}");
+        assert_eq!(
+            eval_sv(&scope, &format!("{cast} < 0")),
+            bit_value(negative),
+            "{real}"
+        );
+        assert_eq!(
+            eval_sv(&scope, &format!("{cast} / 2")).to_i128(),
+            Some(half),
+            "{real}"
+        );
+    }
+    assert_eq!(
+        typed_sv(&scope, "12'(NEGATIVE)"),
+        DataType::vector(12, Sign::Signed)
+    );
+    assert_eq!(eval_sv(&scope, "12'(NEGATIVE)").to_i128(), Some(-1));
     assert_eq!(
         typed_sv(&scope, "4'(V)"),
         DataType::vector(4, Sign::Unsigned)
@@ -1060,8 +1093,8 @@ fn a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function() {
 #[test]
 fn a_size_cast_of_a_negative_real_is_extended_with_ones_beyond_128_bits() {
     let scope = scope_of_sv("localparam real R = -2.5; localparam real H = -0.5;");
-    // The signedness of a size cast of a real is issue #359's question; the
-    // bits do not depend on it.
+    // The bits do not depend on the signedness, which
+    // `casts_convert_to_the_cast_type` reads.
     assert_eq!(typed_sv(&scope, "200'(R)").bit_width(), Some(200));
     let hex_of = |text: &str| hex(&eval_sv(&scope, text));
     // All ones above the low bits of -3, of -2 and of -1.

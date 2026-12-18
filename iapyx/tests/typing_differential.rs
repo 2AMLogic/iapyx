@@ -1888,6 +1888,84 @@ fn size_casts_in_constant_functions_match_verilator() {
     );
 }
 
+/// A size cast of a real operand, alone, compared and divided, in a
+/// parameter initializer and in a constant function. IEEE 1800-2017 §6.24.1
+/// casts an integral expression, and a real is none: Icarus Verilog 13.0
+/// refuses the cast, `Cast base expression must be a vector type.`, and
+/// Verilator 5.054 rounds the real to the nearest integer (IEEE 1364-2005
+/// §4.8.2) and reads that integer signed. So only Verilator checks these
+/// expressions, and `docs/typing-coverage.md` records the disagreement.
+const SIZE_CASTS_OF_REALS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam real sr_negative = -0.5; localparam real sr_positive = 3.7;",
+    functions: "function automatic integer sc_real_value(input real v); return 4'(v); endfunction \
+                function automatic integer sc_real_negative(input real v); return 4'(v) < 0; endfunction \
+                function automatic integer sc_real_half(input real v); return 4'(v) / 2; endfunction",
+};
+
+/// The size casts of a real of [`SIZE_CASTS_OF_REALS`].
+fn size_cast_of_real_cases() -> Vec<Case> {
+    [
+        "4'(sr_negative)",
+        "4'(sr_negative) < 0",
+        "4'(sr_negative) / 2",
+        "12'(sr_negative) < 0",
+        "12'(sr_negative) / 2",
+        "4'(sr_positive)",
+        "4'(sr_positive) < 0",
+        "4'(sr_positive) / 2",
+        "4'(-0.5) < 0",
+        "4'(0.5) / 2",
+        "sc_real_value(sr_negative)",
+        "sc_real_negative(sr_negative)",
+        "sc_real_half(sr_negative)",
+        "sc_real_value(sr_positive)",
+        "sc_real_negative(sr_positive)",
+        "sc_real_half(sr_positive)",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
+#[test]
+fn size_casts_of_a_real_operand_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "the run compares a size cast of a real operand with Verilator",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "sizecasts-reals");
+    let cases = size_cast_of_real_cases();
+    let source = module(&SIZE_CASTS_OF_REALS, &cases);
+    let output = run_verilator(&dir, "sizecastsreals", &source);
+    let (mismatches, comparisons) = compare(
+        "verilator",
+        &SIZE_CASTS_OF_REALS,
+        &cases,
+        &source,
+        &output,
+        true,
+    );
+    eprintln!(
+        "{comparisons} comparisons of a size cast of a real operand, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
 /// The methods of a string and of an enum value in constant expressions
 /// (IEEE 1800-2017 §6.16.3 to §6.16.12, §6.19.4). Icarus Verilog 13.0 reads
 /// `len` alone of them, so the rest is compared with Verilator 5.054 alone.
