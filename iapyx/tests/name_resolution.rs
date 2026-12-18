@@ -6162,6 +6162,155 @@ fn a_nested_class_does_not_reach_an_outer_instance_member_through_a_path_or_a_me
     )));
 }
 
+// The `static` that lets a nested class read a member of its outer class by
+// name is the class-item qualifier (IEEE 1800 §8.9, §8.10): it stands before
+// `function` or `task` and before `var`, a visibility qualifier or the type
+// of a property. The lifetime `static` (§6.21) stands after `function` or
+// `task`, or after `var` or `const` (A.2.1.1), and does not make the member
+// static: the bare name is reported at the reference as for any other
+// instance member (§8.23).
+#[test]
+fn a_static_lifetime_does_not_make_a_member_of_an_outer_class_static() {
+    let nested = |member: &str, body: &str| {
+        format!(
+            "class C; {member}\n  class D; function int f(); {body} endfunction endclass endclass\n"
+        )
+    };
+    let through = |name: &str, what: &str| {
+        format!(
+            "`{name}` is a {what} of the class `C`, which a nested class reads through an object: a nested class has no handle to an instance of its outer class, so a name that is not static does not name it ({name})"
+        )
+    };
+    let lifetime =
+        "`g` is a method of the class `C`, which cannot have a static lifetime: `static` after `function` or `task` is the lifetime, and the `static` of a static method stands before it (g)";
+    // The qualifier: each member is static, and the nested class reads it by
+    // its name.
+    for (program, name) in [
+        (
+            nested(
+                "static function int g(); return 1; endfunction",
+                "return g();",
+            ),
+            "g",
+        ),
+        (nested("static task g(); endtask", "g(); return 1;"), "g"),
+        (nested("static int q;", "return q;"), "q"),
+        (nested("static var int q;", "return q;"), "q"),
+        (nested("local static int q;", "return q;"), "q"),
+    ] {
+        let design = resolve(&program);
+        clean(&design);
+        let member = design.symbols_of(body(&design, "C"))[name];
+        assert_eq!(target(&design, name), Target::Symbol(member), "{program}");
+    }
+    // The lifetime after `function` or `task`: the method is not static, so
+    // the call by name is reported, and the lifetime itself is (§6.21).
+    for (program, call) in [
+        (
+            nested(
+                "function static int g(); return 1; endfunction",
+                "return g();",
+            ),
+            "g();",
+        ),
+        (nested("task static g(); endtask", "g(); return 1;"), "g();"),
+    ] {
+        let declared = program.lines().next().unwrap().find("static").unwrap() + 1;
+        let called = program.lines().nth(1).unwrap().find(call).unwrap() + 1;
+        let design = resolve(&program);
+        assert_eq!(
+            rendered(&design),
+            [
+                format!("t.sv:1:{declared}: error: {lifetime}"),
+                format!("t.sv:2:{called}: error: {}", through("g", "method")),
+            ],
+            "{program}"
+        );
+    }
+    // An `automatic` lifetime is legal and is no qualifier either.
+    one_error_at(
+        &nested(
+            "function automatic int g(); return 1; endfunction",
+            "return g();",
+        ),
+        2,
+        "g();",
+        &[through("g", "method")],
+    );
+    // The lifetime after `var` or `const`: the property is not static.
+    for property in ["var static int q = 1;", "const static int q = 1;"] {
+        one_error_at(
+            &nested(property, "return q;"),
+            2,
+            "q;",
+            &[through("q", "property")],
+        );
+    }
+}
+
+// A method of a class does not take a static lifetime (IEEE 1800 §6.21):
+// `static` after `function` or `task` is reported at the lifetime, in a
+// declaration, in a constructor and in an `extern` prototype. The same
+// lifetime is legal in a task or a function of a module, and `automatic` is
+// legal in a class.
+#[test]
+fn a_method_of_a_class_cannot_have_a_static_lifetime() {
+    let message = |name: &str, class: &str| {
+        format!(
+            "`{name}` is a method of the class `{class}`, which cannot have a static lifetime: `static` after `function` or `task` is the lifetime, and the `static` of a static method stands before it ({name})"
+        )
+    };
+    for (program, at, name, class) in [
+        (
+            "class C; function static int g(); return 1; endfunction endclass\n",
+            "static",
+            "g",
+            "C",
+        ),
+        (
+            "class C; task static g(); endtask endclass\n",
+            "static",
+            "g",
+            "C",
+        ),
+        (
+            "class C; function static new(); endfunction endclass\n",
+            "static",
+            "new",
+            "C",
+        ),
+        (
+            "class C; extern function static int g(); endclass\n",
+            "static",
+            "g",
+            "C",
+        ),
+        // The qualifier before `function` does not excuse the lifetime after it.
+        (
+            "class C; static function static int g(); return 1; endfunction endclass\n",
+            "static int g",
+            "g",
+            "C",
+        ),
+        (
+            "class C; class D; task static t(); endtask endclass endclass\n",
+            "static",
+            "t",
+            "D",
+        ),
+    ] {
+        one_error_at(program, 1, at, &[message(name, class)]);
+    }
+    clean(&resolve(concat!(
+        "module top; function static int g(); static int n = 0; return n; endfunction\n",
+        "task static t(); endtask endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "class C; function automatic int g(); return 1; endfunction endclass\n",
+        "class D; static function automatic int g(); return 1; endfunction endclass\n",
+    )));
+}
+
 // An escaped nested class name is the name its symbol is declared under.
 #[test]
 fn an_escaped_nested_class_name_is_named_through_its_outer_class() {

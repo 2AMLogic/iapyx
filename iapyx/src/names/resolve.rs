@@ -25,7 +25,7 @@ use super::symbol::{
 };
 use super::{
     opens_scope, path, Design, ElementId, FileId, InstanceId, Reference, ScopeId, Site, SymbolId,
-    Target, ROOT,
+    Target, TextRange, ROOT,
 };
 
 /// Why a name was not found.
@@ -1003,6 +1003,37 @@ fn method_argument_mismatch(
     None
 }
 
+/// Whether the declaration of a class item carries the class-item qualifier
+/// `static` (IEEE 1800 §8.9, §8.10), which makes its member static. The
+/// lifetime `static` (§6.21) is the keyword in its other use, and is not the
+/// qualifier: in a data declaration it stands after `const` or `var`
+/// (A.2.1.1), `var static int q`, and in a method after `function` or
+/// `task` (A.1.4), inside the declaration the qualifier is on.
+fn has_static_qualifier(declaration: &SyntaxNode) -> bool {
+    let mut data_declaration = false;
+    declaration
+        .children_with_tokens()
+        .filter(|part| !part.is_trivia())
+        .any(|part| {
+            let qualifier = part.kind() == KW_static && !data_declaration;
+            data_declaration |=
+                matches!(part.kind(), KW_const | KW_var) || part.kind().is_lifetime();
+            qualifier
+        })
+}
+
+/// The range of the `static` lifetime a method declares after `function`
+/// or `task` (IEEE 1800 §6.21, A.1.4), when it declares one.
+fn static_lifetime(method: &SyntaxNode) -> Option<TextRange> {
+    method
+        .children_with_tokens()
+        .filter(|part| !part.is_trivia())
+        .nth(1)?
+        .into_token()
+        .filter(|token| token.kind() == KW_static)
+        .map(|token| token.text_range())
+}
+
 impl Builder {
     fn tables(&self) -> Tables<'_> {
         Tables {
@@ -1069,6 +1100,7 @@ impl Builder {
         self.resolve_type_members();
         self.resolve_targets();
         self.check_recursion();
+        self.check_method_lifetimes();
         self.build_instances();
         for scope in other {
             self.resolve_names(scope);
@@ -3150,6 +3182,8 @@ impl Builder {
     /// declares it, so its code reads a property of that class through an
     /// object, or reads a static one by name (IEEE 1800 §8.23): a bare name
     /// that is a non-static property of an enclosing class is an error.
+    /// A member is static by the class-item qualifier `static` (§8.9,
+    /// §8.10), not by the lifetime of the same spelling (§6.21).
     fn check_outer_instance_property(
         &mut self,
         scope: ScopeId,
@@ -3200,16 +3234,14 @@ impl Builder {
             return;
         };
         // The declaration is the declarator; the qualifiers are on the
-        // declaration that holds it.
+        // declaration that holds it. The `static` that makes the member
+        // static is the class-item qualifier of that declaration, not the
+        // lifetime written after `function`, `task`, `var` or `const`.
         let range = self.symbols[symbol].node.text_range();
         let is_static = self.elements[owner].node.descendants().any(|holder| {
-            matches!(
-                holder.kind(),
-                VAR_DECL | FUNCTION_DECL | TASK_DECL | CLASS_METHOD
-            ) && holder.text_range().contains(range.start)
-                && holder
-                    .children_with_tokens()
-                    .any(|part| part.kind() == KW_static)
+            matches!(holder.kind(), VAR_DECL | CLASS_METHOD)
+                && holder.text_range().contains(range.start)
+                && has_static_qualifier(&holder)
         });
         if is_static {
             return;
@@ -3227,6 +3259,40 @@ impl Builder {
                 "`{name}` is a {what} of the class `{class}`, which a nested class reads through an object: a nested class has no handle to an instance of its outer class, so a name that is not static does not name it ({name})"
             ),
         );
+    }
+
+    /// A method of a class does not take a static lifetime (IEEE 1800
+    /// §6.21): `static` after `function` or `task` is the lifetime, where
+    /// the `static` of a static method stands before (§8.10). The lifetime
+    /// is reported where it is written, and the method is read as declared.
+    fn check_method_lifetimes(&mut self) {
+        for symbol in 0..self.symbols.len() {
+            let declared = &self.symbols[symbol];
+            if !matches!(declared.kind, SymbolKind::Function | SymbolKind::Task) {
+                continue;
+            }
+            let Some(class) = self.scopes[declared.scope]
+                .element
+                .filter(|&element| self.elements[element].kind == ElementKind::Class)
+            else {
+                continue;
+            };
+            let Some(at) = static_lifetime(&declared.node) else {
+                continue;
+            };
+            let (file, name, class) = (
+                declared.file,
+                declared.name.clone(),
+                self.elements[class].name.clone(),
+            );
+            self.error(
+                file,
+                at,
+                format!(
+                    "`{name}` is a method of the class `{class}`, which cannot have a static lifetime: `static` after `function` or `task` is the lifetime, and the `static` of a static method stands before it ({name})"
+                ),
+            );
+        }
     }
 
     fn resolve_path(
