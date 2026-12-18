@@ -484,16 +484,17 @@ pub(crate) fn convert_string_bits(bytes: &[u8], width: u32) -> Vec4 {
     Value::byte_string_bits(&bytes[start..]).resized(width, Sign::Unsigned)
 }
 
-/// Every `x` and `z` of a two-state conversion becomes `0` (IEEE 1800-2017
+/// Every `x` and `z` becomes a `0`, each known bit kept (IEEE 1800-2017
 /// §6.3.2: a two-state type holds no other value).
-fn collapse_unknown(bits: &Vec4) -> Vec4 {
-    let mut converted = Vec4::zero(bits.width());
-    for i in 0..bits.width() {
-        if bits.bit(i) == Bit::One {
-            converted.set_bit(i, Bit::One);
-        }
-    }
-    converted
+pub(crate) fn collapse_unknown(bits: &Vec4) -> Vec4 {
+    let ones: Vec<u64> = bits
+        .one_plane()
+        .iter()
+        .zip(bits.zero_plane())
+        .map(|(one, zero)| one & !zero)
+        .collect();
+    let zeros: Vec<u64> = ones.iter().map(|one| !one).collect();
+    Vec4::from_planes(bits.width(), &zeros, &ones)
 }
 
 /// The bytes of an integral value, most significant first, without the
@@ -543,7 +544,7 @@ impl core::fmt::Display for Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{convert_bits, convert_string_bits, Value};
+    use super::{collapse_unknown, convert_bits, convert_string_bits, Value};
     use crate::typing::data_type::{DataType, RealType};
     use iapyx_value::{Bit, Sign};
 
@@ -703,6 +704,55 @@ mod tests {
             "00001001"
         );
         assert_eq!(convert_bits(bits, 3, Sign::Signed, true).to_string(), "001");
+    }
+
+    #[test]
+    fn collapsed_unknown_bits_keep_the_known_ones_in_every_lane() {
+        let mixed = iapyx_value::Vec4::parse(&format!("xz{}x{}z0", "1".repeat(30), "1".repeat(30)))
+            .unwrap();
+        assert_eq!(mixed.width(), 65);
+        assert_eq!(mixed.lanes(), 2);
+        assert!(!mixed.is_two_state());
+        let collapsed = collapse_unknown(&mixed);
+        assert_eq!(collapsed.width(), 65);
+        assert!(collapsed.is_two_state());
+        assert_eq!(
+            collapsed.to_string(),
+            format!("00{}0{}00", "1".repeat(30), "1".repeat(30))
+        );
+        let ones = (2..=62)
+            .filter(|&i| i != 32)
+            .fold(0u64, |ones, i| ones | (1 << i));
+        assert_eq!(collapsed.one_plane(), [ones, 0].as_slice());
+        assert_eq!(collapsed.zero_plane(), [!ones, 1].as_slice());
+    }
+
+    #[test]
+    fn collapsed_unknown_bits_cover_an_unknown_sign_bit_and_no_bits() {
+        for sign_bit in ["x", "z"] {
+            let unknown_sign = iapyx_value::Vec4::parse(&format!("{sign_bit}1")).unwrap();
+            assert_eq!(
+                convert_bits(&unknown_sign, 8, Sign::Signed, false).to_string(),
+                format!("{sign_bit}{}1", sign_bit.repeat(6))
+            );
+            assert_eq!(
+                convert_bits(&unknown_sign, 8, Sign::Signed, true).to_string(),
+                "00000001"
+            );
+            assert_eq!(
+                convert_bits(&unknown_sign, 8, Sign::Unsigned, true).to_string(),
+                "00000001"
+            );
+            assert_eq!(
+                convert_bits(&unknown_sign, 1, Sign::Signed, true).to_string(),
+                "1"
+            );
+        }
+        let empty = collapse_unknown(&iapyx_value::Vec4::zero(0));
+        assert_eq!(empty.width(), 0);
+        assert!(empty.is_two_state());
+        assert_eq!(empty, iapyx_value::Vec4::zero(0));
+        assert_eq!(convert_bits(&empty, 0, Sign::Signed, true), empty);
     }
 
     #[test]
