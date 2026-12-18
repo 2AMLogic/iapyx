@@ -13,6 +13,7 @@ use crate::typing::evaluator::{checked_total, checked_width, Context, Evaluated,
 use crate::typing::expr::{
     class_of, integral_bits, real_of, signs_together, truth_of, wildcard_eq, Class, Index,
 };
+use crate::typing::literal::MAX_WIDTH;
 use crate::typing::value::Value;
 
 /// The type of `i ? j : k`: a real when a branch is one, a string when both
@@ -1019,75 +1020,74 @@ impl Evaluator<'_> {
             zero_replication: ctx.zero_replication,
             ..SELF
         };
-        // Each operand is read once; how they are joined follows from whether
-        // one of them is a string.
-        let mut read = Vec::with_capacity(operands.len());
-        let mut string = false;
-        let mut bits = 0u128;
-        for operand in &operands {
-            if is_unsized_literal(operand) {
-                return self.error(
-                    operand.text_range(),
-                    "an operand of a concatenation shall be sized",
-                );
-            }
-            let evaluated = self.value_of_element(operand, at, want);
+        let mut read = Vec::new();
+        let mut width = 0u32;
+        for (i, operand) in operands.iter().enumerate() {
+            let evaluated = self.concat_operand(operand, at, want);
             if evaluated.ty == DataType::Error {
                 return Self::poison();
             }
-            if evaluated.ty.bit_width().is_none() {
-                if evaluated.ty == DataType::String {
-                    string = true;
-                } else {
-                    return self.error(
-                        operand.text_range(),
-                        format!(
-                            "an operand of a concatenation shall be integral, and this is a {}",
-                            evaluated.ty
-                        ),
-                    );
+            let part = evaluated.ty.bit_width();
+            read.push(evaluated);
+            let remaining = &operands[i + 1..];
+            if let Some(part) = part {
+                width = width.saturating_add(part);
+                if width <= MAX_WIDTH {
+                    continue;
+                }
+                // A later string can still make this prefix fit by dropping
+                // zero bytes. Check types before retaining any more values.
+                let mut string = false;
+                for operand in remaining {
+                    match self.value_of_element(operand, at, false).ty {
+                        DataType::String => {
+                            string = true;
+                            break;
+                        }
+                        DataType::Error => return Self::poison(),
+                        _ => (),
+                    }
+                }
+                if !string {
+                    return self.error(node.text_range(), "the concatenation is too wide");
                 }
             }
-            // Bound the operands as they are read, so an oversized
-            // concatenation is rejected before the rest are evaluated. An
-            // integral operand counts its width and a string its bytes.
-            bits = bits.saturating_add(match (&evaluated.ty, &evaluated.value) {
-                (DataType::String, Some(Value::Str(bytes))) => bytes.len() as u128 * 8,
-                (ty, _) => u128::from(ty.bit_width().unwrap_or(0)),
-            });
-            if bits > u128::from(crate::typing::literal::MAX_WIDTH) {
-                return if string || evaluated.ty == DataType::String {
-                    match checked_total(bits, "the concatenation") {
-                        Err(message) => self.error(node.text_range(), message),
-                        Ok(()) => Self::poison(),
-                    }
-                } else {
-                    self.error(node.text_range(), "the concatenation is too wide")
-                };
-            }
-            read.push(evaluated);
+            let joined = self.joined(node, read, remaining, at, want);
+            return self.selected(joined, node, ctx, want);
         }
-        let inner = if string {
-            self.joined(node, read)
-        } else {
-            self.concatenated(node, read)
-        };
-        self.selected(inner, node, ctx, want)
+        let packed = self.concatenated(read, width);
+        self.selected(packed, node, ctx, want)
+    }
+
+    fn concat_operand(&mut self, operand: &SyntaxElement, at: Context, want: bool) -> Evaluated {
+        if is_unsized_literal(operand) {
+            return self.error(
+                operand.text_range(),
+                "an operand of a concatenation shall be sized",
+            );
+        }
+        let evaluated = self.value_of_element(operand, at, want);
+        if !evaluated.ty.is_integral()
+            && !matches!(evaluated.ty, DataType::String | DataType::Error)
+        {
+            return self.error(
+                operand.text_range(),
+                format!(
+                    "an operand of a concatenation shall be integral, and this is a {}",
+                    evaluated.ty
+                ),
+            );
+        }
+        evaluated
     }
 
     /// Integral operands joined into one unsigned vector, the first operand
     /// the most significant.
-    fn concatenated(&mut self, node: &SyntaxNode, read: Vec<Evaluated>) -> Evaluated {
-        let mut width = 0u32;
+    fn concatenated(&self, read: Vec<Evaluated>, width: u32) -> Evaluated {
         let mut parts = Vec::with_capacity(read.len());
         let mut element = ElementType::Bit;
         let mut known = true;
         for evaluated in read {
-            let part = evaluated.ty.bit_width().expect("an integral operand");
-            let Ok(sum) = checked_width(width.saturating_add(part), "the concatenation") else {
-                return self.error(node.text_range(), "the concatenation is too wide");
-            };
-            width = sum;
             // The state of the vector is the state each operand gives it,
             // as `concatenated_two_state` reads it; a number literal standing
             // as an operand is four-state whatever its digits.
@@ -1118,10 +1118,23 @@ impl Evaluator<'_> {
     /// 1800-2017 §6.16): a string as it stands, and an integral value as an
     /// assignment converts it to a string, its bytes without the zero
     /// bytes. The characters are bounded as the bits of a value are.
-    fn joined(&mut self, node: &SyntaxNode, read: Vec<Evaluated>) -> Evaluated {
-        let mut bytes: Vec<u8> = Vec::new();
+    fn joined(
+        &mut self,
+        node: &SyntaxNode,
+        prefix: Vec<Evaluated>,
+        remaining: &[SyntaxElement],
+        at: Context,
+        want: bool,
+    ) -> Evaluated {
+        let mut bytes = Vec::new();
         let mut known = true;
-        for evaluated in read {
+        let rest = remaining
+            .iter()
+            .map(|operand| self.concat_operand(operand, at, want));
+        for evaluated in prefix.into_iter().chain(rest) {
+            if evaluated.ty == DataType::Error {
+                return Self::poison();
+            }
             let Some(value) = evaluated.value else {
                 known = false;
                 continue;
@@ -1129,7 +1142,7 @@ impl Evaluator<'_> {
             let Value::Str(part) = value.convert_to(&DataType::String) else {
                 unreachable!("an integral value converts to a string")
             };
-            let bits = u128::from(bytes.len() as u64 + part.len() as u64) * 8;
+            let bits = (bytes.len() as u128 + part.len() as u128) * 8;
             if let Err(message) = checked_total(bits, "the concatenation") {
                 return self.error(node.text_range(), message);
             }
@@ -1138,24 +1151,75 @@ impl Evaluator<'_> {
         Evaluated::new(DataType::String, known.then_some(Value::Str(bytes)))
     }
 
-    /// A string a replication repeats `count` times, as a vector of a
-    /// replication is repeated: the characters are bounded as the bits of a
-    /// value are.
-    fn repeated(&mut self, inner: Evaluated, count: i128, node: &SyntaxNode) -> Evaluated {
+    /// Repeat a string by an integral count, which need only have a value
+    /// when evaluating the replication.
+    fn repeated(
+        &mut self,
+        inner: Evaluated,
+        count: &SyntaxElement,
+        node: &SyntaxNode,
+        want: bool,
+    ) -> Evaluated {
+        let evaluated = self.value_of_element(count, SELF, want);
+        if evaluated.ty == DataType::Error {
+            return Self::poison();
+        }
+        if !evaluated.ty.is_integral() {
+            return self.error(
+                count.text_range(),
+                format!("`{}` is not an integer", evaluated.ty),
+            );
+        }
+        let Some(Value::Int(bits, sign)) = evaluated.value else {
+            return if want {
+                self.error(
+                    count.text_range(),
+                    "a replication count in a constant expression shall have a value",
+                )
+            } else {
+                Evaluated::new(DataType::String, None)
+            };
+        };
+        if !bits.is_two_state() {
+            return self.error(
+                count.text_range(),
+                "a replication count shall not contain x or z",
+            );
+        }
+        if sign.is_signed() && bits.width() > 0 && bits.bit(bits.width() - 1) == Bit::One {
+            return self.error(
+                count.text_range(),
+                "a replication count shall not be negative",
+            );
+        }
         let Some(Value::Str(bytes)) = inner.value else {
             return Evaluated::new(DataType::String, None);
         };
-        // The whole product is checked: a count past what the bits can hold
-        // is as much over the widest value as one just past it.
-        let bits = u128::from(bytes.len() as u64)
-            .checked_mul(count as u128)
-            .and_then(|bytes| bytes.checked_mul(8))
+        if bytes.is_empty() {
+            return Evaluated::new(DataType::String, Some(Value::Str(bytes)));
+        }
+        // Ignore leading zero limbs, but never narrow a significant bit.
+        let count = bits
+            .one_plane()
+            .iter()
+            .rev()
+            .try_fold(0u128, |n, &word| {
+                n.checked_mul(1u128 << 64)?.checked_add(u128::from(word))
+            })
             .unwrap_or(u128::MAX);
-        if let Err(message) = checked_total(bits, "the replication") {
+        let Some(width) = count.checked_mul(bytes.len() as u128 * 8) else {
+            return self.error(
+                node.text_range(),
+                format!("the replication would be wider than the limit of {MAX_WIDTH} bits"),
+            );
+        };
+        if let Err(message) = checked_total(width, "the replication") {
             return self.error(node.text_range(), message);
         }
-        let copies = usize::try_from(count).unwrap_or(usize::MAX);
-        Evaluated::new(DataType::String, Some(Value::Str(bytes.repeat(copies))))
+        Evaluated::new(
+            DataType::String,
+            Some(Value::Str(bytes.repeat(count as usize))),
+        )
     }
 
     /// `{i {j, ..., k}}`: the count and the operands are self-determined; the
@@ -1181,25 +1245,37 @@ impl Evaluator<'_> {
             SyntaxElement::Node(inner) if inner.kind() == SyntaxKind::CONCAT => inner.clone(),
             _ => return self.error(inner.text_range(), "the replication has no concatenation"),
         };
-        // The list is read first: a replication of strings takes an integral
-        // count that is not constant (IEEE 1800-2017 §11.4.12.2), where a
-        // packed one needs a constant count.
-        let inner = self.concat(
-            &inner,
-            Context {
-                zero_replication: true,
-                ..SELF
-            },
-            want,
-        );
+        let at = Context {
+            zero_replication: true,
+            ..SELF
+        };
+        // With literal operands the count determines the type: a constant
+        // count gives a packed vector, a runtime count a string (§6.16).
+        let literal_list = operands_of(&inner);
+        let literals =
+            node.language().is_systemverilog() && literal_list.iter().all(is_string_literal);
+        let constant_count = if literals {
+            match self.probe_constant(|probe| probe.index_element(count)) {
+                Ok(value) => value,
+                Err(error) => return error,
+            }
+        } else {
+            None
+        };
+        let inner = if literals && constant_count.is_none() {
+            self.joined(&inner, Vec::new(), &literal_list, at, want)
+        } else {
+            self.concat(&inner, at, want)
+        };
         if inner.ty == DataType::Error {
             return Self::poison();
         }
-        let is_string = inner.ty == DataType::String;
-        let count_index = match count {
-            SyntaxElement::Node(count) if is_string => self.index_for(count, want),
-            _ => self.index_element(count),
-        };
+        if inner.ty == DataType::String {
+            let repeated = self.repeated(inner, count, node, want);
+            return self.selected(repeated, node, ctx, want);
+        }
+        let count_index =
+            constant_count.unwrap_or_else(|| self.in_constant_scope().index_element(count));
         let count = match count_index {
             Index::Known { number, .. } if number >= 0 => number,
             Index::Known { .. } => {
@@ -1207,10 +1283,6 @@ impl Evaluator<'_> {
                     count.text_range(),
                     "a replication count shall not be negative",
                 );
-            }
-            Index::Unknown if is_string => {
-                let repeated = Evaluated::new(DataType::String, None);
-                return self.selected(repeated, node, ctx, want);
             }
             Index::Unknown => {
                 return self.error(count.text_range(), "a replication count shall be constant");
@@ -1227,10 +1299,6 @@ impl Evaluator<'_> {
                 node.text_range(),
                 "a select of a replication with a zero count",
             );
-        }
-        if is_string {
-            let repeated = self.repeated(inner, count, node);
-            return self.selected(repeated, node, ctx, want);
         }
         let DataType::Vector(unit) = inner.ty else {
             return Self::poison();
@@ -1313,6 +1381,18 @@ impl Evaluator<'_> {
         let typical = values.get(1).unwrap_or(&values[0]);
         self.eval_element(typical, at, want)
     }
+}
+
+/// A string literal, including one surrounded by grouping parentheses.
+fn is_string_literal(operand: &SyntaxElement) -> bool {
+    let mut expr = match operand {
+        SyntaxElement::Token(token) => return token.kind() == SyntaxKind::STRING,
+        SyntaxElement::Node(node) => ast::expr_of(node.clone()),
+    };
+    while let Some(ast::Expr::Node(ast::ExprKind::Paren(paren))) = expr {
+        expr = paren.inner().and_then(ast::expr_of);
+    }
+    matches!(expr, Some(ast::Expr::Str(_)))
 }
 
 /// Whether an operand shall be sized to stand in a concatenation: a decimal

@@ -1253,9 +1253,13 @@ A concatenation with an operand of the string type is a string (IEEE
 1800-2017 §6.16, §11.4.12): each operand is converted to a string as an
 assignment converts it, a string as it stands and an integral value as its
 bytes without the zero bytes, and the characters are joined in
-order. A replication repeats them, and the characters are bounded as the
-bits of a value are. The result initializes a string, is read by the
-methods of a string and compares as a string, and reaches an integral
+order. The width limit applies to the bytes left after conversion. A string
+replication accepts an integral variable as its count. A literal such as
+`"Q"` gives a string in `{n{"Q"}}` when `n` is a variable and a packed
+value when the count is constant (Table 6-9). Zero copies of a string give
+the empty string. The evaluator diagnoses a count containing X or Z.
+The result initializes a string, is read by the methods of a string and
+compares as a string, and reaches an integral
 target only by an explicit conversion, as a value of the string type does
 (§6.16, §10.8). A parameter with no written type takes the type of its
 value (IEEE 1364-2005 §3.11; IEEE 1800-2017 §6.20.2), which is `string`
@@ -1275,7 +1279,7 @@ a local or an argument carries the string to it.
 | `{16'h6100, S}` and `localparam string T = 16'h6100;` | aborts as above; and refuses the assignment: `The expression '16'd24832' cannot be implicitly cast to the target type.` | `aab`, and `a`: a byte that is 0 gives no character, wherever it stands | `aab`, and `a` |
 | `{E, "x"}`, `{S, E}` and `{E}`, each in a parameter with no written type | 16 bits `0078`, 24 bits `616200` and 8 bits `00`: the empty string is one NUL byte | 8 bits `78`, 16 bits `6162` and no bit | the strings `x`, `ab` and the empty string |
 | `{S, "c"}[23:16]` | a syntax error: it reads no select after a concatenation | rejects: `Illegal bit or array select; type does not have a bit range, or bad dimension: data type is 'string'` | an error at the select: `` `string` has no bits to select `` |
-| `{0{S}}` in a parameter initializer | refuses: `Concatenation repeat may not be zero in this context.` | the empty string | an error at the replication: `a replication count shall be positive` (§11.4.12.1) |
+| `{0{S}}` in a parameter initializer | refuses: `Concatenation repeat may not be zero in this context.` | the empty string | the empty string |
 | `{S, "c"}` compared with `"abc"` and with `{"a", "bc"}` in a parameter initializer | `1` and `1`, as vectors of one width | `1` and `1`, as strings | `1` and `1` |
 | `int'({S, "c"})` | `6382179` | `6382179` | `6382179`, a cast to an integral type keeping the low bytes (§6.24.1) |
 | `24'({S, "c"})` | refuses it: `Cast base expression must be a vector type.` | stops with `Internal Error: ../V3Number.cpp: Number operation called with non-logic (double or string) argument` | `24'h616263` |

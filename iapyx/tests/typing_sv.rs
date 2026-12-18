@@ -11890,7 +11890,19 @@ fn a_string_concatenation_is_bounded_as_a_value_is() {
     assert_eq!(length("Both.len()", &mut diagnostics), Some(131072));
     assert_eq!(length("Twice.len()", &mut diagnostics), Some(131072));
     assert!(diagnostics.all().is_empty(), "{:?}", diagnostics.all());
+    for text in [
+        "{Both, 8'h00}",
+        "{8'h00, Both}",
+        "{1048576'd0, 8'h00, Both}",
+    ] {
+        assert_eq!(eval_sv(&scope, text), eval_sv(&scope, "Both"), "{text}");
+    }
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "{1048576'd0, 8'h00}", &mut diagnostics).is_none());
+    assert_eq!(diagnostics.messages(), ["the concatenation is too wide"]);
     for (text, what, bits) in [
+        ("{Both, 8'h41}", "the concatenation", 8 * 131073),
+        ("{8'h41, Both}", "the concatenation", 8 * 131073),
         ("{A, B, \"c\"}", "the concatenation", 8 * 131073),
         ("{131073{E}}", "the replication", 8 * 131073),
         ("{131073{A}}", "the replication", 8_u128 * 131073 * 65536),
@@ -13150,22 +13162,83 @@ fn a_partial_byte_of_an_integral_operand_is_padded_at_the_high_end() {
 /// `string` without a value; a packed one still needs a constant count.
 #[test]
 fn a_string_replication_with_a_runtime_count_is_typed_without_a_value() {
-    let scope = scope_of_sv("int n; string v;");
-    let mut shown = Diagnostics::new();
-    let ty = typed_sv_diags(&scope, "{n{v}}", &mut shown);
-    assert_eq!(ty, DataType::String, "{:?}", shown.all());
-    // A list of literals alone is a packed value, so its count is constant.
-    assert_eq!(typed_sv(&scope, "{n{\"Q\"}}"), DataType::Error);
-    let mut diagnostics = Diagnostics::new();
-    assert!(eval_sv_diags(&scope, "{n{8'h41}}", &mut diagnostics).is_none());
-    assert!(
-        diagnostics
-            .errors()
-            .iter()
-            .any(|error| error.message.contains("`n` is a variable")),
-        "{:?}",
-        diagnostics.all()
+    let scope = scope_of_sv(
+        "int n; string v; localparam N = 2; function automatic int k(); return 3; endfunction",
     );
+    for text in [
+        "{n{v}}",
+        "{n{\"Q\"}}",
+        "{n+1{\"Q\", (\"R\")}}",
+        "{$urandom(){\"Q\"}}",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, text, &mut diagnostics),
+            DataType::String,
+            "{text}"
+        );
+        assert!(diagnostics.is_empty(), "{text}: {:?}", diagnostics.all());
+    }
+    for (text, width) in [("{N{\"Q\"}}", 16), ("{k(){\"Q\"}}", 24)] {
+        assert_eq!(
+            typed_sv(&scope, text),
+            DataType::vector(width, Sign::Unsigned)
+        );
+    }
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "{n{8'h41}}", &mut diagnostics),
+        DataType::Error
+    );
+    assert!(diagnostics.errors()[0]
+        .message
+        .contains("`n` is a variable"));
+    one_error_at(
+        "function automatic int packed_count(int n); return {n{8'h41}}; endfunction localparam T = packed_count(2);",
+        "n",
+        "is a variable",
+    );
+    one_error_at("int n; localparam T = {n{\"Q\"}};", "n", "is a variable");
+}
+
+#[test]
+fn a_string_replication_count_is_checked_before_building_the_string() {
+    let decl = "localparam string S = \"X\";";
+    for count in [
+        "128'h8000_0000_0000_0000_0000_0000_0000_0000",
+        "129'h1_0000_0000_0000_0000_0000_0000_0000_0000",
+    ] {
+        let expr = format!("{{{count}{{S}}}}");
+        one_error_at(
+            &format!("{decl} localparam T = {expr};"),
+            &expr,
+            "the replication would be",
+        );
+    }
+    for count in ["1'bx", "1'bz"] {
+        one_error_at(
+            &format!("{decl} localparam T = {{{count}{{S}}}};"),
+            count,
+            "x or z",
+        );
+    }
+}
+
+#[test]
+fn a_string_replication_can_produce_an_empty_string() {
+    let scope = scope_of_sv(
+        "localparam string S = \"X\"; localparam T = {0{S}}; localparam U = {129'd2{S}}; \
+         localparam string E = \"\"; localparam V = {129'h1_0000_0000_0000_0000_0000_0000_0000_0000{E}}; \
+         function automatic int copies(int n, string s); string t = {n{s}}; return t.len(); endfunction \
+         function automatic int letters(int n, string expected); string t = {n{\"Q\"}}; return t == expected; endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "T").as_str(), Some(""));
+    assert_eq!(eval_sv(&scope, "U").as_str(), Some("XX"));
+    assert_eq!(eval_sv(&scope, "V").as_str(), Some(""));
+    assert_eq!(eval_sv(&scope, "copies(0, S)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "copies(1, S)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "letters(3, \"QQQ\")").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "letters(0, \"\")").to_i128(), Some(1));
 }
 
 /// Only `<`, `<=`, `>` and `>=` of strings are reported as a relational
