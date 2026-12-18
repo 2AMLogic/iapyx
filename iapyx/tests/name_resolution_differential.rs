@@ -3437,7 +3437,7 @@ fn bind_disagreements_with_verilator_follow_the_standard() {
                     "bind v sub s(1);\n",
                 ),
                 verilator: "",
-                ours: &["`v` is declared in the compilation unit"],
+                ours: &["`v` is a variable, not an instance of a module or an interface"],
             },
             Port {
                 name: "a_module_bound_into_an_interface",

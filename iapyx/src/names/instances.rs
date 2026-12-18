@@ -362,7 +362,11 @@ impl Builder {
             if parent == ROOT {
                 continue;
             }
-            siblings.sort_by_key(|&id| self.declaration_key(id));
+            // index_scopes lists each element's scopes in ScopeId order.
+            siblings.sort_by_key(|&id| {
+                let instance = &self.instances[id];
+                (instance.scope, instance.name.as_str())
+            });
         }
         let mut order = Vec::with_capacity(self.instances.len());
         let mut stack = vec![ROOT];
@@ -431,21 +435,5 @@ impl Builder {
                 }
             }
         }
-    }
-
-    /// Where an instance comes among those of its parent: the scope that
-    /// declares it, and its name there.
-    fn declaration_key(&self, id: InstanceId) -> (usize, String) {
-        let instance = &self.instances[id];
-        let Some(symbol) = instance.symbol else {
-            return (0, instance.name.clone());
-        };
-        let declaration = &self.symbols[symbol];
-        let scopes = &self.elements[instance.element.expect("only `$root` has no element")].scopes;
-        let scope = scopes
-            .iter()
-            .position(|&scope| scope == declaration.scope)
-            .unwrap_or(scopes.len());
-        (scope, declaration.name.clone())
     }
 }

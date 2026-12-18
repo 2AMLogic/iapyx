@@ -8127,7 +8127,7 @@ fn a_bind_target_scope_is_a_module_or_an_interface() {
         ),
         (
             "logic v;\nmodule top; endmodule\nbind v sub s(1);",
-            "`v` is declared in the compilation unit: a `bind` directive does not see the declarations of `$unit` (§23.11)",
+            "`v` is a variable, not an instance of a module or an interface: a bind target instance shall be one (§23.11)",
         ),
         (
             "bind nosuch sub s(a);",
@@ -8502,6 +8502,19 @@ fn a_target_instance_is_read_as_a_hierarchical_name_written_at_the_directive() {
     ));
     clean(&design);
     assert!(has_instance(&design, "top.c.x"));
+    // Lexical lookup reaches $unit before searching the enclosing instances.
+    for target in ["c", "cpu: c"] {
+        let design = resolve(&format!(
+            "logic c;\nmodule other; endmodule\nmodule cpu; endmodule\n\
+             module leaf; bind {target} other x(); endmodule\n\
+             module top; cpu c(); leaf u(); endmodule\n"
+        ));
+        one_error(
+            &design,
+            &["`c` is a variable, not an instance of a module or an interface"],
+        );
+        assert!(!has_instance(&design, "top.c.x"));
+    }
     // Through a generate block, as an element of an instance array and as
     // the whole array; the second form names one instance, so the list is
     // that of the first form.
@@ -8542,7 +8555,7 @@ fn a_bind_target_instance_is_an_instance_of_a_module_or_an_interface() {
         (
             format!("{preamble}logic q;\nmodule top; cpu c1(), c2(); endmodule\nbind q sub s(1);\n"),
             "q sub",
-            "`q` is declared in the compilation unit: a `bind` directive does not see the declarations of `$unit` (§23.11)",
+            "`q` is a variable, not an instance of a module or an interface: a bind target instance shall be one (§23.11)",
         ),
         (
             format!("{preamble}program pg; endprogram\nmodule top; cpu c1(), c2(); endmodule\nbind pg sub s(1);\n"),
@@ -8647,7 +8660,8 @@ fn the_instances_a_bind_places_are_in_the_order_of_the_tree() {
         "module sub(input x); endmodule\n",
         "module cpu; logic a; sub2 t(); endmodule\n",
         "module sub2; endmodule\n",
-        "module top; cpu c1(), c2(); endmodule\n",
+        "module wide; if (1) begin : g logic q; end endmodule\n",
+        "module top; wide a(); cpu c1(), c2(); if (1) begin : g sub2 aa(); end endmodule\n",
         "bind cpu sub s(a);\n",
         "bind top.c1 sub2 u();\n",
     ));
@@ -8662,8 +8676,8 @@ fn the_instances_a_bind_places_are_in_the_order_of_the_tree() {
             .map(|(id, _)| design.instance_path(id).join("."))
             .collect::<Vec<_>>(),
         vec![
-            "", "top", "top.c1", "top.c1.s", "top.c1.t", "top.c1.u", "top.c2", "top.c2.s",
-            "top.c2.t",
+            "", "top", "top.a", "top.c1", "top.c1.s", "top.c1.t", "top.c1.u", "top.c2", "top.c2.s",
+            "top.c2.t", "top.aa",
         ]
     );
 }

@@ -768,7 +768,7 @@ standard:
 |---|---|---|
 | `bind cpu sub s(q)` where `$unit` declares `q` | "Declarations present or imported into $unit are not visible in the bind statement" (§23.11). | Accept |
 | `bind prog sub s(a)` and `bind pk sub s(a)` for a program and a package | "A bind target scope shall be a module or an interface" (§23.11). | Accept |
-| `bind nosuch sub s(a)` and `bind v sub s(1)` for a variable `v` | The target scope is a module or an interface; another name is reported where it is named (§23.11). | Accept |
+| `bind nosuch sub s(a)` and `bind v sub s(1)` for a variable `v` | An unknown target is reported at its name. The compilation-unit variable is visible there but cannot be a target instance (§23.8, §23.11). | Accept |
 | `bind bus sub s(a)` binding a module into an interface `bus` | The instantiation shall be an interface or a checker instantiation (Syntax 23-9). | Accept |
 | `bind cpu: c1, c2 sub s(a);` | "If a bind_target_instance_list is present, the bind_instantiation is only inserted into the specified instances of the target scope" (§23.11). | Reject, `Unsupported: Bind with instance list` |
 | `bind $root.top.c1 sub s(a);` | A target instance is a `hierarchical_identifier constant_bit_select` (Syntax 23-9), read as any hierarchical name is. | Reject, `syntax error` |
@@ -804,4 +804,4 @@ rule tests only.
   class probes and the checker probes are checked against Verilator alone,
   as Icarus Verilog reads no interface port, no nested class and no
   checker and no `bind`; the other rules rest on the standard and on the
-probes.
+  probes.

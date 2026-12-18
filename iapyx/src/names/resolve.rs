@@ -674,8 +674,8 @@ struct Tables<'a> {
     scopes: &'a [Scope],
     elements: &'a [DesignElement],
     symbols: &'a [Symbol],
-    /// Whether the names of a `bind` directive are being read, which do
-    /// not see the declarations of the compilation unit (IEEE 1800 §23.11).
+    /// Whether lookup is reading the actual ports or parameters of a bind
+    /// instantiation from the target (IEEE 1800 §23.11).
     hide_unit: bool,
 }
 
@@ -1054,7 +1054,7 @@ impl Builder {
             scopes: &self.scopes,
             elements: &self.elements,
             symbols: &self.symbols,
-            hide_unit: self.in_bind != InBind::None,
+            hide_unit: self.in_bind == InBind::Target,
         }
     }
 
@@ -2841,15 +2841,11 @@ impl Builder {
         let single = parsed.segments.len() == 1 && parsed.segments[0].selects.is_empty();
         if single && target.is_none() && found.is_empty() && other.is_empty() {
             reported.clear();
-            let declared = self.scopes[self.unit].symbols.contains_key(&text);
-            let message = if declared {
-                format!(
-                    "`{text}` is declared in the compilation unit: a `bind` directive does not see the declarations of `$unit` (§23.11)"
-                )
-            } else {
-                format!("`{text}` is not declared: {BIND_TARGET}")
-            };
-            self.error(file, node.text_range(), message);
+            self.error(
+                file,
+                node.text_range(),
+                format!("`{text}` is not declared: {BIND_TARGET}"),
+            );
         }
         self.diagnostics.extend(reported);
         for (what, mut readings) in other {

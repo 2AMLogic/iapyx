@@ -99,9 +99,7 @@ pub(super) struct BindTarget {
     pub reference: Option<Reference>,
 }
 
-/// What names of a `bind` directive are being read (IEEE 1800 §23.11). Its
-/// names do not see the declarations of the compilation unit, and the
-/// order of declarations does not apply to them.
+/// Which part of a `bind` directive is being read (IEEE 1800 §23.11).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InBind {
     None,
