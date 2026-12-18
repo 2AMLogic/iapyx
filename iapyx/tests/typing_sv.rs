@@ -11798,7 +11798,10 @@ fn an_index_of_a_string_reads_the_byte_that_getc_returns() {
         ("S[-1]", "S.getc(-1)"),
         ("S[64'h1_0000_0001]", "S.getc(64'h1_0000_0001)"),
         ("S[64'h1_ffff_ffff]", "S.getc(64'h1_ffff_ffff)"),
-        ("S[64'hxxxx_xxxx_0000_0001]", "S.getc(64'hxxxx_xxxx_0000_0001)"),
+        (
+            "S[64'hxxxx_xxxx_0000_0001]",
+            "S.getc(64'hxxxx_xxxx_0000_0001)",
+        ),
         ("S['1]", "S.getc('1)"),
         ("H[2]", "H.getc(2)"),
     ] {
