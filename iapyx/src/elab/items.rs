@@ -223,9 +223,9 @@ impl Elaborator<'_> {
             let name = value.child_text(NAME).map(str::to_owned);
             // A positional override is the expression itself; a named one
             // holds it in its parentheses. A data type, an assignment
-            // pattern or a call of a constant function stands in its place;
-            // the value it gives is read onto the child's parameter, and no
-            // expression is lowered here.
+            // pattern, a cast or a call of a constant function stands in its
+            // place; the value it gives is read onto the child's parameter,
+            // and no expression is lowered here.
             let expression = value
                 .child_node(DATA_TYPE)
                 .or_else(|| ast::exprs(&value).next())
@@ -239,6 +239,7 @@ impl Elaborator<'_> {
                         && !written
                             .descendants()
                             .any(|node| node.kind() == ASSIGN_PATTERN)
+                        && !casts(written)
                         && !calls_a_function(written)
                 })
                 .map(|expr| self.lower_expr(ctx, &expr));
@@ -661,6 +662,15 @@ fn strength_of(kind: SyntaxKind) -> Option<Strength> {
         KW_weak0 | KW_weak1 => Strength::Weak,
         _ => return None,
     })
+}
+
+/// Whether an expression casts, at its top or inside: its value is known
+/// to the hierarchy pass and read onto the parameter it overrides, so no
+/// expression is lowered for it.
+fn casts(written: &SyntaxNode) -> bool {
+    std::iter::once(written.clone())
+        .chain(written.descendants())
+        .any(|node| node.kind() == CAST_EXPR)
 }
 
 /// Whether an expression calls a function of the design, at its top or

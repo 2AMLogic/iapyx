@@ -80,6 +80,10 @@ pub trait Constants {
         None
     }
 
+    /// Whether a bare name can be a value expression. A named type parameter
+    /// is handled first. A width's constancy is checked at the use site.
+    fn has_value_name(&self, name: &str) -> bool;
+
     /// Size of a type-only query involving a specparam (IEEE 1800 §20.6.2).
     fn specparam_bits(
         &mut self,
@@ -1603,22 +1607,25 @@ fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<(Vec
 /// whatever its digits (§5.7).
 fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
     let cast = iapyx_syntax::ast::CastExpr::from_syntax(node.clone());
-    let type_text = cast
+    let mut elements = cast
         .syntax()
         .children_with_tokens()
+        .filter(|element| !element.is_trivia());
+    let type_text = elements
+        .by_ref()
         .take_while(|element| element.kind() != APOSTROPHE)
-        .filter_map(|element| match element {
-            SyntaxElement::Token(token) if !token.is_trivia() => Some(token.text().to_owned()),
-            SyntaxElement::Node(inner) => Some(inner.text().to_owned()),
-            _ => None,
+        .map(|element| match element {
+            SyntaxElement::Token(token) => token.text().to_owned(),
+            SyntaxElement::Node(inner) => inner.text().to_owned(),
         })
         .collect::<Vec<_>>()
         .join(" ");
-    let Some(inner) = cast
-        .syntax()
-        .child_node(PAREN_EXPR)
-        .and_then(|p| p.children().next())
-    else {
+    // The operand is the parenthesized expression after the apostrophe,
+    // which is not the first one when the size is parenthesized, `(W+1)'(x)`.
+    let Some(inner) = elements.find_map(|element| match element {
+        SyntaxElement::Node(paren) if paren.kind() == PAREN_EXPR => paren.children().next(),
+        _ => None,
+    }) else {
         return (Value::Error, false);
     };
     let type_name = type_text.trim();
@@ -1639,6 +1646,21 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
         .and_then(|ty| ty.width())
         .map(|bits| u32::try_from(bits).unwrap_or(u32::MAX))
         .or_else(|| integer.as_ref().and_then(param::ResolvedType::width));
+    // A size cast, `N'(x)`, is neither a named type nor a keyword. Its size
+    // is read first: one that is not a positive constant integer is an
+    // error at the size, and the operand is not read.
+    let size = if named.is_none() && integer.is_none() {
+        cast_size(cx, node)
+    } else {
+        None
+    };
+    let size = match size {
+        Some(size) => match cast_width(cx, &size) {
+            Some(width) => Some(width),
+            None => return (Value::Error, false),
+        },
+        None => None,
+    };
     let (operand, operand_two_state) = prepare_expr(cx, &inner, true);
     if let Some(ty) = named {
         // Convert a literal to the named type just as in a parameter assignment.
@@ -1646,6 +1668,9 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
         let resolved = param::ResolvedType::cast_type(cx, node, &ty);
         let value = param::convert(cx, value, &resolved, node);
         return (value.clone(), resolved.two_state() && known(&value));
+    }
+    if let Some(width) = size {
+        return (size_cast(cx, &inner, operand, width), false);
     }
     let mut operand_two_state = operand_two_state && matches!(type_name, "signed" | "unsigned");
     let value = operand
@@ -1668,6 +1693,95 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
         }
         ("string", value, _) => (param::to_string(cx, value, node, "a string cast"), false),
         _ => (unsupported(cx, node, "this cast"), false),
+    }
+}
+
+/// The size a cast writes before its apostrophe, `N'(x)` (IEEE 1800
+/// §6.24.1): the one expression that stands there when it names a value
+/// and not a type.
+fn cast_size(cx: &impl Constants, node: &SyntaxNode) -> Option<SyntaxNode> {
+    let before: Vec<SyntaxElement> = node
+        .children_with_tokens()
+        .take_while(|element| element.kind() != APOSTROPHE)
+        .filter(|element| !element.is_trivia())
+        .collect();
+    let [SyntaxElement::Node(size)] = before.as_slice() else {
+        return None;
+    };
+    if !iapyx_syntax::ast::is_expr(size) {
+        return None;
+    }
+    // Leave a name without a value declaration to the type-cast path.
+    if single_name(size).is_some_and(|name| !cx.has_value_name(&name)) {
+        return None;
+    }
+    Some(size.clone())
+}
+
+const CAST_SIZE: &str =
+    "the size of a size cast shall be a positive constant integer (IEEE 1800 §6.24.1)";
+
+/// The bits a size cast gives: a positive constant integer, as wide as the
+/// widest select or concatenation the evaluator reads. `None` once an error
+/// is reported at the size.
+fn cast_width(cx: &mut impl Constants, size: &SyntaxNode) -> Option<u32> {
+    let value = eval(cx, size);
+    match &value {
+        Value::Error => return None,
+        Value::Int(bits, sign) if bits.gt(&Vec4::zero(1), *sign) == Bit::One => {}
+        _ => {
+            invalid(cx, size, CAST_SIZE);
+            return None;
+        }
+    }
+    match integer_operand(&value) {
+        Some(width) if width <= i128::from(MAX_SELECT_WIDTH) => Some(width as u32),
+        _ => {
+            unsupported(cx, size, "a size cast wider than 2^22 bits");
+            None
+        }
+    }
+}
+
+/// `N'(x)`: the `N` bits of `x`, with the signedness of `x` (IEEE 1800
+/// §6.24.1). `x` is read as the right side of an assignment to `N` bits is
+/// (IEEE 1364-2005 §5.5.2): at least `N` bits wide, and never narrower
+/// than its own width. The result takes its low `N` bits. A real is
+/// rounded to the nearest integer, away from zero at a half, and is
+/// signed (IEEE 1364-2005 §4.8.2). A string literal is its bytes as an
+/// unsigned value (IEEE 1364-2005 §2.6.1; IEEE 1800 §5.9).
+fn size_cast(cx: &mut impl Constants, inner: &SyntaxNode, operand: Prepared, width: u32) -> Value {
+    match operand {
+        Prepared::StringLiteral(bytes) => Value::Int(
+            packed_string(&bytes).resized(width, Sign::Unsigned),
+            Sign::Unsigned,
+        ),
+        Prepared::Value(Value::Real(real)) => {
+            Value::Int(Vec4::from_real(width, real, false), Sign::Signed)
+        }
+        Prepared::Value(value @ (Value::Str(_) | Value::Type(_) | Value::Array { .. })) => invalid(
+            cx,
+            inner,
+            &format!(
+                "the operand of a size cast shall be an integral value (IEEE 1800 §6.24.1), and this is {}",
+                kind(&value)
+            ),
+        ),
+        operand => match operand.evaluate(Some(width)) {
+            Value::Int(bits, sign) => Value::Int(bits.resized(width, sign), sign),
+            value => value,
+        },
+    }
+}
+
+/// What a value of a kind a construct cannot read is, for its diagnostic.
+fn kind(value: &Value) -> &'static str {
+    match value {
+        Value::Real(_) => "a real",
+        Value::Str(_) => "a string",
+        Value::Type(_) => "a type",
+        Value::Array { .. } => "an unpacked array",
+        Value::Int(..) | Value::Error => "an integer",
     }
 }
 
@@ -1863,6 +1977,116 @@ fn count_bits(cx: &mut impl Constants, call: &iapyx_syntax::ast::Call) -> Value 
     )
 }
 
+/// `$signed(x)` and `$unsigned(x)`: the bits of `x`, read at the width of
+/// `x` and with that signedness (IEEE 1364-2005 §5.5.2; IEEE 1800-2017
+/// §11.7). A string literal is the unsigned constant it stands for (IEEE
+/// 1364-2005 §2.6.1).
+///
+/// The result has the type of `x` with that signedness (IEEE 1800-2017
+/// §11.7), so it is two-state when `x` has a two-state type and holds no `x`
+/// or `z`.
+fn sign_function(
+    cx: &mut impl Constants,
+    callee: &iapyx_syntax::ast::PathExpr,
+    call: &iapyx_syntax::ast::Call,
+    name: &str,
+) -> (Value, bool) {
+    let mut two_state = false;
+    let value = sign_value(cx, callee, call, name, &mut two_state);
+    (value.clone(), two_state && known(&value))
+}
+
+fn sign_value(
+    cx: &mut impl Constants,
+    callee: &iapyx_syntax::ast::PathExpr,
+    call: &iapyx_syntax::ast::Call,
+    name: &str,
+    two_state: &mut bool,
+) -> Value {
+    // A system function is called by a bare identifier and takes no `with`
+    // clause.
+    let written = callee.syntax();
+    if written
+        .descendant_tokens()
+        .filter(|token| !token.is_trivia())
+        .nth(1)
+        .is_some()
+    {
+        return invalid(
+            cx,
+            written,
+            &format!("`{name}` requires a bare system function identifier"),
+        );
+    }
+    if let Some(clause) = call.syntax().child_node(WITH_CLAUSE) {
+        return invalid(
+            cx,
+            &clause,
+            &format!("`{name}` does not accept a `with` clause"),
+        );
+    }
+    let sign = if name == "$signed" {
+        Sign::Signed
+    } else {
+        Sign::Unsigned
+    };
+    let argument = call.args().and_then(|list| {
+        let trailing = list.has_trailing_comma();
+        let mut arguments = list.args();
+        match (arguments.next(), arguments.next(), trailing) {
+            (Some(argument), None, false) if !argument.is_empty() => Some(argument),
+            _ => None,
+        }
+    });
+    let Some(argument) = argument else {
+        return invalid(cx, call.syntax(), &format!("`{name}` takes one argument"));
+    };
+    if argument.name().is_some() {
+        return invalid(
+            cx,
+            argument.syntax(),
+            &format!("`{name}` takes no named argument"),
+        );
+    }
+    let Some(expression) = argument.expr() else {
+        return invalid(
+            cx,
+            argument.syntax(),
+            &format!("`{name}` requires an integral argument"),
+        );
+    };
+    let literal = string_literal(&expression);
+    let (at, value) = match expression.node() {
+        Some(node) => {
+            let (value, state) = eval_typed(prepare_expr(cx, node, true));
+            *two_state = state;
+            (node.clone(), value)
+        }
+        None => match &literal {
+            Some(token) => (
+                call.syntax().clone(),
+                Value::Int(packed_string(&unescape(token.text())), Sign::Unsigned),
+            ),
+            None => return unsupported(cx, call.syntax(), "a lone token in a constant expression"),
+        },
+    };
+    match value {
+        Value::Int(bits, _) => Value::Int(bits, sign),
+        // A string literal in its parentheses reaches here as the string.
+        Value::Str(bytes) if literal.is_some() => Value::Int(packed_string(&bytes), sign),
+        Value::Error => Value::Error,
+        // A string parameter, a real, a type parameter or an unpacked array.
+        value => invalid(
+            cx,
+            &at,
+            &format!(
+                "`{name}` requires an integral argument, and this is {}",
+                kind(&value)
+            ),
+        ),
+    }
+}
+
 /// A call, with the state of the type its result has where the evaluator
 /// reads it: a system function has the type the typing layer gives it, and
 /// a call of a constant function the state of the function's return type
@@ -1891,6 +2115,9 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
         }
         let Called { value, two_state } = cx.constant_function(node, &call, name);
         return (value.clone(), two_state.unwrap_or(false) && known(&value));
+    }
+    if matches!(name, "$signed" | "$unsigned") {
+        return sign_function(cx, &callee, &call, name);
     }
     let value = system_call(cx, node, &call, &callee, name);
     let two_state = name
@@ -2027,6 +2254,10 @@ mod tests {
     impl Constants for Reports {
         fn constant(&mut self, _name: &str, _at: &SyntaxNode) -> Option<Constant> {
             None
+        }
+
+        fn has_value_name(&self, _name: &str) -> bool {
+            false
         }
 
         fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {
