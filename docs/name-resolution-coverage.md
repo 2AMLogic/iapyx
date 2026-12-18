@@ -880,6 +880,7 @@ follows the standard:
 | `design nosuchtop;`, and `cell nosuch liblist work;` | A cell is a design element the compilation declares (§33.2.1). | Accept | Accept |
 | `design other;` with `other` a configuration | "The cell or cells identified cannot be configurations themselves" (§33.4.1.1). | Accept | Accept |
 | `design pk;` with `pk` a package | The design statement names the top-level modules of the design (§33.4.1.1). | Accept | Accept |
+| `cell other liblist work;` with `other` a configuration | A cell clause selects instances of a module, a primitive, an interface or a program (§33.4.1.4). | Accept | Accept |
 | `cell lib1.top liblist work;` | "It is an error if a library name is included in a cell selection clause and the corresponding expansion clause is a library list expansion clause" (§33.4.1.4). | Accept | Accept |
 | Two `default liblist work;` clauses | "There cannot be more than one default clause that specifies the expansion clause" (§33.4.1.2). | Accept | Accept |
 | `instance top.w liblist work;` with `w` a net, and `instance top.nosuch liblist work;` | The instance name is a hierarchical name of instances (§33.4.1.3, A.1.5). | Accept | Accept |
