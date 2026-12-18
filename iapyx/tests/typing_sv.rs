@@ -8729,6 +8729,45 @@ fn bit_query_typing_reports_an_unpacked_operand_as_unsupported() {
     }
 }
 
+/// An unpacked array of reals is no bit-stream type (IEEE 1800-2017
+/// §6.24.3, §20.9): each bit-vector query reports it as an error of the
+/// design, where the array of `int` beside it is a deferred form.
+#[test]
+fn bit_query_typing_reports_an_array_of_reals_as_an_error_not_as_unsupported() {
+    let scope = scope_of_sv("localparam real A[2] = '{1.5, 3.0};\nlocalparam int B[2] = '{1, 2};");
+    for (expression, control) in [
+        ("$countbits(A, '1)", "$countbits(B, '1)"),
+        ("$countones(A)", "$countones(B)"),
+        ("$onehot(A)", "$onehot(B)"),
+        ("$onehot0(A)", "$onehot0(B)"),
+        ("$isunknown(A)", "$isunknown(B)"),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, expression, &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(
+            diagnostics.unsupported_constructs().is_empty(),
+            "{expression}: {:?}",
+            diagnostics.all()
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{expression}: {:?}", diagnostics.all());
+        };
+        assert!(
+            error.message.contains("needs an integral argument"),
+            "{expression}: {}",
+            error.message
+        );
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(eval_sv_diags(&scope, control, &mut diagnostics), None);
+        assert!(diagnostics.errors().is_empty(), "{control}");
+        assert_eq!(diagnostics.unsupported_constructs().len(), 1, "{control}");
+    }
+}
+
 /// A real operand of a bit-vector query is an error of the design at the
 /// operand, in the words elaboration reports and not at the call (IEEE
 /// 1800-2017 §20.9): `real` is not a bit-stream type.

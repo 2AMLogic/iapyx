@@ -806,7 +806,16 @@ impl Evaluator<'_> {
             return false;
         }
         let at = operand.syntax().text_range();
-        if evaluated.ty.is_aggregate() {
+        // An unpacked array of strings or reals is no bit-stream type
+        // whatever its elements hold, so it takes the integral-argument
+        // error below; only an array of elements iapyx has yet to read
+        // is deferred.
+        let unfit_array = matches!(
+            &evaluated.ty,
+            DataType::Array(array)
+                if array.base_element().is_real() || *array.base_element() == DataType::String
+        );
+        if evaluated.ty.is_aggregate() && !unfit_array {
             self.unsupported(at, format!("`${name}` of an unpacked value"));
             return false;
         }

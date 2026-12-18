@@ -203,9 +203,9 @@ impl Elaborator<'_> {
         let loc = self.loc(node);
         let segments: Vec<String> = path.segments().collect();
         if path.is_system() {
-            let name = segments
-                .first()
-                .map_or_else(String::new, |name| name.trim_start_matches('$').to_owned());
+            let name = segments.first().map_or_else(String::new, |name| {
+                name.strip_prefix('$').unwrap_or(name).to_owned()
+            });
             if path.selects().next().is_some() {
                 self.unsupported(Section::SystemCalls, loc, "a select of a system name");
                 return self.unread_expr(loc);
@@ -316,7 +316,7 @@ impl Elaborator<'_> {
         };
         let path: String = callee.segments().collect::<Vec<String>>().join(".");
         let callee = if callee.is_system() {
-            Callee::System(path.trim_start_matches('$').to_owned())
+            Callee::System(path.strip_prefix('$').unwrap_or(&path).to_owned())
         } else {
             self.unsupported(
                 Section::TasksFunctions,

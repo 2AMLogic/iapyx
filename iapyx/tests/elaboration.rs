@@ -6730,6 +6730,49 @@ fn bit_vector_queries_report_a_string_operand_as_an_error_at_the_operand_in_a_pr
     assert!(found.diagnostics.is_empty(), "{}", found.render());
 }
 
+/// The callee of a doubled-dollar call is a name with a further dollar
+/// sign, not the built-in: a process expression reads only the first sigil
+/// as the system prefix, so the string operand is not diagnosed as a
+/// bit-vector query operand, while the ordinary spelling still is.
+#[test]
+fn a_doubled_dollar_system_name_is_not_a_bit_vector_query_in_a_process_expression() {
+    for name in ["countbits", "countones", "onehot", "onehot0", "isunknown"] {
+        let args = if name == "countbits" { "S, '1" } else { "S" };
+        for (before, after) in [
+            (
+                "module top;\n  localparam string S = \"ab\";\n  logic y;\n  assign y = ",
+                ";\nendmodule",
+            ),
+            (
+                "module top;\n  localparam string S = \"ab\";\n  int y = ",
+                ";\nendmodule",
+            ),
+        ] {
+            let doubled = format!("{before}$${name}({args}){after}");
+            let found = systemverilog(&doubled);
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .all(|d| !d.message.contains("bit-stream operand")),
+                "$${name}: {}",
+                found.render()
+            );
+            // The control: the single-dollar spelling is still reported.
+            let single = format!("{before}${name}({args}){after}");
+            let found = systemverilog(&single);
+            assert!(
+                found
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.message.contains("bit-stream operand")),
+                "${name}: {}",
+                found.render()
+            );
+        }
+    }
+}
+
 /// A parameter of the string type as an operand of a concatenation is a
 /// form both references read as its characters, and elaboration has yet to
 /// read: it is reported as not elaborated yet at the operand, directly and
