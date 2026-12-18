@@ -740,11 +740,50 @@ endmodule"#,
         ),
         Language::SystemVerilog,
     ),
+    (
+        "reals read from integral values with unknown bits",
+        r#"module inner #(parameter real R = 1.5) (input logic [7:0] a);
+  localparam real L = R;
+  initial $display("%m R=%0d L=%0d", R * 10, L * 10);
+endmodule
+module top;
+  localparam [15:0] P = 16'hAB;
+  localparam real A = 8'hx, B = 8'bz, C = 4'b1x01, D = P[11:4], E = 8'hA5, F = 8'shFE, G = "AB";
+  localparam I = real'(8'hx1), J = real'(8'shFE), K = real'("AB");
+  inner u0();
+  inner u1();
+  inner #(.R(8'hx7)) u2();
+  defparam u0.R = 8'hx3;
+  if (A == 0.0 && C == 9.0 && D == 10.0 && I == 1.0) begin : taken
+    initial $display("%m");
+  end else begin : skipped
+    initial $display("%m");
+  end
+  initial $display("%m a=%0d %0d %0d %0d", A * 10, B * 10, C * 10, D * 10);
+  initial $display("%m b=%0d %0d %0d", E * 10, F * 10, G * 10);
+  initial $display("%m d=%0d %0d %0d", I * 10, J * 10, K * 10);
+endmodule"#,
+        Language::SystemVerilog,
+    ),
 ];
 
 /// Programs where iapyx follows Icarus Verilog and Verilator rejects the
 /// program or prints different values.
 const ICARUS_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "a string parameter given to a real parameter",
+        r#"module top;
+  localparam string S = "AB";
+  localparam real R = S;
+  localparam string W = "L8g5ubbb";
+  localparam real LONG = W;
+  localparam CAST = real'(W);
+  initial $display("%m r=%0d", R);
+  // Compare the binary64 encodings, retaining the low bit of precision.
+  initial $display("%m long=%0d cast=%0d", $realtobits(LONG), $realtobits(CAST));
+endmodule"#,
+        "Icarus Verilog 13.0 reads the string as the unsigned constant it stands for; Verilator 5.054 stops with `Internal Error: ../V3Number.cpp: Number operation called with non-logic (double or string) argument`. IEEE 1364-2005 §2.6.1.",
+    ),
     (
         "wide integral rtoi inside and outside a constant function",
         r#"module top;
@@ -1177,6 +1216,27 @@ endmodule"#,
   initial $display("%m g=%0d %0d %0d %0d %0d %0d %0d %0d %0d %0d", SZE, LFE, SZA1, LFA1, SZLT, LFLT, SZ3, LF3, SZST, WR);
 endmodule"#,
         "Icarus Verilog 13.0 reports `sorry: unpacked array parameters are not supported yet.`; asked for a dimension other than the first it aborts (`assert: eval_tree.cc:2174: failed assertion dim == 1`), it prints `0` for `$dimensions` of a packed vector and nothing for `$unpacked_dimensions`, and it reads `$left` and `$right` of an ascending range as `[7:0]`; Verilator 5.054 reads them (IEEE 1800-2017 §20.7).",
+    ),
+    (
+        "a real parameter read from an element of an array of reals, and a cast to real of a string parameter",
+        r#"module top;
+  localparam real U [0:2] = '{8'hx1, 2.5, 8'hzz};
+  localparam real M = U[0], N = U[1], O = U[2];
+  localparam string S = "AB";
+  localparam real T = real'(S);
+  initial $display("%m c=%0d %0d %0d t=%0d", M * 10, N * 10, O * 10, T * 10);
+endmodule"#,
+        "Icarus Verilog 13.0 reports `sorry: unpacked array parameters are not supported yet.`; Verilator 5.054 reads the elements (IEEE 1800 §6.20.2, §6.7) and the cast as the unsigned constant the string stands for (§2.6.1, §6.24.1).",
+    ),
+    (
+        "a signed integral value with unknown bits read as a real",
+        r#"module top;
+  localparam real G1 = 8'sh9x, G2 = 8'shDx, G3 = 8'shx9, G4 = 8'sh8x;
+  localparam real G8 = $itor(8'sh9x), G9 = real'(8'sh9x), GA = 1 ? 8'sh9x : 2.0;
+  localparam real G7 = 0 + 8'sh9x;
+  initial $display("%m g=%0d %0d %0d %0d %0d %0d %0d %0d", G1, G2, G3, G4, G7, G8, G9, GA);
+endmodule"#,
+        "Icarus Verilog 13.0 gives -0.000000 for each signed value and for `$itor`, the cast and the conditional of one, where it reads the unsigned `8'hx1` as 1; Verilator 5.054 reads the known bits with the sign of the value, -112, -48, 9 and -128, and 0 for `0 + 8'sh9x`, whose sum is all unknown (IEEE 1364-2005 §5.1.5, §5.4.1).",
     ),
 ];
 

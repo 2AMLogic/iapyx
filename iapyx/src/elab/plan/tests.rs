@@ -2250,11 +2250,15 @@ fn each_integer_type_keyword_gives_its_width_signing_and_state_to_parameters_and
 #[test]
 fn casts_to_a_signing_a_real_a_string_and_no_integer_type_keep_their_own_paths() {
     let one = |cast: &str| design(&format!("module top; localparam E = {cast}; endmodule\n"));
-    // A signing, a real and a string each cast a number their own way.
+    // A signing, a real and a string each cast a number their own way. A
+    // real reads an integral value by its known bits, and a string literal
+    // as the unsigned constant it stands for.
     for (cast, value) in [
         ("signed'(3)", "3"),
         ("unsigned'(-1)", "4294967295"),
         ("real'(3)", "3"),
+        ("real'(8'hx1)", "1"),
+        ("real'(\"ab\")", "24930"),
         ("string'(65)", "A"),
     ] {
         let design = one(cast);
@@ -2269,7 +2273,6 @@ fn casts_to_a_signing_a_real_a_string_and_no_integer_type_keep_their_own_paths()
     // its element, and it takes a number only: a string stays unread by it.
     for cast in [
         "int'(\"ab\")",
-        "real'(\"ab\")",
         "shortreal'(3)",
         "realtime'(3)",
         "event'(3)",
