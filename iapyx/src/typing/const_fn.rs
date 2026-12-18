@@ -155,6 +155,87 @@ fn case_match(selector: &Vec4, candidate: &Vec4, x_wildcard: bool, z_wildcard: b
 }
 
 impl Evaluator<'_> {
+    /// Check an untaken constant call's arguments and referenced bodies, then
+    /// determine its return type without executing it.
+    pub(crate) fn constant_call_type(
+        &mut self,
+        call: &ast::Call,
+        function: &ast::FunctionDecl,
+    ) -> Evaluated {
+        match validate::call_tree(call, self.scope) {
+            Ok(functions) => {
+                for function in &functions {
+                    if !self.check_body_types(function) {
+                        return Self::poison();
+                    }
+                }
+            }
+            Err(error) => return self.invalid_function_body(error),
+        }
+        self.call_function(call, function, false)
+    }
+
+    /// Type the expressions of a referenced body without running it, so an
+    /// error in a branch a call does not take is still reported (IEEE 1800
+    /// §13.4.3). The ports and the declarations of the body are only typed.
+    /// An expression naming a variable declared in a nested scope is left
+    /// to the call that runs it. Returns whether the body is well typed.
+    fn check_body_types(&mut self, function: &ast::FunctionDecl) -> bool {
+        let Some(name) = function.name() else {
+            return true;
+        };
+        let errors = self.diags.error_count();
+        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
+        let ports: Vec<ast::TfPort> = function.ports().collect();
+        let Some(port_types) = self.port_types(function, &ports) else {
+            return self.diags.error_count() == errors;
+        };
+        let variables = ports
+            .iter()
+            .zip(port_types)
+            .filter_map(|(port, ty)| {
+                Some((
+                    identifier_key(port.name()?).to_owned(),
+                    Binding::Value {
+                        ty: ty?,
+                        value: None,
+                    },
+                ))
+            })
+            .collect();
+        let return_type = self
+            .in_scope(declaring_scope)
+            .function_return_type(function);
+        if return_type == DataType::Error {
+            return self.diags.error_count() == errors;
+        }
+        let Some(frame) = self.frame(
+            function,
+            name,
+            variables,
+            &return_type,
+            validate::DisableTargets::new(),
+            true,
+        ) else {
+            return self.diags.error_count() == errors;
+        };
+        let nested = validate::nested_names(function);
+        for root in validate::body_expressions(function, &nested) {
+            frame.read_declarations(self, |inner| inner.type_of(&root));
+        }
+        self.diags.error_count() == errors
+    }
+
+    fn invalid_function_body(&mut self, error: validate::BodyError) -> Evaluated {
+        match error {
+            validate::BodyError::Invalid(range, message) => self.error(range, message),
+            validate::BodyError::VariableRead(range, message) => {
+                self.diags.runtime_value_error(range, message);
+                Self::poison()
+            }
+        }
+    }
+
     /// A call of a function the scope knows: its return type, and its value
     /// when the function runs to an end on constant arguments.
     pub(crate) fn call_function(
@@ -195,29 +276,24 @@ impl Evaluator<'_> {
         if let Err(message) = self.scope.enter_constant_function(function) {
             return self.error(node.text_range(), message);
         }
-        // Omitted directions default to input or inherit the preceding port.
-        // The first non-input direction must therefore be explicit.
-        for port in function.ports() {
-            if let Some(direction) = port.direction().filter(|&direction| direction != "input") {
-                let port_name = port.name().unwrap_or_default();
-                return self.error(
-                    port.syntax().text_range(),
-                    format!("constant function `{name}` requires input ports (`{port_name}` is `{direction}`)"),
-                );
-            }
+        if let Err(error) = validate::ports(function) {
+            return self.invalid_function_body(error);
         }
         let disable_targets = match validate::body(function, declaring_scope) {
             Ok(targets) => targets,
-            Err(validate::BodyError::Invalid(range, message)) => return self.error(range, message),
-            Err(validate::BodyError::VariableRead(range, message)) => {
-                self.diags.runtime_value_error(range, message);
-                return Self::poison();
-            }
+            Err(error) => return self.invalid_function_body(error),
         };
         // A declaration's initializer can call another constant function too.
         self.spendings.calls.set(self.spendings.calls.get() + 1);
         let result = self
-            .frame(function, name, variables, &return_type, disable_targets)
+            .frame(
+                function,
+                name,
+                variables,
+                &return_type,
+                disable_targets,
+                false,
+            )
             .and_then(|mut frame| frame.run(self, function));
         self.spendings.calls.set(self.spendings.calls.get() - 1);
         Evaluated::new(return_type, result)
@@ -238,63 +314,13 @@ impl Evaluator<'_> {
             .map_err(|(range, message)| self.diags.error(range, message))
             .ok()?;
         let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
+        let port_types = self.port_types(function, &ports)?;
         let mut variables = BTreeMap::new();
-        // What the body declares, by name: a port with no type of its own
-        // has the type of its declaration in the body, as `input n;
-        // integer n;` makes `n` an integer (IEEE 1364-2005 §10.2.1).
-        let mut declared: BTreeMap<String, DataType> = BTreeMap::new();
-        for item in function.items() {
-            if let ast::Item::Var(decl) = ast::Item::from_node(item) {
-                for item in decl.names() {
-                    let Some(name) = item.name() else { continue };
-                    let key = identifier_key(name);
-                    if ports
-                        .iter()
-                        .any(|port| port.name().map(identifier_key) == Some(key))
-                    {
-                        let mut signature = self.in_scope(declaring_scope);
-                        let ty = signature
-                            .type_in(decl.syntax())
-                            .unwrap_or_else(DataType::logic);
-                        declared.insert(key.to_owned(), signature.with_dimensions(&ty, &item));
-                    }
-                }
-            }
-        }
-        // A port with no type of its own has the type of the port before it,
-        // as `input int a, b` makes `b` an `int` too (IEEE 1800-2017 §13.3).
-        let mut previous = DataType::logic();
-        for (port, supplied) in ports.iter().zip(actuals) {
-            let Some(port_name) = port.name() else {
+        for ((port, supplied), port_type) in ports.iter().zip(actuals).zip(port_types) {
+            let (Some(port_name), Some(port_type)) = (port.name(), port_type) else {
                 continue;
             };
-            let mut signature = self.in_scope(declaring_scope);
-            let explicit = signature.type_in(port.syntax());
-            // Inherit the base type only. Each ANSI declarator supplies its
-            // own unpacked dimensions. A separate body declaration already
-            // includes the dimensions of its declarator.
             let key = identifier_key(port_name);
-            let body_type = declared.get(key).filter(|_| explicit.is_none());
-            if let Some(base) = explicit {
-                previous = base;
-            } else if port.direction().is_some() {
-                previous = DataType::logic();
-            }
-            let port_type = if let Some(ty) = body_type {
-                ty.clone()
-            } else {
-                match port
-                    .syntax()
-                    .child_node(SyntaxKind::DECL_ITEM)
-                    .and_then(ast::DeclItem::cast)
-                {
-                    Some(item) => signature.with_dimensions(&previous, &item),
-                    None => previous.clone(),
-                }
-            };
-            if port_type == DataType::Error {
-                return None;
-            }
             let ctx = Context::of_target(&port_type);
             let supplied_range = supplied.map_or(range, |argument| argument.syntax().text_range());
             let evaluated = if let Some(argument) = supplied {
@@ -335,6 +361,76 @@ impl Evaluator<'_> {
         Some(variables)
     }
 
+    /// The type of each port, by position: `None` for a port with no name.
+    fn port_types(
+        &mut self,
+        function: &ast::FunctionDecl,
+        ports: &[ast::TfPort],
+    ) -> Option<Vec<Option<DataType>>> {
+        let declaring_scope = self.scope.declaring_scope().unwrap_or(self.scope);
+        // What the body declares, by name: a port with no type of its own
+        // has the type of its declaration in the body, as `input n;
+        // integer n;` makes `n` an integer (IEEE 1364-2005 §10.2.1).
+        let mut declared: BTreeMap<String, DataType> = BTreeMap::new();
+        for item in function.items() {
+            if let ast::Item::Var(decl) = ast::Item::from_node(item) {
+                for item in decl.names() {
+                    let Some(name) = item.name() else { continue };
+                    let key = identifier_key(name);
+                    if ports
+                        .iter()
+                        .any(|port| port.name().map(identifier_key) == Some(key))
+                    {
+                        let mut signature = self.in_scope(declaring_scope);
+                        let ty = signature
+                            .type_in(decl.syntax())
+                            .unwrap_or_else(DataType::logic);
+                        declared.insert(key.to_owned(), signature.with_dimensions(&ty, &item));
+                    }
+                }
+            }
+        }
+        // A port with no type of its own has the type of the port before it,
+        // as `input int a, b` makes `b` an `int` too (IEEE 1800-2017 §13.3).
+        let mut previous = DataType::logic();
+        let mut types = Vec::with_capacity(ports.len());
+        for port in ports {
+            let Some(port_name) = port.name() else {
+                types.push(None);
+                continue;
+            };
+            let mut signature = self.in_scope(declaring_scope);
+            let explicit = signature.type_in(port.syntax());
+            // Inherit the base type only. Each ANSI declarator supplies its
+            // own unpacked dimensions. A separate body declaration already
+            // includes the dimensions of its declarator.
+            let key = identifier_key(port_name);
+            let body_type = declared.get(key).filter(|_| explicit.is_none());
+            if let Some(base) = explicit {
+                previous = base;
+            } else if port.direction().is_some() {
+                previous = DataType::logic();
+            }
+            let port_type = if let Some(ty) = body_type {
+                ty.clone()
+            } else {
+                match port
+                    .syntax()
+                    .child_node(SyntaxKind::DECL_ITEM)
+                    .and_then(ast::DeclItem::cast)
+                {
+                    Some(item) => signature.with_dimensions(&previous, &item),
+                    None => previous.clone(),
+                }
+            };
+            if port_type == DataType::Error {
+                return None;
+            }
+            types.push(Some(port_type));
+        }
+        Some(types)
+    }
+
     /// Initialize the locals and the implicit result after the arguments bind.
     fn frame(
         &mut self,
@@ -343,6 +439,7 @@ impl Evaluator<'_> {
         variables: BTreeMap<String, Binding>,
         return_type: &DataType,
         disable_targets: validate::DisableTargets,
+        type_only: bool,
     ) -> Option<Frame> {
         let mut frame = Frame {
             name: name.to_owned(),
@@ -405,6 +502,12 @@ impl Evaluator<'_> {
                     ),
                 );
                 if let Some(init) = declared.value() {
+                    if type_only {
+                        frame.read_declarations(self, |inner| {
+                            inner.check_assignment(&init, &item_type);
+                        });
+                        continue;
+                    }
                     // A later declaration can shadow a name used in this initializer.
                     let value = frame.value_of(self, &init, Some(&item_type)).ok()?;
                     frame

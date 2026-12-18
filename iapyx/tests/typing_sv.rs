@@ -1616,8 +1616,9 @@ fn concatenation_selects_preserve_the_state_type_of_the_operands() {
 fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands() {
     let scope = scope_of_sv(
         "localparam bit [7:0] A = 8'h5A, B = 8'hA5, ZERO = 0; localparam logic [7:0] C = 8'h5A; \
-         localparam logic [7:0] X = 8'hx0; localparam bit Y = 1'b1; \
+         localparam logic [7:0] X = 8'hx0; localparam bit Y = 1'b1, N = 1'b0; \
          function automatic bit [7:0] mask(); mask = 8'h5A; endfunction \
+         function automatic int tally(input int n); if (n == 0) return 0; return 1 + tally(n-1); endfunction \
          function automatic logic [7:0] wide(); wide = 8'h5A; endfunction",
     );
     let eight = [Range::new(7, 0)];
@@ -1727,6 +1728,10 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         ("{(8'h01:8'h5A:8'hFF), B}[9+:8]", "8'bx0101101"),
         ("{'1, A}[8+:2]", "2'bx1"),
         ("{A & 'x, B}[9+:8]", "8'bx0x0xx0x"),
+        // An arm of a four-state type, selected or left.
+        ("{Y ? A : C, B}[9+:8]", "8'bx0101101"),
+        ("{N ? C : A, B}[9+:8]", "8'bx0101101"),
+        ("{Y ? A : 8'hx0, B}[9+:8]", "8'bx0101101"),
     ] {
         let ty = typed_sv(&scope, expression);
         assert!(!ty.is_two_state(), "{expression}: {ty}");
@@ -1744,11 +1749,22 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
         ("{A, B}[9+:8]", "8'b00101101"),
         ("{(A:A:A), B}[9+:8]", "8'b00101101"),
         ("{A & '1, B}[9+:8]", "8'b00101101"),
-        // The branch a known condition does not select is typed and not
-        // run, so an unknown bit only that branch would produce is not
-        // seen. Elaboration prepares both arms and reads `x`
-        // (`a_select_after_a_concatenation_accounts_for_both_conditional_arms`).
+        // The arm a known condition leaves is typed and not run (IEEE
+        // 1800-2017 §11.4.11), so an unknown bit that only its evaluation
+        // would produce, in an operator, in a nested concatenation or in a
+        // call, is not seen. The elaborator reads the same rows, in
+        // `tests/elaboration.rs::a_select_after_a_concatenation_reads_only_the_arm_a_known_condition_selects`.
         ("{Y ? A : (A / 8'd0), B}[9+:8]", "8'b00101101"),
+        ("{Y ? A : {A / 8'd0}, B}[9+:8]", "8'b00101101"),
+        ("{N ? (A / 8'd0) : A, B}[9+:8]", "8'b00101101"),
+        ("{Y ? A : $clog2(X), B}[40+:8]", "8'b00000000"),
+        ("{Y ? A : tally(64), B}[40+:8]", "8'b00000000"),
+        ("{N ? tally(64) : A, B}[40+:8]", "8'b00000000"),
+        ("{Y ? A : {tally(64)}, B}[39:32]", "8'b00000000"),
+        ("{Y ? A : {tally(2){A}}, B}[23:16]", "8'b00000000"),
+        ("{Y ? A : $signed($clog2(X)), B}[40+:8]", "8'b00000000"),
+        ("{N ? $unsigned($clog2(X)) : A, B}[40+:8]", "8'b00000000"),
+        ("{N ? $clog2(X) : A, B}[40+:8]", "8'b00000000"),
     ] {
         let ty = typed_sv(&scope, expression);
         assert!(ty.is_two_state(), "{expression}: {ty}");
@@ -1756,6 +1772,76 @@ fn computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_op
             eval_sv(&scope, expression).to_string(),
             expected,
             "{expression}"
+        );
+    }
+
+    // An unknown bit produced in the arm the condition selects is read,
+    // although the types of the operands give the select a two-state type.
+    for (expression, expected) in [
+        ("{Y ? (A / 8'd0) : A, B}[9+:8]", "8'bxxxxxxxx"),
+        ("{N ? A : (A / 8'd0), B}[9+:8]", "8'bxxxxxxxx"),
+    ] {
+        assert!(typed_sv(&scope, expression).is_two_state(), "{expression}");
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    // The arm a known condition leaves is still typed (IEEE 1800-2017
+    // §11.4.11): its width and signedness count for the conditional, the
+    // select inside the vector reads the bits of the arm selected, and a
+    // name the arm does not declare, or a branch of another kind, is
+    // reported.
+    let eight = [Range::new(7, 0)];
+    assert_eq!(
+        typed_sv(&scope, "{Y ? A : (A / 8'd0), B}[9+:8]"),
+        vector(ElementType::Bit, Sign::Unsigned, &eight)
+    );
+    assert_eq!(
+        typed_sv(&scope, "Y ? A : (A / 8'd0)"),
+        vector(ElementType::Bit, Sign::Unsigned, &eight)
+    );
+    assert_eq!(
+        typed_sv(&scope, "Y ? A : 16'h0000"),
+        vector(ElementType::Bit, Sign::Unsigned, &[Range::new(15, 0)])
+    );
+    assert_eq!(
+        typed_sv(&scope, "Y ? signed'(A) : signed'(A / 8'd0)"),
+        vector(ElementType::Bit, Sign::Signed, &eight)
+    );
+    for (expression, expected) in [
+        ("{Y ? A : (A / 8'd0), B}[9:2]", "8'b10101001"),
+        ("{N ? (A / 8'd0) : A, B}[9:2]", "8'b10101001"),
+        ("{Y ? (A / 8'd0) : A, B}[9:2]", "8'bxx101001"),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_string(),
+            expected,
+            "{expression}"
+        );
+    }
+    for (expression, reason) in [
+        ("{Y ? A : missing, B}[9+:8]", "missing"),
+        ("{N ? missing : A, B}[9+:8]", "missing"),
+        (
+            "{Y ? A : 1.5, B}[9+:8]",
+            "an operand of a concatenation shall be integral",
+        ),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            typed_sv_diags(&scope, expression, &mut diagnostics),
+            DataType::Error,
+            "{expression}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains(reason)),
+            "{expression}: {:?}",
+            diagnostics.messages()
         );
     }
 
@@ -1852,33 +1938,87 @@ fn computed_operands_without_a_value_take_their_state_from_their_types() {
     assert_eq!(ty("same"), DataType::bit());
 }
 
-/// An untyped parameter has the type of its value (IEEE 1364-2005 §3.11),
-/// so one computed over two-state operands is of a two-state type. A value
-/// that holds an unknown bit gives it a four-state type: a two-state one
-/// would read the `x` of a division by zero as `0` (IEEE 1800-2017 §11.4.3,
-/// §6.11.2), where elaboration keeps the `x` in the parameter.
+/// An untyped parameter has the type of its value (IEEE 1364-2005 §3.11;
+/// IEEE 1800-2017 §6.20.2), so one computed over two-state operands is of a
+/// two-state type and a select of it reads `0` outside its range (§11.5.1).
+/// A value that holds an unknown bit gives it a four-state type, whatever
+/// two-state type the value's expression has, a `bit` vector, `int` or
+/// another integer atom type: a two-state type would read the `x` of a
+/// division by zero or of `$clog2` of an unknown as `0` (IEEE 1800-2017
+/// §11.4.3, §6.11.2), where both references and elaboration keep the `x` in
+/// the parameter. A number literal is of a four-state type, so a value
+/// computed with one is of a four-state type.
+/// `tests/elaboration.rs::an_untyped_parameter_takes_the_state_of_its_value_in_elaboration`
+/// reads the same parameters in elaboration.
 #[test]
 fn an_untyped_parameter_takes_a_two_state_type_only_from_a_known_value() {
     let scope = scope_of_sv(
-        "localparam bit [7:0] A = 8'h5A, B = 8'hA5, Z = 8'd0; localparam logic [7:0] C = 8'h5A; \
+        "localparam bit [7:0] A = 8'h5A, B = 8'hA5, Z = 8'd0; localparam logic [7:0] C = 8'h5A, X = 8'hx0; \
+         localparam bit Y = 1'b1; \
          localparam P = A + B; localparam Q = A / Z; localparam S = A + C; localparam T = A == B; \
-         specparam SP = A + B, SQ = A / Z;",
+         localparam P0 = A, PC = {A, B}, PW = A ? B : A, PT = Y ? A : (A / 8'd0); \
+         localparam CC = {A + 8'd0, B}, CR = {2{A + 8'd0}}, CM = {(A / Z) & Z, B}; \
+         localparam PS = $signed(A + 8'd0), PU = $unsigned(A + 8'd0); \
+         localparam PL = A + 8'd0, N = $clog2(X), NI = int'(X); \
+         specparam SP = A + B, SQ = A / Z, SN = $clog2(X);",
     );
     let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
-    assert_eq!(
-        ty("P"),
-        vector(ElementType::Bit, Sign::Unsigned, &[Range::new(7, 0)])
-    );
+    let eight = [Range::new(7, 0)];
+    for (name, width) in [("P", 8), ("P0", 8), ("PC", 16), ("PW", 8), ("PT", 8)] {
+        assert_eq!(
+            ty(name),
+            vector(
+                ElementType::Bit,
+                Sign::Unsigned,
+                &[Range::new(width - 1, 0)]
+            ),
+            "{name}"
+        );
+    }
     assert_eq!(eval_sv(&scope, "P").to_string(), "8'b11111111");
+    for (select, expected) in [
+        ("P[9]", "1'b0"),
+        ("P0[9]", "1'b0"),
+        ("CC[16]", "1'b0"),
+        ("CR[16]", "1'b0"),
+        ("CM[16]", "1'b0"),
+        ("PS[9]", "1'bx"),
+        ("PU[9]", "1'bx"),
+        ("PC[16]", "1'b0"),
+        ("PW[9]", "1'b0"),
+        ("PT[9]", "1'b0"),
+    ] {
+        assert_eq!(eval_sv(&scope, select).to_string(), expected, "{select}");
+    }
     assert_eq!(ty("Q"), DataType::vector(8, Sign::Unsigned));
     assert_eq!(eval_sv(&scope, "Q").to_string(), "8'bxxxxxxxx");
     assert_eq!(ty("S"), DataType::vector(8, Sign::Unsigned));
     assert_eq!(ty("T"), DataType::bit());
+    assert_eq!(eval_sv(&scope, "T").to_string(), "1'b0");
+    assert_eq!(eval_sv(&scope, "T[2]").to_string(), "1'b0");
+    // A literal is of a four-state type, so the sum with one is too.
+    assert_eq!(ty("PL"), DataType::vector(8, Sign::Unsigned));
+    assert_eq!(eval_sv(&scope, "PL[9]").to_string(), "1'bx");
+    // An `int` result that holds an unknown bit keeps it in a four-state
+    // type; one converted to two-state by its own type is two-state.
+    let four_state_integer = |ty: &DataType| {
+        !ty.is_two_state() && ty.bit_width() == Some(32) && ty.sign() == Some(Sign::Signed)
+    };
+    assert!(four_state_integer(&ty("N")), "{}", ty("N"));
     assert_eq!(
-        ty("SP"),
-        vector(ElementType::Bit, Sign::Unsigned, &[Range::new(7, 0)])
+        eval_sv(&scope, "N").to_string(),
+        "32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
     );
+    assert_eq!(eval_sv(&scope, "N[40]").to_string(), "1'bx");
+    assert_eq!(ty("NI"), DataType::int());
+    assert_eq!(eval_sv(&scope, "NI[40]").to_string(), "1'b0");
+    assert_eq!(ty("SP"), vector(ElementType::Bit, Sign::Unsigned, &eight));
     assert_eq!(ty("SQ"), DataType::vector(8, Sign::Unsigned));
+    assert!(four_state_integer(&ty("SN")), "{}", ty("SN"));
+    assert_eq!(
+        eval_sv(&scope, "SN").to_string(),
+        "32'bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    );
 }
 
 #[test]
