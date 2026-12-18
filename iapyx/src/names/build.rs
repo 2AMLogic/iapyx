@@ -60,6 +60,28 @@ pub(super) struct PortSlot {
     pub backing: SymbolId,
 }
 
+/// How the third pass reads a `bind` directive (IEEE 1800 §23.11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BindForm {
+    /// The directive names a target scope: its instances go into every
+    /// instance of that element.
+    Target(ElementId),
+    /// A form the resolver does not read yet, or a place the standard does
+    /// not allow the directive; the directive's message is reported there.
+    Unread,
+    /// The target is reported where it is named; nothing else is read.
+    Rejected,
+}
+
+/// A `bind` directive, with the scope it is written in and how it is read.
+pub(super) struct PendingBind {
+    pub scope: ScopeId,
+    pub file: FileId,
+    pub node: SyntaxNode,
+    pub form: BindForm,
+    pub message: Option<String>,
+}
+
 pub(crate) struct Builder {
     pub files: Vec<File>,
     pub unit: ScopeId,
@@ -131,6 +153,21 @@ pub(crate) struct Builder {
     /// The prototypes a class declares with `extern`, whose body a
     /// declaration outside the class gives (IEEE 1800 §8.24).
     pub(super) extern_methods: BTreeSet<SymbolId>,
+    /// The `bind` directives of the files (IEEE 1800 §23.11), in order.
+    pub(super) binds: Vec<PendingBind>,
+    /// The instances a `bind` directive declares in the scope of its
+    /// target, which the elaboration plan does not repeat.
+    pub(super) bound: BTreeSet<SymbolId>,
+    /// Whether names are being read inside a `bind` directive (IEEE 1800
+    /// §23.11): in the scope of its target, at the end of it, so the order
+    /// of declarations does not apply and a wildcard import is not made
+    /// locally visible; and the declarations of `$unit` are not seen.
+    pub(super) reading_bind: bool,
+    /// The scope the name of an instantiated checker is read in, when it
+    /// is not the scope of the connections: where a `bind` directive is
+    /// written, while its connections are read in its target (§17.3,
+    /// §23.11).
+    pub(super) checker_scope: Option<ScopeId>,
 }
 
 /// The body name in an explicit header port of the form `.external(internal)`.
@@ -195,6 +232,10 @@ impl Builder {
             out_of_block: Vec::new(),
             out_of_block_bodies: BTreeMap::new(),
             extern_methods: BTreeSet::new(),
+            binds: Vec::new(),
+            bound: BTreeSet::new(),
+            reading_bind: false,
+            checker_scope: None,
         };
         builder.unit = builder.new_scope(ScopeKind::Unit, None, None, None, 0);
         builder.collect_elements();
@@ -293,7 +334,7 @@ impl Builder {
 
     /// Declares `name` in `scope`, or reports that the scope declares it
     /// already. Two explicit imports of one name are one symbol.
-    fn declare(
+    pub(super) fn declare(
         &mut self,
         scope: ScopeId,
         name: &str,
@@ -1098,11 +1139,17 @@ impl Builder {
                 }
             }
             Item::Process(node) => self.walk_statements(scope, file, &node),
+            Item::Bind(node) => self.binds.push(PendingBind {
+                scope,
+                file,
+                node,
+                form: BindForm::Unread,
+                message: None,
+            }),
             Item::Assign(_)
             | Item::Defparam(_)
             | Item::Timeunit(_)
             | Item::Macro(_)
-            | Item::Bind(_)
             | Item::DefaultDisable(_)
             | Item::Assertion(_)
             | Item::Dpi(_)
