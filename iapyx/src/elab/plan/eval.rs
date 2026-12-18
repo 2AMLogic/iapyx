@@ -16,7 +16,7 @@
 use iapyx_syntax::ast::{AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{Language, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
-use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
+use iapyx_value::{vec4::lanes_for, width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
 use super::value::Value;
@@ -1520,6 +1520,54 @@ pub fn round_real(real: f64) -> i128 {
         (real + 0.5).floor() as i128
     } else {
         (real - 0.5).ceil() as i128
+    }
+}
+
+/// The bits of a real converted to an integral value `width` bits wide:
+/// rounded to the nearest integer, away from zero at a half (IEEE
+/// 1364-2005 §4.8.2), then written in two's complement, which extends a
+/// negative value with ones and keeps the low `width` bits (§5.4.1). The
+/// integer is taken from the real's significand, so it is exact at every
+/// width and is never cut off at 128 bits; the reference simulators
+/// convert a real without that limit too. A NaN or an infinity is no
+/// integer: every bit is `x`, or `0` in a two-state type (IEEE 1800
+/// §6.11.2).
+pub fn real_bits(real: f64, width: u32, two_state: bool) -> Vec4 {
+    if !real.is_finite() {
+        return if two_state {
+            Vec4::zero(width)
+        } else {
+            Vec4::unknown(width)
+        };
+    }
+    let magnitude = real.round().abs();
+    // A real of a magnitude below 2^53 is the rounded integer itself; a
+    // larger one is an integer already, its significand times a power of
+    // two.
+    let (significand, shift) = if magnitude < 9_007_199_254_740_992.0 {
+        (magnitude as u64, 0)
+    } else {
+        let bits = magnitude.to_bits();
+        (
+            (1u64 << 52) | bits & ((1u64 << 52) - 1),
+            ((bits >> 52) & 0x7ff) - 1075,
+        )
+    };
+    let mut limbs = vec![0u64; lanes_for(width)];
+    let (whole, part) = (shift / 64, shift % 64);
+    if let Some(limb) = limbs.get_mut(whole as usize) {
+        *limb = significand << part;
+    }
+    if part != 0 {
+        if let Some(limb) = limbs.get_mut(whole as usize + 1) {
+            *limb = significand >> (64 - part);
+        }
+    }
+    let bits = Vec4::from_value(width, &limbs);
+    if real < 0.0 {
+        bits.neg(width, Sign::Unsigned)
+    } else {
+        bits
     }
 }
 

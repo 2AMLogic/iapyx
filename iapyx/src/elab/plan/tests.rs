@@ -1814,6 +1814,157 @@ fn integral_casts_use_context_and_clog2_uses_the_full_unsigned_vector() {
     }
 }
 
+/// A real given to an integral parameter is rounded to the nearest
+/// integer, away from zero at a half, and written in two's complement
+/// (IEEE 1364-2005 §4.8.2, §5.4.1), so a negative value is extended with
+/// ones above bit 127 too: `localparam signed [199:0] X = -2.5;` is −3 in
+/// 200 bits. The bits are the ones Icarus Verilog 13.0 and Verilator 5.054
+/// print with `%h` and `%0d` for the same declarations.
+#[test]
+fn a_negative_real_is_extended_with_ones_in_a_parameter_wider_than_128_bits() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam signed [199:0] X = -2.5;\n",
+        "  localparam [199:0] Y = -2.5;\n",
+        "  localparam bit signed [199:0] Z = -2.5;\n",
+        "  localparam signed [128:0] A = -2.5;\n",
+        "  localparam signed [129:0] B = -0.5;\n",
+        "  localparam signed [127:0] D = -2.5;\n",
+        "  localparam signed [64:0] C = -2.5;\n",
+        "  localparam signed [255:0] E = 2.5;\n",
+        "  localparam [199:0] F = 2.5;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    // The bit an extension writes and how many of them, then the low bits
+    // of 3, or of −3 where the value is negative.
+    for (name, extension, count, low) in [
+        ("X", '1', 198, "01"),
+        ("Y", '1', 198, "01"),
+        ("Z", '1', 198, "01"),
+        ("A", '1', 127, "01"),
+        ("B", '1', 130, ""),
+        ("D", '1', 126, "01"),
+        ("C", '1', 63, "01"),
+        ("E", '0', 254, "11"),
+        ("F", '0', 198, "11"),
+    ] {
+        let expected = extension.to_string().repeat(count) + low;
+        assert_eq!(binary(&design, "top", name), expected, "{name}");
+    }
+    for (name, value) in [
+        ("X", "-3"),
+        (
+            "Y",
+            "1606938044258990275541962092341162602522202993782792835301373",
+        ),
+        ("A", "-3"),
+        ("B", "-1"),
+        ("E", "3"),
+        ("F", "3"),
+    ] {
+        assert_eq!(decimal(&design, "top", name), value, "{name}");
+    }
+}
+
+/// A real whose rounded value does not fit in 128 bits keeps that value in
+/// a wider parameter, with every bit of the integer it names. The values
+/// are what Icarus Verilog 13.0 and Verilator 5.054 print with `%0d` and
+/// `%h`, except `P` and `Q`, exactly ±2^127, which only Verilator 5.054
+/// gives. A narrower parameter keeps the low bits, which are zeros for a
+/// real this large. The rounding is exact for an integer of 53 bits too:
+/// `2^52 + 1` stays odd, as both references print it.
+#[test]
+fn a_real_beyond_128_bits_keeps_its_value_in_a_wider_parameter() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam signed [199:0] P = -2.0**127;\n",
+        "  localparam signed [199:0] Q = 2.0**127;\n",
+        "  localparam signed [199:0] S = 1e40;\n",
+        "  localparam signed [199:0] T = -1e40;\n",
+        "  localparam signed [199:0] J = -(2.0**128);\n",
+        "  localparam [199:0] K = 2.0**128;\n",
+        "  localparam [39:0] N = 1e40;\n",
+        "  localparam integer O = 1e40;\n",
+        "  localparam signed [255:0] V = 2.0**200 + 2.0**150;\n",
+        "  localparam signed [255:0] W = -(2.0**200 + 2.0**150);\n",
+        "  localparam [199:0] TB = 2.0**200 + 2.0**148;\n",
+        "  localparam signed [199:0] SB = -(2.0**200 + 2.0**148);\n",
+        "  localparam [159:0] R = -(2.0**200 + 2.0**148);\n",
+        "  localparam signed [199:0] ODD = 4503599627370497.0;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, value) in [
+        ("P", "-170141183460469231731687303715884105728"),
+        ("Q", "170141183460469231731687303715884105728"),
+        ("S", "10000000000000000303786028427003666890752"),
+        ("T", "-10000000000000000303786028427003666890752"),
+        ("J", "-340282366920938463463374607431768211456"),
+        ("K", "340282366920938463463374607431768211456"),
+        ("N", "0"),
+        ("O", "0"),
+        ("ODD", "4503599627370497"),
+    ] {
+        assert_eq!(decimal(&design, "top", name), value, "{name}");
+    }
+    for (name, bits) in [
+        ("P", "1".repeat(73) + &"0".repeat(127)),
+        ("Q", "0".repeat(72) + "1" + &"0".repeat(127)),
+        (
+            "V",
+            "0".repeat(55) + "1" + &"0".repeat(49) + "1" + &"0".repeat(150),
+        ),
+        (
+            "W",
+            "1".repeat(55) + "0" + &"1".repeat(50) + &"0".repeat(150),
+        ),
+        ("TB", "0".repeat(51) + "1" + &"0".repeat(148)),
+        ("SB", "1".repeat(52) + &"0".repeat(148)),
+        ("R", "1".repeat(12) + &"0".repeat(148)),
+    ] {
+        assert_eq!(binary(&design, "top", name), bits, "{name}");
+    }
+}
+
+/// A real that is a NaN or an infinity names no integer: every bit of a
+/// four-state parameter is `x`, as Icarus Verilog 13.0 prints it, and of a
+/// two-state parameter `0`, as Verilator 5.054 prints a two-state one.
+#[test]
+fn a_nan_or_an_infinity_is_unknown_in_an_integer_parameter() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam signed [199:0] PI = 1.0/0.0;\n",
+        "  localparam signed [199:0] NI = -1.0/0.0;\n",
+        "  localparam [199:0] PN = 0.0/0.0;\n",
+        "  localparam [8:0] SHORT = 1.0/0.0;\n",
+        "  localparam bit signed [199:0] T = 1.0/0.0;\n",
+        "  localparam bit [7:0] U = 0.0/0.0;\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, width) in [("PI", 200), ("NI", 200), ("PN", 200), ("SHORT", 9)] {
+        assert_eq!(binary(&design, "top", name), "x".repeat(width), "{name}");
+        assert_eq!(decimal(&design, "top", name), "x", "{name}");
+    }
+    for (name, width) in [("T", 200), ("U", 8)] {
+        assert_eq!(binary(&design, "top", name), "0".repeat(width), "{name}");
+        assert_eq!(decimal(&design, "top", name), "0", "{name}");
+    }
+}
+
 /// The element, bits, signing and state of an integral parameter type
 /// that has no packed range.
 fn integral(
