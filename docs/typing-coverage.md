@@ -64,7 +64,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §6.18 | Typedefs, with the dimensions after the name | done | | `typedef` | `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
 | 1800-2017 | §6.19 | Enums: the base type, the names and their values, a name as a constant. Assigning a value from outside the enum type requires an explicit cast (§6.19.3). | partial | the methods of an enum value, as `next`; a `range` on an enum name | `enumeration`, `incompatible_assignment` | `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet` |
 | 1800-2017 | §6.20.2 | Unpacked dimensions give an implicitly typed array parameter its target type for a positional pattern | done | | `parameter` | `tests/typing_sv.rs::implicit_array_parameters_give_positional_patterns_a_type` |
-| 1800-2017 | §6.24 | Casts: a size, a signing, a named type, `const'` | done | | `cast`, `cast_type` | `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_sv.rs::packed_struct_array_signing_casts_keep_the_array_type` |
+| 1800-2017 | §6.24 | Casts: a size, which keeps the signedness of its operand; a signing, a named type, `const'` | done | | `cast`, `cast_type` | `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function`, `tests/typing_sv.rs::packed_struct_array_signing_casts_keep_the_array_type`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_differential.rs::size_casts_in_constant_functions_match_verilator` |
 | 1800-2017 | §7.2 | Packed structs: the width, the members and their offsets, `packed signed` | done | | `record` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
 | 1800-2017 | §7.3 | Packed unions: members of equal width, all at bit 0 | partial | `tagged` unions | `record` | `tests/typing_sv.rs::packed_unions_require_equal_member_widths`, `tests/typing_sv.rs::unsupported_types_report_a_diagnostic_with_their_location` |
 | 1800-2017 | §7.4 | Packed arrays of several dimensions; a packed array keeps the element it repeats, a packed struct or union, an enum, a vector of another signing or an integer atom type, and the declared bounds of its dimensions, which precede the element's own | done | | `PackedLayout::of`, `query_dimensions` | `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated`, `tests/typing_sv.rs::packed_struct_arrays_keep_their_element_and_bounds`, `tests/typing_sv.rs::selects_of_packed_struct_arrays_count_elements`, `tests/typing_sv.rs::packed_arrays_of_other_elements_keep_their_element_and_bounds`, `tests/typing_differential.rs::known_expressions_match_both_references` |
@@ -821,6 +821,43 @@ parameter by the scope lookup rule in IEEE 1800-2017 §23.8 and reports
 an error at the call. Icarus Verilog 13.0 rejects the call too.
 Verilator 5.054 accepts the same program with `--lint-only`.
 
+### A size cast of a signed operand in a constant function
+
+IEEE 1800-2017 §6.24.1 gives a size cast the signedness of the expression
+it casts: `4'(x)` of a negative `x` is negative, and `12'(x)` sign-extends
+`x`. In the initializer of a parameter, Icarus Verilog 13.0, Verilator
+5.054 and this crate read it so; the 19 cases with a size cast of
+`known_expressions_match_both_references` are compared with each of them.
+In a constant function the two references part ways. For
+`localparam signed [7:0] sc_signed = -8'sd100;` and
+`localparam [7:0] sc_unsigned = 8'hFD;`, where each function casts its
+input `v`:
+
+| Call | Icarus Verilog 13.0 | Verilator 5.054 and this crate |
+|---|---|---|
+| `sc_value(sc_signed)`, which returns `4'(v)` | -4 | -4 |
+| `sc_assigned(sc_signed)`, which assigns `4'(v)` to an `integer` | -4 | -4 |
+| `sc_wide(sc_signed)`, which returns `12'(v)` | -100 | -100 |
+| `sc_value(8'h9C)`, whose argument an input declared `signed` takes | -4 | -4 |
+| `sc_negative(sc_signed)`, which returns `4'(v) < 0` | 0 | 1 |
+| `sc_wide_negative(sc_signed)`, which returns `12'(v) < 0` | 0 | 1 |
+| `sc_compared(sc_signed)`, which assigns `4'(v) < 0` to a `reg` | 0 | 1 |
+| `sc_half(sc_signed)`, which returns `4'(v) / 2` | 2147483646 | -2 |
+| `sc_shift(sc_signed)`, which returns `4'(v) >>> 1` | 2147483646 | -2 |
+| `sc_plain_value(sc_unsigned)`, which returns `4'(v)` | 13 | 13 |
+| `sc_plain(sc_unsigned)`, which returns `4'(v) < 0` | 0 | 0 |
+
+Icarus Verilog 13.0 keeps the signedness when the function returns the
+cast or assigns it to a variable, and reads the cast as unsigned when a
+comparison, a division or a shift takes it as an operand. The division and
+the shift give the 32 bits `0111…1110`, which is 2147483646 read as
+unsigned, where -2 is `1111…1110`. The standard decides, and this crate
+keeps the signedness as Verilator does. The 12 calls are compared with
+Verilator alone in
+`tests/typing_differential.rs::size_casts_in_constant_functions_match_verilator`,
+and `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function`
+checks the same forms against the standard. Measured on 2026-12-18.
+
 ### What Icarus Verilog 13.0 does not read
 
 Checked against Verilator alone, because Icarus Verilog refuses them or
@@ -855,13 +892,14 @@ element of a multidimensional array that a variable index names, so a
   probe in the test: a module text where it is written, which must report
   it as unsupported, at the construct.
 - On 2026-12-18, Icarus Verilog 13.0 matched all 556 four-state expressions.
-  Across 949 distinct known-value expressions, Icarus Verilog 13.0 and
-  Verilator 5.054 made 1,573 comparisons with zero mismatches, the 18 calls
+  Across 968 distinct known-value expressions, Icarus Verilog 13.0 and
+  Verilator 5.054 made 1,611 comparisons with zero mismatches, the 18 calls
   of `array_element_assignments_match_both_references` 36 more, the 14
   calls of `struct_member_assignments_match_both_references` 28 more, and
   the 18 calls of `foreach_loops_match_both_references` 36 more. The 16
-  calls of `foreach_loops_of_several_dimensions_match_verilator` made 16
-  more with Verilator alone.
+  calls of `foreach_loops_of_several_dimensions_match_verilator` and the 12
+  calls of `size_casts_in_constant_functions_match_verilator` made 28 more
+  with Verilator alone.
   `known_expressions_match_both_references` asserts the two totals above
   against this record, so an added case fails the test until the record is
   made again. The command is in

@@ -576,8 +576,8 @@ fn an_empty_string_literal_stays_empty_where_a_string_is_wanted() {
 // ---- casts (§6.24; Table 11-21) ---------------------------------------------------
 
 /// A cast converts the self-determined value to the type it names: a size is
-/// a vector of that many bits, a signing keeps the width, and `const'` is
-/// the operand's own type.
+/// a vector of that many bits with the signedness of the operand, a signing
+/// keeps the width, and `const'` is the operand's own type.
 #[test]
 fn casts_convert_to_the_cast_type() {
     let scope = scope_of_sv(
@@ -591,6 +591,20 @@ fn casts_convert_to_the_cast_type() {
         DataType::vector(4, Sign::Unsigned)
     );
     assert_eq!(eval_sv(&scope, "4'(V)").to_string(), "4'b0101");
+    assert_eq!(typed_sv(&scope, "4'(S)"), DataType::vector(4, Sign::Signed));
+    assert_eq!(eval_sv(&scope, "4'(S)").to_i128(), Some(-1));
+    assert_eq!(
+        typed_sv(&scope, "12'(S)"),
+        DataType::vector(12, Sign::Signed)
+    );
+    assert_eq!(eval_sv(&scope, "12'(S)").to_string(), "12'b111111111111");
+    assert_eq!(eval_sv(&scope, "8'(I)").to_i128(), Some(-1));
+    assert_eq!(eval_sv(&scope, "4'(I) >>> 1").to_string(), "4'b1111");
+    assert_eq!(eval_sv(&scope, "4'(I) * 2").to_i128(), Some(-2));
+    assert_eq!(eval_sv(&scope, "4'(S) < 0"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "4'(V) < 0"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "4'(S - V) < 0"), bit_value(false));
+    assert_eq!(eval_sv(&scope, "4'(S[7:4]) < 0"), bit_value(false));
     assert_eq!(
         typed_sv(&scope, "signed'(8'h80)"),
         DataType::vector(8, Sign::Signed)
@@ -621,6 +635,35 @@ fn casts_convert_to_the_cast_type() {
     assert_eq!(eval_sv(&scope, "int'(-1.5)").to_i128(), Some(-2));
     assert_eq!(eval_sv(&scope, "shortint'(I)").to_i128(), Some(-1));
     assert_eq!(eval_sv(&scope, "shortint'(70000)").to_i128(), Some(4464));
+}
+
+/// A size cast keeps the signedness of its operand in a constant function
+/// too: `4'(v)` of a negative `v` reads negative there, as `4'(S)` does in
+/// the initializer of a parameter (IEEE 1800-2017 §6.24.1, §13.4).
+#[test]
+fn a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function() {
+    let scope = scope_of_sv(
+        "localparam signed [7:0] S = -8'sd5; localparam [7:0] V = 8'hFD; \
+         function automatic integer value(input signed [7:0] v); return 4'(v); endfunction \
+         function automatic integer negative(input signed [7:0] v); return 4'(v) < 0; endfunction \
+         function automatic integer twice(input signed [7:0] v); return 4'(v) * 2; endfunction \
+         function automatic integer wide(input signed [7:0] v); return 12'(v); endfunction \
+         function automatic integer wide_negative(input signed [7:0] v); return 12'(v) < 0; endfunction \
+         function automatic integer narrowed(input signed [7:0] v); integer r; r = 4'(v); return r; endfunction \
+         function automatic integer plain(input [7:0] v); return 4'(v) < 0; endfunction \
+         function automatic integer plain_value(input [7:0] v); return 4'(v); endfunction",
+    );
+    assert_eq!(eval_sv(&scope, "4'(S)").to_i128(), Some(-5));
+    assert_eq!(eval_sv(&scope, "4'(S) < 0"), bit_value(true));
+    assert_eq!(eval_sv(&scope, "value(S)").to_i128(), Some(-5));
+    assert_eq!(eval_sv(&scope, "narrowed(S)").to_i128(), Some(-5));
+    assert_eq!(eval_sv(&scope, "negative(S)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "twice(S)").to_i128(), Some(-10));
+    assert_eq!(eval_sv(&scope, "wide(S)").to_i128(), Some(-5));
+    assert_eq!(eval_sv(&scope, "wide_negative(S)").to_i128(), Some(1));
+    assert_eq!(eval_sv(&scope, "plain_value(V)").to_i128(), Some(13));
+    assert_eq!(eval_sv(&scope, "plain(V)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "plain(8'h9C)").to_i128(), Some(0));
 }
 
 fn real_value(real: f64) -> iapyx::typing::Value {
