@@ -56,7 +56,9 @@ expansion of `` `ONE ``.
 
 `` `elsif `` takes a constant expression here, with text macros expanded in
 it first: integers in every base, reals, strings, the arithmetic, bitwise,
-shift, comparison and logical operators. The standard gives `` `elsif `` a
+shift, comparison and logical operators. A string reads its escape
+sequences as every stage does, through `iapyx_syntax::string`, so
+`"\101"` and `"\x41"` are both `A`. The standard gives `` `elsif `` a
 text macro identifier and nothing more (IEEE 1800-2017 §22.6); the
 expression is an extension of this crate, and a name alone keeps the
 standard's reading: a name that is not a macro stands for whether a macro

@@ -692,7 +692,13 @@ impl Evaluator<'_> {
     /// and the one NUL character, eight bits of zero, for a literal of zero
     /// characters (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9).
     pub(crate) fn string_literal(&mut self, token: &SyntaxToken, ctx: Context) -> Evaluated {
-        let mut bytes = literal::string(token.text());
+        let read = iapyx_syntax::string::unescape(token.text());
+        if let Some(report) = self.on_undefined_escape {
+            for escape in read.undefined {
+                report(token.text_range(), escape);
+            }
+        }
+        let mut bytes = read.bytes;
         if bytes.is_empty() {
             bytes.push(0);
         }
