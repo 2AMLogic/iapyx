@@ -13108,3 +13108,86 @@ fn struct_member_defaults_are_reported() {
     let errors = declaration_errors("typedef struct { int i = 9; } field_t;");
     assert_eq!(errors.len(), 1, "{errors:?}");
 }
+
+/// A count past what the bits of a string can hold is over the widest value
+/// as a count just past it is, and is no overflow.
+#[test]
+fn a_string_replication_count_past_every_width_is_reported_not_overflowed() {
+    let scope = scope_of_sv("localparam string E = \"e\";");
+    for text in [
+        "{128'h7fff_ffff_ffff_ffff_ffff_ffff_ffff_ffff{E}}",
+        "{128'h2000_0000_0000_0000_0000_0000_0000_0000{E}}",
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        assert!(
+            eval_sv_diags(&scope, text, &mut diagnostics).is_none(),
+            "{text}"
+        );
+        let [error] = diagnostics.errors() else {
+            panic!("{text}: {:?}", diagnostics.all())
+        };
+        assert!(
+            error.message.starts_with("the replication would be "),
+            "{text}: {}",
+            error.message
+        );
+    }
+}
+
+/// An integral operand converted to a string is aligned at bit zero: a
+/// short group of bits is the high end of the first byte (§6.16).
+#[test]
+fn a_partial_byte_of_an_integral_operand_is_padded_at_the_high_end() {
+    let scope = scope_of_sv("localparam string E = \"\"; localparam string T = 9'h041;");
+    for text in ["{E, 9'h041}", "{E, 12'h041}", "T"] {
+        let value = eval_sv(&scope, text);
+        assert_eq!(value.as_str(), Some("A"), "{text}");
+    }
+    assert_eq!(eval_sv(&scope, "{E, 13'h1041}").as_str(), Some("\u{10}A"));
+}
+
+/// A string replication takes a count that is not constant and is typed
+/// `string` without a value; a packed one still needs a constant count.
+#[test]
+fn a_string_replication_with_a_runtime_count_is_typed_without_a_value() {
+    let scope = scope_of_sv("int n; string v;");
+    let mut shown = Diagnostics::new();
+    let ty = typed_sv_diags(&scope, "{n{v}}", &mut shown);
+    assert_eq!(ty, DataType::String, "{:?}", shown.all());
+    assert_eq!(typed_sv(&scope, "{n{\"Q\"}}"), DataType::String);
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "{n{8'h41}}", &mut diagnostics).is_none());
+    assert!(
+        diagnostics.errors().iter().any(|error| error
+            .message
+            .contains("a replication count shall be constant")),
+        "{:?}",
+        diagnostics.all()
+    );
+}
+
+/// Only `<`, `<=`, `>` and `>=` of strings are reported as a relational
+/// comparison not read; the case and wildcard equalities are not.
+#[test]
+fn only_a_relational_operator_of_strings_is_a_relational_comparison() {
+    let scope = scope_of_sv("localparam string S = \"hi\"; localparam string U = \"ho\";");
+    for (operator, relational) in [
+        ("<", true),
+        ("<=", true),
+        (">", true),
+        (">=", true),
+        ("===", false),
+        ("!==", false),
+        ("==?", false),
+        ("!=?", false),
+    ] {
+        let mut diagnostics = Diagnostics::new();
+        let text = format!("S {operator} U");
+        let _ = eval_sv_diags(&scope, &text, &mut diagnostics);
+        let said = diagnostics
+            .all()
+            .iter()
+            .any(|item| item.message.contains("a relational comparison of strings"));
+        assert_eq!(said, relational, "{text}: {:?}", diagnostics.all());
+    }
+}

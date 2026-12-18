@@ -611,10 +611,25 @@ impl Evaluator<'_> {
         if first == &DataType::Error || second == &DataType::Error {
             return Self::poison();
         }
-        if (*first == DataType::String && (*second == DataType::String || second.is_integral()))
-            || (*second == DataType::String && first.is_integral())
+        // `===`, `!==`, `==?` and `!=?` of a string fall through to the
+        // check of the operand types below, as they did before a string was
+        // read as an operand of a comparison.
+        if ((*first == DataType::String && (*second == DataType::String || second.is_integral()))
+            || (*second == DataType::String && first.is_integral()))
+            && matches!(
+                kind,
+                SyntaxKind::EQ2
+                    | SyntaxKind::NE
+                    | SyntaxKind::LT
+                    | SyntaxKind::LE
+                    | SyntaxKind::GT
+                    | SyntaxKind::GE
+            )
         {
-            if !matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE) {
+            if matches!(
+                kind,
+                SyntaxKind::LT | SyntaxKind::LE | SyntaxKind::GT | SyntaxKind::GE
+            ) {
                 return self.unsupported(
                     lhs.text_range().cover(rhs.text_range()),
                     "a relational comparison of strings",
@@ -1008,6 +1023,7 @@ impl Evaluator<'_> {
         // one of them is a string.
         let mut read = Vec::with_capacity(operands.len());
         let mut string = false;
+        let mut bits = 0u128;
         for operand in &operands {
             if is_unsized_literal(operand) {
                 return self.error(
@@ -1031,6 +1047,23 @@ impl Evaluator<'_> {
                         ),
                     );
                 }
+            }
+            // Bound the operands as they are read, so an oversized
+            // concatenation is rejected before the rest are evaluated. An
+            // integral operand counts its width and a string its bytes.
+            bits = bits.saturating_add(match (&evaluated.ty, &evaluated.value) {
+                (DataType::String, Some(Value::Str(bytes))) => bytes.len() as u128 * 8,
+                (ty, _) => u128::from(ty.bit_width().unwrap_or(0)),
+            });
+            if bits > u128::from(crate::typing::literal::MAX_WIDTH) {
+                return if string || evaluated.ty == DataType::String {
+                    match checked_total(bits, "the concatenation") {
+                        Err(message) => self.error(node.text_range(), message),
+                        Ok(()) => Self::poison(),
+                    }
+                } else {
+                    self.error(node.text_range(), "the concatenation is too wide")
+                };
             }
             read.push(evaluated);
         }
@@ -1112,7 +1145,12 @@ impl Evaluator<'_> {
         let Some(Value::Str(bytes)) = inner.value else {
             return Evaluated::new(DataType::String, None);
         };
-        let bits = u128::from(bytes.len() as u64).saturating_mul(count as u128) * 8;
+        // The whole product is checked: a count past what the bits can hold
+        // is as much over the widest value as one just past it.
+        let bits = u128::from(bytes.len() as u64)
+            .checked_mul(count as u128)
+            .and_then(|bytes| bytes.checked_mul(8))
+            .unwrap_or(u128::MAX);
         if let Err(message) = checked_total(bits, "the replication") {
             return self.error(node.text_range(), message);
         }
@@ -1143,13 +1181,36 @@ impl Evaluator<'_> {
             SyntaxElement::Node(inner) if inner.kind() == SyntaxKind::CONCAT => inner.clone(),
             _ => return self.error(inner.text_range(), "the replication has no concatenation"),
         };
-        let count = match self.index_element(count) {
+        // The list is read first: a replication of strings takes an integral
+        // count that is not constant (IEEE 1800-2017 §11.4.12.2), where a
+        // packed one needs a constant count.
+        let inner = self.concat(
+            &inner,
+            Context {
+                zero_replication: true,
+                ..SELF
+            },
+            want,
+        );
+        if inner.ty == DataType::Error {
+            return Self::poison();
+        }
+        let is_string = inner.ty == DataType::String;
+        let count_index = match count {
+            SyntaxElement::Node(count) if is_string => self.index_for(count, want),
+            _ => self.index_element(count),
+        };
+        let count = match count_index {
             Index::Known { number, .. } if number >= 0 => number,
             Index::Known { .. } => {
                 return self.error(
                     count.text_range(),
                     "a replication count shall not be negative",
                 );
+            }
+            Index::Unknown if is_string => {
+                let repeated = Evaluated::new(DataType::String, None);
+                return self.selected(repeated, node, ctx, want);
             }
             Index::Unknown => {
                 return self.error(count.text_range(), "a replication count shall be constant");
@@ -1167,15 +1228,7 @@ impl Evaluator<'_> {
                 "a select of a replication with a zero count",
             );
         }
-        let inner = self.concat(
-            &inner,
-            Context {
-                zero_replication: true,
-                ..SELF
-            },
-            want,
-        );
-        if inner.ty == DataType::String {
+        if is_string {
             let repeated = self.repeated(inner, count, node);
             return self.selected(repeated, node, ctx, want);
         }
