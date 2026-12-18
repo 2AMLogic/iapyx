@@ -725,14 +725,25 @@ fn bits(
     }))
 }
 
-/// The value of a call, with any diagnostics and the declarations it ran.
+/// The value of a call, with any diagnostics and the declarations it ran,
+/// and whether the function's return type is two-state when the call read
+/// it.
 pub(in crate::elab) struct CallResult {
     pub value: Value,
+    pub two_state: Option<bool>,
     pub diagnostics: Vec<Diagnostic>,
     pub ran: HashSet<Loc>,
 }
 
-pub(super) fn call(cx: &mut Context<'_>, node: &SyntaxNode, call: &ast::Call, name: &str) -> Value {
+/// [`run`] in the scopes being built: the value of the call and whether the
+/// function's return type is two-state, with its diagnostics and the
+/// declarations it ran recorded in the builder.
+pub(super) fn call(
+    cx: &mut Context<'_>,
+    node: &SyntaxNode,
+    call: &ast::Call,
+    name: &str,
+) -> (Value, Option<bool>) {
     let builder = RefCell::new(&mut *cx.builder);
     let scopes = Scopes {
         plan: cx.design,
@@ -743,7 +754,7 @@ pub(super) fn call(cx: &mut Context<'_>, node: &SyntaxNode, call: &ast::Call, na
     let builder = builder.into_inner();
     builder.diagnostics.extend(result.diagnostics);
     builder.ran.extend(result.ran);
-    result.value
+    (result.value, result.two_state)
 }
 
 pub(in crate::elab) fn call_resolved(
@@ -778,6 +789,7 @@ fn run(
     let location = loc(file, node.text_range());
     let error = |message| CallResult {
         value: Value::Error,
+        two_state: None,
         diagnostics: vec![Diagnostic::error(Code::Parameter, location, message)],
         ran: HashSet::new(),
     };
@@ -871,6 +883,12 @@ fn run(
                 .in_section(Section::Typing)
             }),
     );
+    // The return type is the one the function declares; a call that gave
+    // no value has none to read.
+    let two_state = evaluated
+        .value
+        .as_ref()
+        .map(|_| evaluated.ty.is_integral() && evaluated.ty.is_two_state());
     let value = match evaluated.value {
         Some(value) => value_of(&evaluated.ty, value).unwrap_or_else(|what| {
             reported.push(
@@ -895,6 +913,7 @@ fn run(
         }
     };
     CallResult {
+        two_state: two_state.filter(|_| !matches!(value, Value::Error)),
         value,
         diagnostics: reported,
         ran: evaluation.ran.into_inner(),

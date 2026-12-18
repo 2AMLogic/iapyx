@@ -13,7 +13,7 @@ use iapyx_syntax::syntax_kind::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
 use iapyx_value::{width::expression_sign, Bit};
 
-use super::eval::{self, Constant, Constants};
+use super::eval::{self, Called, Constant, Constants};
 use super::param::{self, Declared, ParamType, ResolvedType};
 use super::value::Value;
 use super::{
@@ -420,8 +420,9 @@ impl Constants for Context<'_> {
         const_fn::specparam_bits(self, node)
     }
 
-    fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Value {
-        const_fn::call(self, node, call, name)
+    fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Called {
+        let (value, two_state) = const_fn::call(self, node, call, name);
+        Called { value, two_state }
     }
 
     fn report_range(&mut self, range: TextRange, message: String) {

@@ -38,7 +38,7 @@ reported as unsupported where it is written.
 | 1364-2005 | §2.6 | A string literal is an unsigned constant of eight bits a character, and a literal of zero characters is the one NUL character | done | | `string`, `string_literal` | `tests/typing.rs::string_literals_are_eight_bits_a_character`, `tests/typing.rs::an_empty_string_literal_is_one_nul_character`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1364-2005 | §3.2 to §3.10 | Nets, registers, `integer`, `time`, `real` and `realtime` read from their declarations, with a range and a signing | done | | `type_in`, `bit_width` | `tests/typing.rs::the_helpers_report_what_an_expression_is`, `tests/typing.rs::a_net_keeps_its_range_and_signing`, `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::a_net_keeps_the_data_type_of_its_declaration`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
 | 1364-2005 | §3.10 | Arrays: the element type and the dimensions of a declared array, of a variable as of a parameter; a constant of a fixed-size array, read by index inside the declared range and outside it | done | | `element_count`, `with_dimensions`, `selection` | `tests/typing.rs::a_memory_keeps_its_element_type_and_unpacked_range`, `tests/typing.rs::a_memory_declaration_rejects_indexed_part_selects`, `tests/typing_sv.rs::unpacked_arrays_keep_their_element_and_dimensions`, `tests/typing_sv.rs::positional_assignment_patterns_of_array_constants`, `tests/typing_sv.rs::an_index_outside_an_array_constant_reads_the_default_value`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1364-2005 | §3.11 | Parameters: typed, untyped, with a range, `signed` with no type; the type is the value's | done | | `parameter`, `signing_only`, `with_sign` | `tests/typing.rs::signed_parameters_and_specparams`, `tests/typing.rs::the_helpers_report_what_an_expression_is` |
+| 1364-2005 | §3.11 | Parameters: typed, untyped, with a range, `signed` with no type; the type is the value's. An untyped parameter takes a two-state type from a value of one only when the value holds no unknown bit | done | | `parameter`, `signing_only`, `with_sign` | `tests/typing.rs::signed_parameters_and_specparams`, `tests/typing.rs::the_helpers_report_what_an_expression_is`, `tests/typing_sv.rs::an_untyped_parameter_takes_a_two_state_type_only_from_a_known_value` |
 | 1364-2005 | §3.12 | Specparams use their declared range or take the type of their initializer | partial | `PATHPULSE$` | `specparam_with_type` | `tests/typing.rs::signed_parameters_and_specparams`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
 | 1364-2005 | §5.1.1 | `+ - * / %`, unary `-`, the power `**`, division by zero and the sign of the remainder | done | | `arithmetic`, `power` | `tests/typing.rs::arithmetic_and_bitwise_operators_are_as_wide_as_their_widest_operand`, `tests/typing.rs::division_by_zero_is_x_and_signed_division_rounds_toward_zero`, `tests/typing.rs::a_power_is_as_wide_as_its_base`, `tests/typing_differential.rs::constant_expressions_match_icarus_verilog` |
 | 1364-2005 | §5.1.3, §5.1.4 | Relational and equality operators, `===` and `!==`, with unknown bits | done | | `comparison` | `tests/typing.rs::comparisons_are_one_bit_outside_the_context` |
@@ -80,7 +80,7 @@ reported as unsupported where it is written.
 | 1800-2017 | §11.4.11 | A conditional with equivalent unpacked branch types keeps the aggregate type and reads the branch selected by a known condition | partial | `an ambiguous condition with unpacked branches` in constant evaluation | `conditional` | `tests/typing_sv.rs::conditional_of_array_values_keeps_the_array_type_in_patterns` |
 | 1800-2017 | §11.4.13 | `inside`, with ranges | done | | `inside` | `tests/typing_sv.rs::inside`, `tests/typing_sv.rs::inside_compares_the_full_width_and_signedness`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §11.4.14 | The streaming concatenation | done | | `streaming` | `tests/typing_sv.rs::streaming_concatenation`, `tests/typing_differential.rs::known_expressions_match_both_references` |
-| 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | The one select after a concatenation and after a replication: a bit select, a part select and an indexed part select of the operands as one unsigned vector, unsigned and of the select's width, extended to its context as a leaf; a position outside the vector, and every position of an unknown index, reads `0` when every operand is two-state and `x` otherwise | done | | `concat`, `replication`, `selected` | `tests/typing_sv.rs::a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector`, `tests/typing_sv.rs::concatenation_selects_preserve_the_state_type_of_the_operands`, `tests/typing_differential.rs::known_expressions_match_both_references` |
+| 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | The one select after a concatenation and after a replication: a bit select, a part select and an indexed part select of the operands as one unsigned vector, unsigned and of the select's width, extended to its context as a leaf; a position outside the vector, and every position of an unknown index, reads `0` when every operand is two-state and `x` otherwise. An operand is two-state by the state its expression gives the vector, as the elaborator's evaluator reads it (§11.3.4, §6.11.2): a name, a select, a cast to a data type or a call by its type; a `signed'` or `unsigned'` cast by the state its operand would give a concatenation; an operator, a conditional (its predicate too), a nested concatenation or a replication when each of its operands is; a number literal standing as the operand never (§5.7), and inside an operator when its value holds no unknown bit; and an operand whose value holds an unknown bit never, even when a later operator masks it. The type of an operator's result has a two-state element when each operand's type has one | done | | `concat`, `replication`, `selected`, `operand_two_state`, `concatenated_two_state`, `result_vector`, `flag` | `tests/typing_sv.rs::a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector`, `tests/typing_sv.rs::concatenation_selects_preserve_the_state_type_of_the_operands`, `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`, `tests/typing_sv.rs::computed_operands_without_a_value_take_their_state_from_their_types`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §5.6.3, §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type; `$countones`, `$onehot`, `$onehot0`, `$isunknown`; `$countbits` with the control bits `'0`, `'1`, `'x` and `'z`, a control expression read by its least significant bit, and an `int` for the count; each name is matched as written, and a name in another case is rejected at the call | partial | a fixed-size bit-stream `unpacked operand of a bit-vector query`, reported as unsupported at the operand | `bits_function`, `bit_query`, `countbits` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names`, `tests/typing_sv.rs::countbits_typing_reports_invalid_calls`, `tests/typing_sv.rs::countbits_typing_checks_every_control`, `tests/typing_sv.rs::countbits_typing_reads_a_string_literal_control_both_ways`, `tests/typing_sv.rs::countbits_typing_matches_the_name_as_written`, `tests/typing_sv.rs::countbits_typing_reports_an_unpacked_operand_as_unsupported`, `tests/typing_sv.rs::bit_query_typing_reports_an_unpacked_operand_as_unsupported`, `tests/typing_sv.rs::bit_query_typing_checks_the_types_inside_aggregate_operands`, `tests/typing_sv.rs::bit_query_typing_reports_a_real_operand_at_the_operand`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_sv.rs::constant_system_functions_typing_match_the_name_as_written` |
 | 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return`; an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after; an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type; a `foreach`: each loop variable takes, in nested loops, the indices of one dimension of an array the function names, from the left bound of its range to its right bound, over a fixed-size unpacked array of one or more dimensions, over an argument, over a constant of the scope, over a member of a struct or an element of an array a path names, and over the packed dimensions of an integral value, an integer atom type having the implicit range of its width and an enum the range of its base; an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, a loop variable is an `int` of its loop alone and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second | partial | a `foreach` over a dynamic array, a queue or an associative array | `call_function`, `frame`, `selection_path`, `store`, `member_selection`, `foreach_loop`, `foreach_level`, `foreach_dimensions` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`, `tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`, `tests/typing_sv.rs::writes_to_struct_members_report_their_target`, `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`, `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`, `tests/typing_differential.rs::struct_member_assignments_match_both_references`, `tests/typing_sv.rs::a_constant_function_iterates_with_foreach`, `tests/typing_differential.rs::foreach_loops_match_both_references`, `tests/typing_differential.rs::foreach_loops_of_several_dimensions_match_verilator` |
 | 1800-2017 | §6.23 | A type reference in a declaration or cast takes the self-determined type of an unevaluated expression or the data type written as its operand. It preserves declared bounds, signing and aggregate identity. Hierarchical names and elements of dynamic objects are illegal in the expression. | partial | `comparison of type references` | `type_reference`, `path`, `selection` | `tests/typing_sv.rs::type_references_use_the_operand_type_without_reading_its_value`, `tests/typing_sv.rs::type_references_preserve_array_bounds_members_and_enum_identity`, `tests/typing_sv.rs::type_reference_errors_point_to_the_invalid_operand_or_declaration`, `tests/typing_differential.rs::type_reference_declarations_match_verilator` |
@@ -252,6 +252,61 @@ give `{A,B}[7:4]` and `{2{A}}[7:4]` the type `bit [3:0]`, and both
 `[8]` reads give zero. Replacing `B` with a four-state `logic [3:0]`
 changes the concatenation's part-select type to `logic [3:0]`.
 
+Which operands count as two-state is one rule for this crate's two
+evaluators, the typing layer and the elaborator's constant evaluator, and
+the table row above states it. Each expression carries the state it gives
+the operator or the concatenation it stands in:
+
+- a name, a select of one, a cast to a data type or a call gives the state of its type,
+  so `bit'(x)` is two-state where `logic'(x)` and `integer'(x)` are not,
+  `$bits`, `$clog2`, `$countones` and `$countbits` are as an `int`,
+  `$onehot`, `$onehot0` and `$isunknown` as a `logic` bit, and a constant
+  function as its declared return type;
+- a `signed'` or `unsigned'` cast keeps the state its operand would give a
+  concatenation, including the computed state of an operator and the
+  four-state classification of a bare number literal;
+- an operator, a conditional (its predicate too), a nested concatenation
+  or a replication is two-state when each of its operands is;
+- a number literal is of a four-state type whatever its digits (§5.7), so
+  it never makes the vector two-state where it stands as an operand,
+  alone or in its parentheses or as the typical expression of
+  `min:typ:max`, and inside an operator it is two-state when its value
+  holds no unknown bit;
+- an operand whose value holds an unknown bit is four-state, even when a
+  later operator masks it, as `(A / 8'd0) & 8'd0` is.
+
+For `localparam bit [7:0] A = 8'h5A, B = 8'hA5` and
+`logic [7:0] C = 8'h5A`, with the select `[9+:8]`, which names one bit
+above the 16-bit vector `{A, B}`:
+
+| Operand | Type | Value |
+|---|---|---|
+| `{A, B}`, `{A + 8'd0, B}`, `{A & 8'hFF, B}`, `{~A, B}`, `{A[7:0], B}`, `{ {A, B} }`, `{byte'(C), B}` | `bit [7:0]` | `00101101` |
+| `{signed'(A + 8'd0), B}`, `{unsigned'(A + 8'd0), B}` | `bit [7:0]` | `00101101` |
+| `{A ? B : A, B}` | `bit [7:0]` | `01010010` |
+| `{A == B, B}`, `{bit'(8'h5A), B}`, a nine-bit vector | `bit [7:0]` | `00000000` |
+| `{8'h5A, B}`, `{(8'h5A), B}`, `{(8'h01:8'h5A:8'hFF), B}`, `{C, B}`, `{signed'(8'h5A), B}` | `logic [7:0]` | `x0101101` |
+| `{A + C, B}` | `logic [7:0]` | `x1011010` |
+| `{A + 8'hx0, B}`, `{A / 8'd0, B}`, `{logic'(A), B}` | `logic [7:0]` | `xxxxxxxx` |
+| `{(A / 8'd0) & 8'd0, B}` | `logic [7:0]` | `x0000000` |
+
+Icarus Verilog 13.0 reports a syntax error at each such select. The
+readings of Verilator 5.054, which holds no `x`, are in
+[elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
+The result of `inside` and of the streaming concatenation stays of a
+four-state type; elaboration reads neither in a constant expression, so the
+two layers have no shared reading of one.
+
+The typing layer sees an unknown bit only where it evaluates. Typed
+without evaluation, as a process expression is, `A / 8'd0` has the
+two-state type of its operands, and so has the select after a
+concatenation of it. The branch a known condition does not select is typed
+and not run, so an unknown bit that only that branch would produce, as in
+`A ? A : (A / 8'd0)`, is not seen; the elaborator's evaluator prepares both
+arms and reads `x`. An untyped parameter of a value with an unknown bit
+takes a four-state type, as `localparam Q = A / 8'd0` is `logic [7:0]`,
+since a two-state type would turn the `x` into `0`.
+
 For the four-state cases in the table, Verilator warns `SELRANGE` when
 a select reaches above the vector and can give a different value. Measured
 on 2026-12-17. The same select in a constant expression of elaboration is
@@ -335,9 +390,12 @@ the variable declaration and forbids elements of dynamic objects in the
 operand.
 
 The reference uses the same expression typing as the rest of the evaluator.
-For two `bit [7:0]` variables, `type(a+b)` currently gives `logic [7:0]`
-here and `bit [7:0]` in Verilator 5.054. Issue #350 tracks state propagation
-through computed expressions (§11.3.4).
+For two `bit [7:0]` variables, `type(a+b)` gives `bit [7:0]` here and in
+Verilator 5.054, since the type of an operator's result has a two-state
+element when each operand's type has one (§11.3.4). For `bit [7:0] a` and
+the literal `8'd0`, `type(a+8'd0)` gives `logic [7:0]` here: a number
+literal is of a four-state type whatever its digits (§5.7). What Verilator
+5.054 gives that expression was not measured.
 
 ### Array queries with a type argument
 

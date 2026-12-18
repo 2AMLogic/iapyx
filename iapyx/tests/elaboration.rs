@@ -2339,11 +2339,12 @@ fn a_select_after_a_concatenation_of_two_state_constants_reads_zero_outside_it()
 /// 1800-2017 §11.4.12 and §6.11.2, an operator, a select, a nested
 /// concatenation and a nested replication over two-state constants give a
 /// two-state type, so a select after the concatenation reads `0` outside
-/// the vector. An operand that reads a four-state constant, whose value
-/// holds an unknown bit or whose type the evaluator does not read, a call
-/// to a system function or to a constant function, gives a four-state type,
-/// and the select reads `x`. A number literal standing as an operand is
-/// four-state whatever its digits (§5.7), which is L1 in the test above.
+/// the vector. A call gives the type of its result: `$bits` an `int` and
+/// `mask()` its declared `bit [7:0]`, so T7 to T12 read two-state too. An
+/// operand that reads a four-state constant or whose value holds an unknown
+/// bit gives a four-state type, and the select reads `x`. A number literal
+/// standing as an operand is four-state whatever its digits (§5.7), which
+/// is L1 in the test above.
 /// Verilator 5.054, which holds no `x`, reads `00101101` for R1 to R3 and
 /// `01010010` for R4, a select wholly outside the vector; Icarus Verilog
 /// 13.0 reports a syntax error at each select.
@@ -2376,7 +2377,7 @@ fn a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand() {
         "  localparam R14 = {(A:A:A), B}[9+:8];\n",
         "  localparam R15 = {(8'h01 / (8'hff + 8'h01)) & 16'd0, B}[17+:16];\n",
         "  localparam S11 = {L ? A : B, B}[9+:8];\n",
-        "  localparam S12 = {$bits(B) ? A : B, B}[9+:8];\n",
+        "  localparam T12 = {$bits(B) ? A : B, B}[9+:8];\n",
         "  localparam S13 = {(A:8'h5a:A), B}[9+:8];\n",
         "  localparam S14 = {(A / 8'd0) ? A : A, B}[9+:8];\n",
         "  localparam S15 = {(A / 8'd0) & 8'd0, B}[9+:8];\n",
@@ -2390,10 +2391,10 @@ fn a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand() {
         "  localparam S4 = { {2{A + C}} }[9+:8];\n",
         "  localparam S5 = { A + 8'hx0, B }[9+:8];\n",
         "  localparam S6 = { A / 8'd0, B }[9+:8];\n",
-        "  localparam S7 = { $bits(A), B }[40+:8];\n",
-        "  localparam S8 = { A + $bits(A), B }[48+:8];\n",
-        "  localparam S9 = { mask(), B }[9+:8];\n",
-        "  localparam S10 = { A + mask(), B }[9+:8];\n",
+        "  localparam T7 = { $bits(A), B }[40+:8];\n",
+        "  localparam T8 = { A + $bits(A), B }[48+:8];\n",
+        "  localparam T9 = { mask(), B }[9+:8];\n",
+        "  localparam T10 = { A + mask(), B }[9+:8];\n",
         "  wire [{A + 8'd0, B}[17:9]:0] w;\n",
         "  inner #({ {A, B} }[9+:8]) u();\n",
         "  if ({A[7:0], B}[16] == 1'b0) begin : taken end else begin : skipped end\n",
@@ -2426,7 +2427,6 @@ fn a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand() {
         ("top.R14", 8, "00101101"),
         ("top.R15", 16, "0000000000000000"),
         ("top.S11", 8, "x0101101"),
-        ("top.S12", 8, "x0101101"),
         ("top.S13", 8, "x0101101"),
         ("top.S14", 8, "x0101101"),
         ("top.S15", 8, "x0000000"),
@@ -2434,16 +2434,17 @@ fn a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand() {
         ("top.S17", 2, "x1"),
         ("top.S18", 2, "x0"),
         ("top.S19", 8, "x0101101"),
+        ("top.T12", 8, "00101101"),
         ("top.S1", 8, "x1011010"),
         ("top.S2", 8, "xx010110"),
         ("top.S3", 8, "xx010110"),
         ("top.S4", 8, "x1011010"),
         ("top.S5", 8, "xxxxxxxx"),
         ("top.S6", 8, "xxxxxxxx"),
-        ("top.S7", 8, "xxxxxxxx"),
-        ("top.S8", 8, "xxxxxxxx"),
-        ("top.S9", 8, "x0101101"),
-        ("top.S10", 8, "x1011010"),
+        ("top.T7", 8, "00000000"),
+        ("top.T8", 8, "00000000"),
+        ("top.T9", 8, "00101101"),
+        ("top.T10", 8, "01011010"),
         ("top.u.V", 8, "00101101"),
     ] {
         assert_eq!(
@@ -2486,6 +2487,104 @@ fn a_select_after_a_concatenation_accounts_for_both_conditional_arms() {
                localparam bit YES = 1, NO = 0;
                localparam Q = {expression};
              endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{expression}: {}",
+            found.render()
+        );
+        let Some(Const::Int { value, .. }) = top_parameter(&found, "Q") else {
+            panic!("expected an integral parameter for {expression}")
+        };
+        assert_eq!(value, Vec4::parse(expected).unwrap(), "{expression}");
+    }
+}
+
+/// The eight rows of
+/// `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`,
+/// read in a parameter, with the casts and the calls beside them: the
+/// constant evaluator reads a select as the typing layer does (IEEE
+/// 1800-2017 §11.4.12, §11.5.1, §6.11.2). A data type cast uses the state
+/// of that type, so a cast to a two-state type reads `0` outside. A
+/// system function has the state of the type the typing layer gives it,
+/// `int` for `$bits`, `$clog2` and `$countones`, and a constant function the
+/// state of its declared return type. A signing cast keeps the state its
+/// operand would give a concatenation, including that of a computed
+/// operand or a bare literal.
+#[test]
+fn a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it() {
+    for (expression, expected) in [
+        ("{A + 8'd0, B}[9+:8]", "00101101"),
+        ("{A & 8'hFF, B}[9+:8]", "00101101"),
+        ("{A == B, B}[9+:8]", "00000000"),
+        ("{A ? B : A, B}[9+:8]", "01010010"),
+        ("{bit'(8'h5A), B}[9+:8]", "00000000"),
+        ("{~A, B}[9+:8]", "01010010"),
+        ("{A[7:0], B}[9+:8]", "00101101"),
+        ("{ {A, B} }[9+:8]", "00101101"),
+        ("{A, B}[9+:8]", "00101101"),
+        ("{byte'(8'h5A), B}[9+:8]", "00101101"),
+        ("{byte'(C), B}[9+:8]", "00101101"),
+        ("{bit'(8'hx0), B}[9+:8]", "00000000"),
+        ("{int'(C), B}[40+:8]", "00000000"),
+        ("{unsigned'(A), B}[9+:8]", "00101101"),
+        ("{signed'(A + 8'd0), B}[9+:8]", "00101101"),
+        ("{signed'(A << 8'd1), B}[9+:8]", "01011010"),
+        ("{signed'(8'd1 + 8'd2), B}[9+:8]", "00000001"),
+        ("{unsigned'(A + 8'd0), B}[9+:8]", "00101101"),
+        ("{unsigned'(signed'(A + 8'd0)), B}[9+:8]", "00101101"),
+        ("{$bits(A), B}[40+:8]", "00000000"),
+        ("{$clog2(B), B}[40+:8]", "00000000"),
+        ("{$countones(A), B}[40+:8]", "00000000"),
+        ("{mask(), B}[9+:8]", "00101101"),
+        ("{A + mask(), B}[9+:8]", "01011010"),
+        ("{logic'(A), B}[9+:8]", "xxxxxxxx"),
+        ("{integer'(A), B}[40+:8]", "xxxxxxxx"),
+        ("{signed'(8'h5A), B}[9+:8]", "x0101101"),
+        ("{signed'(8'h5A) + 8'd0, B}[9+:8]", "x0101101"),
+        ("{signed'(A + C), B}[9+:8]", "x1011010"),
+        ("{$onehot(A), B}[8+:2]", "x0"),
+        ("{$clog2(X), B}[40+:8]", "xxxxxxxx"),
+        ("{wide(), B}[9+:8]", "x0101101"),
+        ("{(8'h5A), B}[9+:8]", "x0101101"),
+        ("{(8'h01:8'h5A:8'hFF), B}[9+:8]", "x0101101"),
+        ("{C, B}[9+:8]", "x0101101"),
+        ("{A + C, B}[9+:8]", "x1011010"),
+        ("{A / 8'd0, B}[9+:8]", "xxxxxxxx"),
+        ("{(A / 8'd0) & 8'd0, B}[9+:8]", "x0000000"),
+        ("{signed'((A / 8'd0) & 8'd0), B}[9+:8]", "x0000000"),
+        ("{signed'(A / ZERO), B}[9+:8]", "xxxxxxxx"),
+        ("{'1, A}[8+:2]", "x1"),
+        ("{A & 'x, B}[9+:8]", "x0x0xx0x"),
+        ("{(A:A:A), B}[9+:8]", "00101101"),
+        ("{A & '1, B}[9+:8]", "00101101"),
+        ("{Y ? A : (A / 8'd0), B}[9+:8]", "x0101101"),
+    ] {
+        // A function no constant expression calls is reported, so the
+        // fixture declares the ones the expression reads.
+        let functions = [
+            (
+                "mask()",
+                "function automatic bit [7:0] mask(); mask = 8'h5a; endfunction",
+            ),
+            (
+                "wide()",
+                "function automatic logic [7:0] wide(); wide = 8'h5a; endfunction",
+            ),
+        ]
+        .into_iter()
+        .filter(|(call, _)| expression.contains(call))
+        .map(|(_, declaration)| declaration)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let found = systemverilog(&format!(
+            "module top;
+                localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+                localparam logic [7:0] C = 8'h5a, X = 8'hx0;
+                localparam bit Y = 1'b1;
+                {functions}
+                localparam Q = {expression};
+              endmodule"
         ));
         assert!(
             found.diagnostics.is_empty(),
