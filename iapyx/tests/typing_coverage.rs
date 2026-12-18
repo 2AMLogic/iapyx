@@ -162,8 +162,8 @@ const PROBES: [Probe; 25] = [
     },
     Probe {
         section: "§6.23",
-        construct: "type ( expression )",
-        source: "localparam W = 8; typedef type (W) t_t;",
+        construct: "comparison of type references",
+        source: "localparam SAME = type(int) == type(integer);",
     },
     Probe {
         section: "§8, §25",
