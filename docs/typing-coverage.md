@@ -1423,7 +1423,7 @@ A write through an index of a string, `s[i] = c;`, which §6.16.11 makes the
 equivalent of `s.putc(i, c)`, is not read in a constant function: it is
 reported as unsupported at the select.
 
-Verilator 5.054 reads the index as this crate does in the 17 calls of
+Verilator 5.054 reads the index as this crate does in the 20 calls of
 `tests/typing_differential.rs::an_index_of_a_string_matches_verilator`:
 the byte of a string parameter, of the empty string and of an index outside
 the string, of a local, of an argument and of a local a loop indexes, in
@@ -1705,9 +1705,9 @@ compared with Verilator alone.
   5.054 alone (57 comparisons). Icarus Verilog 13.0 compares the characters
   as vectors, which can give a different order for strings of different
   lengths.
-- On 2026-12-18, the 17 calls of `an_index_of_a_string_matches_verilator`
+- On 2026-12-18, the 20 calls of `an_index_of_a_string_matches_verilator`
   that Verilator 5.054 reads as this crate does, an index of a string, made
-  17 comparisons with zero mismatches, with Verilator alone. The 4 calls
+  20 comparisons with zero mismatches, with Verilator alone. The 4 calls
   whose byte is at or above 0x80 are recorded with what Verilator prints and
   what this crate prints, and 3 plain indexes with what Icarus Verilog 13.0
   prints.
