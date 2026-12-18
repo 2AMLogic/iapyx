@@ -2464,6 +2464,42 @@ fn a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand() {
 }
 
 #[test]
+fn a_select_after_a_concatenation_accounts_for_both_conditional_arms() {
+    for (expression, expected) in [
+        ("{YES ? A : (A / ZERO), B}[9+:8]", "x0101101"),
+        ("{YES ? A : {A / ZERO}, B}[9+:8]", "x0101101"),
+        ("{NO ? (A / ZERO) : A, B}[9+:8]", "x0101101"),
+        ("{NO ? {A / ZERO} : A, B}[9+:8]", "x0101101"),
+        ("{YES ? ((A / ZERO) & ZERO) : ZERO, B}[16]", "x"),
+        ("{NO ? ((A / ZERO) & ZERO) : ZERO, B}[16]", "x"),
+        ("{YES ? A : B, B}[9+:8]", "00101101"),
+        ("{NO ? A : B, B}[9+:8]", "01010010"),
+        // At the enclosing 16-bit width the divisor is 256, so neither arm produces X.
+        (
+            "{(YES ? A : A / (8'hff + 8'd1)) + 16'd0, B}[9+:16]",
+            "0000000000101101",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+               localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+               localparam bit YES = 1, NO = 0;
+               localparam Q = {expression};
+             endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{expression}: {}",
+            found.render()
+        );
+        let Some(Const::Int { value, .. }) = top_parameter(&found, "Q") else {
+            panic!("expected an integral parameter for {expression}")
+        };
+        assert_eq!(value, Vec4::parse(expected).unwrap(), "{expression}");
+    }
+}
+
+#[test]
 fn the_top_modules_are_the_modules_nothing_instantiates() {
     let text = concat!(
         "module top; leaf u1(); mid u2(); endmodule\n",

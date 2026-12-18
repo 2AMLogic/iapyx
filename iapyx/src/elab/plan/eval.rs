@@ -293,8 +293,19 @@ impl Integral {
             IntegralKind::Select(condition, arms) => {
                 let (then, otherwise) = *arms;
                 match condition {
-                    Bit::One => then.bits(width, sign, two_state),
-                    Bit::Zero => otherwise.bits(width, sign, two_state),
+                    Bit::One | Bit::Zero => {
+                        let (selected, other) = if condition == Bit::One {
+                            (then, otherwise)
+                        } else {
+                            (otherwise, then)
+                        };
+                        let bits = selected.bits(width, sign, two_state);
+                        // An unknown in the other arm also makes the conditional four-state.
+                        if *two_state {
+                            other.bits(width, sign, two_state);
+                        }
+                        bits
+                    }
                     _ => Vec4::select(
                         &Vec4::from_bits(&[condition]),
                         &then.bits(width, sign, two_state),
