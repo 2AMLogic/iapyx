@@ -1854,6 +1854,218 @@ fn generate_constructs_need_no_generate_keyword() {
 }
 
 #[test]
+fn a_loop_generate_header_takes_one_assignment_in_each_clause() {
+    for (source, clause, init, step) in [
+        (
+            concat!(
+                "module m;\n",
+                "  genvar i, j;\n",
+                "  for (i = 0,@j = 0; i < 2; i++) wire w;\n",
+                "  wire v;\n",
+                "endmodule\n"
+            ),
+            "the initialization",
+            "i = 0",
+            "i++",
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  for (genvar i = 0,@j = 0; i < 2; i++) wire w;\n",
+                "  wire v;\n",
+                "endmodule\n"
+            ),
+            "the initialization",
+            "genvar i = 0",
+            "i++",
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  genvar j;\n",
+                "  for (genvar i = 0,@j = (0; i < 2; i++) wire w;\n",
+                "  wire v;\n",
+                "endmodule\n"
+            ),
+            "the initialization",
+            "genvar i = 0",
+            "i++",
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  genvar j;\n",
+                "  for (genvar i = 0; i < 2; i++,@j++) wire w;\n",
+                "  wire v;\n",
+                "endmodule\n"
+            ),
+            "the step",
+            "genvar i = 0",
+            "i++",
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  genvar j;\n",
+                "  for (genvar i = 0; i < 2; i++,@j = (1)) wire w;\n",
+                "  wire v;\n",
+                "endmodule\n"
+            ),
+            "the step",
+            "genvar i = 0",
+            "i++",
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  genvar j;\n",
+                "  for (genvar i = 0; i < 2; i++,@j = f((i + 1), 2)) wire w;\n",
+                "  wire v;\n",
+                "endmodule\n"
+            ),
+            "the step",
+            "genvar i = 0",
+            "i++",
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1,@i = i + 1) wire w;\n",
+                "  wire v;\n",
+                "endmodule\n"
+            ),
+            "the step",
+            "genvar i = 0",
+            "i = i + 1",
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  genvar i, j;\n",
+                "  generate\n",
+                "    for (i = 0,@j = 0; i < 2; i = i + 1) wire w;\n",
+                "  endgenerate\n",
+                "  wire v;\n",
+                "endmodule\n"
+            ),
+            "the initialization",
+            "i = 0",
+            "i = i + 1",
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  genvar i, j;\n",
+                "  generate\n",
+                "    for (i = 0; i < 2; i = i + 1,@j = j + 1) wire w;\n",
+                "  endgenerate\n",
+                "  wire v;\n",
+                "endmodule\n"
+            ),
+            "the step",
+            "i = 0",
+            "i = i + 1",
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  genvar i, j;\n",
+                "  generate\n",
+                "    for (i = 0; i < 2; i = i + 1,@j = (j + 1)) wire w;\n",
+                "  endgenerate\n",
+                "  wire v;\n",
+                "endmodule\n"
+            ),
+            "the step",
+            "i = 0",
+            "i = i + 1",
+        ),
+    ] {
+        let language = if source.contains("generate") {
+            Language::Verilog2005
+        } else {
+            Language::SystemVerilog
+        };
+        let at = source.find('@').unwrap();
+        let line = source[..at].matches('\n').count() + 1;
+        let column = at - source[..at].rfind('\n').map_or(0, |newline| newline + 1);
+        let program = source.replace('@', "");
+        let parsed = language.parse(&program);
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!(
+                "test.sv:{line}:{column}: error: {clause} of a loop generate construct takes one \
+                 assignment, found `,`\n"
+            ),
+            "{program}"
+        );
+        assert_eq!(
+            parsed.syntax().text(),
+            program,
+            "the tree does not round-trip"
+        );
+        let r#for = ast::GenerateFor::cast(node(&parsed, GENERATE_FOR)).unwrap();
+        let spec = r#for.spec().unwrap();
+        let read: Vec<_> = spec
+            .children()
+            .filter(|part| part.kind() != ERROR)
+            .collect();
+        let skipped: Vec<_> = spec
+            .children()
+            .filter(|part| part.kind() == ERROR)
+            .collect();
+        let [skipped] = skipped.as_slice() else {
+            panic!("one skipped list in {program}")
+        };
+        assert_eq!(
+            read.iter().map(SyntaxNode::text).collect::<Vec<_>>(),
+            [init, "i < 2", step],
+            "{program}"
+        );
+        assert_eq!(read[0].kind(), BLOCKING_ASSIGN, "{program}");
+        assert_eq!(read[2].kind(), BLOCKING_ASSIGN, "{program}");
+        assert!(skipped.text().starts_with(','), "{program}");
+        assert_eq!(r#for.body().unwrap().text(), "wire w;", "{program}");
+        assert_eq!(items(&parsed).last().unwrap().kind(), NET_DECL, "{program}");
+    }
+    for (source, language) in [
+        (
+            "module m;\n  for (genvar i = 0; i < 2; i++) wire w;\nendmodule\n",
+            Language::SystemVerilog,
+        ),
+        (
+            "module m;\n  initial for (int i = 0, j = 0; i < 2; i++, j++) ;\nendmodule\n",
+            Language::SystemVerilog,
+        ),
+        (
+            "module m;\n  initial for (i = 0, j = 0; i < 2; i = i + 1, j = j + 1) ;\nendmodule\n",
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  integer i, j;\n",
+                "  initial for (i = 0, j = 0; i < 2; i = i + 1, j = j + 1) ;\n",
+                "endmodule\n"
+            ),
+            Language::Verilog2005,
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  genvar i;\n",
+                "  generate for (i = 0; i < 2; i = i + 1) wire w; endgenerate\n",
+                "endmodule\n"
+            ),
+            Language::Verilog2005,
+        ),
+    ] {
+        let parsed = language.parse(source);
+        assert!(parsed.is_ok(), "{source}\n{}", parsed.render("test.sv"));
+    }
+}
+
+#[test]
 fn what_is_not_read_yet_is_reported_by_name_and_the_rest_is_parsed() {
     // A keyword that opens a statement of the verification half in an
     // expression is reported by name.
@@ -6846,5 +7058,73 @@ fn a_concatenation_takes_one_select_and_an_lvalue_none() {
             "{source}\n{}",
             dump(&parsed.syntax())
         );
+    }
+}
+
+#[test]
+fn a_case_generate_construct_takes_case_not_casez_or_casex() {
+    for (source, keyword, arms) in [
+        (
+            concat!(
+                "module m;\n",
+                "  casez (1) 1: wire w; default: wire v;\n",
+                "  endcase\n",
+                "  wire x;\n",
+                "endmodule\n"
+            ),
+            "casez",
+            2,
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  casex (1) 1: wire w; endcase\n",
+                "  wire x;\n",
+                "endmodule\n"
+            ),
+            "casex",
+            1,
+        ),
+        (
+            concat!(
+                "module m;\n",
+                "  generate\n",
+                "    casez (1) 1: wire w; endcase\n",
+                "  endgenerate\n",
+                "  wire x;\n",
+                "endmodule\n"
+            ),
+            "casez",
+            1,
+        ),
+    ] {
+        let language = if source.contains("generate") {
+            Language::Verilog2005
+        } else {
+            Language::SystemVerilog
+        };
+        let (line, column) = position(source, keyword);
+        let parsed = language.parse(source);
+        assert_eq!(
+            parsed.render("test.sv"),
+            format!("test.sv:{line}:{column}: error: expected `case`, found `{keyword}`\n"),
+            "{source}"
+        );
+        assert_eq!(
+            parsed.syntax().text(),
+            source,
+            "the tree does not round-trip"
+        );
+        let case = ast::GenerateCase::cast(node(&parsed, GENERATE_CASE)).unwrap();
+        assert_eq!(case.arms().count(), arms, "{source}");
+        assert_eq!(case.selector().unwrap().text(), "1", "{source}");
+        assert_eq!(items(&parsed).last().unwrap().kind(), NET_DECL, "{source}");
+    }
+    for source in [
+        "module m;\n  case (1) 1: wire w; default: wire v; endcase\nendmodule\n",
+        "module m;\n  initial casez (1) 1: ; default: ; endcase\nendmodule\n",
+        "module m;\n  initial casex (1) 1: ; endcase\nendmodule\n",
+    ] {
+        ok(source);
     }
 }
