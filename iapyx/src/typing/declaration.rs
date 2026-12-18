@@ -1037,10 +1037,13 @@ impl Evaluator<'_> {
     }
 
     /// The value of an initializer in the type an untyped parameter or
-    /// specparam takes from it (IEEE 1364-2005 §3.11, §3.12), with that
-    /// type. A vector of a `bit` element stays two-state only when the value
-    /// holds no unknown bit: a two-state type would read the `x` of a
-    /// division by zero as `0` (IEEE 1800-2017 §11.4.3, §6.11.2).
+    /// specparam takes from it (IEEE 1364-2005 §3.11, §3.12; IEEE 1800-2017
+    /// §6.20.2), with that type. A value of a two-state type, a `bit`
+    /// vector, `int` or another integer atom type, stays two-state only when
+    /// it holds no unknown bit: a two-state type would read the `x` of a
+    /// division by zero or of `$clog2` of an unknown as `0` (IEEE 1800-2017
+    /// §11.4.3, §6.11.2). The parameter then takes the four-state type of
+    /// the same bits, as elaboration reads it.
     fn value_of_inferred_type(
         &mut self,
         value: &SyntaxNode,

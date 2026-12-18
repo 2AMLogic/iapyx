@@ -851,14 +851,22 @@ impl DataType {
     }
 
     /// The four-state vector of the same bits and signedness, when the type
-    /// is a vector of a `bit` element: the type of a value of it that holds
-    /// an unknown bit. `None` for any other type.
+    /// is a vector of a two-state element: the type of a value of it that
+    /// holds an unknown bit. The implicit range of an integer atom element
+    /// (§6.3.2) is written out, so `int` gives `logic signed [31:0]`. `None`
+    /// for any other type.
     pub fn four_state_vector(&self) -> Option<Self> {
         match self {
-            Self::Vector(vector) if vector.element == ElementType::Bit => {
+            Self::Vector(vector) if vector.element.is_two_state() => {
+                let bits = vector.element.width();
+                let mut dims = vector.dims.clone();
+                if bits > 1 {
+                    dims.push(Range::new(i128::from(bits) - 1, 0));
+                }
                 Some(Self::Vector(VectorType {
                     element: ElementType::Logic,
-                    ..vector.clone()
+                    sign: vector.sign,
+                    dims,
                 }))
             }
             _ => None,

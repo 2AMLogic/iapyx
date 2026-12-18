@@ -176,7 +176,7 @@ pub trait Resolver {
         None
     }
 
-    /// Records a constant call about to execute, or rejects a function
+    /// Records a function whose body is being checked for a constant call, or rejects a function
     /// the scope disallows in a constant expression.
     fn enter_constant_function(&self, _function: &FunctionDecl) -> Result<(), &'static str> {
         Ok(())

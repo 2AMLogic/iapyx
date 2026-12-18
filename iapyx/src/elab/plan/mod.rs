@@ -255,8 +255,7 @@ pub struct Plan {
     pub scopes: Vec<Scope>,
     pub roots: Vec<ScopeId>,
     pub diagnostics: Vec<Diagnostic>,
-    /// The function declarations a constant expression ran as constant
-    /// functions (IEEE 1364-2005 §10.3.5). A function no constant expression
+    /// The declarations checked as constant functions (IEEE 1364-2005 §10.3.5). A function no constant expression
     /// called is not read for its body, and elaboration reports it.
     pub(super) constant_functions: HashSet<Loc>,
 }
