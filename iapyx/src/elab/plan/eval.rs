@@ -2745,34 +2745,17 @@ fn argument_value(
     }
 }
 
-/// The known bits of a value, each `x` and each `z` reading 0.
-fn known_bits(bits: &Vec4) -> Vec4 {
-    let ones: Vec<u64> = bits
-        .one_plane()
-        .iter()
-        .zip(bits.zero_plane())
-        .map(|(one, zero)| one & !zero)
-        .collect();
-    let zeros: Vec<u64> = ones.iter().map(|one| !one).collect();
-    Vec4::from_planes(bits.width(), &zeros, &ones)
-}
-
 /// The real an integral value reads as where a constant expression makes
 /// it one: by its sign, an `x` or a `z` bit of it reading 0, as Icarus
 /// Verilog 13.0 and Verilator 5.054 read it (`$ln(8'hx1)` is the logarithm
 /// of 1, and `8'hx1 + 0.5` is 1.5). A real parameter and a cast to `real`
 /// read an integral value the same way.
 fn real_of_bits(bits: &Vec4, sign: Sign) -> f64 {
-    Value::Int(
-        if bits.is_two_state() {
-            bits.clone()
-        } else {
-            known_bits(bits)
-        },
-        sign,
-    )
-    .to_f64()
-    .unwrap_or(0.0)
+    if bits.is_two_state() {
+        crate::typing::value::real_of_bits(bits, sign)
+    } else {
+        crate::typing::value::real_of_bits(&crate::typing::value::collapse_unknown(bits), sign)
+    }
 }
 
 /// The real a value reads as where a constant expression makes it one: an
