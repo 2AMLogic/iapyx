@@ -30,6 +30,17 @@ const TWO_ARGUMENTS: [&str; 3] = ["pow", "atan2", "hypot"];
 pub(crate) const COUNTBITS_ARGUMENTS: &str =
     "`$countbits` takes a value and one or more control bits";
 
+/// What a bit-vector query reports of an operand of the string type: an
+/// error of the design at the operand, because the operand shall be a
+/// fixed-size bit-stream type and `string` is not one (IEEE 1800-2017
+/// §20.9, §11.4.14). Elaboration and the typing evaluator report the same
+/// words. `name` is the query's name without the `$`.
+pub(crate) fn string_operand(name: &str) -> String {
+    format!(
+        "`${name}` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string"
+    )
+}
+
 /// The functions a constant expression may call.
 const FUNCTIONS: [&str; 44] = [
     "signed",
@@ -787,6 +798,11 @@ impl Evaluator<'_> {
         let Some(evaluated) = self.one_argument(name, args, range, want) else {
             return Evaluated::error();
         };
+        // A string operand is an error of the design at the operand, as
+        // elaboration reports it, and not at the call.
+        if evaluated.ty == DataType::String {
+            return self.error(args[0].syntax().text_range(), string_operand(name));
+        }
         let Some(bits) = self.integral_argument(name, &evaluated, range) else {
             return Evaluated::error();
         };
@@ -846,6 +862,10 @@ impl Evaluator<'_> {
                 value.syntax().text_range(),
                 "`$countbits` of an unpacked value",
             );
+        }
+        // A string operand is an error of the design, at the operand too.
+        if evaluated.ty == DataType::String {
+            return self.error(value.syntax().text_range(), string_operand("countbits"));
         }
         let Some(bits) = self.integral_argument("countbits", &evaluated, range) else {
             return Evaluated::error();

@@ -6042,9 +6042,8 @@ fn bit_vector_queries_report_invalid_calls_at_the_source() {
 
     let found = systemverilog(
         r#"module top;
-  localparam string S = "A";
   localparam int A[2] = '{1, 2};
-  localparam X = $isunknown(S), N = $countones(A);
+  localparam N = $countones(A);
 endmodule"#,
     );
     let unsupported: Vec<_> = found
@@ -6059,7 +6058,7 @@ endmodule"#,
                 .unwrap()
         })
         .collect();
-    assert_eq!(unsupported, ["S", "A"]);
+    assert_eq!(unsupported, ["A"]);
 }
 
 /// `$countbits` counts the bits of a value that have one of the values its
@@ -6272,9 +6271,8 @@ fn countbits_reports_invalid_calls_at_the_source() {
 
     let found = systemverilog(
         r#"module top;
-  localparam string S = "A";
   localparam int A[2] = '{1, 2};
-  localparam X = $countbits(S, '1), N = $countbits(A, '1, '0), M = $countbits(3, .mode('1));
+  localparam N = $countbits(A, '1, '0), M = $countbits(3, .mode('1));
 endmodule"#,
     );
     let unsupported: Vec<_> = found
@@ -6295,7 +6293,7 @@ endmodule"#,
                 .unwrap()
         })
         .collect();
-    assert_eq!(unsupported, ["S", "A", ".mode('1)"]);
+    assert_eq!(unsupported, ["A", ".mode('1)"]);
 }
 
 /// A constant function reads `$countbits` with the arguments of the call
@@ -6405,6 +6403,56 @@ fn countbits_reports_an_unpacked_operand_the_same_in_a_constant_function() {
             "{}",
             found.render()
         );
+    }
+}
+
+/// A parameter of the string type given to a bit-vector query is an error of
+/// the design at the operand: the operand shall be a fixed-size bit-stream
+/// type, which `string` is not (IEEE 1800-2017 §20.9, §11.4.14). Elaboration
+/// and the evaluator of a constant function report each query the same, and
+/// neither reports it as a construct not read yet. A string literal is the
+/// unsigned constant it stands for (IEEE 1800-2017 §5.9) and is still read.
+#[test]
+fn bit_vector_queries_report_a_string_operand_as_an_error_at_the_operand_both_ways() {
+    for (call, name) in [
+        ("$countbits(S, '1)", "countbits"),
+        ("$countones(S)", "countones"),
+        ("$onehot(S)", "onehot"),
+        ("$onehot0(S)", "onehot0"),
+        ("$isunknown(S)", "isunknown"),
+    ] {
+        let expected = format!(
+            "`${name}` requires a fixed-size bit-stream operand (IEEE 1800-2017 §20.9, §11.4.14), and this is a string"
+        );
+        for source in [
+            format!("module top;\n  localparam string S = \"ab\";\n  localparam N = {call};\nendmodule"),
+            format!(
+                "module top;\n  localparam string S = \"ab\";\n  function automatic int f();\n    return {call};\n  endfunction\n  localparam N = f();\nendmodule"
+            ),
+        ] {
+            let found = systemverilog(&source);
+            let [diagnostic] = found.diagnostics.as_slice() else {
+                panic!("{call}: {}", found.render());
+            };
+            assert_eq!(diagnostic.code, Code::Parameter, "{call}: {}", found.render());
+            assert_eq!(diagnostic.section, None, "{call}: {}", found.render());
+            assert_eq!(diagnostic.message, expected, "{call}: {}", found.render());
+            assert_eq!(
+                found.design.sources().text(diagnostic.loc.unwrap()),
+                Some("S"),
+                "{call}: {}",
+                found.render()
+            );
+        }
+    }
+
+    for source in [
+        "module top;\n  localparam N = $countones(\"ab\");\nendmodule",
+        "module top;\n  function automatic int f();\n    return $countones(\"ab\");\n  endfunction\n  localparam N = f();\nendmodule",
+    ] {
+        let found = systemverilog(source);
+        assert!(found.diagnostics.is_empty(), "{}", found.render());
+        assert_eq!(top_parameter(&found, "N"), Some(Const::int(6, 32, true)));
     }
 }
 
