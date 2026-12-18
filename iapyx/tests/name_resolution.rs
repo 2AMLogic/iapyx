@@ -2,7 +2,9 @@
 //! with the diagnostic a violation gets. The rules are tracked by language
 //! section in `docs/name-resolution-coverage.md`.
 
-use iapyx::names::{Design, ElementKind, ScopeKind, Site, SourceFile, SymbolKind, Target, ROOT};
+use iapyx::names::{
+    Design, Direction, ElementKind, ScopeKind, Site, SourceFile, SymbolKind, Target, ROOT,
+};
 
 /// The design of one file read as IEEE 1800 SystemVerilog.
 fn resolve(text: &str) -> Design {
@@ -5193,22 +5195,19 @@ fn this_and_super_are_read_in_the_class_a_name_is_written_in() {
 // ---- constructs name resolution does not read yet
 
 #[test]
-fn bind_config_covergroup_and_checker_report_what_is_not_resolved_yet() {
+fn bind_config_and_covergroup_report_what_is_not_resolved_yet() {
     let design = resolve(concat!(
         "module top; endmodule bind top sub s(); ",
-        "covergroup cg; endgroup checker chk; endchecker ",
+        "covergroup cg; endgroup ",
     ));
     let rendered = rendered(&design);
-    assert_eq!(rendered.len(), 3, "{}", rendered.join("\n"));
+    assert_eq!(rendered.len(), 2, "{}", rendered.join("\n"));
     assert!(rendered
         .iter()
         .any(|line| line.contains("a `bind` directive is not resolved")));
     assert!(rendered
         .iter()
         .any(|line| line.contains("a covergroup is not resolved")));
-    assert!(rendered
-        .iter()
-        .any(|line| line.contains("a checker is not resolved")));
 }
 
 #[test]
@@ -5222,6 +5221,495 @@ fn a_configuration_is_not_resolved_yet() {
         "{}",
         rendered.join("\n")
     );
+}
+
+// ---- checkers (§17.2, §17.3)
+
+/// What the use of `name` written in `scope` resolved to.
+fn read_in(design: &Design, scope: usize, name: &str) -> Option<Target> {
+    design
+        .references()
+        .iter()
+        .find(|reference| reference.scope == scope && reference.node.text() == name)
+        .unwrap_or_else(|| panic!("no reference to {name:?} in scope {scope}"))
+        .target
+}
+
+/// The scope of the body of the one checker of the design, wherever it is
+/// declared.
+fn checker_scope(design: &Design) -> usize {
+    design
+        .scopes()
+        .iter()
+        .position(|scope| scope.kind == ScopeKind::Checker)
+        .unwrap_or_else(|| panic!("no checker in the design"))
+}
+
+#[test]
+fn a_checker_is_a_scope_for_its_formals_and_what_its_body_declares() {
+    let design = resolve(concat!(
+        "checker c(logic a, b); int v; initial begin : blk int w; w = a; end endchecker\n",
+        "module top(input logic x, y); c ck(x, y); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(design.scopes()[body(&design, "c")].kind, ScopeKind::Checker);
+    let checker = element(&design, "c");
+    for name in ["a", "b"] {
+        assert_eq!(
+            declared(&design, checker, name),
+            SymbolKind::Port {
+                direction: Direction::Input
+            }
+        );
+    }
+    assert_eq!(declared(&design, checker, "v"), SymbolKind::Var);
+    assert_eq!(declared(&design, checker, "blk"), SymbolKind::Scope);
+}
+
+#[test]
+fn a_name_used_in_a_checker_is_resolved_in_the_scope_the_checker_is_declared_in() {
+    let design = resolve(concat!(
+        "module top; int v = 1; checker c(logic a); int w; ",
+        "initial $display(a, v, w); endchecker c ck(1); endmodule\n",
+    ));
+    clean(&design);
+    let checker = checker_scope(&design);
+    let top = body(&design, "top");
+    assert_eq!(
+        read_in(&design, checker, "a"),
+        Some(Target::Symbol(design.symbols_of(checker)["a"]))
+    );
+    assert_eq!(
+        read_in(&design, checker, "v"),
+        Some(Target::Symbol(design.symbols_of(top)["v"]))
+    );
+    assert_eq!(
+        read_in(&design, checker, "w"),
+        Some(Target::Symbol(design.symbols_of(checker)["w"]))
+    );
+    let design = resolve(concat!(
+        "module top; int v = 1; checker c(logic a); int v; ",
+        "initial $display(v); endchecker c ck(1); endmodule\n",
+    ));
+    clean(&design);
+    let checker = checker_scope(&design);
+    assert_eq!(
+        read_in(&design, checker, "v"),
+        Some(Target::Symbol(design.symbols_of(checker)["v"]))
+    );
+}
+
+#[test]
+fn a_name_no_scope_declares_is_reported_where_it_is_used_in_a_checker() {
+    one_error_at(
+        "checker c(logic a); wire w = a & nosuch; endchecker\nmodule top(input logic x); c ck(x); endmodule\n",
+        1,
+        "nosuch",
+        &["`nosuch` is not declared".to_owned()],
+    );
+    let design = resolve(concat!(
+        "checker c(logic a); initial $display(v); int v; endchecker\n",
+        "module top(input logic x); c ck(x); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`v` is used before its declaration: the variable is declared at 1:46"],
+    );
+}
+
+#[test]
+fn a_checker_formal_takes_the_direction_written_or_that_of_the_formal_before_it() {
+    let design = resolve(concat!(
+        "checker c(logic a, b, output bit f, g, input logic h); endchecker\n",
+        "module top(input logic x, y, z); c ck(.a(x), .b(x), .f(y), .g(y), .h(z)); endmodule\n",
+    ));
+    clean(&design);
+    let checker = element(&design, "c");
+    for (name, direction) in [
+        ("a", Direction::Input),
+        ("b", Direction::Input),
+        ("f", Direction::Output),
+        ("g", Direction::Output),
+        ("h", Direction::Input),
+    ] {
+        assert_eq!(
+            declared(&design, checker, name),
+            SymbolKind::Port { direction },
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_checker_formal_with_no_type_of_its_own_has_the_type_of_the_formal_before_it() {
+    let design = resolve(concat!(
+        "typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t;\n",
+        "checker c(pair_t p, q, r); pair_t s; wire [3:0] w = p.hi & q.lo & r.hi & s.hi; endchecker\n",
+        "module top(input logic [3:0] x); c ck(x); endmodule\n",
+    ));
+    clean(&design);
+    for path in ["p.hi", "q.lo", "r.hi", "s.hi"] {
+        assert!(
+            matches!(target(&design, path), Target::Member(_)),
+            "{path} must resolve to a member"
+        );
+    }
+}
+
+#[test]
+fn the_default_of_a_checker_formal_is_read_in_the_checker() {
+    let design = resolve(concat!(
+        "checker c(logic a, logic en = 1'b1); wire w = a & en; endchecker\n",
+        "module top(input logic x); int q; c ck(x); endmodule\n",
+    ));
+    clean(&design);
+    let design = resolve(concat!(
+        "checker c(logic a, logic en = q); wire w = a & en; endchecker\n",
+        "module top(input logic x); int q; c ck(x); endmodule\n",
+    ));
+    one_error(&design, &["`q` is not declared"]);
+}
+
+#[test]
+fn what_a_checker_declares_in_its_items_is_resolved() {
+    let design = resolve(concat!(
+        "checker c(logic a, event clock);\n",
+        "  default clocking @clock; endclocking\n",
+        "  function automatic logic f(logic x); return ~x; endfunction\n",
+        "  property p(logic sig); sig |-> f(sig); endproperty\n",
+        "  sequence s(logic x); x ##1 x; endsequence\n",
+        "  if (1) begin : g int k; initial k = 1; end\n",
+        "  for (genvar i = 0; i < 2; i++) begin : h int m; initial m = i; end\n",
+        "  a1: assert property (@clock a |-> f(a));\n",
+        "endchecker\n",
+        "module top(input logic x, clk); c ck(x, posedge clk); endmodule\n",
+    ));
+    clean(&design);
+    let checker = body(&design, "c");
+    let named = |name: &str, kind: ScopeKind| {
+        design
+            .scopes()
+            .iter()
+            .position(|scope| {
+                scope.parent == Some(checker)
+                    && scope.kind == kind
+                    && scope.name.as_deref() == Some(name)
+            })
+            .unwrap_or_else(|| panic!("no scope of kind {:?} named {name:?}", kind.as_str()))
+    };
+    let function = named("f", ScopeKind::Function);
+    let property = named("p", ScopeKind::Block);
+    let sequence = named("s", ScopeKind::Block);
+    let block = named("g", ScopeKind::GenerateBlock);
+    let loop_ = named("h", ScopeKind::GenerateLoop);
+    for (scope, name) in [
+        (function, "x"),
+        (property, "sig"),
+        (sequence, "x"),
+        (block, "k"),
+        (loop_, "i"),
+    ] {
+        assert_eq!(
+            read_in(&design, scope, name),
+            Some(Target::Symbol(design.symbols_of(scope)[name])),
+            "{name:?} in scope {scope}"
+        );
+    }
+    assert_eq!(
+        read_in(&design, checker, "clock"),
+        Some(Target::Symbol(design.symbols_of(checker)["clock"]))
+    );
+}
+
+#[test]
+fn a_checker_instance_connects_its_formals_as_a_module_instance_does() {
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic x, y); c ck(.b(y), .a(x)); endmodule\n",
+    ));
+    clean(&design);
+    let checker = body(&design, "c");
+    for formal in ["a", "b"] {
+        let Target::Symbol(symbol) = target(&design, formal) else {
+            panic!(".{formal} must bind the formal {formal}");
+        };
+        assert_eq!(symbol, design.symbols_of(checker)[formal]);
+    }
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic x, y); c ck(y, x); endmodule\n",
+    ));
+    clean(&design);
+}
+
+#[test]
+fn a_checker_connection_to_a_formal_the_checker_does_not_declare_is_reported() {
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic x, y); c ck(.a(x), .nosuch(y)); endmodule\n",
+    ));
+    one_error(&design, &["port `nosuch` is not declared by `c`"]);
+}
+
+#[test]
+fn an_ordered_checker_connection_past_the_last_formal_is_reported() {
+    one_error_at(
+        "checker c(logic a, b); endchecker\nmodule top(input logic x, y); c ck(x, y, x); endmodule\n",
+        2,
+        "x);",
+        &["`c` declares 2 ports; ordered connection 3 (`x`) has no port".to_owned()],
+    );
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic x); c ck(x); endmodule\n",
+    ));
+    clean(&design);
+    one_error_at(
+        "checker c; int v; endchecker\nmodule top(input logic x, y); c ck(x); endmodule\n",
+        2,
+        "x);",
+        &["`c` declares no ports; ordered connection 1 (`x`) has no port".to_owned()],
+    );
+}
+
+#[test]
+fn positional_and_named_checker_connections_are_not_mixed() {
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic x, y); c ck(.a(x), y); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["positional and named port connections shall not be mixed in one instantiation of `c`"],
+    );
+}
+
+#[test]
+fn a_checker_formal_connected_more_than_once_is_reported() {
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic x, y); c ck(.a(x), .a(y)); endmodule\n",
+    ));
+    one_error(&design, &["port `a` is connected more than once"]);
+}
+
+#[test]
+fn a_wildcard_or_implicit_connection_binds_a_checker_instance_in_the_instantiating_scope() {
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic a, b); c ck(.a, .b), ck2(.*); endmodule\n",
+    ));
+    clean(&design);
+    let top = body(&design, "top");
+    let checker = body(&design, "c");
+    for name in ["a", "b"] {
+        // `.a` binds the formal `a` and reads `a` in `top` (§23.3.2.3).
+        let bound: Vec<Option<Target>> = design
+            .references()
+            .iter()
+            .filter(|reference| reference.node.text() == name)
+            .map(|reference| reference.target)
+            .collect();
+        assert!(bound.contains(&Some(Target::Symbol(design.symbols_of(checker)[name]))));
+        assert!(bound.contains(&Some(Target::Symbol(design.symbols_of(top)[name]))));
+    }
+    let wildcard: Vec<Option<Target>> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == ".*")
+        .map(|reference| reference.target)
+        .collect();
+    assert_eq!(wildcard.len(), 2);
+    for name in ["a", "b"] {
+        assert!(
+            wildcard.contains(&Some(Target::Symbol(design.symbols_of(top)[name]))),
+            "`.*` must read {name} in `top`"
+        );
+    }
+    let design = resolve(concat!(
+        "checker c(logic a, b); endchecker\n",
+        "module top(input logic x); c ck(.*); endmodule\n",
+    ));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 2, "{}", rendered.join("\n"));
+    for name in ["a", "b"] {
+        assert!(
+            rendered.iter().any(|line| line.contains(&format!(
+                "`.*` finds no `{name}` in scope for the port of `c`"
+            ))),
+            "{}",
+            rendered.join("\n")
+        );
+    }
+}
+
+#[test]
+fn a_checker_is_named_through_its_package() {
+    let design = resolve(concat!(
+        "package p; checker c(logic a); endchecker endpackage\n",
+        "module top(input logic x); p::c ck(x); import p::c; c ck2(x); ",
+        "import p::*; c ck3(x); endmodule\n",
+    ));
+    clean(&design);
+    let Target::Symbol(named) = target(&design, "p::c") else {
+        panic!("`p::c` must resolve");
+    };
+    let SymbolKind::Element(checker) = design.symbol(named).kind else {
+        panic!("`p::c` must name a design element");
+    };
+    assert_eq!(design.element_by_id(checker).kind, ElementKind::Checker);
+    for name in ["ck", "ck2", "ck3"] {
+        assert_eq!(
+            declared(&design, element(&design, "top"), name),
+            SymbolKind::CheckerInstance { target: checker },
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_checker_may_be_declared_in_a_module_a_package_or_a_checker() {
+    let design = resolve(concat!(
+        "checker inner(logic a); endchecker\n",
+        "checker outer(logic b); inner i(b); endchecker\n",
+        "module top(input logic x, y); checker helper(logic c); endchecker ",
+        "helper l(x); outer o(y); endmodule\n",
+    ));
+    clean(&design);
+    let inner = element(&design, "inner");
+    assert_eq!(
+        declared(&design, element(&design, "outer"), "i"),
+        SymbolKind::CheckerInstance { target: inner }
+    );
+    let SymbolKind::Element(helper) = declared(&design, element(&design, "top"), "helper") else {
+        panic!("`helper` must be declared in `top`");
+    };
+    assert_eq!(design.element_by_id(helper).kind, ElementKind::Checker);
+    assert_eq!(
+        design.scopes()[design.element_by_id(helper).scope].parent,
+        Some(body(&design, "top"))
+    );
+    assert_eq!(
+        declared(&design, element(&design, "top"), "l"),
+        SymbolKind::CheckerInstance { target: helper }
+    );
+    let design = resolve(concat!(
+        "package p; checker c(logic a); endchecker endpackage\n",
+        "module top(input logic x); import p::*; c ck(x); endmodule\n",
+    ));
+    clean(&design);
+    let package = body(&design, "p");
+    let SymbolKind::Element(packaged) = design.symbol(design.symbols_of(package)["c"]).kind else {
+        panic!("`c` must be declared in `p`");
+    };
+    assert_eq!(design.element_by_id(packaged).kind, ElementKind::Checker);
+    assert_eq!(
+        declared(&design, element(&design, "top"), "ck"),
+        SymbolKind::CheckerInstance { target: packaged }
+    );
+}
+
+#[test]
+fn a_hierarchical_name_does_not_reach_into_a_checker() {
+    let design = resolve(concat!(
+        "checker c(logic a, b); int v; endchecker\n",
+        "module top(input logic x, y); c ck(x, y); initial $display(ck.v, c.v); endmodule\n",
+    ));
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 2, "{}", rendered.join("\n"));
+    assert!(rendered[0].contains(
+        "`ck` is an instance of checker `c`; a hierarchical name does not reach into a checker (ck.v)"
+    ));
+    assert!(rendered[1]
+        .contains("`c` is a checker; a hierarchical name does not reach into a checker (c.v)"));
+}
+
+#[test]
+fn a_module_is_not_instantiated_in_a_checker() {
+    let design = resolve(concat!(
+        "module child; endmodule\n",
+        "checker c(logic a); child u(); endchecker\n",
+        "module top(input logic x); c ck(x); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`child` is a module; a module, an interface or a program shall not be instantiated in a checker"],
+    );
+}
+
+#[test]
+fn an_upward_name_in_a_checker_is_searched_from_the_scope_it_is_declared_in() {
+    let design = resolve(concat!(
+        "checker c(logic a); initial $display(u.q); endchecker\n",
+        "module leaf; int q; endmodule\n",
+        "module top; leaf u(); c ck(1); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`u` is not declared: no declaration in this scope, its enclosing scopes, `$unit`, a package import or an enclosing instance (u.q)"],
+    );
+    let design = resolve(concat!(
+        "module leaf; int q; endmodule\n",
+        "module top; leaf u(); checker c(logic a); initial $display(u.q); endchecker c ck(1); endmodule\n",
+    ));
+    clean(&design);
+    let leaf = body(&design, "leaf");
+    assert_eq!(
+        target(&design, "u.q"),
+        Target::Symbol(design.symbols_of(leaf)["q"])
+    );
+}
+
+#[test]
+fn a_checker_instantiation_naming_no_checker_is_reported() {
+    let design = resolve("module top(input logic x); int v; nosuch ck(x); v ck2(x); endmodule\n");
+    let rendered = rendered(&design);
+    assert_eq!(rendered.len(), 2, "{}", rendered.join("\n"));
+    assert!(rendered
+        .iter()
+        .any(|line| line.contains("unknown module type `nosuch`")));
+    assert!(rendered
+        .iter()
+        .any(|line| line.contains("unknown module type `v`")));
+}
+
+#[test]
+fn a_sequence_a_property_and_a_let_are_scopes_their_bodies_are_read_in() {
+    let design = resolve(concat!(
+        "module top(input logic x, clk);\n",
+        "  sequence s(logic y); y ##1 y; endsequence\n",
+        "  property p(logic sig); sig |-> sig; endproperty\n",
+        "  let is_high(logic v) = v == 1'b1;\n",
+        "  a1: assert property (@(posedge clk) p(x));\n",
+        "  always_comb if (is_high(x[0])) top.x = 1'b0;\n",
+        "endmodule\n",
+    ));
+    clean(&design);
+    let top = body(&design, "top");
+    let scope_of = |name: &str| {
+        design
+            .scopes()
+            .iter()
+            .position(|scope| scope.parent == Some(top) && scope.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no scope named {name:?}"))
+    };
+    for (name, formal) in [("s", "y"), ("p", "sig"), ("is_high", "v")] {
+        let scope = scope_of(name);
+        assert_eq!(
+            read_in(&design, scope, formal),
+            Some(Target::Symbol(design.symbols_of(scope)[formal])),
+            "{formal:?} must be read in {name:?}"
+        );
+    }
+    // Each `y` of the sequence is read once, in the sequence, and not again
+    // in the module.
+    let reads: Vec<_> = design
+        .references()
+        .iter()
+        .filter(|reference| reference.node.text() == "y")
+        .map(|reference| reference.scope)
+        .collect();
+    assert_eq!(reads, vec![scope_of("s"); 2]);
 }
 
 // ---- the other language

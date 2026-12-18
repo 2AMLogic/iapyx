@@ -17,8 +17,8 @@ use super::eval::{self, Called, Constant, Constants};
 use super::param::{self, Declared, ParamType, ResolvedType};
 use super::value::Value;
 use super::{
-    loc, render_path, Code, DefinitionKind, Diagnostic, GenerateConstruct, Loc, Origin, Parameter,
-    Scope, ScopeId, ScopeKind, ScopeSegment, Section, Specparam,
+    loc, render_path, scope_path, Code, DefinitionKind, Diagnostic, GenerateConstruct, Loc, Origin,
+    Parameter, Scope, ScopeId, ScopeKind, ScopeSegment, Section, Specparam,
 };
 
 /// The most iterations a loop generate construct may take, and the most
@@ -117,9 +117,6 @@ impl GivenValue {
 /// A scope while it is elaborated.
 struct ScopeState {
     scope: Scope,
-    /// The file of the scope's node, when it has one: an instance's node is
-    /// in the file that instantiates it.
-    node_file: usize,
     params: Vec<ParamState>,
     /// The specparams of a module body, for an instance scope.
     specparams: Vec<SpecparamState>,
@@ -526,10 +523,8 @@ impl Builder {
         if let Some(parent) = scope.parent {
             self.scopes[parent].scope.children.push(id);
         }
-        let node_file = scope.file;
         self.scopes.push(ScopeState {
             scope,
-            node_file,
             params: Vec::new(),
             specparams: Vec::new(),
             generate_counter: 0,
@@ -548,19 +543,16 @@ impl Builder {
         self.scopes.pop();
     }
 
-    fn scope_segments(&self, scope: ScopeId) -> Vec<ScopeSegment> {
-        let mut segments = Vec::new();
-        let mut current = Some(scope);
-        while let Some(id) = current {
-            segments.push(self.scopes[id].scope.segment.clone());
-            current = self.scopes[id].scope.parent;
-        }
-        segments.reverse();
-        segments
+    fn scope_path(&self, scope: ScopeId) -> Vec<&ScopeSegment> {
+        scope_path(scope, |id| &self.scopes[id].scope)
+    }
+
+    fn scope_key(&self, scope: ScopeId) -> Vec<ScopeSegment> {
+        self.scope_path(scope).into_iter().cloned().collect()
     }
 
     fn path(&self, scope: ScopeId) -> String {
-        render_path(self.scope_segments(scope))
+        render_path(self.scope_path(scope))
     }
 
     fn report(&mut self, node: &SyntaxNode, file: usize, message: String) {
@@ -692,13 +684,13 @@ impl Builder {
         };
         let value = match value {
             None => {
-                let at = self.scopes[scope]
-                    .scope
-                    .node
-                    .clone()
-                    .unwrap_or_else(|| decl.clone());
-                let file = if self.scopes[scope].scope.node.is_some() {
-                    self.scopes[scope].node_file
+                let state = &self.scopes[scope];
+                let at = state.scope.node.clone().unwrap_or_else(|| decl.clone());
+                let file = if state.scope.node.is_some() {
+                    state
+                        .scope
+                        .parent
+                        .map_or(state.scope.file, |parent| self.file(parent))
                 } else {
                     self.file(scope)
                 };
@@ -907,9 +899,6 @@ impl Builder {
         if root {
             self.roots.push(id);
         }
-        self.scopes[id].node_file = parent.map_or(design.definitions[definition].file, |parent| {
-            self.file(parent)
-        });
         self.scopes[id].params = design.definitions[definition]
             .params
             .iter()
@@ -1016,7 +1005,7 @@ impl Builder {
     }
 
     fn apply_defparams(&mut self, id: ScopeId) {
-        let Some(values) = self.defparam_values.get(&self.scope_segments(id)) else {
+        let Some(values) = self.defparam_values.get(&self.scope_key(id)) else {
             return;
         };
         let node = self.scopes[id].scope.node.clone();
@@ -2310,7 +2299,7 @@ impl Builder {
                 self.defparam_targets
                     .insert(index, self.scopes[target].scope.node.clone());
                 found
-                    .entry(self.scope_segments(target))
+                    .entry(self.scope_key(target))
                     .or_default()
                     .insert(last.clone(), (index, value));
             }

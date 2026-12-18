@@ -37,6 +37,14 @@
 //! included, and each accepts a connection at an empty slot of a non-ANSI
 //! header, which holds its position.
 //!
+//! The programs with a checker (IEEE 1800 §17.2, §17.3) have Verilator
+//! 5.054 as their one reference as well: it connects the formals of a
+//! checker's instance as a module's ports are connected, and resolves a
+//! name used in the checker in the checker, then in the scope the checker
+//! is declared in. Where it differs from the standard, in
+//! `checker_disagreements_with_verilator_follow_the_standard`,
+//! the resolver follows the standard.
+//!
 //! The programs with an instance select (IEEE 1800 §23.6, §27.4) have no
 //! interface port either. Both references refuse an index of an instance
 //! array or of a loop generate block that selects no element, in each
@@ -829,9 +837,9 @@ fn the_references_and_iapyx_refuse_the_same_names() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// A program with an interface port, and what Verilator 5.054 says of it
-/// against what name resolution says: a fragment of the diagnostic of each,
-/// or nothing when it elaborates the program.
+/// A program with an interface port or a checker, and what Verilator 5.054
+/// says of it against what name resolution says: a fragment of the
+/// diagnostic of each, or nothing when it elaborates the program.
 struct Port<'a> {
     name: &'a str,
     program: &'a str,
@@ -842,8 +850,9 @@ struct Port<'a> {
 /// Runs each program through name resolution and both references, and holds
 /// each to what the program says of it. Icarus Verilog 13.0 reads no
 /// interface port: `module leaf(bus_a p)` and `module leaf(interface ib)`
-/// are syntax errors to it, so it is no oracle for these programs and only
-/// that refusal is checked.
+/// are syntax errors to it, nor any checker: `checker c; endchecker` is one
+/// too, so it is no oracle for these programs and only that refusal is
+/// checked.
 fn check_ports(scratch: &str, programs: &[Port<'_>]) {
     let references = references();
     let work = scratch_directory(scratch);
@@ -2877,4 +2886,246 @@ fn interface_port_disagreements_with_verilator_follow_the_standard() {
             ours: &[],
         },
     ]);
+}
+
+/// Verilator 5.054 reads a checker declared in the compilation unit: the
+/// formals of its instances are connected as a module's ports are, by
+/// position, by name, by an implicit `.name` and by `.*` (§17.3, §23.3.2),
+/// and a name used in the checker is resolved in the checker, then in the
+/// scope the checker is declared in (§17.2). It refuses a connection to a
+/// formal the checker does not declare, an ordered connection past the last
+/// formal, positional and named connections in one instantiation, a formal
+/// connected twice, a name the checker and its scope do not declare, a
+/// `.*` with no name in scope and an instantiation that names no checker.
+/// Icarus Verilog 13.0 reads no checker: `checker` is a syntax error to it,
+/// so it is no oracle for these programs and only that refusal is checked.
+/// Verilator refuses a checker declared below the compilation unit,
+/// `Unsupported: 'checker' below unit-level`, a module instantiated in a
+/// checker and a checker instantiated in procedural code, each as a syntax
+/// error, and a default on a formal, `Unsupported: checker port variable
+/// default value`; those the rule tests of `name_resolution.rs` cover.
+#[test]
+fn checkers_agree_with_verilator() {
+    check_ports(
+        "checkers-agree",
+        &[
+            Port {
+                name: "connected_by_position",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(x, y); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "connected_by_name",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(.b(y), .a(x)); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "connected_by_implicit_name_and_wildcard",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic a, b); c ck(.a, .b), ck2(.*); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "fewer_connections_than_formals_and_a_blank_one",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(x), ck2(x, ); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "an_output_formal_left_unconnected",
+                program: concat!(
+                    "checker c(input logic a, output bit f); assign f = a; endchecker\n",
+                    "module top(input logic x); c ck(x); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "two_formals_with_explicit_struct_types",
+                program: concat!(
+                    "typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t;\n",
+                    "checker c(pair_t p, pair_t q); a1: assert #0 (p.hi == 0 || q.lo == 0); endchecker\n",
+                    "module top(input pair_t x, y); c ck(x, y); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "two_formals_with_explicit_output_directions",
+                program: concat!(
+                    "checker c(input logic a, output bit f, output bit g); assign f = a; assign g = ~a; endchecker\n",
+                    "module top(input logic x); c ck(x); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_clocking_event_a_function_and_a_property_declared_in_the_checker",
+                program: concat!(
+                    "checker c(logic a, event clock);\n",
+                    "  default clocking @clock; endclocking\n",
+                    "  function automatic logic f(logic x); return ~x; endfunction\n",
+                    "  property p(logic sig); sig |-> f(sig); endproperty\n",
+                    "  a1: assert property (@clock a |-> f(a));\n",
+                    "endchecker\n",
+                    "module top(input logic x, clk); c ck(x, clk); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_variable_of_the_compilation_unit_read_in_the_checker",
+                program: concat!(
+                    "int u = 1;\n",
+                    "checker c(logic a); initial $display(u, a); endchecker\n",
+                    "module top(input logic x); c ck(x); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[],
+            },
+            Port {
+                name: "a_name_declared_in_no_scope",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || q == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(x, y); endmodule\n",
+                ),
+                verilator: "Can't find definition of variable: 'q'",
+                ours: &["`q` is not declared"],
+            },
+            Port {
+                name: "a_formal_the_checker_does_not_declare",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(.a(x), .nosuch(y)); endmodule\n",
+                ),
+                verilator: "Pin not found: 'nosuch'",
+                ours: &["port `nosuch` is not declared by `c`"],
+            },
+            Port {
+                name: "an_ordered_connection_past_the_last_formal",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(x, y, x); endmodule\n",
+                ),
+                verilator: "Pin not found: '__pinNumber3'",
+                ours: &["`c` declares 2 ports; ordered connection 3 (`x`) has no port"],
+            },
+            Port {
+                name: "positional_and_named_connections_in_one_instantiation",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(.a(x), y); endmodule\n",
+                ),
+                verilator: "Mixing positional and .*/named instantiation connection",
+                ours: &[
+                    "positional and named port connections shall not be mixed in one instantiation of `c`",
+                ],
+            },
+            Port {
+                name: "a_formal_connected_twice",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(.a(x), .a(y)); endmodule\n",
+                ),
+                verilator: "Duplicate pin connection: 'a'",
+                ours: &["port `a` is connected more than once"],
+            },
+            Port {
+                name: "a_wildcard_connection_with_no_name_in_scope",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x); c ck(.*); endmodule\n",
+                ),
+                verilator: "Can't find definition of variable: 'a'",
+                ours: &[
+                    "`.*` finds no `a` in scope for the port of `c`",
+                    "`.*` finds no `b` in scope for the port of `c`",
+                ],
+            },
+            Port {
+                name: "an_instantiation_naming_no_checker",
+                program: concat!(
+                    "checker c(logic a, b); a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); nosuch ck(x, y); endmodule\n",
+                ),
+                verilator: "Cannot find file containing module: 'nosuch'",
+                ours: &["unknown module type `nosuch`"],
+            },
+        ],
+    );
+}
+
+/// "Hierarchical references into checkers ... shall not be permitted"
+/// (IEEE 1800 §23.6). Verilator 5.054 elaborates a reference into an
+/// instance of a checker; the resolver reports the name. §17.2: "Variables
+/// used in a checker that are neither formal arguments to the checker nor
+/// internal variables of the checker are resolved according to the scoping
+/// rules from the scope in which the checker is declared." A checker of the
+/// compilation unit has no enclosing instance, so an upward name written in
+/// it finds none (§23.8); Verilator 5.054 resolves the name in the module
+/// that instantiates the checker and accepts the program. §17.2 also
+/// specifies inheritance of an omitted formal direction and of the type
+/// when both direction and type are omitted. Verilator 5.054 treats `q`
+/// as `logic` and `g` as an input in the corresponding probes.
+#[test]
+fn checker_disagreements_with_verilator_follow_the_standard() {
+    check_ports(
+        "checkers-differ",
+        &[
+            Port {
+                name: "a_member_of_a_checker_instance",
+                program: concat!(
+                    "checker c(logic a, b); int v; a1: assert #0 (a == 0 || b == 0); endchecker\n",
+                    "module top(input logic x, y); c ck(x, y); initial $display(ck.v); endmodule\n",
+                ),
+                verilator: "",
+                ours: &[
+                    "`ck` is an instance of checker `c`; a hierarchical name does not reach into a checker (ck.v)",
+                ],
+            },
+            Port {
+                name: "an_upward_name_in_a_checker_of_the_compilation_unit",
+                program: concat!(
+                    "checker c(logic a); initial $display(u.q); endchecker\n",
+                    "module leaf; int q; endmodule\n",
+                    "module top; leaf u(); c ck(1); endmodule\n",
+                ),
+                verilator: "",
+                ours: &["`u` is not declared"],
+            },
+            Port {
+                name: "a_formal_inheriting_a_struct_type",
+                program: concat!(
+                    "typedef struct packed { logic [3:0] hi; logic [3:0] lo; } pair_t;\n",
+                    "checker c(pair_t p, q); a1: assert #0 (p.hi == 0 || q.lo == 0); endchecker\n",
+                    "module top(input pair_t x, y); c ck(x, y); endmodule\n",
+                ),
+                verilator: "Member call on object 'VARREF 'q'' which is a 'BASICDTYPE 'logic''",
+                ours: &[],
+            },
+            Port {
+                name: "a_formal_inheriting_the_output_direction",
+                program: concat!(
+                    "checker c(input logic a, output bit f, g); assign f = a; assign g = ~a; endchecker\n",
+                    "module top(input logic x); c ck(x); endmodule\n",
+                ),
+                verilator: "Assigning to input/const variable: 'g'",
+                ours: &[],
+            },
+        ],
+    );
 }
