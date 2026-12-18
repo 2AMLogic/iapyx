@@ -38,6 +38,7 @@ echo program > "$out"
 
 FAKE_VVP = """#!/bin/sh
 [ -n "$FAKE_HANG" ] && exec sleep 1000
+[ -n "$FAKE_CHILD" ] && { ( sleep 2; touch "$FAKE_CHILD" ) & echo started; exec sleep 1000; }
 if [ -n "$FAKE_STOP" ]; then echo '- $stop called at 0'; exit 0; fi
 if [ -n "$FAKE_EXIT" ]; then echo "crash"; exit "$FAKE_EXIT"; fi
 echo "hello from the testbench"
