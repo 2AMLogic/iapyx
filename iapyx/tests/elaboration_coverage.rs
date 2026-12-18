@@ -196,10 +196,12 @@ fn probes() -> BTreeMap<&'static str, Probe> {
             "generate",
             VERILOG(concat!(
                 "module top; genvar i; wire [3:0] w;\n",
+                "  localparam real R = 2.5;\n",
                 "  generate\n",
                 "    for (i = 0; i < 4; i = i + 1) begin : g assign w[i] = 1; end\n",
                 "    if (1) begin : h wire x; end else begin : k wire y; end\n",
                 "    case (1) 1: begin : c wire z; end endcase\n",
+                "    case (R) 2: begin : s wire v; end 2.5: begin : r wire q; end default: begin : t wire u; end endcase\n",
                 "  endgenerate\n",
                 "endmodule\n",
             )),

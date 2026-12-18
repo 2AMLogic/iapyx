@@ -3,12 +3,15 @@
 //! `iapyx-value/tests/differential.rs`,
 //! `iapyx-preproc/tests/differential.rs`,
 //! `iapyx/tests/differential_common/mod.rs`, `iapyx/tests/typing_differential.rs`,
-//! `iapyx/tests/elaboration_conformance.rs` and
-//! `iapyx-syntax/tests/conformance.rs` include this file with `#[path]`.
+//! `iapyx/tests/elaboration_conformance.rs`,
+//! `iapyx-syntax/tests/conformance.rs` and
+//! `tools/result-compare/tests/oracle.rs` include this file with `#[path]`.
 //!
 //! Each including test crate compiles its own copy, so `CARGO_MANIFEST_DIR`
 //! names that crate and the pins file is its `../tools/oracle/pins.toml`:
-//! every includer is a workspace member at the root of the workspace.
+//! every includer that reads the pins file is a workspace member at the root
+//! of the workspace. The execute check of [`find_tool`] needs `rustix` with
+//! its `fs` feature, a Unix dev-dependency of every includer.
 
 use std::env;
 use std::ffi::OsStr;
@@ -108,11 +111,21 @@ pub fn check_pin(name: &str, program: &OsStr) {
     );
 }
 
-fn find_tool(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|p| p.is_file())
+/// The first executable `command` on `path`: the first directory of it
+/// that holds a file of that name this process may execute, which is the
+/// one a spawn of the bare name runs. `None` when `path` is unset or no
+/// directory of it holds one.
+pub fn find_tool(command: &OsStr, path: Option<&OsStr>) -> Option<PathBuf> {
+    let path = path?;
+    env::split_paths(path)
+        .map(|dir| dir.join(command))
+        .find(|binary| {
+            #[cfg(unix)]
+            if rustix::fs::access(binary, rustix::fs::Access::EXEC_OK).is_err() {
+                return false;
+            }
+            binary.is_file()
+        })
 }
 
 fn simulator(name: &str) -> Option<(PathBuf, String)> {
@@ -134,7 +147,7 @@ fn simulator(name: &str) -> Option<(PathBuf, String)> {
 /// and the one found must report the pinned version.
 #[allow(dead_code)] // the other including tests take what they find or select their own binary
 pub fn have_reference(name: &str, needs: &str) -> bool {
-    match find_tool(name) {
+    match find_tool(OsStr::new(name), env::var_os("PATH").as_deref()) {
         Some(_) => {
             require_pin(name);
             true

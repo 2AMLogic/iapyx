@@ -1687,6 +1687,106 @@ fn a_generate_block_declares_its_nets_variables_and_events_at_once() {
     }
 }
 
+#[test]
+fn a_generate_case_stops_evaluating_items_at_the_first_match() {
+    for later in ["4097'hf0", "int'({<<{8'h0f}})"] {
+        let source = format!(
+            "module top;
+               localparam [7:0] MODE = 1;
+               case (MODE)
+                 1: begin : active wire w; end
+                 {later}: begin : other wire w; end
+                 default: begin : fallback wire w; end
+               endcase
+             endmodule"
+        );
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{later}: {}", found.render());
+        assert!(found.design.is_complete());
+        assert!(found.design.find("top.active.w").is_some());
+        assert!(found.design.find("top.other").is_none());
+        assert!(found.design.find("top.fallback").is_none());
+    }
+}
+
+#[test]
+fn a_generate_case_selects_by_a_real_selector() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam real R = 2.5, N = -1.5, Z = -0.0, M = -3.0;\n",
+        "  localparam T = 3;\n",
+        "  localparam [7:0] X = 8'hx5;\n",
+        "  localparam signed [7:0] S = -8'sd3;\n",
+        "  case (R) 2: begin : int_item wire w; end 2.5: begin : equal wire w; end default: begin : fell_back wire w; end endcase\n",
+        "  case (R) 2.0: begin : other wire w; end default: begin : other_fallback wire w; end endcase\n",
+        "  case (N) -1.5: begin : negative wire w; end default: begin : negative_fallback wire w; end endcase\n",
+        "  case (T) 2.5: begin : real_item wire w; end 3.0: begin : whole wire w; end default: begin : whole_fallback wire w; end endcase\n",
+        "  case (Z) 0: begin : signed_zero wire w; end default: begin : signed_zero_fallback wire w; end endcase\n",
+        "  case (R) R: begin : itself wire w; end endcase\n",
+        "  case (1.0 / 0.0) 1.0 / 0.0: begin : infinite wire w; end default: begin : infinite_fallback wire w; end endcase\n",
+        "  case (0.0 / 0.0) 0.0 / 0.0: begin : nan wire w; end default: begin : nan_fallback wire w; end endcase\n",
+        "  case (R) X: begin : unknown wire w; end default: begin : unknown_fallback wire w; end endcase\n",
+        "  case (M) S: begin : signed_item wire w; end default: begin : signed_fallback wire w; end endcase\n",
+        "  case (S) -3.0: begin : signed_selector wire w; end default: begin : signed_selector_fallback wire w; end endcase\n",
+        "  case (R) 5 / 2: begin : quotient wire w; end default: begin : quotient_fallback wire w; end endcase\n",
+        "  localparam signed [7:0] NEG = -1;\n",
+        "  case (NEG) 8'hff: begin : control_match wire w; end default: begin : control_fallback wire w; end endcase\n",
+        "  case (NEG) 8'hff: begin : int_match wire w; end 0.5: begin : half wire w; end default: begin : mixed_fallback wire w; end endcase\n",
+        "  case (NEG) 8'hff: begin : early wire w; end (R + 1): begin : sum wire w; end default: begin : sum_fallback wire w; end endcase\n",
+        "  case (5.0) X: begin : real_selector_x wire w; end default: begin : real_selector_x_fallback wire w; end endcase\n",
+        "  case (X) 5.0: begin : real_item_x wire w; end default: begin : real_item_x_fallback wire w; end endcase\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (block, taken) in [
+        ("int_item", false),
+        ("equal", true),
+        ("fell_back", false),
+        ("other", false),
+        ("other_fallback", true),
+        ("negative", true),
+        ("negative_fallback", false),
+        ("real_item", false),
+        ("whole", true),
+        ("whole_fallback", false),
+        ("signed_zero", true),
+        ("signed_zero_fallback", false),
+        ("itself", true),
+        ("infinite", true),
+        ("infinite_fallback", false),
+        ("nan", false),
+        ("nan_fallback", true),
+        ("unknown", false),
+        ("unknown_fallback", true),
+        ("signed_item", true),
+        ("signed_fallback", false),
+        ("signed_selector", true),
+        ("signed_selector_fallback", false),
+        ("quotient", false),
+        ("quotient_fallback", true),
+        ("control_match", true),
+        ("control_fallback", false),
+        ("int_match", false),
+        ("half", false),
+        ("mixed_fallback", true),
+        ("early", false),
+        ("sum", false),
+        ("sum_fallback", true),
+        ("real_selector_x", true),
+        ("real_selector_x_fallback", false),
+        ("real_item_x", true),
+        ("real_item_x_fallback", false),
+    ] {
+        let scope = match found.design.find(&format!("top.{block}")) {
+            Some(Found::Scope(scope)) => Some(scope),
+            None => None,
+            other => panic!("`top.{block}` is {other:?}"),
+        };
+        assert_eq!(scope.is_some(), taken, "top.{block}");
+    }
+}
+
 /// A type parameter, an unpacked array parameter and a `string` parameter
 /// are read into the design: the type parameter names the type of the
 /// declarations that use it, the array holds its elements in order, and the

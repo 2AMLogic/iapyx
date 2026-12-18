@@ -20,4 +20,4 @@ iapyx-value = { path = "../iapyx-value" }
 toml_edit = { version = "0.25.21", default-features = false, features = ["parse"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-rustix = { version = "1.1.6", features = ["process"] }
+rustix = { version = "1.1.6", features = ["process", "fs"] }
