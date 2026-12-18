@@ -200,13 +200,19 @@ impl VectorType {
 
     /// The one-bit four-state type of `width` bits, `[width-1:0]`.
     pub fn of_width(width: u32, sign: Sign) -> Self {
+        Self::of_element(width, sign, ElementType::Logic)
+    }
+
+    /// The one-bit type of `width` bits, `[width-1:0]`, whose element is
+    /// `element`.
+    pub fn of_element(width: u32, sign: Sign, element: ElementType) -> Self {
         let dims = if width > 1 {
             vec![Range::new(width as i128 - 1, 0)]
         } else {
             Vec::new()
         };
         Self {
-            element: ElementType::Logic,
+            element,
             sign,
             dims,
         }
@@ -560,6 +566,31 @@ impl DataType {
         Self::Vector(VectorType::of_width(width, sign))
     }
 
+    /// A vector of `width` bits whose element is `bit` when `two_state` is
+    /// set and `logic` otherwise: the type of an operator's result over
+    /// integral operands.
+    pub fn vector_of(width: u32, sign: Sign, two_state: bool) -> Self {
+        Self::Vector(VectorType::of_element(
+            width,
+            sign,
+            if two_state {
+                ElementType::Bit
+            } else {
+                ElementType::Logic
+            },
+        ))
+    }
+
+    /// The one-bit result of a comparison, a reduction or a logical
+    /// operator: `bit` when `two_state` is set and `logic` otherwise.
+    pub fn flag_of(two_state: bool) -> Self {
+        if two_state {
+            Self::bit()
+        } else {
+            Self::logic()
+        }
+    }
+
     /// `integer`: 32 bits, signed, four-state (IEEE 1364-2005 §3.11).
     pub fn integer() -> Self {
         Self::Vector(VectorType::scalar(ElementType::Integer))
@@ -816,6 +847,21 @@ impl DataType {
                 names: enumeration.names.clone(),
             }),
             other => other.clone(),
+        }
+    }
+
+    /// The four-state vector of the same bits and signedness, when the type
+    /// is a vector of a `bit` element: the type of a value of it that holds
+    /// an unknown bit. `None` for any other type.
+    pub fn four_state_vector(&self) -> Option<Self> {
+        match self {
+            Self::Vector(vector) if vector.element == ElementType::Bit => {
+                Some(Self::Vector(VectorType {
+                    element: ElementType::Logic,
+                    ..vector.clone()
+                }))
+            }
+            _ => None,
         }
     }
 

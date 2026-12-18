@@ -1856,6 +1856,65 @@ fn integral_casts_use_context_and_clog2_uses_the_full_unsigned_vector() {
     }
 }
 
+/// `$clog2` of a real counts the bits of the integer it rounds to, at any
+/// magnitude: a real of 2^127 or more does not fit a 128-bit count. The
+/// values are what Icarus Verilog 13.0 prints, the reference for a real
+/// argument, where Verilator 5.054 gives other values from about 2^32 up.
+/// A NaN or an infinity names no integer to count: `x`, as Icarus Verilog
+/// 13.0 prints it; Verilator 5.054 prints 0. A negative argument has no
+/// value in the standard (IEEE 1364-2005 §17.11): 0, where Icarus Verilog
+/// 13.0 prints 32 and Verilator 5.054 prints 32 or 0.
+#[test]
+fn clog2_of_a_real_counts_the_rounded_integer_beyond_128_bits() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam real R = 1e40;\n",
+        "  localparam A = $clog2(1e40), B = $clog2(R);\n",
+        "  localparam C = $clog2(1e300);\n",
+        "  localparam D = $clog2(2.0**127), E = $clog2(2.0**128);\n",
+        "  localparam F = $clog2(2.0**1023), G = $clog2(2.0**65);\n",
+        "  localparam H = $clog2(2.5), I = $clog2(0.5), J = $clog2(-0.4);\n",
+        "  localparam K = $clog2(4503599627370497.0), L = $clog2(4503599627370496.0);\n",
+        "  localparam M = $clog2(2.0**128 + 2.0**100);\n",
+        "  localparam N = $clog2(1.7976931348623157e308);\n",
+        "  localparam O = $clog2(1.0/0.0), P = $clog2(-1.0/0.0), Q = $clog2(0.0/0.0);\n",
+        "  localparam S = $clog2(-2.5);\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (parameter, value) in [
+        ("A", "133"),
+        ("B", "133"),
+        ("C", "997"),
+        ("D", "127"),
+        ("E", "128"),
+        ("F", "1023"),
+        ("G", "65"),
+        ("H", "2"),
+        ("I", "0"),
+        ("J", "0"),
+        ("K", "53"),
+        ("L", "52"),
+        ("M", "129"),
+        ("N", "1024"),
+        ("S", "0"),
+    ] {
+        assert_eq!(decimal(&design, "top", parameter), value, "{parameter}");
+    }
+    for parameter in ["O", "P", "Q"] {
+        assert_eq!(decimal(&design, "top", parameter), "x", "{parameter}");
+        assert_eq!(
+            binary(&design, "top", parameter),
+            "x".repeat(32),
+            "{parameter}"
+        );
+    }
+}
+
 /// A real given to an integral parameter is rounded to the nearest
 /// integer, away from zero at a half, and written in two's complement
 /// (IEEE 1364-2005 §4.8.2, §5.4.1), so a negative value is extended with
@@ -2690,5 +2749,69 @@ fn a_defparam_an_expression_and_a_mismatched_value_are_reported_for_these_parame
             "missing `{expected}` in:\n{rendered}"
         );
         assert_eq!(rendered.lines().count(), 1, "{rendered}");
+    }
+}
+
+/// A constant expression read from a finished plan, as name resolution
+/// reads a constant index and a range bound, finds the parameters of the
+/// scope for the size of a size cast, and reads the cast as a parameter
+/// initializer does (IEEE 1800 §6.24.1).
+#[test]
+fn a_size_cast_is_read_from_a_finished_plan_by_the_name_of_its_size() {
+    let design = design("module top; localparam [7:0] A = 8'hAB; localparam W = 4; endmodule");
+    let scope = design.find("top").expect("the scope `top`");
+    let source = parse_systemverilog(
+        "module top; localparam X = W'(A), Y = 12'(A), Z = 4'(NOPE); endmodule",
+    );
+    let casts: Vec<_> = source
+        .syntax()
+        .descendants()
+        .filter(|node| node.kind() == iapyx_syntax::SyntaxKind::CAST_EXPR)
+        .collect();
+    assert_eq!(casts.len(), 3);
+    assert_eq!(
+        casts
+            .iter()
+            .map(|node| design.constant(scope, node))
+            .collect::<Vec<_>>(),
+        [Some(11), Some(171), None]
+    );
+}
+
+#[test]
+fn a_named_cast_width_uses_the_nearest_declaration() {
+    for (declaration, expected) in [
+        ("integer W;", None),
+        ("wire [3:0] W;", None),
+        ("event W;", None),
+        ("genvar W;", None),
+        ("localparam W = 2;", Some(3)),
+        ("localparam type W = byte;", Some(-85)),
+        ("", Some(11)),
+    ] {
+        let source = format!(
+            r#"module top;
+  localparam W = 4;
+  if (1) begin : g
+    {declaration}
+    initial $display("%m X=%0d", W'(8'hAB));
+  end
+endmodule"#
+        );
+        let design = design(&source);
+        let scope = design.find("top.g").unwrap();
+        let cast = design.scopes[scope].processes[0]
+            .descendants()
+            .find(|node| node.kind() == iapyx_syntax::SyntaxKind::CAST_EXPR)
+            .unwrap();
+        let probe = design.probe_lines();
+        match expected {
+            Some(value) => assert_eq!(probe.unwrap(), [format!("top.g X={value}")]),
+            None => assert_eq!(
+                probe.unwrap_err(),
+                "`W` does not name a parameter or a specparam of `top.g`"
+            ),
+        }
+        assert_eq!(design.constant(scope, &cast), expected, "{source}");
     }
 }

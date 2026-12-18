@@ -2339,11 +2339,12 @@ fn a_select_after_a_concatenation_of_two_state_constants_reads_zero_outside_it()
 /// 1800-2017 §11.4.12 and §6.11.2, an operator, a select, a nested
 /// concatenation and a nested replication over two-state constants give a
 /// two-state type, so a select after the concatenation reads `0` outside
-/// the vector. An operand that reads a four-state constant, whose value
-/// holds an unknown bit or whose type the evaluator does not read, a call
-/// to a system function or to a constant function, gives a four-state type,
-/// and the select reads `x`. A number literal standing as an operand is
-/// four-state whatever its digits (§5.7), which is L1 in the test above.
+/// the vector. A call gives the type of its result: `$bits` an `int` and
+/// `mask()` its declared `bit [7:0]`, so T7 to T12 read two-state too. An
+/// operand that reads a four-state constant or whose value holds an unknown
+/// bit gives a four-state type, and the select reads `x`. A number literal
+/// standing as an operand is four-state whatever its digits (§5.7), which
+/// is L1 in the test above.
 /// Verilator 5.054, which holds no `x`, reads `00101101` for R1 to R3 and
 /// `01010010` for R4, a select wholly outside the vector; Icarus Verilog
 /// 13.0 reports a syntax error at each select.
@@ -2376,7 +2377,7 @@ fn a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand() {
         "  localparam R14 = {(A:A:A), B}[9+:8];\n",
         "  localparam R15 = {(8'h01 / (8'hff + 8'h01)) & 16'd0, B}[17+:16];\n",
         "  localparam S11 = {L ? A : B, B}[9+:8];\n",
-        "  localparam S12 = {$bits(B) ? A : B, B}[9+:8];\n",
+        "  localparam T12 = {$bits(B) ? A : B, B}[9+:8];\n",
         "  localparam S13 = {(A:8'h5a:A), B}[9+:8];\n",
         "  localparam S14 = {(A / 8'd0) ? A : A, B}[9+:8];\n",
         "  localparam S15 = {(A / 8'd0) & 8'd0, B}[9+:8];\n",
@@ -2390,10 +2391,10 @@ fn a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand() {
         "  localparam S4 = { {2{A + C}} }[9+:8];\n",
         "  localparam S5 = { A + 8'hx0, B }[9+:8];\n",
         "  localparam S6 = { A / 8'd0, B }[9+:8];\n",
-        "  localparam S7 = { $bits(A), B }[40+:8];\n",
-        "  localparam S8 = { A + $bits(A), B }[48+:8];\n",
-        "  localparam S9 = { mask(), B }[9+:8];\n",
-        "  localparam S10 = { A + mask(), B }[9+:8];\n",
+        "  localparam T7 = { $bits(A), B }[40+:8];\n",
+        "  localparam T8 = { A + $bits(A), B }[48+:8];\n",
+        "  localparam T9 = { mask(), B }[9+:8];\n",
+        "  localparam T10 = { A + mask(), B }[9+:8];\n",
         "  wire [{A + 8'd0, B}[17:9]:0] w;\n",
         "  inner #({ {A, B} }[9+:8]) u();\n",
         "  if ({A[7:0], B}[16] == 1'b0) begin : taken end else begin : skipped end\n",
@@ -2426,7 +2427,6 @@ fn a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand() {
         ("top.R14", 8, "00101101"),
         ("top.R15", 16, "0000000000000000"),
         ("top.S11", 8, "x0101101"),
-        ("top.S12", 8, "x0101101"),
         ("top.S13", 8, "x0101101"),
         ("top.S14", 8, "x0101101"),
         ("top.S15", 8, "x0000000"),
@@ -2434,16 +2434,17 @@ fn a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand() {
         ("top.S17", 2, "x1"),
         ("top.S18", 2, "x0"),
         ("top.S19", 8, "x0101101"),
+        ("top.T12", 8, "00101101"),
         ("top.S1", 8, "x1011010"),
         ("top.S2", 8, "xx010110"),
         ("top.S3", 8, "xx010110"),
         ("top.S4", 8, "x1011010"),
         ("top.S5", 8, "xxxxxxxx"),
         ("top.S6", 8, "xxxxxxxx"),
-        ("top.S7", 8, "xxxxxxxx"),
-        ("top.S8", 8, "xxxxxxxx"),
-        ("top.S9", 8, "x0101101"),
-        ("top.S10", 8, "x1011010"),
+        ("top.T7", 8, "00000000"),
+        ("top.T8", 8, "00000000"),
+        ("top.T9", 8, "00101101"),
+        ("top.T10", 8, "01011010"),
         ("top.u.V", 8, "00101101"),
     ] {
         assert_eq!(
@@ -2486,6 +2487,104 @@ fn a_select_after_a_concatenation_accounts_for_both_conditional_arms() {
                localparam bit YES = 1, NO = 0;
                localparam Q = {expression};
              endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{expression}: {}",
+            found.render()
+        );
+        let Some(Const::Int { value, .. }) = top_parameter(&found, "Q") else {
+            panic!("expected an integral parameter for {expression}")
+        };
+        assert_eq!(value, Vec4::parse(expected).unwrap(), "{expression}");
+    }
+}
+
+/// The eight rows of
+/// `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`,
+/// read in a parameter, with the casts and the calls beside them: the
+/// constant evaluator reads a select as the typing layer does (IEEE
+/// 1800-2017 §11.4.12, §11.5.1, §6.11.2). A data type cast uses the state
+/// of that type, so a cast to a two-state type reads `0` outside. A
+/// system function has the state of the type the typing layer gives it,
+/// `int` for `$bits`, `$clog2` and `$countones`, and a constant function the
+/// state of its declared return type. A signing cast keeps the state its
+/// operand would give a concatenation, including that of a computed
+/// operand or a bare literal.
+#[test]
+fn a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it() {
+    for (expression, expected) in [
+        ("{A + 8'd0, B}[9+:8]", "00101101"),
+        ("{A & 8'hFF, B}[9+:8]", "00101101"),
+        ("{A == B, B}[9+:8]", "00000000"),
+        ("{A ? B : A, B}[9+:8]", "01010010"),
+        ("{bit'(8'h5A), B}[9+:8]", "00000000"),
+        ("{~A, B}[9+:8]", "01010010"),
+        ("{A[7:0], B}[9+:8]", "00101101"),
+        ("{ {A, B} }[9+:8]", "00101101"),
+        ("{A, B}[9+:8]", "00101101"),
+        ("{byte'(8'h5A), B}[9+:8]", "00101101"),
+        ("{byte'(C), B}[9+:8]", "00101101"),
+        ("{bit'(8'hx0), B}[9+:8]", "00000000"),
+        ("{int'(C), B}[40+:8]", "00000000"),
+        ("{unsigned'(A), B}[9+:8]", "00101101"),
+        ("{signed'(A + 8'd0), B}[9+:8]", "00101101"),
+        ("{signed'(A << 8'd1), B}[9+:8]", "01011010"),
+        ("{signed'(8'd1 + 8'd2), B}[9+:8]", "00000001"),
+        ("{unsigned'(A + 8'd0), B}[9+:8]", "00101101"),
+        ("{unsigned'(signed'(A + 8'd0)), B}[9+:8]", "00101101"),
+        ("{$bits(A), B}[40+:8]", "00000000"),
+        ("{$clog2(B), B}[40+:8]", "00000000"),
+        ("{$countones(A), B}[40+:8]", "00000000"),
+        ("{mask(), B}[9+:8]", "00101101"),
+        ("{A + mask(), B}[9+:8]", "01011010"),
+        ("{logic'(A), B}[9+:8]", "xxxxxxxx"),
+        ("{integer'(A), B}[40+:8]", "xxxxxxxx"),
+        ("{signed'(8'h5A), B}[9+:8]", "x0101101"),
+        ("{signed'(8'h5A) + 8'd0, B}[9+:8]", "x0101101"),
+        ("{signed'(A + C), B}[9+:8]", "x1011010"),
+        ("{$onehot(A), B}[8+:2]", "x0"),
+        ("{$clog2(X), B}[40+:8]", "xxxxxxxx"),
+        ("{wide(), B}[9+:8]", "x0101101"),
+        ("{(8'h5A), B}[9+:8]", "x0101101"),
+        ("{(8'h01:8'h5A:8'hFF), B}[9+:8]", "x0101101"),
+        ("{C, B}[9+:8]", "x0101101"),
+        ("{A + C, B}[9+:8]", "x1011010"),
+        ("{A / 8'd0, B}[9+:8]", "xxxxxxxx"),
+        ("{(A / 8'd0) & 8'd0, B}[9+:8]", "x0000000"),
+        ("{signed'((A / 8'd0) & 8'd0), B}[9+:8]", "x0000000"),
+        ("{signed'(A / ZERO), B}[9+:8]", "xxxxxxxx"),
+        ("{'1, A}[8+:2]", "x1"),
+        ("{A & 'x, B}[9+:8]", "x0x0xx0x"),
+        ("{(A:A:A), B}[9+:8]", "00101101"),
+        ("{A & '1, B}[9+:8]", "00101101"),
+        ("{Y ? A : (A / 8'd0), B}[9+:8]", "x0101101"),
+    ] {
+        // A function no constant expression calls is reported, so the
+        // fixture declares the ones the expression reads.
+        let functions = [
+            (
+                "mask()",
+                "function automatic bit [7:0] mask(); mask = 8'h5a; endfunction",
+            ),
+            (
+                "wide()",
+                "function automatic logic [7:0] wide(); wide = 8'h5a; endfunction",
+            ),
+        ]
+        .into_iter()
+        .filter(|(call, _)| expression.contains(call))
+        .map(|(_, declaration)| declaration)
+        .collect::<Vec<_>>()
+        .join("\n");
+        let found = systemverilog(&format!(
+            "module top;
+                localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+                localparam logic [7:0] C = 8'h5a, X = 8'hx0;
+                localparam bit Y = 1'b1;
+                {functions}
+                localparam Q = {expression};
+              endmodule"
         ));
         assert!(
             found.diagnostics.is_empty(),
@@ -2548,6 +2647,51 @@ fn the_top_modules_are_the_modules_nothing_instantiates() {
         lines(&missing),
         ["<design>: error: no module named `none` to elaborate".to_owned()]
     );
+}
+
+#[test]
+fn a_self_instantiation_does_not_remove_a_module_from_the_tops_which_keep_their_source_order() {
+    fn tops(found: &Elaborated) -> Vec<String> {
+        found
+            .design
+            .roots()
+            .iter()
+            .map(|root| found.design.instance_path(*root))
+            .collect()
+    }
+    fn children(found: &Elaborated, path: &str) -> Vec<String> {
+        found
+            .design
+            .children(instance(found, path))
+            .iter()
+            .map(|child| found.design.instance_path(*child))
+            .collect()
+    }
+
+    let found = plain(concat!(
+        "module z; leaf u(); endmodule\n",
+        "module s; leaf v(); s u(); endmodule\n",
+        "module a; wire w; endmodule\n",
+        "module leaf; wire w; endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:2:23: the module `s` instantiates itself".to_owned()]
+    );
+    assert_eq!(tops(&found), ["z", "s", "a"]);
+    assert_eq!(children(&found, "s"), ["s.v"]);
+
+    let found = plain(concat!(
+        "module top; s u(); endmodule\n",
+        "module s; wire w; s u(); endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.v:2:21: the module `s` instantiates itself".to_owned()]
+    );
+    assert_eq!(tops(&found), ["top"]);
+    assert_eq!(children(&found, "top"), ["top.u"]);
+    assert_eq!(names(&found, "top.u"), ["w"]);
 }
 
 #[test]
@@ -3006,6 +3150,67 @@ fn a_specparam_read_in_a_constant_expression_is_rejected() {
             [format!("{position}: {read}")],
             "{program}"
         );
+    }
+}
+
+#[test]
+fn a_nonconstant_cast_width_is_reported_before_the_operand() {
+    for declaration in ["integer W;", "wire [3:0] W;"] {
+        for width in ["@W", "(@W)"] {
+            let cast = format!("{width}'(NOPE)");
+            for (statement, error) in [
+                (
+                    format!("localparam X = {cast};"),
+                    "`W` does not name a parameter or a loop index variable in this scope",
+                ),
+                (
+                    format!("wire [{cast}:0] x;"),
+                    "`W` does not name a constant in this scope",
+                ),
+            ] {
+                let column = statement.find('@').unwrap() + 1;
+                let source = format!(
+                    "module top;\n{declaration}\n{}\nendmodule",
+                    statement.replace('@', "")
+                );
+                let found = systemverilog(&source);
+                assert_eq!(
+                    problems(&found, Severity::Error),
+                    [format!("top.sv:3:{column}: {error}")],
+                    "{source}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_specparam_cast_width_is_checked_at_the_name() {
+    for width in ["@W", "(@W)"] {
+        let cast = format!("{width}'(8'hAB)");
+        for (statement, error) in [
+            (
+                format!("specparam W=4; localparam X={cast};"),
+                "`W` is a specparam: its value is unavailable in this constant expression",
+            ),
+            (
+                format!("specparam W=4; wire [{cast}:0] w;"),
+                "`W` is a specparam: its value is unavailable in this constant expression",
+            ),
+            (
+                format!("specparam X={cast}; specparam W=4;"),
+                "`W` is used before its specparam declaration",
+            ),
+        ] {
+            let column = statement.find('@').unwrap() + 1;
+            let source = format!("module top;\n{}\nendmodule", statement.replace('@', ""));
+            let found = systemverilog(&source);
+            assert_eq!(
+                problems(&found, Severity::Error),
+                [format!("top.sv:2:{column}: {error}")],
+                "{source}"
+            );
+        }
     }
 }
 
@@ -5854,6 +6059,65 @@ endmodule"#,
     }
 }
 
+/// A string wider than the integer parameter it is given to keeps its low
+/// bytes: the bytes the width cannot hold are dropped at the left, a width
+/// that is not a multiple of eight keeps the low bits of the byte it cuts,
+/// and the parameter reads the bits with its own signing (IEEE 1364-2005
+/// §2.6.1; IEEE 1800-2017 §5.9). The bits are what Icarus Verilog 13.0
+/// and Verilator 5.050 print with `%h` for the same string literal in a
+/// parameter of the same width.
+#[test]
+fn a_string_keeps_its_low_bytes_in_an_integer_parameter() {
+    let found = systemverilog(
+        r#"module top;
+  localparam string S = "abcd";
+  localparam [7:0] B = S;
+  localparam [15:0] W = S;
+  localparam [11:0] N = "ab";
+  localparam [31:0] L = S;
+  localparam [63:0] X = S;
+  localparam byte Y = S;
+  localparam [0:0] Z = "ab";
+  localparam [23:0] T = S;
+  localparam [127:0] H = "abcdefghijklmnop";
+  localparam [129:0] V = "abcdefghijklmnopq";
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected, signed) in [
+        ("top.B", Vec4::from_u64(8, 0x64), false),
+        ("top.W", Vec4::from_u64(16, 0x6364), false),
+        ("top.N", Vec4::from_u64(12, 0x162), false),
+        ("top.L", Vec4::from_u128(32, 0x61626364), false),
+        ("top.X", Vec4::from_u128(64, 0x61626364), false),
+        ("top.Y", Vec4::from_u64(8, 0x64), true),
+        ("top.Z", Vec4::from_u64(1, 0), false),
+        ("top.T", Vec4::from_u64(24, 0x626364), false),
+        (
+            "top.H",
+            Vec4::from_u128(128, 0x6162636465666768696a6b6c6d6e6f70),
+            false,
+        ),
+        (
+            "top.V",
+            Vec4::from_value(130, &[0x6a6b6c6d6e6f7071, 0x6263646566676869, 0x1]),
+            false,
+        ),
+    ] {
+        let ObjKind::Param { value, .. } = &found.design.object(object(&found, name)).kind else {
+            panic!("{name} is not a parameter");
+        };
+        assert_eq!(
+            value.as_ref(),
+            Some(&Const::Int {
+                value: expected,
+                signed
+            }),
+            "{name}"
+        );
+    }
+}
+
 /// A string literal given whole to `$bits` or `$clog2` is the unsigned
 /// constant it stands for, eight bits a character (IEEE 1364-2005 §2.6.1,
 /// §17.11; IEEE 1800-2017 §5.9, §20.6.2): `$bits` gives its width and
@@ -7053,4 +7317,464 @@ fn a_cast_to_a_type_parameter_is_read_in_a_declaration_range() {
         vec![Dim::new(3, 0)],
         "$bits(w) is 4"
     );
+}
+
+/// A size cast `N'(x)` gives the low `N` bits of `x` with the signedness
+/// of `x` (IEEE 1800 §6.24.1), read where a constant is: in a parameter,
+/// in a declaration range, in a generate condition, as an override and in
+/// a defparam. A real is rounded to the nearest integer, away from zero at
+/// a half (IEEE 1364-2005 §4.8.2), and a string literal is the unsigned
+/// constant it stands for (IEEE 1364-2005 §2.6.1). The values are those
+/// Icarus Verilog 13.0 and Verilator 5.054 give, except for a real operand,
+/// which Icarus Verilog rejects.
+#[test]
+fn size_casts_give_the_low_bits_of_the_operand_with_its_signedness() {
+    let found = systemverilog(concat!(
+        "module inner #(parameter V = 0); endmodule\n",
+        "module top;\n",
+        "  localparam [7:0] A = 8'hAB;\n",
+        "  localparam signed [7:0] S = -8'sd5;\n",
+        "  localparam W = 4;\n",
+        "  localparam NARROW = 4'(A), SIGNED_NARROW = 4'(S), WIDE = 12'(A), SIGNED_WIDE = 12'(S);\n",
+        "  localparam BY_NAME = W'(A), PARENTHESIZED = (W + 8)'(A), NESTED = 4'(12'(A));\n",
+        "  localparam MINUS = 4'(-3), FILLED = 8'('1), ZERO = 4'('0), UNKNOWN = 4'(4'bx1);\n",
+        "  localparam TEXT = 16'(\"AB\"), TEXT_LOW = 8'(\"ABC\"), CONCAT = 4'({A[7:4], S[7:4]});\n",
+        "  localparam REAL = 8'(1.5), REAL_NEGATIVE = 8'(-1.9), HALF = 4'(0.5), NEGATIVE_HALF = 4'(-0.5);\n",
+        "  wire [4'(A)-1:0] w;\n",
+        "  inner #(4'(A)) u();\n",
+        "  inner #(.V(16'(\"AB\"))) named();\n",
+        "  inner d();\n",
+        "  defparam d.V = 8'(\"ABC\");\n",
+        "  if (4'(S) == -5 && 12'(A) == 171 && $bits(4'(A)) == 4) begin : taken end\n",
+        "  else begin : skipped end\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("NARROW", Const::int(0xB, 4, false)),
+        ("SIGNED_NARROW", Const::int(0xB, 4, true)),
+        ("WIDE", Const::int(0xAB, 12, false)),
+        ("SIGNED_WIDE", Const::int(0xFFB, 12, true)),
+        ("BY_NAME", Const::int(0xB, 4, false)),
+        ("PARENTHESIZED", Const::int(0xAB, 12, false)),
+        ("NESTED", Const::int(0xB, 4, false)),
+        ("MINUS", Const::int(0xD, 4, true)),
+        ("FILLED", Const::int(0xFF, 8, false)),
+        ("ZERO", Const::int(0, 4, false)),
+        ("TEXT", Const::int(0x4142, 16, false)),
+        ("TEXT_LOW", Const::int(0x43, 8, false)),
+        ("CONCAT", Const::int(0xF, 4, false)),
+        ("REAL", Const::int(2, 8, true)),
+        ("REAL_NEGATIVE", Const::int(0xFE, 8, true)),
+        ("HALF", Const::int(1, 4, true)),
+        ("NEGATIVE_HALF", Const::int(0xF, 4, true)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
+    }
+    assert_eq!(
+        top_parameter(&found, "UNKNOWN"),
+        Some(Const::Int {
+            value: Vec4::parse("xxx1").unwrap(),
+            signed: false,
+        })
+    );
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(10, 0)],
+        "`[4'(A)-1:0]` is `[10:0]`"
+    );
+    for (name, expected) in [
+        ("u.V", Const::int(0xB, 4, false)),
+        ("named.V", Const::int(0x4142, 16, false)),
+        ("d.V", Const::int(0x43, 8, false)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
+    }
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+}
+
+/// The operand of a size cast is read as the right side of an assignment
+/// to the size is (IEEE 1364-2005 §5.5.2): a context-determined operation
+/// computes in at least that many bits, so widening keeps a carry, and a
+/// shift keeps the width of its left operand. The result takes the low
+/// bits, with the signedness of the whole operand. The values are those
+/// Icarus Verilog 13.0 and Verilator 5.054 give.
+#[test]
+fn a_size_cast_reads_its_operand_as_an_assignment_to_its_size() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam [7:0] A = 8'hAB;\n",
+        "  localparam signed [7:0] S = -8'sd5;\n",
+        "  localparam SUM = 8'(4'd5 - 4'd8), CARRY = 8'(4'd15 + 4'd1), PRODUCT = 8'(4'd15 * 4'd15);\n",
+        "  localparam CHOICE = 8'(1 ? 4'd15 + 1 : 4'd1);\n",
+        "  localparam TRUNCATED = 4'(4'd15 + 4'd1), KEPT = 4'(A + 0), SHIFT = 2'(A >> 4);\n",
+        "  localparam ARITHMETIC = 12'(S >>> 1), LOGICAL = 12'(S >> 1);\n",
+        "  localparam SIGNED_SUM = 4'(4'sd5 - 4'sd8), WIDE_SUM = 12'(S - 4'sd8);\n",
+        "  localparam SIGNED_DIFFERENCE = 12'(4'sd8 - 4'sd5);\n",
+        "  localparam [15:0] OUTER = 4'(4'd15 + 4'd1);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("SUM", Const::int(253, 8, false)),
+        ("CARRY", Const::int(16, 8, false)),
+        ("PRODUCT", Const::int(225, 8, false)),
+        ("CHOICE", Const::int(16, 8, false)),
+        ("TRUNCATED", Const::int(0, 4, false)),
+        ("KEPT", Const::int(0xB, 4, false)),
+        ("SHIFT", Const::int(2, 2, false)),
+        ("ARITHMETIC", Const::int(0xFFD, 12, true)),
+        ("LOGICAL", Const::int(0x7FD, 12, true)),
+        // `4'sd8` is -8 in four bits.
+        ("SIGNED_SUM", Const::int(0xD, 4, true)),
+        ("WIDE_SUM", Const::int(3, 12, true)),
+        ("SIGNED_DIFFERENCE", Const::int(0xFF3, 12, true)),
+        // The range around the cast does not reach into it.
+        ("OUTER", Const::int(0, 16, false)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
+    }
+}
+
+/// The size of a size cast shall be a positive constant integer, and its
+/// operand an integral value (IEEE 1800 §6.24.1): Icarus Verilog 13.0 and
+/// Verilator 5.054 refuse a size of zero, a negative one, an unknown one
+/// and a real, and an operand of another kind. Each is an error where it is
+/// written, and the operand of an invalid size is not read. A cast that is
+/// of neither kind, `const'(x)`, stays unread, and the apostrophe of a cast
+/// is of no Verilog-2005.
+#[test]
+fn size_casts_report_invalid_sizes_and_operands_at_the_source() {
+    const SIZE: &str =
+        "the size of a size cast shall be a positive constant integer (IEEE 1800 §6.24.1)";
+    const OPERAND: &str =
+        "the operand of a size cast shall be an integral value (IEEE 1800 §6.24.1)";
+    let source = |declarations: &str, initializer: &str| {
+        format!("module top;\n  {declarations}\n  localparam X = {initializer};\nendmodule\n")
+    };
+    let cast = "localparam [7:0] A = 8'hAB;";
+    for (declarations, initializer, column, message) in [
+        (cast, "0'(A)", 18, SIZE.to_owned()),
+        (cast, "(-4)'(A)", 18, SIZE.to_owned()),
+        (cast, "4'bx'(A)", 18, SIZE.to_owned()),
+        (cast, "(2.5)'(A)", 18, SIZE.to_owned()),
+        (
+            "localparam [7:0] A = 8'hAB; localparam real W = 4.0;",
+            "W'(A)",
+            18,
+            SIZE.to_owned(),
+        ),
+        (
+            "localparam [7:0] A = 8'hAB; localparam string S = \"AB\";",
+            "S'(A)",
+            18,
+            SIZE.to_owned(),
+        ),
+        (
+            "localparam string S = \"AB\";",
+            "8'(S)",
+            21,
+            format!("{OPERAND}, and this is a string"),
+        ),
+        (
+            "localparam int M[2] = '{1, 2};",
+            "16'(M)",
+            22,
+            format!("{OPERAND}, and this is an unpacked array"),
+        ),
+        (
+            "localparam type T = int;",
+            "4'(T)",
+            21,
+            format!("{OPERAND}, and this is a type"),
+        ),
+    ] {
+        let found = systemverilog(&source(declarations, initializer));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {message}")],
+            "{initializer}: {}",
+            found.render()
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Parameter, "{initializer}");
+    }
+
+    // An invalid size is the one error: the operand is not read.
+    let found = systemverilog(&source(cast, "0'(NOPE)"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [format!("top.sv:3:18: {SIZE}")]
+    );
+
+    let found = systemverilog(&source(cast, "(1 << 30)'(A)"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:18: a size cast wider than 2^22 \
+          bits (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"]
+    );
+    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
+
+    let found = systemverilog(&source(cast, "const'(A)"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:18: this cast (IEEE 1364-2005 §5.4; \
+          IEEE 1800 clause 11) is not elaborated yet"]
+    );
+    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
+
+    let text = source(cast, "4'(A)");
+    let at = text.find("4'(").unwrap() + 1;
+    let column = text[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+    let verilog = plain(&text);
+    assert!(
+        problems(&verilog, Severity::Error)
+            .contains(&format!("top.v:3:{column}: expected `;`, found `'`")),
+        "{}",
+        verilog.render()
+    );
+}
+
+/// `$signed(x)` and `$unsigned(x)` give the bits of `x` at the width of
+/// `x`, read with that signedness (IEEE 1364-2005 §5.5.2; IEEE 1800-2017
+/// §11.7), in either language, in a parameter, in a declaration range, as
+/// an override and in a generate condition. In a sum or a comparison, an
+/// operand that is not signed makes the whole expression unsigned. The
+/// values are those Icarus Verilog 13.0 and Verilator 5.054 give.
+#[test]
+fn sign_functions_keep_the_bits_and_set_the_signedness() {
+    let text = concat!(
+        "module inner #(parameter V = 0); endmodule\n",
+        "module top;\n",
+        "  localparam [7:0] A = 8'hAB;\n",
+        "  localparam signed [7:0] S = -8'sd5;\n",
+        "  localparam SIGNED_A = $signed(A), UNSIGNED_S = $unsigned(S);\n",
+        "  localparam SIGNED_CAST = $signed(4'(A)), UNSIGNED_CAST = $unsigned(4'(S));\n",
+        "  localparam SIGNED_TEXT = $signed(\"AB\"), UNSIGNED_TEXT = $unsigned((\"A\"));\n",
+        "  localparam SIGNED_PAIR = $signed({A, A}), SIGNED_SELECT = $signed(A[3:0]);\n",
+        "  localparam [8:0] SUM = $signed(A) + $unsigned(S), CASTS = 4'(A) + 4'(S);\n",
+        "  localparam DIFFERENCE = $signed(S) - $unsigned(A);\n",
+        "  localparam SHIFTED = $signed(A) >>> 2, NEGATED = -$unsigned(S);\n",
+        "  localparam QUOTIENT = $unsigned(S) / 2, SIGNED_QUOTIENT = $signed(S) / 2;\n",
+        "  localparam COMPARE = $signed(S) < A, SIGNED_COMPARE = $signed(S) < $signed(A);\n",
+        "  wire [$unsigned(4'sd3)-1:0] w;\n",
+        "  inner #($signed(A)) u();\n",
+        "  if ($unsigned(S) == 251 && $signed(A) < 0 && $bits($unsigned(S)) == 8)\n",
+        "    begin : taken end\n",
+        "  else begin : skipped end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(text);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("SIGNED_A", Const::int(0xAB, 8, true)),
+        ("UNSIGNED_S", Const::int(0xFB, 8, false)),
+        ("SIGNED_CAST", Const::int(0xB, 4, true)),
+        ("UNSIGNED_CAST", Const::int(0xB, 4, false)),
+        ("SIGNED_TEXT", Const::int(0x4142, 16, true)),
+        ("UNSIGNED_TEXT", Const::int(0x41, 8, false)),
+        ("SIGNED_PAIR", Const::int(0xABAB, 16, true)),
+        ("SIGNED_SELECT", Const::int(0xB, 4, true)),
+        ("SUM", Const::int(422, 9, false)),
+        ("CASTS", Const::int(22, 9, false)),
+        ("DIFFERENCE", Const::int(80, 8, false)),
+        ("SHIFTED", Const::int(0xEA, 8, true)),
+        ("NEGATED", Const::int(5, 8, false)),
+        // The unsized `2` makes each quotient 32 bits wide.
+        ("QUOTIENT", Const::int(125, 32, false)),
+        ("SIGNED_QUOTIENT", Const::int(0xFFFF_FFFE, 32, true)),
+        ("COMPARE", Const::int(0, 1, false)),
+        // -5 is not less than -85.
+        ("SIGNED_COMPARE", Const::int(0, 1, false)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
+    }
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(2, 0)]
+    );
+    assert_eq!(
+        top_parameter(&found, "u.V"),
+        Some(Const::int(0xAB, 8, true))
+    );
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+
+    // The same, read as Verilog-2005.
+    let verilog = plain(concat!(
+        "module top;\n",
+        "  localparam [7:0] A = 8'hAB;\n",
+        "  localparam signed [7:0] S = -8'sd5;\n",
+        "  localparam P = $signed(A), Q = $unsigned(S), R = $signed(A) >>> 2;\n",
+        "endmodule\n",
+    ));
+    assert!(verilog.diagnostics.is_empty(), "{}", verilog.render());
+    for (name, expected) in [
+        ("P", Const::int(0xAB, 8, true)),
+        ("Q", Const::int(0xFB, 8, false)),
+        ("R", Const::int(0xEA, 8, true)),
+    ] {
+        assert_eq!(top_parameter(&verilog, name), Some(expected), "{name}");
+    }
+}
+
+/// `$signed` and `$unsigned` take one integral argument, by a bare system
+/// identifier and with no `with` clause (IEEE 1364-2005 §5.5.2; IEEE
+/// 1800-2017 §11.7). Icarus Verilog 13.0 and Verilator 5.054 refuse a
+/// real, an unpacked array, a type and another number of arguments; each
+/// is an error at the argument or at the call.
+#[test]
+fn sign_functions_report_invalid_calls_at_the_source() {
+    let source = |declarations: &str, call: &str| {
+        format!("module top;\n  {declarations}\n  localparam X = {call};\nendmodule\n")
+    };
+    let constant = "localparam [7:0] A = 8'hAB;";
+    const INTEGRAL: &str = "`$signed` requires an integral argument";
+    for (declarations, call, column, message) in [
+        (
+            constant,
+            "$signed(1.5)",
+            26,
+            format!("{INTEGRAL}, and this is a real"),
+        ),
+        (
+            "localparam real R = 1.5;",
+            "$unsigned(R)",
+            28,
+            "`$unsigned` requires an integral argument, and this is a real".to_owned(),
+        ),
+        (
+            "localparam string S = \"A\";",
+            "$signed(S)",
+            26,
+            format!("{INTEGRAL}, and this is a string"),
+        ),
+        (
+            "localparam type T = int;",
+            "$unsigned(T)",
+            28,
+            "`$unsigned` requires an integral argument, and this is a type".to_owned(),
+        ),
+        (
+            "localparam int M[2] = '{1, 2};",
+            "$signed(M)",
+            26,
+            format!("{INTEGRAL}, and this is an unpacked array"),
+        ),
+        (constant, "$signed(int)", 26, INTEGRAL.to_owned()),
+        (
+            constant,
+            "$signed(A, A)",
+            18,
+            "`$signed` takes one argument".to_owned(),
+        ),
+        (
+            constant,
+            "$unsigned()",
+            18,
+            "`$unsigned` takes one argument".to_owned(),
+        ),
+        (
+            constant,
+            "$signed(,)",
+            18,
+            "`$signed` takes one argument".to_owned(),
+        ),
+        (
+            constant,
+            "$signed(A,)",
+            18,
+            "`$signed` takes one argument".to_owned(),
+        ),
+        (
+            constant,
+            "$signed(,A)",
+            18,
+            "`$signed` takes one argument".to_owned(),
+        ),
+        (
+            constant,
+            "$signed(.x(A))",
+            26,
+            "`$signed` takes no named argument".to_owned(),
+        ),
+        (
+            constant,
+            "$signed.foo(A)",
+            18,
+            "`$signed` requires a bare system function identifier".to_owned(),
+        ),
+        (
+            constant,
+            "$signed[0](A)",
+            18,
+            "`$signed` requires a bare system function identifier".to_owned(),
+        ),
+        (
+            constant,
+            "$signed(A) with (item == 1)",
+            29,
+            "`$signed` does not accept a `with` clause".to_owned(),
+        ),
+    ] {
+        let found = systemverilog(&source(declarations, call));
+        assert_eq!(
+            problems(&found, Severity::Error),
+            [format!("top.sv:3:{column}: {message}")],
+            "{call}: {}",
+            found.render()
+        );
+        assert_eq!(found.diagnostics[0].code, Code::Parameter, "{call}");
+    }
+
+    let found = systemverilog(&source(constant, "$signed(null)"));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:3:18: a lone token in a constant \
+          expression (IEEE 1364-2005 §5.4; IEEE 1800 clause 11) is not elaborated yet"]
+    );
+    assert_eq!(found.diagnostics[0].code, Code::Unsupported);
+}
+
+/// A cast in a parameter override is read onto the parameter as the
+/// hierarchy pass evaluates it, and no expression is lowered for the
+/// override (IEEE 1800 §6.24.1), as for a data type or a constant function
+/// call: `#(.V(int'(8'hAB)))` gives 171, `#(.V(T'(19)))` 3 for `T = bit
+/// [3:0]`, and `#(4'(A))` the four bits of `A`. The values are those
+/// Icarus Verilog 13.0 and Verilator 5.054 give.
+#[test]
+fn a_cast_in_a_parameter_override_is_read_onto_the_parameter() {
+    let found = systemverilog(concat!(
+        "module inner #(parameter V = 0); endmodule\n",
+        "module top;\n",
+        "  localparam [7:0] A = 8'hAB;\n",
+        "  parameter type T = bit [3:0];\n",
+        "  inner #(.V(int'(8'hAB))) a();\n",
+        "  inner #(.V(T'(19))) b();\n",
+        "  inner #(.V(4'(A) + 1)) c();\n",
+        "  inner #(4'(A)) d();\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("a.V", Const::int(0xAB, 32, true)),
+        ("b.V", Const::int(3, 4, false)),
+        ("c.V", Const::int(12, 32, false)),
+        ("d.V", Const::int(0xB, 4, false)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(expected), "top.{name}");
+        let instance = &found
+            .design
+            .instance(instance(&found, &format!("top.{}", &name[..1])));
+        let [written] = instance.params.as_slice() else {
+            panic!("top.{name}: {}", found.render());
+        };
+        assert!(written.value.is_none(), "top.{name} lowers no expression");
+    }
 }

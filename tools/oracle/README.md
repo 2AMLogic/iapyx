@@ -13,6 +13,8 @@ build and run the same pair.
 | [`pin.rs`](pin.rs) | The check that a simulator on `PATH` reports its pinned version, and the lookups the differential tests share that report a simulator missing from `PATH`: a local run skips it and a run under `IAPYX_REQUIRE_ORACLES` fails. The value library's, the preprocessor's, the elaboration and name resolution's and the typing's differential tests and the syntax parser's and elaboration's conformance tests each include the file with `#[path]` |
 | `iverilog`, `vvp`, `verilator` | Symlinks that run the pinned binaries through the script |
 | [`iverilog.rs`](iverilog.rs) | The compile-and-run sequence (`iverilog -g2012`, then `vvp -n`) that the value library's and the typing's differential tests each include with `#[path]` |
+| [`verilator.rs`](verilator.rs) | The build-and-run sequence (`verilator --binary`, then the model) that the value library's and the typing's differential tests each include with `#[path]` |
+| [`scratch.rs`](scratch.rs) | The scratch directory for the sources one test generates, at `<temp_dir>/<prefix>-<tag>-<pid>` and removed on drop unless `IAPYX_DIFF_KEEP` is set to any value, that the value library's and the typing's differential tests each include with `#[path]` |
 | [`smoke/`](smoke) | A counter design both references run in CI, checked against `expected.txt` |
 | [`tests/`](tests) | Unit and end-to-end tests for the script; they need no network and no real simulator |
 

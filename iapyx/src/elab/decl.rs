@@ -994,6 +994,10 @@ impl eval::Constants for RangeConstants<'_, '_> {
         self.parameter(name).map(|constant| constant.value)
     }
 
+    fn has_value_name(&self, name: &str) -> bool {
+        self.elaborator.lookup(self.ctx, name).is_some()
+    }
+
     fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<eval::Constant> {
         let constant = self.parameter(name);
         if constant.is_none() {
@@ -1025,7 +1029,12 @@ impl eval::Constants for RangeConstants<'_, '_> {
         super::plan::specparam_bits_resolved(self.elaborator.hierarchy, self.ctx.plan_scope, node)
     }
 
-    fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Value {
+    fn constant_function(
+        &mut self,
+        node: &SyntaxNode,
+        call: &ast::Call,
+        name: &str,
+    ) -> eval::Called {
         let result = super::plan::call_resolved(
             self.elaborator.hierarchy,
             self.ctx.plan_scope,
@@ -1037,7 +1046,10 @@ impl eval::Constants for RangeConstants<'_, '_> {
         for diagnostic in &result.diagnostics {
             self.elaborator.hierarchy_diagnostic(diagnostic);
         }
-        result.value
+        eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+        }
     }
 
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {

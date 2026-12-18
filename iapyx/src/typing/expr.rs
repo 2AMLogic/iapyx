@@ -9,7 +9,9 @@ use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::data_type::{ArrayDimension, DataType, PackedArrayType, Range, VectorType};
 use crate::typing::diagnostics::Diagnostics;
-use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, Unwrapped, SELF};
+use crate::typing::evaluator::{
+    checked_width, Context, Evaluated, Evaluator, OperandState, Unwrapped, SELF,
+};
 use crate::typing::literal;
 use crate::typing::scope::{identifier_key, Binding, ConstantName};
 use crate::typing::time::TimeUnit;
@@ -285,6 +287,7 @@ impl Evaluator<'_> {
                 ty: self.type_reference(reference.syntax()),
                 value: None,
                 is_type: true,
+                state: OperandState::Typed,
             },
             Some(ExprKind::Inside(inside)) => self.inside(&inside, want),
             Some(ExprKind::Streaming(streaming)) => self.streaming(&streaming, want),
@@ -545,7 +548,10 @@ impl Evaluator<'_> {
             literal::decimal(node.first_token_text().unwrap_or_default())
         };
         match read {
-            Ok(literal) => self.integral(literal.value, literal.width, literal.sign, ctx),
+            Ok(read) => Evaluated {
+                state: OperandState::Literal,
+                ..self.integral(read.value, read.width, read.sign, ctx)
+            },
             Err(error) => self.error(node.text_range(), error.message()),
         }
     }
@@ -567,10 +573,13 @@ impl Evaluator<'_> {
             );
         };
         let width = ctx.width.unwrap_or(1).max(1);
-        Evaluated::new(
-            DataType::logic(),
-            Some(Value::Int(Vec4::filled(width, bit), Sign::Unsigned)),
-        )
+        Evaluated {
+            state: OperandState::Literal,
+            ..Evaluated::new(
+                DataType::logic(),
+                Some(Value::Int(Vec4::filled(width, bit), Sign::Unsigned)),
+            )
+        }
     }
 
     /// A time literal `10ns`: a realtime, in the unit of the scope's scale of
@@ -707,6 +716,7 @@ impl Evaluator<'_> {
                     ty,
                     value: None,
                     is_type: true,
+                    state: OperandState::Typed,
                 };
             }
             Binding::Type(ty) => {

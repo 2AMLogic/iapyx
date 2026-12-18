@@ -171,11 +171,18 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   vector's type as two-state when every operand is two-state and four-state
   when any operand is four-state. The evaluator reads the type of each
   operand's expression: a named constant, a select of one, an operator over
-  two-state operands, or a nested concatenation or replication. A number
-  literal standing as an operand is four-state (§5.7), including when
-  selected by a min:typ:max expression. An operand is also four-state if
-  its type is unread or its evaluation produces an unknown bit that a
-  later operation may mask. Icarus Verilog 13.0 reads `x` for an out-of-range
+  two-state operands, or a nested concatenation or replication. A cast to
+  a data type has that type's state. A `signed'` or `unsigned'` cast keeps
+  the state its operand would give a concatenation. A call has the state
+  of its result, an `int` for `$bits`, `$clog2` and the bit counts and a
+  constant function's declared return type. A bare number literal gives
+  four-state behavior (§5.7), including when selected by a min:typ:max
+  expression or kept by a signing cast. An operand is also four-state if its
+  evaluation produces an unknown bit that a later operation may mask, or if
+  the scope reports its call, since its type is then not read. The typing
+  layer reads the same operands by the same rule, which
+  [typing-coverage.md](typing-coverage.md#a-select-after-a-concatenation-or-a-replication)
+  states. Icarus Verilog 13.0 reads `x` for an out-of-range
   select of a two-state named constant too, and Verilator 5.054 stops with
   an internal error on a constant unknown index. The readings are in
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
@@ -197,6 +204,25 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   errors, as both references report them. `$bits` of a real, a string or an
   event type is an error (IEEE 1800 §20.6.2), where Verilator 5.054 gives
   64 for a real type and Icarus Verilog 13.0 rejects it too.
+- **Signedness functions and size casts.** `$signed(x)` and `$unsigned(x)`
+  keep the bits of an integral `x` at the width of `x` and read them with
+  that signedness (IEEE 1364-2005 §5.5.2; IEEE 1800 §11.7). A size cast
+  `N'(x)` gives the low `N` bits of `x` with the signedness of `x` (IEEE
+  1800 §6.24.1): `x` is read as the right side of an assignment to `N` bits
+  is (IEEE 1364-2005 §5.5.2), so a sum keeps its carry when `N` is the
+  wider and a shift keeps the width of its left operand. A real operand is
+  rounded to the nearest integer, away from zero at a half (IEEE 1364-2005
+  §4.8.2), and a string literal is the unsigned constant it stands for
+  (§2.6.1). The size shall be a positive constant integer and the operand
+  an integral value; each is an error where it is written. Both are read in
+  a parameter initializer, a range bound, a generate condition, an instance
+  override, a defparam value and a probe. A size cast also keeps its
+  operand's signedness inside a constant function. Icarus Verilog
+  13.0 refuses a real operand, which Verilator 5.054 rounds, and
+  elaboration follows Verilator. A `string` parameter given to `$signed`
+  is refused by Icarus Verilog and read as 0 by Verilator, and
+  elaboration refuses it. The readings are in
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
 - **Unpacked array parameters.** A parameter with unpacked dimensions
   (IEEE 1800 §6.20.2, §6.7) takes an assignment pattern with one element
   per position, from the left bound of each dimension, or the name of

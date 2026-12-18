@@ -21,13 +21,13 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::env;
-use std::fs;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::Command;
 
 use common::read;
-use iapyx::typing::{DataType, Diagnostics, Evaluator, MapScope, Sign, Value};
+use iapyx::typing::{
+    DataType, Diagnostics, ElementType, Evaluator, MapScope, Sign, Value, VectorType,
+};
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::{Language, Parse, SyntaxKind, SyntaxNode};
 
@@ -37,7 +37,14 @@ mod oracle_iverilog;
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
 
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
+#[path = "../../tools/oracle/verilator.rs"]
+mod oracle_verilator;
+
 use oracle_pin::have_reference;
+use oracle_scratch::Scratch;
 
 /// A deterministic generator so a failing run can be repeated.
 struct Rng(u64);
@@ -1155,31 +1162,6 @@ fn compare(
     (mismatches, checked)
 }
 
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(tag: &str) -> Scratch {
-        let dir = env::temp_dir().join(format!(
-            "iapyx-typing-differential-{tag}-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create scratch directory");
-        Scratch(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        // Set IAPYX_DIFF_KEEP=1 to leave the generated sources behind for inspection.
-        if env::var_os("IAPYX_DIFF_KEEP").is_none() {
-            let _ = fs::remove_dir_all(&self.0);
-        } else {
-            eprintln!("keeping {}", self.0.display());
-        }
-    }
-}
-
 fn version(binary: &str, arg: &str) -> String {
     Command::new(binary)
         .arg(arg)
@@ -1197,42 +1179,18 @@ fn version(binary: &str, arg: &str) -> String {
 }
 
 fn run_iverilog(dir: &Scratch, name: &str, source: &str) -> String {
-    oracle_iverilog::run(&dir.0, name, source, 400)
+    oracle_iverilog::run(dir.path(), name, source, 400)
 }
 
 fn run_verilator(dir: &Scratch, name: &str, source: &str) -> String {
-    let file = dir.0.join(format!("{name}.sv"));
-    fs::write(&file, source).unwrap();
-    let exe = format!("{name}_sim");
-    let out = Command::new("verilator")
-        .args([
-            "--binary",
-            "-Wno-fatal",
-            "-Wno-lint",
-            "-Wno-style",
-            "--Mdir",
-        ])
-        .arg(dir.0.join(format!("{name}_obj")))
-        .arg("-o")
-        .arg(&exe)
-        .arg(&file)
-        .current_dir(&dir.0)
-        .output()
-        .expect("run verilator");
-    assert!(
-        out.status.success(),
-        "verilator failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let out = Command::new(dir.0.join(format!("{name}_obj")).join(exe))
-        .output()
-        .expect("run verilator model");
-    assert!(
-        out.status.success(),
-        "verilator model failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    oracle_verilator::run(
+        dir.path(),
+        name,
+        "sv",
+        source,
+        &dir.path().join(format!("{name}_obj")),
+        Path::new(&format!("{name}_sim")),
+    )
 }
 
 /// Whether the case has a real value, which the bits both references print
@@ -1598,7 +1556,7 @@ fn array_element_assignments_match_both_references() {
     if !have_iverilog || !have_verilator {
         return;
     }
-    let dir = Scratch::new("elements");
+    let dir = Scratch::new("iapyx-typing-differential", "elements");
     let cases = element_write_cases();
     let source = module(&ELEMENT_WRITES, &cases);
     let mut mismatches = Vec::new();
@@ -1633,7 +1591,7 @@ fn struct_member_assignments_match_both_references() {
     if !have_iverilog || !have_verilator {
         return;
     }
-    let dir = Scratch::new("members");
+    let dir = Scratch::new("iapyx-typing-differential", "members");
     let cases = member_write_cases();
     let source = module(&MEMBER_WRITES, &cases);
     let mut mismatches = Vec::new();
@@ -1668,7 +1626,7 @@ fn foreach_loops_match_both_references() {
     if !have_iverilog || !have_verilator {
         return;
     }
-    let dir = Scratch::new("foreach");
+    let dir = Scratch::new("iapyx-typing-differential", "foreach");
     let cases = foreach_loop_cases();
     let source = module(&FOREACH_LOOPS, &cases);
     let mut mismatches = Vec::new();
@@ -1703,7 +1661,7 @@ fn foreach_loops_of_several_dimensions_match_verilator() {
     ) {
         return;
     }
-    let dir = Scratch::new("foreachdimensions");
+    let dir = Scratch::new("iapyx-typing-differential", "foreachdimensions");
     let cases = foreach_dimension_cases();
     let source = module(&FOREACH_DIMENSIONS, &cases);
     let output = run_verilator(&dir, "foreachdimensions", &source);
@@ -1768,7 +1726,7 @@ fn type_reference_declarations_match_verilator() {
         text: text.to_owned(),
     })
     .collect();
-    let dir = Scratch::new("type-reference");
+    let dir = Scratch::new("iapyx-typing-differential", "type-reference");
     let source = module(&fixture, &cases);
     let output = run_verilator(&dir, "type_reference", &source);
     let (mismatches, count) = compare("verilator", &fixture, &cases, &source, &output, true);
@@ -1784,7 +1742,7 @@ fn size_casts_in_constant_functions_match_verilator() {
     ) {
         return;
     }
-    let dir = Scratch::new("sizecasts");
+    let dir = Scratch::new("iapyx-typing-differential", "sizecasts");
     let cases = size_cast_function_cases();
     let source = module(&SIZE_CAST_FUNCTIONS, &cases);
     let output = run_verilator(&dir, "sizecasts", &source);
@@ -1810,6 +1768,122 @@ fn size_casts_in_constant_functions_match_verilator() {
     );
 }
 
+/// The declarations the calls of `$clog2` with a real operand stand on.
+const REAL_CLOG2: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam real R = 1e40;",
+    functions: "",
+};
+
+/// The calls of `$clog2` with a real operand: those both references read
+/// alike, an operand that rounds to an integer below 2^32; and those of a
+/// larger operand, of a NaN and of an infinity, which only Icarus Verilog
+/// 13.0 reads as this crate does. The ids differ between the two.
+fn clog2_real_cases() -> (Vec<Case>, Vec<Case>) {
+    fn cases(texts: &[&str], first: usize) -> Vec<Case> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(offset, &text)| Case {
+                id: first + offset,
+                text: text.to_owned(),
+            })
+            .collect()
+    }
+    let both = [
+        "$clog2(0.0)",
+        "$clog2(0.5)",
+        "$clog2(1.5)",
+        "$clog2(2.5)",
+        "$clog2(3.5)",
+        "$clog2(7.0)",
+        "$clog2(9.0)",
+        "$clog2(2.0**31)",
+        "$clog2(2.0**31 + 2.0**30)",
+    ];
+    let icarus = [
+        "$clog2(2.0**32)",
+        "$clog2(2.0**65)",
+        "$clog2(2.0**127)",
+        "$clog2(1e40)",
+        "$clog2(R)",
+        "$clog2(1e308)",
+        "$clog2(1.0/0.0)",
+        "$clog2(0.0/0.0)",
+    ];
+    (cases(&both, 0), cases(&icarus, both.len()))
+}
+
+/// `$clog2` of a real is rounded to the nearest integer, away from zero at
+/// a half, and the bits of that integer are counted at any magnitude (IEEE
+/// 1364-2005 §17.11, §4.8.2). Icarus Verilog 13.0 reads it so, and prints
+/// `x` for a NaN or an infinity. Verilator 5.054 agrees below 2^32 and
+/// parts ways from there on, with `0` for a NaN or an infinity: those
+/// calls are compared with Icarus Verilog alone, and
+/// `docs/typing-coverage.md` records the disagreement.
+#[test]
+fn clog2_of_a_real_matches_the_references() {
+    let needs_both = "the run compares `$clog2` of a real with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "clog2real");
+    let (both, icarus_alone) = clog2_real_cases();
+    let both_source = module(&REAL_CLOG2, &both);
+    let icarus_alone_source = module(&REAL_CLOG2, &icarus_alone);
+    let icarus_both = run_iverilog(&dir, "clog2real", &both_source);
+    let verilator_both = run_verilator(&dir, "clog2real", &both_source);
+    let icarus_alone_output = run_iverilog(&dir, "clog2realicarus", &icarus_alone_source);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, cases, source, output) in [
+        ("iverilog", &both, &both_source, &icarus_both),
+        ("verilator", &both, &both_source, &verilator_both),
+        (
+            "iverilog",
+            &icarus_alone,
+            &icarus_alone_source,
+            &icarus_alone_output,
+        ),
+    ] {
+        let (found, count) = compare(name, &REAL_CLOG2, cases, source, output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    let (icarus_seen, verilator_seen) = (parse_output(&icarus_both), parse_output(&verilator_both));
+    let disagreements: Vec<String> = both
+        .iter()
+        .filter(|case| icarus_seen.get(&case.id) != verilator_seen.get(&case.id))
+        .map(|case| {
+            format!(
+                "case {} `{}`: iverilog {:?}, verilator {:?}",
+                case.id,
+                case.text,
+                icarus_seen.get(&case.id),
+                verilator_seen.get(&case.id)
+            )
+        })
+        .collect();
+    eprintln!(
+        "{comparisons} comparisons of `$clog2` of a real, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        disagreements.is_empty(),
+        "the references disagree: {disagreements:?}"
+    );
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
 #[test]
 fn constant_expressions_match_icarus_verilog() {
     if !have_reference(
@@ -1819,7 +1893,7 @@ fn constant_expressions_match_icarus_verilog() {
         return;
     }
     let cases = comparable(&generate(600, 2, false, 0x5eed_0001));
-    let dir = Scratch::new("iverilog");
+    let dir = Scratch::new("iapyx-typing-differential", "iverilog");
     let source = module(&VERILOG, &cases);
     let output = run_iverilog(&dir, "four", &source);
     let (mismatches, checked) = compare("iverilog", &VERILOG, &cases, &source, &output, false);
@@ -1848,7 +1922,7 @@ fn known_expressions_match_both_references() {
     if !have_iverilog || !have_verilator {
         return;
     }
-    let dir = Scratch::new("known");
+    let dir = Scratch::new("iapyx-typing-differential", "known");
     eprintln!("iverilog: {}", version("iverilog", "-V"));
     eprintln!("verilator: {}", version("verilator", "--version"));
     let mut mismatches = Vec::new();
@@ -1974,5 +2048,339 @@ fn known_expressions_match_both_references() {
         ),
         "{doc} records the distinct known-value expressions and the comparisons \
          otherwise than this run makes them; make the record again"
+    );
+}
+
+/// A real converted to an integral value: the expression, the parameter it
+/// is given to (four-state, of `width` bits, or the two-state `longint`),
+/// and whether it is written as a cast.
+#[derive(Clone)]
+struct WideReal {
+    id: usize,
+    text: &'static str,
+    width: u32,
+    two_state: bool,
+    cast: bool,
+    /// Icarus Verilog 13.0 reads it: an initializer of a parameter whose
+    /// value it prints in four states. It refuses a cast of a real, `Cast
+    /// base expression must be a vector type.`, and prints `x` where a
+    /// two-state parameter takes `0`.
+    icarus: bool,
+    /// Verilator 5.054 reads it: everything but a four-state parameter given
+    /// a NaN or an infinity, which it prints as zeros where the four-state
+    /// value is `x`.
+    verilator: bool,
+}
+
+/// The reals each given to a parameter of 200 bits, as a size cast and as
+/// the initializer of the parameter; some of them to narrower parameters,
+/// where a cast keeps the low bits; and to a two-state parameter. The last
+/// two flags say which reference reads the initializer.
+fn wide_real_cases() -> Vec<WideReal> {
+    let finite = [
+        "-2.5",
+        "R",
+        "2.5",
+        "-0.5",
+        "0.5",
+        "-1.5",
+        "1.5",
+        "-3.0",
+        "1.5e-5",
+        "4503599627370497.0",
+        "2.0**127",
+        "-(2.0**127)",
+        "2.0**128",
+        "-(2.0**128)",
+        "1e40",
+        "-1e40",
+        "2.0**200 + 2.0**150",
+        "-(2.0**200 + 2.0**150)",
+        "1e300",
+        "1.7976931348623157e308",
+        "2.0**1000",
+    ];
+    let mut cases = Vec::new();
+    for (text, width, two_state, icarus, verilator) in finite
+        .iter()
+        .map(|&text| (text, 200, false, true, true))
+        .chain(
+            [
+                ("1e40", 130),
+                ("1e40", 100),
+                ("-(2.0**128)", 129),
+                ("2.0**127", 128),
+                ("-(2.0**127)", 128),
+                ("2.0**200 + 2.0**150", 160),
+                ("2.0**128 + 2.0**80", 101),
+                ("-2.5", 65),
+                ("-2.5", 9),
+                ("4503599627370497.0", 53),
+                ("4503599627370497.0", 52),
+            ]
+            .map(|(text, width)| (text, width, false, true, true)),
+        )
+        .chain(
+            finite
+                .iter()
+                .take(6)
+                .map(|&text| (text, 64, true, true, true)),
+        )
+        .chain(["1.0/0.0", "-1.0/0.0", "0.0/0.0"].iter().flat_map(|&text| {
+            [
+                (text, 200, false, true, false),
+                (text, 64, true, false, true),
+            ]
+        }))
+    {
+        for cast in [false, true] {
+            cases.push(WideReal {
+                id: cases.len(),
+                text,
+                width,
+                two_state,
+                cast,
+                icarus: icarus && !cast,
+                verilator,
+            });
+        }
+    }
+    cases
+}
+
+/// The module of the wide real cases: each parameter prints its value with
+/// `%h`, as the references print it for a value of its width.
+fn wide_real_module(cases: &[WideReal]) -> String {
+    let mut source = String::from("module top;\nlocalparam real R = -2.5;\n");
+    for case in cases {
+        let target = if case.two_state {
+            "longint".to_owned()
+        } else {
+            format!("[{}:0]", case.width - 1)
+        };
+        let initializer = if case.cast {
+            let cast = if case.two_state {
+                "longint".to_owned()
+            } else {
+                case.width.to_string()
+            };
+            format!("{cast}'({})", case.text)
+        } else {
+            case.text.to_owned()
+        };
+        source.push_str(&format!(
+            "localparam {target} P{} = {initializer};\n",
+            case.id
+        ));
+    }
+    source.push_str("initial begin\n");
+    for case in cases {
+        source.push_str(&format!(
+            "$display(\"%0d %h\", {}, P{});\n",
+            case.id, case.id
+        ));
+    }
+    source.push_str("$finish;\nend\nendmodule\n");
+    source
+}
+
+/// The bits of an integral value as `%h` prints them inside their width: a
+/// digit for each four bits, zero padded, and `x` for a digit with an
+/// unknown bit.
+fn printed_hex(value: &Value) -> Option<String> {
+    let Value::Int(bits, _) = value else {
+        return None;
+    };
+    let text = bits.to_string();
+    let pad = (4 - text.len() % 4) % 4;
+    let padded = format!("{}{text}", "0".repeat(pad));
+    Some(
+        padded
+            .as_bytes()
+            .chunks(4)
+            .map(|nibble| {
+                match u8::from_str_radix(std::str::from_utf8(nibble).expect("ascii"), 2) {
+                    Ok(digit) => format!("{digit:x}"),
+                    Err(_) => "x".to_owned(),
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Compares a reference's output with this crate's: each parameter's value
+/// in its own type. Returns the mismatches and the cases compared.
+fn compare_wide_reals(
+    name: &str,
+    cases: &[WideReal],
+    source: &str,
+    output: &str,
+) -> (Vec<String>, usize) {
+    let parse: Parse = Language::SystemVerilog.parse(source);
+    assert!(
+        parse.is_ok(),
+        "the generated module does not parse:\n{}\n{}",
+        parse.render("top.v"),
+        source.lines().take(6).collect::<Vec<_>>().join("\n")
+    );
+    let module = ast::ModuleDecl::cast(
+        parse
+            .syntax()
+            .child_node(SyntaxKind::MODULE_DECL)
+            .expect("a module"),
+    )
+    .expect("a module declaration");
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    let mut expressions = BTreeMap::new();
+    let mut reported = Vec::new();
+    for item in module.items() {
+        if let ast::Item::Param(decl) = &item {
+            for assign in decl.assignments() {
+                let id = assign
+                    .name()
+                    .unwrap_or_default()
+                    .strip_prefix('P')
+                    .and_then(|rest| rest.parse::<usize>().ok());
+                if let (Some(id), Some(value)) = (id, assign.value()) {
+                    expressions.insert(id, value);
+                }
+            }
+        }
+        scope.add_item(&item, &mut diagnostics);
+        reported.extend(diagnostics.messages());
+        diagnostics = Diagnostics::new();
+    }
+    let longint = DataType::Vector(VectorType::scalar(ElementType::Longint));
+    let seen = parse_output(output);
+    let mut mismatches = Vec::new();
+    for case in cases {
+        let ty = if case.two_state {
+            longint.clone()
+        } else {
+            DataType::vector(case.width, Sign::Unsigned)
+        };
+        let what = format!(
+            "case {} `{}` {} a {}-bit {} parameter",
+            case.id,
+            case.text,
+            if case.cast { "cast to" } else { "given to" },
+            case.width,
+            if case.two_state {
+                "two-state"
+            } else {
+                "four-state"
+            }
+        );
+        let Some(expression) = expressions.get(&case.id) else {
+            mismatches.push(format!("{what}: no parameter in the module"));
+            continue;
+        };
+        let mut diagnostics = Diagnostics::new();
+        let value = Evaluator::new(&scope, &mut diagnostics).evaluate(expression, Some(&ty));
+        let Some(value) = value else {
+            mismatches.push(format!(
+                "{what}: no value here, {:?}",
+                diagnostics.messages()
+            ));
+            continue;
+        };
+        let Some(expected) = printed_hex(&value) else {
+            mismatches.push(format!("{what}: not an integral value here"));
+            continue;
+        };
+        match seen.get(&case.id) {
+            Some(found) if *found == expected => {}
+            _ => mismatches.push(format!(
+                "{name}: {what}: this crate prints {expected}, {name} {:?}",
+                seen.get(&case.id)
+            )),
+        }
+    }
+    if !reported.is_empty() {
+        mismatches.push(format!(
+            "{name}: this crate reported diagnostics on the generated module: {reported:?}"
+        ));
+    }
+    (mismatches, cases.len())
+}
+
+/// A real converted to an integral value is rounded to the nearest integer,
+/// away from zero at a half, and written in two's complement in the
+/// target's width (IEEE 1364-2005 §4.8.2, §5.4.1; IEEE 1800-2017 §6.24.1
+/// for a cast), beyond 128 bits as below them, and a NaN or an infinity
+/// names no integer. Icarus Verilog 13.0 refuses a size cast whose operand
+/// is a real, so the casts are compared with Verilator 5.054 alone. For a
+/// NaN or an infinity Icarus Verilog 13.0 prints `x` where Verilator 5.054
+/// prints `0`: a four-state parameter is compared with Icarus Verilog 13.0
+/// and a two-state one with Verilator 5.054 (IEEE 1800-2017 §6.11.2).
+#[test]
+fn reals_converted_to_wide_values_match_the_references() {
+    let needs_both = "the run compares a real converted to an integral value with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "widereals");
+    let cases = wide_real_cases();
+    let read_by = |flag: fn(&WideReal) -> bool| -> Vec<WideReal> {
+        cases.iter().filter(|case| flag(case)).cloned().collect()
+    };
+    let verilator_cases = read_by(|case| case.verilator);
+    let icarus_cases = read_by(|case| case.icarus);
+    let verilator_source = wide_real_module(&verilator_cases);
+    let icarus_source = wide_real_module(&icarus_cases);
+    let verilator_output = run_verilator(&dir, "widereals", &verilator_source);
+    let icarus_output = run_iverilog(&dir, "widerealsicarus", &icarus_source);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, cases, source, output) in [
+        (
+            "verilator",
+            &verilator_cases,
+            &verilator_source,
+            &verilator_output,
+        ),
+        ("iverilog", &icarus_cases, &icarus_source, &icarus_output),
+    ] {
+        let (found, count) = compare_wide_reals(name, cases, source, output);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    // The references are compared with each other on the cases both ran.
+    let (icarus_seen, verilator_seen) = (
+        parse_output(&icarus_output),
+        parse_output(&verilator_output),
+    );
+    let disagreements: Vec<String> = icarus_cases
+        .iter()
+        .filter(|case| case.verilator)
+        .filter(|case| icarus_seen.get(&case.id) != verilator_seen.get(&case.id))
+        .map(|case| {
+            format!(
+                "`{}` in {} bits: iverilog {:?}, verilator {:?}",
+                case.text,
+                case.width,
+                icarus_seen.get(&case.id),
+                verilator_seen.get(&case.id)
+            )
+        })
+        .collect();
+    eprintln!(
+        "{comparisons} comparisons of a real converted to an integral value, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        disagreements.is_empty(),
+        "the references disagree: {disagreements:?}"
+    );
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
     );
 }

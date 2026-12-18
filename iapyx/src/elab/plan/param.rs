@@ -1011,15 +1011,6 @@ pub(crate) fn convert(
     }
 }
 
-/// The bits of a string read as an integer: its bytes, the ones the width
-/// cannot hold dropped at the left, extended with zeros at the left when
-/// short (IEEE 1364-2005 §2.6.1; IEEE 1800 §5.9).
-fn string_bits(bytes: &[u8], width: u32) -> Vec4 {
-    let keep = (width as usize).div_ceil(8);
-    let start = bytes.len().saturating_sub(keep);
-    crate::typing::Value::byte_string_bits(&bytes[start..]).resized(width, Sign::Unsigned)
-}
-
 pub(crate) fn to_integer(
     cx: &mut impl Constants,
     value: Value,
@@ -1033,8 +1024,11 @@ pub(crate) fn to_integer(
             crate::typing::value::convert_bits(&bits, width, value_sign, two_state),
             sign,
         ),
-        Value::Real(real) => Value::Int(eval::real_bits(real, width, two_state), sign),
-        Value::Str(text) => Value::Int(string_bits(&text, width), sign),
+        Value::Real(real) => Value::Int(Vec4::from_real(width, real, two_state), sign),
+        Value::Str(text) => Value::Int(
+            crate::typing::value::convert_string_bits(&text, width),
+            sign,
+        ),
         value => mismatch(cx, value, node, "an integer parameter given"),
     }
 }
