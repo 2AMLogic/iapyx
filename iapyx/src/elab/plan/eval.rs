@@ -35,7 +35,9 @@
 
 use iapyx_syntax::ast::{Arg, AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
-use iapyx_syntax::{Language, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
+use iapyx_syntax::{
+    Language, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange, TextSize,
+};
 use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
@@ -236,6 +238,14 @@ pub trait Constants {
     }
 
     fn report_range(&mut self, range: TextRange, message: String);
+
+    /// Reports an escape sequence a string literal writes that neither
+    /// standard defines (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9.2):
+    /// `literal` is the expression that holds it and `backslash` the range
+    /// of its `\`.
+    fn undefined_escape(&mut self, literal: &SyntaxNode, _backslash: TextRange, message: String) {
+        self.report(literal, message);
+    }
 
     fn unsupported_type(&mut self, node: &SyntaxNode, what: &str) {
         self.unsupported(node, what);
@@ -604,7 +614,7 @@ fn prepare_expr(
             Some(SyntaxElement::Node(inner)) => return prepare_expr(cx, &inner, concat_operand),
             Some(SyntaxElement::Token(token)) if token.kind() == STRING => {
                 return (
-                    Prepared::StringLiteral(unescape(token.text())),
+                    Prepared::StringLiteral(read_string(cx.scope, node, &token)),
                     State::FOUR_STATE,
                 );
             }
@@ -718,41 +728,6 @@ fn sign_of(signed: bool) -> Sign {
     } else {
         Sign::Unsigned
     }
-}
-
-/// The bytes of a string literal without its quotes, its escapes read
-/// (IEEE 1364-2005 §2.6; IEEE 1800-2017 §5.9.2).
-pub(super) fn unescape(literal: &str) -> Vec<u8> {
-    let body = literal
-        .strip_prefix('"')
-        .and_then(|body| body.strip_suffix('"'))
-        .unwrap_or(literal);
-    let mut out = Vec::with_capacity(body.len());
-    let mut bytes = body.bytes().peekable();
-    while let Some(byte) = bytes.next() {
-        if byte != b'\\' {
-            if byte != b'\n' && byte != b'\r' {
-                out.push(byte);
-            }
-            continue;
-        }
-        match bytes.next() {
-            Some(b'n') => out.push(b'\n'),
-            Some(b't') => out.push(b'\t'),
-            Some(b'\\') => out.push(b'\\'),
-            Some(b'"') => out.push(b'"'),
-            Some(b'v') => out.push(0x0b),
-            Some(b'f') => out.push(0x0c),
-            Some(b'a') => out.push(0x07),
-            Some(b'd') => out.push(b'$'),
-            Some(other) => match crate::typing::literal::numeric_escape(other, &mut bytes) {
-                Some(byte) => out.push(byte),
-                None => out.extend([b'\\', other]),
-            },
-            None => out.push(b'\\'),
-        }
-    }
-    out
 }
 
 /// A number literal (IEEE 1364-2005 §2.5, §4.8; IEEE 1800 §5.7).
@@ -2150,6 +2125,25 @@ fn kind(value: &Value) -> &'static str {
 /// The token of the string literal an argument is, alone or in its
 /// parentheses; `None` for any other argument, a parameter of the string
 /// type among them.
+/// The bytes of the string literal `token`, which `node` holds. The one
+/// reader of a literal (IEEE 1364-2005 §2.6; IEEE 1800-2017 §5.9.2); each
+/// escape it does not define is the scope's to report, once an occurrence.
+fn read_string(scope: &mut impl Constants, node: &SyntaxNode, token: &SyntaxToken) -> Vec<u8> {
+    let range = token.text_range();
+    let read = iapyx_syntax::string::unescape(token.text());
+    for undefined in &read.undefined {
+        scope.undefined_escape(
+            node,
+            TextRange {
+                start: range.start + TextSize::from(undefined.offset),
+                end: range.end,
+            },
+            undefined.message(),
+        );
+    }
+    read.bytes
+}
+
 fn string_literal(argument: &Expr) -> Option<SyntaxToken> {
     fn alone(node: &SyntaxNode) -> Option<SyntaxToken> {
         match node.kind() {
@@ -2233,7 +2227,10 @@ fn bit_query(
         Some(Expr::Node(kind)) => (kind.syntax(), cx.operand(kind.syntax())),
         Some(Expr::Str(token)) => (
             argument.syntax(),
-            Value::Int(packed_string(&unescape(token.text())), Sign::Unsigned),
+            Value::Int(
+                packed_string(&read_string(cx.scope, argument.syntax(), token)),
+                Sign::Unsigned,
+            ),
         ),
         _ => {
             return invalid(
@@ -2302,7 +2299,10 @@ fn count_bits(cx: &mut Preparation<'_, impl Constants>, call: &iapyx_syntax::ast
         Some(Expr::Node(kind)) => (kind.syntax(), cx.operand(kind.syntax())),
         Some(Expr::Str(token)) => (
             value.syntax(),
-            Value::Int(packed_string(&unescape(token.text())), Sign::Unsigned),
+            Value::Int(
+                packed_string(&read_string(cx.scope, value.syntax(), token)),
+                Sign::Unsigned,
+            ),
         ),
         _ => {
             return invalid(
@@ -2336,7 +2336,10 @@ fn count_bits(cx: &mut Preparation<'_, impl Constants>, call: &iapyx_syntax::ast
             Some(Expr::Node(kind)) => (kind.syntax(), cx.operand(kind.syntax())),
             Some(Expr::Str(token)) => (
                 control.syntax(),
-                Value::Int(packed_string(&unescape(token.text())), Sign::Unsigned),
+                Value::Int(
+                    packed_string(&read_string(cx.scope, control.syntax(), token)),
+                    Sign::Unsigned,
+                ),
             ),
             _ => return invalid(cx.scope, control.syntax(), CONTROL),
         };
@@ -2448,7 +2451,10 @@ fn sign_value(
         None => match &literal {
             Some(token) => (
                 call.syntax().clone(),
-                Value::Int(packed_string(&unescape(token.text())), Sign::Unsigned),
+                Value::Int(
+                    packed_string(&read_string(cx.scope, call.syntax(), token)),
+                    Sign::Unsigned,
+                ),
             ),
             None => {
                 return unsupported(
@@ -2608,7 +2614,7 @@ fn system_call(
             (argument, cx.operand(argument))
         }
         None => match &literal {
-            Some(token) => (node, Value::Str(unescape(token.text()))),
+            Some(token) => (node, Value::Str(read_string(cx.scope, node, token))),
             None => return unsupported(cx.scope, node, "a lone token in a constant expression"),
         },
     };
@@ -2731,7 +2737,7 @@ fn argument_value(
         None => match expression.string() {
             Some(token) => Some((
                 argument.syntax().clone(),
-                Value::Str(unescape(token.text())),
+                Value::Str(read_string(cx.scope, argument.syntax(), token)),
             )),
             None => Some((
                 argument.syntax().clone(),
@@ -3013,8 +3019,10 @@ fn queried_dimensions(
         };
     }
     if let Some(literal) = argument.expr().as_ref().and_then(string_literal) {
-        return Some(Dimensions::of_value(&string_constant(unescape(
-            literal.text(),
+        return Some(Dimensions::of_value(&string_constant(read_string(
+            cx.scope,
+            argument.syntax(),
+            &literal,
         ))));
     }
     let (node, mut value) = argument_value(&mut cx.arm(false), argument)?;

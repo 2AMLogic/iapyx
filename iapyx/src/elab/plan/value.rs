@@ -14,6 +14,8 @@ pub enum Value {
     Int(Vec4, Sign),
     Real(f64),
     /// SystemVerilog strings hold bytes (IEEE 1800 §6.16).
+    /// In a literal, [`iapyx_syntax::string::unescape`] decodes each escape
+    /// as one byte (IEEE 1364-2005 §2.6.1; IEEE 1800-2017 §5.9.2).
     Str(Vec<u8>),
     /// A data type: the value of a type parameter (IEEE 1800 §6.20.3).
     Type(crate::design::Type),

@@ -162,6 +162,7 @@ dependencies = [
 name = "iapyx-preproc"
 version = "0.0.0"
 dependencies = [
+ "iapyx-syntax",
  "rustix",
 ]
 
