@@ -426,7 +426,10 @@ impl<'a> Engine<'a> {
                     .collect::<String>()
             })
             .filter(|folded| folded != text);
-        let text: &str = folded.as_deref().unwrap_or(text);
+        self.emit_verbatim(folded.as_deref().unwrap_or(text), origin);
+    }
+
+    fn emit_verbatim(&mut self, text: &str, origin: Origin) {
         if self.string_depth == 0 {
             if text.bytes().any(|byte| byte == b'\n') || text.bytes().all(scan::is_space_or_newline)
             {
@@ -446,9 +449,15 @@ impl<'a> Engine<'a> {
 
     fn copy(&mut self, start: usize, end: usize) {
         let text = self.top_text();
+        let string_literal = text.as_bytes()[start] == b'"';
         let runs = self.run_origins(start, end);
         for (range, origin) in runs {
-            self.emit(&text[range], origin);
+            if string_literal {
+                // The string decoder consumes its escaped line breaks (IEEE 1800 §5.9).
+                self.emit_verbatim(&text[range], origin);
+            } else {
+                self.emit(&text[range], origin);
+            }
         }
         self.set_pos(&Cursor::new(&text, end));
         if !self.squash {

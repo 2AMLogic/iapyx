@@ -10,7 +10,9 @@ use std::fmt;
 pub enum Value {
     Int(i128),
     Real(f64),
-    Str(String),
+    /// A string's bytes, its escape sequences read by
+    /// [`iapyx_syntax::string::unescape`].
+    Str(Vec<u8>),
 }
 
 impl Value {
@@ -40,7 +42,7 @@ impl fmt::Display for Value {
         match self {
             Value::Int(value) => write!(f, "{value}"),
             Value::Real(value) => write!(f, "{value}"),
-            Value::Str(value) => write!(f, "{value:?}"),
+            Value::Str(value) => write!(f, "{:?}", String::from_utf8_lossy(value)),
         }
     }
 }
@@ -58,24 +60,6 @@ const OPERATORS: &[&str] = &[
     ">>>", "<<<", "&&", "||", "==", "!=", "<=", ">=", "<<", ">>", "~&", "~|", "~^", "^~", "!", "~",
     "+", "-", "*", "/", "%", "&", "|", "^", "<", ">",
 ];
-
-fn unescape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n') => out.push('\n'),
-            Some('t') => out.push('\t'),
-            Some(other) => out.push(other),
-            None => out.push('\\'),
-        }
-    }
-    out
-}
 
 fn digits(text: &str, base: u32) -> i128 {
     text.chars().filter(|&c| c != '_').fold(0i128, |value, c| {
@@ -156,7 +140,9 @@ fn tokenize(text: &str) -> Result<Vec<Token>, String> {
             if !terminated {
                 return Err("unterminated string".into());
             }
-            tokens.push(Token::Value(Value::Str(unescape(&rest[1..length - 1]))));
+            tokens.push(Token::Value(Value::Str(
+                iapyx_syntax::string::unescape(&rest[..length]).bytes,
+            )));
             pos += length;
         } else if byte.is_ascii_digit() || byte == b'\'' {
             tokens.push(Token::Value(number(text, &mut pos)?));
