@@ -157,10 +157,9 @@ impl EnumMethod {
 /// §6.16.2) or `itoa`, `hextoa`, `octtoa`, `bintoa` or `realtoa` (§6.16.11
 /// to §6.16.15). Its name alone tells it, so a statement of a constant
 /// function finds it before the type of the string it is called on is read.
-pub(crate) fn writing_method(name: &str) -> Option<Method> {
-    Some(Method::String(
-        StringMethod::from_name(name).filter(|method| method.writes())?,
-    ))
+pub(crate) fn writing_method(name: &SyntaxNode) -> Option<StringMethod> {
+    let text = identifier_key(name.first_token_text()?);
+    StringMethod::from_name(text).filter(|method| method.writes())
 }
 
 /// The method of a value of type `ty` that `name` writes, when it is one.
@@ -287,32 +286,13 @@ impl Evaluator<'_> {
         want: bool,
     ) -> Evaluated {
         let ty = method.result_type(&receiver.ty);
-        // A method that writes its string gives no value (IEEE 1800-2017
-        // §6.16.2, §6.16.11 to §6.16.15): a constant function calls it as
-        // a statement, which reads its arguments and gives the string it
-        // is called on its new value. Where no value is asked for, its type
-        // is `void`, as that of a function declared `void` is (§13.4).
-        if method.writes().is_some() {
-            let what = method.name();
-            return match call.map(|call| self.method_arguments(method, call, want)) {
-                Some(Err(reported)) => reported,
-                Some(Ok(_)) | None if want => self.error(
-                    name.text_range(),
-                    format!(
-                        "the `{what}` method of a string gives no value: it writes the string \
-                         it is called on, and is called as a statement"
-                    ),
-                ),
-                _ => Evaluated::new(ty, None),
-            };
-        }
         // The argument list of a call is optional in the grammar (Annex
         // A.8.2): a method that needs no argument may be written without.
         if call.is_none() && matches!(method, Method::String(_)) && method.takes_arguments() {
             return self.error(
                 name.text_range(),
                 format!(
-                    "`{}` is a method of a string: call it with parentheses",
+                    "`{}` is a method of a string: call it with parentheses and its required arguments",
                     method.name()
                 ),
             );
@@ -326,6 +306,18 @@ impl Evaluator<'_> {
         };
         if !want {
             return Evaluated::new(ty, None);
+        }
+        // Writing methods are valid as statements, but cannot supply a value
+        // (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15).
+        if method.writes().is_some() {
+            return self.error(
+                name.text_range(),
+                format!(
+                    "the `{}` method of a string gives no value: it writes the string \
+                     it is called on, and is called as a statement",
+                    method.name()
+                ),
+            );
         }
         let result = match method {
             Method::String(string) => receiver
@@ -871,8 +863,8 @@ fn integer_text(value: &Value, base: u32) -> Vec<u8> {
 }
 
 /// The text of a real, as `realtoa` writes it (IEEE 1800-2017 §6.16.15):
-/// the fewest digits that `atoreal` reads back as the same value, since
-/// the clause makes the method the inverse of `atoreal` (§6.16.10). The
+/// for a finite input, the fewest digits that `atoreal` reads back as the
+/// same value, following the inverse conversion in §6.16.10. The
 /// clause says nothing of the notation, so it is the pinned Verilator's,
 /// the C format `%g` with six significant digits: exponential below 1e-4
 /// and from one million, with a signed exponent of two digits at least,

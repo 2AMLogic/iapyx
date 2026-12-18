@@ -465,7 +465,9 @@ fn call_children(
         // does (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15). Its name
         // alone tells it, whatever the type of the receiver is.
         let writes = dotted_method_name(&callee)
-            .is_some_and(|method| method.first_token_text().and_then(writing_method).is_some());
+            .as_ref()
+            .and_then(writing_method)
+            .is_some();
         let access = if writes { Access::Write } else { access };
         check_path(callee.syntax(), access, locals, scope)?;
         // A name in an index of the receiver is checked even when the branch

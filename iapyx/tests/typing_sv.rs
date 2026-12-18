@@ -11107,13 +11107,19 @@ fn escaped_method_and_enum_names_use_identifier_spelling() {
            typedef enum { \idle , \run-state } e_t;
            localparam e_t E = \idle ;
            localparam e_t R = \run-state ;
-           localparam string N = E.\name ;"#,
+           localparam string N = E.\name ;
+           function automatic int write_number();
+             string s;
+             s.\itoa (42);
+             return s == "42";
+           endfunction"#,
     );
     assert_eq!(eval_sv(&scope, r"S.\len ()").to_i128(), Some(4));
     assert_eq!(eval_sv(&scope, r"E.\num ").to_i128(), Some(2));
     assert_eq!(eval_sv(&scope, r"E.\name ()").as_str(), Some("idle"));
     assert_eq!(eval_sv(&scope, "N").as_str(), Some("idle"));
     assert_eq!(eval_sv(&scope, "R.name").as_str(), Some("run-state"));
+    assert_eq!(eval_sv(&scope, "write_number()").to_i128(), Some(1));
 }
 
 #[test]
@@ -11124,6 +11130,7 @@ fn method_errors_point_at_the_method_or_its_argument() {
     );
     for (text, expected, at) in [
         ("S.len(1)", "takes no arguments, not 1", 0..8),
+        ("S.putc", "its required arguments", 2..6),
         (
             "S.getc",
             "is a method of a string: call it with parentheses",
@@ -11337,11 +11344,10 @@ fn string_methods_write_an_element_of_an_array_and_a_member_of_a_struct() {
     }
 }
 
-/// `realtoa` writes the fewest digits that `atoreal` reads back as the
-/// same value (IEEE 1800-2017 §6.16.15, §6.16.10), at any magnitude and
-/// with any number of digits. The clause says nothing of the notation, so
-/// it is the pinned Verilator's: exponential below 1e-4 and from one
-/// million, with an exponent of two digits at least.
+/// For a finite input, `realtoa` writes the fewest digits that `atoreal`
+/// reads back as the same value (IEEE 1800-2017 §6.16.15, §6.16.10).
+/// The notation follows the pinned Verilator, with an exponent of at least
+/// two digits for magnitudes below 1e-4 and from one million.
 #[test]
 fn realtoa_writes_what_atoreal_reads_back() {
     let scope = scope_of_sv(
@@ -11376,6 +11382,13 @@ fn realtoa_writes_what_atoreal_reads_back() {
             eval_sv(&scope, &format!("round({})", literal(real))),
             real_value(real),
             "{real}"
+        );
+    }
+    for expression in ["1.0/0.0", "-1.0/0.0", "0.0/0.0"] {
+        assert_eq!(
+            eval_sv(&scope, &format!("round({expression})")),
+            real_value(0.0),
+            "{expression}"
         );
     }
     for (real, length, first) in [
@@ -11444,6 +11457,18 @@ fn string_methods_that_write_report_a_value_read_the_receiver_and_the_arguments(
             "const string s = \"abc\";",
             "if (0) s.itoa(5);",
             "s.itoa",
+            "cannot assign to const variable `s`",
+        ),
+        (
+            "const string s = \"abc\";",
+            r"s.\putc (0, 65);",
+            r"s.\putc",
+            "cannot assign to const variable `s`",
+        ),
+        (
+            "const string s = \"abc\";",
+            r"if (0) s.\itoa (5);",
+            r"s.\itoa",
             "cannot assign to const variable `s`",
         ),
         (
@@ -11576,7 +11601,6 @@ fn a_method_that_writes_its_string_gives_no_value() {
         ("S.octtoa(5)", 2..8),
         ("S.bintoa(5)", 2..8),
         ("S.realtoa(R)", 2..9),
-        ("S.putc", 2..6),
     ] {
         let node = expr_sv(text);
         let mut diagnostics = Diagnostics::new();
@@ -11602,7 +11626,7 @@ fn a_method_that_writes_its_string_gives_no_value() {
             diagnostics.errors()[0].message
         );
     }
-    for text in ["S.putc(0, 65)", "S.itoa(5)", "S.putc"] {
+    for text in ["S.putc(0, 65)", "S.itoa(5)"] {
         let mut diagnostics = Diagnostics::new();
         assert_eq!(
             typed_sv_diags(&scope, text, &mut diagnostics),
@@ -11613,6 +11637,12 @@ fn a_method_that_writes_its_string_gives_no_value() {
     }
     // Its arguments are checked where no value is read.
     for (text, expected) in [
+        ("S.putc", "its required arguments"),
+        ("S.itoa", "its required arguments"),
+        ("S.hextoa", "its required arguments"),
+        ("S.octtoa", "its required arguments"),
+        ("S.bintoa", "its required arguments"),
+        ("S.realtoa", "its required arguments"),
         ("S.putc(1)", "takes 2 arguments, not 1"),
         ("S.itoa(1, 2)", "takes 1 argument, not 2"),
     ] {

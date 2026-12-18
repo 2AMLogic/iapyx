@@ -1424,9 +1424,7 @@ impl Frame {
         let Some(method) = dotted_method_name(&callee) else {
             return Ok(None);
         };
-        let Some(Method::String(writing)) = writing_method(identifier_key(
-            method.first_token_text().unwrap_or_default(),
-        )) else {
+        let Some(writing) = writing_method(&method) else {
             return Ok(None);
         };
         // What stands before the method's own name names the string.
