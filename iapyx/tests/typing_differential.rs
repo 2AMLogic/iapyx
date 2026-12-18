@@ -2317,6 +2317,177 @@ fn string_and_enum_methods_match_verilator() {
     );
 }
 
+/// An index of a string (IEEE 1800-2017 §6.16, Table 6-9): a byte, the ASCII
+/// code at the index, and 0 outside the string, read of a string parameter,
+/// of a local and of an argument of a constant function. Icarus Verilog 13.0
+/// reads the index in a parameter initializer as one bit of the vector of
+/// the characters, and aborts on an assertion where a sum or a comparison
+/// takes such an index, so Verilator 5.054 alone is the reference; what
+/// Icarus Verilog prints for three plain indexes is recorded by
+/// [`ICARUS_STRING_INDEXES`].
+const STRING_INDEXES: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string ns = \"ab\"; localparam string ne = \"\"; \
+        localparam string nh = 24'h6162ff;",
+    functions: "function automatic int si_local(); string s = \"hello\"; return s[1]; endfunction \
+        function automatic int si_argument(input string s, input int i); return s[i]; endfunction \
+        function automatic int si_wide(input string s, input int i); int c; c = s[i]; return c; endfunction \
+        function automatic int si_loop(); string s = \"abcd\"; int i; int t = 0; \
+        for (i = 0; i < 4; i++) t = t * 10 + (s[i] - 96); return t; endfunction",
+};
+
+/// The declarations of the indexes Icarus Verilog 13.0 prints.
+const ICARUS_STRING_INDEX: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string ns = \"ab\";",
+    functions: "",
+};
+
+/// What Icarus Verilog 13.0 prints for a plain index of `ns`, as measured:
+/// it reads the index as one bit of the vector of the characters,
+/// `16'h6162`, so `$bits` is 1, `ns[1]` is bit 1, `ns[2]` is 0 and `ns[-1]`
+/// is `x`. The standard gives 8 and the bytes 98 and 0, as Verilator 5.054
+/// and this crate do.
+const ICARUS_STRING_INDEXES: [(&str, &str); 3] = [
+    ("ns[1]", "1 0 1 12 000000000001 20 00000000000000000001"),
+    ("ns[2]", "1 0 0 12 000000000000 20 00000000000000000000"),
+    ("ns[-1]", "1 x x 12 00000000000x 20 0000000000000000000x"),
+];
+
+/// The calls of [`STRING_INDEXES`]: those Verilator 5.054 reads as this crate
+/// does, and those whose byte is at or above 0x80, each with what Verilator
+/// 5.054 prints for it and what this crate prints. Verilator reads the byte
+/// unsigned; this crate reads the signed `byte` that `getc` returns
+/// (§6.16.3, §6.11.1), which a wider type takes extended with its sign bit
+/// (§6.11.2).
+fn string_index_cases() -> (Vec<Case>, Vec<(Case, &'static str, &'static str)>) {
+    let mut id = 0;
+    let mut case = |text: &str| {
+        let case = Case {
+            id,
+            text: text.to_string(),
+        };
+        id += 1;
+        case
+    };
+    let unsigned = "8 0 11111111 12 000011111111 20 00000000000011111111";
+    let signed = "8 1 11111111 12 111111111111 20 11111111111111111111";
+    let wide_unsigned =
+        "32 0 00000000000000000000000011111111 12 000011111111 20 00000000000011111111";
+    let wide_signed =
+        "32 1 11111111111111111111111111111111 12 111111111111 20 11111111111111111111";
+    let alike = [
+        "ns[0]",
+        "ns[1]",
+        "ns[2]",
+        "ns[-1]",
+        "ne[0]",
+        "nh[1]",
+        "byte'(nh[2])",
+        "int'(ns[1])",
+        "ns[1][6]",
+        "ns[ns[1] - 98]",
+        "ns[1] == ns.getc(1)",
+        "si_local()",
+        "si_argument(ns, 1)",
+        "si_argument(ns, 5)",
+        "si_argument(ne, 0)",
+        "si_wide(ns, 1)",
+        "si_loop()",
+    ]
+    .into_iter()
+    .map(&mut case)
+    .collect();
+    let recorded = [
+        ("nh[2]", unsigned, signed),
+        (
+            "nh[2] < 0",
+            "1 0 0 12 000000000000 20 00000000000000000000",
+            "1 0 1 12 000000000001 20 00000000000000000001",
+        ),
+        ("int'(nh[2])", wide_unsigned, wide_signed),
+        ("si_wide(nh, 2)", wide_unsigned, wide_signed),
+    ]
+    .into_iter()
+    .map(|(text, verilator, here)| (case(text), verilator, here))
+    .collect();
+    (alike, recorded)
+}
+
+/// An index of a string reads the byte `getc` returns (IEEE 1800-2017 §6.16,
+/// Table 6-9). The calls Verilator 5.054 reads alike are compared with it;
+/// for each call whose byte is at or above 0x80 what Verilator prints is
+/// asserted as measured, and what this crate prints as the standard reads it,
+/// so the disagreement is recorded and a change on either side is seen. What
+/// Icarus Verilog 13.0 prints for a plain index is asserted as measured too.
+#[test]
+fn an_index_of_a_string_matches_verilator() {
+    let needs_both = "the run compares an index of a string with Verilator, and records \
+                      what Icarus Verilog reads of it";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("iapyx-typing-differential", "stringindex");
+    let (alike, recorded) = string_index_cases();
+    let mut cases = alike.clone();
+    cases.extend(recorded.iter().map(|(case, _, _)| case.clone()));
+    let source = module(&STRING_INDEXES, &cases);
+    let output = run_verilator(&dir, "stringindex", &source);
+    let (mut problems, comparisons) =
+        compare("verilator", &STRING_INDEXES, &alike, &source, &output, true);
+    let (scope, expressions, _) = read_module(&source, STRING_INDEXES.language);
+    let seen = parse_output(&output);
+    for (case, verilator, here) in &recorded {
+        let own = expected(
+            &mut Evaluator::new(&scope, &mut Diagnostics::new()),
+            &expressions,
+            case,
+        );
+        if own.as_deref() != Some(*here) {
+            problems.push(format!(
+                "case {} `{}`: this crate prints {own:?}, not `{here}` as the standard reads it",
+                case.id, case.text
+            ));
+        }
+        let printed = seen.get(&case.id);
+        if printed.map(String::as_str) != Some(*verilator) {
+            problems.push(format!(
+                "case {} `{}`: Verilator prints {printed:?}, not `{verilator}` as measured on 5.054",
+                case.id, case.text
+            ));
+        }
+    }
+    let icarus_cases = cases_of(&ICARUS_STRING_INDEXES.map(|(text, _)| text));
+    let icarus_source = module(&ICARUS_STRING_INDEX, &icarus_cases);
+    let icarus_output = run_iverilog(&dir, "stringindexicarus", &icarus_source);
+    let icarus_seen = parse_output(&icarus_output);
+    for (id, (text, printed)) in ICARUS_STRING_INDEXES.iter().enumerate() {
+        if icarus_seen.get(&id).map(String::as_str) != Some(*printed) {
+            problems.push(format!(
+                "Icarus Verilog prints {:?} for `{text}`, not `{printed}` as measured on 13.0",
+                icarus_seen.get(&id)
+            ));
+        }
+    }
+    eprintln!(
+        "{comparisons} comparisons of an index of a string read alike, {} recorded where Verilator \
+         reads it unsigned, {} recorded for Icarus Verilog, {} problems",
+        recorded.len(),
+        ICARUS_STRING_INDEXES.len(),
+        problems.len()
+    );
+    for problem in problems.iter().take(25) {
+        eprintln!("{problem}");
+    }
+    assert!(
+        problems.is_empty(),
+        "{} problems against Verilator: {problems:?}",
+        problems.len()
+    );
+}
+
 /// Constant functions that call a method of a string that writes the string
 /// it is called on, `putc`, `itoa`, `hextoa`, `octtoa`, `bintoa` or
 /// `realtoa`, in the notation the pinned Verilator reads where a constant
