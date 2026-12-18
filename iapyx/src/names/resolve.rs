@@ -944,12 +944,14 @@ struct CellName {
 /// What a clause of a configuration selects (§33.4.1.3, §33.4.1.4): the cell
 /// an instance or a cell clause is about, and the scopes the names of its
 /// overrides are resolved starting in: for an instance, the scope it is
-/// declared in; for a cell, that of each design element that declares an
-/// instance of it (§33.4.3).
+/// declared in; for a cell, the declaring scope of each instance it
+/// selects (§33.4.3).
 #[derive(Clone, Default)]
 struct Selection {
     cell: Option<ElementId>,
     parents: Vec<ScopeId>,
+    // All instances of a cell are selected by more specific instance rules.
+    shadowed: bool,
 }
 
 /// Whether `node` is a literal, a signed number included: the sign is one
@@ -3412,6 +3414,7 @@ impl Builder {
         let mut configured: Vec<(Vec<String>, ElementId)> = Vec::new();
         let mut cells_configured: Vec<(ElementId, ElementId)> = Vec::new();
         let mut paths: Vec<(Vec<CellName>, Vec<ElementId>, String)> = Vec::new();
+        let mut cell_overrides = Vec::new();
         for clause in &clauses {
             match clause.first_token().map(|token| token.kind()) {
                 Some(KW_default) => {
@@ -3588,16 +3591,9 @@ impl Builder {
                                 selection,
                             )
                         });
-                        // What the values name is resolved starting in the
-                        // scope of each element that declares an instance
-                        // of the cell.
-                        let selected = Selection {
-                            parents: selection
-                                .map(|cell| self.cell_parents(&tops, cell))
-                                .unwrap_or_default(),
-                            cell: selection,
-                        };
-                        self.config_overrides(bound, selected, &use_clause, file, scope);
+                        // Instance selection takes precedence over a cell
+                        // rule, including instance rules written later.
+                        cell_overrides.push((bound, selection, use_clause));
                         if let Some((cell, config)) = selection.zip(bound).filter(|(_, config)| {
                             self.elements[*config].kind == ElementKind::Config
                         }) {
@@ -3607,6 +3603,22 @@ impl Builder {
                 }
                 _ => {}
             }
+        }
+        let instance_paths: Vec<Vec<String>> = paths
+            .iter()
+            .map(|(names, _, _)| Self::texts(names))
+            .collect();
+        for (bound, cell, use_clause) in cell_overrides {
+            let parents = match cell {
+                Some(cell) => self.cell_parents(&tops, cell, &instance_paths),
+                None => Some(Vec::new()),
+            };
+            let selected = Selection {
+                shadowed: parents.is_none(),
+                parents: parents.unwrap_or_default(),
+                cell,
+            };
+            self.config_overrides(bound, selected, &use_clause, file, scope);
         }
         for (names, chain, text) in &paths {
             for index in 1..chain.len() {
@@ -3904,7 +3916,7 @@ impl Builder {
         let cell = target.map(|cell| self.elements[cell].name.clone());
         for param in ast::ConfigParam::from_list(&list) {
             let node = param.syntax();
-            let value = param.value();
+            let value = param.value().filter(|_| !selected.shadowed);
             if let Some(name) = node.child_node(NAME) {
                 let text = path::identifier(&name).unwrap_or_default();
                 let declared = body.and_then(|body| self.scopes[body].symbols.get(&text).copied());
@@ -4155,17 +4167,7 @@ impl Builder {
                 ),
             );
         } else if let Some(found) = target {
-            let what = match found {
-                Target::Symbol(symbol) => match &self.symbols[symbol].kind {
-                    SymbolKind::Param { .. } | SymbolKind::TypeParam { .. } => None,
-                    kind => Some(kind.as_str().to_owned()),
-                },
-                Target::Instance(_) => Some("an instance".to_owned()),
-                Target::Scope(_) => Some("a scope".to_owned()),
-                Target::Member(_) => Some("a member".to_owned()),
-                Target::Builtin => None,
-            };
-            if let Some(what) = what {
+            if let Some(what) = self.config_non_parameter(found) {
                 self.error(
                     file,
                     parsed
@@ -4186,6 +4188,20 @@ impl Builder {
             instance,
             sites,
         });
+    }
+
+    /// What an override name denotes when it resolves to a non-parameter.
+    fn config_non_parameter(&self, target: Target) -> Option<&'static str> {
+        match target {
+            Target::Symbol(symbol) => match &self.symbols[symbol].kind {
+                SymbolKind::Param { .. } | SymbolKind::TypeParam { .. } => None,
+                kind => Some(kind.as_str()),
+            },
+            Target::Instance(_) => Some("an instance"),
+            Target::Scope(_) => Some("a scope"),
+            Target::Member(_) => Some("a member"),
+            Target::Builtin => None,
+        }
     }
 
     /// Whether the select of a hierarchical identifier in an override is one
@@ -4228,7 +4244,29 @@ impl Builder {
                     selected.cell,
                     file,
                     &reference,
-                    |this, read_in| this.reference(read_in, file, reference.clone(), false),
+                    |this, read_in| {
+                        let before = this.references.len();
+                        this.reference(read_in, file, reference.clone(), false);
+                        let parsed = path::parse(&reference);
+                        let callee = node.kind() == CALL
+                            && node.child_node(PATH_EXPR).as_ref() == Some(&reference);
+                        if parsed.segments.len() == 1 && !callee {
+                            let target = this.references[before..]
+                                .iter()
+                                .find(|read| read.node == reference)
+                                .and_then(|read| read.target);
+                            if let Some(what) = target.and_then(|found| this.config_non_parameter(found)) {
+                                this.error(
+                                    file,
+                                    reference.text_range(),
+                                    format!(
+                                        "`{}` is {what}, not a parameter: a parameter identifier in an override names a parameter (§33.4.3)",
+                                        parsed.text()
+                                    ),
+                                );
+                            }
+                        }
+                    },
                 );
             } else if child.descendants().any(|inner| in_parent.contains(&inner)) {
                 self.walk_in_parent(scope, selected, file, &child, in_parent);
@@ -4262,22 +4300,37 @@ impl Builder {
         Selection {
             cell: (!gate).then_some(*cell),
             parents: vec![self.elements[*parent].scope],
+            ..Selection::default()
         }
     }
 
-    /// The scopes the instances of `cell` are declared in, below the top-level
-    /// cells `tops` of the design: one for each design element that declares
-    /// an instance of the cell, in the order of the elements, as a cell
-    /// clause overrides each instance (§33.4.1.4). These are the scopes a
-    /// cell clause of a configuration resolves the names of an override
-    /// starting in (§33.4.3); none when the design has no instance of the
-    /// cell.
-    fn cell_parents(&self, tops: &[ElementId], cell: ElementId) -> Vec<ScopeId> {
-        let mut seen = vec![false; self.elements.len()];
-        let mut pending = tops.to_vec();
-        let mut owners: Vec<ElementId> = Vec::new();
-        while let Some(owner) = pending.pop() {
-            if std::mem::replace(&mut seen[owner], true) {
+    /// The declaring scopes of instances of `cell` below the design tops,
+    /// except instances selected by a more specific instance rule (§33.4.1).
+    /// A declaration can be reached by several paths, only some of which
+    /// are selected by an instance rule. Visit an element separately for
+    /// each set of remaining instance paths; with no matching paths, visit
+    /// it only once (including in a recursive design). `None` means every
+    /// instance of the cell is selected by an instance rule.
+    fn cell_parents(
+        &self,
+        tops: &[ElementId],
+        cell: ElementId,
+        instance_paths: &[Vec<String>],
+    ) -> Option<Vec<ScopeId>> {
+        let mut seen = BTreeSet::new();
+        let mut pending = Vec::new();
+        for &top in tops {
+            let matching: Vec<&[String]> = instance_paths
+                .iter()
+                .filter(|path| path.first() == Some(&self.elements[top].name))
+                .map(|path| &path[1..])
+                .collect();
+            pending.push((top, matching));
+        }
+        let mut parents = Vec::new();
+        let mut instantiated = false;
+        while let Some((owner, matching)) = pending.pop() {
+            if !seen.insert((owner, matching.clone())) {
                 continue;
             }
             for symbol in &self.symbols {
@@ -4291,17 +4344,31 @@ impl Builder {
                 if self.element_of(symbol.scope) != Some(owner) {
                     continue;
                 }
-                if target == cell && !owners.contains(&owner) {
-                    owners.push(owner);
+                // Instance paths name instances directly in their element.
+                let remaining: Vec<&[String]> = matching
+                    .iter()
+                    .filter(|path| {
+                        symbol.scope == self.elements[owner].scope
+                            && path.first() == Some(&symbol.name)
+                    })
+                    .map(|path| &path[1..])
+                    .collect();
+                if target == cell {
+                    instantiated = true;
+                    if !remaining.iter().any(|path| path.is_empty()) {
+                        parents.push(symbol.scope);
+                    }
                 }
-                pending.push(target);
+                pending.push((target, remaining));
             }
         }
-        owners.sort_unstable();
-        owners
-            .iter()
-            .map(|&owner| self.elements[owner].scope)
-            .collect()
+        parents.sort_unstable_by_key(|&scope| (self.element_of(scope), scope));
+        parents.dedup();
+        if instantiated && parents.is_empty() {
+            None
+        } else {
+            Some(parents)
+        }
     }
 
     /// Resolves the name `node` of an override starting in each scope of
@@ -4328,10 +4395,9 @@ impl Builder {
     /// parameter identifier in the value is resolved starting in the parent
     /// scope of each. The references are those of the first scope that
     /// resolves the name, or of the first that reads it when none does. The
-    /// diagnostics of a scope that resolves the name are kept unless one
-    /// repeats an earlier scope's; a scope where the name does not resolve
-    /// has its own replaced by [`Self::config_unresolved`], which names the
-    /// scopes.
+    /// diagnostics retain their cause and location, with the parent scopes
+    /// that produced them. Genuine undeclared-name misses are combined by
+    /// [`Self::config_unresolved`].
     fn config_name_in_each(
         &mut self,
         scopes: &[ScopeId],
@@ -4358,24 +4424,53 @@ impl Builder {
         let references = first(Some(true))
             .or_else(|| first(Some(false)))
             .or_else(|| first(None));
-        let unresolved_in: Vec<ScopeId> = read
-            .iter()
-            .filter(|(_, own, _, _)| *own == Some(false))
-            .map(|(scope, _, _, _)| *scope)
-            .collect();
-        let mut reported = Vec::new();
-        for (index, (_, own, produced, found)) in read.into_iter().enumerate() {
+        let parsed = path::parse(node);
+        let mut unresolved_in = Vec::new();
+        let mut reported: Vec<(super::Diagnostic, Vec<ScopeId>)> = Vec::new();
+        for (index, (scope, own, produced, found)) in read.into_iter().enumerate() {
             if references == Some(index) {
                 self.references.extend(produced);
             }
-            if own != Some(false) {
-                for diagnostic in found {
-                    if !reported.contains(&diagnostic) {
-                        reported.push(diagnostic.clone());
-                        self.diagnostics.push(diagnostic);
+            for diagnostic in found {
+                // Only combine an undeclared-name diagnostic of the path
+                // itself. A failed lookup can also report an ambiguity,
+                // a later declaration, an invalid path, or a name in a select.
+                let missing = own == Some(false)
+                    && diagnostic.file == file
+                    && parsed.segments.iter().any(|segment| {
+                        let prefix = format!("`{}` is not declared", segment.text);
+                        (diagnostic.range == node.text_range()
+                            || diagnostic.range == segment.node.text_range())
+                            && diagnostic
+                                .message
+                                .strip_prefix(&prefix)
+                                .is_some_and(|rest| rest.starts_with(':') || rest.starts_with(' '))
+                    });
+                if missing {
+                    if !unresolved_in.contains(&scope) {
+                        unresolved_in.push(scope);
                     }
+                } else if let Some((_, parents)) = reported
+                    .iter_mut()
+                    .find(|(previous, _)| *previous == diagnostic)
+                {
+                    if !parents.contains(&scope) {
+                        parents.push(scope);
+                    }
+                } else {
+                    reported.push((diagnostic, vec![scope]));
                 }
             }
+        }
+        for (mut diagnostic, parents) in reported {
+            let names = parents
+                .iter()
+                .map(|&scope| self.config_parent_name(scope))
+                .collect::<Vec<_>>();
+            diagnostic
+                .message
+                .push_str(&format!(" (when read in {})", names.join(", ")));
+            self.diagnostics.push(diagnostic);
         }
         if !unresolved_in.is_empty() {
             let message = self.config_unresolved(node, cell, scopes, &unresolved_in);
@@ -4383,9 +4478,19 @@ impl Builder {
         }
     }
 
-    /// The diagnostic of a name of an override that a scope of `scopes` does
-    /// not resolve (§33.4.3): it names the design elements that do not
-    /// resolve it, and those where `cell` is instantiated.
+    /// The declaring scope of a selected instance, including the enclosing
+    /// scope when it is in a generate block rather than the design element.
+    fn config_parent_name(&self, scope: ScopeId) -> String {
+        let mut name = self.describe_scope(scope);
+        if self.scopes[scope].element.is_none() {
+            if let Some(parent) = self.scopes[scope].parent {
+                name.push_str(&format!(" of {}", self.config_parent_name(parent)));
+            }
+        }
+        name
+    }
+
+    /// The diagnostic of a genuine miss of a name of an override (§33.4.3).
     fn config_unresolved(
         &self,
         node: &SyntaxNode,
@@ -4396,14 +4501,7 @@ impl Builder {
         let elements = |scopes: &[ScopeId]| -> Vec<String> {
             scopes
                 .iter()
-                .filter_map(|&scope| self.element_of(scope))
-                .map(|element| {
-                    format!(
-                        "{} `{}`",
-                        self.elements[element].kind.as_str(),
-                        self.elements[element].name
-                    )
-                })
+                .map(|&scope| self.config_parent_name(scope))
                 .collect()
         };
         let list = |parts: &[String], and: &str| match parts {

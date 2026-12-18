@@ -6348,6 +6348,140 @@ fn a_cell_clause_override_is_resolved_starting_in_the_parent_scope_of_each_insta
 }
 
 #[test]
+fn a_cell_override_reads_the_declaring_scope_of_each_selected_instance() {
+    let program = concat!(
+        "config cfg;\n",
+        "  design top;\n",
+        "  cell leaf use leaf.W(SIZE);\n",
+        "endconfig\n",
+        "module top; if (1) begin : g localparam SIZE = 2; leaf a(); end mid m(); endmodule\n",
+        "module mid; parameter SIZE = 3; leaf b(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+    );
+    clean(&resolve(program));
+    // A second generate scope in the same element has its own declarations.
+    let missing = program.replace("mid m();", "if (1) begin : h leaf c(); end mid m();");
+    an_error_at(
+        &missing,
+        3,
+        "SIZE",
+        &["not declared in generate block `h`", "module `top`"],
+    );
+    // An instance rule takes precedence regardless of its order. The same
+    // declaration reached by another instance path still needs the cell rule.
+    let selected = program.replace(
+        "if (1) begin : g localparam SIZE = 2; leaf a(); end",
+        "leaf a();",
+    ) + "module other #(parameter W = 2) (); endmodule\n";
+    let rule = "  instance top.a use other.W(1);\n";
+    for ordered in [
+        selected.replace("endconfig", &format!("{rule}endconfig")),
+        selected.replace("  cell leaf", &format!("{rule}  cell leaf")),
+    ] {
+        clean(&resolve(&ordered));
+    }
+    let repeated = selected
+        .replace("leaf a(); mid m();", "mid m(); mid n();")
+        .replace("parameter SIZE = 3;", "")
+        .replace("endconfig", "  instance top.m.b use other.W(1);\nendconfig");
+    an_error_at(&repeated, 3, "SIZE", &["is not declared"]);
+    clean(&resolve(&repeated.replace(
+        "endconfig",
+        "  instance top.n.b use other.W(1);\nendconfig",
+    )));
+}
+
+#[test]
+fn a_cell_override_checks_the_kind_and_lookup_failure_in_each_parent() {
+    let program = concat!(
+        "module top; parameter SIZE = 2; leaf a(); mid m(); endmodule\n",
+        "module mid; logic SIZE; leaf b(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+        "config cfg;\n",
+        "  design top;\n",
+        "  cell leaf use leaf.W(SIZE);\n",
+        "endconfig\n",
+    );
+    error_at(
+        program,
+        6,
+        "SIZE",
+        &["is a variable", "not a parameter", "module `mid`"],
+    );
+    let ambiguous = concat!(
+        "package p; parameter SIZE = 1; endpackage\n",
+        "package q; parameter SIZE = 2; endpackage\n",
+        "module top; import p::*; import q::*; leaf a(); mid m(); endmodule\n",
+        "module mid; parameter SIZE = 3; leaf b(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+        "config cfg;\n",
+        "  design top;\n",
+        "  cell leaf use leaf.W(SIZE);\n",
+        "endconfig\n",
+    );
+    error_at(
+        ambiguous,
+        8,
+        "SIZE",
+        &["is ambiguous", "`p`", "`q`", "module `top`"],
+    );
+    // Type lookup and hierarchical lookup share the same aggregation. A
+    // parent-specific ambiguity must retain its cause and source location.
+    let typed = ambiguous
+        .replace("parameter SIZE = 1", "parameter type SIZE = int")
+        .replace("parameter SIZE = 2", "parameter type SIZE = bit")
+        .replace("parameter SIZE = 3", "parameter type SIZE = logic")
+        .replace("parameter W = 1", "parameter type T = int")
+        .replace("leaf.W(SIZE)", "leaf.T(SIZE)");
+    error_at(
+        &typed,
+        8,
+        "SIZE",
+        &["is ambiguous", "`p`", "`q`", "module `top`"],
+    );
+    let hierarchical = ambiguous
+        .replace("parameter SIZE = 3; leaf b();", "sized SIZE(); leaf b();")
+        .replace("leaf.W(SIZE)", "leaf.W(SIZE.X)")
+        + "module sized #(parameter X = 1) (); endmodule\n";
+    error_at(
+        &hierarchical,
+        8,
+        "SIZE",
+        &["is ambiguous", "`p`", "`q`", "module `top`"],
+    );
+    let mixed = ambiguous.replace("parameter SIZE = 3; ", "");
+    let messages = rendered(&resolve(&mixed));
+    assert_eq!(messages.len(), 2, "{messages:#?}");
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("is ambiguous") && line.contains("module `top`")),
+        "{messages:#?}"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("is not declared in module `mid`")),
+        "{messages:#?}"
+    );
+    let later = program
+        .replace("logic SIZE; leaf b();", "leaf b();")
+        .replace(
+            "module top; parameter SIZE = 2; leaf a(); mid m(); endmodule\n",
+            "",
+        )
+        + "module top; logic SIZE; leaf a(); mid m(); endmodule\n";
+    let messages = rendered(&resolve(&later));
+    assert!(
+        messages
+            .iter()
+            .any(|line| line.contains("used before its declaration")
+                && line.contains("module `top`")),
+        "{messages:#?}"
+    );
+}
+
+#[test]
 fn a_hierarchical_identifier_in_an_override_names_a_design_parameter() {
     let program = concat!(
         "parameter UNIT_IDX = 1;\n",
