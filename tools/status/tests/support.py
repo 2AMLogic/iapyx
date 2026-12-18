@@ -97,11 +97,11 @@ TINY = {"rtl/tiny.v": "module tiny;\nendmodule\n", "tb/tb.v": "module tb;\nendmo
 REVISION = CONFORMANCE.REVISION
 
 
-def fake_suite(directory):
-    """A pinned suite archive holding SUITE; returns the pin file's path."""
+def fake_suite(directory, tests=SUITE):
+    """A pinned suite archive of the given tests; returns the pin file's path."""
     root = directory / "tree" / "sv-tests"
     shutil.rmtree(directory / "tree", ignore_errors=True)
-    CONFORMANCE.write_suite(root, SUITE)
+    CONFORMANCE.write_suite(root, tests)
     files = {}
     for path in sorted(root.rglob("*")):
         if path.is_file():

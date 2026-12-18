@@ -5,7 +5,7 @@ import subprocess
 import tomllib
 import unittest
 
-from support import REPO, REVISION, StatusCase, design, record, script, table, write_config
+from support import REPO, REVISION, SUITE, StatusCase, design, fake_suite, record, script, table, write_config
 
 CLAUSES = "| Clause | Title | Tests | Pass | Fail | Unsupported | Timeout | Pass rate | Δ |"
 FIRST = "| Measure | iapyx | Change |"
@@ -119,6 +119,19 @@ class SuiteTest(StatusCase):
         self.assertEqual(result.returncode, 10)
         self.assertIn("unchanged", result.stdout.splitlines()[-1])
         self.assertEqual(result.stderr, "")
+        self.assertEqual(self.written(), before)
+
+    def test_a_configured_stage_with_no_selected_tests_is_unchanged_on_the_second_run(self):
+        self.pin = fake_suite(
+            self.tmp, {"chapter-9/9.1--processes.sv": SUITE["chapter-9/9.1--processes.sv"]}
+        )
+        result = self.write()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        before = self.written()
+        self.assertEqual(record(before)["stages"]["preprocessing"]["selected"], 0)
+        self.assertEqual(record(before)["clauses"]["preprocessing"], {})
+        result = self.write()
+        self.assertEqual(result.returncode, 10, result.stderr)
         self.assertEqual(self.written(), before)
 
     def test_a_clause_that_moves_moves_the_report_though_the_total_does_not(self):

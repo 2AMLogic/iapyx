@@ -240,7 +240,7 @@ fn the_pass_rate_report_is_regenerated_on_main_and_publishes_through_a_pull_requ
         "tools/status/status --out docs/status.md",
         "loom:review-requested",
         "steps.report.outputs.moved == 'false'",
-        "gh pr close",
+        "git ls-remote --exit-code --heads origin refs/heads/status/report",
         "git push origin --delete status/report",
     ] {
         assert!(text.contains(step), "the workflow has no `{step}`");

@@ -111,8 +111,9 @@ runs `tools/status/status` and, when the report moved, commits it to the
 `loom:review-requested` so the normal review and merge path publishes it; a
 pull request already open for the branch is updated in place. When a later
 run measures what the report on `main` already says (a revert, say), the
-pending pull request is obsolete: the job closes it and deletes the branch, so
-it cannot publish a number `main` no longer has. A push that
+pending pull request is obsolete: the job deletes its head branch, closing
+the pull request even when a maintainer opened it manually. This works with
+the job's contents-only token as well as with `STATUS_TOKEN`. A push that
 changes nothing but `docs/status.md`, the merge of that pull request, does
 not run the job again. The tests run with the other tools' tests in
 [`oracles.yml`](../../.github/workflows/oracles.yml), on every pull request.

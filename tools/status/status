@@ -545,7 +545,6 @@ def dump(record):
         [
             json_object(stage, [member(clause, row) for clause, row in rows.items()])
             for stage, rows in record["clauses"].items()
-            if rows
         ],
     )
     designs = json_object("designs", [member(name, row) for name, row in record["designs"].items()])

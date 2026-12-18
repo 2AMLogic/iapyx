@@ -105,16 +105,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.STATUS_TOKEN || github.token }}
         run: |
-          # The measurement is back at the published report, so a report still
-          # waiting on status/report is obsolete: merging it would publish a
-          # number main no longer has. Deleting its branch closes its pull request.
+          # The measurement is back at the published report. Deleting the
+          # obsolete head branch withdraws its PR, including a manually opened
+          # one when the job has only the contents: write permission.
           gh auth setup-git
-          if git ls-remote --exit-code --heads origin status/report >/dev/null; then
-            number=$(gh pr list --head status/report --state open --json number --jq '.[0].number // empty')
-            if [ -n "$number" ]; then
-              gh pr close "$number" --comment "Closed by the \`status\` workflow: the measurement of \`${{ github.sha }}\` equals the report on \`main\`, so this report is obsolete. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            fi
+          if git ls-remote --exit-code --heads origin refs/heads/status/report >/dev/null; then
             git push origin --delete status/report
+          else
+            code=$?
+            # Only status 2 means the ref is absent. A failed lookup must fail
+            # the job so the obsolete report is not silently left pending.
+            if [ "$code" -ne 2 ]; then exit "$code"; fi
           fi
 
       - name: Say when the report waits for a pull request
