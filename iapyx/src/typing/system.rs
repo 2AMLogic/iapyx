@@ -23,6 +23,20 @@ fn int(number: i128) -> Evaluated {
     Evaluated::new(DataType::int(), Some(Value::int(number, 32, Sign::Signed)))
 }
 
+/// The type a system function gives its result in a constant expression,
+/// which elaboration reads beside the value: `int` for `$bits`, `$clog2`,
+/// `$countones` and `$countbits` (IEEE 1800-2017 §20.6, §20.8, §20.9; IEEE
+/// 1364-2005 §17.11), and one `logic` bit for `$onehot`, `$onehot0` and
+/// `$isunknown` (§20.9). `name` is the function's without its `$`. `None`
+/// for a function the typing layer types another way or not at all.
+pub(crate) fn constant_result_type(name: &str) -> Option<DataType> {
+    Some(match name {
+        "bits" | "clog2" | "countones" | "countbits" => DataType::int(),
+        "onehot" | "onehot0" | "isunknown" => DataType::logic(),
+        _ => return None,
+    })
+}
+
 /// The mathematical functions of two arguments.
 const TWO_ARGUMENTS: [&str; 3] = ["pow", "atan2", "hypot"];
 
@@ -166,6 +180,27 @@ pub(crate) fn clog2_of(bits: &Vec4) -> Option<i128> {
     let high_bit = index as i128 * 64 + i128::from(lane.ilog2());
     let round_up = !lane.is_power_of_two() || lanes[..index].iter().any(|&lower| lower != 0);
     Some(high_bit + i128::from(round_up))
+}
+
+/// `$clog2` of a real: rounded to the nearest integer, away from zero at a
+/// half (IEEE 1364-2005 §4.8.2), then as [`clog2_of`] reads that integer.
+/// The integer is taken from the real's exponent and fraction, so one
+/// above 128 bits is counted as exactly as one below: `1e40` gives 133.
+/// A rounded 0 or 1 gives 0, and so does a negative value, for which the
+/// standard sets no value (§17.11). `None` for a NaN or an infinity, which
+/// name no integer.
+fn clog2_of_real(real: f64) -> Option<i128> {
+    if !real.is_finite() {
+        return None;
+    }
+    let rounded = real.round();
+    if rounded < 2.0 {
+        return Some(0);
+    }
+    let bits = rounded.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let fraction = bits & ((1 << 52) - 1);
+    Some(i128::from(exponent) + i128::from(fraction != 0))
 }
 
 /// Single-argument bit-vector queries (IEEE 1800-2017 §20.9).
@@ -506,18 +541,33 @@ impl Evaluator<'_> {
     }
 
     /// `$clog2(n)`: the ceiling of the base-two logarithm, and 0 for 0 and
-    /// for 1 (IEEE 1364-2005 §17.11).
+    /// for 1 (IEEE 1364-2005 §17.11). An integral argument is read by its
+    /// bits, and a real one is rounded to an integer first, as
+    /// [`clog2_of_real`] reads it. An `x` or a `z` bit, a NaN and an
+    /// infinity give an `int` every bit of which is `x`.
     fn clog2(&mut self, args: &[ast::Arg], range: TextRange, want: bool) -> Evaluated {
         let Some(evaluated) = self.one_argument("clog2", args, range, want) else {
             return Evaluated::error();
         };
-        let Some(bits) = self.integral_argument("clog2", &evaluated, range) else {
+        if evaluated.ty == DataType::Error {
             return Evaluated::error();
+        }
+        let logarithm = if evaluated.ty.is_real() {
+            evaluated
+                .value
+                .as_ref()
+                .and_then(real_of)
+                .map(clog2_of_real)
+        } else {
+            let Some(bits) = self.integral_argument("clog2", &evaluated, range) else {
+                return Evaluated::error();
+            };
+            bits.map(|bits| clog2_of(&bits))
         };
-        let Some(bits) = bits else {
+        let Some(logarithm) = logarithm else {
             return Evaluated::new(DataType::int(), None);
         };
-        match clog2_of(&bits) {
+        match logarithm {
             Some(logarithm) => int(logarithm),
             None => Evaluated::new(DataType::int(), Some(Value::unknown(32, Sign::Signed))),
         }
@@ -856,11 +906,7 @@ impl Evaluator<'_> {
         let Some(bits) = self.integral_argument(name, &evaluated, range) else {
             return Evaluated::error();
         };
-        let result_type = if query == BitQuery::CountOnes {
-            DataType::int()
-        } else {
-            DataType::logic()
-        };
+        let result_type = constant_result_type(name).expect("the type of a bit-vector query");
         Evaluated::new(
             result_type,
             bits.map(|bits| {
