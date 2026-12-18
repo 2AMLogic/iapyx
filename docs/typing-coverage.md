@@ -60,9 +60,9 @@ reported as unsupported where it is written.
 | 1800-2017 | §5.8 | Time literals, in the unit of the scope's scale of time and rounded to its precision | done | | `time_literal`, `in_unit` | `tests/typing_sv.rs::time_literals_are_in_the_unit_of_the_scope` |
 | 1800-2017 | §6.3 | The integer atom types `byte`, `shortint`, `int`, `longint`, with their widths and signedness. A two-state type turns `x` and `z` into `0`, including when a select writes part of a two-state local or array element in a constant function. | done | | `type_in`, `convert_to`, `Selection::store` | `tests/typing_sv.rs::integer_atom_types_have_their_widths_and_signs`, `tests/typing_sv.rs::two_state_types_turn_x_and_z_into_zero`, `tests/typing_sv.rs::packed_writes_to_two_state_locals_convert_unknowns` |
 | 1800-2017 | §6.3.3 | `shortreal`, and the type of an operation over reals | done | | `real_result` | `tests/typing_sv.rs::shortreals`, `tests/typing_sv.rs::shortreal_conversions_keep_binary32_precision_and_type`, `tests/typing.rs::real_operands_make_a_real_result` |
-| 1800-2017 | §6.16 | A string parameter keeps its string. Two strings compare with `==` and `!=`. Assigning a declared `string` to an integral or real target requires an explicit conversion. A real cannot initialize a string implicitly. A string literal can initialize an integral target. | partial | the methods of a string, as `len` | `comparison`, `incompatible_assignment` | `tests/typing_sv.rs::string_parameters`, `tests/typing_sv.rs::an_empty_string_literal_stays_empty_where_a_string_is_wanted`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion` |
+| 1800-2017 | §6.16 | A string parameter keeps its string. Two strings compare with `==` and `!=`. Assigning a declared `string` to an integral or real target requires an explicit conversion. A real cannot initialize a string implicitly. A string literal can initialize an integral target. The methods of a string value in a constant expression, `len`, `getc`, `toupper`, `tolower`, `compare`, `icompare`, `substr`, `atoi`, `atohex`, `atooct`, `atobin` and `atoreal`, each called with parentheses and taking the arguments the standard gives it, with the type of the method for its result: a `getc` outside the string reads 0, a `substr` outside it reads the empty string, and a string that writes no number reads 0 | partial | `putc` and the methods that write their string into an argument, as `itoa` | `comparison`, `incompatible_assignment`, `method_call`, `string_result`, `compare`, `substr`, `atoi`, `atoreal` | `tests/typing_sv.rs::string_parameters`, `tests/typing_sv.rs::an_empty_string_literal_stays_empty_where_a_string_is_wanted`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::string_methods_read_a_constant_string`, `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`, `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet`, `tests/typing_differential.rs::string_lengths_match_both_references`, `tests/typing_differential.rs::string_and_enum_methods_match_verilator` |
 | 1800-2017 | §6.18 | Typedefs, with the dimensions after the name | done | | `typedef` | `tests/typing_sv.rs::typedefs_resolve_through_the_scope` |
-| 1800-2017 | §6.19 | Enums: the base type, the names and their values, a name as a constant. Assigning a value from outside the enum type requires an explicit cast (§6.19.3). | partial | the methods of an enum value, as `next`; a `range` on an enum name | `enumeration`, `incompatible_assignment` | `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::methods_of_values_are_not_read_yet` |
+| 1800-2017 | §6.19 | Enums: the base type, the names and their values, a name as a constant. Assigning a value from outside the enum type requires an explicit cast (§6.19.3). The methods of an enum value in a constant expression, `first`, `last`, `next`, `prev`, `num` and `name`, written with or without parentheses: `next` and `prev` count names forward and backward and around at the end, one step unless the call gives a number, and give a value of the enum; a value the enum does not name has an empty name, and no next or previous name | partial | a `range` on an enum name | `enumeration`, `incompatible_assignment`, `method_call`, `enum_result` | `tests/typing_sv.rs::enums_take_their_base_type_and_number_their_names`, `tests/typing_sv.rs::declarations_check_assignment_compatibility_before_conversion`, `tests/typing_sv.rs::enum_methods_read_a_constant_enum_value`, `tests/typing_sv.rs::methods_are_read_in_constant_functions_and_typed_on_variables`, `tests/typing_sv.rs::method_errors_point_at_the_method_or_its_argument`, `tests/typing_differential.rs::string_and_enum_methods_match_verilator` |
 | 1800-2017 | §6.20.2 | Unpacked dimensions give an implicitly typed array parameter its target type for a positional pattern | done | | `parameter` | `tests/typing_sv.rs::implicit_array_parameters_give_positional_patterns_a_type` |
 | 1800-2017 | §6.24 | Casts: a size, which keeps the signedness of its operand; a signing, a named type, `const'` | done | | `cast`, `cast_type` | `tests/typing_sv.rs::casts_convert_to_the_cast_type`, `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function`, `tests/typing_sv.rs::packed_struct_array_signing_casts_keep_the_array_type`, `tests/typing_differential.rs::known_expressions_match_both_references`, `tests/typing_differential.rs::size_casts_in_constant_functions_match_verilator` |
 | 1800-2017 | §7.2 | Packed structs: the width, the members and their offsets, `packed signed` | done | | `record` | `tests/typing_sv.rs::packed_structs_sum_their_members`, `tests/typing_sv.rs::a_packed_range_wider_than_the_widest_value_is_reported_not_allocated` |
@@ -858,6 +858,33 @@ Verilator alone in
 and `tests/typing_sv.rs::a_size_cast_keeps_the_signedness_of_its_operand_in_a_constant_function`
 checks the same forms against the standard. Measured on 2026-12-18.
 
+### The methods of a string and of an enum value
+
+Icarus Verilog 13.0 reads `len` alone of the methods of a string (of the
+others it says `Unknown or unsupport string method`) and no method of an
+enum value: it reads `E.name` as a name it cannot bind and `E.next` as a
+hierarchical reference. It gives an empty string literal four NUL
+characters, where IEEE 1364-2005 §2.6.1 makes `""` the one NUL character,
+and it aborts on an assertion when two `len` calls are added in the
+initializer of a sized `localparam`. Neither is a case. The `len` of four
+strings that are not empty is compared with both references in
+`tests/typing_differential.rs::string_lengths_match_both_references`.
+
+Verilator 5.054 does not read `first`, `last`, `next` and `prev` in the
+initializer of a parameter (`Expecting expression to be constant, but
+variable isn't const: 'CONSARRAY_0'`), takes one argument of `compare` and
+of `icompare`, and does not parse a method called on a string literal. The
+four methods are read in constant functions, and the other methods on
+string parameters, in the 33 comparisons of
+`tests/typing_differential.rs::string_and_enum_methods_match_verilator`;
+the `len` argument of `compare` and `icompare` is checked against the
+standard in `tests/typing_sv.rs` alone. The standard fixes the sign of
+`compare` and `icompare` alone (§6.16.8, §6.16.9). This crate returns the
+difference of the two bytes at the first position where they differ, as the
+pinned Verilator does, and the comparisons there include it. A method
+called on the result of a method, as `s.toupper().len()`, does not parse
+here. Measured on 2026-12-18.
+
 ### What Icarus Verilog 13.0 does not read
 
 Checked against Verilator alone, because Icarus Verilog refuses them or
@@ -899,7 +926,9 @@ element of a multidimensional array that a variable index names, so a
   the 18 calls of `foreach_loops_match_both_references` 36 more. The 16
   calls of `foreach_loops_of_several_dimensions_match_verilator` and the 12
   calls of `size_casts_in_constant_functions_match_verilator` made 28 more
-  with Verilator alone.
+  with Verilator alone. The 4 calls of `string_lengths_match_both_references`
+  made 8 more with both references, and the 33 calls of
+  `string_and_enum_methods_match_verilator` 33 more with Verilator alone.
   `known_expressions_match_both_references` asserts the two totals above
   against this record, so an added case fails the test until the record is
   made again. The command is in

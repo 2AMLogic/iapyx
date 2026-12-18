@@ -636,6 +636,19 @@ impl Evaluator<'_> {
     /// A path: a name with its scope, its member selects and its bit, part
     /// and index selects.
     fn path(&mut self, path: &ast::PathExpr, ctx: Context, want: bool) -> Evaluated {
+        self.path_before(path, ctx, want, None)
+    }
+
+    /// [`Self::path`] with its selects read only up to `before`: a name of
+    /// the path that the method called on what precedes it writes, as the
+    /// `len` of `s.len()` (IEEE 1800-2017 §6.16, §6.19.4).
+    pub(super) fn path_before(
+        &mut self,
+        path: &ast::PathExpr,
+        ctx: Context,
+        want: bool,
+        before: Option<&SyntaxNode>,
+    ) -> Evaluated {
         let node = path.syntax();
         // Only uninterrupted names can identify a binding. An index and
         // everything after it select from that binding's value.
@@ -764,6 +777,9 @@ impl Evaluator<'_> {
                 Ok(child) => child,
                 Err((range, message)) => return self.error(range, message),
             };
+            if before == Some(&child) {
+                break;
+            }
             let selected = self.select(&ty, value, &child, want);
             if selected.ty == DataType::Error {
                 return selected;
@@ -777,9 +793,9 @@ impl Evaluator<'_> {
     /// What a name after a value of type `ty` selects (IEEE 1800-2017 §6.7,
     /// §7.2.1): the bits of a member of a packed struct, at the member's
     /// offset, or a member of an unpacked struct, at its index. `Err`
-    /// carries the error a select reports: the methods of a string, an
-    /// enum, a real or an array are not read yet, and a value of another
-    /// type has no members.
+    /// carries the error a select reports: the methods of a real or of an
+    /// array are not read yet, a name after a string or an enum value is
+    /// a method of it, and a value of another type has no members.
     pub(crate) fn member_selection(
         &mut self,
         ty: &DataType,
@@ -858,6 +874,13 @@ impl Evaluator<'_> {
         select: &SyntaxNode,
         want: bool,
     ) -> Evaluated {
+        // A name after a string or an enum value is a method of it, as
+        // `e.next` is (IEEE 1800-2017 §6.16, §6.19.4).
+        if select.kind() == SyntaxKind::PATH_NAME
+            && matches!(ty, DataType::String | DataType::Enum(_))
+        {
+            return self.named_method(ty, value, select, want);
+        }
         let selected = if select.kind() == SyntaxKind::PATH_NAME {
             self.member_selection(ty, select)
         } else {

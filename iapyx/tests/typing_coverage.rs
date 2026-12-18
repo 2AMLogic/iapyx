@@ -67,13 +67,13 @@ const PROBES: [Probe; 25] = [
     },
     Probe {
         section: "§6.16",
-        construct: "len",
-        source: "localparam string S = \"ab\"; localparam N = S.len();",
+        construct: "putc",
+        source: "localparam string S = \"ab\"; localparam P = S.putc(0, 65);",
     },
     Probe {
-        section: "§6.19",
-        construct: "next",
-        source: "typedef enum { a, b } e_t; localparam e_t E = a; localparam M = E.next;",
+        section: "§6.16",
+        construct: "itoa",
+        source: "localparam string S = \"ab\"; localparam P = S.itoa(5);",
     },
     Probe {
         section: "§6.19",

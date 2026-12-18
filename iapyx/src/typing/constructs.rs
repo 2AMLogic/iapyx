@@ -32,7 +32,9 @@ pub(crate) fn bit_or(first: Bit, second: Bit) -> Bit {
 }
 
 impl Evaluator<'_> {
-    /// A call: of a system function, or of a function the scope knows.
+    /// A call: of a system function, of a function the scope knows, or of
+    /// a method of a string or an enum value (IEEE 1800-2017 §6.16,
+    /// §6.19.4).
     pub(crate) fn call(&mut self, call: &ast::Call, want: bool) -> Evaluated {
         let node = call.syntax();
         let Some(callee) = call.callee() else {
@@ -72,9 +74,11 @@ impl Evaluator<'_> {
                         .map(|_| names[..len].join("."))
                 });
                 match prefix {
-                    Some(prefix) => {
-                        self.unsupported(node.text_range(), format!("a method call on `{prefix}`"))
-                    }
+                    Some(prefix) => match self.method_call_on(&callee, call, want) {
+                        Some(evaluated) => evaluated,
+                        None => self
+                            .unsupported(node.text_range(), format!("a method call on `{prefix}`")),
+                    },
                     None => self
                         .hierarchical_type_reference(callee.syntax())
                         .unwrap_or_else(|| {

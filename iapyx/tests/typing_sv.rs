@@ -1088,8 +1088,8 @@ fn packed_struct_array_slice_types_allow_runtime_system_functions() {
 fn packed_struct_array_slice_base_keeps_a_failing_constant_call() {
     let scope = scope_of_sv(
         "typedef struct packed { logic [3:0] x; } A; typedef A [3:2] AA; \
-         localparam AA V = 8'hA5; int pos; localparam string s = \"ab\"; \
-         function automatic int base(); return s.len(); endfunction \
+         localparam AA V = 8'hA5; int pos; localparam int A[2] = '{1, 2}; \
+         function automatic int base(); return A.size(); endfunction \
          function automatic int runtime_base(); return pos; endfunction \
          function automatic int bad_width(); return V[2 +: $time()]; endfunction \
          function automatic int missing_base(); return missing; endfunction",
@@ -8870,6 +8870,253 @@ fn string_parameters() {
     assert_eq!(eval_in_sv(&scope, "65", "string s").as_str(), Some("A"));
 }
 
+// ---- the methods of strings and enums (IEEE 1800-2017 §6.16, §6.19.4) ---------------
+
+/// The methods of a string in a constant expression (IEEE 1800-2017
+/// §6.16.3 to §6.16.12): `len`, `getc`, `toupper`, `tolower`, `compare`,
+/// `icompare`, `substr`, `atoi`, `atohex`, `atooct`, `atobin` and
+/// `atoreal` are read on a constant string, each with the type the
+/// standard gives it. A `getc` outside the string reads 0, a `substr`
+/// outside it reads the empty string, and a string that writes no number
+/// reads 0.
+#[test]
+fn string_methods_read_a_constant_string() {
+    let scope = scope_of_sv(
+        "localparam string S = \"Hello, World\"; localparam string T = \"hello, world\"; \
+         localparam string E = \"\"; localparam string P = \"Hello\"; localparam string Q = \"Hello, World\"; \
+         localparam string N = \"  -12ab\"; \
+         localparam string H = \"0x1A\"; localparam string O = \"17\"; localparam string B = \"101\"; \
+         localparam string R = \"-2.5e1\"; localparam string Z = \"zz\"; localparam string U = \"  1_000x\"; \
+         localparam string UP = S.toupper(); localparam int L = S.len(); localparam byte C = S.getc(1); \
+         localparam int W = S.len() + S.compare(P);",
+    );
+    assert_eq!(typed_sv(&scope, "S.len()"), DataType::int());
+    assert_eq!(
+        typed_sv(&scope, "S.getc(1)"),
+        vector(ElementType::Byte, Sign::Signed, &[])
+    );
+    assert_eq!(typed_sv(&scope, "S.toupper()"), DataType::String);
+    assert_eq!(typed_sv(&scope, "S.substr(0, 1)"), DataType::String);
+    assert_eq!(typed_sv(&scope, "S.atoi()"), DataType::integer());
+    assert_eq!(typed_sv(&scope, "S.atoreal()"), DataType::real());
+    for (text, expected) in [
+        ("S.len()", 12),
+        ("E.len()", 0),
+        ("L", 12),
+        ("S.getc(0)", 72),
+        ("S.getc(11)", 100),
+        ("S.getc(12)", 0),
+        ("S.getc(-1)", 0),
+        ("E.getc(0)", 0),
+        ("C", 101),
+        ("S.compare(Q)", 0),
+        ("S.compare(P)", 44),
+        ("S.compare(T)", -32),
+        ("T.compare(S)", 32),
+        ("S.compare(E)", 72),
+        ("E.compare(S)", -72),
+        ("S.icompare(T)", 0),
+        ("S.icompare(Q)", 0),
+        ("S.icompare(P)", 44),
+        ("S.compare(P, 4)", 0),
+        ("S.compare(T, 0)", 0),
+        ("S.compare(T, -1)", -32),
+        ("W", 56),
+        ("N.atoi()", -12),
+        ("U.atoi()", 1000),
+        ("Z.atoi()", 0),
+        ("E.atoi()", 0),
+        ("H.atohex()", 26),
+        ("O.atooct()", 15),
+        ("B.atobin()", 5),
+        ("Z.atohex()", 0),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    for (text, expected) in [
+        ("S.toupper()", "HELLO, WORLD"),
+        ("UP", "HELLO, WORLD"),
+        ("S.tolower()", "hello, world"),
+        ("S.substr(0, 4)", "Hello"),
+        ("S.substr(7, 11)", "World"),
+        ("S.substr(0, 0)", "H"),
+        ("S.substr(11, 11)", "d"),
+        ("S.substr(7, 20)", ""),
+        ("S.substr(4, 0)", ""),
+        ("S.substr(-1, 3)", ""),
+        ("E.substr(0, 0)", ""),
+    ] {
+        assert_eq!(eval_sv(&scope, text).as_str(), Some(expected), "{text}");
+    }
+    assert_eq!(eval_sv(&scope, "R.atoreal()"), real_value(-25.0));
+    assert_eq!(eval_sv(&scope, "Z.atoreal()"), real_value(0.0));
+}
+
+/// The methods of an enum value in a constant expression (IEEE 1800-2017
+/// §6.19.4): `first`, `last`, `next`, `prev`, `num` and `name`, written
+/// with or without parentheses. `next` and `prev` count names forward and
+/// backward and around at the end, and give a value of the enum itself. A
+/// value the enum does not name has an empty name.
+#[test]
+fn enum_methods_read_a_constant_enum_value() {
+    let scope = scope_of_sv(
+        "typedef enum { A, B, C, D } e_t; localparam e_t E = B; localparam e_t L = D; \
+         typedef enum logic [2:0] { X = 1, Y = 4, Z = 5 } s_t; localparam s_t S = Y; localparam s_t N = s_t'(2); \
+         localparam s_t XS = X; \
+         localparam e_t NX = E.next; localparam string NM = E.name; localparam int K = E.num;",
+    );
+    let ty = |name: &str| scope.get(name).unwrap().ty().unwrap().clone();
+    assert_eq!(typed_sv(&scope, "E.next"), ty("E"));
+    assert_eq!(typed_sv(&scope, "E.name"), DataType::String);
+    assert_eq!(typed_sv(&scope, "E.num"), DataType::int());
+    assert_eq!(typed_sv(&scope, "S.first"), ty("S"));
+    for (text, expected) in [
+        ("E.next", 2),
+        ("E.next()", 2),
+        ("E.next(2)", 3),
+        ("E.next(5)", 2),
+        ("E.next(0)", 1),
+        ("E.next(-1)", 0),
+        ("E.prev", 0),
+        ("E.prev(2)", 3),
+        ("L.next", 0),
+        ("E.first", 0),
+        ("E.first()", 0),
+        ("E.last", 3),
+        ("E.num", 4),
+        ("NX", 2),
+        ("K", 4),
+        ("S.next", 5),
+        ("Z.next", 1),
+        ("XS.prev", 5),
+        ("S.num", 3),
+    ] {
+        assert_eq!(eval_sv(&scope, text).to_i128(), Some(expected), "{text}");
+    }
+    assert_eq!(eval_sv(&scope, "S.next"), Value::int(5, 3, Sign::Unsigned));
+    for (text, expected) in [
+        ("E.name", "B"),
+        ("E.name()", "B"),
+        ("L.name", "D"),
+        ("Z.name", "Z"),
+        ("NM", "B"),
+        ("N.name", ""),
+    ] {
+        assert_eq!(eval_sv(&scope, text).as_str(), Some(expected), "{text}");
+    }
+}
+
+/// A method is read on a string or an enum value a constant function
+/// receives or declares, as on a parameter (IEEE 1800-2017 §6.16, §6.19.4,
+/// §13.4), and a method of a runtime variable has its type and no value.
+#[test]
+fn methods_are_read_in_constant_functions_and_typed_on_variables() {
+    let scope = scope_of_sv(
+        "typedef enum { A, B, C } e_t; localparam e_t E = B; localparam string S = \"Hello\"; \
+         function automatic int slen(input string s); return s.len(); endfunction \
+         function automatic int local_len(); string t = \"wxyz\"; return t.len(); endfunction \
+         function automatic int sub(input string s, input int i, j); string t = s.substr(i, j); return t.len(); endfunction \
+         function automatic byte at(input string s, input int i); byte c; c = s.getc(i); return c; endfunction \
+         function automatic e_t nx(input e_t v); return v.next; endfunction \
+         function automatic e_t n2(input e_t v); return v.next(2); endfunction \
+         function automatic int cnt(input e_t v); return v.num; endfunction \
+         function automatic int isn(input e_t v); return v.name == \"B\"; endfunction \
+         string v; e_t ev;",
+    );
+    assert_eq!(typed_sv(&scope, "slen(S)"), DataType::int());
+    assert_eq!(eval_sv(&scope, "slen(S)").to_i128(), Some(5));
+    assert_eq!(eval_sv(&scope, "local_len()").to_i128(), Some(4));
+    assert_eq!(eval_sv(&scope, "sub(S, 1, 3)").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "sub(S, 1, 9)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "at(S, 1)").to_i128(), Some(101));
+    assert_eq!(eval_sv(&scope, "at(S, 9)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "nx(E)").to_i128(), Some(2));
+    assert_eq!(eval_sv(&scope, "n2(E)").to_i128(), Some(0));
+    assert_eq!(eval_sv(&scope, "cnt(E)").to_i128(), Some(3));
+    assert_eq!(eval_sv(&scope, "isn(E)").to_i128(), Some(1));
+    let mut diagnostics = Diagnostics::new();
+    assert_eq!(
+        typed_sv_diags(&scope, "v.len()", &mut diagnostics),
+        DataType::int()
+    );
+    assert_eq!(
+        typed_sv_diags(&scope, "ev.next", &mut diagnostics),
+        scope.get("E").unwrap().ty().unwrap().clone()
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+/// A method written wrongly is an error at the method or at its argument:
+/// a method of a string is called with parentheses and takes the arguments
+/// the standard gives it, a name that is no method is an error, and so is
+/// `next` or `prev` of a value the enum does not name.
+#[test]
+fn method_errors_point_at_the_method_or_its_argument() {
+    let scope = scope_of_sv(
+        "typedef enum logic [2:0] { X = 1, Y = 4 } s_t; localparam s_t N = s_t'(2); localparam string S = \"ab\"; \
+         localparam real R = 1.5; localparam string T = \"ab\";",
+    );
+    for (text, expected, at) in [
+        (
+            "S.len",
+            "is a method of a string: call it with parentheses",
+            2..5,
+        ),
+        ("S.len(1)", "takes no arguments, not 1", 0..8),
+        ("S.substr(1)", "takes 2 arguments, not 1", 0..11),
+        ("S.compare()", "takes 1 or 2 arguments, not 0", 0..11),
+        ("S.compare(T, 1, 2)", "takes 1 or 2 arguments, not 3", 0..18),
+        (
+            "S.compare(R)",
+            "the argument of `compare` is a value of type `real`",
+            10..11,
+        ),
+        (
+            "S.bogus()",
+            "`bogus` is not a method of a value of type `string`",
+            2..7,
+        ),
+        (
+            "S.bogus",
+            "a value of type `string` has no method `bogus`",
+            2..7,
+        ),
+        (
+            "N.next",
+            "`2` is not a name of `enum logic [2:0] { X, Y }`, so `next` has no value",
+            2..6,
+        ),
+        (
+            "N.bogus",
+            "a value of type `enum logic [2:0] { X, Y }` has no method `bogus`",
+            2..7,
+        ),
+        ("N.next(1, 2)", "takes 0 or 1 arguments, not 2", 0..12),
+    ] {
+        let node = expr_sv(text);
+        let mut diagnostics = Diagnostics::new();
+        let value = common::with_scope(&scope, &mut diagnostics, |evaluator| {
+            evaluator.evaluate(&node, None)
+        });
+        assert_eq!(value, None, "{text}");
+        let messages = diagnostics.messages();
+        assert!(
+            messages.iter().any(|message| message.contains(expected)),
+            "{text}: {:?}",
+            messages
+        );
+        assert!(diagnostics.unsupported_constructs().is_empty(), "{text}");
+        let start = node.text_range().start.as_usize();
+        let range = diagnostics.errors()[0].range;
+        assert_eq!(
+            (range.start.as_usize() - start)..(range.end.as_usize() - start),
+            at,
+            "{text}: {}",
+            diagnostics.errors()[0].message
+        );
+    }
+}
+
 // ---- constant functions in IEEE 1800 (§13.4) ---------------------------------------
 
 /// A constant function of IEEE 1800 takes its ports in its header, with
@@ -9015,14 +9262,22 @@ fn unsupported_types_report_a_diagnostic_with_their_location() {
     );
 }
 
-/// The methods of a string or an enum value are not read yet, and are
-/// reported as unsupported where the method is named.
+/// The methods of a string that give no value are not read yet, `putc`
+/// and the methods that write their string into an argument, and are
+/// reported as unsupported where the method is named. The methods of a
+/// value of another type are not read either.
 #[test]
 fn methods_of_values_are_not_read_yet() {
     let scope = scope_of_sv(
-        "typedef enum { e0, e1 } state_t; localparam string S = \"hi\"; localparam state_t E = e1; localparam real R = 1.5;",
+        "typedef enum { e0, e1 } state_t; localparam string S = \"hi\"; localparam state_t E = e1; localparam real R = 1.5; localparam int A[2] = '{1, 2};",
     );
-    for text in ["S.len()", "E.next", "R.num"] {
+    for text in [
+        "S.putc(0, 1)",
+        "S.itoa(5)",
+        "S.realtoa(R)",
+        "R.num",
+        "A.size()",
+    ] {
         let node = expr_sv(text);
         let mut diagnostics = Diagnostics::new();
         let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
@@ -9034,7 +9289,8 @@ fn methods_of_values_are_not_read_yet() {
             unsupported[0]
                 .message
                 .starts_with("a method of a value of type")
-                || unsupported[0].message.starts_with("a method call on"),
+                || unsupported[0].message.starts_with("a method call on")
+                || unsupported[0].message.starts_with("the `"),
             "{text}: {}",
             unsupported[0].message
         );
@@ -9045,14 +9301,14 @@ fn methods_of_values_are_not_read_yet() {
         );
     }
     // The diagnostic names the method, not the whole expression.
-    let node = expr_sv("E.next");
+    let node = expr_sv("S.itoa(5)");
     let mut diagnostics = Diagnostics::new();
     let _ = common::with_scope(&scope, &mut diagnostics, |evaluator| {
         evaluator.type_of(&node)
     });
     let range = diagnostics.unsupported_constructs()[0].range;
     let offset = range.start.as_usize() - node.text_range().start.as_usize();
-    assert_eq!(&node.text()[offset..offset + range.len()], "next");
+    assert_eq!(&node.text()[offset..offset + range.len()], "itoa");
 }
 
 // ---- regressions from review of the typing increment ------------------------------

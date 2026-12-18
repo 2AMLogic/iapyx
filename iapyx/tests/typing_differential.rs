@@ -1810,6 +1810,163 @@ fn size_casts_in_constant_functions_match_verilator() {
     );
 }
 
+/// The methods of a string and of an enum value in constant expressions
+/// (IEEE 1800-2017 §6.16.3 to §6.16.12, §6.19.4). Icarus Verilog 13.0 reads
+/// `len` alone of them, so the rest is compared with Verilator 5.054 alone.
+/// Verilator 5.054 does not read `first`, `last`, `next` and `prev` in a
+/// parameter initializer, so they are read in constant functions here.
+const STRING_METHODS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string ms = \"Hello, World\"; localparam string mt = \"hello, world\"; \
+        localparam string mp = \"Hello\"; localparam string me = \"\"; localparam string mn = \"  -12ab\"; \
+        localparam string mh = \"0x1A\"; localparam string mo = \"17\"; localparam string mb = \"101\"; \
+        localparam string mrr = \"-2.5e1\"; \
+        localparam string mu = ms.toupper(); localparam string ml = ms.tolower(); localparam string mx = ms.substr(7, 11); \
+        localparam int mul = mu.len(); localparam int mll = ml.len(); localparam int mxl = mx.len(); localparam int mug = mu.getc(1); \
+        localparam int mi = int'(mrr.atoreal()); \
+        typedef enum { ma, mbb, mc, md } m_e_t; localparam m_e_t mv = mbb;",
+    functions: "function automatic m_e_t m_next(input m_e_t v); return v.next; endfunction \
+        function automatic m_e_t m_next2(input m_e_t v); return v.next(2); endfunction \
+        function automatic m_e_t m_prev(input m_e_t v); return v.prev; endfunction \
+        function automatic m_e_t m_first(input m_e_t v); return v.first; endfunction \
+        function automatic m_e_t m_last(input m_e_t v); return v.last; endfunction \
+        function automatic int m_num(input m_e_t v); return v.num; endfunction \
+        function automatic int m_is_b(input m_e_t v); return v.name == \"mbb\"; endfunction \
+        function automatic int m_len(input string s); return s.len(); endfunction",
+};
+
+/// `len` of strings that are not empty, which both references read. Icarus
+/// Verilog 13.0 gives an empty string literal four NUL characters, against
+/// IEEE 1364-2005 §2.6.1, and aborts on a sum of two `len` calls assigned
+/// to a sized `localparam`, so neither is a case.
+const STRING_LENGTHS: Fixture = Fixture {
+    language: Language::SystemVerilog,
+    declarations: "localparam string ls = \"Hello, World\"; localparam string lt = \"ab\"; \
+        localparam string lu = \"A\"; localparam string lv = \"The quick brown fox\";",
+    functions: "",
+};
+
+/// The calls of the methods of [`STRING_METHODS`].
+fn string_method_cases() -> Vec<Case> {
+    [
+        "ms.len()",
+        "m_len(ms)",
+        "mul",
+        "mll",
+        "mxl",
+        "mug",
+        "ms.getc(0)",
+        "ms.getc(11)",
+        "ms.getc(12)",
+        "ms.getc(-1)",
+        "me.getc(0)",
+        "ms.compare(mp)",
+        "ms.compare(mt)",
+        "mt.compare(ms)",
+        "ms.icompare(mt)",
+        "ms.icompare(mp)",
+        "ms.compare(me)",
+        "me.compare(ms)",
+        "mn.atoi()",
+        "me.atoi()",
+        "mh.atohex()",
+        "mo.atooct()",
+        "mb.atobin()",
+        "mi",
+        "mv.num",
+        "m_num(mv)",
+        "m_next(mv)",
+        "m_next2(mv)",
+        "m_prev(mv)",
+        "m_first(mv)",
+        "m_last(mv)",
+        "m_next(m_last(mv))",
+        "m_is_b(mv)",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(id, text)| Case {
+        id,
+        text: text.to_string(),
+    })
+    .collect()
+}
+
+/// The calls of `len` of [`STRING_LENGTHS`].
+fn string_length_cases() -> Vec<Case> {
+    ["ls.len()", "lt.len()", "lu.len()", "lv.len()"]
+        .iter()
+        .enumerate()
+        .map(|(id, text)| Case {
+            id,
+            text: text.to_string(),
+        })
+        .collect()
+}
+
+#[test]
+fn string_lengths_match_both_references() {
+    let needs_both = "the run compares `len` of a string with both references";
+    let have_iverilog = have_reference("iverilog", needs_both);
+    let have_verilator = have_reference("verilator", needs_both);
+    if !have_iverilog || !have_verilator {
+        return;
+    }
+    let dir = Scratch::new("stringlengths");
+    let cases = string_length_cases();
+    let source = module(&STRING_LENGTHS, &cases);
+    let mut mismatches = Vec::new();
+    let mut comparisons = 0;
+    for (name, output) in [
+        ("iverilog", run_iverilog(&dir, "stringlengths", &source)),
+        ("verilator", run_verilator(&dir, "stringlengths", &source)),
+    ] {
+        let (found, count) = compare(name, &STRING_LENGTHS, &cases, &source, &output, true);
+        mismatches.extend(found);
+        comparisons += count;
+    }
+    eprintln!(
+        "{comparisons} comparisons of `len` of a string, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against the references",
+        mismatches.len()
+    );
+}
+
+#[test]
+fn string_and_enum_methods_match_verilator() {
+    if !have_reference(
+        "verilator",
+        "Icarus Verilog 13.0 reads `len` alone of the methods of a string, and no method of an enum",
+    ) {
+        return;
+    }
+    let dir = Scratch::new("stringmethods");
+    let cases = string_method_cases();
+    let source = module(&STRING_METHODS, &cases);
+    let output = run_verilator(&dir, "stringmethods", &source);
+    let (mismatches, comparisons) =
+        compare("verilator", &STRING_METHODS, &cases, &source, &output, true);
+    eprintln!(
+        "{comparisons} comparisons of the methods of strings and enums, {} mismatches",
+        mismatches.len()
+    );
+    for mismatch in mismatches.iter().take(25) {
+        eprintln!("{mismatch}");
+    }
+    assert!(
+        mismatches.is_empty(),
+        "{} mismatches against Verilator",
+        mismatches.len()
+    );
+}
+
 #[test]
 fn constant_expressions_match_icarus_verilog() {
     if !have_reference(
