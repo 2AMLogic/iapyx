@@ -2725,11 +2725,15 @@ impl<'s> Parser<'s> {
     }
 
     /// `[library .] cell` in a configuration, with `*` and `.` as a path.
+    /// Each name is a `NAME` node, as the names of a liblist are.
     fn cell_ref(&mut self) -> bool {
         let mark = self.start(CELL_REF);
         let mut any = false;
         loop {
-            if self.at_any(&[IDENT, ESCAPED_IDENT, STAR]) {
+            if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                self.name();
+                any = true;
+            } else if self.at(STAR) {
                 self.bump();
                 any = true;
             } else if !any {

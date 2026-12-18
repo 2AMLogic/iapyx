@@ -917,6 +917,85 @@ fn join(names: &[&str]) -> String {
     }
 }
 
+/// The library every cell of a compilation is in, as iapyx reads no
+/// library map file (IEEE 1800 §33.3.1).
+const WORK: &str = "work";
+
+/// One name of a cell reference of a configuration (A.1.5): an identifier,
+/// or the `*` the parser reads in its place.
+struct CellName {
+    /// The identifier, without its backslash.
+    text: String,
+    /// The `NAME` node; `None` for `*`.
+    node: Option<SyntaxNode>,
+    range: TextRange,
+}
+
+/// The names of a `CELL_REF` of a configuration, `library.cell` or
+/// `top.a1.u`, in order.
+fn cell_names(cell: &SyntaxNode) -> Vec<CellName> {
+    let mut names = Vec::new();
+    for element in cell.children_with_tokens() {
+        match element {
+            SyntaxElement::Node(node) if node.kind() == NAME => {
+                if let Some(text) = path::identifier(&node) {
+                    names.push(CellName {
+                        range: node.text_range(),
+                        node: Some(node),
+                        text,
+                    });
+                }
+            }
+            SyntaxElement::Token(token) if token.kind() == STAR => names.push(CellName {
+                text: "*".to_owned(),
+                node: None,
+                range: token.text_range(),
+            }),
+            _ => {}
+        }
+    }
+    names
+}
+
+impl CellName {
+    /// The names as written, joined by `.`.
+    fn path(names: &[Self]) -> String {
+        names
+            .iter()
+            .map(|name| name.text.as_str())
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+}
+
+/// Where the keyword `kind` is written directly in `node`, or where `node`
+/// itself is when it has no such token.
+fn keyword(node: &SyntaxNode, kind: iapyx_syntax::SyntaxKind) -> TextRange {
+    node.children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| token.kind() == kind)
+        .map_or_else(|| node.text_range(), |token| token.text_range())
+}
+
+/// Whether a design statement may name the element as a top of the design:
+/// a module, an interface or a program (IEEE 1800 §23.3.1, §33.4.1.1).
+fn is_top(kind: ElementKind) -> bool {
+    matches!(
+        kind,
+        ElementKind::Module
+            | ElementKind::Macromodule
+            | ElementKind::Interface
+            | ElementKind::Program
+    )
+}
+
+/// Whether a configuration binds instances of the element: a module, a
+/// primitive, an interface or a program, or a configuration an instance is
+/// bound to (IEEE 1800 §33.4, §33.4.2).
+fn is_bindable(kind: ElementKind) -> bool {
+    is_top(kind) || matches!(kind, ElementKind::Primitive | ElementKind::Config)
+}
+
 /// `1 dimension`, `2 dimensions`.
 fn dimensions(count: usize) -> String {
     if count == 1 {
@@ -1224,6 +1303,7 @@ impl Builder {
         for scope in other {
             self.resolve_names(scope);
         }
+        self.resolve_configs();
         self.check_wildcard_conflicts();
     }
 
@@ -3164,6 +3244,618 @@ impl Builder {
         }
     }
 
+    /// The names inside each configuration of the files (IEEE 1800 §33.4),
+    /// read once the instance tree stands. A configuration names cells,
+    /// libraries and instances; binding an instance as its rules say is
+    /// elaboration's.
+    fn resolve_configs(&mut self) {
+        for element in 0..self.elements.len() {
+            if self.elements[element].kind == ElementKind::Config {
+                self.resolve_config(element);
+            }
+        }
+    }
+
+    /// The names of one configuration. iapyx reads no library map file, so
+    /// every cell of a compilation is in the library `work` (§33.3.1),
+    /// which is the library that contains the configuration: a cell named
+    /// without a library and one named with `work` are read among the cells
+    /// of the compilation, and another library is reported at its name.
+    fn resolve_config(&mut self, element: ElementId) {
+        let file = self.elements[element].file;
+        let scope = self.elements[element].scope;
+        let name = self.elements[element].name.clone();
+        let config = ast::ConfigDecl::from_syntax(self.elements[element].node.clone());
+        let start = |node: &SyntaxNode| {
+            node.first_token()
+                .map_or_else(|| node.text_range(), |token| token.text_range())
+        };
+        let clauses: Vec<SyntaxNode> = config.clauses().collect();
+        let designs: Vec<(usize, SyntaxNode)> = clauses
+            .iter()
+            .enumerate()
+            .filter(|(_, clause)| clause.kind() == CONFIG_DESIGN)
+            .map(|(index, clause)| (index, clause.clone()))
+            .collect();
+        let mut tops: Vec<ElementId> = Vec::new();
+        if designs.is_empty() {
+            let at = config
+                .syntax()
+                .child_node(NAME)
+                .map_or_else(|| start(config.syntax()), |name| name.text_range());
+            self.error(
+                file,
+                at,
+                format!(
+                    "configuration `{name}` has no design statement: there shall be one and only one (§33.4.1.1)"
+                ),
+            );
+        }
+        for (number, (order, design)) in designs.iter().enumerate() {
+            let at = start(design);
+            if number > 0 {
+                let first = start(&designs[0].1);
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "configuration `{name}` has a second design statement: there shall be one and only one, and the first is at {} (§33.4.1.1)",
+                        self.position(file, first)
+                    ),
+                );
+            } else if *order > 0 {
+                self.error(
+                    file,
+                    at,
+                    "the design statement shall appear before any config rule statement (§33.4.1.1)"
+                        .to_owned(),
+                );
+            }
+            let mut cells = 0;
+            for cell in design.child_nodes(CELL_REF) {
+                let names = cell_names(&cell);
+                let Some(last) = names.last() else {
+                    continue;
+                };
+                cells += 1;
+                let Some(found) = self.config_cell(&names, file, scope, false) else {
+                    continue;
+                };
+                let kind = self.elements[found].kind;
+                if is_top(kind) {
+                    if number == 0 {
+                        tops.push(found);
+                    }
+                } else if kind == ElementKind::Config {
+                    self.error(
+                        file,
+                        last.range,
+                        format!(
+                            "`{}` is a configuration: the cells a design statement names cannot be configurations (§33.4.1.1)",
+                            last.text
+                        ),
+                    );
+                } else {
+                    self.error(
+                        file,
+                        last.range,
+                        format!(
+                            "`{}` is {}: the design statement names a top-level module, an interface or a program of the design (§33.4.1.1)",
+                            last.text,
+                            kind.with_article()
+                        ),
+                    );
+                }
+            }
+            if cells == 0 {
+                self.error(
+                    file,
+                    at,
+                    format!(
+                        "the design statement of configuration `{name}` names no cell (§33.4.1.1)"
+                    ),
+                );
+            }
+        }
+        let mut default_liblist: Option<TextRange> = None;
+        // The instance paths a use clause binds to a configuration, and the
+        // cells whose instances one binds (§33.4.2).
+        let mut configured: Vec<(Vec<String>, ElementId)> = Vec::new();
+        let mut cells_configured: Vec<(ElementId, ElementId)> = Vec::new();
+        let mut paths: Vec<(Vec<CellName>, Vec<ElementId>, String)> = Vec::new();
+        for clause in &clauses {
+            match clause.first_token().map(|token| token.kind()) {
+                Some(KW_default) => {
+                    if let Some(list) = clause.child_node(CONFIG_LIBLIST) {
+                        if let Some(first) = default_liblist {
+                            self.error(
+                                file,
+                                start(clause),
+                                format!(
+                                    "a second default clause for a liblist in configuration `{name}`: there cannot be more than one default clause that specifies the expansion clause, and the first is at {} (§33.4.1.2)",
+                                    self.position(file, first)
+                                ),
+                            );
+                        } else {
+                            default_liblist = Some(start(clause));
+                        }
+                        self.config_liblist(&list, file);
+                    } else if let Some(use_clause) = clause.child_node(CONFIG_USE) {
+                        self.error(
+                            file,
+                            keyword(clause, KW_use),
+                            "the use expansion clause cannot be used with a default selection clause (§33.4.1.2)"
+                                .to_owned(),
+                        );
+                        self.config_use(keyword(clause, KW_use), &use_clause, file, scope);
+                    }
+                }
+                Some(KW_instance) => {
+                    if let Some(list) = clause.child_node(CONFIG_LIBLIST) {
+                        self.config_liblist(&list, file);
+                    }
+                    let bound = clause.child_node(CONFIG_USE).and_then(|use_clause| {
+                        self.config_use(keyword(clause, KW_use), &use_clause, file, scope)
+                    });
+                    let names = clause
+                        .child_node(CELL_REF)
+                        .map(|cell| cell_names(&cell))
+                        .unwrap_or_default();
+                    let Some(first) = names.first() else {
+                        self.error(
+                            file,
+                            start(clause),
+                            format!(
+                                "an instance clause of configuration `{name}` names no instance (§33.4.1.3)"
+                            ),
+                        );
+                        continue;
+                    };
+                    let text = CellName::path(&names);
+                    // Nothing is under a top the design statement does not name.
+                    if tops.is_empty() {
+                        continue;
+                    }
+                    let Some(&top) = tops
+                        .iter()
+                        .find(|&&top| self.elements[top].name == first.text)
+                    else {
+                        let cells = join(
+                            &tops
+                                .iter()
+                                .map(|&top| self.elements[top].name.as_str())
+                                .collect::<Vec<_>>(),
+                        );
+                        if first.node.is_none() {
+                            self.error(
+                                file,
+                                first.range,
+                                format!(
+                                    "`*` names no instance: an instance clause starts at a top-level cell the design statement names, {cells} (§33.4.1.3)"
+                                ),
+                            );
+                        } else {
+                            self.error(
+                                file,
+                                first.range,
+                                format!(
+                                    "`{}` is not a cell the design statement of configuration `{name}` names: an instance clause starts at a top-level cell it names, {cells} (§33.4.1.3)",
+                                    first.text
+                                ),
+                            );
+                        }
+                        continue;
+                    };
+                    if let Some(symbol) = self.element_symbol(top) {
+                        self.config_reference(first, symbol, file, scope);
+                    }
+                    let Some(chain) = self.config_instances(top, &names[1..], file, scope, &text)
+                    else {
+                        continue;
+                    };
+                    if let Some(config) =
+                        bound.filter(|&config| self.elements[config].kind == ElementKind::Config)
+                    {
+                        configured.push((Self::texts(&names), config));
+                    }
+                    paths.push((names, chain, text));
+                }
+                Some(KW_cell) => {
+                    let names = clause
+                        .child_node(CELL_REF)
+                        .map(|cell| cell_names(&cell))
+                        .unwrap_or_default();
+                    let selection = if names.is_empty() {
+                        self.error(
+                            file,
+                            start(clause),
+                            format!(
+                                "a cell clause of configuration `{name}` names no cell (§33.4.1.4)"
+                            ),
+                        );
+                        None
+                    } else {
+                        if names.len() > 1 && clause.child_node(CONFIG_LIBLIST).is_some() {
+                            self.error(
+                                file,
+                                names[0].range,
+                                "a cell clause that names a library shall not have a liblist clause (§33.4.1.4)"
+                                    .to_owned(),
+                            );
+                        }
+                        let found = self.config_cell(&names, file, scope, false);
+                        if let Some((last, cell)) = names.last().zip(found) {
+                            if !is_bindable(self.elements[cell].kind) {
+                                self.error(
+                                    file,
+                                    last.range,
+                                    format!(
+                                        "`{}` is {}: a cell clause selects instances of a module, a primitive, an interface or a program (§33.4, §33.4.1.4)",
+                                        last.text,
+                                        self.elements[cell].kind.with_article()
+                                    ),
+                                );
+                            }
+                        }
+                        found
+                    };
+                    if let Some(list) = clause.child_node(CONFIG_LIBLIST) {
+                        self.config_liblist(&list, file);
+                    }
+                    if let Some(use_clause) = clause.child_node(CONFIG_USE) {
+                        let bound =
+                            self.config_use(keyword(clause, KW_use), &use_clause, file, scope);
+                        if let Some((cell, config)) = selection.zip(bound).filter(|(_, config)| {
+                            self.elements[*config].kind == ElementKind::Config
+                        }) {
+                            cells_configured.push((cell, config));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (names, chain, text) in &paths {
+            for index in 1..chain.len() {
+                let prefix = Self::texts(&names[..index]);
+                let by_instance = configured
+                    .iter()
+                    .find(|(path, _)| *path == prefix)
+                    .map(|(_, config)| *config);
+                let by_cell = cells_configured
+                    .iter()
+                    .find(|(cell, _)| *cell == chain[index - 1])
+                    .map(|(_, config)| *config);
+                let Some(config) = by_instance.or(by_cell) else {
+                    continue;
+                };
+                self.error(
+                    file,
+                    names[index].range,
+                    format!(
+                        "`{text}` names an instance within the hierarchy configuration `{}` specifies for `{}`: an instance clause shall not specify a hierarchical path to an instance that occurs within a hierarchy specified by another config (§33.4.2)",
+                        self.elements[config].name,
+                        prefix.join(".")
+                    ),
+                );
+                break;
+            }
+        }
+    }
+
+    /// The cell a `[library .] cell` reference of a configuration names
+    /// (IEEE 1800 §33.4.1.1, §33.4.1.4, §33.4.1.6), as a reference of
+    /// `scope`. With `config`, the cell is a configuration; a module of the
+    /// same name does not hide it (§33.2.1).
+    fn config_cell(
+        &mut self,
+        names: &[CellName],
+        file: FileId,
+        scope: ScopeId,
+        config: bool,
+    ) -> Option<ElementId> {
+        let (library, cell) = match names {
+            [cell] => (None, cell),
+            [library, cell] => (Some(library), cell),
+            [first, ..] if first.node.is_none() => {
+                self.error(
+                    file,
+                    first.range,
+                    "`*` names no cell: a cell of a configuration is named `cell` or `library.cell` (§33.4.1)"
+                        .to_owned(),
+                );
+                return None;
+            }
+            [_, _, third, ..] => {
+                self.error(
+                    file,
+                    third.range,
+                    format!(
+                        "`{}` is one name too many: a cell of a configuration is named `cell` or `library.cell` (§33.4.1)",
+                        third.text
+                    ),
+                );
+                return None;
+            }
+            [] => return None,
+        };
+        if let Some(library) = library {
+            if library.node.is_none() {
+                self.error(
+                    file,
+                    library.range,
+                    "`*` names no library: a cell of a configuration is named `cell` or `library.cell` (§33.4.1)"
+                        .to_owned(),
+                );
+                return None;
+            }
+            if library.text != WORK {
+                self.error(
+                    file,
+                    library.range,
+                    format!(
+                        "library `{}` is not `work`: iapyx reads no library map file, so every cell of a compilation is in the library `work` (§33.3.1)",
+                        library.text
+                    ),
+                );
+                return None;
+            }
+        }
+        if cell.node.is_none() {
+            self.error(
+                file,
+                cell.range,
+                "`*` names no cell: a cell of a configuration is named `cell` or `library.cell` (§33.4.1)"
+                    .to_owned(),
+            );
+            return None;
+        }
+        let symbol = if config {
+            match self.config_named(&cell.text) {
+                Some(symbol) => Some(symbol),
+                None => match self.cell_named(&cell.text) {
+                    Some(symbol) => {
+                        self.error(
+                            file,
+                            cell.range,
+                            format!(
+                                "`{}` is {}: `:config` names a configuration (§33.4.1.6)",
+                                cell.text,
+                                self.elements[self.element_of_symbol(symbol)]
+                                    .kind
+                                    .with_article()
+                            ),
+                        );
+                        return None;
+                    }
+                    None => None,
+                },
+            }
+        } else {
+            self.cell_named(&cell.text)
+        };
+        let Some(symbol) = symbol else {
+            self.error(
+                file,
+                cell.range,
+                format!(
+                    "`{}` is not a cell of the compilation: no module, interface, program, primitive or configuration is declared with that name (§33.2.1)",
+                    cell.text
+                ),
+            );
+            return None;
+        };
+        self.config_reference(cell, symbol, file, scope);
+        Some(self.element_of_symbol(symbol))
+    }
+
+    /// The libraries a liblist clause names (IEEE 1800 §33.4.1.5). `work`
+    /// is the one iapyx knows, as it reads no library map file (§33.3.1).
+    fn config_liblist(&mut self, list: &SyntaxNode, file: FileId) {
+        for library in list.child_nodes(NAME) {
+            let Some(text) = path::identifier(&library) else {
+                continue;
+            };
+            if text != WORK {
+                self.error(
+                    file,
+                    library.text_range(),
+                    format!(
+                        "library `{text}` is not `work`: iapyx reads no library map file, so every cell of a compilation is in the library `work` (§33.3.1)"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// The names of a use clause of a configuration (IEEE 1800 §33.4.1.6):
+    /// the cell an instance or a cell is bound to, a module, a primitive, an
+    /// interface, a program or a configuration, and with `:config` a
+    /// configuration. The element the clause binds to.
+    fn config_use(
+        &mut self,
+        at: TextRange,
+        use_clause: &SyntaxNode,
+        file: FileId,
+        scope: ScopeId,
+    ) -> Option<ElementId> {
+        let names = use_clause
+            .child_node(CELL_REF)
+            .map(|cell| cell_names(&cell))
+            .unwrap_or_default();
+        let Some(last) = names.last() else {
+            self.error(
+                file,
+                at,
+                "a use clause of a configuration names no cell (§33.4.1.6)".to_owned(),
+            );
+            return None;
+        };
+        let config = use_clause
+            .children_with_tokens()
+            .any(|element| element.kind() == COLON);
+        let found = self.config_cell(&names, file, scope, config)?;
+        if !is_bindable(self.elements[found].kind) {
+            self.error(
+                file,
+                last.range,
+                format!(
+                    "`{}` is {}: a use clause binds an instance to a module, a primitive, an interface, a program or a configuration (§33.4, §33.4.1.6)",
+                    last.text,
+                    self.elements[found].kind.with_article()
+                ),
+            );
+            return None;
+        }
+        Some(found)
+    }
+
+    /// The instance path of an instance clause after its first name (IEEE
+    /// 1800 §33.4.1.3): each name shall be an instance declared in the
+    /// element the name before it denotes. The elements the path names, the
+    /// top first; `None` where the path stops.
+    fn config_instances(
+        &mut self,
+        top: ElementId,
+        names: &[CellName],
+        file: FileId,
+        scope: ScopeId,
+        text: &str,
+    ) -> Option<Vec<ElementId>> {
+        let mut chain = vec![top];
+        let mut element = top;
+        for (index, name) in names.iter().enumerate() {
+            if name.node.is_none() {
+                self.error(
+                    file,
+                    name.range,
+                    format!(
+                        "`*` names no instance: the instance name of an instance clause is a path of instance identifiers ({text}) (A.1.5)"
+                    ),
+                );
+                return None;
+            }
+            let owner = &self.elements[element];
+            let Some(&symbol) = self.scopes[owner.scope].symbols.get(&name.text) else {
+                let (kind, owner) = (owner.kind.as_str(), owner.name.clone());
+                self.error(
+                    file,
+                    name.range,
+                    format!(
+                        "`{}` is not declared in {kind} `{owner}` ({text}): the instance name of an instance clause is a path of instances (§33.4.1.3)",
+                        name.text
+                    ),
+                );
+                return None;
+            };
+            let kind = self.symbols[symbol].kind.clone();
+            match kind {
+                SymbolKind::Instance {
+                    target: Some(child),
+                    gate: false,
+                } => element = child,
+                SymbolKind::Instance { gate: true, .. } if index == names.len() - 1 => {}
+                SymbolKind::Instance { gate: true, .. } => {
+                    self.error(
+                        file,
+                        name.range,
+                        format!(
+                            "`{}` is a gate instance, which has no instance in it ({text}) (§33.4.1.3)",
+                            name.text
+                        ),
+                    );
+                    return None;
+                }
+                SymbolKind::Instance { target: None, .. } => return None,
+                _ => {
+                    let what = match (&kind, self.symbols[symbol].members) {
+                        (SymbolKind::Scope | SymbolKind::ConditionalScope(_), Some(members))
+                            if self.scopes[members].kind == ScopeKind::GenerateBlock =>
+                        {
+                            "a generate block"
+                        }
+                        _ => kind.as_str(),
+                    };
+                    self.error(
+                        file,
+                        name.range,
+                        format!(
+                            "`{}` is {what}, not an instance ({text}) (§33.4.1.3)",
+                            name.text
+                        ),
+                    );
+                    return None;
+                }
+            }
+            self.config_reference(name, symbol, file, scope);
+            chain.push(element);
+        }
+        Some(chain)
+    }
+
+    /// A name of a configuration that resolved to `symbol`.
+    fn config_reference(
+        &mut self,
+        name: &CellName,
+        symbol: SymbolId,
+        file: FileId,
+        scope: ScopeId,
+    ) {
+        let Some(node) = &name.node else {
+            return;
+        };
+        self.references.push(Reference {
+            node: node.clone(),
+            scope,
+            file,
+            target: Some(Target::Symbol(symbol)),
+            instance: None,
+            sites: Vec::new(),
+        });
+    }
+
+    /// The symbol of the design element `element` at the compilation unit.
+    fn element_symbol(&self, element: ElementId) -> Option<SymbolId> {
+        self.definitions
+            .values()
+            .chain(self.scopes[self.unit].symbols.values())
+            .copied()
+            .find(|&symbol| self.symbols[symbol].kind == SymbolKind::Element(element))
+    }
+
+    fn element_of_symbol(&self, symbol: SymbolId) -> ElementId {
+        let SymbolKind::Element(element) = self.symbols[symbol].kind else {
+            unreachable!("a cell of a configuration is a design element")
+        };
+        element
+    }
+
+    /// The design element named `name` that a configuration may name as a
+    /// cell: a module, an interface, a program or a primitive of the
+    /// definitions name space, or one declared in the compilation unit
+    /// (§3.13, §33.2.1).
+    fn cell_named(&self, name: &str) -> Option<SymbolId> {
+        if let Some(&symbol) = self.definitions.get(name) {
+            return Some(symbol);
+        }
+        self.scopes[self.unit]
+            .symbols
+            .get(name)
+            .copied()
+            .filter(|&symbol| matches!(self.symbols[symbol].kind, SymbolKind::Element(_)))
+    }
+
+    /// The symbol of the configuration named `name`.
+    fn config_named(&self, name: &str) -> Option<SymbolId> {
+        let &symbol = self.scopes[self.unit].symbols.get(name)?;
+        matches!(self.symbols[symbol].kind, SymbolKind::Element(element) if self.elements[element].kind == ElementKind::Config)
+            .then_some(symbol)
+    }
+
+    fn texts(names: &[CellName]) -> Vec<String> {
+        names.iter().map(|name| name.text.clone()).collect()
+    }
+
     /// Whether `scope` is the body of a checker or a scope nested in one.
     fn written_in_a_checker(&self, scope: ScopeId) -> bool {
         self.element_of(scope)
@@ -3322,14 +4014,8 @@ impl Builder {
             for file in 0..self.files.len() {
                 let root = self.files[file].parse.syntax();
                 for item in root.children().collect::<Vec<_>>() {
-                    match item.kind() {
-                        CONFIG_DECL if self.wildcard_uses.is_none() => self.error(
-                            file,
-                            item.text_range(),
-                            "a configuration is not resolved by name resolution yet".to_owned(),
-                        ),
-                        MODULE_ITEM => self.walk(self.unit, file, &item),
-                        _ => {}
+                    if item.kind() == MODULE_ITEM {
+                        self.walk(self.unit, file, &item);
                     }
                 }
             }
