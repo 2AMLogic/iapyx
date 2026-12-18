@@ -71,6 +71,18 @@ differs the smaller byte is less, and a string that is a prefix of the
 other is less. Numeric operands require conversion to string before
 ordering.
 
+`inside` compares its operand with each member of its list by `==` and
+with each range by its two bounds (IEEE 1800-2017 §11.4.13). Integral
+operands are compared at the width of the widest, with the wildcard
+equality. Where the operand or a member is of the string type, each
+comparison is the one those operators make of the two operands, so a
+member or a bound they do not take is an error at it (`comparison_in`
+places the report where the operand of `inside` is not beside the member).
+The operand and the members are read as elements, nodes or string-literal
+tokens, since the parser wraps a literal operand in no node. `$bits` of a
+value of the string type reads the value, 8 for each of its characters
+(§20.6); the type alone has no size.
+
 Three things the differential run settled, and the code follows:
 
 1. **The signedness of the whole expression reaches every operand.** In
@@ -224,6 +236,11 @@ dimensions of the element, an integer atom type having the implicit range of
 its width (§6.3.2). A loop variable is an `int` of its loop alone, and its
 value at the end of a pass gives the next index. An empty loop variable skips
 its dimension, and a header that names none runs the body not at all.
+A `case` whose selector, or one of the expressions of an arm, is of the
+string type compares the selector with each of them in order by `==`, by
+their characters as `strings_equal` reads them, and runs the first arm
+that matches (IEEE 1800-2017 §12.5, §6.16); `casez` and `casex` read as
+`case`, a string having no don't-care bit.
 A statement that calls a method of a string that writes it, `s.putc(i, c);`
 or `void'(s.itoa(n));` (IEEE 1800-2017 §6.16.2, §6.16.11 to §6.16.15),
 gives the string it names, a variable of the function, an argument it
@@ -241,6 +258,7 @@ patterns that are neither positional nor keyed by an index, a member's
 name or a type (a pattern that mixes values with keys and
 values without, a type key written with a select), patterns,
 constants and `foreach` loops of dynamic, associative and queue types,
+a range in an arm of `case ... inside` in a constant function,
 classes, interfaces, tagged unions, randomize, and any name or type
 in another scope.
 

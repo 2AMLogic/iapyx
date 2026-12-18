@@ -609,6 +609,26 @@ impl Evaluator<'_> {
         rhs: &SyntaxElement,
         want: bool,
     ) -> Evaluated {
+        self.comparison_in(
+            kind,
+            lhs,
+            rhs,
+            lhs.text_range().cover(rhs.text_range()),
+            want,
+        )
+    }
+
+    /// [`Self::comparison`] with what it reports placed at `range`: the
+    /// operand of `inside` and a member of its list are compared without
+    /// standing beside each other.
+    pub(super) fn comparison_in(
+        &mut self,
+        kind: SyntaxKind,
+        lhs: &SyntaxElement,
+        rhs: &SyntaxElement,
+        range: TextRange,
+        want: bool,
+    ) -> Evaluated {
         let first_operand = self.value_of_element(lhs, SELF, false);
         let second_operand = self.value_of_element(rhs, SELF, false);
         let (first, second) = (&first_operand.ty, &second_operand.ty);
@@ -631,10 +651,11 @@ impl Evaluator<'_> {
             }
             let left = self.eval_element(lhs, SELF, want);
             let right = self.eval_element(rhs, SELF, want);
-            let as_string =
-                |value: Option<Value>| value.map(|value| value.convert_to(&DataType::String));
-            let value = match (as_string(left.value), as_string(right.value)) {
-                (Some(Value::Str(left)), Some(Value::Str(right))) => {
+            let value = match (
+                left.value.as_ref().and_then(string_of),
+                right.value.as_ref().and_then(string_of),
+            ) {
+                (Some(left), Some(right)) => {
                     let sign = compare(&left, &right, false);
                     Some(Bit::from_bool(match kind {
                         SyntaxKind::LT => sign < 0,
@@ -651,7 +672,7 @@ impl Evaluator<'_> {
         }
         if !numeric(first) || !numeric(second) {
             return self.error(
-                lhs.text_range().cover(rhs.text_range()),
+                range,
                 format!(
                     "`{}` needs integral or real operands, not `{first}` and `{second}`",
                     operator_name(kind)
@@ -669,7 +690,7 @@ impl Evaluator<'_> {
                     | SyntaxKind::NE
             ) {
                 return self.error(
-                    lhs.text_range().cover(rhs.text_range()),
+                    range,
                     format!(
                         "`{}` needs integral operands, and one is real",
                         operator_name(kind)
@@ -698,13 +719,10 @@ impl Evaluator<'_> {
         }
         let (Some(first_width), Some(second_width)) = (first.bit_width(), second.bit_width())
         else {
-            return self.error(lhs.text_range(), format!("`{first}` has no bits"));
+            return self.error(range, format!("`{first}` has no bits"));
         };
         let Ok(width) = checked_width(first_width.max(second_width), "the comparison") else {
-            return self.error(
-                lhs.text_range().cover(rhs.text_range()),
-                "the comparison is too wide",
-            );
+            return self.error(range, "the comparison is too wide");
         };
         let sign = signs_together(
             first.sign().unwrap_or_default(),
@@ -1399,6 +1417,27 @@ impl Evaluator<'_> {
     }
 }
 
+/// The characters a value is compared by beside a string, as `==` and the
+/// relational operators read it: a string as it stands and an integral
+/// value as an assignment to a string converts it (IEEE 1800-2017 §6.16).
+/// `None` for a value that gives no string.
+pub(super) fn string_of(value: &Value) -> Option<Vec<u8>> {
+    match value.convert_to(&DataType::String) {
+        Value::Str(bytes) => Some(bytes),
+        _ => None,
+    }
+}
+
+/// Whether two values are equal as `==` compares them beside a string, by
+/// their characters (IEEE 1800-2017 §6.16); `None` when either gives no
+/// string.
+pub(super) fn strings_equal(first: &Value, second: &Value) -> Option<bool> {
+    match (string_of(first), string_of(second)) {
+        (Some(first), Some(second)) => Some(compare(&first, &second, false) == 0),
+        _ => None,
+    }
+}
+
 /// A string literal, including one surrounded by grouping parentheses.
 fn is_string_literal(operand: &SyntaxElement) -> bool {
     let mut expr = match operand {
@@ -1441,10 +1480,11 @@ fn is_unsized_literal(operand: &SyntaxElement) -> bool {
     }
 }
 
-/// The operands of a concatenation or of a replication: the select the
-/// grammar lets follow one is read apart, and is not an operand (IEEE
-/// 1800-2017 Annex A.8.1).
-fn operands_of(node: &SyntaxNode) -> Vec<SyntaxElement> {
+/// The operands of a concatenation, of a replication or of `inside`: its
+/// nodes and its string literals, which are tokens. The select the grammar
+/// lets follow a concatenation or a replication is read apart, and is not
+/// an operand (IEEE 1800-2017 Annex A.8.1).
+pub(super) fn operands_of(node: &SyntaxNode) -> Vec<SyntaxElement> {
     operands(node)
         .into_iter()
         .filter(|operand| {
