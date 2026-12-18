@@ -1255,23 +1255,39 @@ fn read_operand(cx: &mut impl Constants, node: &SyntaxNode) -> (Value, bool) {
     }
 }
 
-/// IEEE 1800-2017 §11.4.12 joins the bits and §11.8.1 makes the vector
-/// unsigned. §11.3.4 describes result values. iapyx interprets the vector
-/// as two-state when every operand has a two-state type, so even a known
-/// value from a four-state operand makes the vector four-state.
-fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+/// The operands between the braces of `node`, a concatenation or the list
+/// a replication repeats: their bits, and whether every operand is of a
+/// two-state type. IEEE 1800-2017 §11.4.12 joins the bits and §11.8.1 makes
+/// the vector unsigned. §11.3.4 describes result values. iapyx interprets
+/// the vector as two-state when every operand has a two-state type, so even
+/// a known value from a four-state operand makes the vector four-state; a
+/// replication operand counts as four-state, as any operand that is not the
+/// name of a constant does. A replication with a count of zero has no bits
+/// and is ignored (§11.4.12.1; IEEE 1364-2005 §5.4): it is legal only with
+/// an operand of a positive size beside it, and it leaves the state type of
+/// the vector to the operands that remain. `list` names the construct the
+/// operands stand in, for a diagnostic.
+fn operands(
+    cx: &mut impl Constants,
+    node: &SyntaxNode,
+    list: &str,
+) -> Result<(Vec<Vec4>, bool), Value> {
     let mut parts: Vec<Vec4> = Vec::new();
     let mut two_state = true;
+    let mut zero_count: Option<SyntaxNode> = None;
     for operand in iapyx_syntax::ast::exprs(node) {
-        if operand.kind() == REPLICATION {
-            match replication(cx, &operand) {
-                Ok(Some((bits, replicated))) => {
+        if let Some(repeated) = replication_operand(&operand) {
+            match replication(cx, &repeated) {
+                Ok(Some((bits, _))) => {
                     parts.push(bits);
-                    two_state &= replicated;
+                    two_state = false;
                     continue;
                 }
-                Ok(None) => continue,
-                Err(value) => return value,
+                Ok(None) => {
+                    zero_count.get_or_insert(repeated);
+                    continue;
+                }
+                Err(value) => return Err(value),
             }
         }
         let (value, operand_two_state) = read_operand(cx, &operand);
@@ -1279,22 +1295,52 @@ fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
         match value {
             Value::Int(bits, _) => parts.push(bits),
             Value::Real(_) | Value::Str(_) => {
-                return unsupported(
+                return Err(unsupported(
                     cx,
                     &operand,
-                    "a real or a string operand in a concatenation",
-                )
+                    &format!("a real or a string operand in {list}"),
+                ))
             }
-            Value::Error => return Value::Error,
+            Value::Error => return Err(Value::Error),
             _ => {
-                return unsupported(
+                return Err(unsupported(
                     cx,
                     &operand,
-                    "an array or a type parameter operand in a concatenation",
-                )
+                    &format!("an array or a type parameter operand in {list}"),
+                ))
             }
         }
     }
+    if parts.iter().all(|part| part.width() == 0) {
+        if let Some(repeated) = zero_count {
+            return Err(unsupported(
+                cx,
+                &repeated,
+                "a replication with a zero count outside a concatenation with other operands",
+            ));
+        }
+    }
+    Ok((parts, two_state))
+}
+
+/// The replication an operand between the braces of a concatenation is,
+/// alone or in its parentheses and under the `EXPR` nodes the parser wraps
+/// an operand in; `None` for any other operand.
+fn replication_operand(node: &SyntaxNode) -> Option<SyntaxNode> {
+    let mut node = node.clone();
+    while matches!(node.kind(), EXPR | PAREN_EXPR) {
+        node = node.children().next()?;
+    }
+    (node.kind() == REPLICATION).then_some(node)
+}
+
+/// IEEE 1800-2017 §11.4.12 joins the operands into one vector, read as
+/// [`operands`] reads them, and the single select after it is applied.
+fn concat(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
+    let (parts, two_state) = match operands(cx, node, "a concatenation") {
+        Ok(read) => read,
+        Err(value) => return value,
+    };
     let Some(total) = width::concat(&parts.iter().map(Vec4::width).collect::<Vec<_>>()) else {
         return unsupported(cx, node, "a concatenation wider than 2^32 bits");
     };
@@ -1338,8 +1384,11 @@ fn selected(
 }
 
 /// `{n{...}}`: `Ok(None)` for a count of zero, which is legal inside a
-/// concatenation only. The bits come with whether every operand is of a
-/// two-state type, as a concatenation gives them.
+/// concatenation only, beside an operand of a positive size (IEEE
+/// 1800-2017 §11.4.12.1). The operands are read at any count, so one that
+/// is not integral is reported at a count of zero too. The bits come with
+/// whether every operand is of a two-state type, as a concatenation gives
+/// them.
 fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<(Vec4, bool)>, Value> {
     let count = node
         .children()
@@ -1356,12 +1405,12 @@ fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<(Vec
             ),
         });
     };
-    let Some(count) = count_bits
+    let positive_count = count_bits
         .to_u128()
         .and_then(|count| u32::try_from(count).ok())
-        .filter(|count| *count > 0)
-    else {
-        if !count_bits.is_two_state() || count_bits.width() > 32 {
+        .filter(|count| *count > 0);
+    if positive_count.is_none() {
+        if !count_bits.is_zero() {
             return Err(unsupported(
                 cx,
                 node,
@@ -1375,35 +1424,14 @@ fn replication(cx: &mut impl Constants, node: &SyntaxNode) -> Result<Option<(Vec
                 "a select of a replication with a zero count",
             ));
         }
-        return Ok(None);
-    };
+    }
     let Some(inner) = node.child_node(CONCAT) else {
         return Err(Value::Error);
     };
-    let mut parts: Vec<Vec4> = Vec::new();
-    let mut two_state = true;
-    for operand in iapyx_syntax::ast::exprs(&inner) {
-        let (value, operand_two_state) = read_operand(cx, &operand);
-        two_state &= operand_two_state;
-        match value {
-            Value::Int(bits, _) => parts.push(bits),
-            Value::Real(_) | Value::Str(_) => {
-                return Err(unsupported(
-                    cx,
-                    &operand,
-                    "a real or a string operand in a replication",
-                ))
-            }
-            Value::Error => return Err(Value::Error),
-            _ => {
-                return Err(unsupported(
-                    cx,
-                    &operand,
-                    "an array or a type parameter operand in a replication",
-                ))
-            }
-        }
-    }
+    let (parts, two_state) = operands(cx, &inner, "a replication")?;
+    let Some(count) = positive_count else {
+        return Ok(None);
+    };
     let unit = width::concat(&parts.iter().map(Vec4::width).collect::<Vec<_>>());
     let total = unit.and_then(|unit| width::replication(unit, count));
     match total {
