@@ -367,13 +367,15 @@ pub(super) fn body_expressions(function: &ast::FunctionDecl, nested: &[String]) 
             continue;
         }
         if ast::is_expr(&node) {
-            let held = node.descendants().any(|inner| {
-                matches!(inner.kind(), ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM)
-                    || (inner.kind() == PATH_EXPR
-                        && inner
-                            .child_text(PATH_NAME)
-                            .is_some_and(|name| nested.iter().any(|n| n == identifier_key(name))))
-            });
+            let held = std::iter::once(node.clone())
+                .chain(node.descendants())
+                .any(|inner| {
+                    matches!(inner.kind(), ASSIGN_PATTERN | TYPE_EXPR | PATTERN_ITEM)
+                        || (inner.kind() == PATH_EXPR
+                            && inner.child_text(PATH_NAME).is_some_and(|name| {
+                                nested.iter().any(|n| n == identifier_key(name))
+                            }))
+                });
             if !held {
                 roots.push(node);
             }

@@ -8300,4 +8300,35 @@ fn an_untaken_constant_call_types_the_expressions_of_the_bodies_it_references() 
     );
     assert!(found.diagnostics.is_empty(), "{}", found.render());
     assert_eq!(top_parameter(&found, "Q"), Some(Const::int(42, 32, true)));
+
+    // A loop or block local can be the entire expression in a step,
+    // selector, or condition.
+    for (body, expected) in [
+        (
+            "int acc = 0; for (int i = 0; i < 3; i++) acc += i; return acc;",
+            3,
+        ),
+        (
+            "for (int i = 0; i < 1;) case (i)
+               0: return 7; default: return 8;
+             endcase
+             return 9;",
+            7,
+        ),
+        ("begin int j = 1; while (j) return 5; end return 0;", 5),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+               function automatic int f(); {body} endfunction
+               localparam Q = 1 ? 42 : f();
+               localparam R = f();
+             endmodule"
+        ));
+        assert!(found.diagnostics.is_empty(), "{body}: {}", found.render());
+        assert_eq!(top_parameter(&found, "Q"), Some(Const::int(42, 32, true)));
+        assert_eq!(
+            top_parameter(&found, "R"),
+            Some(Const::int(expected, 32, true))
+        );
+    }
 }
