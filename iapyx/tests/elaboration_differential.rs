@@ -3826,11 +3826,20 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
             Err(error) => panic!("{name}: iapyx reports a parse error: {error}"),
             Ok(lines) => panic!("{name}: iapyx accepted the program: {lines:?}"),
         }
-        if let Ok(printed) = run_iverilog(&source, work.path(), 10 + index) {
-            panic!("{name}: iverilog accepted the program: {printed}");
-        }
-        if let Err(error) = lint("verilator", &source) {
-            panic!("{name}: {error}");
+        for (simulator, _path, version) in &references {
+            if *simulator == "iverilog" {
+                match run_iverilog(&source, work.path(), 10 + index) {
+                    Ok(printed) => {
+                        panic!("{name}: iverilog {version} accepted the program: {printed}")
+                    }
+                    Err(error) => assert!(
+                        error.starts_with("iverilog rejected the program"),
+                        "{name}: iverilog {version} did not reject the program: {error}"
+                    ),
+                }
+            } else if let Err(error) = lint("verilator", &source) {
+                panic!("{name}: verilator {version}: {error}");
+            }
         }
     }
 
@@ -3889,18 +3898,26 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
     );
     let source = work.path().join("two.sv");
     fs::write(&source, two).expect("the source");
-    assert!(
-        run_iverilog(&source, work.path(), 30)
-            .unwrap_err()
-            .contains("syntax error"),
-        "Icarus Verilog reads a `for` header with two declarations"
-    );
-    assert_eq!(
-        lines(&run_verilator(&source, work.path(), 30).unwrap()),
-        (0..10)
-            .map(|index| format!("ik {index} 10"))
-            .collect::<Vec<String>>()
-    );
+    for (simulator, _path, version) in &references {
+        if *simulator == "iverilog" {
+            let error = run_iverilog(&source, work.path(), 30).unwrap_err();
+            assert!(
+                error.starts_with("iverilog rejected the program")
+                    && error.contains("syntax error"),
+                "Icarus Verilog {version} reads a `for` header with two declarations: {error}"
+            );
+        } else {
+            let printed = run_verilator(&source, work.path(), 30)
+                .unwrap_or_else(|error| panic!("verilator {version}: {error}"));
+            assert_eq!(
+                lines(&printed),
+                (0..10)
+                    .map(|index| format!("ik {index} 10"))
+                    .collect::<Vec<String>>(),
+                "verilator {version}"
+            );
+        }
+    }
 
     // Read as Verilog-2005, a declaration assignment in a block and a
     // declaration in a block without a name are errors (IEEE 1364-2005
@@ -3936,34 +3953,40 @@ fn block_and_loop_declarations_are_read_as_the_references_read_them() {
         assert_eq!(elaborated.diagnostics.len(), 1, "{}", elaborated.render());
         let source = work.path().join(format!("verilog{index}.v"));
         fs::write(&source, program).expect("the source");
-        let compiled = Command::new("iverilog")
-            .args(["-g2005", "-s", "top", "-o"])
-            .arg(work.path().join(format!("verilog{index}.vvp")))
-            .arg(&source)
-            .output()
-            .expect("run Icarus Verilog");
-        let printed = String::from_utf8_lossy(&compiled.stderr);
-        assert!(
-            !compiled.status.success() && printed.contains(refusal),
-            "Icarus Verilog reads a form of IEEE 1800 as Verilog-2005 otherwise: {printed}"
-        );
-        let linted = Command::new("verilator")
-            .args([
-                "--lint-only",
-                "--default-language",
-                "1364-2005",
-                "-Wno-fatal",
-                "--top-module",
-                "top",
-            ])
-            .arg(&source)
-            .output()
-            .expect("run Verilator");
-        assert!(
-            linted.status.success(),
-            "Verilator 5.054 refuses a form as 1364-2005 that `elaboration-coverage.md` records it \
-             reads: {}",
-            String::from_utf8_lossy(&linted.stderr)
-        );
+        for (simulator, _path, version) in &references {
+            if *simulator == "iverilog" {
+                let compiled = Command::new("iverilog")
+                    .args(["-g2005", "-s", "top", "-o"])
+                    .arg(work.path().join(format!("verilog{index}.vvp")))
+                    .arg(&source)
+                    .output()
+                    .expect("run Icarus Verilog");
+                let printed = String::from_utf8_lossy(&compiled.stderr);
+                assert!(
+                    !compiled.status.success() && printed.contains(refusal),
+                    "Icarus Verilog {version} reads a form of IEEE 1800 as Verilog-2005 \
+                     otherwise: {printed}"
+                );
+            } else {
+                let linted = Command::new("verilator")
+                    .args([
+                        "--lint-only",
+                        "--default-language",
+                        "1364-2005",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ])
+                    .arg(&source)
+                    .output()
+                    .expect("run Verilator");
+                assert!(
+                    linted.status.success(),
+                    "Verilator {version} refuses a form as 1364-2005 that \
+                     `elaboration-coverage.md` records it reads: {}",
+                    String::from_utf8_lossy(&linted.stderr)
+                );
+            }
+        }
     }
 }
