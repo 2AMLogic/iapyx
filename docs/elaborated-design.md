@@ -179,8 +179,14 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   four-state behavior (§5.7), including when selected by a min:typ:max
   expression or kept by a signing cast. An operand is also four-state if its
   evaluation produces an unknown bit that a later operation may mask, or if
-  the scope reports its call, since its type is then not read. The typing
-  layer reads the same operands by the same rule, which
+  the scope reports its call, since its type is then not read. A
+  conditional evaluates the branch its condition selects when the condition
+  is known, so the branch left produces no unknown bit (IEEE 1800 §11.4.11);
+  it is still read for its diagnostics and for the width and the signedness
+  of the result. A parameter with no written type has the state of its
+  value's type (IEEE 1800 §6.20.2), two-state when that type is and the
+  value holds no unknown bit, and four-state otherwise. The typing layer
+  reads the same operands by the same rule, which
   [typing-coverage.md](typing-coverage.md#a-select-after-a-concatenation-or-a-replication)
   states. Icarus Verilog 13.0 reads `x` for an out-of-range
   select of a two-state named constant too, and Verilator 5.054 stops with
