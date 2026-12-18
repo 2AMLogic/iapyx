@@ -2,10 +2,16 @@
 
 import json
 import os
+import signal
 import sys
+import time
 import unittest
 
-from support import REPO, TINY, CorpusCase, design, manifest, recorded
+from support import REPO, SCRIPT, TINY, CorpusCase, design, manifest, recorded
+from testsupport import assert_cli_cancellation
+
+CHILD_DELAY = 2
+MARGIN = 0.3
 
 
 class Run(CorpusCase):
@@ -101,6 +107,28 @@ class Run(CorpusCase):
         result = self.run_fake(path, "--json", "--timeout", "2", env={"FAKE_HANG": "1"})
         self.assertEqual(result.returncode, 1)
         self.assertEqual(json.loads(result.stdout)["tiny"]["icarus"]["reason"], "timed out or crashed")
+
+    def test_a_simulator_that_leaves_a_child_behind_takes_it_down_at_the_timeout(self):
+        path = self.fetched()
+        marker = self.tmp / "late"
+        launched = time.monotonic()
+        result = self.run_fake(path, "--json", "--timeout", "1", env={"FAKE_CHILD": str(marker)})
+        time.sleep(max(0, launched + CHILD_DELAY + MARGIN - time.monotonic()))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["tiny"]["icarus"]["reason"], "timed out or crashed")
+        self.assertIn("started", (self.home / "build" / "tiny" / "icarus.log").read_text())
+        self.assertFalse(marker.exists())
+
+    def test_external_cancellation_takes_down_the_simulator_group(self):
+        path = self.fetched()
+        environment = {k: v for k, v in os.environ.items() if not k.startswith("IAPYX_CORPUS_")}
+        environment.update(IAPYX_CORPUS_HOME=str(self.home), IAPYX_CORPUS_SIM_BIN=str(self.sims))
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(signal=signum):
+                assert_cli_cancellation(
+                    self, SCRIPT, ["run", "--manifest", str(path), "--sim", "icarus", "--timeout", "30"],
+                    environment, self.sims, signum,
+                )
 
     def test_ci_requires_enough_designs_under_both(self):
         entries = self.fetched_entries(design(), design(name="second"))
