@@ -8,7 +8,7 @@ use iapyx_syntax::{SyntaxElement, SyntaxKind, SyntaxNode};
 use iapyx_value::{Bit, Sign, Vec4};
 
 use crate::typing::constructs::flag;
-use crate::typing::data_type::{DataType, RealType, VectorType};
+use crate::typing::data_type::{DataType, ElementType, RealType, VectorType};
 use crate::typing::evaluator::{checked_width, Context, Evaluated, Evaluator, SELF};
 use crate::typing::expr::{
     class_of, integral_bits, real_of, signs_together, truth_of, wildcard_eq, Class, Index,
@@ -17,8 +17,9 @@ use crate::typing::value::Value;
 
 /// The type of `i ? j : k`: a real when a branch is one, a string when both
 /// are, and else the wider branch with the signedness of both (Table 5-22:
-/// `max(L(j), L(k))`).
-fn type_of_branches(if_true: &DataType, if_false: &DataType) -> DataType {
+/// `max(L(j), L(k))`), of a two-state element when the condition and each
+/// branch give a two-state type to the result.
+fn type_of_branches(if_true: &DataType, if_false: &DataType, two_state: bool) -> DataType {
     if if_true.is_real() || if_false.is_real() {
         return real_result(if_true, if_false);
     }
@@ -33,13 +34,29 @@ fn type_of_branches(if_true: &DataType, if_false: &DataType) -> DataType {
         if_true.sign().unwrap_or_default(),
         if_false.sign().unwrap_or_default(),
     );
-    DataType::Vector(VectorType::of_width(
+    DataType::vector_of(
         if_true
             .bit_width()
             .unwrap_or(0)
             .max(if_false.bit_width().unwrap_or(0)),
         sign,
-    ))
+        two_state,
+    )
+}
+
+/// The type of an integral operator's result, `width` bits wide: a `bit`
+/// vector when each operand is of an integral two-state type, and a `logic`
+/// vector otherwise (IEEE 1800-2017 §6.11.2, §11.3.4). A number literal is
+/// of a four-state type whatever its digits (§5.7), so `a + 8'd0` is of a
+/// four-state type where `a + b` over two two-state operands is not.
+fn result_vector(width: u32, sign: Sign, operands: [&DataType; 2]) -> DataType {
+    DataType::vector_of(
+        width,
+        sign,
+        operands
+            .iter()
+            .all(|ty| ty.is_integral() && ty.is_two_state()),
+    )
 }
 
 /// Whether a type takes part in arithmetic: an integral or a real.
@@ -76,21 +93,22 @@ fn real_number(value: &Option<Value>) -> Option<f64> {
 #[derive(Clone, Copy)]
 pub(super) enum Operand<'a> {
     Expression(&'a SyntaxElement),
-    Value(&'a DataType, &'a Value, TextRange),
+    Value(&'a DataType, Option<&'a Value>, TextRange),
 }
 
 impl Operand<'_> {
-    fn ty(self, evaluator: &mut Evaluator<'_>) -> DataType {
+    /// The operand typed on its own, in the state an operator reads it.
+    fn typed(self, evaluator: &mut Evaluator<'_>) -> Evaluated {
         match self {
-            Self::Expression(expression) => evaluator.element_type(expression),
-            Self::Value(ty, _, _) => ty.clone(),
+            Self::Expression(expression) => evaluator.value_of_element(expression, SELF, false),
+            Self::Value(ty, value, _) => Evaluated::new(ty.clone(), value.cloned()),
         }
     }
 
     fn eval(self, evaluator: &mut Evaluator<'_>, ctx: Context) -> Evaluated {
         match self {
             Self::Expression(expression) => evaluator.eval_element(expression, ctx, true),
-            Self::Value(ty, value, _) => Evaluated::new(ty.clone(), Some(value.clone())),
+            Self::Value(ty, value, _) => Evaluated::new(ty.clone(), value.cloned()),
         }
     }
 
@@ -181,7 +199,8 @@ impl Evaluator<'_> {
             };
             Value::Int(bits, sign)
         });
-        Evaluated::new(evaluated.ty, value)
+        let two_state = evaluated.operand_two_state();
+        Evaluated::new(evaluated.ty, value).computed(two_state)
     }
 
     /// A reduction gives one bit from a self-determined operand.
@@ -207,7 +226,7 @@ impl Evaluator<'_> {
             "^" => bits.reduce_xor(),
             _ => bits.reduce_xnor(),
         });
-        flag(bit)
+        flag(bit, evaluated.operand_two_state())
     }
 
     /// `!` reads the truth of any operand a condition may read.
@@ -231,6 +250,7 @@ impl Evaluator<'_> {
                 .value
                 .as_ref()
                 .map(|value| truth_of(value).map_or(Bit::X, |truth| Bit::from_bool(!truth))),
+            evaluated.operand_two_state(),
         )
     }
 
@@ -260,6 +280,11 @@ impl Evaluator<'_> {
                 "this token is not a binary operator here",
             );
         };
+        // A type reference stands as an operand of `==` or `!=` alone,
+        // compared with another (IEEE 1800-2017 §6.23).
+        if let Some(evaluated) = self.type_comparison(node, kind, lhs, rhs, want) {
+            return evaluated;
+        }
         match class_of(kind) {
             Some(Class::Arithmetic | Class::Bitwise) => self.arithmetic(
                 kind,
@@ -282,27 +307,45 @@ impl Evaluator<'_> {
         }
     }
 
-    /// Evaluate the binary operation of a compound assignment or increment,
-    /// then convert its result for storage.
+    /// Check the binary operation of a compound assignment or increment.
+    /// When a value is wanted, evaluate and convert the result for storage.
     pub(super) fn assignment_operator(
         &mut self,
         kind: SyntaxKind,
         lhs: Operand<'_>,
         rhs: Operand<'_>,
         target: &DataType,
-    ) -> Option<Value> {
+        want: bool,
+    ) -> Result<Option<Value>, ()> {
         let ctx = Context::of_target(target);
         let result = match class_of(kind) {
-            Some(Class::Arithmetic | Class::Bitwise) => self.arithmetic(kind, lhs, rhs, ctx, true),
-            Some(Class::Shift) => self.shift(kind, lhs, rhs, ctx, true),
+            Some(Class::Arithmetic | Class::Bitwise) => self.arithmetic(kind, lhs, rhs, ctx, want),
+            Some(Class::Shift) => self.shift(kind, lhs, rhs, ctx, want),
             _ => unreachable!("assignment operators use arithmetic, bitwise or shift operators"),
         };
-        result.value.map(|value| value.convert_to(target))
+        if result.ty == DataType::Error {
+            return Err(());
+        }
+        if result.incompatible_assignment(target, want) {
+            self.diags.error(
+                lhs.range().cover(rhs.range()),
+                format!(
+                    "the result of `{}` has type `{}`, and the target has type `{target}`",
+                    operator_name(kind),
+                    result.ty
+                ),
+            );
+            return Err(());
+        }
+        Ok(result.value.map(|value| value.convert_to(target)))
     }
 
     /// `+ - * / % & | ^ ~^ ^~`: the operands are evaluated at the width of
     /// the context and the widest operand, with the signedness of both
-    /// (Table 5-22: `max(L(i), L(j))`).
+    /// (Table 5-22: `max(L(i), L(j))`). The result has a two-state type when
+    /// each operand is of a two-state type, and it gives a two-state type to
+    /// the expression it stands in when each operand gives it one and the
+    /// value holds no unknown bit.
     fn arithmetic(
         &mut self,
         kind: SyntaxKind,
@@ -311,12 +354,13 @@ impl Evaluator<'_> {
         ctx: Context,
         want: bool,
     ) -> Evaluated {
-        let first = lhs.ty(self);
-        let second = rhs.ty(self);
-        if first == DataType::Error || second == DataType::Error {
+        let first_operand = lhs.typed(self);
+        let second_operand = rhs.typed(self);
+        let (first, second) = (&first_operand.ty, &second_operand.ty);
+        if first == &DataType::Error || second == &DataType::Error {
             return Self::poison();
         }
-        if !numeric(&first) || !numeric(&second) {
+        if !numeric(first) || !numeric(second) {
             return self.error(
                 lhs.range().cover(rhs.range()),
                 format!(
@@ -336,7 +380,7 @@ impl Evaluator<'_> {
                 );
             }
             if !want {
-                return Evaluated::new(real_result(&first, &second), None);
+                return Evaluated::new(real_result(first, second), None);
             }
             let left = lhs.eval(self, SELF);
             let right = rhs.eval(self, SELF);
@@ -353,7 +397,7 @@ impl Evaluator<'_> {
                 })),
                 _ => None,
             };
-            return Evaluated::new(real_result(&first, &second), value);
+            return Evaluated::new(real_result(first, second), value);
         }
         let (Some(first_width), Some(second_width)) = (first.bit_width(), second.bit_width())
         else {
@@ -366,11 +410,10 @@ impl Evaluator<'_> {
             first.sign().unwrap_or_default(),
             second.sign().unwrap_or_default(),
         );
+        let ty = result_vector(width, own_sign, [first, second]);
         if !want {
-            return Evaluated::new(
-                DataType::Vector(VectorType::of_width(width, own_sign)),
-                None,
-            );
+            return Evaluated::new(ty, None)
+                .computed(first_operand.operand_two_state() && second_operand.operand_two_state());
         }
         // The type is signed when both operands are; the evaluation takes the
         // signedness of the whole expression the operator is in (§5.5.1).
@@ -409,14 +452,12 @@ impl Evaluator<'_> {
             }
             _ => None,
         };
-        Evaluated::new(
-            DataType::Vector(VectorType::of_width(width, own_sign)),
-            value,
-        )
+        Evaluated::new(ty, value).computed(left.operand_two_state() && right.operand_two_state())
     }
 
     /// `i ** j`: the base is context-determined and the exponent is
-    /// self-determined (Table 5-22: `L(i)`).
+    /// self-determined (Table 5-22: `L(i)`). The result has a two-state type
+    /// when the base and the exponent are of two-state types.
     fn power(
         &mut self,
         lhs: &SyntaxElement,
@@ -424,12 +465,13 @@ impl Evaluator<'_> {
         ctx: Context,
         want: bool,
     ) -> Evaluated {
-        let first = self.element_type(lhs);
-        let second = self.element_type(rhs);
-        if first == DataType::Error || second == DataType::Error {
+        let first_operand = self.value_of_element(lhs, SELF, false);
+        let second_operand = self.value_of_element(rhs, SELF, false);
+        let (first, second) = (&first_operand.ty, &second_operand.ty);
+        if first == &DataType::Error || second == &DataType::Error {
             return Self::poison();
         }
-        if !numeric(&first) || !numeric(&second) {
+        if !numeric(first) || !numeric(second) {
             return self.error(
                 lhs.text_range().cover(rhs.text_range()),
                 format!("`**` needs integral or real operands, not `{first}` and `{second}`"),
@@ -437,7 +479,7 @@ impl Evaluator<'_> {
         }
         if first.is_real() || second.is_real() {
             if !want {
-                return Evaluated::new(real_result(&first, &second), None);
+                return Evaluated::new(real_result(first, second), None);
             }
             let left = self.eval_element(lhs, SELF, want);
             let right = self.eval_element(rhs, SELF, want);
@@ -445,18 +487,17 @@ impl Evaluator<'_> {
                 (Some(left), Some(right)) => Some(Value::Real(left.powf(right))),
                 _ => None,
             };
-            return Evaluated::new(real_result(&first, &second), value);
+            return Evaluated::new(real_result(first, second), value);
         }
         let Some(width) = first.bit_width() else {
             return self.error(lhs.text_range(), format!("`{first}` has no bits"));
         };
         let own_sign = first.sign().unwrap_or_default();
         let exponent_sign = second.sign().unwrap_or_default();
+        let ty = result_vector(width, own_sign, [first, second]);
         if !want {
-            return Evaluated::new(
-                DataType::Vector(VectorType::of_width(width, own_sign)),
-                None,
-            );
+            return Evaluated::new(ty, None)
+                .computed(first_operand.operand_two_state() && second_operand.operand_two_state());
         }
         let sign = ctx.sign.unwrap_or(own_sign);
         let at = Context {
@@ -481,14 +522,13 @@ impl Evaluator<'_> {
             }
             _ => None,
         };
-        Evaluated::new(
-            DataType::Vector(VectorType::of_width(width, own_sign)),
-            value,
-        )
+        Evaluated::new(ty, value).computed(left.operand_two_state() && right.operand_two_state())
     }
 
     /// `i << j`, `i >> j`, `i <<< j` and `i >>> j`: the value is
     /// context-determined and the amount self-determined (Table 5-22: `L(i)`).
+    /// The result has a two-state type when the value and the amount are of
+    /// two-state types.
     fn shift(
         &mut self,
         kind: SyntaxKind,
@@ -497,9 +537,10 @@ impl Evaluator<'_> {
         ctx: Context,
         want: bool,
     ) -> Evaluated {
-        let first = lhs.ty(self);
-        let second = rhs.ty(self);
-        if first == DataType::Error || second == DataType::Error {
+        let first_operand = lhs.typed(self);
+        let second_operand = rhs.typed(self);
+        let (first, second) = (&first_operand.ty, &second_operand.ty);
+        if first == &DataType::Error || second == &DataType::Error {
             return Self::poison();
         }
         if !first.is_integral() || !second.is_integral() {
@@ -515,11 +556,10 @@ impl Evaluator<'_> {
             return self.error(lhs.range(), format!("`{first}` has no bits"));
         };
         let own_sign = first.sign().unwrap_or_default();
+        let ty = result_vector(width, own_sign, [first, second]);
         if !want {
-            return Evaluated::new(
-                DataType::Vector(VectorType::of_width(width, own_sign)),
-                None,
-            );
+            return Evaluated::new(ty, None)
+                .computed(first_operand.operand_two_state() && second_operand.operand_two_state());
         }
         // `>>>` fills with the sign bit when the whole expression is signed;
         // in an unsigned one it is a logical shift (§5.1.10).
@@ -549,15 +589,13 @@ impl Evaluator<'_> {
             }
             _ => None,
         };
-        Evaluated::new(
-            DataType::Vector(VectorType::of_width(width, own_sign)),
-            value,
-        )
+        Evaluated::new(ty, value).computed(left.operand_two_state() && right.operand_two_state())
     }
 
     /// `< <= > >= == != === !== ==? !=?`: one bit, from operands evaluated
     /// at the width of the wider one, outside the context (Table 5-22: one
-    /// bit).
+    /// bit). The bit is `bit` when each operand is of a two-state type, and
+    /// `logic` otherwise, as it is for a real or a string operand.
     fn comparison(
         &mut self,
         kind: SyntaxKind,
@@ -565,13 +603,14 @@ impl Evaluator<'_> {
         rhs: &SyntaxElement,
         want: bool,
     ) -> Evaluated {
-        let first = self.element_type(lhs);
-        let second = self.element_type(rhs);
-        if first == DataType::Error || second == DataType::Error {
+        let first_operand = self.value_of_element(lhs, SELF, false);
+        let second_operand = self.value_of_element(rhs, SELF, false);
+        let (first, second) = (&first_operand.ty, &second_operand.ty);
+        if first == &DataType::Error || second == &DataType::Error {
             return Self::poison();
         }
-        if (first == DataType::String && (second == DataType::String || second.is_integral()))
-            || (second == DataType::String && first.is_integral())
+        if (*first == DataType::String && (*second == DataType::String || second.is_integral()))
+            || (*second == DataType::String && first.is_integral())
         {
             if !matches!(kind, SyntaxKind::EQ2 | SyntaxKind::NE) {
                 return self.error(
@@ -583,7 +622,7 @@ impl Evaluator<'_> {
                 );
             }
             if !want {
-                return flag(None);
+                return flag(None, false);
             }
             let left = self.eval_element(lhs, SELF, want);
             let right = self.eval_element(rhs, SELF, want);
@@ -600,9 +639,9 @@ impl Evaluator<'_> {
                 }
                 _ => None,
             };
-            return flag(value);
+            return flag(value, false);
         }
-        if !numeric(&first) || !numeric(&second) {
+        if !numeric(first) || !numeric(second) {
             return self.error(
                 lhs.text_range().cover(rhs.text_range()),
                 format!(
@@ -630,7 +669,7 @@ impl Evaluator<'_> {
                 );
             }
             if !want {
-                return flag(None);
+                return flag(None, false);
             }
             let left = self.eval_element(lhs, SELF, want);
             let right = self.eval_element(rhs, SELF, want);
@@ -647,7 +686,7 @@ impl Evaluator<'_> {
                 }
                 _ => Some(Bit::X),
             };
-            return flag(value);
+            return flag(value, false);
         }
         let (Some(first_width), Some(second_width)) = (first.bit_width(), second.bit_width())
         else {
@@ -664,7 +703,10 @@ impl Evaluator<'_> {
             second.sign().unwrap_or_default(),
         );
         if !want {
-            return flag(None);
+            return flag(
+                None,
+                first_operand.operand_two_state() && second_operand.operand_two_state(),
+            );
         }
         let at = Context {
             width: Some(width),
@@ -699,10 +741,11 @@ impl Evaluator<'_> {
             }
             _ => None,
         };
-        flag(bit)
+        flag(bit, left.operand_two_state() && right.operand_two_state())
     }
 
     /// `&& || -> <->`: one bit, from the truth of self-determined operands.
+    /// The bit is `bit` when each operand is of a two-state type.
     fn logical(
         &mut self,
         kind: SyntaxKind,
@@ -710,12 +753,13 @@ impl Evaluator<'_> {
         rhs: &SyntaxElement,
         want: bool,
     ) -> Evaluated {
-        let first = self.element_type(lhs);
-        let second = self.element_type(rhs);
-        if first == DataType::Error || second == DataType::Error {
+        let first_operand = self.value_of_element(lhs, SELF, false);
+        let second_operand = self.value_of_element(rhs, SELF, false);
+        let (first, second) = (&first_operand.ty, &second_operand.ty);
+        if first == &DataType::Error || second == &DataType::Error {
             return Self::poison();
         }
-        if !truthful(&first) || !truthful(&second) {
+        if !truthful(first) || !truthful(second) {
             return self.error(
                 lhs.text_range().cover(rhs.text_range()),
                 format!(
@@ -725,7 +769,10 @@ impl Evaluator<'_> {
             );
         }
         if !want {
-            return flag(None);
+            return flag(
+                None,
+                first_operand.operand_two_state() && second_operand.operand_two_state(),
+            );
         }
         let left = self.eval_element(lhs, SELF, want);
         let right = self.eval_element(rhs, SELF, want);
@@ -733,8 +780,9 @@ impl Evaluator<'_> {
             return Self::poison();
         }
         if left.value.is_none() || right.value.is_none() {
-            return flag(None);
+            return flag(None, left.operand_two_state() && right.operand_two_state());
         }
+        let two_state = left.operand_two_state() && right.operand_two_state();
         let (left, right) = (
             left.value.as_ref().and_then(truth_of),
             right.value.as_ref().and_then(truth_of),
@@ -760,13 +808,16 @@ impl Evaluator<'_> {
                 _ => None,
             },
         };
-        flag(Some(decided.map_or(Bit::X, Bit::from_bool)))
+        flag(Some(decided.map_or(Bit::X, Bit::from_bool)), two_state)
     }
 
     // ---- conditional (IEEE 1364-2005 §5.1.8; IEEE 1800-2017 §11.4.11) ----
 
     /// `i ? j : k`: the condition is self-determined; the branches take the
     /// width of the wider one and the context (Table 5-22: `max(L(j), L(k))`).
+    /// The result has a two-state type when the condition and each branch
+    /// are of two-state types, and gives a two-state type to the expression
+    /// it stands in when each of the three gives it one.
     pub(crate) fn conditional(
         &mut self,
         conditional: &ast::ConditionalExpr,
@@ -781,9 +832,14 @@ impl Evaluator<'_> {
                 "the conditional operator needs a condition and two branches",
             );
         };
-        let condition_type = self.element_type(condition);
-        let true_type = self.element_type(if_true);
-        let false_type = self.element_type(if_false);
+        let condition_operand = self.value_of_element(condition, SELF, false);
+        let true_operand = self.value_of_element(if_true, SELF, false);
+        let false_operand = self.value_of_element(if_false, SELF, false);
+        let typed_two_state = condition_operand.operand_two_state()
+            && true_operand.operand_two_state()
+            && false_operand.operand_two_state();
+        let (condition_type, true_type, false_type) =
+            (condition_operand.ty, true_operand.ty, false_operand.ty);
         if [&condition_type, &true_type, &false_type].contains(&&DataType::Error) {
             return Self::poison();
         }
@@ -808,9 +864,9 @@ impl Evaluator<'_> {
             let ty = if aggregate {
                 true_type
             } else {
-                type_of_branches(&true_type, &false_type)
+                type_of_branches(&true_type, &false_type, typed_two_state)
             };
-            return Evaluated::new(ty, None);
+            return Evaluated::new(ty, None).computed(typed_two_state);
         }
         let condition = self.eval_element(condition, SELF, want);
         if condition.ty == DataType::Error {
@@ -882,11 +938,9 @@ impl Evaluator<'_> {
             true_type.sign().unwrap_or_default(),
             false_type.sign().unwrap_or_default(),
         );
+        let vector = result_vector(width, own_sign, [&true_type, &false_type]);
         if !want {
-            return Evaluated::new(
-                DataType::Vector(VectorType::of_width(width, own_sign)),
-                None,
-            );
+            return Evaluated::new(vector, None).computed(typed_two_state);
         }
         let sign = ctx.sign.unwrap_or(own_sign);
         let at = Context {
@@ -919,9 +973,13 @@ impl Evaluator<'_> {
         let result = if matches!(true_type, DataType::Enum(_)) && true_type == false_type {
             true_type
         } else {
-            DataType::Vector(VectorType::of_width(width, own_sign))
+            vector
         };
-        Evaluated::new(result, value)
+        // A branch the condition does not select is typed and not run, so an
+        // unknown bit that only its evaluation would produce is not seen.
+        Evaluated::new(result, value).computed(
+            condition.operand_two_state() && left.operand_two_state() && right.operand_two_state(),
+        )
     }
 
     /// A branch of `?:`: run when `run` is set, and only typed otherwise, so a
@@ -933,21 +991,20 @@ impl Evaluator<'_> {
     // ---- concatenation and replication (§5.1.9, §5.1.10; §11.4.12) ----
 
     /// `{i, ..., j}`: every operand is self-determined and sized; the width
-    /// is their sum and the result unsigned (Table 5-22).
-    pub(crate) fn concat(
-        &mut self,
-        concat: &SyntaxNode,
-        zero_replication: bool,
-        want: bool,
-    ) -> Evaluated {
+    /// is their sum and the result unsigned (Table 5-22). The one select
+    /// after it (IEEE 1800-2017 Annex A.8.1) reads the operands as one
+    /// unsigned vector (§11.4.12), as a select reads a constant of a name
+    /// (§11.5.1).
+    pub(crate) fn concat(&mut self, concat: &SyntaxNode, ctx: Context, want: bool) -> Evaluated {
         let node = concat;
-        let operands = operands(node);
+        let operands = operands_of(node);
         let at = Context {
-            zero_replication,
+            zero_replication: ctx.zero_replication,
             ..SELF
         };
         let mut width = 0u32;
         let mut parts = Vec::with_capacity(operands.len());
+        let mut element = ElementType::Bit;
         let mut known = true;
         for operand in &operands {
             if is_unsized_literal(operand) {
@@ -961,6 +1018,14 @@ impl Evaluator<'_> {
                 return Self::poison();
             }
             let Some(part) = evaluated.ty.bit_width() else {
+                if evaluated.ty == DataType::String {
+                    // Both references read a string operand as its
+                    // characters (IEEE 1800-2017 §6.16, §11.4.12), a form
+                    // iapyx has yet to read: not an error of the design, and
+                    // reported as elaboration reports it, at the operand.
+                    return self
+                        .unsupported(operand.text_range(), "a string operand in a concatenation");
+                }
                 return self.error(
                     operand.text_range(),
                     format!(
@@ -973,6 +1038,12 @@ impl Evaluator<'_> {
                 return self.error(node.text_range(), "the concatenation is too wide");
             };
             width = sum;
+            // The state of the vector is the state each operand gives it,
+            // as `concatenated_two_state` reads it; a number literal standing
+            // as an operand is four-state whatever its digits.
+            if !evaluated.concatenated_two_state() {
+                element = ElementType::Logic;
+            }
             match bits_of(&evaluated.value) {
                 Some(bits) => parts.push(bits),
                 None => known = false,
@@ -984,22 +1055,28 @@ impl Evaluator<'_> {
                 Sign::Unsigned,
             )
         });
-        Evaluated::new(
-            DataType::Vector(VectorType::of_width(width, Sign::Unsigned)),
+        let inner = Evaluated::new(
+            DataType::Vector(VectorType {
+                element,
+                ..VectorType::of_width(width, Sign::Unsigned)
+            }),
             value,
-        )
+        );
+        self.selected(inner, node, ctx, want)
     }
 
     /// `{i {j, ..., k}}`: the count and the operands are self-determined; the
-    /// width is the count times the concatenation's (Table 5-22).
+    /// width is the count times the concatenation's (Table 5-22). The one
+    /// select after it reads the repetitions as one unsigned vector, as it
+    /// reads a concatenation.
     pub(crate) fn replication(
         &mut self,
         replication: &ast::Replication,
-        zero_replication: bool,
+        ctx: Context,
         want: bool,
     ) -> Evaluated {
         let node = replication.syntax();
-        let operands = operands(node);
+        let operands = operands_of(node);
         let [count, inner] = operands.as_slice() else {
             return self.error(
                 node.text_range(),
@@ -1023,14 +1100,29 @@ impl Evaluator<'_> {
             }
             Index::Broken => return Self::poison(),
         };
-        if count == 0 && !zero_replication {
+        if count == 0 && !ctx.zero_replication {
             return self.error(node.text_range(), "a replication count shall be positive");
         }
-        let inner = self.concat(&inner, true, want);
-        if inner.ty == DataType::Error {
-            return Self::poison();
+        // A replication of zero width is ignored in its concatenation and
+        // names no bit a select could read (IEEE 1800-2017 §11.4.12.1).
+        if count == 0 && node.child_node(SyntaxKind::SELECT).is_some() {
+            return self.unsupported(
+                node.text_range(),
+                "a select of a replication with a zero count",
+            );
         }
-        let width = inner.ty.bit_width().unwrap_or(0);
+        let inner = self.concat(
+            &inner,
+            Context {
+                zero_replication: true,
+                ..SELF
+            },
+            want,
+        );
+        let DataType::Vector(unit) = inner.ty else {
+            return Self::poison();
+        };
+        let width = unit.width();
         // A count that does not fit a `u32` is far past the widest value, so
         // saturate rather than narrow it: the product is then reported as too
         // wide instead of overflowing or wrapping to a different count.
@@ -1042,10 +1134,38 @@ impl Evaluator<'_> {
             .value
             .and_then(|value| integral_bits(&value))
             .map(|bits| Value::Int(bits.replicate(count), Sign::Unsigned));
-        Evaluated::new(
-            DataType::Vector(VectorType::of_width(width, Sign::Unsigned)),
+        let replicated = Evaluated::new(
+            DataType::Vector(VectorType {
+                element: unit.element,
+                ..VectorType::of_width(width, Sign::Unsigned)
+            }),
             value,
-        )
+        );
+        self.selected(replicated, node, ctx, want)
+    }
+
+    /// The select after a concatenation or a replication, `{a, b}[i]` and
+    /// `{n{a}}[i]` (IEEE 1800-2017 Annex A.8.1, A.8.4): it reads `inner` as
+    /// a select reads a constant of a name (§11.5.1), and the result is read
+    /// in its context as a leaf is. Without a select, `inner` as it is.
+    fn selected(
+        &mut self,
+        inner: Evaluated,
+        node: &SyntaxNode,
+        ctx: Context,
+        want: bool,
+    ) -> Evaluated {
+        if node.child_node(SyntaxKind::SELECT).is_none() {
+            return inner;
+        }
+        let mut evaluated = inner;
+        for select in node.child_nodes(SyntaxKind::SELECT) {
+            if evaluated.ty == DataType::Error {
+                return Self::poison();
+            }
+            evaluated = self.select(&evaluated.ty, evaluated.value, &select, want);
+        }
+        self.leaf(evaluated.ty, evaluated.value, ctx)
     }
 
     /// `min:typ:max`: the typical value, at the width of the widest.
@@ -1112,6 +1232,18 @@ fn is_unsized_literal(operand: &SyntaxElement) -> bool {
     }
 }
 
+/// The operands of a concatenation or of a replication: the select the
+/// grammar lets follow one is read apart, and is not an operand (IEEE
+/// 1800-2017 Annex A.8.1).
+fn operands_of(node: &SyntaxNode) -> Vec<SyntaxElement> {
+    operands(node)
+        .into_iter()
+        .filter(|operand| {
+            !matches!(operand, SyntaxElement::Node(node) if node.kind() == SyntaxKind::SELECT)
+        })
+        .collect()
+}
+
 /// Whether `!`, `&&`, `||` or the condition of `?:` may read the truth of
 /// the type.
 fn truthful(ty: &DataType) -> bool {
@@ -1119,7 +1251,7 @@ fn truthful(ty: &DataType) -> bool {
 }
 
 /// The operator a token spells, for a diagnostic.
-fn operator_name(kind: SyntaxKind) -> &'static str {
+pub(super) fn operator_name(kind: SyntaxKind) -> &'static str {
     match kind {
         SyntaxKind::PLUS => "+",
         SyntaxKind::DASH => "-",

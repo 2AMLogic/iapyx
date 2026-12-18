@@ -1,9 +1,12 @@
-"""Pinned archives for the tools: download, verify, unpack.
+"""Pinned archives for the tools: read the pin, download, verify, unpack.
 
-tools/oracle/oracle, tools/corpus/corpus and tools/conformance/conformance
+tools/oracle/oracle and tools/conformance/conformance each read a pin file,
+and tools/oracle/oracle, tools/corpus/corpus and tools/conformance/conformance
 each fetch an archive at a pinned SHA-256 and trust nothing in it until the
-digest matches. That path is written here, once: `fetch` streams the URL to
-`<name>.part`, hashes it, compares the digest with the pin and renames the
+digest matches. Both are written here, once. `pin_lines` yields the lines of
+pins.toml and suite.toml that carry a section header or a `key = "value"`,
+and each tool keeps its own rules for what they mean. `fetch` streams the URL
+to `<name>.part`, hashes it, compares the digest with the pin and renames the
 file only on a match; `extract` refuses an archive whose members could write
 outside the destination before it unpacks anything. Each tool loads this
 module by path and wraps `ArchiveError` in the error class and exit code of
@@ -12,6 +15,7 @@ its own. Standard library only, Python 3.8 or newer.
 
 import hashlib
 import os
+import re
 import shutil
 import tarfile
 import urllib.error
@@ -19,11 +23,35 @@ import urllib.request
 from pathlib import Path
 
 TIMEOUT = 60
+SECTION = re.compile(r"\[([A-Za-z0-9_-]+)\]")
+ASSIGNMENT = re.compile(r'([A-Za-z0-9_-]+)\s*=\s*"([^"\\]*)"\s*(?:#.*)?')
 
 
 class ArchiveError(Exception):
     """An archive could not be downloaded, is not the pinned one, or is
     unsafe to unpack. The message is the one the tool prints."""
+
+
+def pin_lines(text):
+    """Yield each line of a pin file that says something: its number from 1,
+    its text stripped of surrounding whitespace, the name a `[section]` header
+    carries or None, and the `key, value` of a `key = "value"` line or None.
+
+    Blank lines and `#` comments are skipped. A value holds no quote or
+    backslash and may be followed by a comment. A line that is neither a
+    header nor an assignment is yielded with both None: the tool reading the
+    file names the error and its exit code.
+    """
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        header = SECTION.fullmatch(line)
+        if header:
+            yield lineno, line, header.group(1), None
+            continue
+        entry = ASSIGNMENT.fullmatch(line)
+        yield lineno, line, None, entry.groups() if entry else None
 
 
 def sha256_file(path):

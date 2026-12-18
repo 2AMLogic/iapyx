@@ -95,6 +95,7 @@ pub fn parse_in(source: &str, language: Language) -> Parse {
     Parse {
         source: Arc::from(source),
         green,
+        language,
         diagnostics: parser.diagnostics,
         lines,
     }
@@ -152,6 +153,13 @@ enum VerilogPorts {
 enum GenerateContext {
     Module,
     Checker,
+}
+
+/// Only a concatenation used as a primary may carry a trailing select (A.8.4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConcatContext {
+    Primary,
+    Bare,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -614,21 +622,7 @@ fn is_unary_keyword(kind: SyntaxKind) -> bool {
 
 /// Whether a token is a compound assignment operator.
 fn is_compound_assignment(kind: SyntaxKind) -> bool {
-    matches!(
-        kind,
-        PLUS_EQ
-            | DASH_EQ
-            | STAR_EQ
-            | SLASH_EQ
-            | PERCENT_EQ
-            | AMP_EQ
-            | PIPE_EQ
-            | CARET_EQ
-            | SHL_EQ
-            | SHR_EQ
-            | ASHL_EQ
-            | ASHR_EQ
-    )
+    kind.compound_assignment_operator().is_some()
 }
 
 /// The precedence of a binary operator: a larger number binds tighter
@@ -982,10 +976,20 @@ impl<'s> Parser<'s> {
         self.expect(LPAREN);
         let mut sv_ansi = false;
         let mut verilog_ports = VerilogPorts::NonAnsi;
-        while !self.at_any(&[RPAREN, EOF]) {
+        let mut after_comma = false;
+        let mut empty_slot = None;
+        while !self.at(EOF) {
+            let non_ansi = !sv_ansi && verilog_ports == VerilogPorts::NonAnsi;
+            if self.at(RPAREN) && (!after_comma || !non_ansi) {
+                break;
+            }
             let before = self.raw();
             self.reset_suppress();
-            if self.is_sv() {
+            if non_ansi && self.at_any(&[COMMA, RPAREN]) {
+                empty_slot.get_or_insert(self.range());
+                let slot = self.start(PORT);
+                self.complete(slot);
+            } else if self.is_sv() {
                 self.sv_port_or_decl(&mut sv_ansi);
             } else {
                 self.port_or_decl(&mut verilog_ports);
@@ -993,6 +997,11 @@ impl<'s> Parser<'s> {
             if !self.eat(COMMA) || self.raw() == before {
                 break;
             }
+            after_comma = true;
+        }
+        if let Some(slot) = empty_slot.filter(|_| sv_ansi || verilog_ports != VerilogPorts::NonAnsi)
+        {
+            self.error_at(slot, "an empty port is only allowed in a non-ANSI header");
         }
         self.expect(RPAREN);
         self.complete(mark);
@@ -1033,7 +1042,7 @@ impl<'s> Parser<'s> {
             self.complete(mark);
         } else if self.at(LBRACE) {
             let mark = self.start(PORT);
-            self.concat();
+            self.concat(ConcatContext::Bare);
             self.complete(mark);
         } else if self.at_any(&[IDENT, ESCAPED_IDENT]) {
             let mark = self.start(PORT);
@@ -1770,13 +1779,20 @@ impl<'s> Parser<'s> {
     /// `name [#(params)] instance {, instance} ;` (§A.4.1.1... §12.1.2).
     fn instantiation(&mut self) {
         let mark = self.start(INSTANTIATION);
+        self.instantiation_body();
+        self.expect(SEMI);
+        self.complete(mark);
+    }
+
+    /// The `name [#(params)] instance {, instance }` of an instantiation,
+    /// without its `;`: as a module item writes it, or as the
+    /// `bind_instantiation` of a `bind` directive does (§23.11).
+    fn instantiation_body(&mut self) {
         self.instantiated_name();
         if self.at(HASH) {
             self.param_value_assignment();
         }
         self.instances();
-        self.expect(SEMI);
-        self.complete(mark);
     }
 
     /// The type name of an instance, with any scope qualifiers.
@@ -1896,28 +1912,25 @@ impl<'s> Parser<'s> {
             loop {
                 // Keep an empty slot even when the comma is followed by the closing parenthesis.
                 let connection = self.start(PORT_CONNECTION);
+                self.attributes();
                 if self.at(DOT) && self.nth(1) == STAR {
                     self.bump();
                     self.bump();
-                } else if !self.at_any(&[COMMA, RPAREN]) {
-                    self.attributes();
-                    if self.at(DOT) {
+                } else if self.eat(DOT) {
+                    self.name();
+                    if self.at_paren_expr() {
+                        let args = self.start(ARG_LIST);
                         self.bump();
-                        self.name();
-                        if self.at_paren_expr() {
-                            let args = self.start(ARG_LIST);
-                            self.bump();
-                            if !self.at(RPAREN) {
-                                let arg = self.start(ARG);
-                                actual(self);
-                                self.complete(arg);
-                            }
-                            self.expect(RPAREN);
-                            self.complete(args);
+                        if !self.at(RPAREN) {
+                            let arg = self.start(ARG);
+                            actual(self);
+                            self.complete(arg);
                         }
-                    } else {
-                        actual(self);
+                        self.expect(RPAREN);
+                        self.complete(args);
                     }
+                } else if !self.at_any(&[COMMA, RPAREN]) {
+                    actual(self);
                 }
                 self.complete(connection);
                 if !self.eat(COMMA) || self.at(EOF) {
@@ -3250,7 +3263,7 @@ impl<'s> Parser<'s> {
         if self.is_sv() && self.at_stream_concat() {
             self.stream_concat();
         } else if self.at(LBRACE) {
-            self.concat();
+            self.concat(ConcatContext::Bare);
         } else {
             self.path_from(false, self.is_sv());
         }
@@ -3492,7 +3505,7 @@ impl<'s> Parser<'s> {
                 }
                 self.complete(mark);
             }
-            LBRACE => self.concat(),
+            LBRACE => self.concat(ConcatContext::Primary),
             // `expression` takes an attribute instance only after an
             // operator (A.8.3).
             LPAREN if self.at_attribute() => {
@@ -3672,8 +3685,10 @@ impl<'s> Parser<'s> {
     }
 
     /// `{a, b}` or `{n{a}}`: a concatenation or a replication (§5.1.10,
-    /// §5.1.11), or a streaming concatenation of IEEE 1800 (§11.4.14).
-    fn concat(&mut self) {
+    /// §5.1.11), or a streaming concatenation of IEEE 1800 (§11.4.14). In
+    /// a primary (IEEE 1800 Annex A.8.4) one select may follow the closing
+    /// brace. A replication's inner operand list ends at its own brace.
+    fn concat(&mut self, context: ConcatContext) {
         if self.is_sv() && self.at_stream_concat() {
             self.stream_concat();
             return;
@@ -3698,22 +3713,32 @@ impl<'s> Parser<'s> {
         self.expr();
         if self.at(LBRACE) {
             self.retype(mark, REPLICATION);
-            self.concat();
+            self.concat(ConcatContext::Bare);
         } else {
             while self.eat(COMMA) {
                 self.expr();
             }
         }
-        self.expect(RBRACE);
-        // A part select of the concatenation: `{b, c}[9:6]` (§11.4.12).
-        while self.is_sv()
-            && self.at(LBRACKET)
-            && !(self.assertion_context.is_some() && self.at_sequence_repeat())
-        {
+        let closed = self.expect(RBRACE);
+        // A select of the concatenation: `{b, c}[9:6]`, `{2{b}}[6:3]` (IEEE
+        // 1800 Annex A.8.1, A.8.4; §11.4.12). The production takes one, and a
+        // second is a syntax error at its bracket.
+        if closed && context == ConcatContext::Primary && self.at_concat_select() {
             self.select();
+            if self.at_concat_select() {
+                self.error("a second select after a concatenation or a replication");
+            }
         }
         self.complete(mark);
         self.leave();
+    }
+
+    /// Whether a select of a concatenation follows: a `[` that is not the
+    /// repetition of a sequence expression (§A.2.10, §16.9).
+    fn at_concat_select(&self) -> bool {
+        self.is_sv()
+            && self.at(LBRACKET)
+            && !(self.assertion_context.is_some() && self.at_sequence_repeat())
     }
 
     /// The `( args )` of a call; an empty argument is allowed where the

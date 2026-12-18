@@ -10,8 +10,164 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ## Entries
 
+### 2026-12-18
+
+- **PR #414**: fix(typing): name-check an index of a path in an unexecuted statement
+- **PR #411**: refactor: share tar.gz creation across tool test fixtures
+- **PR #406**: feat(typing): compare type references in constant expressions
+- **PR #408**: test: share one body between the eval_in and eval_in_sv helpers
+- **PR #407**: test: move three test files onto the shared Scratch helper
+- **PR #399**: fix: read a conditional's arm left and an untyped parameter one way
+- **PR #403**: feat(names): resolve the names of a bind directive in its target scope
+- **Issue #410** (closed): Share one tar.gz-and-digest builder across the tools' test fixtures
+- **Issue #405** (closed): Share one body between the eval_in and eval_in_sv typing test helpers
+- **Issue #404** (closed): Use the shared Scratch in the elaboration and name-resolution differential tests
+- **Issue #400** (closed): typing: a constant function requires a constant index in an untaken branch, where both references only require the names to resolve
+- **Issue #387** (closed): typing/elab: a conditional's untaken arm and an untyped parameter still read a select two ways
+- **PR #376**: feat(typing): read string and enum methods in constant expressions
+- **PR #384**: feat(names): resolve the names inside a checker and its instances
+- **PR #398**: refactor(elab): share one scope-path walk between builder and plan
+- **PR #396**: refactor(elab): derive a missing parameter's file from its parent
+- **PR #358**: feat(elab): read $signed, $unsigned and size casts in constant expressions
+- **PR #394**: refactor: share the string-to-integer conversion of typing and elab
+- **PR #392**: refactor(elab): find the top modules from a set of instantiated names
+- **PR #390**: test: share the scratch-directory lifecycle between suites
+- **Issue #397** (closed): Share scope-path traversal between the elaboration builder and plan
+- **Issue #395** (closed): Derive the missing-parameter diagnostic file from the parent scope
+- **Issue #388** (closed): Reuse bounded string-to-integer conversion in typing and elaboration
+- **Issue #389** (closed): Replace repeated instantiation scans in elaboration root selection
+- **Issue #385** (closed): Share scratch-directory cleanup between value and typing differential tests
+
+- **PR #386**: fix(typing): read $clog2 of a real operand
+- **PR #379**: fix: read a computed or cast operand's state alike in both evaluators
+- **PR #381**: fix(names): tell the static qualifier from the static lifetime
+- **PR #383**: fix(typing): share the exact real-to-integer conversion
+- **PR #382**: test: share the Verilator build-and-run sequence between suites
+- **PR #378**: test: parse the reference version banner in tools/oracle/pin.rs
+- **PR #375**: refactor: read cocotb results.xml counts once for runner and profiler
+- **PR #369**: fix(elab): align operand diagnostics of both constant evaluators
+- **Issue #380** (closed): typing: $clog2 of a real is rejected as needing an integral argument
+- **Issue #350** (closed): The typing layer and elaboration disagree on the state type of a computed or cast operand of a concatenation
+- **Issue #371** (closed): names: tell the static class-item qualifier from the static lifetime in the nested-class handle check
+- **Issue #368** (closed): typing: a real converted to an integral value wider than 128 bits is zero extended, and one beyond 128 bits wraps
+- **Issue #377** (closed): Share the Verilator build-and-run sequence between value and typing tests
+- **Issue #373** (closed): Share the reference-version banner parser between tools/oracle/pin.rs and the elaboration conformance test
+- **Issue #372** (closed): Share one cocotb results.xml counts() between the corpus runner and the profiler
+- **Issue #363** (closed): The two constant evaluators still split on an unpacked array, a real and a concatenated string operand, and do not type a bit-vector query in a process expression
+- **PR #370**: fix(elab): sign extend a real converted to a value wider than 128 bits
+- **Issue #362** (closed): elab: a negative real converted to an integral value wider than 128 bits is zero extended, not sign extended
+- **PR #364**: feat(names): resolve external methods of nested classes in their declaring scope
+- **PR #366**: fix(typing): reject a mis-cased constant system function name
+- **Issue #347** (closed): The shared constant evaluator accepts a mis-cased system function name except for $countbits
+- **PR #365**: feat(typing): resolve SystemVerilog type references in declarations
+- **PR #351**: fix(elab): read the state type of every concatenation operand
+- **Issue #341** (closed): A select after a concatenation reads `x` outside it for two-state operands that are not names of a constant
+- **PR #360**: fix(elab): print X or Z for a value with some unknown bits
+- **Issue #356** (closed): elab: the probe prints x for a value with some unknown bits where both references print X
+- **PR #361**: fix(typing): give a size cast the signedness of its operand
+- **Issue #355** (closed): typing: a size cast is typed unsigned, so a constant function reads a size cast of a signed operand as unsigned
+- **PR #354**: fix(elab): report a string operand of bit-vector queries as an error
+- **Issue #348** (closed): A string operand of the bit-vector queries is reported as unsupported in elaboration and as an error in a constant function
+- **PR #344**: feat(typing): read a replication in an assignment pattern
+- **PR #352**: fix(elab): ignore a zero-count replication inside a concatenation
+- **Issue #346** (closed): A zero-count replication inside a concatenation with other operands is rejected
+
 ### 2026-12-17
 
+- **PR #343**: feat(elab): evaluate $countbits in constant expressions
+- **PR #342**: fix(elab): type a select after a concatenation from its operands
+- **Issue #335** (closed): A select of a concatenation of two-state operands fills out-of-range positions with x
+- **PR #336**: feat(typing): iterate with foreach in constant functions
+- **PR #327**: feat(elab): evaluate bit-vector queries on packed constants
+- **PR #340**: refactor: share one cocotb build call between runner and profiler
+- **PR #338**: fix: read the select after a concatenation or a replication
+- **Issue #339** (closed): Share cocotb build setup between the corpus runner and profiler
+- **Issue #329** (closed): A select after a concatenation or a replication is dropped in a process expression
+- **PR #330**: fix(elab): read selects after concatenations in constant expressions
+- **PR #334**: refactor: share the compound assignment token mapping
+- **PR #333**: docs: correct the known-value differential tally and assert it
+- **Issue #303** (closed): A select after a parenthesized expression, a concatenation or a replication is dropped in a constant expression
+- **Issue #331** (closed): Share the compound assignment token mapping across parsing and elaboration
+- **Issue #328** (closed): docs: refresh the differential-coverage tally in typing-coverage.md
+
+- **PR #326**: feat(typing): assign a member of a struct in a constant function
+- **PR #316**: feat(names): check interface ports, imports and out-of-class methods
+- **PR #325**: fix(typing): read an empty string literal as one NUL character
+- **PR #324**: fix(elab): read an empty or parenthesized string literal in $bits
+- **PR #302**: feat(elab): read indexed part selects in constant expressions
+- **PR #305**: feat(typing): assign an element of an array in a constant function
+- **Issue #323** (closed): typing: $bits("") evaluates to 1 where Icarus Verilog and Verilator give 8
+- **Issue #321** (closed): Elaboration reads $bits("") as 0 bits, and still reports $bits(("A")) as unsupported
+- **Issue #304** (closed): typing: a Verilog-2005 array declaration reads as a scalar
+
+- **PR #320**: fix(elab): read a string literal given to $bits and $clog2
+- **PR #319**: refactor: share the integral assignment conversion of typing and elab
+- **PR #315**: feat(names): compare an index in the loop iteration the path selects
+- **PR #312**: fix(typing): keep the unpacked range of a Verilog-2005 memory
+- **PR #313**: test: share the coverage tests' function scans in tests/common
+- **PR #314**: refactor: share the hierarchy path parser between design and plan
+- **PR #310**: refactor: parse time units once on the design unit
+- **PR #308**: test: share reference discovery between three differential suites
+- **PR #300**: test: read the coverage-document tables through the shared reader
+- **Issue #317** (closed): Elaboration silently selects the wrong generate branch for $bits("A") and $clog2("A")
+- **Issue #318** (closed): Share integral assignment conversion between typing and elaboration
+- **Issue #309** (closed): Share the coverage tests' source-scan helpers in iapyx/tests/common
+- **Issue #311** (closed): Share the hierarchy path parser between design lookup and plan tests
+- **Issue #307** (closed): Share the time-unit parser across elaboration and typing
+- **Issue #301** (closed): Share the reference-discovery loop between the preproc and iapyx differential tests
+- **Issue #299** (closed): Move the coverage-document tests onto the shared markdown table reader
+
+- **PR #298**: fix(names): check the index of an array of interface ports
+- **PR #296**: feat(typing): let type keys and defaults reach into aggregate slots
+- **PR #297**: refactor: move the pin-file line grammar into tools/pinned.py
+- **PR #292**: feat(names): report an instance select out of range
+- **PR #294**: refactor(names): share the scope member lookup of `::` and `.` steps
+- **PR #290**: feat(typing): read nested assignment patterns of aggregate elements
+- **Issue #295** (closed): Share the restricted pin-file reader between oracle and conformance
+- **Issue #291** (closed): Share ordinary scope member lookup between dot and double-colon paths
+- **PR #288**: fix(elab): reject a specparam declared in an interface or a program
+- **PR #289**: fix(elab): read two-state constants as zero past their range
+- **PR #286**: refactor: unify the non-ANSI port deferral rule in one helper
+- **PR #273**: feat(typing): read type keys of fixed-size array patterns
+- **PR #284**: fix(elab): reject a specparam declared inside a generate block
+- **PR #282**: fix: fill a select of a two-state constant past its range with zero
+- **PR #283**: feat(names): compare interface port array dimensions by size
+- **PR #279**: fix(typing): keep the element of a packed array of any packed type
+- **Issue #280** (closed): Elaboration plan reads x for a select of a two-state constant past its range
+- **Issue #285** (closed): Consolidate the non-ANSI port deferral rule for nets, variables and events
+- **Issue #275** (closed): Out-of-range selects of two-state packed vectors fill with x instead of 0
+- **Issue #265** (closed): Packed arrays of enums, named vector types and packed unions report flat bounds and bit indices
+- **PR #278**: docs: record the loop generate block shadowing a constant function
+- **PR #274**: fix(names): compare interface port array dimensions with its actual
+- **PR #272**: refactor: share one by-path module loader across the tools
+- **Issue #262** (closed): Record the reference disagreement for a named loop generate block that shadows a constant function
+- **Issue #271** (closed): Share the by-path Python module loader across the command-line tools
+
+- **PR #266**: fix(typing): keep the element of a packed array of packed structs
+- **PR #267**: feat(elab): elaborate specparams of a module body
+- **PR #270**: refactor: share the $clog2 calculation between typing and elaboration
+- **PR #251**: feat(typing): read type-keyed assignment patterns of struct constants
+- **PR #268**: fix(names): report an ordered connection past the ports
+- **PR #264**: refactor(elab): decode based literals with the shared digit helpers
+- **PR #260**: fix(names): refuse interface actuals via arrays or generate blocks
+- **PR #244**: feat(elab): run constant function calls in constant expressions
+- **PR #259**: test: share the Icarus compile-and-run sequence between suites
+- **Issue #258** (closed): Packed struct arrays return flat bit indices and bounds in constant expressions
+- **Issue #269** (closed): Share the integral $clog2 calculation between elaboration and typing
+- **Issue #263** (closed): Reuse the shared digit helpers in the constant evaluator's based-number decoder
+- **Issue #256** (closed): Share the Icarus compile-and-run sequence between value and typing tests
+
+- **PR #257**: test: share reference discovery between the value and typing suites
+- **PR #254**: refactor(typing): share the entry scan of keyed assignment patterns
+- **PR #252**: refactor: share Verilog command construction in the corpus tool
+- **PR #247**: feat(typing): read keyed assignment patterns of struct constants
+- **PR #246**: refactor(elab): give parameters and casts the element's integer type
+- **PR #242**: feat(typing): read keyed assignment patterns of array constants
+- **PR #241**: feat: give an interface port its connection by position
+- **Issue #255** (closed): Share reference discovery across the value and typing differential suites
+- **Issue #250** (closed): Share explicit keyed assignment-pattern evaluation for arrays and structs
+- **Issue #248** (closed): Share Verilog simulator command construction between corpus run and compare
+- **Issue #245** (closed): Reuse elaboration's integer element metadata for parameters and casts
 - **PR #240**: fix(typing): reject a declared packed range wider than a value
 - **Issue #236** (closed): A declared packed range over MAX_WIDTH is not checked, allocating a u32::MAX-bit value
 

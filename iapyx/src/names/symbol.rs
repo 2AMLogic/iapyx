@@ -101,11 +101,17 @@ pub struct Element {
     /// The declaration.
     pub node: SyntaxNode,
     pub file: FileId,
-    /// Every scope nested in the body, the body's own scope first.
+    /// Every scope nested in the body, the body's own scope first, and
+    /// those of a checker declared in the body, whose names are resolved
+    /// from there (IEEE 1800 §17.2).
     pub scopes: Vec<ScopeId>,
     /// Named ports as seen by an instantiation. An explicit external name
     /// belongs to this namespace even when the body uses a different name.
     pub ports: BTreeMap<String, SymbolId>,
+    /// The ports in the order the header lists them, each at the position an
+    /// ordered connection reaches it by (IEEE 1800 §23.3.2.1); `None` where
+    /// the header lists a name that is no port.
+    pub port_order: Vec<Option<SymbolId>>,
     /// The modports, for an interface.
     pub modports: BTreeMap<String, Modport>,
     /// Imported declarations this package makes visible through an export.
@@ -131,6 +137,8 @@ pub enum ScopeKind {
     Package,
     /// The body of a class.
     Class,
+    /// The body of a checker.
+    Checker,
     Function,
     Task,
     /// A sequential or parallel block, or the header of a `for`.
@@ -157,6 +165,7 @@ impl ScopeKind {
             Self::Program => "program",
             Self::Package => "package",
             Self::Class => "class",
+            Self::Checker => "checker",
             Self::Function => "function",
             Self::Task => "task",
             Self::Block => "block",
@@ -199,6 +208,11 @@ pub struct Scope {
     pub symbols: BTreeMap<String, SymbolId>,
     /// The wildcard imports of the scope, in order.
     pub wildcard_imports: Vec<WildcardImport>,
+    /// Where each explicit binding was imported, independently of where its
+    /// original symbol was declared.
+    pub(crate) explicit_import_sites: BTreeMap<String, (FileId, SyntaxNode)>,
+    /// Wildcard names made locally visible by a reference (§26.3).
+    pub(crate) active_wildcards: BTreeMap<String, super::resolve::ActiveWildcard>,
     /// Actual imports by immediate source package, for export declarations.
     pub(crate) imported: BTreeMap<ElementId, BTreeMap<String, SymbolId>>,
     /// The `export` declarations of a package.
@@ -267,6 +281,12 @@ pub enum SymbolKind {
         target: Option<ElementId>,
         gate: bool,
     },
+    /// An instance of a checker (IEEE 1800 §17.3), of the checker `target`.
+    /// It is not in the static instance tree: a hierarchical name does not
+    /// reach into a checker (§23.6).
+    CheckerInstance {
+        target: ElementId,
+    },
     /// A port of an interface (IEEE 1800 §25.3): `bus.slave b`,
     /// `interface b`. `interface` is `None` until the type name resolves,
     /// and for the generic `interface` port, which has no type of its own
@@ -332,6 +352,7 @@ impl SymbolKind {
             Self::Task => "a task",
             Self::Instance { gate: true, .. } => "a gate instance",
             Self::Instance { .. } => "an instance",
+            Self::CheckerInstance { .. } => "a checker instance",
             Self::InterfacePort { .. } => "an interface port",
             Self::Scope | Self::ConditionalScope(_) => "a named block",
             Self::Modport => "a modport",

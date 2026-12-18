@@ -52,6 +52,11 @@ use std::thread;
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
 
+#[path = "../../tools/oracle/strip_comments.rs"]
+mod oracle_strip_comments;
+
+use oracle_strip_comments::strip_comments;
+
 /// Files Icarus Verilog reads as Verilog-2005 although they are
 /// SystemVerilog. It reads the constructs of the later language in this
 /// mode and refuses most of them with `requires SystemVerilog`, but a few
@@ -548,38 +553,6 @@ fn sv_top_module(source: &str) -> Option<String> {
         .find(|name| name.as_str() == "top")
         .or_else(|| names.first())
         .cloned()
-}
-
-fn strip_comments(text: &str) -> String {
-    let mut clean = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(character) = chars.next() {
-        match character {
-            '/' if chars.peek() == Some(&'/') => {
-                for next in chars.by_ref() {
-                    if next == '\n' {
-                        clean.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut previous = ' ';
-                for next in chars.by_ref() {
-                    if previous == '*' && next == '/' {
-                        break;
-                    }
-                    if next == '\n' {
-                        clean.push('\n');
-                    }
-                    previous = next;
-                }
-            }
-            _ => clean.push(character),
-        }
-    }
-    clean
 }
 
 /// The group of a test, relative to the suite's `tests`: its chapter, or

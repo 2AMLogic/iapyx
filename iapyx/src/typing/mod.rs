@@ -56,19 +56,22 @@ pub mod diagnostics;
 mod evaluator;
 mod expr;
 pub(crate) mod literal;
+mod methods;
 mod operators;
 pub mod scope;
-mod system;
+pub(crate) mod system;
 pub mod time;
 pub mod value;
 
 pub use data_type::{
-    ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, Range, RealType,
-    StructType, VectorType,
+    ArrayDimension, ArrayType, DataType, ElementType, EnumName, EnumType, Member, PackedArrayType,
+    Range, RealType, StructType, VectorType,
 };
 pub use diagnostics::Diagnostics;
 pub use evaluator::{Evaluator, Options};
+pub(crate) use expr::{integral_bits, specparam_read};
 pub use iapyx_value::Sign;
 pub use scope::{Binding, MapScope, Resolver};
+pub(crate) use system::bits_of;
 pub use time::{Measure, TimeScale, TimeUnit};
 pub use value::Value;

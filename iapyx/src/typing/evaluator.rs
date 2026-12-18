@@ -28,6 +28,7 @@
 //! its target's type. Names come from a [`Resolver`]; a construct iapyx does
 //! not read yet is reported as unsupported with its source range.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -39,7 +40,7 @@ use iapyx_value::Sign;
 use crate::typing::data_type::{DataType, Range};
 use crate::typing::diagnostics::Diagnostics;
 use crate::typing::literal::MAX_WIDTH;
-use crate::typing::scope::Resolver;
+use crate::typing::scope::{FunctionReturnTypes, Resolver};
 use crate::typing::time::TimeScale;
 use crate::typing::value::Value;
 
@@ -114,6 +115,26 @@ impl Context {
     }
 }
 
+/// How the state of an expression's type reads where the expression stands
+/// as an operand of another expression (IEEE 1800-2017 §6.11.2, §11.3.4,
+/// §11.4.12). It decides whether an operator gives its result a two-state
+/// type and whether a concatenation of such operands reads `0` or `x`
+/// where a select leaves its vector (§11.5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OperandState {
+    /// The element of the type: two-state for `bit`, `byte`, `shortint`,
+    /// `int` and `longint`, four-state for the other integral types, and
+    /// none for a real or a string.
+    Typed,
+    /// A number literal, which is of a four-state type whatever its digits
+    /// (§5.7): two-state inside an operator when its value holds no unknown
+    /// bit, and four-state standing as an operand of a concatenation.
+    Literal,
+    /// The state carried forward from operands by an operator or a signing
+    /// cast.
+    Computed(bool),
+}
+
 /// What an expression is: its self-determined type, and its value when it
 /// is constant and a value was asked for.
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +144,9 @@ pub(crate) struct Evaluated {
     /// Whether the expression is a type used where the standard takes one,
     /// as the argument of `$bits`.
     pub is_type: bool,
+    /// How the state of the type reads where the expression stands as an
+    /// operand.
+    pub state: OperandState,
 }
 
 impl Evaluated {
@@ -131,12 +155,57 @@ impl Evaluated {
             ty,
             value,
             is_type: false,
+            state: OperandState::Typed,
         }
     }
 
-    /// Check the declared types even when only typing. When evaluating,
-    /// also check the aggregate shape supplied by the resolver before conversion.
-    pub(crate) fn incompatible_aggregate(&self, target: &DataType, want: bool) -> bool {
+    /// Records the state carried forward from the operands.
+    pub(crate) fn computed(mut self, two_state: bool) -> Self {
+        self.state = OperandState::Computed(two_state);
+        self
+    }
+
+    /// Whether the expression gives a two-state type to the result of the
+    /// operator it stands in: by its state and its type, and by its value,
+    /// since an unknown bit produced under an operator stays seen under the
+    /// ones above it even when one of them masks it.
+    pub(crate) fn operand_two_state(&self) -> bool {
+        let known = self.value.as_ref().is_none_or(|value| !value.is_unknown());
+        match self.state {
+            OperandState::Typed => self.ty.is_integral() && self.ty.is_two_state() && known,
+            OperandState::Literal => known,
+            OperandState::Computed(two_state) => two_state && known,
+        }
+    }
+
+    /// [`Self::operand_two_state`] where the expression stands as an operand
+    /// of a concatenation or of a replication: a number literal is there of
+    /// a four-state type whatever its digits (§5.7, §11.4.12).
+    pub(crate) fn concatenated_two_state(&self) -> bool {
+        self.state != OperandState::Literal && self.operand_two_state()
+    }
+
+    /// Check assignment compatibility before conversion erases the source
+    /// type (IEEE 1800-2017 §6.16, §6.19.3, §6.22). An aggregate value from
+    /// the resolver must also fit the destination when evaluating.
+    pub(crate) fn incompatible_assignment(&self, target: &DataType, want: bool) -> bool {
+        if self.ty == DataType::Error {
+            return false;
+        }
+        if (matches!(target, DataType::Enum(_)) && !target.matches_type(&self.ty))
+            || (*target == DataType::String && self.ty.is_real())
+            || (self.ty == DataType::String && (target.is_integral() || target.is_real()))
+        {
+            return true;
+        }
+        // A chandle, an event or a void takes only its own type, with or
+        // without a value (IEEE 1800-2017 §6.14).
+        if matches!(target, DataType::Chandle | DataType::Event | DataType::Void)
+            && !matches!(self.ty, DataType::Named(_))
+            && self.ty != *target
+        {
+            return true;
+        }
         if (target.is_aggregate() || self.ty.is_aggregate())
             && !target.accepts_aggregate_assignment(&self.ty)
         {
@@ -157,8 +226,15 @@ pub struct Evaluator<'a> {
     pub(crate) scope: &'a dyn Resolver,
     /// The same lexical scope with only declaration-time values visible.
     pub(crate) constant_scope: &'a dyn Resolver,
+    /// A runtime system call can supply a variable slice base. A called
+    /// function checks its own declarations and body in a fresh scope.
+    pub(super) probing_slice_base: bool,
+    /// Inside the operand of a type reference (§6.23), hierarchical names
+    /// and selections from dynamic objects are illegal even in a type query.
+    pub(super) in_type_reference: bool,
     pub(crate) diags: &'a mut Diagnostics,
     pub(crate) spendings: Rc<Spendings>,
+    pub(super) function_returns: Cow<'a, FunctionReturnTypes>,
     pub(crate) options: Options,
 }
 
@@ -177,8 +253,16 @@ impl<'a> Evaluator<'a> {
         Self {
             scope,
             constant_scope: scope,
+            probing_slice_base: false,
+            in_type_reference: false,
             diags,
             spendings: Rc::new(Spendings::default()),
+            function_returns: scope
+                .declaring_scope()
+                .unwrap_or(scope)
+                .function_return_types()
+                .map(Cow::Borrowed)
+                .unwrap_or_default(),
             options,
         }
     }
@@ -197,7 +281,7 @@ impl<'a> Evaluator<'a> {
     /// none, on its own. An assignment pattern at the top of `expr` takes
     /// `target` for its type (IEEE 1800-2017 §10.9). `None` when the
     /// expression is not constant, reports a diagnostic or is a value that
-    /// cannot take an aggregate target.
+    /// cannot be assigned to the target.
     pub fn evaluate(&mut self, expr: &SyntaxNode, target: Option<&DataType>) -> Option<Value> {
         if let Some(evaluated) = self.assignment_pattern(expr, target, true) {
             return evaluated.value;
@@ -207,7 +291,7 @@ impl<'a> Evaluator<'a> {
         let Some(target) = target else {
             return result.value;
         };
-        if result.incompatible_aggregate(target, true) {
+        if result.incompatible_assignment(target, true) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
             return None;
         }
@@ -224,13 +308,12 @@ impl<'a> Evaluator<'a> {
             return;
         }
         let result = self.eval(expr, Context::of_target(target), false);
-        if result.incompatible_aggregate(target, false) {
+        if result.incompatible_assignment(target, false) {
             self.cannot_take(expr.text_range(), expr.text(), &result.ty, target);
         }
     }
 
-    /// The error of an expression of one type where an aggregate of another
-    /// is assigned to (IEEE 1800-2017 §6.22).
+    /// Report an incompatible assignment at its right-hand side.
     fn cannot_take(&mut self, range: TextRange, text: &str, from: &DataType, target: &DataType) {
         self.diags.error(
             range,
@@ -239,8 +322,10 @@ impl<'a> Evaluator<'a> {
     }
 
     /// An assignment pattern at the top of `expr`, through any grouping
-    /// parentheses, typed by `target` (IEEE 1800-2017 §10.9).
-    fn assignment_pattern(
+    /// parentheses, typed by `target` (IEEE 1800-2017 §10.9): at the top
+    /// of an initializer, or as the value of an entry of another pattern.
+    /// `None` when `expr` is no pattern.
+    pub(crate) fn assignment_pattern(
         &mut self,
         expr: &SyntaxNode,
         target: Option<&DataType>,
@@ -282,8 +367,17 @@ impl<'a> Evaluator<'a> {
         Evaluator {
             scope,
             constant_scope: scope,
+            probing_slice_base: false,
+            in_type_reference: false,
             diags: self.diags,
             spendings: Rc::clone(&self.spendings),
+            function_returns: Cow::Borrowed(
+                scope
+                    .declaring_scope()
+                    .unwrap_or(scope)
+                    .function_return_types()
+                    .unwrap_or(&self.function_returns),
+            ),
             options: self.options,
         }
     }

@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 
 use crate::syntax::{SyntaxElement, SyntaxNode, SyntaxToken};
 use crate::syntax_kind::SyntaxKind::{self, *};
+use crate::text::TextRange;
 
 /// A node of the tree with one kind, seen through a type.
 pub trait AstNode {
@@ -401,6 +402,14 @@ impl Expr {
         match self {
             Expr::Node(kind) => kind.syntax().text(),
             Expr::Str(token) | Expr::Token(token) => token.text(),
+        }
+    }
+
+    /// The source range of the expression's node or literal token.
+    pub fn text_range(&self) -> TextRange {
+        match self {
+            Expr::Node(kind) => kind.syntax().text_range(),
+            Expr::Str(token) | Expr::Token(token) => token.text_range(),
         }
     }
 
@@ -1165,7 +1174,7 @@ impl ModuleHeader {
 }
 
 impl PortList {
-    /// The ports of the list: names and declarations.
+    /// The ports of the list, including empty slots in a non-ANSI header.
     pub fn ports(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
         self.0
             .children()
@@ -1305,6 +1314,16 @@ impl DeclItem {
             .filter_map(UnpackedDimension::cast)
     }
 
+    /// The unpacked dimensions the name adds, whichever way the text was
+    /// read: the nodes of [`Self::dimensions`], or, read as Verilog-2005,
+    /// the fixed ranges of a memory, `reg mem [0:255]` (IEEE 1364-2005
+    /// §3.10), which are `SELECT` nodes.
+    pub fn unpacked_dimensions(&self) -> impl Iterator<Item = SyntaxNode> + use<> {
+        self.0
+            .children()
+            .filter(|child| child.kind() == UNPACKED_DIMENSION || child.kind() == SELECT)
+    }
+
     /// The initial value, when there is one.
     pub fn value(&self) -> Option<SyntaxNode> {
         exprs(&self.0).next()
@@ -1386,10 +1405,7 @@ impl VarDecl {
 
     /// Whether the declaration is `const` (IEEE 1800 §6.20.6).
     pub fn is_const(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| !matches!(token.kind(), DECL_ITEM | DATA_TYPE))
-            .any(|token| token.kind() == KW_const)
+        has_direct_token(&self.0, KW_const)
     }
 
     /// Whether the declaration is of a variable, `var` (IEEE 1800 §6.3).
@@ -1504,11 +1520,9 @@ impl PortConnections {
 }
 
 impl PortConnection {
-    /// Whether the connection is named, `.name(expr)`.
+    /// Whether the connection starts with a dot after any attributes.
     pub fn is_named(&self) -> bool {
-        self.0
-            .first_token()
-            .is_some_and(|token| token.kind() == DOT)
+        has_direct_token(&self.0, DOT)
     }
 
     /// Whether this is the wildcard connection `.*`.
@@ -1516,9 +1530,11 @@ impl PortConnection {
         self.is_named() && has_direct_token(&self.0, STAR)
     }
 
-    /// Whether the connection is empty.
+    /// Whether this is a blank ordered connection, possibly with attributes.
     pub fn is_empty(&self) -> bool {
-        self.0.first_token().is_none()
+        self.0
+            .children_with_tokens()
+            .all(|part| part.is_trivia() || part.kind() == ATTRIBUTE)
     }
 
     /// The port's name, for a named connection.
@@ -1659,11 +1675,7 @@ impl TfPort {
 
     /// The direction: `input`, `output`, `inout`, `ref` or none.
     pub fn direction(&self) -> Option<&str> {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| token.kind() != DECL_ITEM)
-            .find(|token| matches!(token.kind(), KW_input | KW_output | KW_inout | KW_ref))
-            .map(|token| token.kind().name())
+        direct_token_text(&self.0, &[KW_input, KW_output, KW_inout, KW_ref])
     }
 
     /// Whether an assertion port is declared `local` (IEEE 1800 §16.7, §16.15).
@@ -1673,10 +1685,7 @@ impl TfPort {
 
     /// Whether the port is `const ref` (IEEE 1800 §13.5.2).
     pub fn is_const(&self) -> bool {
-        self.0
-            .descendant_tokens()
-            .take_while(|token| token.kind() != DECL_ITEM)
-            .any(|token| token.kind() == KW_const)
+        has_direct_token(&self.0, KW_const)
     }
 
     /// The default value of the port, when it has one (IEEE 1800).
@@ -2159,6 +2168,17 @@ impl ArgList {
     /// The expressions of the arguments that are not empty.
     pub fn exprs(&self) -> impl Iterator<Item = Expr> + use<> {
         self.0.child_nodes(ARG).flat_map(all_exprs)
+    }
+
+    /// Whether the list ends in the comma of an omitted argument, `(a, b,)`.
+    /// The parser holds that comma as a token alone, without an `ARG` node.
+    pub fn has_trailing_comma(&self) -> bool {
+        self.0
+            .children_with_tokens()
+            .filter(|element| !element.is_trivia())
+            .take_while(|element| element.kind() != SyntaxKind::RPAREN)
+            .last()
+            .is_some_and(|element| element.kind() == SyntaxKind::COMMA)
     }
 }
 

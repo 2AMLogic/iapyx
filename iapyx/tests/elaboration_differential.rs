@@ -18,16 +18,37 @@
 //! Two sets hold the programs one reference does not read: `ICARUS_ONLY`,
 //! compared with Icarus Verilog, and `VERILATOR_ONLY`, compared with
 //! Verilator. Each program names the disagreement, which is recorded in
-//! `elaboration-coverage.md`.
+//! `elaboration-coverage.md`. A fourth test pins one disagreement on its
+//! own: a parameter that reads a specparam, which Verilator rejects and
+//! Icarus Verilog compiles with a warning, and which elaboration rejects.
+//! A fifth pins a specparam inside a generate block, which both references
+//! refuse and elaboration rejects at the declaration. A sixth pins a
+//! specparam in an interface and in a program: Verilator refuses each and
+//! elaboration rejects it at the assignment; Icarus Verilog refuses it in
+//! an interface and reads it in a program, where the standard is with
+//! Verilator. A seventh pins a real control bit of `$countbits`, which
+//! Icarus Verilog refuses and Verilator converts, and which elaboration
+//! refuses at the control bit. An eighth pins a system function name written
+//! in another case, which both references reject in a parameter initializer
+//! and inside a constant function, and which elaboration rejects at the call.
+//! A ninth checks wide size casts of real operands against Verilator.
+//! Icarus Verilog refuses these casts.
+//! A tenth pins a real operand of a size cast, which Icarus Verilog refuses
+//! and Verilator rounds, and which elaboration rounds as Verilator does. An
+//! eleventh pins a `string` parameter given to `$signed`, which Icarus Verilog
+//! refuses and Verilator reads as 0, and which elaboration refuses at the
+//! argument. A twelfth pins `$rtoi` of a real beyond 32 bits, which Icarus
+//! Verilog reads as the low 32 bits and Verilator as -2147483648, and
+//! `$itor` of a real argument, which Icarus Verilog rounds to an integer and
+//! Verilator cannot read.
 //!
 //! Either simulator that is not on `PATH` is reported and skipped. The
 //! `pinned-oracles` CI job sets `IAPYX_REQUIRE_ORACLES`, which makes a
 //! missing simulator fail the test there, and the version each simulator
 //! reports must equal the one `tools/oracle/pins.toml` pins.
 
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use iapyx::design::{Code, Found, Section};
@@ -36,7 +57,11 @@ use iapyx_syntax::Language;
 
 mod differential_common;
 
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
 use differential_common::references;
+use oracle_scratch::Scratch;
 
 const PROGRAMS: &[(&str, &str, Language)] = &[
     (
@@ -200,6 +225,49 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
         Language::SystemVerilog,
     ),
     (
+        "unknown bits of parameters printed in decimal",
+        concat!(
+            "module leaf #(parameter V = 1); initial $display(\"%m V=%0d\", V); endmodule\n",
+            "module top;\n",
+            "  localparam A1 = 4'bx, A2 = 4'bx1, A3 = 4'bx000, A4 = 4'bxz;\n",
+            "  localparam A5 = 4'bz, A6 = 4'bz1, A7 = 8'b0000_z0x1;\n",
+            "  localparam B1 = 4'bxxzz, B2 = 4'bzx01, B3 = 4'bz000;\n",
+            "  parameter P = 4'bx1;\n",
+            "  leaf #(4'bz1) u();\n",
+            "  leaf #(.V(4'bx000)) v();\n",
+            "  initial $display(\"%m A1=%0d A2=%0d A3=%0d A4=%0d A5=%0d A6=%0d A7=%0d\",\n",
+            "                   A1, A2, A3, A4, A5, A6, A7);\n",
+            "  initial $display(\"%m B1=%0d B2=%0d B3=%0d P=%0d\", B1, B2, B3, P);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "indexed part selects of constants",
+        concat!(
+            "module leaf; initial $display(\"%m\"); endmodule\n",
+            "module inner #(parameter V = 0); initial $display(\"%m V=%0d\", V); endmodule\n",
+            "module top;\n",
+            "  localparam [15:0] P = 16'hABCD;\n",
+            "  localparam [1:4] ASC = 4'b1010;\n",
+            "  localparam [1:-2] NEG = 4'b0010;\n",
+            "  localparam bit [7:0] T = 8'hA5;\n",
+            "  localparam UP = P[9+:6], DOWN = P[9-:6];\n",
+            "  localparam AUP = ASC[2+:2], ADOWN = ASC[3-:2];\n",
+            "  localparam NUP = NEG[-1+:2], NDOWN = NEG[1-:3];\n",
+            "  localparam SUM = P[1+1+:2+2], SIGNED = P[32'sd7-:2], ONE = P[3+:1];\n",
+            "  localparam TWO_UP = T[2+:4], TWO_DOWN = T[3-:4];\n",
+            "  inner #(DOWN) u();\n",
+            "  leaf arr[P[1+:3]:0]();\n",
+            "  if (UP == 21) begin : gen_blk initial $display(\"%m %0d %0d\", NUP, NDOWN); end\n",
+            "  initial $display(\"%m %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d\",\n",
+            "                   UP, DOWN, AUP, ADOWN, NUP, NDOWN, SUM, SIGNED, ONE, TWO_UP, TWO_DOWN,\n",
+            "                   P[9+:6], NEG[1-:3], T[2+:4]);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
         "empty named overrides",
         concat!(
             "module leaf #(parameter N = 3); initial $display(\"%m N=%0d\", N); endmodule\n",
@@ -324,11 +392,438 @@ endmodule"#,
         ),
         Language::Verilog2005,
     ),
+    (
+        "constant functions",
+        concat!(
+            "module leaf #(parameter N = 3, localparam D = double(N), localparam W = width(N), localparam S = sum(N));\n",
+            "  localparam BIAS = 1;\n",
+            "  function integer twice(input integer v); twice = v * 2; endfunction\n",
+            "  function integer double(input integer v);\n",
+            "    double = twice(v) + BIAS;\n",
+            "  endfunction\n",
+            "  function integer width(input integer v);\n",
+            "    integer bits;\n",
+            "    begin\n",
+            "      bits = 0;\n",
+            "      while (v > 0) begin v = v / 2; bits = bits + 1; end\n",
+            "      width = bits;\n",
+            "    end\n",
+            "  endfunction\n",
+            "  function integer sum(input integer v);\n",
+            "    integer i, total;\n",
+            "    begin\n",
+            "      total = 0;\n",
+            "      for (i = 1; i <= v; i = i + 1) total = total + i;\n",
+            "      sum = total;\n",
+            "    end\n",
+            "  endfunction\n",
+            "  initial $display(\"%m N=%0d D=%0d W=%0d S=%0d\", N, D, W, S);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  parameter K = 5;\n",
+            "  function integer triple(input integer v);\n",
+            "    triple = v * 3 + K;\n",
+            "  endfunction\n",
+            "  localparam M = triple(K) - 2;\n",
+            "  leaf a();\n",
+            "  leaf #(K) b();\n",
+            "  leaf #(triple(K)) c();\n",
+            "  initial $display(\"top %m K=%0d M=%0d\", K, M);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "a constant function exits its named block",
+        concat!(
+            "module top;\n",
+            "  function automatic integer f(input integer x);\n",
+            "    begin : work\n",
+            "      f = x;\n",
+            "      if (x == 0) disable work;\n",
+            "      f = x + 1;\n",
+            "    end\n",
+            "  endfunction\n",
+            "  localparam A = f(4), B = f(0);\n",
+            "  initial $display(\"%m A=%0d B=%0d\", A, B);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "constant function arguments query complete declaration types",
+        concat!(
+            "module legacy(q);\n",
+            "  output q;\n",
+            "  integer q;\n",
+            "  function integer id(input integer v); id = v; endfunction\n",
+            "  localparam BITS = id($bits(q));\n",
+            "  initial $display(\"%m BITS=%0d\", BITS);\n",
+            "endmodule\n",
+            "module top(input logic [7:0] port_a, port_b);\n",
+            "  localparam W = 8;\n",
+            "  function integer id(input integer v); id = v; endfunction\n",
+            "  logic [W-1:0] bus;\n",
+            "  logic [7:0] var_array [0:1];\n",
+            "  wire [7:0] net_array [2];\n",
+            "  wire scalar;\n",
+            "  legacy u();\n",
+            "  if (1) begin : blk\n",
+            "    localparam W = 3;\n",
+            "    localparam BUS = id($bits(bus)), VAR_ARRAY = id($bits(var_array));\n",
+            "    localparam NET_ARRAY = id($bits(net_array)), SCALAR = id($bits(scalar));\n",
+            "    localparam PORT_A = id($bits(port_a)), PORT_B = id($bits(port_b));\n",
+            "    initial $display(\"%m BUS=%0d VAR_ARRAY=%0d NET_ARRAY=%0d SCALAR=%0d PORT_A=%0d PORT_B=%0d\",\n",
+            "                     BUS, VAR_ARRAY, NET_ARRAY, SCALAR, PORT_A, PORT_B);\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "fixed-size queries of nets and variables",
+        concat!(
+            "module leaf #(parameter W = 1);\n",
+            "  initial $display(\"%m W=%0d\", W);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  wire [7:0] n;\n",
+            "  logic [4:0] v;\n",
+            "  wire [3:0] a [0:2];\n",
+            "  localparam int N = $bits(n);\n",
+            "  localparam int V = $bits(v);\n",
+            "  localparam SEL = $bits(n[3:1]), CAT = $bits({n, v}),\n",
+            "             ARR = $bits(a), SUM = $bits(n + v), TWICE = $bits(n) * 2;\n",
+            "  wire [$bits(n)-1:0] sized;\n",
+            "  wire [$bits(a)-1:0] arrayed;\n",
+            "  if ($bits(v) == 5) begin : taken\n",
+            "    initial $display(\"%m N=%0d V=%0d SEL=%0d CAT=%0d ARR=%0d SUM=%0d TWICE=%0d\",\n",
+            "                     N, V, SEL, CAT, ARR, SUM, TWICE);\n",
+            "  end else begin : skipped\n",
+            "    initial $display(\"%m\");\n",
+            "  end\n",
+            "  leaf #(.W($bits(v))) by_override();\n",
+            "  leaf by_defparam();\n",
+            "  defparam by_defparam.W = $bits(v);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "constant function time unit",
+        concat!(
+            "`timescale 1us/1ns\n",
+            "module top;\n",
+            "  function integer ticks(input integer v); ticks = v + 1us; endfunction\n",
+            "  if (1) begin : blk\n",
+            "    localparam T = ticks(0);\n",
+            "    initial $display(\"%m T=%0d\", T);\n",
+            "  end\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "specparams",
+        concat!(
+            "module leaf; specparam t = 7; initial $display(\"%m t=%0d\", t); endmodule\n",
+            "module top;\n",
+            "  specparam \\D = 50, E = \\D * 2;\n",
+            "  specparam [7:0] M = 300;\n",
+            "  specparam T = 1:2:3;\n",
+            "  parameter P = 3;\n",
+            "  function integer width_of_m(); return $bits(M); endfunction\n",
+            "  localparam N = $bits(M), F = width_of_m();\n",
+            "  wire [$bits(M)-1:0] w;\n",
+            "  assign #D w = 1;\n",
+            "  leaf u();\n",
+            "  initial begin #E; $display(\"%m D=%0d E=%0d M=%0d T=%0d P=%0d N=%0d F=%0d\", D, E, M, T, P, N, F); end\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "a string literal given to $bits and $clog2",
+        r#"module top;
+  localparam W = $bits("A"), C = $clog2("A"), WIDE = $bits("AB"), LOG = $clog2("AB");
+  localparam EMPTY = $bits(""), EMPTY_LOG = $clog2(""), PAREN = $bits(("A")), PAREN_LOG = $clog2(("A"));
+  localparam PAREN_EMPTY = $bits(("")), PAREN_EMPTY_LOG = $clog2((""));
+  if (W == 8 && C == 7 && WIDE == 16 && LOG == 15 && EMPTY == 8 && EMPTY_LOG == 0 && PAREN == 8 && PAREN_LOG == 7 && PAREN_EMPTY == 8 && PAREN_EMPTY_LOG == 0) begin : expected initial $display("%m"); end
+  else begin : unexpected initial $display("%m"); end
+  initial $display("%m %0d %0d %0d %0d", W, C, WIDE, LOG);
+  initial $display("%m %0d %0d %0d %0d %0d %0d", EMPTY, EMPTY_LOG, PAREN, PAREN_LOG, PAREN_EMPTY, PAREN_EMPTY_LOG);
+endmodule"#,
+        Language::SystemVerilog,
+    ),
+    (
+        "bit-vector queries of an overridden parameter",
+        r#"module leaf #(parameter [129:0] V = 0);
+  localparam N = $countones(V), O = $onehot(V), Z = $onehot0(V), X = $isunknown(V);
+  initial $display("%m N=%0d O=%0d Z=%0d X=%0d", N, O, Z, X);
+  if ($onehot(V)) begin : one initial $display("%m"); end
+endmodule
+module top;
+  leaf a();
+  leaf #({1'b1, 129'b0}) b();
+  leaf #({1'b1, 125'b0, 4'b1001}) c();
+endmodule"#,
+        Language::SystemVerilog,
+    ),
+    (
+        "replications with a count of zero inside a concatenation",
+        r#"module padded #(parameter [63:0] N = 0);
+  localparam [7:0] B = 8'hA5;
+  localparam Z = {{N{1'b0}}, B}, W = $bits(Z);
+  initial $display("%m N=%0d Z=%0d W=%0d", N, Z, W);
+endmodule
+module top;
+  localparam [7:0] A = 8'h5A, B = 8'hA5;
+  localparam bit [7:0] T = 8'hA5;
+  parameter N = 0;
+  localparam Z = {{0{1'b0}}, T}, ZN = {{N{1'b0}}, B}, ZE = {B, {0{1'b0}}};
+  localparam ZM = {A[7:4], {0{A}}, A[3:0]}, ZR = {2{ {0{A}}, B }}, ZP = { ({0{A}}), B };
+  localparam WZ = $bits(Z), WZR = $bits(ZR);
+  if (Z == 8'hA5 && $bits(ZR) == 16) begin : expected initial $display("%m"); end
+  else begin : unexpected initial $display("%m"); end
+  initial $display("%m Z=%0d ZN=%0d ZE=%0d ZM=%0d ZR=%0d ZP=%0d WZ=%0d WZR=%0d", Z, ZN, ZE, ZM, ZR, ZP, WZ, WZR);
+  padded u0();
+  padded #(.N(2)) u2();
+  padded #(.N(3)) u3();
+endmodule"#,
+        Language::SystemVerilog,
+    ),
+    (
+        "bit counts with control bits",
+        r#"module leaf #(parameter [7:0] V = 8'h00);
+  localparam N = $countbits(V, '1), O = $countbits(V, '0), X = $countbits(V, 'x), Z = $countbits(V, 'z), K = $countbits(V, '0, '1), T = $countbits(V, '1, 'x, 'z);
+  initial $display("%m N=%0d O=%0d X=%0d Z=%0d K=%0d T=%0d", N, O, X, Z, K, T);
+  if ($countbits(V, 'x, 'z)) begin : unknown initial $display("%m"); end
+endmodule
+module top;
+  localparam [7:0] U = 8'b1xz0_1010;
+  localparam A = $countbits(U, '1, '1), B = $countbits(U, 1'b1), C = $countbits(U, 32'd1), D = $countbits(U, 4'bxxx1);
+  localparam [$countbits(U, '1):0] R = 0;
+  localparam RB = $bits(R);
+  initial $display("%m A=%0d B=%0d C=%0d D=%0d RB=%0d", A, B, C, D, RB);
+  leaf a();
+  leaf #(8'hF0) f();
+  leaf #({7'b0, 1'bz}) z();
+endmodule"#,
+        Language::SystemVerilog,
+    ),
+    (
+        "size casts and the signedness functions",
+        r#"module leaf; initial $display("%m"); endmodule
+module inner #(parameter V = 0); initial $display("%m V=%0d", V); endmodule
+module top;
+  localparam [7:0] A = 8'hAB;
+  localparam signed [7:0] S = -8'sd5;
+  localparam W = 4;
+  localparam NARROW = 4'(A), SIGNED_NARROW = 4'(S), WIDE = 12'(A), SIGNED_WIDE = 12'(S);
+  localparam BY_NAME = W'(A), PARENTHESIZED = (W + 8)'(A), NESTED = 4'(12'(A)), MINUS = 4'(-3);
+  localparam FILLED = 8'('1), ZERO = 4'('0), UNKNOWN = 4'(4'bx), TEXT = 16'("AB"), TEXT_LOW = 8'("ABC");
+  localparam CONCAT = 4'({A[7:4], S[7:4]}), SHIFT = 2'(A >> 4), ARITHMETIC = 12'(S >>> 1);
+  localparam [7:0] SUM = 8'(4'd5 - 4'd8), CARRY = 8'(4'd15 + 4'd1), PRODUCT = 8'(4'd15 * 4'd15);
+  localparam SIGNED_SUM = 4'(4'sd5 - 4'sd8), SIGNED_DIFFERENCE = 12'(4'sd8 - 4'sd5);
+  localparam SIGNED_A = $signed(A), UNSIGNED_S = $unsigned(S);
+  localparam SIGNED_CAST = $signed(4'(A)), UNSIGNED_CAST = $unsigned(4'(S));
+  localparam SIGNED_TEXT = $signed("AB"), SIGNED_PAIR = $signed({A, A});
+  localparam [8:0] SUM_OF_SIGNS = $signed(A) + $unsigned(S), SUM_OF_CASTS = 4'(A) + 4'(S);
+  localparam DIFFERENCE = $signed(S) - $unsigned(A), SHIFTED = $signed(A) >>> 2, NEGATED = -$unsigned(S);
+  localparam COMPARE = $signed(S) < A, SIGNED_COMPARE = $signed(S) < $signed(A);
+  leaf arr[4'(A)-1:0]();
+  inner #(4'(A)) u();
+  inner #(.V($signed(8'h80))) named();
+  inner d();
+  defparam d.V = 8'("ABC");
+  if (4'(S) == -5 && $unsigned(S) == 251 && $bits(4'(A)) == 4) begin : taken initial $display("%m"); end
+  if (1) begin : inner_width
+    localparam W = 2;
+    localparam X = W'(A);
+    initial $display("%m X=%0d", X);
+  end
+  initial $display("%m NARROW=%0d SIGNED_NARROW=%0d WIDE=%0d SIGNED_WIDE=%0d", NARROW, SIGNED_NARROW, WIDE, SIGNED_WIDE);
+  initial $display("%m BY_NAME=%0d PARENTHESIZED=%0d NESTED=%0d MINUS=%0d", BY_NAME, PARENTHESIZED, NESTED, MINUS);
+  initial $display("%m FILLED=%0d ZERO=%0d UNKNOWN=%0d TEXT=%0d TEXT_LOW=%0d", FILLED, ZERO, UNKNOWN, TEXT, TEXT_LOW);
+  initial $display("%m CONCAT=%0d SHIFT=%0d ARITHMETIC=%0d", CONCAT, SHIFT, ARITHMETIC);
+  initial $display("%m SUM=%0d CARRY=%0d PRODUCT=%0d SIGNED_SUM=%0d SIGNED_DIFFERENCE=%0d", SUM, CARRY, PRODUCT, SIGNED_SUM, SIGNED_DIFFERENCE);
+  initial $display("%m SIGNED_A=%0d UNSIGNED_S=%0d SIGNED_CAST=%0d UNSIGNED_CAST=%0d", SIGNED_A, UNSIGNED_S, SIGNED_CAST, UNSIGNED_CAST);
+  initial $display("%m SIGNED_TEXT=%0d SIGNED_PAIR=%0d SUM_OF_SIGNS=%0d SUM_OF_CASTS=%0d", SIGNED_TEXT, SIGNED_PAIR, SUM_OF_SIGNS, SUM_OF_CASTS);
+  initial $display("%m DIFFERENCE=%0d SHIFTED=%0d NEGATED=%0d COMPARE=%0d SIGNED_COMPARE=%0d", DIFFERENCE, SHIFTED, NEGATED, COMPARE, SIGNED_COMPARE);
+endmodule"#,
+        Language::SystemVerilog,
+    ),
+    (
+        "reals converted to integral parameters wider than 128 bits",
+        concat!(
+            "module top;\n",
+            "  localparam signed [199:0] A = -2.5;\n",
+            "  localparam [199:0] B = -2.5;\n",
+            "  localparam signed [128:0] C = -2.5;\n",
+            "  localparam signed [129:0] D = -0.5;\n",
+            "  localparam signed [64:0] E = -2.5;\n",
+            "  localparam signed [255:0] F = 2.5;\n",
+            "  localparam [199:0] G = 2.5;\n",
+            "  localparam signed [199:0] H = 1e40;\n",
+            "  localparam signed [199:0] I = -1e40;\n",
+            "  localparam signed [199:0] J = -(2.0**128);\n",
+            "  localparam [199:0] K = 2.0**128;\n",
+            "  localparam [39:0] N = 1e40;\n",
+            "  localparam signed [199:0] W = 4503599627370497.0, X = 4503599627370494.5;\n",
+            "  localparam signed [255:0] V = 2.0**200 + 2.0**150, NEG = -(2.0**200 + 2.0**150);\n",
+            "  initial $display(\"%m A=%0d B=%0d C=%0d D=%0d E=%0d F=%0d G=%0d H=%0d I=%0d J=%0d K=%0d N=%0d W=%0d X=%0d V=%0d NEG=%0d\",\n",
+            "                   A, B, C, D, E, F, G, H, I, J, K, N, W, X, V, NEG);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "the constant system functions",
+        concat!(
+            "module inner #(parameter V = 1);\n",
+            "  initial $display(\"%m V=%0d\", V);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  parameter W = 8;\n",
+            "  localparam int N = 10;\n",
+            "  localparam [7:0] D = 8'h12;\n",
+            "  localparam integer G = 5;\n",
+            "  localparam real LN = $ln(N) * 1000000.0, SIN = $sin(2) * 1000000.0;\n",
+            "  localparam real COS = $cos(2) * 1000000.0, TAN = $tan(0.5) * 1000000.0;\n",
+            "  localparam real ASIN = $asin(0.5) * 1000000.0, ACOS = $acos(0.5) * 1000000.0;\n",
+            "  localparam real ATAN = $atan(2) * 1000000.0, ATAN2 = $atan2(1, 1) * 1000000.0;\n",
+            "  localparam real SINH = $sinh(1) * 1000000.0, COSH = $cosh(1) * 1000000.0;\n",
+            "  localparam real TANH = $tanh(1) * 1000000.0, ASINH = $asinh(1) * 1000000.0;\n",
+            "  localparam real ACOSH = $acosh(2) * 1000000.0, ATANH = $atanh(0.5) * 1000000.0;\n",
+            "  localparam real LOG = $log10(1000.0), EXP = $exp(0.0), SQRT = $sqrt(144.0);\n",
+            "  localparam real POW = $pow(2, 10), FLOOR = $floor(2.7), CEIL = $ceil(2.3), HYPOT = $hypot(3, 4);\n",
+            "  localparam real NESTED = $sqrt($pow(3, 2)), TEXT = $ln(\"A\"), UNKNOWN = $ln(8'hx1);\n",
+            "  localparam real MIXED = 8'hx1 + 0.5, OTHER = 1.5 * $itor(8'hx2);\n",
+            "  localparam integer TRUNCATED = $rtoi(2.7), NEGATIVE = $rtoi(-2.7), UNKNOWNBITS = $rtoi(8'hx1);\n",
+            "  localparam integer UBYTE = $rtoi(8'hFF), SBYTE = $rtoi(8'shFF), TEXTBYTE = $rtoi(\"\\377\");\n",
+            "  localparam real TEXTCOND = 1 ? \"A\" : 2.0;\n",
+            "  localparam real ITOR = $itor(W) / 4, IUNKNOWN = $itor(8'hx1), ITEXT = $itor(\"A\");\n",
+            "  localparam SZ = $size(D), LF = $left(D), RT = $right(D), HI = $high(D), LO = $low(D);\n",
+            "  localparam INC = $increment(D), SZW = $size(W), LFW = $left(W), SZG = $size(G), LFG = $left(G);\n",
+            "  localparam SZ1 = $size(D, 1), LF1 = $left(D, 1), RT1 = $right(D, 1), HI1 = $high(D, 1);\n",
+            "  localparam LO1 = $low(D, 1), INC1 = $increment(D, 1), ROUNDED = $rtoi($pow(2, 10));\n",
+            "  wire [$size(D) + $right(D):0] w;\n",
+            "  inner #($size(D) + $left(D)) u();\n",
+            "  inner d();\n",
+            "  defparam d.V = $left(D);\n",
+            "  if ($size(D) == 8 && $left(D) == 7 && $rtoi($pow(2, 3)) == 8) begin : taken\n",
+            "    initial $display(\"%m\");\n",
+            "  end else begin : skipped\n",
+            "    initial $display(\"%m\");\n",
+            "  end\n",
+            "  initial $display(\"%m a=%0d %0d %0d %0d\", LN, SIN, COS, TAN);\n",
+            "  initial $display(\"%m b=%0d %0d %0d %0d\", ASIN, ACOS, ATAN, ATAN2);\n",
+            "  initial $display(\"%m c=%0d %0d %0d\", SINH, COSH, TANH);\n",
+            "  initial $display(\"%m d=%0d %0d %0d\", ASINH, ACOSH, ATANH);\n",
+            "  initial $display(\"%m e=%0d %0d %0d %0d %0d %0d %0d %0d\", LOG, EXP, SQRT, POW, FLOOR, CEIL, HYPOT, NESTED);\n",
+            "  initial $display(\"%m f=%0d %0d %0d %0d %0d %0d %0d\", TEXT, UNKNOWN, TRUNCATED, NEGATIVE, UNKNOWNBITS, ITOR, ITEXT);\n",
+            "  initial $display(\"%m k=%0d %0d\", MIXED * 10, OTHER * 10);\n",
+            "  initial $display(\"%m bytes=%0d %0d %0d textcond=%0d\", UBYTE, SBYTE, TEXTBYTE, TEXTCOND);\n",
+            "  initial $display(\"%m g=%0d %0d %0d %0d %0d %0d\", SZ, LF, RT, HI, LO, INC);\n",
+            "  initial $display(\"%m h=%0d %0d %0d %0d\", SZW, LFW, SZG, LFG);\n",
+            "  initial $display(\"%m i=%0d %0d %0d %0d %0d %0d\", SZ1, LF1, RT1, HI1, LO1, INC1);\n",
+            "  initial $display(\"%m j=%0d %0d\", ROUNDED, $rtoi($pow(2, 3)));\n",
+            "  localparam signed [127:0] N128 = -1;\n",
+            "  localparam signed [128:0] N129 = -1;\n",
+            "  localparam real WA = $floor(N128) * 10.0, WB = $floor(N129) * 10.0, WC = $itor(N129) * 10.0;\n",
+            "  initial $display(\"%m wide=%0d %0d %0d\", WA, WB, WC);\n",
+            "  localparam logic [127:0] PU = 128'h0020000000000001_0000000000000001;\n",
+            "  localparam logic signed [127:0] PS = PU;\n",
+            "  localparam real RU = $itor(PU), RS = $itor(PS);\n",
+            "  initial $display(\"%m same_real=%0d\", RU == RS);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
+        "reals read from integral values with unknown bits",
+        r#"module inner #(parameter real R = 1.5) (input logic [7:0] a);
+  localparam real L = R;
+  initial $display("%m R=%0d L=%0d", R * 10, L * 10);
+endmodule
+module top;
+  localparam [15:0] P = 16'hAB;
+  localparam real A = 8'hx, B = 8'bz, C = 4'b1x01, D = P[11:4], E = 8'hA5, F = 8'shFE, G = "AB";
+  localparam I = real'(8'hx1), J = real'(8'shFE), K = real'("AB");
+  inner u0();
+  inner u1();
+  inner #(.R(8'hx7)) u2();
+  defparam u0.R = 8'hx3;
+  if (A == 0.0 && C == 9.0 && D == 10.0 && I == 1.0) begin : taken
+    initial $display("%m");
+  end else begin : skipped
+    initial $display("%m");
+  end
+  initial $display("%m a=%0d %0d %0d %0d", A * 10, B * 10, C * 10, D * 10);
+  initial $display("%m b=%0d %0d %0d", E * 10, F * 10, G * 10);
+  initial $display("%m d=%0d %0d %0d", I * 10, J * 10, K * 10);
+endmodule"#,
+        Language::SystemVerilog,
+    ),
 ];
 
 /// Programs where iapyx follows Icarus Verilog and Verilator rejects the
 /// program or prints different values.
 const ICARUS_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "a string parameter given to a real parameter",
+        r#"module top;
+  localparam string S = "AB";
+  localparam real R = S;
+  localparam string W = "L8g5ubbb";
+  localparam real LONG = W;
+  localparam CAST = real'(W);
+  initial $display("%m r=%0d", R);
+  // Compare the binary64 encodings, retaining the low bit of precision.
+  initial $display("%m long=%0d cast=%0d", $realtobits(LONG), $realtobits(CAST));
+endmodule"#,
+        "Icarus Verilog 13.0 reads the string as the unsigned constant it stands for; Verilator 5.054 stops with `Internal Error: ../V3Number.cpp: Number operation called with non-logic (double or string) argument`. IEEE 1364-2005 §2.6.1.",
+    ),
+    (
+        "wide integral rtoi inside and outside a constant function",
+        r#"module top;
+  function automatic integer truncate(input logic [63:0] v);
+    return $rtoi(v);
+  endfunction
+  localparam logic [63:0] W = 64'h0020_0000_0000_0001;
+  localparam integer DIRECT = $rtoi(W), INDIRECT = truncate(W);
+  initial $display("%m direct=%0d function=%0d", DIRECT, INDIRECT);
+endmodule"#,
+        "Icarus Verilog 13.0 preserves the low 32 bits (1 in both calls); Verilator 5.054 prints -2147483648 in both calls. IEEE 1364-2005 §17.4.",
+    ),
+    (
+        "array query of an empty string parameter",
+        r#"module top;
+  localparam string S = "";
+  localparam N = $size(S);
+  wire [N-1:0] w;
+  initial $display("%m size=%0d", N);
+endmodule"#,
+        "Icarus Verilog 13.0 prints 8; Verilator 5.054 prints 0. Elaboration uses the packed string rule (IEEE 1364-2005 §2.6.1).",
+    ),
+    (
+        "bit-vector queries of a four-state parameter",
+        r#"module top;
+  localparam V = 4'bxz10;
+  localparam N = $countones(V), O = $onehot(V), Z = $onehot0(V), X = $isunknown(V);
+  initial $display("%m N=%0d O=%0d Z=%0d X=%0d", N, O, Z, X);
+endmodule"#,
+        "Verilator 5.054 prints x for N, O and Z. IEEE 1800 §20.9 counts only bits equal to one.",
+    ),
+    (
+        "four control bits of $countbits",
+        r#"module top;
+  localparam [7:0] U = 8'b1xz0_1010;
+  localparam ALL = $countbits(U, '0, '1, 'x, 'z), ONES = $countbits(U, '1, '1, '1, '1);
+  initial $display("%m ALL=%0d ONES=%0d", ALL, ONES);
+endmodule"#,
+        "Verilator 5.054 reports `Unsupported: $countbits with more than 3 control fields`. IEEE 1800 §20.9 takes one or more control bits, and a repeated one counts a bit once.",
+    ),
     (
         "implicit generate names collide with declarations",
         concat!(
@@ -447,11 +942,153 @@ const ICARUS_ONLY: &[(&str, &str, &str)] = &[
         ),
         "Icarus Verilog 13.0 converts the unknown bits to zero and prints -123; Verilator 5.050 prints X",
     ),
+    (
+        "a specparam supplies a replication count in a subsequent size query",
+        concat!(
+            "module top;\n",
+            "  specparam [7:0] D=3; specparam N=$bits({D{1'b1}});\n",
+            "  initial $display(\"%m N=%0d\", N);\n",
+            "endmodule\n",
+        ),
+        "IEEE 1800 §6.20.5 allows a subsequent specparam initializer to read D. Icarus returns 3 and Verilator rejects the replication count.",
+    ),
+    (
+        "a specparam in a generate region",
+        concat!(
+            "module top;\n",
+            "  generate specparam d = 5; endgenerate\n",
+            "  parameter p = 3;\n",
+            "  initial $display(\"%m d=%0d p=%0d\", d, p);\n",
+            "endmodule\n",
+        ),
+        "A specparam in a generate region is a specparam of the module, as a parameter of one is; Verilator 5.054 reports a syntax error",
+    ),
+    (
+        "an indexed part select of a constant outside its range, from a negative base, or at an unknown base",
+        concat!(
+            "module top;\n",
+            "  localparam [15:0] P = 16'hABCD;\n",
+            "  localparam ABOVE = P[12+:8], BELOW = P[1-:4], NEGATIVE = P[-2+:4], UNKNOWN = P[2'bx+:2];\n",
+            "  initial $display(\"%m %0d %0d %0d %0d %0d %0d %0d %0d %0d\",\n",
+            "    ABOVE === 8'bxxxx1010, BELOW === 4'b01xx, NEGATIVE === 4'b01xx, UNKNOWN === 2'bxx,\n",
+            "    P[14+:4] === 4'bxx10, P[-1+:2] === 2'b1x, P[0-:3] === 3'b1xx, P[8'shFF+:2] === 2'b1x,\n",
+            "    P[13+:4] === 4'bx101);\n",
+            "endmodule\n",
+        ),
+        "A select of a four-state constant reads `x` outside the declared range, below bit 0 and at every index of a base with an `x` or a `z`, in Icarus Verilog 13.0 and here (IEEE 1800-2017 §11.5.1). Verilator 5.054 reads `0` above the top (`0010` for `P[14+:4]`), gives another value for a negative base (`xx10` for `P[-2+:4]`) and stops with `Internal Error: ../V3Number.cpp: toUInt with 4-state` at an unknown base",
+    ),
+    (
+        "a string generate case skips a packed item containing unknown bits",
+        r#"module top;
+            localparam string S = "AB";
+            case (S)
+              16'hxx42: begin : unknown_item initial $display("%m"); end
+              "AB": begin : matching_string initial $display("%m"); end
+            endcase
+            case (16'hzz42)
+              S: begin : string_item initial $display("%m"); end
+              default: begin : fallback initial $display("%m"); end
+            endcase
+        endmodule"#,
+        "Icarus Verilog 13.0 selects the matching string and the fallback (IEEE 1800 §6.16, §27.5). Verilator 5.054 rejects an x in a generate case item.",
+    ),
+    (
+        "a NaN or an infinity converted to an integer",
+        concat!(
+            "module top;\n",
+            "  localparam signed [199:0] PI = 1.0/0.0;\n",
+            "  localparam signed [199:0] NI = -1.0/0.0;\n",
+            "  localparam [199:0] PN = 0.0/0.0;\n",
+            "  localparam [8:0] SHORT = 1.0/0.0;\n",
+            "  initial $display(\"%m PI=%0d NI=%0d PN=%0d SHORT=%0d\", PI, NI, PN, SHORT);\n",
+            "endmodule\n",
+        ),
+        "Verilator 5.054 prints 0 for each of the four: it holds no `x`.",
+    ),
 ];
 
 /// Programs where iapyx follows Verilator and Icarus Verilog rejects the
-/// program or names a construct it does not support yet.
+/// program or produces a different value.
 const VERILATOR_ONLY: &[(&str, &str, &str)] = &[
+    (
+        "array query of a fixed-size recursive function return",
+        r#"module top;
+  function automatic logic [31:0] tally(input integer n);
+    if (n == 0) return 0;
+    return 1 + tally(n - 1);
+  endfunction
+  localparam int N = $size(tally(70));
+  wire [N-1:0] w;
+  initial $display("%m size=%0d", N);
+endmodule"#,
+        "Icarus Verilog 13.0 prints 0; Verilator 5.054 gives the fixed width of 32 (IEEE 1800-2017 §20.7).",
+    ),
+    (
+        "array query of the declared bounds of a function return and a cast",
+        r#"module top;
+  function automatic logic [2:9] asc(input int n); return n; endfunction
+  function automatic logic [3:2][2:5] two(input int n); return '0; endfunction
+  function automatic int left_of(input int n); return $left(asc(n)); endfunction
+  parameter type pair_t = logic [3:2][2:5];
+  localparam int OUTER = $left(asc(1)), INNER = left_of(1);
+  localparam int CD = $dimensions(two(1)), KD = $dimensions(pair_t'(0));
+  wire [OUTER:INNER] w;
+  initial $display("%m outer=%0d inner=%0d cd=%0d kd=%0d", OUTER, INNER, CD, KD);
+endmodule"#,
+        "Icarus Verilog 13.0 prints 0 for all four values; Verilator 5.054 keeps the declared left bound of 2 and counts two dimensions for both operands (IEEE 1800-2017 §20.7).",
+    ),
+    (
+        "array query of an empty string literal",
+        r#"module top;
+  localparam N = $size(""), B = $bits("");
+  wire [N-1:0] w;
+  initial $display("%m size=%0d bits=%0d", N, B);
+endmodule"#,
+        "Icarus Verilog 13.0 prints x for $size and 8 for $bits; Verilator 5.054 prints 8 for each (IEEE 1364-2005 §2.6.1).",
+    ),
+    (
+        "a string literal given to $countones",
+        r#"module top;
+  localparam N = $countones("A");
+  initial $display("%m N=%0d", N);
+endmodule"#,
+        "Icarus Verilog 13.0 rejects the string literal; Verilator 5.054 counts its two set bits (IEEE 1800 §5.9 and §20.9).",
+    ),
+    (
+        "a string literal given to $countbits",
+        r#"module top;
+  localparam N = $countbits("A", '1), O = $countbits(("A"), '0), P = $countbits(4'b1011, "A"), Q = $countbits(4'b1011, ("A"));
+  initial $display("%m N=%0d O=%0d P=%0d Q=%0d", N, O, P, Q);
+endmodule"#,
+        "Icarus Verilog 13.0 rejects the string literal (`$countbits() does not support a string argument`); Verilator 5.054 counts the bits of the unsigned constant it stands for (IEEE 1800 §5.9 and §20.9).",
+    ),
+    (
+        "a string subscript supplies the base of an indexed part select",
+        r#"module top;
+            localparam string S = "AB";
+            localparam [0:127] P = {65'd0, 3'b101, 60'd0};
+            localparam X = P[S[0]+:2], Y = P[S[1]+:2];
+            if (X == 2'b10 && Y == 2'b01) begin : bytes initial $display("%m"); end
+            else begin : other initial $display("%m"); end
+        endmodule"#,
+        "IEEE 1800 §6.16 indexes a string by character. Verilator 5.054 selects top.bytes. Icarus Verilog 13.0 reads bits 0 and 1 and selects top.other.",
+    ),
+    (
+        "a select after a concatenation or a replication",
+        r#"module top;
+            localparam [7:0] A = 8'h5A, B = 8'hA5;
+            localparam bit [7:0] T = 8'h5A, U = 8'hA5;
+            localparam X2 = {A, B}[9:2], X3 = {2{A}}[9:2], X5 = {A, B}[3];
+            localparam NESTED = { {2{A}}[3:0], B[1:0] };
+            localparam X6 = {T, U}[9+:8], X7 = {2{T}}[9+:8];
+            localparam X8 = {T + 8'd0, U}[9+:8], X9 = {T[7:0], U}[9+:8], X10 = { {T, U} }[9+:8];
+            if (X2 == 8'b10101001 && X3 == 8'b10010110 && X5 == 1'b0 && NESTED == 6'b101001
+                && X6 == 8'b00101101 && X7 == 8'b00101101 && X8 == 8'b00101101
+                && X9 == 8'b00101101 && X10 == 8'b00101101) begin : selected initial $display("%m"); end
+            else begin : other initial $display("%m"); end
+        endmodule"#,
+        "IEEE 1800-2017 Annex A.8.1 and A.8.4 take one select after a concatenation and after a replication, which reads the operands as one unsigned vector (IEEE 1800 §11.4.12). Verilator 5.054 and iapyx both read `0` for the out-of-range bit of `[9+:8]` over two-state constants, named, computed, selected or nested. Icarus Verilog 13.0 reports a syntax error at each select.",
+    ),
     (
         "unpacked array and string parameters",
         concat!(
@@ -482,6 +1119,124 @@ const VERILATOR_ONLY: &[(&str, &str, &str)] = &[
             "endmodule\n",
         ),
         "Icarus Verilog reports `sorry: unpacked array parameters are not supported yet.`, rejects an integer given to a `string` parameter and prints a `string` parameter's value as a number with `%0d`; Verilator 5.054 elaborates the program and prints its text (IEEE 1800 §6.16, §6.20.2, §6.7)",
+    ),
+    (
+        "a constant function reads a parameter declared after it",
+        concat!(
+            "module leaf #(parameter N = 3, localparam D = double(N));\n",
+            "  function integer double(input integer v);\n",
+            "    double = v * 2 + BIAS;\n",
+            "  endfunction\n",
+            "  localparam BIAS = 1;\n",
+            "  initial $display(\"%m N=%0d D=%0d\", N, D);\n",
+            "endmodule\n",
+            "module top;\n",
+            "  leaf a();\n",
+            "  leaf #(5) b();\n",
+            "endmodule\n",
+        ),
+        "Icarus Verilog 13.0 rejects a constant function that reads a parameter declared after it (`Unable to bind wire/reg/memory `BIAS'`: `double' is being used as a constant function, so may only reference local variables; Check for declaration after use`); Verilator 5.054 elaborates the program and prints `D=7` and `D=11`",
+    ),
+    (
+        "the signedness functions inside a constant function",
+        concat!(
+            "module top;\n",
+            "  localparam [7:0] A = 8'hAB;\n",
+            "  function automatic integer quotient(input [7:0] v); return $signed(v) / 3; endfunction\n",
+            "  function automatic integer remainder(input [7:0] v); return $signed(v) % 3; endfunction\n",
+            "  function automatic integer negative(input [7:0] v); return $signed(v) < 0; endfunction\n",
+            "  function automatic integer product(input [7:0] v); return $signed(v) * 3; endfunction\n",
+            "  localparam Q = quotient(A), R = remainder(A), N = negative(A), P = product(A);\n",
+            "  initial $display(\"%m Q=%0d R=%0d N=%0d P=%0d\", Q, R, N, P);\n",
+            "endmodule\n",
+        ),
+        "IEEE 1364-2005 §5.5.1 and §5.5.2 make an expression signed when each operand is, and `$signed(v)` is (§5.5.2). Verilator 5.054 and iapyx read `-28`, `-1`, `1` and `-255`. Icarus Verilog 13.0 divides, takes the remainder of and compares `$signed(v)` as unsigned inside a constant function, `1431655737`, `0` and `0`, where it reads `-28` for the same division outside one",
+    ),
+    (
+        "a real of exactly 2**127 converted to a wider integer",
+        r#"module top;
+  localparam signed [199:0] P = -2.0**127, Q = 2.0**127;
+  initial $display("%m P=%0d Q=%0d", P, Q);
+endmodule"#,
+        "Icarus Verilog 13.0 prints both as -170141183460469231731687303715884105728.",
+    ),
+    (
+        "a NaN or an infinity converted to a two-state integer",
+        r#"module top;
+  localparam bit signed [199:0] T = 1.0/0.0;
+  localparam bit [7:0] U = 0.0/0.0;
+  initial $display("%m T=%0d U=%0d", T, U);
+endmodule"#,
+        "Icarus Verilog 13.0 prints x for each; a two-state type holds no x (IEEE 1800 §6.11.2).",
+    ),
+    (
+        "the conversions between a real and its bits",
+        r#"module top;
+  localparam real R = -2.5;
+  localparam [63:0] B = $realtobits(1.5), N = $realtobits(R), W = $realtobits(8'hFF), X = $realtobits(8'hx1);
+  localparam [63:0] INTEGRAL = $realtobits(3);
+  localparam [31:0] L = $realtobits(1.5);
+  localparam real D = $bitstoreal(64'hC000400000000000), BACK = $bitstoreal(B);
+  localparam real SCALED = $bitstoreal($realtobits(0.1)) * 10000000.0;
+  initial $display("%m bits=%0d %0d %0d %0d %0d %0d", B, N, W, X, INTEGRAL, L);
+  initial $display("%m reals=%0d %0d %0d", D * 8, BACK * 8, SCALED);
+endmodule"#,
+        "Icarus Verilog 13.0 refuses `$realtobits` and `$bitstoreal` in a parameter initializer (`Unable to evaluate parameter B value: $realtobits(1.50000)`); Verilator 5.054 reads them (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4).",
+    ),
+    (
+        "the array queries of arrays, of another dimension than the first, of a type, and $dimensions",
+        r#"module top;
+  parameter type T = logic [3:0];
+  localparam [0:7] U = 8'h12;
+  localparam signed [3:-4] S = 9'h1AB;
+  localparam int A[0:3] = '{1, 2, 3, 4};
+  localparam byte B[3:0] = '{1, 2, 3, 4};
+  localparam int AA[1:2][3:4] = '{'{1, 2}, '{3, 4}};
+  localparam SZ = $size(A), LF = $left(A), RT = $right(A), HI = $high(A), LO = $low(A), INC = $increment(A);
+  localparam DIM = $dimensions(A), UD = $unpacked_dimensions(A), SZ2 = $size(A, 2), LF2 = $left(A, 2);
+  localparam SZB = $size(B), LFB = $left(B), RTB = $right(B), DIMB = $dimensions(B);
+  localparam SZAA = $size(AA), LFAA = $left(AA), SZAA2 = $size(AA, 2), LFAA2 = $left(AA, 2);
+  localparam RTAA2 = $right(AA, 2), SZAA3 = $size(AA, 3), DIMAA = $dimensions(AA), UDAA = $unpacked_dimensions(AA);
+  localparam SZU = $size(U), LFU = $left(U), RTU = $right(U), HIU = $high(U), LOU = $low(U), INCU = $increment(U);
+  localparam SZS = $size(S), LFS = $left(S), RTS = $right(S), HIS = $high(S), LOS = $low(S);
+  localparam SZT = $size(T), LFT = $left(T), RTT = $right(T), DIMT = $dimensions(T);
+  localparam SZI = $size(int), LFI = $left(int), DIMI = $dimensions(int), SZL = $size(logic [5:0]), LFL = $left(logic [5:0]);
+  localparam BITSI = $bits(int), BITSL = $bits(logic [5:0]), DIMD = $dimensions(U), UDD = $unpacked_dimensions(U);
+  localparam WR = $left(A) + $right(A) + $size(AA, 3);
+  localparam SZE = $size(A[0]), LFE = $left(A[0]), SZA1 = $size(AA[1]), LFA1 = $left(AA[1]);
+  localparam SZLT = $size(8'h12), LFLT = $left(8'h12), SZ3 = $size(3), LF3 = $left(3), SZST = $size("AB");
+  wire [$left(A):$right(A)] wu [0:0];
+  wire [$size(AA, 3) - 1:0] w3;
+  initial $display("%m a=%0d %0d %0d %0d %0d %0d %0d %0d %0d %0d", SZ, LF, RT, HI, LO, INC, DIM, UD, SZ2, LF2);
+  initial $display("%m b=%0d %0d %0d %0d", SZB, LFB, RTB, DIMB);
+  initial $display("%m c=%0d %0d %0d %0d %0d %0d %0d %0d", SZAA, LFAA, SZAA2, LFAA2, RTAA2, SZAA3, DIMAA, UDAA);
+  initial $display("%m d=%0d %0d %0d %0d %0d %0d", SZU, LFU, RTU, HIU, LOU, INCU);
+  initial $display("%m e=%0d %0d %0d %0d %0d", SZS, LFS, RTS, HIS, LOS);
+  initial $display("%m f=%0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d %0d", SZT, LFT, RTT, DIMT, SZI, LFI, DIMI, SZL, LFL, BITSI, BITSL, DIMD, UDD);
+  initial $display("%m g=%0d %0d %0d %0d %0d %0d %0d %0d %0d %0d", SZE, LFE, SZA1, LFA1, SZLT, LFLT, SZ3, LF3, SZST, WR);
+endmodule"#,
+        "Icarus Verilog 13.0 reports `sorry: unpacked array parameters are not supported yet.`; asked for a dimension other than the first it aborts (`assert: eval_tree.cc:2174: failed assertion dim == 1`), it prints `0` for `$dimensions` of a packed vector and nothing for `$unpacked_dimensions`, and it reads `$left` and `$right` of an ascending range as `[7:0]`; Verilator 5.054 reads them (IEEE 1800-2017 §20.7).",
+    ),
+    (
+        "a real parameter read from an element of an array of reals, and a cast to real of a string parameter",
+        r#"module top;
+  localparam real U [0:2] = '{8'hx1, 2.5, 8'hzz};
+  localparam real M = U[0], N = U[1], O = U[2];
+  localparam string S = "AB";
+  localparam real T = real'(S);
+  initial $display("%m c=%0d %0d %0d t=%0d", M * 10, N * 10, O * 10, T * 10);
+endmodule"#,
+        "Icarus Verilog 13.0 reports `sorry: unpacked array parameters are not supported yet.`; Verilator 5.054 reads the elements (IEEE 1800 §6.20.2, §6.7) and the cast as the unsigned constant the string stands for (§2.6.1, §6.24.1).",
+    ),
+    (
+        "a signed integral value with unknown bits read as a real",
+        r#"module top;
+  localparam real G1 = 8'sh9x, G2 = 8'shDx, G3 = 8'shx9, G4 = 8'sh8x;
+  localparam real G8 = $itor(8'sh9x), G9 = real'(8'sh9x), GA = 1 ? 8'sh9x : 2.0;
+  localparam real G7 = 0 + 8'sh9x;
+  initial $display("%m g=%0d %0d %0d %0d %0d %0d %0d %0d", G1, G2, G3, G4, G7, G8, G9, GA);
+endmodule"#,
+        "Icarus Verilog 13.0 gives -0.000000 for each signed value and for `$itor`, the cast and the conditional of one, where it reads the unsigned `8'hx1` as 1; Verilator 5.054 reads the known bits with the sign of the value, -112, -48, 9 and -128, and 0 for `0 + 8'sh9x`, whose sum is all unknown (IEEE 1364-2005 §5.1.5, §5.4.1).",
     ),
 ];
 
@@ -554,6 +1309,52 @@ const REJECTED: &[&str] = &[
         "module leaf #(parameter A = 0); parameter B = 2; endmodule\n",
         "module top; leaf v(); defparam v.B = 3; endmodule\n",
     ),
+    concat!(
+        "module top;\n",
+        "  localparam a = f(3);\n",
+        "  function [7:0] f;\n",
+        "    input [7:0] x;\n",
+        "    begin #1 f = x; end\n",
+        "  endfunction\n",
+        "endmodule\n",
+    ),
+    concat!(
+        "module top;\n",
+        "  localparam a = f(3);\n",
+        "  reg r;\n",
+        "  function [7:0] f;\n",
+        "    input [7:0] x;\n",
+        "    begin f = top.r + x; end\n",
+        "  endfunction\n",
+        "endmodule\n",
+    ),
+    "module top; specparam d = 5; specparam d = 6; endmodule\n",
+    "module top; specparam d = 5; parameter d = 2; endmodule\n",
+    "module top; localparam [15:0] P = 16'hABCD; localparam X = P[2+:0]; endmodule\n",
+    "module top; localparam [15:0] P = 16'hABCD; localparam X = P[7-:0]; endmodule\n",
+    "module top; localparam [15:0] P = 16'hABCD; localparam X = P[2.0+:2]; endmodule\n",
+    "module top; localparam [7:0] A = 8'h5A; localparam X = {0{A}}; endmodule\n",
+    "module top; localparam [7:0] A = 8'h5A; localparam X = { {0{A}} }; endmodule\n",
+    "module top; localparam [7:0] A = 8'h5A, B = 8'hA5; localparam X = { {0{A}}, {0{B}} }; endmodule\n",
+    "module top; localparam [7:0] A = 8'h5A; localparam X = {3{ {0{A}} }}; endmodule\n",
+    "module top; localparam [7:0] A = 8'h5A; localparam X = { ({0{A}}) }; endmodule\n",
+    "module top; localparam X = { {0{1.5}}, 4'hF }; endmodule\n",
+    "module top; localparam N = $countbits(8'b1010_1010); endmodule\n",
+    "module top; localparam N = $countbits(8'b1010_1010, '1,); endmodule\n",
+    "module top; localparam N = $countbits(, '1); endmodule\n",
+    "module top; localparam N = $countbits(8'b1010_1010, , '1); endmodule\n",
+    r#"module top; localparam W=4; if (1) begin : g
+        integer W; localparam X = W'(8'hAB); initial $display("%m X=%0d", X);
+    end endmodule"#,
+    "module top; localparam [7:0] A = 8'hAB; localparam X = 0'(A); endmodule\n",
+    "module top; localparam [7:0] A = 8'hAB; localparam X = (-4)'(A); endmodule\n",
+    "module top; localparam [7:0] A = 8'hAB; localparam X = (2.5)'(A); endmodule\n",
+    "module top; localparam [7:0] A = 8'hAB; localparam real W = 4.0; localparam X = W'(A); endmodule\n",
+    "module top; localparam X = $signed(1.5); endmodule\n",
+    "module top; localparam real R = 1.5; localparam X = $unsigned(R); endmodule\n",
+    "module top; localparam [7:0] A = 8'hAB; localparam X = $signed(A, A); endmodule\n",
+    "module top; localparam [7:0] A = 8'hAB; localparam X = $signed(.x(A)); endmodule\n",
+    "module top; localparam type T = int; localparam X = 4'(T); endmodule\n",
 ];
 
 /// Programs Icarus Verilog refuses for their syntax and Verilator accepts.
@@ -719,16 +1520,10 @@ fn lint(name: &str, source: &Path) -> Result<(), String> {
 /// with why.
 type Case<'a> = (&'a str, &'a str, Language, Option<(&'a str, &'a str)>);
 
-fn scratch_directory(name: &str) -> PathBuf {
-    let work = env::temp_dir().join(format!("iapyx-elab-{name}-{}", std::process::id()));
-    fs::create_dir_all(&work).expect("a scratch directory");
-    work
-}
-
 #[test]
 fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters() {
     let references = references();
-    let work = scratch_directory("differential");
+    let work = Scratch::new("iapyx-elab", "differential");
     let mut failures = Vec::new();
     // Each program with the reference it is not compared with, and why.
     let programs: Vec<Case<'_>> = PROGRAMS
@@ -752,7 +1547,7 @@ fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters
         }))
         .collect();
     for (index, (name, program, language, disagreement)) in programs.iter().enumerate() {
-        let source = work.join(format!(
+        let source = work.path().join(format!(
             "case{index}.{}",
             if *language == Language::Verilog2005 {
                 "v"
@@ -773,8 +1568,8 @@ fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters
                 continue;
             }
             let reference = match *simulator {
-                "iverilog" => run_iverilog(&source, &work, index),
-                _ => run_verilator(&source, &work, index),
+                "iverilog" => run_iverilog(&source, work.path(), index),
+                _ => run_verilator(&source, work.path(), index),
             };
             match (reference, &ours) {
                 (Ok(reference), Ok(ours)) if lines(&reference) == **ours => {}
@@ -790,17 +1585,16 @@ fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters
             failures.push(format!("case {index} ({name}): iapyx: {error}"));
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
 fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
     let references = references();
-    let work = scratch_directory("rejected");
+    let work = Scratch::new("iapyx-elab", "rejected");
     let mut failures = Vec::new();
     for (index, program) in REJECTED.iter().enumerate() {
-        let source = work.join(format!("case{index}.sv"));
+        let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
         match ours(program, Language::SystemVerilog, false) {
             Err(error) if !error.starts_with("the parser") => {}
@@ -813,7 +1607,7 @@ fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
         }
         for (simulator, _path, _) in &references {
             let rejected: Result<(), String> = match *simulator {
-                "iverilog" => run_iverilog(&source, &work, index)
+                "iverilog" => run_iverilog(&source, work.path(), index)
                     .map_or(Ok(()), |_| Err("iverilog accepted the program".to_owned())),
                 _ => lint("verilator", &source),
             };
@@ -824,17 +1618,16 @@ fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
             }
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
 fn a_syntax_error_icarus_verilog_makes_and_verilator_does_not_is_made_here_too() {
     let references = references();
-    let work = scratch_directory("syntax");
+    let work = Scratch::new("iapyx-elab", "syntax");
     let mut failures = Vec::new();
     for (index, (name, program, reason)) in ICARUS_SYNTAX.iter().enumerate() {
-        let source = work.join(format!("case{index}.v"));
+        let source = work.path().join(format!("case{index}.v"));
         fs::write(&source, program).expect("the source");
         match ours(program, Language::Verilog2005, false) {
             Err(error) if error.starts_with("the parser") => {}
@@ -847,7 +1640,7 @@ fn a_syntax_error_icarus_verilog_makes_and_verilator_does_not_is_made_here_too()
         }
         for (simulator, _path, _) in &references {
             let recorded: Result<(), String> = match *simulator {
-                "iverilog" => run_iverilog(&source, &work, index)
+                "iverilog" => run_iverilog(&source, work.path(), index)
                     .map_or(Ok(()), |_| Err("iverilog accepted the program".to_owned())),
                 _ => match lint("verilator", &source) {
                     Err(_) => Ok(()),
@@ -861,6 +1654,988 @@ fn a_syntax_error_icarus_verilog_makes_and_verilator_does_not_is_made_here_too()
             }
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn an_earlier_specparam_supplies_a_cast_width() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "specparam-cast-width");
+    let source = work.path().join("top.sv");
+    for width in ["W", "(W)"] {
+        let program = format!(
+            "module top;\n  specparam W = 4;\n  specparam X = {width}'(8'hAB);\n  \
+             initial $display(\"%m X=%0d\", X);\nendmodule\n"
+        );
+        fs::write(&source, &program).expect("the source");
+        assert_eq!(
+            ours(&program, Language::SystemVerilog, false).unwrap(),
+            ["top X=11"],
+            "{width}"
+        );
+        for (simulator, _, version) in &references {
+            match *simulator {
+                "iverilog" => assert_eq!(
+                    lines(&run_iverilog(&source, work.path(), 0).unwrap()),
+                    ["top X=11"],
+                    "{simulator} {version}, {width}"
+                ),
+                _ => lint("verilator", &source).expect("Verilator rejects the specparam width"),
+            }
+        }
+    }
+}
+
+/// A specparam gives a delay or a timing check its value, and a parameter
+/// does not take its value from it (IEEE 1800 §6.20.2, §6.20.5). Verilator
+/// 5.054 rejects the read and Icarus Verilog 13.0 compiles the program with
+/// a warning, which is the disagreement `elaboration-coverage.md` records.
+/// Elaboration rejects it where the specparam is read.
+#[test]
+fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "specparam");
+    let program = concat!(
+        "module leaf #(parameter n = 1); initial $display(\"%m n=%0d\", n); endmodule\n",
+        "module top;\n",
+        "  specparam delay = 50;\n",
+        "  localparam l = delay;\n",
+        "  leaf #(delay + 2) u();\n",
+        "endmodule\n",
+    );
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    let Err(error) = ours(program, Language::SystemVerilog, false) else {
+        panic!("iapyx accepted a program that reads a specparam in a parameter");
+    };
+    for at in [
+        "top.sv:4:18: error: `delay` is a specparam",
+        "top.sv:5:10: error: `delay` is a specparam",
+    ] {
+        assert!(error.contains(at), "{at} is not in:\n{error}");
+    }
+    for (simulator, _path, version) in &references {
+        // What each reference prints for the program, so that a moved pin
+        // which changes either reading makes the record be written again.
+        let (flags, expected): (&[&str], &str) = match *simulator {
+            "iverilog" => (
+                ["-g2012", "-s", "top"].as_slice(),
+                "is being used in a constant expression",
+            ),
+            _ => (
+                [
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+                .as_slice(),
+                "Expecting expression to be constant",
+            ),
+        };
+        let mut command = Command::new(*simulator);
+        command.args(flags);
+        if *simulator == "iverilog" {
+            command.arg("-o").arg(work.path().join("case0.vvp"));
+        }
+        let ran = command
+            .arg(&source)
+            .output()
+            .map_err(|error| format!("{simulator}: {error}"))
+            .expect("run the reference");
+        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert!(
+            ran.status.success() == (*simulator == "iverilog") && printed.contains(expected),
+            "{simulator} {version} reads the program otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+}
+
+/// A control bit of `$countbits` is one of `'0`, `'1`, `'x` and `'z` (IEEE
+/// 1800-2017 §20.9), not a real. Icarus Verilog 13.0 rejects a real control
+/// bit and Verilator 5.054 converts it to an integer, which is the
+/// disagreement `elaboration-coverage.md` records. Elaboration rejects it
+/// where the control bit is written.
+#[test]
+fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "countbits");
+    let program = concat!(
+        "module top;\n",
+        "  localparam [7:0] v = 8'b0000_0001;\n",
+        "  localparam n = $countbits(v, 1.5);\n",
+        "  initial $display(\"%m n=%0d\", n);\n",
+        "endmodule\n",
+    );
+    // The references also print `n` at elaboration, which shows the control
+    // bit each of them selects; iapyx stops at the control bit before.
+    let reference_program = program.replace("endmodule", "  $info(\"N=%0d\", n);\nendmodule");
+    let source = work.path().join("case0.sv");
+    fs::write(&source, reference_program).expect("the source");
+    let Err(error) = ours(program, Language::SystemVerilog, false) else {
+        panic!("iapyx accepted a real control bit of `$countbits`");
+    };
+    assert!(
+        error.contains("top.sv:3:32: error: `$countbits` requires a control bit: '0, '1, 'x or 'z"),
+        "{error}"
+    );
+    for (simulator, _path, version) in &references {
+        // What each reference does with the program, so that a moved pin
+        // which changes either reading makes the record be written again.
+        let (flags, accepts, expected): (&[&str], bool, &str) = match *simulator {
+            "iverilog" => (
+                ["-g2012", "-s", "top"].as_slice(),
+                false,
+                "Unable to evaluate parameter n value",
+            ),
+            _ => (
+                [
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+                .as_slice(),
+                true,
+                // The operand has one one and seven zeros, so `N=7` shows
+                // that the converted real selects the zeros.
+                "N=7",
+            ),
+        };
+        let mut command = Command::new(*simulator);
+        command.args(flags);
+        if *simulator == "iverilog" {
+            command.arg("-o").arg(work.path().join("case0.vvp"));
+        }
+        let ran = command
+            .arg(&source)
+            .output()
+            .map_err(|error| format!("{simulator}: {error}"))
+            .expect("run the reference");
+        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert!(
+            ran.status.success() == accepts && printed.contains(expected),
+            "{simulator} {version} reads the program otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+}
+
+/// A system function name is case-sensitive (IEEE 1800-2017 §5.6.3). Icarus
+/// Verilog 13.0 and Verilator 5.054 each reject a constant system function
+/// written in another case, in a parameter initializer and inside a constant
+/// function, as `elaboration-coverage.md` records. Elaboration rejects each
+/// at the call and keeps the spelling as written.
+#[test]
+fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "mis-cased");
+    let mut failures = Vec::new();
+    let mut index = 0;
+    for call in [
+        "$COUNTONES(v)",
+        "$BITS(v)",
+        "$CLOG2(8)",
+        "$SIZE(v)",
+        "$RTOI(1.2)",
+        "$SIGNED(v)",
+        "$LN(1)",
+    ] {
+        let written = call.split('(').next().expect("the name");
+        let meant = written.to_ascii_lowercase();
+        for (form, in_function, program, ours_at) in [
+            (
+                "a parameter initializer",
+                false,
+                format!(
+                    "module top;\n  localparam [7:0] v = 8'h42;\n  localparam n = {call};\n\
+                     initial $display(\"%m n=%0d\", n);\nendmodule\n"
+                ),
+                format!("top.sv:3:18: error: the system function `{written}`"),
+            ),
+            (
+                "a constant function",
+                true,
+                format!(
+                    "module top;\n  localparam [7:0] v = 8'h42;\n\
+                     function automatic int f(input [7:0] x);\n    return {};\n  endfunction\n\
+                     localparam n = f(v);\n  initial $display(\"%m n=%0d\", n);\nendmodule\n",
+                    call.replace("(v)", "(x)")
+                ),
+                format!(
+                    "top.sv:4:12: error: `{written}` is not a system function; did you mean `{meant}`?"
+                ),
+            ),
+        ] {
+            let source = work.path().join(format!("case{index}.sv"));
+            let model = work.path().join(format!("case{index}.vvp"));
+            index += 1;
+            fs::write(&source, &program).expect("the source");
+            match ours(&program, Language::SystemVerilog, false) {
+                Err(error) if error.contains(&ours_at) => {}
+                Err(error) => failures.push(format!(
+                    "{call} in {form}: iapyx reports otherwise: {error}"
+                )),
+                Ok(lines) => failures.push(format!(
+                    "{call} in {form}: iapyx accepted the program: {lines:?}"
+                )),
+            }
+            for (simulator, _path, version) in &references {
+                // What each reference prints for the program, so that a moved
+                // pin which changes either reading makes the record be
+                // written again.
+                let (flags, expected): (&[&str], String) = if *simulator == "iverilog" {
+                    (
+                        ["-g2012", "-s", "top"].as_slice(),
+                        if in_function {
+                            format!(
+                                "{written} is not a built-in function, so cannot be used in \
+                                 a constant function"
+                            )
+                        } else {
+                            "Unable to evaluate parameter n value".to_owned()
+                        },
+                    )
+                } else {
+                    (
+                        [
+                            "--lint-only",
+                            "--timing",
+                            "-Wno-fatal",
+                            "--top-module",
+                            "top",
+                        ]
+                        .as_slice(),
+                        format!("Unsupported or unknown PLI call: '{written}'"),
+                    )
+                };
+                let mut command = Command::new(*simulator);
+                command.args(flags);
+                if *simulator == "iverilog" {
+                    command.arg("-o").arg(&model);
+                }
+                let ran = command
+                    .arg(&source)
+                    .output()
+                    .map_err(|error| format!("{simulator}: {error}"))
+                    .expect("run the reference");
+                let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+                if ran.status.success() || !printed.contains(&expected) {
+                    failures.push(format!(
+                        "{call} in {form} against {simulator} {version}: expected a rejection \
+                         with `{expected}`: {printed}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A size cast of a real rounds the real and gives the low `N` bits of the
+/// integer, extended with ones above bit 127 for a negative value, as below
+/// it (IEEE 1364-2005 §4.8.2; IEEE 1800 §6.24.1). Icarus Verilog 13.0
+/// refuses a real operand, so Verilator 5.054 is the reference, and what it
+/// prints is compared with the elaborated parameter values here.
+#[test]
+fn a_negative_real_operand_of_a_size_cast_is_pinned_as_verilator_prints_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "size-cast-real");
+    let program = r#"module top;
+  localparam logic signed [199:0] X = 200'(-2.5), Y = 200'(2.5), A = 200'(-0.5);
+  localparam logic signed [128:0] B = 129'(-2.5);
+  localparam logic signed [64:0] C = 65'(-2.5);
+  localparam logic signed [127:0] D = 128'(-2.5);
+  localparam logic signed [199:0] K = 200'(-2.0**127), H = 200'(2.0**127);
+  initial $display("%m X=%0d Y=%0d A=%0d B=%0d C=%0d D=%0d K=%0d H=%0d", X, Y, A, B, C, D, K, H);
+endmodule"#;
+    let expected = ["top X=-3 Y=3 A=-1 B=-3 C=-3 D=-3 \
+         K=-170141183460469231731687303715884105728 \
+         H=170141183460469231731687303715884105728"];
+    assert_eq!(
+        ours(program, Language::SystemVerilog, false).unwrap(),
+        expected
+    );
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    for (simulator, _path, version) in &references {
+        let changed = format!(
+            "{simulator} {version} reads a size cast of a real otherwise than \
+             docs/elaboration-coverage.md records; make the record again"
+        );
+        if *simulator == "iverilog" {
+            let Err(error) = run_iverilog(&source, work.path(), 0) else {
+                panic!("{changed}: the program was accepted");
+            };
+            assert!(
+                error.contains("Cast base expression must be a vector type."),
+                "{changed}: {error}"
+            );
+        } else {
+            let printed = run_verilator(&source, work.path(), 0)
+                .unwrap_or_else(|error| panic!("{changed}: {error}"));
+            assert_eq!(
+                lines(&printed),
+                expected,
+                "{changed}: {:?}",
+                lines(&printed)
+            );
+        }
+    }
+}
+
+/// The width of an indexed part select shall be a positive constant integer
+/// (IEEE 1800-2017 §11.5.1). Verilator 5.054 rejects a negative width and
+/// Icarus Verilog 13.0 accepts the select and gives it a value, which is the
+/// disagreement `elaboration-coverage.md` records. Elaboration rejects it at
+/// the width.
+#[test]
+fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "indexed-width");
+    let program = concat!(
+        "module top;\n",
+        "  localparam [15:0] P = 16'hABCD;\n",
+        "  localparam X = P[2+:1-2];\n",
+        "endmodule\n",
+    );
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+    let Err(error) = ours(program, Language::SystemVerilog, false) else {
+        panic!("iapyx accepted an indexed part select whose width is negative");
+    };
+    assert!(
+        error.contains(
+            "top.sv:3:23: error: the width of an indexed part select shall be a positive constant integer"
+        ),
+        "{error}"
+    );
+    for (simulator, _path, version) in &references {
+        // Whether each reference accepts the program, and the text a
+        // rejection prints, so that a moved pin which changes either reading
+        // makes the record be written again.
+        let (flags, accepted, expected): (&[&str], bool, Option<&str>) = match *simulator {
+            "iverilog" => (["-g2012", "-s", "top"].as_slice(), true, None),
+            _ => (
+                [
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+                .as_slice(),
+                false,
+                Some("Width of bit extract must be positive"),
+            ),
+        };
+        let mut command = Command::new(*simulator);
+        command.args(flags);
+        if *simulator == "iverilog" {
+            command.arg("-o").arg(work.path().join("case0.vvp"));
+        }
+        let ran = command
+            .arg(&source)
+            .output()
+            .map_err(|error| format!("{simulator}: {error}"))
+            .expect("run the reference");
+        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert!(
+            ran.status.success() == accepted && expected.is_none_or(|text| printed.contains(text)),
+            "{simulator} {version} reads the program otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+}
+
+/// Icarus permits an indexed part select of a scalar where Verilator requires
+/// a vector (IEEE 1800-2017 §6.9.1, §11.5.1).
+#[test]
+fn an_indexed_part_select_of_a_scalar_is_accepted_as_icarus_accepts_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "indexed-scalar");
+    let program = r#"module top;
+        localparam logic F = 1'b1;
+        localparam X = F[0+:1];
+        initial $display("%m %0d", X);
+    endmodule"#;
+    let source = work.path().join("case0.sv");
+    fs::write(&source, program).expect("the source");
+
+    assert_eq!(
+        ours(program, Language::SystemVerilog, false).unwrap(),
+        ["top 1"]
+    );
+    for (simulator, _path, version) in &references {
+        match *simulator {
+            "iverilog" => assert_eq!(
+                lines(&run_iverilog(&source, work.path(), 0).unwrap()),
+                ["top 1"]
+            ),
+            _ => lint("verilator", &source).unwrap_or_else(|error| {
+                panic!("{simulator} {version} changed the scalar select result: {error}")
+            }),
+        }
+    }
+}
+
+/// A specparam is declared in the body of a module or in a specify block
+/// (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and no item of a generate
+/// block is one. Icarus Verilog 13.0 and Verilator 5.054 each refuse a
+/// specparam inside a conditional, a case and a loop generate block, a loop
+/// nested in a conditional included, in IEEE 1800 and in a Verilog-2005
+/// generate region, in a branch no instance takes and in a module no
+/// instance reaches too, and elaboration refuses it at the declaration, in
+/// a design whose module body declares a specparam too.
+#[test]
+fn a_specparam_inside_a_generate_block_is_rejected_as_the_references_reject_it() {
+    const RULE: &str = "a specparam may not be declared inside a generate block";
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "specparam-generate");
+    let mut failures = Vec::new();
+    // Each program with `@` marking the name of the specparam of its
+    // generate block, and the language it is read as.
+    let programs = [
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  if (1) begin : g specparam @e = 7; wire w; end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  case (1) 1: begin : c specparam @e = 7; wire w; end default: begin wire v; end endcase\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  for (genvar i = 0; i < 2; i = i + 1) begin : l specparam @e = 7; wire w; end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  if (1) begin : g for (genvar i = 0; i < 1; i = i + 1) begin : l specparam @e = 7; wire w; end end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  generate\n",
+                "    if (1) begin : g specparam @e = 7; wire w; end\n",
+                "  endgenerate\n",
+                "endmodule\n",
+            ),
+            Language::Verilog2005,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  specparam d = 5;\n",
+                "  if (1) begin : t wire w; end else begin : e specparam @e = 7; end\n",
+                "endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+        (
+            concat!(
+                "module leaf; if (1) begin : g specparam @e = 7; end endmodule\n",
+                "module top; if (0) begin : h leaf u(); end endmodule\n",
+            ),
+            Language::SystemVerilog,
+        ),
+    ];
+    for (index, (marked, language)) in programs.into_iter().enumerate() {
+        // The line and the column of the specparam's name, which `@` marks.
+        let at = marked.find('@').unwrap();
+        let line = marked[..at].matches('\n').count() + 1;
+        let column = at - marked[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        let program = marked.replace('@', "");
+        let source = work.path().join(format!(
+            "case{index}.{}",
+            if language == Language::Verilog2005 {
+                "v"
+            } else {
+                "sv"
+            }
+        ));
+        fs::write(&source, &program).expect("the source");
+        match ours(&program, language, false) {
+            Err(error) if error.contains(&format!("top.sv:{line}:{column}: error: {RULE}")) => {}
+            Err(error) => failures.push(format!(
+                "generate-block specparam case {index}: iapyx reports otherwise than the placement rule: {error}"
+            )),
+            Ok(lines) => failures.push(format!(
+                "generate-block specparam case {index}: iapyx accepted the program: {lines:?}"
+            )),
+        }
+        for (simulator, _path, version) in &references {
+            // What each reference prints for the program, so that a moved pin
+            // which changes either reading makes the record be written again.
+            let (flags, expected): (&[&str], &str) = match *simulator {
+                "iverilog" => (
+                    ["-g2012", "-s", "top"].as_slice(),
+                    "specparam declaration is not allowed in generate block.",
+                ),
+                _ => (
+                    [
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ]
+                    .as_slice(),
+                    "syntax error, unexpected specparam",
+                ),
+            };
+            let mut command = Command::new(*simulator);
+            command.args(flags);
+            if *simulator == "iverilog" {
+                command
+                    .arg("-o")
+                    .arg(work.path().join(format!("case{index}.vvp")));
+            }
+            let ran = command
+                .arg(&source)
+                .output()
+                .map_err(|error| format!("{simulator}: {error}"))
+                .expect("run the reference");
+            let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+            if ran.status.success() || !printed.contains(expected) {
+                failures.push(format!(
+                    "generate-block specparam case {index}: {simulator} {version} reads the program \
+                     otherwise than docs/elaboration-coverage.md records, which expects `{expected}`; \
+                     make the record again: {printed}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A specparam is declared in the body of a module or in a specify block
+/// (IEEE 1800 §6.20.5 and its Table 6-11), and no item of an interface or
+/// of a program is one (IEEE 1800 A.1.6 and A.1.7). Verilator 5.054 refuses
+/// a specparam in an interface and in a program with a syntax error, and
+/// elaboration refuses it at the assignment: in the body, directly in a
+/// generate region, and in an interface or a program no instance reaches.
+/// Icarus Verilog 13.0 refuses it in an interface with a rule of its own
+/// and reads it in a program; there elaboration follows the standard, with
+/// Verilator 5.054.
+#[test]
+fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it() {
+    const RULE: &str = "a specparam may not be declared in";
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "specparam-interface-program");
+    let mut failures = Vec::new();
+    // Each program with `@` marking the name of its specparam, the kind of
+    // definition the specparam is declared in, and what Icarus Verilog
+    // 13.0 reports for it: `None` when Icarus Verilog reads the program.
+    let programs = [
+        (
+            concat!(
+                "interface itf;\n",
+                "  specparam @d = 5;\n",
+                "endinterface\n",
+                "module top;\n",
+                "  itf i();\n",
+                "endmodule\n",
+            ),
+            "an interface",
+            Some("specparam declarations are not allowed in interfaces."),
+        ),
+        (
+            concat!(
+                "interface itf;\n",
+                "  generate\n",
+                "    specparam @d = 5;\n",
+                "  endgenerate\n",
+                "endinterface\n",
+                "module top;\n",
+                "  itf i();\n",
+                "endmodule\n",
+            ),
+            "an interface",
+            Some("specparam declarations are not allowed in interfaces."),
+        ),
+        (
+            concat!(
+                "interface itf;\n",
+                "  specparam @d = 5;\n",
+                "endinterface\n",
+                "module top;\n",
+                "  wire w;\n",
+                "endmodule\n",
+            ),
+            "an interface",
+            Some("specparam declarations are not allowed in interfaces."),
+        ),
+        (
+            concat!(
+                "program pg;\n",
+                "  specparam @d = 5;\n",
+                "endprogram\n",
+                "module top;\n",
+                "  pg p();\n",
+                "endmodule\n",
+            ),
+            "a program",
+            None,
+        ),
+        (
+            concat!(
+                "program pg;\n",
+                "  generate\n",
+                "    specparam @d = 5;\n",
+                "  endgenerate\n",
+                "endprogram\n",
+                "module top;\n",
+                "  pg p();\n",
+                "endmodule\n",
+            ),
+            "a program",
+            None,
+        ),
+        (
+            concat!(
+                "program pg;\n",
+                "  specparam @d = 5;\n",
+                "endprogram\n",
+                "module top;\n",
+                "  wire w;\n",
+                "endmodule\n",
+            ),
+            "a program",
+            None,
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  program p; specparam @d = 1; endprogram\n",
+                "endmodule\n",
+            ),
+            "a program",
+            None,
+        ),
+    ];
+    for (index, (marked, kind, icarus)) in programs.into_iter().enumerate() {
+        // The line and the column of the specparam's name, which `@` marks.
+        let at = marked.find('@').unwrap();
+        let line = marked[..at].matches('\n').count() + 1;
+        let column = at - marked[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
+        let program = marked.replace('@', "");
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, &program).expect("the source");
+        match ours(&program, Language::SystemVerilog, false) {
+            Err(error) if error.contains(&format!("top.sv:{line}:{column}: error: {RULE} {kind}:")) => {}
+            Err(error) => failures.push(format!(
+                "interface or program specparam case {index}: iapyx reports otherwise than the placement rule: {error}"
+            )),
+            Ok(lines) => failures.push(format!(
+                "interface or program specparam case {index}: iapyx accepted the program: {lines:?}"
+            )),
+        }
+        for (simulator, _path, version) in &references {
+            // What each reference prints for the program, so that a moved pin
+            // which changes either reading makes the record be written again:
+            // `None` when the reference reads it.
+            let (flags, expected): (&[&str], Option<&str>) = match *simulator {
+                "iverilog" => (["-g2012", "-s", "top"].as_slice(), icarus),
+                _ => (
+                    [
+                        "--lint-only",
+                        "--timing",
+                        "-Wno-fatal",
+                        "--top-module",
+                        "top",
+                    ]
+                    .as_slice(),
+                    Some("syntax error, unexpected specparam"),
+                ),
+            };
+            let mut command = Command::new(*simulator);
+            command.args(flags);
+            if *simulator == "iverilog" {
+                command
+                    .arg("-o")
+                    .arg(work.path().join(format!("case{index}.vvp")));
+            }
+            let ran = command
+                .arg(&source)
+                .output()
+                .map_err(|error| format!("{simulator}: {error}"))
+                .expect("run the reference");
+            let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+            if ran.status.success() == expected.is_some()
+                || !printed.contains(expected.unwrap_or(""))
+            {
+                failures.push(format!(
+                    "interface or program specparam case {index}: {simulator} {version} reads the program \
+                     otherwise than docs/elaboration-coverage.md records, which expects `{}`; \
+                     make the record again: {printed}",
+                    expected.unwrap_or("the program to be read")
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// IEEE 1800 §6.20.5 requires the declaration to precede the reference.
+/// Both reference simulators elaborate this forward reference.
+#[test]
+fn a_forward_specparam_reference_is_rejected_even_when_the_references_accept_it() {
+    let program = concat!(
+        "module top;\n",
+        "  specparam A=D+1, D=2;\n",
+        "  initial $display(\"%m A=%0d\", A);\n",
+        "endmodule\n",
+    );
+    let error = ours(program, Language::SystemVerilog, false).unwrap_err();
+    assert!(
+        error.contains("top.sv:2:15: error: `D` is used before its specparam declaration"),
+        "{error}"
+    );
+    let work = Scratch::new("iapyx-elab", "specparam-order");
+    let source = work.path().join("top.sv");
+    fs::write(&source, program).unwrap();
+    for (tool, _, _) in references() {
+        let result = if tool == "iverilog" {
+            run_iverilog(&source, work.path(), 0)
+        } else {
+            run_verilator(&source, work.path(), 0)
+        };
+        assert_eq!(lines(&result.unwrap()), ["top A=3"], "{tool}");
+    }
+}
+
+/// A real operand of a size cast is rounded to the nearest integer, away
+/// from zero at a half, and the result is signed (IEEE 1364-2005 §4.8.2;
+/// IEEE 1800 §6.24.1). Icarus Verilog 13.0 refuses a real operand and
+/// Verilator 5.054 rounds it, which is the disagreement
+/// `elaboration-coverage.md` records. Elaboration reads it as Verilator does.
+#[test]
+fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "size-cast-real-rounding");
+    let program = concat!(
+        "module top;\n",
+        "  localparam real R = -2.5;\n",
+        "  localparam A = 8'(1.5), B = 4'(2.5), C = 8'(R);\n",
+        "  initial $display(\"%m A=%0d B=%0d C=%0d\", A, B, C);\n",
+        "endmodule\n",
+    );
+    // The references also print the values at elaboration; iapyx answers
+    // the probe alone.
+    let reference_program = program.replace(
+        "endmodule",
+        "  $info(\"A=%0d B=%0d C=%0d\", A, B, C);\nendmodule",
+    );
+    let source = work.path().join("case0.sv");
+    fs::write(&source, &reference_program).expect("the source");
+    assert_eq!(
+        ours(program, Language::SystemVerilog, false).unwrap(),
+        ["top A=2 B=3 C=-3"]
+    );
+    for (simulator, _path, version) in &references {
+        // Whether each reference reads the program, and what it prints, so
+        // that a moved pin which changes either reading makes the record be
+        // written again.
+        let (flags, accepts, expected): (&[&str], bool, &str) = match *simulator {
+            "iverilog" => (
+                ["-g2012", "-s", "top"].as_slice(),
+                false,
+                "Cast base expression must be a vector type.",
+            ),
+            _ => (
+                [
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+                .as_slice(),
+                true,
+                "A=2 B=3 C=-3",
+            ),
+        };
+        let mut command = Command::new(*simulator);
+        command.args(flags);
+        if *simulator == "iverilog" {
+            command.arg("-o").arg(work.path().join("case0.vvp"));
+        }
+        let ran = command
+            .arg(&source)
+            .output()
+            .map_err(|error| format!("{simulator}: {error}"))
+            .expect("run the reference");
+        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert!(
+            ran.status.success() == accepts && printed.contains(expected),
+            "{simulator} {version} reads the program otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+}
+
+/// `$signed` and `$unsigned` take an integral argument (IEEE 1364-2005
+/// §5.5.2; IEEE 1800-2017 §11.7), and a parameter of the `string` type is
+/// none. Icarus Verilog 13.0 refuses the call and Verilator 5.054 reads 0,
+/// which is the disagreement `elaboration-coverage.md` records. Elaboration
+/// refuses it at the argument.
+#[test]
+fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "sign-string");
+    let program = concat!(
+        "module top;\n",
+        "  parameter string S = \"A\";\n",
+        "  localparam X = $signed(S);\n",
+        "  initial $display(\"%m X=%0d\", X);\n",
+        "endmodule\n",
+    );
+    // Verilator also prints the value at elaboration; Icarus Verilog stops
+    // at the call, as iapyx does.
+    let reference_program = program.replace("endmodule", "  $info(\"X=%0d\", X);\nendmodule");
+    let source = work.path().join("case0.sv");
+    fs::write(&source, &reference_program).expect("the source");
+    let Err(error) = ours(program, Language::SystemVerilog, false) else {
+        panic!("iapyx accepted a `string` parameter given to `$signed`");
+    };
+    assert!(
+        error.contains(
+            "top.sv:3:26: error: `$signed` requires an integral argument, and this is a string"
+        ),
+        "{error}"
+    );
+    for (simulator, _path, version) in &references {
+        // Whether each reference reads the program, and what it prints, so
+        // that a moved pin which changes either reading makes the record be
+        // written again.
+        let (flags, accepts, expected): (&[&str], bool, &str) = match *simulator {
+            "iverilog" => (
+                ["-g2012", "-s", "top"].as_slice(),
+                false,
+                "The argument to $signed must be a vector type.",
+            ),
+            _ => (
+                [
+                    "--lint-only",
+                    "--timing",
+                    "-Wno-fatal",
+                    "--top-module",
+                    "top",
+                ]
+                .as_slice(),
+                true,
+                "X=0",
+            ),
+        };
+        let mut command = Command::new(*simulator);
+        command.args(flags);
+        if *simulator == "iverilog" {
+            command.arg("-o").arg(work.path().join("case0.vvp"));
+        }
+        let ran = command
+            .arg(&source)
+            .output()
+            .map_err(|error| format!("{simulator}: {error}"))
+            .expect("run the reference");
+        let printed = String::from_utf8_lossy(&ran.stderr).into_owned();
+        assert!(
+            ran.status.success() == accepts && printed.contains(expected),
+            "{simulator} {version} reads the program otherwise than \
+             docs/elaboration-coverage.md records; make the record again: {printed}"
+        );
+    }
+}
+
+/// `$rtoi` truncates a real toward zero into the 32 bits of an `integer`
+/// (IEEE 1364-2005 §17.4; IEEE 1800-2017 §20.4). Of a real beyond them
+/// Icarus Verilog 13.0 keeps the low 32 bits, as elaboration does, and
+/// Verilator 5.054 gives -2147483648. `$itor` of a real argument rounds it
+/// to the nearest integer first (IEEE 1364-2005 §4.8.2) in Icarus Verilog
+/// 13.0, and elaboration reads it so; Verilator 5.054 stops with an
+/// internal error. These are the disagreements `elaboration-coverage.md`
+/// records.
+#[test]
+fn rtoi_beyond_32_bits_wraps_as_icarus_wraps_it() {
+    let references = references();
+    let work = Scratch::new("iapyx-elab", "rtoi-wide");
+    let cases: [(&str, &str, &str, &str); 2] = [
+        (
+            concat!(
+                "module top;\n",
+                "  localparam integer T = $rtoi(1e10), U = $rtoi(1.5e18), V = $rtoi(1e30);\n",
+                "  initial $display(\"%m T=%0d U=%0d V=%0d\", T, U, V);\n",
+                "endmodule\n",
+            ),
+            "top T=1410065408 U=2065039360 V=0",
+            "top T=1410065408 U=2065039360 V=0",
+            "top T=-2147483648 U=-2147483648 V=-2147483648",
+        ),
+        (
+            concat!(
+                "module top;\n",
+                "  localparam real R = 2.5;\n",
+                "  localparam real A = $itor(R), B = $itor(2.4), C = $itor(-2.5);\n",
+                "  initial $display(\"%m A=%0d B=%0d C=%0d\", A, B, C);\n",
+                "endmodule\n",
+            ),
+            "top A=3 B=2 C=-3",
+            "top A=3 B=2 C=-3",
+            "Number operation called with non-logic (double or string) argument",
+        ),
+    ];
+    for (index, (program, ours_expected, icarus, verilator)) in cases.iter().enumerate() {
+        assert_eq!(
+            ours(program, Language::SystemVerilog, false).unwrap(),
+            [*ours_expected],
+            "case {index}"
+        );
+        let source = work.path().join(format!("case{index}.sv"));
+        fs::write(&source, program).expect("the source");
+        for (simulator, _path, version) in &references {
+            // What each reference prints, so that a moved pin which changes
+            // either reading makes the record be written again.
+            let ran = match *simulator {
+                "iverilog" => run_iverilog(&source, work.path(), index),
+                _ => run_verilator(&source, work.path(), index),
+            };
+            let printed = match ran {
+                Ok(output) => lines(&output).join("\n"),
+                Err(error) => error,
+            };
+            let expected = if *simulator == "iverilog" {
+                icarus
+            } else {
+                verilator
+            };
+            assert!(
+                printed.contains(expected),
+                "{simulator} {version} reads case {index} otherwise than \
+                 docs/elaboration-coverage.md records; make the record again: {printed}"
+            );
+        }
+    }
 }

@@ -58,7 +58,13 @@ struct Scan {
     qualifiers: Vec<&'static str>,
 }
 
-impl Elaborator {
+/// A bare ANSI declarator inherits the preceding port's base type.
+pub(super) fn inherits_port_type(node: &SyntaxNode) -> bool {
+    node.children_with_tokens()
+        .all(|part| part.is_trivia() || part.kind() == DECL_ITEM)
+}
+
+impl Elaborator<'_> {
     /// Declares what a module's header declares: its parameters and, for
     /// a header of port declarations, its ports. A port that inherits the
     /// direction of the declaration before it, the `b` of `input a, b`,
@@ -126,10 +132,7 @@ impl Elaborator {
                 continue;
             }
             direction = decl.direction().and_then(direction_of).or(direction);
-            let bare = node
-                .children_with_tokens()
-                .all(|part| part.is_trivia() || part.kind() == DECL_ITEM);
-            let view = if bare {
+            let view = if inherits_port_type(&node) {
                 inherited
                     .clone()
                     .unwrap_or_else(|| self.port_view(ctx, &node, direction))
@@ -198,21 +201,7 @@ impl Elaborator {
                 props: props.clone(),
                 ..named
             };
-            let object = Object {
-                name: name.to_owned(),
-                scope: ctx.scope,
-                kind: ObjKind::Net(net),
-                ty: view.ty,
-                port: None,
-                implicit: false,
-                net: props.clone(),
-                loc,
-            };
-            if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
-                self.port_data.insert((ctx.instance, name.to_owned()), view);
-            } else {
-                self.declare(object);
-            }
+            self.declare_or_defer(ctx, def, name, ObjKind::Net(net), view);
         }
     }
 
@@ -229,21 +218,7 @@ impl Elaborator {
             let loc = self.name_loc(item.syntax());
             let view = self.with_unpacked(ctx, &view, item.syntax());
             let view = View { loc, ..view };
-            let object = Object {
-                name: name.to_owned(),
-                scope: ctx.scope,
-                kind: ObjKind::Var,
-                ty: view.ty,
-                port: None,
-                implicit: false,
-                net: None,
-                loc,
-            };
-            if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
-                self.port_data.insert((ctx.instance, name.to_owned()), view);
-            } else {
-                self.declare(object);
-            }
+            self.declare_or_defer(ctx, def, name, ObjKind::Var, view);
         }
     }
 
@@ -266,20 +241,7 @@ impl Elaborator {
                 loc,
             };
             let view = self.with_unpacked(ctx, &view, &item);
-            if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
-                self.port_data.insert((ctx.instance, name.to_owned()), view);
-            } else {
-                self.declare(Object {
-                    name: name.to_owned(),
-                    scope: ctx.scope,
-                    kind: ObjKind::Event,
-                    ty: view.ty,
-                    port: None,
-                    implicit: false,
-                    net: None,
-                    loc,
-                });
-            }
+            self.declare_or_defer(ctx, def, name, ObjKind::Event, view);
         }
     }
 
@@ -322,8 +284,14 @@ impl Elaborator {
         let ports: Vec<Port> = self.design().def(def).ports.clone();
         for port in &ports {
             let name = port.name.as_str();
-            if self.lookup(ctx, name).is_some() {
-                // A port the header declares, already declared.
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(id) = self.lookup(ctx, name) {
+                let object = self.design().object(id);
+                if matches!(object.kind, ObjKind::Specparam { .. }) {
+                    self.duplicate_object(name, object.loc, port.loc);
+                }
                 continue;
             }
             let key = (ctx.instance, port.name.clone());
@@ -357,6 +325,34 @@ impl Elaborator {
         }
         self.bind_ref_ports(ctx, &ports);
         self.builder.sort_scope(ctx.scope);
+    }
+
+    /// Declares what a net, variable or event declaration names, or keeps
+    /// its view for a port of a header that lists names (IEEE 1364-2005
+    /// §12.3.3): the data of a port nothing declares yet waits for
+    /// [`Self::finish_ports`], which declares it with its direction.
+    fn declare_or_defer(
+        &mut self,
+        ctx: Ctx,
+        def: Option<DefId>,
+        name: &str,
+        kind: ObjKind,
+        view: View,
+    ) {
+        if def.is_some_and(|def| self.is_port(def, name)) && self.lookup(ctx, name).is_none() {
+            self.port_data.insert((ctx.instance, name.to_owned()), view);
+        } else {
+            self.declare(Object {
+                name: name.to_owned(),
+                scope: ctx.scope,
+                kind,
+                ty: view.ty,
+                port: None,
+                implicit: false,
+                net: view.props,
+                loc: view.loc,
+            });
+        }
     }
 
     /// The object of a port, from the view of its direction's declaration
@@ -919,8 +915,8 @@ impl Elaborator {
     }
 }
 
-struct RangeConstants<'a> {
-    elaborator: &'a mut Elaborator,
+struct RangeConstants<'a, 'plan> {
+    elaborator: &'a mut Elaborator<'plan>,
     ctx: Ctx,
 }
 
@@ -969,10 +965,37 @@ fn scalar(value: &Const) -> Value {
     }
 }
 
-impl RangeConstants<'_> {
+impl RangeConstants<'_, '_> {
+    fn read_function(
+        &mut self,
+        node: &SyntaxNode,
+        call: &ast::Call,
+        name: &str,
+        want_value: bool,
+    ) -> eval::Called {
+        let result = super::plan::call_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            node,
+            call,
+            name,
+            want_value,
+        );
+        self.elaborator.constant_functions.extend(result.ran);
+        for diagnostic in &result.diagnostics {
+            self.elaborator.hierarchy_diagnostic(diagnostic);
+        }
+        eval::Called {
+            value: result.value,
+            two_state: result.two_state,
+            dimensions: result.dimensions,
+        }
+    }
+
     /// The parameter a name denotes in the declaration's scope, with its
-    /// declared packed bounds; reports nothing.
-    fn parameter(&mut self, name: &str) -> Option<(Value, Option<(i128, i128)>)> {
+    /// declared packed bounds and whether its type is two-state; reports
+    /// nothing.
+    fn parameter(&mut self, name: &str) -> Option<eval::Constant> {
         let design = self.elaborator.design();
         self.elaborator.lookup(self.ctx, name).and_then(|id| {
             let object = design.object(id);
@@ -980,34 +1003,99 @@ impl RangeConstants<'_> {
                 return None;
             };
             let ty = design.r#type(object.ty);
-            let range = ty
-                .packed
-                .first()
-                .map(|dim| (i128::from(dim.left), i128::from(dim.right)));
-            Some((constant_value(design, ty, value.as_ref()), range))
+            Some(eval::Constant {
+                value: constant_value(design, ty, value.as_ref()),
+                range: ty
+                    .packed
+                    .first()
+                    .map(|dim| (i128::from(dim.left), i128::from(dim.right))),
+                two_state: !ty.element.is_four_state(),
+                dimensions: declared_dimensions(ty, &constant_value(design, ty, value.as_ref())),
+            })
         })
     }
 }
 
-impl eval::Constants for RangeConstants<'_> {
+/// The dimensions the array queries read of a parameter's type: the type's
+/// own, and for a string, the bytes of its value after them.
+fn declared_dimensions(ty: &Type, value: &Value) -> eval::Dimensions {
+    let mut dimensions = eval::Dimensions::of_type(ty);
+    if ty.element == Element::String {
+        let mut current = value;
+        for _ in 0..ty.unpacked.len() {
+            match current {
+                Value::Array { elements, .. } => match elements.first() {
+                    Some(first) => current = first,
+                    None => return dimensions,
+                },
+                _ => return dimensions,
+            }
+        }
+        dimensions
+            .ranges
+            .extend(eval::Dimensions::of_value(current).ranges);
+    }
+    dimensions
+}
+
+impl eval::Constants for RangeConstants<'_, '_> {
     fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.parameter(name).map(|(value, _)| value)
+        self.parameter(name).map(|constant| constant.value)
     }
 
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
+    fn has_value_name(&self, name: &str) -> bool {
+        self.elaborator.lookup(self.ctx, name).is_some()
+    }
+
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<eval::Constant> {
         let constant = self.parameter(name);
         if constant.is_none() {
-            self.report(
-                at,
-                format!("`{name}` does not name a constant in this scope"),
-            );
+            // A declaration range cannot use a specparam's value (IEEE 1800 §6.20.5).
+            let specparam = self
+                .elaborator
+                .lookup(self.ctx, name)
+                .map(|id| self.elaborator.design().object(id))
+                .filter(|object| matches!(object.kind, ObjKind::Specparam { .. }));
+            let message = if let Some(object) = specparam {
+                super::plan::specparam_order_error(
+                    &object.name,
+                    object.loc,
+                    self.elaborator.loc(at),
+                )
+                .unwrap_or_else(|| crate::typing::specparam_read(name))
+            } else {
+                format!("`{name}` does not name a constant in this scope")
+            };
+            self.report(at, message);
         }
         constant
     }
 
-    fn report(&mut self, node: &SyntaxNode, message: String) {
+    fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+        super::plan::operand_bits_resolved(self.elaborator.hierarchy, self.ctx.plan_scope, node)
+    }
+
+    fn constant_function(
+        &mut self,
+        node: &SyntaxNode,
+        call: &ast::Call,
+        name: &str,
+    ) -> eval::Called {
+        self.read_function(node, call, name, true)
+    }
+
+    fn constant_function_type(
+        &mut self,
+        node: &SyntaxNode,
+        call: &ast::Call,
+        name: &str,
+    ) -> eval::Called {
+        self.read_function(node, call, name, false)
+    }
+
+    fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
         self.elaborator
-            .error(Code::Range, self.elaborator.loc(node), message);
+            .error(Code::Range, self.elaborator.range(range), message);
     }
 
     fn unsupported(&mut self, node: &SyntaxNode, what: &str) {

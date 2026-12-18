@@ -15,6 +15,8 @@ The results, their record and their limits are in
 | `cocotb_profile_hook.py` | the Python half, loaded into the simulator's interpreter: counts and times every crossing into Python |
 | `data/` | the samples the document's tables are computed from |
 | `tests/` | the split's arithmetic, the installer, and the document against `data/`; they need no simulator |
+| `../module_loader.py` | the loader `run` uses to load `tools/corpus/corpus` as a module, by path; [`tools/tests`](../tests) tests it |
+| `../cocotb_build.py` | what `build` and `test` share with [`tools/corpus`](../corpus/README.md)'s `cocotb_run.py`: the cocotb build call, with the recipe's sources, includes, defines, parameters and top, and Verilator's `--timing`, so a profiled bench is built as the corpus builds it; and the reading of the `tests`, `failures` and `errors` a run leaves in `results.xml`, so its totals are reported as the corpus reports them; [`tools/corpus/tests`](../corpus/tests) checks that both runner entry points make the call, and that one reading |
 
 ## How it measures
 

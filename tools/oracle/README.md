@@ -8,9 +8,14 @@ build and run the same pair.
 |---|---|
 | [`pins.toml`](pins.toml) | The one file the versions live in: `version`, `url` and `sha256` per tool |
 | [`oracle`](oracle) | The one script that builds, caches and verifies them |
-| [`../pinned.py`](../pinned.py) | The pinned-archive download, digest check and safe unpack that the fetching tools share; [`tools/tests`](../tests) tests it |
-| [`pin.rs`](pin.rs) | The check that a simulator on `PATH` reports its pinned version, which the value library's, the preprocessor's and the typing's differential tests and the syntax parser's conformance test each include with `#[path]` |
+| [`../pinned.py`](../pinned.py) | The pin-file line reader, and the pinned-archive download, digest check and safe unpack, that the fetching tools share; [`tools/tests`](../tests) tests it |
+| [`../module_loader.py`](../module_loader.py) | The loader that runs a tool script as a module, by path; every tool that needs another one takes it from here, and [`tools/tests`](../tests) tests it |
+| [`pin.rs`](pin.rs) | The check that a simulator on `PATH` reports its pinned version, and the lookups the differential tests share that report a simulator missing from `PATH`: a local run skips it and a run under `IAPYX_REQUIRE_ORACLES` fails. The value library's, the preprocessor's, the elaboration and name resolution's and the typing's differential tests and the syntax parser's and elaboration's conformance tests each include the file with `#[path]` |
 | `iverilog`, `vvp`, `verilator` | Symlinks that run the pinned binaries through the script |
+| [`iverilog.rs`](iverilog.rs) | The compile-and-run sequence (`iverilog -g2012`, then `vvp -n`) that the value library's and the typing's differential tests each include with `#[path]` |
+| [`verilator.rs`](verilator.rs) | The build-and-run sequence (`verilator --binary`, then the model) that the value library's and the typing's differential tests each include with `#[path]` |
+| [`scratch.rs`](scratch.rs) | The scratch directory for the sources one test generates, at `<temp_dir>/<prefix>-<tag>-<pid>` and removed on drop unless `IAPYX_DIFF_KEEP` is set to any value, that the value library's, the elaboration and name resolution's and the typing's differential tests and the elaboration's conformance test each include with `#[path]` |
+| [`strip_comments.rs`](strip_comments.rs) | The text of a test without its comments, a line break kept where one was, that the syntax parser's and the elaboration's conformance tests each include with `#[path]` |
 | [`smoke/`](smoke) | A counter design both references run in CI, checked against `expected.txt` |
 | [`tests/`](tests) | Unit and end-to-end tests for the script; they need no network and no real simulator |
 

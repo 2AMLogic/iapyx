@@ -6,8 +6,11 @@ pub(super) mod probe;
 pub mod value;
 
 mod hierarchy;
+mod timing;
 
-use std::collections::BTreeMap;
+pub(super) use hierarchy::const_fn::{call_resolved, operand_bits_resolved};
+
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use iapyx_syntax::ast::{self, AstNode, Item};
@@ -20,7 +23,10 @@ pub(super) use value::Value;
 #[cfg(test)]
 mod tests;
 
-use crate::design::{Code, Diagnostic, Loc, Section};
+use crate::design::{Code, Diagnostic, Loc, Section, TimeScale};
+
+#[cfg(test)]
+use crate::design::{path_segments, PathSegment};
 
 /// Which kind of definition a scope is an instance of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,10 +49,19 @@ pub struct Definition {
     /// header's first, in the order they are declared. A parameter declared
     /// inside a generate block belongs to the block's scopes instead.
     pub params: Vec<Declared>,
+    /// The specparams of the body of a module, in the order they are
+    /// declared (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5). No instantiation
+    /// overrides them. A specparam anywhere else is an error of the design,
+    /// which the definitions report: a generate block, an interface and a
+    /// program are no place to declare one.
+    pub specparams: Vec<Declared>,
     has_parameter_ports: bool,
     port_names: Vec<String>,
+    ports: Option<ast::PortList>,
     /// The items of the body, in order.
     pub items: Vec<Item>,
+    pub(super) time_scale: Option<TimeScale>,
+    pub(super) time_diagnostics: Vec<Diagnostic>,
 }
 
 /// The generate construct a block was taken from.
@@ -96,6 +111,19 @@ pub struct Parameter {
     pub value_loc: Option<crate::design::Loc>,
 }
 
+/// A specparam with its value in one scope (IEEE 1364-2005 §3.12; IEEE 1800
+/// §6.20.5). It gives a delay or a timing check its value; a constant
+/// expression, which gives a parameter, a range bound or a generate
+/// condition a value, does not read it.
+#[derive(Clone, Debug)]
+pub struct Specparam {
+    pub name: String,
+    pub value: Value,
+    /// The specparam's type once its range is read.
+    pub(super) ty: param::ResolvedType,
+    pub(super) declared: Declared,
+}
+
 /// One scope of the hierarchy: a root, an instance, a gate or a generate
 /// block.
 #[derive(Clone, Debug)]
@@ -113,6 +141,9 @@ pub struct Scope {
     /// The parameters and localparams in effect here. An instance holds its
     /// own; a generate block holds those declared inside it.
     pub params: Vec<Parameter>,
+    /// The specparams declared in the scope: those of the module body an
+    /// instance is of.
+    pub specparams: Vec<Specparam>,
     /// The genvars declared directly in this scope.
     pub genvars: Vec<String>,
     /// The processes (`initial`, `always`, `final`) declared directly in
@@ -130,6 +161,13 @@ impl Scope {
         &self.segment.identifier
     }
 
+    fn lexical_parent(&self) -> Option<ScopeId> {
+        match self.kind {
+            ScopeKind::Generate { .. } => self.parent,
+            _ => None,
+        }
+    }
+
     fn loop_index(&self, name: &str) -> Option<i128> {
         match &self.kind {
             ScopeKind::Generate {
@@ -138,6 +176,12 @@ impl Scope {
             } if variable == name => Some(*value),
             _ => None,
         }
+    }
+
+    /// The index of the scope in the array of instances or of generate
+    /// blocks it is an element of (IEEE 1800 §23.6, §27.4).
+    pub(crate) fn index(&self) -> Option<i128> {
+        self.segment.index
     }
 }
 
@@ -188,6 +232,21 @@ fn render_path(segments: impl IntoIterator<Item = impl fmt::Display>) -> String 
 
 pub type ScopeId = usize;
 
+/// The path of a scope from its root to it, borrowing the segments of the
+/// scopes `record` gives by ID. The builder and the finished plan keep the
+/// same scope record, so every path consumer reads one root-to-leaf order.
+fn scope_path<'a>(scope: ScopeId, record: impl Fn(ScopeId) -> &'a Scope) -> Vec<&'a ScopeSegment> {
+    let mut segments = Vec::new();
+    let mut current = Some(scope);
+    while let Some(id) = current {
+        let scope = record(id);
+        segments.push(&scope.segment);
+        current = scope.parent;
+    }
+    segments.reverse();
+    segments
+}
+
 /// The elaborated design.
 #[derive(Clone)]
 pub struct Plan {
@@ -196,6 +255,9 @@ pub struct Plan {
     pub scopes: Vec<Scope>,
     pub roots: Vec<ScopeId>,
     pub diagnostics: Vec<Diagnostic>,
+    /// The declarations checked as constant functions (IEEE 1364-2005 §10.3.5). A function no constant expression
+    /// called is not read for its body, and elaboration reports it.
+    pub(super) constant_functions: HashSet<Loc>,
 }
 
 /// Parses nothing and elaborates everything: the definitions of `files`, and
@@ -222,7 +284,16 @@ impl Plan {
             scopes: Vec::new(),
             roots: Vec::new(),
             diagnostics: Vec::new(),
+            constant_functions: HashSet::new(),
         };
+        let timing: Vec<_> = design
+            .files
+            .iter()
+            .enumerate()
+            .map(|(file, source)| {
+                timing::UnitTiming::collect(&source.parse.syntax(), file, &mut design.diagnostics)
+            })
+            .collect();
         let mut seen: BTreeMap<String, usize> = BTreeMap::new();
         let mut unsupported: Vec<(usize, TextRange, String)> = Vec::new();
         let entries: Vec<(usize, String, DefinitionKind, iapyx_syntax::SyntaxNode)> = design
@@ -288,11 +359,20 @@ impl Plan {
                 name,
                 file,
                 params: Vec::new(),
+                specparams: Vec::new(),
                 has_parameter_ports: false,
                 port_names: Vec::new(),
+                ports: None,
                 items: Vec::new(),
+                time_scale: None,
+                time_diagnostics: Vec::new(),
             };
             if kind != DefinitionKind::Primitive {
+                definition.time_scale = timing[file].module(
+                    &ast::ModuleDecl::from_syntax(node.clone()),
+                    file,
+                    &mut definition.time_diagnostics,
+                );
                 let items: Vec<Item> = match kind {
                     DefinitionKind::Interface => ast::InterfaceDecl::from_syntax(node.clone())
                         .items()
@@ -310,7 +390,8 @@ impl Plan {
                             push_param(&mut design.diagnostics, &mut definition, declared, file);
                         }
                     }
-                    if let Some(ports) = header.ports() {
+                    definition.ports = header.ports();
+                    if let Some(ports) = &definition.ports {
                         for port in ports.ports() {
                             if let Some(name) = ast::Port::cast(port.clone())
                                 .and_then(|port| port.name().map(str::to_owned))
@@ -326,13 +407,32 @@ impl Plan {
                     }
                 }
                 for item in body_items(&items) {
-                    if let ast::GenerateKind::Item(Item::Param(decl)) = item {
-                        for mut declared in param::collect(&decl, false) {
-                            // With a parameter port list, a parameter of the body is a
-                            // localparam (IEEE 1800 §6.20.4).
-                            declared.local |= definition.has_parameter_ports;
-                            push_param(&mut design.diagnostics, &mut definition, declared, file);
+                    match item {
+                        ast::GenerateKind::Item(Item::Param(decl)) => {
+                            for mut declared in param::collect(&decl, false) {
+                                // With a parameter port list, a parameter of the body is a
+                                // localparam (IEEE 1800 §6.20.4).
+                                declared.local |= definition.has_parameter_ports;
+                                push_param(
+                                    &mut design.diagnostics,
+                                    &mut definition,
+                                    declared,
+                                    file,
+                                );
+                            }
                         }
+                        // A specparam is read in the body of a module (IEEE
+                        // 1364-2005 §3.12; IEEE 1800 §6.20.5). In an
+                        // interface or a program it is an error of the
+                        // design, which the definitions report.
+                        ast::GenerateKind::Item(Item::Specparam(decl))
+                            if kind == DefinitionKind::Module =>
+                        {
+                            definition
+                                .specparams
+                                .extend(param::collect_specparam(&decl));
+                        }
+                        _ => {}
                     }
                 }
                 definition.items = items;
@@ -353,24 +453,19 @@ impl Plan {
     /// identifier keeps its backslash and ends at the space that terminates
     /// it (IEEE 1364-2005 §2.7.1), so a dot inside it is not a separator.
     pub fn path(&self, scope: ScopeId) -> String {
-        render_path(self.scope_path(scope).into_iter().rev())
+        render_path(self.scope_path(scope))
     }
 
     fn scope_path(&self, scope: ScopeId) -> Vec<&ScopeSegment> {
-        let mut names = Vec::new();
-        let mut current = Some(scope);
-        while let Some(id) = current {
-            names.push(&self.scopes[id].segment);
-            current = self.scopes[id].parent;
-        }
-        names
+        scope_path(scope, |id| &self.scopes[id])
     }
 
     /// The scope a hierarchical name names, when the design has one.
     #[cfg(test)]
     pub fn find(&self, path: &str) -> Option<ScopeId> {
         let mut at: Option<ScopeId> = None;
-        for segment in path_segments(path)? {
+        for PathSegment { identifier, index } in path_segments(path)? {
+            let segment = ScopeSegment::new(identifier, index);
             let candidates = match at {
                 Some(parent) => &self.scopes[parent].children,
                 None => &self.roots,
@@ -392,6 +487,23 @@ impl Plan {
         while let Some(id) = current {
             if let Some(parameter) = self.scopes[id].params.iter().find(|p| p.name == name) {
                 return Some(parameter);
+            }
+            match self.scopes[id].kind {
+                ScopeKind::Generate { .. } => current = self.scopes[id].parent,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The specparam `name` of `scope`, or of the generate blocks that
+    /// enclose it up to its module instance.
+    #[cfg(test)]
+    pub fn specparam(&self, scope: ScopeId, name: &str) -> Option<&Specparam> {
+        let mut current = Some(scope);
+        while let Some(id) = current {
+            if let Some(specparam) = self.scopes[id].specparams.iter().find(|s| s.name == name) {
+                return Some(specparam);
             }
             match self.scopes[id].kind {
                 ScopeKind::Generate { .. } => current = self.scopes[id].parent,
@@ -457,37 +569,6 @@ impl fmt::Debug for Plan {
     }
 }
 
-/// The names of a hierarchical path, split at the dots that are not inside an
-/// escaped identifier. An escaped identifier starts with a backslash and ends
-/// at white space, which is not part of its name.
-#[cfg(test)]
-fn path_segments(mut path: &str) -> Option<Vec<ScopeSegment>> {
-    let mut segments = Vec::new();
-    loop {
-        let boundary = if path.starts_with('\\') {
-            path.find(char::is_whitespace)
-        } else {
-            path.find(['.', '['])
-        };
-        let (identifier, rest) = path.split_at(boundary.unwrap_or(path.len()));
-        if identifier.is_empty() {
-            return None;
-        }
-        let rest = rest.trim_start();
-        let (index, rest) = if let Some(select) = rest.strip_prefix('[') {
-            let (index, rest) = select.split_once(']')?;
-            (Some(index.trim().parse().ok()?), rest.trim_start())
-        } else {
-            (None, rest)
-        };
-        segments.push(ScopeSegment::new(identifier, index));
-        if rest.is_empty() {
-            return Some(segments);
-        }
-        path = rest.strip_prefix('.')?;
-    }
-}
-
 /// Adds a declared parameter to a definition, reporting a name that the
 /// definition's header or body already declares.
 fn push_param(
@@ -531,25 +612,15 @@ fn body_items(items: &[Item]) -> impl Iterator<Item = ast::GenerateKind> + '_ {
     })
 }
 
-/// The name an identifier is compared by. An escaped identifier whose
-/// characters are those of a simple identifier is that identifier (IEEE
-/// 1364-2005 §2.7.1), so `\leaf ` names `leaf`; any other escaped identifier
-/// keeps its backslash.
+/// The lookup key for an identifier in the hierarchy.
 pub(crate) fn simple_name(text: &str) -> String {
-    let Some(rest) = text.strip_prefix('\\') else {
-        return text.to_owned();
-    };
-    let rest = rest.trim_end();
-    let mut chars = rest.chars();
-    let simple = chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-    if simple {
-        rest.to_owned()
-    } else {
-        text.to_owned()
-    }
+    crate::typing::scope::identifier_key(text).to_owned()
+}
+
+/// IEEE 1800 §6.20.5 requires a module-body specparam to precede its references.
+pub(super) fn specparam_order_error(name: &str, declared: Loc, used: Loc) -> Option<String> {
+    (used.unit == declared.unit && used.start < declared.start)
+        .then(|| format!("`{name}` is used before its specparam declaration"))
 }
 
 fn loc(file: usize, range: TextRange) -> Loc {

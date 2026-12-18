@@ -5,7 +5,7 @@
 use iapyx_syntax::ast::{self, AstNode};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::SyntaxNode;
-use iapyx_value::{Bit, Sign, Vec4};
+use iapyx_value::{Sign, Vec4};
 
 use super::eval::{self, Constants};
 use super::hierarchy::MAX_ELEMENTS;
@@ -144,6 +144,35 @@ fn from_assign(assign: SyntaxNode, local: bool, header: bool, declared: &ParamTy
     }
 }
 
+/// Every specparam of one `specparam` declaration (IEEE 1364-2005 §3.12;
+/// IEEE 1800 §6.20.5). A range written before the names gives every value
+/// its type; without one a value takes the type of its expression. The
+/// pulse limits of a `PATHPULSE$` specparam are left to be reported where
+/// they stand.
+pub fn collect_specparam(decl: &ast::SpecparamDecl) -> Vec<Declared> {
+    let node = decl.syntax();
+    let ty = if node.child_node(DIMENSION).is_some() {
+        declared_type(node)
+    } else {
+        ParamType::Inferred
+    };
+    decl.assignments()
+        .filter(|assign| assign.pulse_control().is_none())
+        .filter_map(|assign| {
+            // An assignment without a name is a syntax error, already reported.
+            let name = assign.name()?;
+            Some(Declared {
+                name: super::simple_name(name),
+                local: true,
+                header: false,
+                ty: ty.clone(),
+                decl: assign.syntax().clone(),
+                default: assign.value(),
+            })
+        })
+        .collect()
+}
+
 /// Whether a data type is one identifier, with no dimension and no select.
 fn is_one_name(data_type: &SyntaxNode) -> bool {
     let Some(path) = data_type.child_node(PATH_EXPR) else {
@@ -244,7 +273,15 @@ fn declared_type(list: &SyntaxNode) -> ParamType {
 /// The type a parameter takes in one scope, once its dimensions are read.
 #[derive(Clone, Debug)]
 pub(crate) enum ResolvedType {
-    Inferred,
+    /// The parameter has the type of its final value (IEEE 1364-2005
+    /// §3.11; IEEE 1800-2017 §6.20.2). Of an integral value, `two_state`
+    /// says whether that type has a two-state element: it has one when the
+    /// type of the value's expression has one, as the typing layer reads it,
+    /// and the value holds no unknown bit. It is false until the value is
+    /// read.
+    Inferred {
+        two_state: bool,
+    },
     Signing(Sign),
     Real,
     String,
@@ -284,6 +321,65 @@ impl ResolvedType {
         match self {
             Self::Integral { range, .. } => *range,
             _ => None,
+        }
+    }
+
+    /// Whether the parameter's bits are two-state, and its element's for an
+    /// array: a select of it reads `0` where a four-state type reads `x`
+    /// (IEEE 1800-2017 §11.5.1).
+    pub(crate) fn two_state(&self) -> bool {
+        match self {
+            Self::Integral { two_state, .. } | Self::Inferred { two_state } => *two_state,
+            Self::Array { element, .. } => element.two_state(),
+            _ => false,
+        }
+    }
+
+    /// The dimensions the array query functions read of a constant of this
+    /// type (IEEE 1800-2017 §20.7). A parameter whose type comes from its
+    /// value, and a string, are read by the value.
+    pub(crate) fn dimensions(&self, value: &Value) -> eval::Dimensions {
+        match self {
+            Self::Array {
+                left,
+                right,
+                element,
+            } => {
+                let mut dimensions = eval::Dimensions {
+                    ranges: vec![(*left, *right)],
+                    unpacked: 1,
+                };
+                let first = match value {
+                    Value::Array { elements, .. } => elements.first(),
+                    _ => None,
+                };
+                let inner = element.dimensions(first.unwrap_or(value));
+                dimensions.ranges.extend(inner.ranges);
+                dimensions.unpacked += inner.unpacked;
+                dimensions
+            }
+            Self::Integral { width, range, .. } => eval::Dimensions {
+                ranges: match *range {
+                    Some(range) => vec![range],
+                    None => eval::implicit_range(Some(*width)),
+                },
+                unpacked: 0,
+            },
+            Self::Real => eval::Dimensions::default(),
+            Self::Inferred { .. } | Self::Signing(_) | Self::String | Self::Type | Self::Error => {
+                eval::Dimensions::of_value(value)
+            }
+        }
+    }
+
+    /// The type once the parameter's value is read: an untyped parameter
+    /// takes the state of its value's type with the value (IEEE 1364-2005
+    /// §3.11; IEEE 1800-2017 §6.20.2). `two_state` is what `evaluate` read
+    /// of the value, `None` for any other parameter.
+    pub(crate) fn with_value(self, two_state: Option<bool>) -> Self {
+        match (self, two_state) {
+            (Self::Inferred { .. }, Some(two_state)) => Self::Inferred { two_state },
+            (ty, _) => ty,
         }
     }
 
@@ -550,7 +646,7 @@ pub(crate) fn resolve_type(
     node: &SyntaxNode,
 ) -> ResolvedType {
     match ty {
-        ParamType::Inferred => ResolvedType::Inferred,
+        ParamType::Inferred => ResolvedType::Inferred { two_state: false },
         ParamType::Unsupported(what) => {
             cx.unsupported_type(node, what);
             ResolvedType::Error
@@ -642,13 +738,16 @@ fn is_a_name(node: &SyntaxNode) -> bool {
 }
 
 /// The value a default or an instance override gives a parameter, in the
-/// parameter's type.
+/// parameter's type. For a parameter with no written type, the second of
+/// the pair says whether the type it takes from its value is two-state, as
+/// the typing layer reads it (IEEE 1364-2005 §3.11; IEEE 1800-2017 §6.20.2,
+/// §6.11.2); it is `None` for any other parameter.
 pub(crate) fn evaluate(
     cx: &mut impl Constants,
     node: &SyntaxNode,
     ty: &ResolvedType,
     of: Subject,
-) -> Value {
+) -> (Value, Option<bool>) {
     evaluate_value(cx, node, ty, of, false)
 }
 
@@ -659,7 +758,7 @@ pub(super) fn evaluate_defparam(
     node: &SyntaxNode,
     ty: &ResolvedType,
     of: Subject,
-) -> Value {
+) -> (Value, Option<bool>) {
     evaluate_value(cx, node, ty, of, true)
 }
 
@@ -671,7 +770,8 @@ fn evaluate_value(
     ty: &ResolvedType,
     of: Subject,
     defer_integral_conversion: bool,
-) -> Value {
+) -> (Value, Option<bool>) {
+    let plain = |value| (value, None);
     let (name, module) = of;
     let takes_a_type = format!("the type parameter `{name}` of `{module}` takes a data type");
     // The parser wraps an expression in an `EXPR` node; its form is the
@@ -679,44 +779,44 @@ fn evaluate_value(
     let inner = node.children().next().filter(|_| node.kind() == EXPR);
     let form = inner.as_ref().map_or(node.kind(), SyntaxNode::kind);
     match ty {
-        ResolvedType::Error => eval::eval(cx, node),
+        ResolvedType::Error => plain(eval::eval(cx, node)),
         ResolvedType::Type => match form {
-            DATA_TYPE => data_type(cx, node),
+            DATA_TYPE => plain(data_type(cx, node)),
             _ => {
                 // The name of another type parameter is the type it names.
                 let found = eval::eval(cx, node);
                 match found {
-                    Value::Type(_) | Value::Error => found,
+                    Value::Type(_) | Value::Error => plain(found),
                     _ if is_a_name(node) => {
                         let report = format!(
                             "`{}` is a value parameter, not a type: {takes_a_type}",
                             written(node)
                         );
                         cx.report(node, report);
-                        Value::Error
+                        plain(Value::Error)
                     }
                     _ => {
                         let report = format!("`{}` is not a type: {takes_a_type}", written(node));
                         cx.report(node, report);
-                        Value::Error
+                        plain(Value::Error)
                     }
                 }
             }
         },
         ResolvedType::Array { .. } => {
             if form == ASSIGN_PATTERN {
-                pattern(cx, inner.as_ref().unwrap_or(node), ty, of)
+                plain(pattern(cx, inner.as_ref().unwrap_or(node), ty, of))
             } else {
                 let value = eval::eval(cx, node);
                 match value {
-                    Value::Array { .. } | Value::Error => convert(cx, value, ty, node),
+                    Value::Array { .. } | Value::Error => plain(convert(cx, value, ty, node)),
                     _ => {
                         let report = format!(
                             "the array parameter `{name}` of `{module}` takes an array, not `{}`",
                             written(node)
                         );
                         cx.report(node, report);
-                        Value::Error
+                        plain(Value::Error)
                     }
                 }
             }
@@ -728,14 +828,23 @@ fn evaluate_value(
                     written(node)
                 );
                 cx.report(node, report);
-                return Value::Error;
+                return (Value::Error, None);
             }
             if form == ASSIGN_PATTERN {
-                return pattern(cx, inner.as_ref().unwrap_or(node), ty, of);
+                return plain(pattern(cx, inner.as_ref().unwrap_or(node), ty, of));
             }
             let width = ty.width();
-            let value = eval::eval_with_width(cx, node, width);
-            match value {
+            // A parameter with no written type takes the type of its value.
+            // The state of that type is read as the typing layer reads it,
+            // and a value with an unknown bit gives it a four-state type,
+            // which keeps the unknown bit (IEEE 1800-2017 §6.11.2).
+            let (value, of_type) = if matches!(ty, ResolvedType::Inferred { .. }) {
+                let (value, state) = eval::eval_with_state(cx, node);
+                (value, Some(state.of_two_state_type()))
+            } else {
+                (eval::eval_with_width(cx, node, width), None)
+            };
+            let value = match value {
                 Value::Type(_) => {
                     let report = if is_a_name(node) {
                         format!("`{}` is a type parameter and is not a value", written(node))
@@ -754,7 +863,9 @@ fn evaluate_value(
                 }
                 value if defer_integral_conversion && width.is_some() => value,
                 value => convert(cx, value, ty, node),
-            }
+            };
+            let known = matches!(&value, Value::Int(bits, _) if bits.is_two_state());
+            (value, of_type.map(|of_type| of_type && known))
         }
     }
 }
@@ -814,7 +925,7 @@ fn pattern(cx: &mut impl Constants, node: &SyntaxNode, ty: &ResolvedType, of: Su
     }
     let elements: Vec<Value> = values
         .iter()
-        .map(|value| evaluate(cx, value, element, of))
+        .map(|value| evaluate(cx, value, element, of).0)
         .collect();
     // An element that could not be evaluated leaves the array without a value.
     if elements.iter().any(|value| matches!(value, Value::Error)) {
@@ -845,23 +956,10 @@ pub(crate) fn to_string(
             value => mismatch(cx, value, node, &format!("{what} given")),
         };
     };
-    if !bits.is_two_state() {
+    Value::string_from_bits(&bits).unwrap_or_else(|| {
         cx.report(node, format!("{what} given a value with x or z bits"));
-        return Value::Error;
-    }
-    let mut raw = bits.to_bits();
-    while raw.len() % 8 != 0 {
-        raw.insert(0, Bit::Zero);
-    }
-    let bytes = raw
-        .chunks(8)
-        .map(|byte| {
-            byte.iter()
-                .fold(0u8, |byte, bit| (byte << 1) | u8::from(*bit == Bit::One))
-        })
-        .filter(|&byte| byte != 0)
-        .collect();
-    Value::Str(bytes)
+        Value::Error
+    })
 }
 
 /// The report of a value of another kind given to a parameter of the kind
@@ -887,7 +985,7 @@ pub(crate) fn convert(
     node: &SyntaxNode,
 ) -> Value {
     match ty {
-        ResolvedType::Inferred => match value {
+        ResolvedType::Inferred { .. } => match value {
             Value::Array { .. } => {
                 cx.report(node, "an untyped parameter given an array".to_owned());
                 Value::Error
@@ -955,42 +1053,11 @@ pub(crate) fn convert(
             two_state,
             ..
         } => to_integer(cx, value, *width, *sign, *two_state, node),
-        ResolvedType::Real => match value {
-            Value::Real(_) => value,
-            Value::Int(_, _) | Value::Str(_) => {
-                let real = match &value {
-                    // The whole literal, as an unsigned value (IEEE 1364-2005 §2.6.1).
-                    Value::Str(bytes) => Some(
-                        bytes
-                            .iter()
-                            .copied()
-                            .fold(0f64, |value, byte| value * 256.0 + f64::from(byte)),
-                    ),
-                    _ => value.to_f64(),
-                };
-                match real {
-                    Some(real) => Value::Real(real),
-                    None => {
-                        cx.report(
-                            node,
-                            "a real parameter given a value with x or z bits".to_owned(),
-                        );
-                        Value::Error
-                    }
-                }
-            }
-            value => mismatch(cx, value, node, "a real parameter given"),
+        ResolvedType::Real => match eval::real_of(&value) {
+            Some(real) => Value::Real(real),
+            None => mismatch(cx, value, node, "a real parameter given"),
         },
     }
-}
-
-/// The bits of a string read as an integer: its bytes, the ones the width
-/// cannot hold dropped at the left, extended with zeros at the left when
-/// short (IEEE 1364-2005 §2.6.1; IEEE 1800 §5.9).
-fn string_bits(bytes: &[u8], width: u32) -> Vec4 {
-    let keep = (width as usize).div_ceil(8);
-    let start = bytes.len().saturating_sub(keep);
-    crate::typing::Value::byte_string_bits(&bytes[start..]).resized(width, Sign::Unsigned)
 }
 
 pub(crate) fn to_integer(
@@ -1002,29 +1069,15 @@ pub(crate) fn to_integer(
     node: &SyntaxNode,
 ) -> Value {
     match value {
-        // The value is extended as its own signedness says, then read with
-        // the type's (IEEE 1364-2005 §5.4, §5.5.1). A two-state type has no x
-        // or z: they become 0.
-        Value::Int(bits, value_sign) => {
-            let mut bits = bits.resized(width, value_sign);
-            if two_state && !bits.is_two_state() {
-                bits = Vec4::from_bits(
-                    &bits
-                        .to_bits()
-                        .into_iter()
-                        .map(|bit| match bit {
-                            Bit::One => Bit::One,
-                            _ => Bit::Zero,
-                        })
-                        .collect::<Vec<_>>(),
-                );
-            }
-            Value::Int(bits, sign)
-        }
-        Value::Real(real) => {
-            Value::Int(Vec4::from_u128(width, eval::round_real(real) as u128), sign)
-        }
-        Value::Str(text) => Value::Int(string_bits(&text, width), sign),
+        Value::Int(bits, value_sign) => Value::Int(
+            crate::typing::value::convert_bits(&bits, width, value_sign, two_state),
+            sign,
+        ),
+        Value::Real(real) => Value::Int(Vec4::from_real(width, real, two_state), sign),
+        Value::Str(text) => Value::Int(
+            crate::typing::value::convert_string_bits(&text, width),
+            sign,
+        ),
         value => mismatch(cx, value, node, "an integer parameter given"),
     }
 }

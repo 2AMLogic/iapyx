@@ -9,8 +9,11 @@
 //! has the member's type.
 
 use std::fmt;
+use std::sync::Arc;
 
 use iapyx_value::{Sign, Vec4};
+
+use crate::typing::scope::identifier_key;
 
 /// A declared range `[left:right]` of a dimension, as written: descending
 /// as `[7:0]` usually, or ascending (IEEE 1364-2005 §3.4, §3.10).
@@ -197,16 +200,43 @@ impl VectorType {
 
     /// The one-bit four-state type of `width` bits, `[width-1:0]`.
     pub fn of_width(width: u32, sign: Sign) -> Self {
+        Self::of_element(width, sign, ElementType::Logic)
+    }
+
+    /// The one-bit type of `width` bits, `[width-1:0]`, whose element is
+    /// `element`.
+    pub fn of_element(width: u32, sign: Sign, element: ElementType) -> Self {
         let dims = if width > 1 {
             vec![Range::new(width as i128 - 1, 0)]
         } else {
             Vec::new()
         };
         Self {
-            element: ElementType::Logic,
+            element,
             sign,
             dims,
         }
+    }
+
+    /// The packed dimensions, then the implicit innermost range of an
+    /// integer atom (§6.3.2), which type matching (§6.22.1) and a `foreach`
+    /// (§12.7.5) both read.
+    pub(crate) fn matching_ranges(&self) -> impl Iterator<Item = Range> + '_ {
+        let width = self.element.width();
+        self.dims
+            .iter()
+            .copied()
+            .chain((width > 1).then(|| Range::new(i128::from(width) - 1, 0)))
+    }
+
+    /// The type of one index into a vector's outermost packed dimension.
+    /// Like a vector index in an expression, the result is unsigned (§11.5.1).
+    pub(crate) fn row(&self) -> DataType {
+        DataType::Vector(Self {
+            element: self.element,
+            sign: Sign::Unsigned,
+            dims: self.dims[1..].to_vec(),
+        })
     }
 
     /// The number of bits: the element's width times every dimension.
@@ -280,7 +310,8 @@ pub struct StructType {
     pub packed: bool,
     pub union: bool,
     pub sign: Sign,
-    pub members: Vec<Member>,
+    /// A declaration owns one member list. Its typedef aliases share it.
+    pub members: Arc<[Member]>,
 }
 
 impl StructType {
@@ -300,7 +331,14 @@ impl StructType {
 
     /// The member of a name.
     pub fn member(&self, name: &str) -> Option<&Member> {
-        self.members.iter().find(|member| member.name == name)
+        self.member_index(name).map(|index| &self.members[index])
+    }
+
+    pub(super) fn member_index(&self, name: &str) -> Option<usize> {
+        let key = identifier_key(name);
+        self.members
+            .iter()
+            .position(|member| identifier_key(&member.name) == key)
     }
 }
 
@@ -317,7 +355,8 @@ pub struct EnumName {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnumType {
     pub base: Box<DataType>,
-    pub names: Vec<EnumName>,
+    /// A declaration owns one name list. Its typedef aliases share it.
+    pub names: Arc<[EnumName]>,
 }
 
 impl EnumType {
@@ -347,6 +386,14 @@ pub enum ArrayDimension {
 }
 
 impl ArrayDimension {
+    fn matches_dimension(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Associative(a), Self::Associative(b)) => a.matches_type(b),
+            (Self::Queue { .. }, Self::Queue { .. }) => true,
+            _ => self == other,
+        }
+    }
+
     fn equivalent(&self, from: &Self) -> bool {
         match (self, from) {
             (Self::Fixed(a), Self::Fixed(b)) => {
@@ -394,6 +441,24 @@ pub struct ArrayType {
 }
 
 impl ArrayType {
+    /// Typedefs can split the unpacked dimensions across several array
+    /// types. Compare the declared bounds in order through those aliases.
+    fn shape(&self) -> (impl Iterator<Item = &ArrayDimension>, &DataType) {
+        let layers = std::iter::successors(Some(self), |array| array.element.array());
+        let base = &*layers
+            .clone()
+            .last()
+            .expect("starts with this array")
+            .element;
+        (layers.flat_map(|array| &array.dims), base)
+    }
+
+    /// The type of the elements once every dimension, through typedef
+    /// layers, is indexed away.
+    pub fn base_element(&self) -> &DataType {
+        self.shape().1
+    }
+
     /// The number of elements of a fixed-size array; `None` when any
     /// dimension is not fixed.
     pub fn element_count(&self) -> Option<u128> {
@@ -420,11 +485,56 @@ impl ArrayType {
     }
 }
 
+/// A packed array that retains its element type, including the declaration
+/// of a struct, union or enum, or the separate signing of a vector element.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedArrayType {
+    pub element: Box<DataType>,
+    pub dims: Vec<Range>,
+    pub sign: Sign,
+}
+
+impl PackedArrayType {
+    /// The type of one element of the outermost dimension: an unsigned
+    /// select while dimensions remain (IEEE 1800-2017 §11.5.1), else the
+    /// element type itself.
+    pub(crate) fn row(&self) -> DataType {
+        if self.dims.len() > 1 {
+            DataType::PackedArray(Self {
+                element: self.element.clone(),
+                sign: Sign::Unsigned,
+                dims: self.dims[1..].to_vec(),
+            })
+        } else {
+            (*self.element).clone()
+        }
+    }
+
+    /// A scalar bit or logic typedef may carry its own signing. One packed
+    /// dimension over that scalar is a simple bit vector (§6.11.1).
+    fn scalar_bit_element(&self) -> Option<ElementType> {
+        let DataType::Vector(vector) = self.element.as_ref() else {
+            return None;
+        };
+        (vector.dims.is_empty() && matches!(vector.element, ElementType::Bit | ElementType::Logic))
+            .then_some(vector.element)
+    }
+
+    pub fn width(&self) -> u32 {
+        self.dims
+            .iter()
+            .fold(self.element.bit_width().unwrap_or(0), |bits, dim| {
+                bits.saturating_mul(dim.width())
+            })
+    }
+}
+
 /// A data type.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataType {
     /// An integral type of one element and packed dimensions.
     Vector(VectorType),
+    PackedArray(PackedArrayType),
     Real(RealType),
     String,
     Chandle,
@@ -454,6 +564,31 @@ impl DataType {
     /// A four-state vector of `width` bits.
     pub fn vector(width: u32, sign: Sign) -> Self {
         Self::Vector(VectorType::of_width(width, sign))
+    }
+
+    /// A vector of `width` bits whose element is `bit` when `two_state` is
+    /// set and `logic` otherwise: the type of an operator's result over
+    /// integral operands.
+    pub fn vector_of(width: u32, sign: Sign, two_state: bool) -> Self {
+        Self::Vector(VectorType::of_element(
+            width,
+            sign,
+            if two_state {
+                ElementType::Bit
+            } else {
+                ElementType::Logic
+            },
+        ))
+    }
+
+    /// The one-bit result of a comparison, a reduction or a logical
+    /// operator: `bit` when `two_state` is set and `logic` otherwise.
+    pub fn flag_of(two_state: bool) -> Self {
+        if two_state {
+            Self::bit()
+        } else {
+            Self::logic()
+        }
     }
 
     /// `integer`: 32 bits, signed, four-state (IEEE 1364-2005 §3.11).
@@ -486,21 +621,25 @@ impl DataType {
         Self::Real(RealType::Shortreal)
     }
 
-    /// The bits of an integral type: a vector, a packed struct or an enum.
+    /// The bits of an integral type.
     pub fn bit_width(&self) -> Option<u32> {
         match self {
             Self::Vector(vector) => Some(vector.width()),
+            Self::PackedArray(array) => Some(array.width()),
             Self::Struct(record) if record.packed => Some(record.width()),
             Self::Enum(enumeration) => Some(enumeration.width()),
             _ => None,
         }
     }
 
-    /// Whether the type is integral: a vector, a packed struct or an enum.
+    /// Whether the type is integral.
     pub fn is_integral(&self) -> bool {
         matches!(
             self,
-            Self::Vector(_) | Self::Struct(StructType { packed: true, .. }) | Self::Enum(_)
+            Self::Vector(_)
+                | Self::PackedArray(_)
+                | Self::Struct(StructType { packed: true, .. })
+                | Self::Enum(_)
         )
     }
 
@@ -518,6 +657,78 @@ impl DataType {
         )
     }
 
+    /// Matching types for assignment-pattern keys (IEEE 1800-2017 §6.22.1).
+    pub(crate) fn matches_type(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Vector(a), Self::Vector(b)) => {
+                a.sign == b.sign
+                    && a.element.is_two_state() == b.element.is_two_state()
+                    && a.matching_ranges().eq(b.matching_ranges())
+            }
+            (Self::PackedArray(a), Self::PackedArray(b)) => {
+                a.sign == b.sign && a.dims == b.dims && a.element.matches_type(&b.element)
+            }
+            (Self::PackedArray(array), Self::Vector(vector))
+            | (Self::Vector(vector), Self::PackedArray(array)) => {
+                // A predefined-width integer matches a simple bit vector by
+                // the vector's signing, state and range (§6.22.1(e)). Any
+                // enclosing packed dimensions must also match (§6.22.1(f)).
+                vector.element.width() > 1
+                    && array.sign == vector.sign
+                    && array.scalar_bit_element().is_some_and(|element| {
+                        element.is_two_state() == vector.element.is_two_state()
+                    })
+                    && array.dims.iter().copied().eq(vector.matching_ranges())
+            }
+            (
+                Self::Real(RealType::Real | RealType::Realtime),
+                Self::Real(RealType::Real | RealType::Realtime),
+            ) => true,
+            (Self::Struct(a), Self::Struct(b)) => {
+                a.sign == b.sign && Arc::ptr_eq(&a.members, &b.members)
+            }
+            (Self::Enum(a), Self::Enum(b)) => Arc::ptr_eq(&a.names, &b.names),
+            (Self::Array(a), Self::Array(b)) => {
+                let (mut left, left_base) = a.shape();
+                let (mut right, right_base) = b.shape();
+                left.all(|x| right.next().is_some_and(|y| x.matches_dimension(y)))
+                    && right.next().is_none()
+                    && left_base.matches_type(right_base)
+            }
+            _ => self == other,
+        }
+    }
+
+    /// An unmatched member of this type can require recursive application
+    /// of type and default keys (§10.9.2). A simple bit vector is a leaf.
+    pub(crate) fn has_pattern_subparts(&self) -> bool {
+        match self {
+            Self::Struct(record) => !record.union,
+            Self::Array(_) => true,
+            Self::PackedArray(array) => {
+                array.dims.len() != 1 || array.scalar_bit_element().is_none()
+            }
+            Self::Vector(vector) => vector.matching_ranges().nth(1).is_some(),
+            _ => false,
+        }
+    }
+
+    /// Whether a type key matches something inside this type (§10.9.2).
+    /// Each array dimension repeats one type, so only one element is checked.
+    pub(crate) fn pattern_subpart_matches(&self, key: &Self) -> bool {
+        if !self.has_pattern_subparts() {
+            return false;
+        }
+        let matches = |part: &Self| part.matches_type(key) || part.pattern_subpart_matches(key);
+        match self {
+            Self::Struct(record) => record.members.iter().any(|member| matches(&member.ty)),
+            Self::Array(array) => matches(&array.element_type()),
+            Self::Vector(vector) => matches(&vector.row()),
+            Self::PackedArray(array) => matches(&array.row()),
+            _ => false,
+        }
+    }
+
     /// Equivalent element types for an unpacked aggregate assignment
     /// (§6.22.2). Fixed array dimensions correspond by length.
     pub(crate) fn equivalent_element(&self, from: &Self) -> bool {
@@ -528,7 +739,7 @@ impl DataType {
                 (Some(x), Some(y))
                     if x.equivalent(y) && a.element_type().equivalent_element(&b.element_type())
             ),
-            (Self::Enum(_), _) | (_, Self::Enum(_)) => self == from,
+            (Self::Enum(_), _) | (_, Self::Enum(_)) => self.matches_type(from),
             (a, b) if a.is_integral() && b.is_integral() => {
                 a.bit_width() == b.bit_width()
                     && a.sign() == b.sign()
@@ -538,6 +749,7 @@ impl DataType {
                 Self::Real(RealType::Real | RealType::Realtime),
                 Self::Real(RealType::Real | RealType::Realtime),
             ) => true,
+            (Self::Struct(_), Self::Struct(_)) => self.matches_type(from),
             _ => self == from,
         }
     }
@@ -593,6 +805,7 @@ impl DataType {
     pub fn sign(&self) -> Option<Sign> {
         match self {
             Self::Vector(vector) => Some(vector.sign),
+            Self::PackedArray(array) => Some(array.sign),
             Self::Struct(record) if record.packed => Some(record.sign),
             Self::Enum(enumeration) => Some(enumeration.sign()),
             _ => None,
@@ -604,6 +817,7 @@ impl DataType {
     pub fn is_two_state(&self) -> bool {
         match self {
             Self::Vector(vector) => vector.element.is_two_state(),
+            Self::PackedArray(array) => array.element.is_two_state(),
             Self::Struct(record) if record.packed => {
                 record.members.iter().all(|m| m.ty.is_two_state())
             }
@@ -613,13 +827,16 @@ impl DataType {
         }
     }
 
-    /// The type with another signedness, when it is integral: a vector, a
-    /// packed struct or an enum; any other type as it is.
+    /// The type with another signedness, when it is integral.
     pub fn with_sign(&self, sign: Sign) -> DataType {
         match self {
             Self::Vector(vector) => Self::Vector(VectorType {
                 sign,
                 ..vector.clone()
+            }),
+            Self::PackedArray(array) => Self::PackedArray(PackedArrayType {
+                sign,
+                ..array.clone()
             }),
             Self::Struct(record) if record.packed => Self::Struct(StructType {
                 sign,
@@ -630,6 +847,29 @@ impl DataType {
                 names: enumeration.names.clone(),
             }),
             other => other.clone(),
+        }
+    }
+
+    /// The four-state vector of the same bits and signedness, when the type
+    /// is a vector of a two-state element: the type of a value of it that
+    /// holds an unknown bit. The implicit range of an integer atom element
+    /// (§6.3.2) is written out, so `int` gives `logic signed [31:0]`. `None`
+    /// for any other type.
+    pub fn four_state_vector(&self) -> Option<Self> {
+        match self {
+            Self::Vector(vector) if vector.element.is_two_state() => {
+                let bits = vector.element.width();
+                let mut dims = vector.dims.clone();
+                if bits > 1 {
+                    dims.push(Range::new(i128::from(bits) - 1, 0));
+                }
+                Some(Self::Vector(VectorType {
+                    element: ElementType::Logic,
+                    sign: vector.sign,
+                    dims,
+                }))
+            }
+            _ => None,
         }
     }
 
@@ -662,6 +902,13 @@ impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Vector(vector) => write!(f, "{vector}"),
+            Self::PackedArray(array) => {
+                write!(f, "{}", array.element)?;
+                for dim in &array.dims {
+                    write!(f, " {dim}")?;
+                }
+                Ok(())
+            }
             Self::Real(real) => write!(f, "{real}"),
             Self::String => write!(f, "string"),
             Self::Chandle => write!(f, "chandle"),
@@ -778,7 +1025,8 @@ mod tests {
             names: vec![EnumName {
                 name: "A".into(),
                 value: Vec4::zero(3),
-            }],
+            }]
+            .into(),
         });
         assert_eq!(enumeration.bit_width(), Some(3));
         assert_eq!(enumeration.sign(), Some(Sign::Unsigned));

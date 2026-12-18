@@ -373,6 +373,51 @@ proptest! {
     }
 }
 
+/// The bits a real takes in `width` bits, found bit by bit from the real
+/// alone: the rounded magnitude is divided by ascending powers of two, each
+/// exactly while the quotient is an integer, which gives the power of two
+/// the magnitude is a multiple of and the odd part above it. A negative
+/// real is the two's complement of its magnitude.
+fn real_bit_by_bit(width: u32, real: f64) -> String {
+    let magnitude = real.round().abs();
+    let (odd, twos) = (0u32..1024)
+        .find(|&i| {
+            let quotient = magnitude / 2f64.powi(i as i32);
+            quotient != quotient.trunc()
+        })
+        .map_or((0u64, 0u32), |first| {
+            let twos = first - 1;
+            ((magnitude / 2f64.powi(twos as i32)) as u64, twos)
+        });
+    let mut carry = 1u64;
+    let bits: Vec<bool> = (0..width)
+        .map(|i| {
+            let magnitude_bit = i >= twos && i - twos < 64 && odd >> (i - twos) & 1 == 1;
+            if real >= 0.0 {
+                return magnitude_bit;
+            }
+            let sum = u64::from(!magnitude_bit) + carry;
+            carry = sum >> 1;
+            sum & 1 == 1
+        })
+        .collect();
+    bits.iter()
+        .rev()
+        .map(|&bit| if bit { '1' } else { '0' })
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(300))]
+
+    #[test]
+    fn real_conversion(negative in any::<bool>(), exponent in 0u16..0x7ff, fraction in any::<u64>(), width in 1u32..1100) {
+        let real = f64::from_bits(u64::from(negative) << 63 | u64::from(exponent) << 52 | fraction >> 12);
+        prop_assert_eq!(Vec4::from_real(width, real, false).to_string(), real_bit_by_bit(width, real), "{:?} in {} bits", real, width);
+        prop_assert_eq!(Vec4::from_real(width, real, true), Vec4::from_real(width, real, false), "{:?} in {} bits, two-state", real, width);
+    }
+}
+
 /// Expected values below are written out by hand (checked against Icarus
 /// Verilog 13.0 and Verilator 5.054), not derived from the reference model,
 /// so a defect the model shares with the library cannot hide.

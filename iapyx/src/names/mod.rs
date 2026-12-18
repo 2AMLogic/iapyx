@@ -115,8 +115,9 @@ pub enum Target {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Site {
     /// The instance the name is read in: the instance an upward search
-    /// started from, or the instance a generic interface port is connected
-    /// in. An instance of the element the name is written in, or `$root` for
+    /// started from, the instance a generic interface port is connected in,
+    /// or the starting instance of a downward path. This is an instance
+    /// of the element the name is written in, or `$root` for
     /// a non-instance context such as a package.
     pub instance: InstanceId,
     /// What the name resolved to in that instance; `None` when it did not
@@ -146,7 +147,8 @@ pub struct Reference {
     /// exists: the first name of an upward search (IEEE 1800 §23.8), or a
     /// generic interface port (§25.3.3). What the name resolved to in each,
     /// in the order of the instance tree. `target` and `instance` are those
-    /// of the first. Empty for every other name.
+    /// of the first. A lexical path also records its sites when it resolves
+    /// to different targets across instances.
     pub sites: Vec<Site>,
 }
 
@@ -360,6 +362,9 @@ pub(crate) fn opens_scope(kind: SyntaxKind) -> bool {
             | INTERFACE_DECL
             | PROGRAM_DECL
             | CHECKER_DECL
+            | SEQUENCE_DECL
+            | PROPERTY_DECL
+            | LET_DECL
             | FOR_STMT
             | FOREACH_STMT
     )

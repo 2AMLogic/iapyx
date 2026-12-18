@@ -50,6 +50,11 @@ use rustix::process::{kill_process_group, Pid, Signal};
 #[path = "../../tools/oracle/pin.rs"]
 mod oracle_pin;
 
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
+use oracle_scratch::Scratch;
+
 const DOC: &str = "../docs/elaboration-conformance.md";
 const COVERAGE: &str = "../docs/elaboration-coverage.md";
 /// The clause tags of the selection, with `--type elaboration`: IEEE 1800
@@ -341,30 +346,23 @@ fn selection(suite: &Path) -> Vec<Test> {
     )
 }
 
-/// The version a reference prints, read as `tools/oracle/pin.rs` reads it.
-fn reported_version(name: &str, stdout: &str) -> Option<String> {
-    let label = match name {
-        "iverilog" => "Icarus Verilog version ",
-        _ => "Verilator ",
-    };
-    let at = stdout.find(label)? + label.len();
-    stdout[at..].split_whitespace().next().map(str::to_owned)
-}
-
 /// A reference: the binary its variable names, else the first one on `PATH`,
 /// when it reports the version `tools/oracle/pins.toml` pins: the record
 /// holds for that version and no other. `None` when it cannot be run or
 /// reports another version, which fails the test with `IAPYX_REQUIRE_ORACLES`
 /// set and skips it otherwise.
-fn oracle(name: &str, version_flag: &str, variable: &str) -> Option<PathBuf> {
+fn oracle(name: &str, variable: &str) -> Option<PathBuf> {
     let program = env::var_os(variable)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(name));
-    let output = Command::new(&program).arg(version_flag).output().ok()?;
+    let output = Command::new(&program)
+        .arg(oracle_pin::version_flag(name))
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
-    let reported = reported_version(name, &String::from_utf8_lossy(&output.stdout));
+    let reported = oracle_pin::reported_version(name, &String::from_utf8_lossy(&output.stdout));
     let pinned = oracle_pin::pinned_version(name);
     if reported.as_deref() != Some(pinned.as_str()) {
         if env::var_os("IAPYX_REQUIRE_ORACLES").is_some() {
@@ -756,13 +754,6 @@ fn located(line: &str) -> Option<(&str, &str)> {
     Some((file, message))
 }
 
-fn scratch_directory(test: &str) -> PathBuf {
-    let work = env::temp_dir().join(format!("iapyx-elab-{test}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&work);
-    fs::create_dir_all(&work).expect("a scratch directory");
-    work
-}
-
 /// Every unsupported iapyx case must identify its gap in the coverage table.
 /// A rejected case may also identify a corresponding gap.
 fn coverage_reference_error(row: &Row, not_elaborated: &[String]) -> Option<String> {
@@ -796,8 +787,8 @@ fn every_selected_test_has_its_recorded_outcome_in_iapyx_and_both_references() {
         return;
     };
     let (Some(icarus_binary), Some(verilator_binary)) = (
-        oracle("iverilog", "-V", "IAPYX_CONFORMANCE_IVERILOG"),
-        oracle("verilator", "--version", "IAPYX_CONFORMANCE_VERILATOR"),
+        oracle("iverilog", "IAPYX_CONFORMANCE_IVERILOG"),
+        oracle("verilator", "IAPYX_CONFORMANCE_VERILATOR"),
     ) else {
         eprintln!("skipped: Icarus Verilog or Verilator is not on PATH at the pinned version");
         assert!(
@@ -824,11 +815,11 @@ fn every_selected_test_has_its_recorded_outcome_in_iapyx_and_both_references() {
         ));
     }
 
-    let work = scratch_directory("conformance");
+    let work = Scratch::new("iapyx-elab", "conformance");
     let mut counts = [[0; 6]; 3];
     let mut met = [0; 3];
     for (index, (test, row)) in tests.iter().zip(&rows).enumerate() {
-        let directory = work.join(format!("t{index}"));
+        let directory = work.path().join(format!("t{index}"));
         fs::create_dir_all(&directory).expect("the test's directory");
         let observations = [
             ours(test),
@@ -910,7 +901,6 @@ fn every_selected_test_has_its_recorded_outcome_in_iapyx_and_both_references() {
             _ => {}
         }
     }
-    let _ = fs::remove_dir_all(&work);
 
     let icarus_version = oracle_pin::pinned_version("iverilog");
     let verilator_version = oracle_pin::pinned_version("verilator");
@@ -1128,15 +1118,14 @@ fn backend_failures_do_not_meet_an_expected_rejection() {
 #[cfg(unix)]
 #[test]
 fn a_child_inheriting_output_cannot_extend_the_timeout() {
-    let work = scratch_directory("timeout");
+    let work = Scratch::new("iapyx-elab", "timeout");
     let started = Instant::now();
     let ran = run_bounded(
         Command::new("sh").args(["-c", "sleep 4 & printf '%s\n' \"$!\"; wait"]),
         Duration::from_millis(200),
-        &work.join("output.log"),
+        &work.path().join("output.log"),
     );
     let elapsed = started.elapsed();
-    fs::remove_dir_all(work).expect("remove the test's scratch directory");
     assert!(ran.timed_out);
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
 
@@ -1166,8 +1155,8 @@ fn iapyx_diagnostics_are_a_rejection_unless_one_names_an_unsupported_construct()
     use iapyx::design::{Loc, Section};
 
     let loc = Loc::new(0, 0, 1);
-    let unsupported = Diagnostic::unsupported(Section::Specify, loc, "a specparam declaration");
-    let error = Diagnostic::error(Code::Undeclared, loc, "`delay` does not name a parameter");
+    let unsupported = Diagnostic::unsupported(Section::Specify, loc, "a specify block");
+    let error = Diagnostic::error(Code::Parameter, loc, "`delay` is a specparam");
     let warning = Diagnostic {
         severity: Severity::Warning,
         ..error.clone()
@@ -1207,10 +1196,11 @@ fn the_record_is_read_from_its_table() {
          | Test | Expects | iapyx | Icarus Verilog {icarus} | Verilator {verilator} | iapyx's first diagnostic | Not elaborated |\n\
          |---|---|---|---|---|---|---|\n\
          | `chapter-6/6.20.2--parameter.sv` | accept | `elaborated` | `elaborated` | `elaborated` | — | — |\n\
-         | `chapter-6/6.20.5--specparam_inv.sv` | reject | `unsupported` | `elaborated` | `rejected` | a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet | a specparam declaration outside a specify block |\n"
+         | `chapter-6/6.20.5--specparam_inv.sv` | reject | `rejected` | `elaborated` | `rejected` | `delay` is a specparam: its value is unavailable in this constant expression | — |\n\
+         | `chapter-6/6.20.6--const.sv` | accept | `unsupported` | `elaborated` | `elaborated` | a class declaration (IEEE 1800 clause 8) is not elaborated yet | class and an interface class |\n"
     );
     let rows = rows(&record(&doc));
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].path, "chapter-6/6.20.2--parameter.sv");
     assert_eq!(rows[0].expects, Expect::Accept);
     assert_eq!(rows[0].states, [State::Elaborated; 3]);
@@ -1220,16 +1210,24 @@ fn the_record_is_read_from_its_table() {
     assert_eq!(rows[1].expects, Expect::Reject);
     assert_eq!(
         rows[1].states,
-        [State::Unsupported, State::Elaborated, State::Rejected]
+        [State::Rejected, State::Elaborated, State::Rejected]
     );
     assert_eq!(
         rows[1].diagnostic,
-        "a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet"
+        "delay is a specparam: its value is unavailable in this constant expression"
+    );
+    assert_eq!(rows[1].coverage, "");
+    assert_eq!(rows[2].path, "chapter-6/6.20.6--const.sv");
+    assert_eq!(rows[2].expects, Expect::Accept);
+    assert_eq!(
+        rows[2].states,
+        [State::Unsupported, State::Elaborated, State::Elaborated]
     );
     assert_eq!(
-        rows[1].coverage,
-        "a specparam declaration outside a specify block"
+        rows[2].diagnostic,
+        "a class declaration (IEEE 1800 clause 8) is not elaborated yet"
     );
+    assert_eq!(rows[2].coverage, "class and an interface class");
     let other = doc.replace(&format!("Icarus Verilog {icarus}"), "Icarus Verilog 12.0");
     assert!(
         std::panic::catch_unwind(|| record(&other)).is_err(),
@@ -1257,11 +1255,11 @@ fn an_unsupported_record_row_requires_a_coverage_reference() {
 fn a_diagnostic_line_is_split_into_its_file_and_its_message() {
     assert_eq!(
         located(
-            "chapter-6/6.20.5--specparam.sv:16:2: error: a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet"
+            "chapter-6/6.20.5--specparam_inv.sv:19:16: error: `delay` is a specparam: its value is unavailable in this constant expression"
         ),
         Some((
-            "chapter-6/6.20.5--specparam.sv",
-            "a specparam declaration (IEEE 1800 clause 30, clause 31) is not elaborated yet"
+            "chapter-6/6.20.5--specparam_inv.sv",
+            "`delay` is a specparam: its value is unavailable in this constant expression"
         ))
     );
     assert_eq!(
@@ -1387,7 +1385,7 @@ fn the_counts_of_the_states_are_one_sentence() {
 #[test]
 fn a_reference_s_version_is_read_from_its_banner() {
     assert_eq!(
-        reported_version(
+        oracle_pin::reported_version(
             "iverilog",
             "Icarus Verilog version 13.0 (stable) (v13_0)\nCopyright ...\n"
         )
@@ -1395,8 +1393,12 @@ fn a_reference_s_version_is_read_from_its_banner() {
         Some("13.0")
     );
     assert_eq!(
-        reported_version("verilator", "Verilator 5.054 2026-11-01 rev vUNKNOWN\n").as_deref(),
+        oracle_pin::reported_version("verilator", "Verilator 5.054 2026-11-01 rev vUNKNOWN\n")
+            .as_deref(),
         Some("5.054")
     );
-    assert_eq!(reported_version("iverilog", "nothing here\n"), None);
+    assert_eq!(
+        oracle_pin::reported_version("iverilog", "nothing here\n"),
+        None
+    );
 }

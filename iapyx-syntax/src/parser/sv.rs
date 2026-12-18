@@ -15,7 +15,7 @@ use alloc::format;
 
 use crate::syntax_kind::SyntaxKind::{self, *};
 
-use super::{is_compound_assignment, ExprContext, GenerateContext, Parser};
+use super::{is_compound_assignment, ConcatContext, ExprContext, GenerateContext, Parser};
 
 /// What opens a description at the compilation-unit scope.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -481,7 +481,9 @@ impl<'s> Parser<'s> {
                     }
                 }
                 STAR => self.bump(),
-                kind if kind.is_data_type_keyword() && !matches!(self.nth(1), EQ | COLON) => {
+                kind if kind.is_data_type_keyword()
+                    && !matches!(self.nth(1), EQ | COLON | APOSTROPHE) =>
+                {
                     self.bump();
                     self.opt_signing();
                     self.packed_dimensions();
@@ -606,14 +608,8 @@ impl<'s> Parser<'s> {
         let mark = self.start(TYPE_EXPR);
         self.expect(KW_type);
         self.expect(LPAREN);
-        if self.sv_at_data_type() && matches!(self.nth(1), LBRACKET | RPAREN) {
-            // `type(logic [11:0])`: a data type, where a type is expected.
-            let data_type = self.start(DATA_TYPE);
-            self.sv_data_type();
-            self.complete(data_type);
-        } else {
-            self.expr();
-        }
+        // A parameter actual likewise accepts either a data type or an expression.
+        self.param_value();
         self.expect(RPAREN);
         self.complete(mark);
     }
@@ -780,39 +776,31 @@ impl<'s> Parser<'s> {
         self.complete(mark);
     }
 
-    /// `bind scope [ : instance [range] ] target [ ( connections ) ] {, instance} ;`
-    /// (§23.11).
+    /// `bind bind_target_scope [ : bind_target_instance_list ]
+    /// bind_instantiation ;` or `bind bind_target_instance
+    /// bind_instantiation ;` (§23.11, Syntax 23-9). The first name is a
+    /// target scope or a target instance, a hierarchical identifier with
+    /// its constant bit select; which one it is, the standard says by what
+    /// the name resolves to, so the tree keeps every name and name
+    /// resolution reads them. The instantiation is laid out as any other
+    /// one, without its `;`.
     fn bind_decl(&mut self) {
         let mark = self.start(BIND_DECL);
         self.bump();
-        self.scoped_name();
+        self.event_path();
         if self.eat(COLON) {
-            self.bind_instantiation();
+            loop {
+                self.event_path();
+                if !self.eat(COMMA) {
+                    break;
+                }
+            }
         }
-        self.scoped_name();
-        if self.at(HASH) {
-            self.param_value_assignment();
-        }
-        if self.at_any(&[IDENT, ESCAPED_IDENT]) {
-            // The instance is named for it by tools that allow a name.
-            self.name();
-        }
-        if self.at_paren_expr() {
-            self.port_connections(Self::expr);
-        }
-        while self.eat(COMMA) {
-            self.bind_instantiation();
-        }
+        let instantiation = self.start(INSTANTIATION);
+        self.instantiation_body();
+        self.complete(instantiation);
         self.expect(SEMI);
         self.complete(mark);
-    }
-
-    /// The hierarchical identifier of a bound instance, with its range.
-    fn bind_instantiation(&mut self) {
-        self.hier_name();
-        if self.at(LBRACKET) {
-            self.dimension();
-        }
     }
 
     // ---- ports ---------------------------------------------------------------
@@ -863,7 +851,7 @@ impl<'s> Parser<'s> {
             self.complete(mark);
         } else if self.at(LBRACE) {
             let mark = self.start(PORT);
-            self.concat();
+            self.concat(ConcatContext::Bare);
             self.complete(mark);
         } else if self.at_any(&[IDENT, ESCAPED_IDENT]) {
             let mark = self.start(PORT);
@@ -1778,7 +1766,7 @@ impl<'s> Parser<'s> {
                 if self.at(LBRACE) {
                     // `'{3{1}}`: a replication whose count stands bare.
                     self.open_before(start, REPLICATION);
-                    self.concat();
+                    self.concat(ConcatContext::Bare);
                     self.complete(start);
                 }
             }

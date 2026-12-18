@@ -258,9 +258,9 @@ impl GateKind {
 /// A port of a definition, as its header lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Port {
+    /// Empty for a blank slot in a non-ANSI header.
     pub name: String,
-    /// `None` when no declaration of the module gives the port a
-    /// direction, which elaboration reports.
+    /// `None` for a blank slot or a port with no direction declaration.
     pub direction: Option<Direction>,
     pub loc: Loc,
 }
@@ -302,9 +302,10 @@ pub struct Override {
     /// The parameter's name for a named override, `.W(8)`.
     pub name: Option<String>,
     /// The expression written. `None` for an empty override, `.N()`, and
-    /// when a data type or an assignment pattern stands in its place,
-    /// `#(.T(int))` or `#(.p('{1}))`: the value those give is on the
-    /// instantiated parameter.
+    /// when a data type, an assignment pattern, a cast or a call of a
+    /// constant function stands in its place, `#(.T(int))`, `#(.p('{1}))`
+    /// or `#(.W(8'(x)))`: the value those give is on the instantiated
+    /// parameter.
     pub value: Option<ExprId>,
     pub loc: Loc,
 }
@@ -373,6 +374,12 @@ pub enum ObjKind {
         origin: ParameterOrigin,
         value_loc: Option<Loc>,
     },
+    /// A specparam of a module body, with its value once evaluated (IEEE
+    /// 1364-2005 §3.12; IEEE 1800 §6.20.5). It gives a delay or a timing
+    /// check its value; no parameter takes its value from it.
+    Specparam {
+        value: Option<Const>,
+    },
     Event,
 }
 
@@ -383,7 +390,7 @@ impl ObjKind {
     }
 }
 
-/// A net, a variable, a parameter or an event that a scope declares.
+/// A net, a variable, a parameter, a specparam or an event that a scope declares.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Object {
     pub name: String,
@@ -792,7 +799,10 @@ impl Design {
 
     /// Finds an instance, scope or object by its hierarchical name.
     pub fn find(&self, path: &str) -> Option<Found> {
-        let segments = path_segments(path)?;
+        let segments: Vec<String> = path_segments(path)?
+            .iter()
+            .map(PathSegment::local_name)
+            .collect();
         let (first, rest) = segments.split_first()?;
         let root = self
             .roots
@@ -1338,31 +1348,57 @@ impl fmt::Display for Found {
     }
 }
 
-// Split only outside an escaped identifier, and canonicalize the whitespace
-// between an escaped name and the index of its instance array element.
-fn path_segments(mut path: &str) -> Option<Vec<String>> {
+/// One component of a lookup path. An index is distinct from brackets in an
+/// escaped identifier, and a dot in an escaped identifier is part of that
+/// component.
+pub(crate) struct PathSegment<'a> {
+    pub(crate) identifier: &'a str,
+    pub(crate) index: Option<i128>,
+}
+
+impl PathSegment<'_> {
+    /// The name an instance or a scope is stored under: an escaped name and
+    /// the index of an element of its instance array are separated by one
+    /// space.
+    fn local_name(&self) -> String {
+        match self.index {
+            Some(index) => {
+                let separator = if self.identifier.starts_with('\\') {
+                    " "
+                } else {
+                    ""
+                };
+                format!("{}{separator}[{index}]", self.identifier)
+            }
+            None => self.identifier.to_owned(),
+        }
+    }
+}
+
+/// The names of a hierarchical path, split at the dots that are not inside
+/// an escaped identifier. An escaped identifier starts with a backslash and
+/// ends at white space, which is not part of its name (IEEE 1364-2005
+/// §2.7.1).
+pub(crate) fn path_segments(mut path: &str) -> Option<Vec<PathSegment<'_>>> {
     let mut segments = Vec::new();
     loop {
-        let escaped = path.starts_with('\\');
-        let boundary = if escaped {
+        let boundary = if path.starts_with('\\') {
             path.find(char::is_whitespace)
         } else {
             path.find(['.', '['])
         };
-        let (name, rest) = path.split_at(boundary.unwrap_or(path.len()));
-        if name.is_empty() {
+        let (identifier, rest) = path.split_at(boundary.unwrap_or(path.len()));
+        if identifier.is_empty() {
             return None;
         }
         let rest = rest.trim_start();
-        let (segment, rest) = if let Some(select) = rest.strip_prefix('[') {
+        let (index, rest) = if let Some(select) = rest.strip_prefix('[') {
             let (index, rest) = select.split_once(']')?;
-            let index = index.trim().parse::<i128>().ok()?;
-            let separator = if escaped { " " } else { "" };
-            (format!("{name}{separator}[{index}]"), rest.trim_start())
+            (Some(index.trim().parse().ok()?), rest.trim_start())
         } else {
-            (name.to_owned(), rest)
+            (None, rest)
         };
-        segments.push(segment);
+        segments.push(PathSegment { identifier, index });
         if rest.is_empty() {
             return Some(segments);
         }

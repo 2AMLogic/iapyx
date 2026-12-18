@@ -1,20 +1,24 @@
 //! The walk that builds the hierarchy: the instances of each body with
 //! their parameters, the generate constructs of each body as scopes, and the
 //! `defparam` overrides (IEEE 1364-2005 clause 12; IEEE 1800 clause 27).
+//! A constant function called where a parameter, a range bound or a
+//! generate condition is evaluated runs in `const_fn`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+pub(super) mod const_fn;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode, GenerateKind, Item};
 use iapyx_syntax::syntax_kind::SyntaxKind::*;
 use iapyx_syntax::{SyntaxElement, SyntaxNode, TextRange};
 use iapyx_value::{width::expression_sign, Bit};
 
-use super::eval::{self, Constants};
+use super::eval::{self, Called, Constant, Constants};
 use super::param::{self, Declared, ParamType, ResolvedType};
 use super::value::Value;
 use super::{
-    loc, render_path, Code, DefinitionKind, Diagnostic, GenerateConstruct, Origin, Parameter,
-    Scope, ScopeId, ScopeKind, ScopeSegment, Section,
+    loc, render_path, scope_path, Code, DefinitionKind, Diagnostic, GenerateConstruct, Loc, Origin,
+    Parameter, Scope, ScopeId, ScopeKind, ScopeSegment, Section, Specparam,
 };
 
 /// The most iterations a loop generate construct may take, and the most
@@ -40,6 +44,10 @@ struct ParamState {
     /// Set while the parameter's own expression is being evaluated, to see a
     /// cycle (IEEE 1364-2005 §12.2.2).
     resolving: bool,
+    /// Calls needed to produce the cached value and type in the first pass.
+    ran: HashSet<Loc>,
+    /// The subset needed when a defparam reads only the target's type.
+    type_calls: Vec<Loc>,
 }
 
 impl ParamState {
@@ -47,19 +55,59 @@ impl ParamState {
         Self {
             declared,
             given: None,
-            ty: ResolvedType::Inferred,
+            ty: ResolvedType::Inferred { two_state: false },
             origin: Origin::Default,
             origin_node: None,
+            resolved: None,
+            resolving: false,
+            ran: HashSet::new(),
+            type_calls: Vec::new(),
+        }
+    }
+}
+
+/// A specparam of one scope while the scope is elaborated.
+struct SpecparamState {
+    declared: Declared,
+    ty: Option<ResolvedType>,
+    resolving_type: bool,
+    /// `Some` once the specparam has been evaluated; `Value::Error` marks one
+    /// that could not be.
+    resolved: Option<Value>,
+    /// Set while the specparam's own expression is being evaluated, to see a
+    /// cycle.
+    resolving: bool,
+}
+
+impl SpecparamState {
+    fn new(declared: Declared) -> Self {
+        Self {
+            declared,
+            ty: None,
+            resolving_type: false,
             resolved: None,
             resolving: false,
         }
     }
 }
 
+/// A `defparam`'s value by absolute target: the defparam it comes from, the
+/// value, and whether the type an untyped parameter takes from it is
+/// two-state, read where the `defparam` is.
+type DefparamValue = (usize, Value, bool);
+
 #[derive(Clone)]
 enum Given {
-    Instance { value: GivenValue, scope: ScopeId },
-    Defparam(Value),
+    Instance {
+        value: GivenValue,
+        scope: ScopeId,
+    },
+    /// A `defparam`'s value, and whether the type an untyped parameter takes
+    /// from it is two-state, read where the `defparam` is.
+    Defparam {
+        value: Value,
+        two_state: bool,
+    },
 }
 
 /// What an instantiation writes for a parameter: an expression, evaluated
@@ -82,10 +130,9 @@ impl GivenValue {
 /// A scope while it is elaborated.
 struct ScopeState {
     scope: Scope,
-    /// The file of the scope's node, when it has one: an instance's node is
-    /// in the file that instantiates it.
-    node_file: usize,
     params: Vec<ParamState>,
+    /// The specparams of a module body, for an instance scope.
+    specparams: Vec<SpecparamState>,
     /// The number of the last generate construct elaborated directly in this
     /// scope, named or not (IEEE 1800 §27.5, §27.6).
     generate_counter: u32,
@@ -95,6 +142,8 @@ struct ScopeState {
 /// A `defparam` item as it was read in the first pass: its target, relative
 /// to the scope it stands in, and its value.
 struct Defparam {
+    /// Calls used by the target indices and the value, retained if applied.
+    ran: HashSet<Loc>,
     scope: ScopeId,
     segments: Vec<ScopeSegment>,
     expr: SyntaxNode,
@@ -154,9 +203,15 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
             }
         };
     }
-    let mut instantiated: Vec<(String, String)> = Vec::new();
+    let mut instantiated: HashSet<String> = HashSet::new();
     for definition in &design.definitions {
         for item in &definition.items {
+            // The instantiation of a `bind` directive goes into its target
+            // (IEEE 1800 §23.11), not into the definition the directive is
+            // written in, and elaboration does not read a bind yet.
+            if matches!(item, Item::Bind(_)) {
+                continue;
+            }
             let syntax = item.syntax();
             for inner in std::iter::once(syntax.clone())
                 .chain(syntax.descendants())
@@ -165,7 +220,9 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
                 if let Some(target) =
                     instantiation_target(&ast::Instantiation::from_syntax(inner.clone()))
                 {
-                    instantiated.push((definition.name.clone(), target));
+                    if target != definition.name {
+                        instantiated.insert(target);
+                    }
                 }
             }
         }
@@ -175,10 +232,7 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
         .iter()
         .enumerate()
         .filter(|(_, definition)| {
-            definition.kind == DefinitionKind::Module
-                && !instantiated.iter().any(|(parent, target)| {
-                    target == &definition.name && parent != &definition.name
-                })
+            definition.kind == DefinitionKind::Module && !instantiated.contains(&definition.name)
         })
         .map(|(index, _)| index)
         .collect()
@@ -196,11 +250,13 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         applied: HashSet::new(),
         applying: false,
         depth: 0,
+        ran: HashSet::new(),
     };
     builder.pass(design, roots);
     if !builder.defparams.is_empty() {
         builder.resolve_defparams(design);
         builder.diagnostics.clear();
+        builder.ran.clear();
         builder.applying = true;
         builder.pass(design, roots);
         let applied = builder.applied.clone();
@@ -208,8 +264,8 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
             .defparam_values
             .values()
             .flat_map(|params| params.values())
-            .filter(|(index, _)| !applied.contains(index))
-            .map(|(index, _)| {
+            .filter(|(index, _, _)| !applied.contains(index))
+            .map(|(index, _, _)| {
                 let defparam = &builder.defparams[*index];
                 (
                     defparam.node.clone(),
@@ -255,10 +311,21 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
                         }),
                 })
                 .collect(),
+            specparams: state
+                .specparams
+                .into_iter()
+                .map(|specparam| Specparam {
+                    name: specparam.declared.name.clone(),
+                    value: specparam.resolved.unwrap_or(Value::Error),
+                    ty: specparam.ty.unwrap_or(ResolvedType::Error),
+                    declared: specparam.declared.clone(),
+                })
+                .collect(),
             ..state.scope
         })
         .collect();
     design.roots = builder.roots;
+    design.constant_functions = builder.ran;
     design.diagnostics.extend(builder.diagnostics);
 }
 
@@ -289,69 +356,112 @@ struct Context<'a> {
     builder: &'a mut Builder,
     design: &'a super::Plan,
     scope: ScopeId,
+    /// Set while the expression of a specparam is evaluated: the one
+    /// constant expression of elaboration that reads a specparam, which is
+    /// another specparam's (IEEE 1364-2005 §3.12).
+    in_specparam: bool,
 }
 
 impl Context<'_> {
     /// The constant a name denotes in the scope, or in the generate blocks
     /// that enclose it up to its module instance: a loop index at its
-    /// iteration, or a parameter, resolved first.
-    fn find(
-        &mut self,
-        name: &str,
-        at: Option<&SyntaxNode>,
-    ) -> Option<(Value, Option<(i128, i128)>)> {
-        let mut current = Some(self.scope);
-        while let Some(id) = current {
-            let state = &self.builder.scopes[id];
-            let genvar = state.scope.loop_index(name);
-            let index = state
-                .params
-                .iter()
-                .position(|param| param.declared.name == name);
-            let is_generate = matches!(state.scope.kind, ScopeKind::Generate { .. });
-            let parent = state.scope.parent;
-            if let Some(value) = genvar {
-                return Some((Value::integer(value), None));
-            }
-            if let Some(index) = index {
+    /// iteration, a parameter, resolved first, or, in the expression of a
+    /// specparam, another specparam.
+    fn find(&mut self, name: &str, at: Option<&SyntaxNode>) -> Option<Constant> {
+        use const_fn::Declaration;
+        let name = super::simple_name(name);
+        let declared = self.builder.declaration(self.design, self.scope, &name);
+        let error = match declared {
+            Some((_, Declaration::Index(value))) => return Some(Constant::index(value)),
+            Some((id, Declaration::Parameter(index))) => {
                 self.builder.resolve(self.design, id, index, at);
                 let param = &self.builder.scopes[id].params[index];
-                return param
-                    .resolved
-                    .clone()
-                    .map(|value| (value, param.ty.range()));
+                let ty = &param.ty;
+                let value = param.resolved.clone()?;
+                return Some(Constant {
+                    dimensions: ty.dimensions(&value),
+                    value,
+                    range: ty.range(),
+                    two_state: ty.two_state(),
+                });
             }
-            if is_generate {
-                current = parent;
-            } else {
-                break;
+            Some((id, Declaration::Specparam { index, declared })) => {
+                let at = at?;
+                if let Some(message) = super::specparam_order_error(
+                    &name,
+                    declared,
+                    loc(self.builder.file(self.scope), at.text_range()),
+                ) {
+                    message
+                } else if self.in_specparam {
+                    self.builder
+                        .resolve_specparam(self.design, id, index, Some(at));
+                    let specparam = &self.builder.scopes[id].specparams[index];
+                    let ty = specparam.ty.as_ref()?;
+                    let value = specparam.resolved.clone()?;
+                    return Some(Constant {
+                        dimensions: ty.dimensions(&value),
+                        value,
+                        range: ty.range(),
+                        two_state: ty.two_state(),
+                    });
+                } else {
+                    crate::typing::specparam_read(&name)
+                }
             }
+            Some((_, Declaration::Function { .. })) => {
+                format!("`{name}` names a function: call it with parentheses")
+            }
+            _ => {
+                format!("`{name}` does not name a parameter or a loop index variable in this scope")
+            }
+        };
+        if let Some(at) = at {
+            self.report(at, error);
         }
         None
     }
 }
 
 impl Constants for Context<'_> {
-    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<(Value, Option<(i128, i128)>)> {
-        let found = self.find(name, Some(at));
-        if found.is_none() {
-            self.report(
-                at,
-                format!(
-                    "`{name}` does not name a parameter or a loop index variable in this scope"
-                ),
-            );
-        }
-        found
+    fn constant(&mut self, name: &str, at: &SyntaxNode) -> Option<Constant> {
+        self.find(name, Some(at))
     }
 
     fn lookup(&mut self, name: &str) -> Option<Value> {
-        self.find(name, None).map(|(value, _)| value)
+        self.find(name, None).map(|constant| constant.value)
     }
 
-    fn report(&mut self, node: &SyntaxNode, message: String) {
-        let file = self.builder.scopes[self.scope].scope.file;
-        self.builder.report(node, file, message);
+    fn has_value_name(&self, name: &str) -> bool {
+        self.builder
+            .declaration(self.design, self.scope, name)
+            .is_some_and(|(_, declaration)| declaration.is_value_name())
+    }
+
+    fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+        const_fn::operand_bits(self, node)
+    }
+
+    fn constant_function(&mut self, node: &SyntaxNode, call: &ast::Call, name: &str) -> Called {
+        const_fn::call(self, node, call, name, true)
+    }
+
+    fn constant_function_type(
+        &mut self,
+        node: &SyntaxNode,
+        call: &ast::Call,
+        name: &str,
+    ) -> Called {
+        const_fn::call(self, node, call, name, false)
+    }
+
+    fn report_range(&mut self, range: TextRange, message: String) {
+        let file = self.builder.file(self.scope);
+        self.builder.diagnostics.push(Diagnostic::error(
+            Code::Parameter,
+            loc(file, range),
+            message,
+        ));
     }
 
     fn unsupported(&mut self, node: &SyntaxNode, what: &str) {
@@ -382,7 +492,7 @@ struct Builder {
     defparams: Vec<Defparam>,
     /// The defparam values by absolute target, `top.u0.P`: the last in
     /// source order wins (IEEE 1364-2005 §12.2.1).
-    defparam_values: BTreeMap<Vec<ScopeSegment>, BTreeMap<String, (usize, Value)>>,
+    defparam_values: BTreeMap<Vec<ScopeSegment>, BTreeMap<String, DefparamValue>>,
     defparam_diagnostics: Vec<Diagnostic>,
     /// The instance or construct node each defparam resolved to in the
     /// first pass. A scope with the same path but another node is a
@@ -392,9 +502,30 @@ struct Builder {
     /// Whether defparams are applied rather than collected: the second pass.
     applying: bool,
     depth: usize,
+    /// The functions checked by a constant expression, so that elaboration reads
+    /// a function declaration it called and reports one it did not.
+    ran: HashSet<Loc>,
 }
 
 impl Builder {
+    fn declaration(
+        &self,
+        design: &super::Plan,
+        scope: ScopeId,
+        name: &str,
+    ) -> Option<(ScopeId, const_fn::Declaration)> {
+        const_fn::find_declaration(design, scope, name, |id| {
+            let state = &self.scopes[id];
+            let constant = const_fn::named_constant(
+                name,
+                state.scope.file,
+                state.params.iter().map(|p| &p.declared),
+                state.specparams.iter().map(|p| &p.declared),
+            );
+            (&state.scope, constant)
+        })
+    }
+
     fn pass(&mut self, design: &super::Plan, roots: &[usize]) {
         self.scopes.clear();
         self.roots.clear();
@@ -420,11 +551,10 @@ impl Builder {
         if let Some(parent) = scope.parent {
             self.scopes[parent].scope.children.push(id);
         }
-        let node_file = scope.file;
         self.scopes.push(ScopeState {
             scope,
-            node_file,
             params: Vec::new(),
+            specparams: Vec::new(),
             generate_counter: 0,
             declared_names: HashSet::new(),
         });
@@ -441,19 +571,16 @@ impl Builder {
         self.scopes.pop();
     }
 
-    fn scope_segments(&self, scope: ScopeId) -> Vec<ScopeSegment> {
-        let mut segments = Vec::new();
-        let mut current = Some(scope);
-        while let Some(id) = current {
-            segments.push(self.scopes[id].scope.segment.clone());
-            current = self.scopes[id].scope.parent;
-        }
-        segments.reverse();
-        segments
+    fn scope_path(&self, scope: ScopeId) -> Vec<&ScopeSegment> {
+        scope_path(scope, |id| &self.scopes[id].scope)
+    }
+
+    fn scope_key(&self, scope: ScopeId) -> Vec<ScopeSegment> {
+        self.scope_path(scope).into_iter().cloned().collect()
     }
 
     fn path(&self, scope: ScopeId) -> String {
-        render_path(self.scope_segments(scope))
+        render_path(self.scope_path(scope))
     }
 
     fn report(&mut self, node: &SyntaxNode, file: usize, message: String) {
@@ -475,6 +602,13 @@ impl Builder {
         self.scopes[scope].scope.file
     }
 
+    /// Isolate calls made by one computation, including its parameter reads.
+    fn collect_calls<T>(&mut self, evaluate: impl FnOnce(&mut Self) -> T) -> (T, HashSet<Loc>) {
+        let outer = std::mem::take(&mut self.ran);
+        let result = evaluate(self);
+        (result, std::mem::replace(&mut self.ran, outer))
+    }
+
     fn resolve(
         &mut self,
         design: &super::Plan,
@@ -482,9 +616,25 @@ impl Builder {
         index: usize,
         at: Option<&SyntaxNode>,
     ) {
-        if self.scopes[scope].params[index].resolved.is_some() {
-            return;
+        if self.scopes[scope].params[index].resolved.is_none() {
+            if self.applying {
+                self.resolve_parameter(design, scope, index, at);
+            } else {
+                let (_, ran) = self
+                    .collect_calls(|builder| builder.resolve_parameter(design, scope, index, at));
+                self.scopes[scope].params[index].ran = ran;
+            }
         }
+        self.ran.extend(&self.scopes[scope].params[index].ran);
+    }
+
+    fn resolve_parameter(
+        &mut self,
+        design: &super::Plan,
+        scope: ScopeId,
+        index: usize,
+        at: Option<&SyntaxNode>,
+    ) {
         let name = self.scopes[scope].params[index].declared.name.clone();
         if self.scopes[scope].params[index].resolving {
             let at = at
@@ -515,20 +665,31 @@ impl Builder {
             builder: self,
             design,
             scope,
+            in_specparam: false,
         };
         let ty = param::resolve_type(&mut cx, &ty, &decl);
+        if !cx.builder.applying {
+            // resolve() isolated this parameter's calls. Only its type has been read so far.
+            cx.builder.scopes[scope].params[index]
+                .type_calls
+                .extend(&cx.builder.ran);
+        }
         let of = (name.as_str(), module.as_str());
 
         // An override is read where the instantiation is, a default where the
         // parameter stands. Convert a stored defparam using the type resolved
         // here, since another defparam can change its bounds.
         let value = match given {
-            Some(Given::Defparam(value)) => Some(param::convert(&mut cx, value, &ty, &decl)),
+            Some(Given::Defparam { value, two_state }) => {
+                let value = param::convert(&mut cx, value, &ty, &decl);
+                Some((value, Some(two_state)))
+            }
             Some(Given::Instance { value, scope }) => {
                 let mut cx = Context {
                     builder: self,
                     design,
                     scope,
+                    in_specparam: false,
                 };
                 Some(match value {
                     GivenValue::Type(node) | GivenValue::Expr(node) => {
@@ -538,28 +699,29 @@ impl Builder {
             }
             None => default.map(|node| {
                 if matches!(ty, ResolvedType::Error) {
-                    return Value::Error;
+                    return (Value::Error, None);
                 }
                 let mut cx = Context {
                     builder: self,
                     design,
                     scope,
+                    in_specparam: false,
                 };
                 match node.kind() {
-                    DATA_TYPE => param::data_type(&mut cx, &node),
+                    DATA_TYPE => (param::data_type(&mut cx, &node), None),
                     _ => param::evaluate(&mut cx, &node, &ty, of),
                 }
             }),
         };
-        let value = match value {
+        let (value, untyped_two_state) = match value {
             None => {
-                let at = self.scopes[scope]
-                    .scope
-                    .node
-                    .clone()
-                    .unwrap_or_else(|| decl.clone());
-                let file = if self.scopes[scope].scope.node.is_some() {
-                    self.scopes[scope].node_file
+                let state = &self.scopes[scope];
+                let at = state.scope.node.clone().unwrap_or_else(|| decl.clone());
+                let file = if state.scope.node.is_some() {
+                    state
+                        .scope
+                        .parent
+                        .map_or(state.scope.file, |parent| self.file(parent))
                 } else {
                     self.file(scope)
                 };
@@ -568,10 +730,11 @@ impl Builder {
                     file,
                     format!("parameter `{name}` has no value: `{instance}` gives no override and the declaration has no default"),
                 );
-                Value::Error
+                (Value::Error, None)
             }
-            Some(value) => value,
+            Some(found) => found,
         };
+        let ty = ty.with_value(untyped_two_state);
         let param = &mut self.scopes[scope].params[index];
         param.resolving = false;
         param.ty = ty;
@@ -582,6 +745,116 @@ impl Builder {
         for index in 0..self.scopes[scope].params.len() {
             self.resolve(design, scope, index, None);
         }
+        for index in 0..self.scopes[scope].specparams.len() {
+            self.resolve_specparam(design, scope, index, None);
+        }
+    }
+
+    /// Resolve a declared range before the initializer so a fixed-size
+    /// query can use the type without depending on the specparam's value.
+    fn resolve_specparam_type(
+        &mut self,
+        design: &super::Plan,
+        scope: ScopeId,
+        index: usize,
+    ) -> ResolvedType {
+        let specparam = &mut self.scopes[scope].specparams[index];
+        if let Some(ty) = &specparam.ty {
+            return ty.clone();
+        }
+        let declared = specparam.declared.clone();
+        if specparam.resolving_type {
+            self.report(
+                &declared.decl,
+                self.file(scope),
+                format!("`{}` is used in its own type", declared.name),
+            );
+            return ResolvedType::Error;
+        }
+        specparam.resolving_type = true;
+        let ty = param::resolve_type(
+            &mut Context {
+                builder: self,
+                design,
+                scope,
+                in_specparam: false,
+            },
+            &declared.ty,
+            &declared.decl,
+        );
+        let specparam = &mut self.scopes[scope].specparams[index];
+        specparam.resolving_type = false;
+        specparam.ty = Some(ty.clone());
+        ty
+    }
+
+    /// Evaluates a specparam where it is declared (IEEE 1364-2005 §3.12):
+    /// its range, then its expression. The expression may read the
+    /// parameters of the scope and the other specparams of it; where any
+    /// other constant expression reads the specparam, the reader reports it.
+    /// `at` is where the specparam was read, for the report of a cycle.
+    fn resolve_specparam(
+        &mut self,
+        design: &super::Plan,
+        scope: ScopeId,
+        index: usize,
+        at: Option<&SyntaxNode>,
+    ) {
+        if self.scopes[scope].specparams[index].resolved.is_some() {
+            return;
+        }
+        let name = self.scopes[scope].specparams[index].declared.name.clone();
+        if self.scopes[scope].specparams[index].resolving {
+            let at = at
+                .cloned()
+                .unwrap_or_else(|| self.scopes[scope].specparams[index].declared.decl.clone());
+            self.report(
+                &at,
+                self.file(scope),
+                format!("`{name}` is used in its own definition"),
+            );
+            self.scopes[scope].specparams[index].resolved = Some(Value::Error);
+            return;
+        }
+        self.scopes[scope].specparams[index].resolving = true;
+        let declared = self.scopes[scope].specparams[index].declared.clone();
+        let module = match self.scopes[scope].scope.kind {
+            ScopeKind::Instance { definition } => design.definitions[definition].name.clone(),
+            _ => self.scopes[scope].scope.name.clone(),
+        };
+        let ty = self.resolve_specparam_type(design, scope, index);
+        let mut cx = Context {
+            builder: self,
+            design,
+            scope,
+            in_specparam: true,
+        };
+        let value = match declared.default {
+            // A range that could not be read was reported where it stands.
+            Some(node) if !matches!(ty, ResolvedType::Error) => Some(param::evaluate(
+                &mut cx,
+                &node,
+                &ty,
+                (name.as_str(), module.as_str()),
+            )),
+            Some(_) => Some((Value::Error, None)),
+            None => None,
+        };
+        let value = value.unwrap_or_else(|| {
+            self.report(
+                &declared.decl,
+                self.file(scope),
+                format!("the specparam `{name}` has no value"),
+            );
+            (Value::Error, None)
+        });
+        // A specparam with no written type takes the state of its value's
+        // type with the value, as a parameter does.
+        let ty = ty.with_value(value.1);
+        let specparam = &mut self.scopes[scope].specparams[index];
+        specparam.resolving = false;
+        specparam.ty = Some(ty);
+        specparam.resolved = Some(value.0);
     }
 
     fn instantiate(&mut self, design: &super::Plan, parent: Option<ScopeId>, site: Site<'_>) {
@@ -652,6 +925,7 @@ impl Builder {
             incomplete_generates: Vec::new(),
             file: design.definitions[definition].file,
             params: Vec::new(),
+            specparams: Vec::new(),
             genvars: Vec::new(),
             processes: Vec::new(),
             items: Vec::new(),
@@ -661,14 +935,17 @@ impl Builder {
         if root {
             self.roots.push(id);
         }
-        self.scopes[id].node_file = parent.map_or(design.definitions[definition].file, |parent| {
-            self.file(parent)
-        });
         self.scopes[id].params = design.definitions[definition]
             .params
             .iter()
             .cloned()
             .map(ParamState::new)
+            .collect();
+        self.scopes[id].specparams = design.definitions[definition]
+            .specparams
+            .iter()
+            .cloned()
+            .map(SpecparamState::new)
             .collect();
         if !overrides.is_empty() {
             debug_assert!(parent.is_some());
@@ -764,19 +1041,23 @@ impl Builder {
     }
 
     fn apply_defparams(&mut self, id: ScopeId) {
-        let Some(values) = self.defparam_values.get(&self.scope_segments(id)) else {
+        let Some(values) = self.defparam_values.get(&self.scope_key(id)) else {
             return;
         };
         let node = self.scopes[id].scope.node.clone();
         for param in &mut self.scopes[id].params {
-            if let Some((index, value)) = values.get(&param.declared.name) {
+            if let Some((index, value, two_state)) = values.get(&param.declared.name) {
                 if self.defparam_targets.get(index) != Some(&node) {
                     continue;
                 }
                 self.applied.insert(*index);
-                param.given = Some(Given::Defparam(value.clone()));
+                param.given = Some(Given::Defparam {
+                    value: value.clone(),
+                    two_state: *two_state,
+                });
                 param.origin = Origin::Defparam;
                 let defparam = &self.defparams[*index];
+                self.ran.extend(&defparam.ran);
                 param.origin_node = Some((defparam.expr.clone(), defparam.file));
             }
         }
@@ -788,17 +1069,32 @@ impl Builder {
         self.scopes[scope].scope.items = items.to_vec();
         let mut scope_names = HashSet::new();
         let mut duplicates = HashSet::new();
+        let specparam_names: HashMap<_, _> = self.scopes[scope]
+            .specparams
+            .iter()
+            .rev()
+            .map(|state| (state.declared.name.clone(), state.declared.decl.clone()))
+            .collect();
         for item in items {
             if let Some(node) = generate_construct(item) {
                 // Alternatives of a single conditional may use the same name.
-                let mut names = BTreeSet::new();
-                reserve_generate_names(node, &mut names);
-                for name in names {
-                    if !self.reserve_scope_name(scope, &mut scope_names, &name, node) {
+                let mut names = BTreeMap::new();
+                visit_generate_names(node, &mut |name, block| {
+                    names
+                        .entry(name.to_owned())
+                        .or_insert_with(|| block.clone());
+                });
+                for (name, block) in names {
+                    let collision =
+                        self.specparam_name_collision(scope, &specparam_names, &name, &block);
+                    if !self.reserve_scope_name(scope, &mut scope_names, &name, node) || collision {
                         duplicates.insert(node.text_range());
                     }
                 }
                 continue;
+            }
+            if let GenerateKind::Item(item) = item {
+                self.check_specparam_names(scope, &specparam_names, item);
             }
             let state = &mut self.scopes[scope];
             match item {
@@ -838,7 +1134,15 @@ impl Builder {
                         for instance in inst.instances() {
                             if let Some(name) = instance.name() {
                                 let node = instance.syntax();
-                                if !self.reserve_scope_name(scope, &mut scope_names, name, node) {
+                                let collision = self.specparam_name_collision(
+                                    scope,
+                                    &specparam_names,
+                                    name,
+                                    node,
+                                );
+                                if !self.reserve_scope_name(scope, &mut scope_names, name, node)
+                                    || collision
+                                {
                                     duplicates.insert(node.text_range());
                                 }
                             }
@@ -866,6 +1170,7 @@ impl Builder {
         state
             .declared_names
             .extend(state.params.iter().map(|param| param.declared.name.clone()));
+        state.declared_names.extend(specparam_names.into_keys());
         if let ScopeKind::Generate {
             genvar: Some((name, _)),
             ..
@@ -922,6 +1227,76 @@ impl Builder {
         }
     }
 
+    /// Object redeclarations are diagnosed when lowering objects. These names
+    /// occupy the same module namespace but do not become objects.
+    fn check_specparam_names(
+        &mut self,
+        scope: ScopeId,
+        specparams: &HashMap<String, SyntaxNode>,
+        item: &Item,
+    ) {
+        if specparams.is_empty() {
+            return;
+        }
+        let mut check = |node: &SyntaxNode| {
+            if let Some(name) = node.first_token_text() {
+                self.specparam_name_collision(scope, specparams, name, node);
+            }
+        };
+        match item {
+            Item::Genvar(node) => {
+                for decl in node.child_nodes(DECL_ITEM) {
+                    check(&decl.child_node(NAME).unwrap_or(decl));
+                }
+            }
+            Item::Process(process) => {
+                for name in const_fn::process_names(process) {
+                    check(&name);
+                }
+            }
+            Item::Param(_)
+            | Item::Specparam(_)
+            | Item::Net(_)
+            | Item::Var(_)
+            | Item::Port(_)
+            | Item::Event(_)
+            | Item::Instantiation(_) => {}
+            _ => {
+                if let Some(name) = item.syntax().child_node(NAME) {
+                    check(&name);
+                }
+            }
+        }
+    }
+
+    fn specparam_name_collision(
+        &mut self,
+        scope: ScopeId,
+        specparams: &HashMap<String, SyntaxNode>,
+        name: &str,
+        declaration: &SyntaxNode,
+    ) -> bool {
+        let name = super::simple_name(name);
+        let Some(specparam) = specparams.get(&name) else {
+            return false;
+        };
+        let later = if declaration.text_range().start < specparam.text_range().start {
+            specparam
+        } else {
+            declaration
+        };
+        let at = later.child_node(NAME).unwrap_or_else(|| later.clone());
+        self.report(
+            &at,
+            self.file(scope),
+            format!(
+                "`{name}` is declared twice in the scope `{}`",
+                self.path(scope)
+            ),
+        );
+        true
+    }
+
     fn reserve_scope_name(
         &mut self,
         scope: ScopeId,
@@ -968,6 +1343,7 @@ impl Builder {
             builder: self,
             design,
             scope,
+            in_specparam: false,
         };
         eval::eval_condition(&mut cx, node).map(|truth| truth.unwrap_or(false))
     }
@@ -1023,6 +1399,7 @@ impl Builder {
                     builder: self,
                     design,
                     scope,
+                    in_specparam: false,
                 };
                 let selector = eval::eval(&mut cx, &selector_node);
                 match selector {
@@ -1053,13 +1430,21 @@ impl Builder {
                             builder: self,
                             design,
                             scope,
+                            in_specparam: false,
                         };
                         // The arms compare with the case equality (IEEE 1364-2005 §12.4.3).
-                        let matches = match (&selector, eval::eval(&mut cx, &pattern)) {
+                        let item = eval::eval(&mut cx, &pattern);
+                        let matches = match (&selector, &item) {
                             (Value::Int(a, a_sign), Value::Int(b, b_sign)) => {
-                                a.case_eq(&b, expression_sign([*a_sign, b_sign])) == Bit::One
+                                a.case_eq(b, expression_sign([*a_sign, *b_sign])) == Bit::One
                             }
-                            (Value::Str(a), Value::Str(b)) => *a == b,
+                            (Value::Str(a), Value::Str(b)) => a == b,
+                            // A packed character constant compares by its string
+                            // value (IEEE 1800 §6.16). An x or z prevents a match.
+                            (string @ Value::Str(_), Value::Int(bits, _))
+                            | (Value::Int(bits, _), string @ Value::Str(_)) => {
+                                Value::string_from_bits(bits).as_ref() == Some(string)
+                            }
                             (_, Value::Error) => return Err(pattern.text_range()),
                             _ => {
                                 self.unsupported(&pattern, file, Section::Generate, "not supported yet: comparing different types in a generate case");
@@ -1177,6 +1562,7 @@ impl Builder {
                 builder: self,
                 design,
                 scope,
+                in_specparam: false,
             };
             eval::eval(&mut cx, &init_value)
         };
@@ -1219,6 +1605,7 @@ impl Builder {
                 incomplete_generates: Vec::new(),
                 file,
                 params: Vec::new(),
+                specparams: Vec::new(),
                 genvars: Vec::new(),
                 processes: Vec::new(),
                 items: Vec::new(),
@@ -1234,6 +1621,7 @@ impl Builder {
             // The step reads the enclosing declarations and the genvar, not the
             // body's own (IEEE 1800 §27.4): set the body's parameters aside.
             let body_params = std::mem::take(&mut self.scopes[id].params);
+            let body_items = std::mem::take(&mut self.scopes[id].scope.items);
             let next = self.loop_step(
                 design,
                 id,
@@ -1244,6 +1632,7 @@ impl Builder {
                 file,
             );
             self.scopes[id].params = body_params;
+            self.scopes[id].scope.items = body_items;
             current = next.ok_or_else(|| step.syntax().text_range())?;
         }
         self.report(
@@ -1275,6 +1664,7 @@ impl Builder {
                     builder: self,
                     design,
                     scope,
+                    in_specparam: false,
                 };
                 let value = step_value.map(|value| eval::eval(&mut cx, value));
                 let value = match value {
@@ -1443,6 +1833,7 @@ impl Builder {
             incomplete_generates: Vec::new(),
             file: self.file(parent),
             params: Vec::new(),
+            specparams: Vec::new(),
             genvars: Vec::new(),
             processes: Vec::new(),
             items: Vec::new(),
@@ -1596,6 +1987,7 @@ impl Builder {
                 builder: self,
                 design,
                 scope,
+                in_specparam: false,
             };
             eval::eval(&mut cx, &bound)
         });
@@ -1604,6 +1996,7 @@ impl Builder {
                 builder: self,
                 design,
                 scope,
+                in_specparam: false,
             };
             eval::eval(&mut cx, &bound)
         });
@@ -1686,6 +2079,7 @@ impl Builder {
                     incomplete_generates: Vec::new(),
                     file: self.file(scope),
                     params: Vec::new(),
+                    specparams: Vec::new(),
                     genvars: Vec::new(),
                     processes: Vec::new(),
                     items: Vec::new(),
@@ -1744,6 +2138,7 @@ impl Builder {
                             builder: self,
                             design,
                             scope,
+                            in_specparam: false,
                         };
                         eval::eval(&mut cx, index)
                     };
@@ -1787,10 +2182,13 @@ impl Builder {
             let Some(value_node) = ast::exprs(&item).next() else {
                 continue;
             };
-            let Some(segments) = self.defparam_segments(design, scope, &path) else {
+            let (segments, ran) =
+                self.collect_calls(|builder| builder.defparam_segments(design, scope, &path));
+            let Some(segments) = segments else {
                 continue;
             };
             self.defparams.push(Defparam {
+                ran,
                 scope,
                 segments,
                 expr: value_node,
@@ -1814,8 +2212,8 @@ impl Builder {
     fn resolve_defparams(&mut self, design: &super::Plan) {
         let mut found: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
         let mut diagnostics = Vec::new();
-        let defparams = std::mem::take(&mut self.defparams);
-        for (index, defparam) in defparams.iter().enumerate() {
+        let mut defparams = std::mem::take(&mut self.defparams);
+        for (index, defparam) in defparams.iter_mut().enumerate() {
             let Some((parameter, parents)) = defparam.segments.split_last() else {
                 continue;
             };
@@ -1912,30 +2310,37 @@ impl Builder {
                 .params
                 .iter()
                 .find(|param| param.declared.name == *last)
-                .map(|param| param.ty.clone());
+                .map(|param| {
+                    defparam.ran.extend(&param.type_calls);
+                    param.ty.clone()
+                });
             let before = self.diagnostics.len();
-            let mut cx = Context {
-                builder: self,
-                design,
-                scope: defparam.scope,
-            };
-            let value = match ty {
-                Some(ty) => param::evaluate_defparam(
-                    &mut cx,
-                    &defparam.expr,
-                    &ty,
-                    (last.as_str(), module.name.as_str()),
-                ),
-                None => eval::eval(&mut cx, &defparam.expr),
-            };
+            let ((value, untyped_two_state), ran) = self.collect_calls(|builder| {
+                let mut cx = Context {
+                    builder,
+                    design,
+                    scope: defparam.scope,
+                    in_specparam: false,
+                };
+                match ty {
+                    Some(ty) => param::evaluate_defparam(
+                        &mut cx,
+                        &defparam.expr,
+                        &ty,
+                        (last.as_str(), module.name.as_str()),
+                    ),
+                    None => (eval::eval(&mut cx, &defparam.expr), None),
+                }
+            });
+            defparam.ran.extend(ran);
             diagnostics.extend(self.diagnostics.drain(before..));
             if !matches!(value, Value::Error) {
                 self.defparam_targets
                     .insert(index, self.scopes[target].scope.node.clone());
-                found
-                    .entry(self.scope_segments(target))
-                    .or_default()
-                    .insert(last.clone(), (index, value));
+                found.entry(self.scope_key(target)).or_default().insert(
+                    last.clone(),
+                    (index, value, untyped_two_state.unwrap_or(false)),
+                );
             }
         }
         self.defparam_values = found;
@@ -1957,16 +2362,22 @@ fn generate_construct(item: &GenerateKind) -> Option<&SyntaxNode> {
 
 // Explicit block names are reserved even when their branch is not selected.
 // Stop at the block boundary because declarations beyond it have another scope.
-fn reserve_generate_names(node: &SyntaxNode, names: &mut BTreeSet<String>) {
+fn visit_generate_names(node: &SyntaxNode, visit: &mut impl FnMut(&str, &SyntaxNode)) {
     match node.kind() {
-        GENERATE_BLOCK => names.extend(
-            ast::GenerateBlock::from_syntax(node.clone())
-                .name()
-                .map(str::to_owned),
-        ),
-        GENERATE_IF | GENERATE_CASE | GENERATE_FOR | GENERATE_ITEM | CASE_ITEM | CASE_DEFAULT => {
-            for child in node.children() {
-                reserve_generate_names(&child, names);
+        GENERATE_BLOCK => {
+            if let Some(name) = ast::GenerateBlock::from_syntax(node.clone()).name() {
+                visit(name, node);
+            }
+        }
+        GENERATE_FOR => {
+            if let Some(block) = node.child_node(GENERATE_BLOCK) {
+                visit_generate_names(&block, visit);
+            }
+        }
+        GENERATE_IF | GENERATE_CASE | GENERATE_ITEM | CASE_ITEM | CASE_DEFAULT => {
+            // A loop directly under a conditional belongs to an implicit block.
+            for child in node.children().filter(|child| child.kind() != GENERATE_FOR) {
+                visit_generate_names(&child, visit);
             }
         }
         _ => {}

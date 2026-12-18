@@ -26,7 +26,7 @@ pub use plan::{eval, param, value};
 
 use std::collections::HashMap;
 
-use iapyx_syntax::ast::{self, AstNode, Item, ModuleDecl, TimeunitDecl};
+use iapyx_syntax::ast::{self, AstNode, Item, ModuleDecl};
 use iapyx_syntax::{
     Parse,
     SyntaxKind::{self, *},
@@ -36,8 +36,8 @@ use iapyx_syntax::{
 use crate::design::{
     Builder, Code, Const, Def, DefId, DefKind, Diagnostic, Dim, Direction, Element, ExprId,
     ExprKind, GateKind, Instance, InstanceId, Loc, NetType, ObjKind, Object, ObjectId, Param,
-    ParameterOrigin, Port, Scale, Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId,
-    TimeScale, Type, TypeId,
+    ParameterOrigin, Port, Scope, ScopeId, Section, Severity, SourceUnit, Sources, StmtId, Type,
+    TypeId,
 };
 
 /// One parsed compilation unit and the information needed to locate its text.
@@ -110,6 +110,7 @@ impl Elaborated {
 pub(crate) struct Ctx {
     pub instance: InstanceId,
     pub scope: ScopeId,
+    plan_scope: plan::ScopeId,
 }
 
 /// The state of the directives that apply where a construct stands.
@@ -118,7 +119,6 @@ struct Directives {
     /// What an implicit net is declared as; `None` after
     /// `` `default_nettype none ``.
     default_nettype: Option<NetType>,
-    time_scale: Option<TimeScale>,
 }
 
 impl Default for Directives {
@@ -126,7 +126,6 @@ impl Default for Directives {
     fn default() -> Self {
         Directives {
             default_nettype: Some(NetType::Wire),
-            time_scale: None,
         }
     }
 }
@@ -134,10 +133,10 @@ impl Default for Directives {
 #[derive(Default)]
 struct UnitDirectives {
     changes: Vec<(u32, Directives)>,
-    time_scale: Option<TimeScale>,
 }
 
-pub(crate) struct Elaborator {
+pub(crate) struct Elaborator<'a> {
+    hierarchy: &'a plan::Plan,
     builder: Builder,
     /// The unit every location of this text is in.
     unit: u32,
@@ -160,6 +159,9 @@ pub(crate) struct Elaborator {
     /// The diagnostics already reported, by severity, code, position and
     /// message.
     reported: std::collections::HashSet<(Severity, Code, Option<Loc>, String)>,
+    /// The declarations whose bodies were checked as constant functions.
+    constant_functions: std::collections::HashSet<Loc>,
+    function_declarations: Vec<Loc>,
 }
 
 /// Elaborates parsed compilation units into a syntax-free design.
@@ -170,7 +172,9 @@ pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
         sources.add(file.source());
     }
     let hierarchy = plan::build(files, top);
+    let constant_functions = hierarchy.constant_functions.clone();
     let mut elaborator = Elaborator {
+        hierarchy: &hierarchy,
         builder: Builder::new(sources),
         unit: 0,
         diagnostics: Vec::new(),
@@ -183,8 +187,10 @@ pub fn elaborate(files: Vec<SourceFile>, top: Option<&str>) -> Elaborated {
         port_data: HashMap::new(),
         blocks: Vec::new(),
         reported: std::collections::HashSet::new(),
+        constant_functions,
+        function_declarations: Vec::new(),
     };
-    elaborator.run(&hierarchy);
+    elaborator.run();
     Elaborated {
         design: elaborator.builder.finish(),
         diagnostics: elaborator.diagnostics,
@@ -205,8 +211,9 @@ pub mod probe {
     }
 }
 
-impl Elaborator {
-    fn run(&mut self, hierarchy: &plan::Plan) {
+impl Elaborator<'_> {
+    fn run(&mut self) {
+        let hierarchy = self.hierarchy;
         self.add_gates();
         for (unit, file) in hierarchy.files.iter().enumerate() {
             self.unit = unit as u32;
@@ -221,6 +228,7 @@ impl Elaborator {
                 self.report(diagnostic);
             }
             self.collect_directives(&root);
+            self.check_specparam_placement(&root);
             self.collect_definitions(&root);
             self.units.push(std::mem::take(&mut self.unit_directives));
         }
@@ -246,6 +254,12 @@ impl Elaborator {
         }
         for &root in &hierarchy.roots {
             self.lower_scope(hierarchy, root, None);
+        }
+        // A later instance can be the first to use a function in a bound.
+        for loc in std::mem::take(&mut self.function_declarations) {
+            if !self.constant_functions.contains(&loc) {
+                self.unsupported(Section::TasksFunctions, loc, "a function declaration");
+            }
         }
     }
 
@@ -338,8 +352,7 @@ impl Elaborator {
 
     // ---- the directives -------------------------------------------------
 
-    /// Records the `` `default_nettype `` and `` `timescale `` directives
-    /// of the text, by position (IEEE 1364-2005 clause 19).
+    /// Records the `` `default_nettype `` directive by position (IEEE 1364-2005 clause 19).
     fn collect_directives(&mut self, root: &SyntaxNode) {
         let mut state = Directives::default();
         for token in root.descendant_tokens() {
@@ -369,21 +382,6 @@ impl Elaborator {
                             "`default_nettype` names no net type".to_owned(),
                         );
                     }
-                },
-                Some("`timescale") => match words.get(1..).map(|parts| parts.join(" ")) {
-                    Some(text) => match parse_time_scale(&text) {
-                        Some(found) => state.time_scale = Some(found),
-                        None => self.error(
-                            Code::TimeScale,
-                            loc,
-                            format!("`timescale` reads `{text}`, which is not a time unit with an optional precision"),
-                        ),
-                    },
-                    None => self.error(
-                        Code::TimeScale,
-                        loc,
-                        "`timescale` gives no time unit".to_owned(),
-                    ),
                 },
                 _ => {}
             }
@@ -506,6 +504,106 @@ impl Elaborator {
         self.modules.push(Some(module));
     }
 
+    /// Check each written body, including nested declarations and bodies
+    /// whose name was already registered by an extern declaration.
+    fn check_specparam_placement(&mut self, root: &SyntaxNode) {
+        for node in root.descendants() {
+            let outside = match node.kind() {
+                MODULE_DECL => None,
+                INTERFACE_DECL => Some("an interface"),
+                PROGRAM_DECL => Some("a program"),
+                _ => continue,
+            };
+            let definition = ModuleDecl::from_syntax(node);
+            self.specparams_in_generate_blocks(&definition);
+            if let Some(outside) = outside {
+                self.specparams_in_interface_or_program(&definition, outside);
+            }
+        }
+    }
+
+    /// A specparam is declared in the body of a module or in a specify
+    /// block (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5), and both references
+    /// refuse one inside a generate block wherever it stands. So the
+    /// construct is reported with its definition, once: in a branch no
+    /// instance takes and in a module no instance reaches too, not only
+    /// where the block is elaborated. The items of a generate region are
+    /// the module's own, so the walk starts inside a construct.
+    fn specparams_in_generate_blocks(&mut self, definition: &ModuleDecl) {
+        let mut found = Vec::new();
+        for item in definition.items() {
+            match item {
+                Item::Generate(region) => {
+                    for item in region.items() {
+                        specparams_in(item.syntax(), false, &mut found);
+                    }
+                }
+                Item::GenerateConstruct(node) => specparams_in(&node, true, &mut found),
+                _ => {}
+            }
+        }
+        for assign in found.iter().flat_map(|decl| decl.assignments()) {
+            self.specparam_in_generate_block(self.loc(assign.syntax()));
+        }
+    }
+
+    /// A specparam inside a generate block, where its assignment stands.
+    fn specparam_in_generate_block(&mut self, loc: Loc) {
+        self.report(
+            Diagnostic::error(Code::Parameter, loc, SPECPARAM_IN_GENERATE_BLOCK.to_owned())
+                .in_section(Section::Specify),
+        );
+    }
+
+    /// The specparams an interface or a program declares in its body, or
+    /// directly in a generate region of it, whose items are the body's own.
+    /// Only a module is a root, so a definition no instance reaches is never
+    /// lowered: its specparams are reported with the definition instead, at
+    /// each assignment, once. One inside a generate block is
+    /// [`Self::specparams_in_generate_blocks`]'s.
+    fn specparams_in_interface_or_program(&mut self, definition: &ModuleDecl, outside: &str) {
+        let items = definition.items().flat_map(|item| match item {
+            Item::Generate(region) => region.items().map(|item| item.kind()).collect(),
+            item => vec![ast::GenerateKind::Item(item)],
+        });
+        for item in items {
+            if let ast::GenerateKind::Item(Item::Specparam(decl)) = item {
+                for assign in decl.assignments() {
+                    self.specparam_in_interface_or_program(self.loc(assign.syntax()), outside);
+                }
+            }
+        }
+    }
+
+    /// A specparam declared in an interface or in a program, where its
+    /// assignment stands.
+    fn specparam_in_interface_or_program(&mut self, loc: Loc, outside: &str) {
+        self.report(
+            Diagnostic::error(
+                Code::Parameter,
+                loc,
+                specparam_outside_a_module_message(outside),
+            )
+            .in_section(Section::Specify),
+        );
+    }
+
+    /// Whether the scope an instance's items are lowered in is that of an
+    /// interface or of a program: what a specparam may not be declared in.
+    fn specparam_outside_module(&self, ctx: Ctx) -> Option<&'static str> {
+        let scope = &self.hierarchy.scopes[ctx.plan_scope];
+        let definition = match &scope.kind {
+            plan::ScopeKind::Instance { definition } => *definition,
+            plan::ScopeKind::Top => self.hierarchy.definition(&scope.name)?,
+            _ => return None,
+        };
+        match self.hierarchy.definitions[definition].kind {
+            plan::DefinitionKind::Interface => Some("an interface"),
+            plan::DefinitionKind::Program => Some("a program"),
+            _ => None,
+        }
+    }
+
     /// A user-defined primitive: a definition to instantiate, whose body
     /// is reported (IEEE 1364-2005 clause 8).
     fn add_primitive(&mut self, node: SyntaxNode) {
@@ -599,18 +697,16 @@ impl Elaborator {
                         loc,
                     });
                 }
+                PORT if node.first_token().is_none() => {
+                    ports.push(Port {
+                        name: String::new(),
+                        direction: None,
+                        loc: self.loc(&node),
+                    });
+                }
                 PORT => {
-                    // A name, or a concatenation of names that has no
-                    // name of its own.
                     // A name, or a concatenation of names that are ports of
                     // their own; elaboration reports the concatenation.
-                    let names: Vec<SyntaxNode> = node
-                        .descendants()
-                        .filter(|found| found.kind() == PATH_NAME)
-                        .collect();
-                    if names.is_empty() {
-                        continue;
-                    }
                     // `bus[1]` binds one bit of `bus`; the design keeps only
                     // the name, so the select is reported (IEEE 1364-2005
                     // §12.3.2).
@@ -625,7 +721,7 @@ impl Elaborator {
                             "a bit or part select in a port of the header",
                         );
                     }
-                    for name in names {
+                    for name in node.descendants().filter(|found| found.kind() == PATH_NAME) {
                         let name = name.first_token_text().unwrap_or_default().to_owned();
                         ports.push(Port {
                             name,
@@ -670,56 +766,13 @@ impl Elaborator {
             .collect()
     }
 
-    /// An item of the compilation unit, outside every description. A time
-    /// unit it declares holds for the modules that declare none (IEEE
-    /// 1800 §3.14.2).
+    /// An item of the compilation unit, outside every description.
     fn unit_item(&mut self, item: Item) {
         let loc = self.loc(item.syntax());
         match item {
-            Item::Timeunit(decl) => {
-                self.unit_directives.time_scale =
-                    self.apply_time_decl(self.unit_directives.time_scale, &decl)
-            }
-            Item::Error(_) => {}
+            Item::Timeunit(_) | Item::Error(_) => {}
             _ => self.unread_item(item, loc),
         }
-    }
-
-    fn apply_time_decl(
-        &mut self,
-        fallback: Option<TimeScale>,
-        decl: &TimeunitDecl,
-    ) -> Option<TimeScale> {
-        let mut read = |text: &str| {
-            let scale = Scale::parse(text);
-            if scale.is_none() {
-                self.error(
-                    Code::TimeScale,
-                    self.word_loc(decl.syntax()),
-                    format!("`{text}` does not read as a time unit"),
-                );
-            }
-            scale
-        };
-        let Some(first) = read(decl.unit().unwrap_or_default()) else {
-            return fallback;
-        };
-        let mut scale = fallback.unwrap_or(TimeScale {
-            unit: first,
-            precision: first,
-        });
-        if decl.keyword() == Some("timeunit") {
-            scale.unit = first;
-            if let Some(text) = decl.precision() {
-                let Some(precision) = read(text) else {
-                    return fallback;
-                };
-                scale.precision = precision;
-            }
-        } else {
-            scale.precision = first;
-        }
-        Some(scale)
     }
 
     // ---- the instance tree ----------------------------------------------
@@ -745,6 +798,7 @@ impl Elaborator {
                     Ctx {
                         instance: parent.instance,
                         scope: block,
+                        plan_scope: id,
                     },
                     None,
                 )
@@ -821,10 +875,13 @@ impl Elaborator {
                 let ctx = Ctx {
                     instance,
                     scope: own_scope,
+                    plan_scope: id,
                 };
                 self.builder.set_scope(instance, own_scope);
-                let scale = self.time_scale_of(&module);
-                self.builder.set_time_scale(instance, scale);
+                self.builder.set_time_scale(instance, definition.time_scale);
+                for diagnostic in &definition.time_diagnostics {
+                    self.report(diagnostic.clone());
+                }
                 (ctx, Some(def))
             }
         };
@@ -865,10 +922,46 @@ impl Elaborator {
                     loc,
                 },
                 &plan::Value::integer(*value),
-                &plan::param::ResolvedType::Inferred,
+                &plan::param::ResolvedType::Inferred { two_state: false },
             );
         }
-        for param in &scope.params {
+        // The parameters and the specparams are declared as they are written,
+        // so a name the scope declares twice is reported at its second
+        // declaration.
+        let mut constants: Vec<(Loc, usize, bool)> = scope
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, param)| (self.name_loc(&param.declared.decl), index, false))
+            .chain(
+                scope
+                    .specparams
+                    .iter()
+                    .enumerate()
+                    .map(|(index, specparam)| {
+                        (self.name_loc(&specparam.declared.decl), index, true)
+                    }),
+            )
+            .collect();
+        constants.sort_by_key(|(loc, _, _)| (loc.unit, loc.start));
+        for (_, index, is_specparam) in constants {
+            if is_specparam {
+                let specparam = &scope.specparams[index];
+                let loc = self.name_loc(&specparam.declared.decl);
+                let (value, ty) = self.constant_object(&specparam.value, &specparam.ty, loc);
+                self.declare(Object {
+                    name: specparam.name.clone(),
+                    scope: ctx.scope,
+                    ty,
+                    kind: ObjKind::Specparam { value },
+                    port: None,
+                    implicit: false,
+                    net: None,
+                    loc,
+                });
+                continue;
+            }
+            let param = &scope.params[index];
             let loc = self.name_loc(&param.declared.decl);
             let default = param.declared.default.as_ref().map(|node| self.loc(node));
             self.declare_parameter(
@@ -933,30 +1026,57 @@ impl Elaborator {
 
     /// Declares a parameter with its value. The object's type is the type
     /// the parameter took: a type parameter's object names the type it
-    /// stands for, an array parameter's its dimensions.
+    /// stands for, an array parameter's its dimensions. The value and the
+    /// type come from [`Self::constant_object`], which a specparam shares.
     fn declare_parameter(
         &mut self,
         mut object: Object,
         value: &plan::Value,
         ty: &plan::param::ResolvedType,
     ) {
+        let loc = object.loc;
+        let (value, ty) = self.constant_object(value, ty, loc);
+        object.ty = ty;
+        if let ObjKind::Param { value: slot, .. } = &mut object.kind {
+            *slot = value;
+        }
+        self.declare(object);
+    }
+
+    /// The value a parameter or a specparam takes as the design holds it,
+    /// and the type it took: a type parameter's object names the type it
+    /// stands for, an array parameter's its dimensions.
+    fn constant_object(
+        &mut self,
+        value: &plan::Value,
+        ty: &plan::param::ResolvedType,
+        loc: Loc,
+    ) -> (Option<Const>, TypeId) {
         use iapyx_value::Sign;
         use plan::param::ResolvedType;
-        let loc = object.loc;
         let (value, ty) = match value {
             plan::Value::Int(bits, sign) => {
                 let signed = *sign == Sign::Signed;
                 // A value that takes its type from its expression is a
-                // vector as wide as the value.
+                // vector as wide as the value, and keeps the state the
+                // expression's type had, so a select past its end reads
+                // as the parameter evaluator read it (IEEE 1800 §11.5.1).
                 let ty = match ty {
                     ResolvedType::Integral { .. } => ty.clone(),
-                    _ => ResolvedType::Integral {
-                        width: bits.width(),
-                        sign: *sign,
-                        range: None,
-                        two_state: false,
-                        element: Element::Logic,
-                    },
+                    _ => {
+                        let two_state = ty.two_state();
+                        ResolvedType::Integral {
+                            width: bits.width(),
+                            sign: *sign,
+                            range: None,
+                            two_state,
+                            element: if two_state {
+                                Element::Bit
+                            } else {
+                                Element::Logic
+                            },
+                        }
+                    }
                 };
                 let mut ty = self.parameter_type(&ty, loc);
                 ty.signed = signed;
@@ -987,11 +1107,7 @@ impl Elaborator {
             }
             plan::Value::Error => (None, self.builder.add_type(Type::ERROR)),
         };
-        object.ty = ty;
-        if let ObjKind::Param { value: slot, .. } = &mut object.kind {
-            *slot = value;
-        }
-        self.declare(object);
+        (value, ty)
     }
 
     /// The type of a design object that has a parameter's type: its
@@ -1059,34 +1175,9 @@ impl Elaborator {
             ResolvedType::String => Type::of(Element::String),
             ResolvedType::Type
             | ResolvedType::Error
-            | ResolvedType::Inferred
+            | ResolvedType::Inferred { .. }
             | ResolvedType::Signing(_) => Type::ERROR,
         }
-    }
-
-    /// The time scale a module's delays are read in: what `` `timescale ``
-    /// and the compilation unit give, with the module's own `timeunit`
-    /// and `timeprecision` over them (IEEE 1364-2005 clause 19; IEEE 1800
-    /// §3.14.2).
-    fn time_scale_of(&mut self, module: &ModuleDecl) -> Option<TimeScale> {
-        let start = module.syntax().text_range().start.as_u32();
-        let mut scale = self
-            .directives_at(start)
-            .time_scale
-            .or(self.units[self.unit as usize].time_scale);
-        for decl in module.timeunits() {
-            scale = self.apply_time_decl(scale, &decl);
-        }
-        scale.map(|scale| {
-            if scale.precision.femtoseconds() > scale.unit.femtoseconds() {
-                TimeScale {
-                    unit: scale.unit,
-                    precision: scale.unit,
-                }
-            } else {
-                scale
-            }
-        })
     }
 
     // ---- names ----------------------------------------------------------
@@ -1131,29 +1222,60 @@ impl Elaborator {
 
     /// Resolves a name, or reports that nothing declares it.
     pub(crate) fn resolve(&mut self, ctx: Ctx, name: &str, loc: Loc) -> Option<ObjectId> {
-        self.lookup(ctx, name).or_else(|| {
+        if let Some(id) = self.lookup(ctx, name) {
+            if self.check_reference_order(id, loc) {
+                return Some(id);
+            }
+        } else {
             self.error(Code::Undeclared, loc, format!("nothing declares `{name}`"));
-            None
-        })
+        }
+        None
+    }
+
+    fn check_reference_order(&mut self, id: ObjectId, loc: Loc) -> bool {
+        let object = self.design().object(id);
+        if matches!(object.kind, ObjKind::Specparam { .. }) {
+            if let Some(message) = plan::specparam_order_error(&object.name, object.loc, loc) {
+                self.error(Code::Parameter, loc, message);
+                return false;
+            }
+        }
+        true
     }
 
     /// Declares an object, or reports a name declared twice and keeps the
     /// first.
     pub(crate) fn declare(&mut self, object: Object) -> Option<ObjectId> {
         let (scope, loc, name) = (object.scope, object.loc, object.name.clone());
-        if let Some(previous) = self.design().lookup(scope, &name) {
-            let previous = self.design().object(previous).loc;
-            self.report(
-                Diagnostic::error(
-                    Code::Duplicate,
-                    loc,
-                    format!("`{name}` is declared twice in one scope"),
-                )
-                .with_note(previous, "it was declared here".to_owned()),
-            );
+        if let Some(previous) = self.design().lookup(scope, &name).or_else(|| {
+            self.design()
+                .lookup(scope, &plan::simple_name(&name))
+                .filter(|&id| matches!(self.design().object(id).kind, ObjKind::Specparam { .. }))
+        }) {
+            let previous = self.design().object(previous);
+            // Constants are lowered before other objects, even if they appear later.
+            let (loc, first) = if matches!(previous.kind, ObjKind::Specparam { .. })
+                && previous.loc.start > loc.start
+            {
+                (previous.loc, loc)
+            } else {
+                (loc, previous.loc)
+            };
+            self.duplicate_object(&name, loc, first);
             return None;
         }
         Some(self.builder.add_object(object))
+    }
+
+    fn duplicate_object(&mut self, name: &str, loc: Loc, first: Loc) {
+        self.report(
+            Diagnostic::error(
+                Code::Duplicate,
+                loc,
+                format!("`{name}` is declared twice in one scope"),
+            )
+            .with_note(first, "it was declared here".to_owned()),
+        );
     }
 
     /// The object an undeclared name stands for in a port connection or
@@ -1207,6 +1329,41 @@ impl Elaborator {
         self.lower_expr(ctx, node)
     }
 
+    pub(crate) fn assignment_target(
+        &mut self,
+        ctx: Ctx,
+        node: &SyntaxNode,
+        implicit: bool,
+    ) -> ExprId {
+        let expr = self.lvalue(ctx, node, implicit);
+        self.check_specparam_target(expr);
+        expr
+    }
+
+    /// Checks the written objects of a target. Select operands can still read specparams.
+    fn check_specparam_target(&mut self, expr: ExprId) -> bool {
+        let mut pending = vec![expr];
+        let mut writable = true;
+        while let Some(id) = pending.pop() {
+            let expr = self.design().expr(id);
+            match &expr.kind {
+                ExprKind::Ref(id) => {
+                    let object = self.design().object(*id);
+                    if matches!(object.kind, ObjKind::Specparam { .. }) {
+                        let message =
+                            format!("`{}` is a specparam and cannot be written", object.name);
+                        self.error(Code::Assignment, expr.loc, message);
+                        writable = false;
+                    }
+                }
+                ExprKind::Select { base, .. } => pending.push(*base),
+                ExprKind::Concat(parts) => pending.extend(parts.iter().rev().copied()),
+                _ => {}
+            }
+        }
+        writable
+    }
+
     /// Whether an expression can take a value: a name, a select of one,
     /// or a concatenation of those.
     pub(crate) fn is_lvalue(&self, expr: ExprId) -> bool {
@@ -1255,19 +1412,54 @@ impl Elaborator {
             | Item::Generate(_)
             | Item::GenerateConstruct(_)
             | Item::Genvar(_) => {}
-            Item::Function(_) => {
-                self.unsupported(Section::TasksFunctions, loc, "a function declaration")
-            }
+            Item::Function(_) => self.function_declarations.push(loc),
             Item::Task(_) => self.unsupported(Section::TasksFunctions, loc, "a task declaration"),
             Item::Specify(_) => self.unsupported(Section::Specify, loc, "a specify block"),
-            Item::Specparam(_) => {
-                self.unsupported(Section::Specify, loc, "a specparam declaration")
-            }
+            Item::Specparam(decl) => self.specparam_declaration(ctx, &decl),
             Item::Macro(_) => {
                 self.unsupported(Section::Macros, loc, "a text macro left unexpanded")
             }
             Item::Error(_) => {}
             _ => self.unread_item(item, loc),
+        }
+    }
+
+    /// A specparam declaration. An assignment the hierarchy pass read is
+    /// declared with its value before the body is lowered. One it did not
+    /// read is reported where it stands: inside a generate block, or in an
+    /// interface or a program, it is an error of the design, not a gap. A
+    /// specparam is declared in the body of a module or in a specify block.
+    /// Icarus also accepts one in a program, where we follow Verilator.
+    /// The definition reported each already, so the same report here leaves one
+    /// diagnostic. The pulse limits of a `PATHPULSE$` specparam are not read
+    /// yet (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5).
+    fn specparam_declaration(&mut self, ctx: Ctx, decl: &ast::SpecparamDecl) {
+        let scope = &self.hierarchy.scopes[ctx.plan_scope];
+        let unread: Vec<(SyntaxNode, bool)> = decl
+            .assignments()
+            .filter(|assign| {
+                !scope
+                    .specparams
+                    .iter()
+                    .any(|specparam| specparam.declared.decl == *assign.syntax())
+            })
+            .map(|assign| (assign.syntax().clone(), assign.pulse_control().is_some()))
+            .collect();
+        let in_generate = matches!(scope.kind, plan::ScopeKind::Generate { .. });
+        let outside = if in_generate {
+            None
+        } else {
+            self.specparam_outside_module(ctx)
+        };
+        for (assign, pulse) in unread {
+            let loc = self.loc(&assign);
+            if in_generate {
+                self.specparam_in_generate_block(loc);
+            } else if let Some(outside) = outside {
+                self.specparam_in_interface_or_program(loc, outside);
+            } else if pulse {
+                self.unsupported(Section::Specify, loc, "a `PATHPULSE$` specparam");
+            }
         }
     }
 
@@ -1311,6 +1503,74 @@ fn constant(value: &plan::Value) -> Option<Const> {
             elements.iter().map(constant).collect::<Option<_>>()?,
         )),
         plan::Value::Type(_) | plan::Value::Error => None,
+    }
+}
+
+const SPECPARAM_IN_GENERATE_BLOCK: &str =
+    "a specparam may not be declared inside a generate block: \
+                                           a specparam is declared in the body of a module or in a \
+                                           specify block (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5)";
+
+/// The rule a specparam declared in an interface or in a program breaks:
+/// IEEE 1800 §6.20.5 and its Table 6-11 declare a specparam in the body of
+/// a module or in a specify block, and Annex A.1.6 and A.1.7 give no item of
+/// an interface or of a program a specparam declaration.
+fn specparam_outside_a_module_message(outside: &str) -> String {
+    format!(
+        "a specparam may not be declared in {outside}: a specparam is declared in the body of \
+         a module or in a specify block (IEEE 1800 §6.20.5)"
+    )
+}
+
+/// The specparam declarations inside the generate blocks a node holds:
+/// each branch of a conditional, each arm of a case, the body of a loop and
+/// each item of a block, the ones an instance takes and the ones it does
+/// not. A specparam is inside a generate block once a construct or a block
+/// is entered; an item a generate region holds directly belongs to the
+/// body around it, where a specparam is declared.
+fn specparams_in(node: &SyntaxNode, in_block: bool, found: &mut Vec<ast::SpecparamDecl>) {
+    match node.kind() {
+        GENERATE_IF => {
+            let generate = ast::GenerateIf::from_syntax(node.clone());
+            for item in [generate.then_item(), generate.else_item()]
+                .into_iter()
+                .flatten()
+            {
+                specparams_in(item.syntax(), true, found);
+            }
+        }
+        GENERATE_CASE => {
+            let generate = ast::GenerateCase::from_syntax(node.clone());
+            for item in generate
+                .arms()
+                .filter_map(|arm| arm.child_node(GENERATE_ITEM))
+            {
+                specparams_in(&item, true, found);
+            }
+        }
+        GENERATE_FOR => {
+            let generate = ast::GenerateFor::from_syntax(node.clone());
+            if let Some(body) = generate.body() {
+                specparams_in(&body, true, found);
+            }
+        }
+        GENERATE_BLOCK => {
+            for item in ast::GenerateBlock::from_syntax(node.clone()).items() {
+                specparams_in(item.syntax(), true, found);
+            }
+        }
+        GENERATE_ITEM => match ast::GenerateItem::from_syntax(node.clone()).kind() {
+            ast::GenerateKind::If(generate) => specparams_in(generate.syntax(), true, found),
+            ast::GenerateKind::Case(generate) => specparams_in(generate.syntax(), true, found),
+            ast::GenerateKind::For(generate) => specparams_in(generate.syntax(), true, found),
+            ast::GenerateKind::Block(block) => specparams_in(block.syntax(), true, found),
+            ast::GenerateKind::Item(Item::GenerateConstruct(inner)) => {
+                specparams_in(&inner, true, found)
+            }
+            ast::GenerateKind::Item(Item::Specparam(decl)) if in_block => found.push(decl),
+            ast::GenerateKind::Item(_) | ast::GenerateKind::CheckerItem(_) => {}
+        },
+        _ => {}
     }
 }
 
@@ -1426,16 +1686,4 @@ fn strip_comments(text: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// The scales a `` `timescale `` directive names: the unit, and the
-/// precision when it gives one.
-pub(crate) fn parse_time_scale(text: &str) -> Option<TimeScale> {
-    let (unit, precision) = match text.split_once('/') {
-        Some((unit, precision)) => (unit, Some(precision)),
-        None => (text, None),
-    };
-    let unit = Scale::parse(unit)?;
-    let precision = precision.map_or(Some(unit), Scale::parse)?;
-    Some(TimeScale { unit, precision })
 }

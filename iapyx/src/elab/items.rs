@@ -12,7 +12,7 @@ use crate::design::{
     Section, Strength,
 };
 
-impl Elaborator {
+impl Elaborator<'_> {
     /// A continuous assignment: a process with one assignment per `lvalue
     /// = expression` (IEEE 1364-2005 §6.1).
     pub(crate) fn continuous_assign(&mut self, ctx: Ctx, node: &SyntaxNode) {
@@ -28,7 +28,7 @@ impl Elaborator {
             else {
                 continue;
             };
-            let lhs = self.lvalue(ctx, &target, true);
+            let lhs = self.assignment_target(ctx, &target, true);
             let rhs = match ast::exprs(&pair).next() {
                 Some(rhs) => self.lower_expr(ctx, &rhs),
                 None => {
@@ -196,7 +196,13 @@ impl Elaborator {
                 let expr = connection
                     .expr()
                     .and_then(|written| written.node().cloned())
-                    .map(|target| self.lvalue(ctx, &target, true));
+                    .map(|target| {
+                        let expr = self.lvalue(ctx, &target, true);
+                        if index == 0 {
+                            self.check_specparam_target(expr);
+                        }
+                        expr
+                    });
                 Connection {
                     port: Some(index as u32),
                     expr,
@@ -216,9 +222,10 @@ impl Elaborator {
             let loc = self.loc(&value);
             let name = value.child_text(NAME).map(str::to_owned);
             // A positional override is the expression itself; a named one
-            // holds it in its parentheses. A data type or an assignment
-            // pattern stands in its place; the value it gives is read onto
-            // the child's parameter, and no expression is lowered here.
+            // holds it in its parentheses. A data type, an assignment
+            // pattern, a cast or a call of a constant function stands in its
+            // place; the value it gives is read onto the child's parameter,
+            // and no expression is lowered here.
             let expression = value
                 .child_node(DATA_TYPE)
                 .or_else(|| ast::exprs(&value).next())
@@ -232,6 +239,8 @@ impl Elaborator {
                         && !written
                             .descendants()
                             .any(|node| node.kind() == ASSIGN_PATTERN)
+                        && !casts(written)
+                        && !calls_a_function(written)
                 })
                 .map(|expr| self.lower_expr(ctx, &expr));
             overrides.push(Override {
@@ -319,7 +328,7 @@ impl Elaborator {
                     // `.name` stands for `.name(name)`; `.name()` connects
                     // nothing.
                     let name = connection.name().unwrap_or_default();
-                    match self.resolve(ctx, name, loc) {
+                    match self.resolve(ctx, name, self.name_loc(node)) {
                         Some(object) => Some(self.builder.add_expr(Expr {
                             kind: ExprKind::Ref(object),
                             loc,
@@ -330,7 +339,7 @@ impl Elaborator {
                 None => None,
             };
             if let Some(expr) = expr {
-                if driven && !self.is_lvalue(expr) {
+                if driven && self.check_specparam_target(expr) && !self.is_lvalue(expr) {
                     let name = ports[index].name.clone();
                     let text = self.design().expr_text(expr);
                     let at = self.design().expr(expr).loc;
@@ -346,7 +355,7 @@ impl Elaborator {
         }
         if let Some(loc) = star {
             for (index, port) in ports.iter().enumerate() {
-                if located[index].is_some() {
+                if port.name.is_empty() || located[index].is_some() {
                     continue;
                 }
                 if let Some(object) = self.resolve(ctx, &port.name, loc) {
@@ -354,6 +363,9 @@ impl Elaborator {
                         kind: ExprKind::Ref(object),
                         loc,
                     });
+                    if port.direction.is_some_and(Direction::is_driven) {
+                        self.check_specparam_target(expr);
+                    }
                     found[index] = Some(expr);
                     located[index] = Some(loc);
                 }
@@ -539,7 +551,19 @@ impl Elaborator {
             };
             let output = index < outputs;
             let expr = self.lvalue(ctx, &target, true);
-            if output && !self.is_lvalue(expr) {
+            let driven = match kind {
+                GateKind::Buf | GateKind::Not => index + 1 < count,
+                GateKind::Pullup | GateKind::Pulldown => true,
+                GateKind::Tran
+                | GateKind::Tranif0
+                | GateKind::Tranif1
+                | GateKind::Rtran
+                | GateKind::Rtranif0
+                | GateKind::Rtranif1 => index < 2,
+                _ => output,
+            };
+            let writable = !driven || self.check_specparam_target(expr);
+            if output && writable && !self.is_lvalue(expr) {
                 let text = self.design().expr_text(expr);
                 self.error(
                     Code::Connection,
@@ -638,4 +662,27 @@ fn strength_of(kind: SyntaxKind) -> Option<Strength> {
         KW_weak0 | KW_weak1 => Strength::Weak,
         _ => return None,
     })
+}
+
+/// Whether an expression casts, at its top or inside: its value is known
+/// to the hierarchy pass and read onto the parameter it overrides, so no
+/// expression is lowered for it.
+fn casts(written: &SyntaxNode) -> bool {
+    std::iter::once(written.clone())
+        .chain(written.descendants())
+        .any(|node| node.kind() == CAST_EXPR)
+}
+
+/// Whether an expression calls a function of the design, at its top or
+/// inside: its value is known to the hierarchy pass and read onto the
+/// parameter it overrides, so no expression is lowered for it.
+fn calls_a_function(written: &SyntaxNode) -> bool {
+    std::iter::once(written.clone())
+        .chain(written.descendants())
+        .filter(|node| node.kind() == CALL)
+        .any(|node| {
+            ast::Call::from_syntax(node.clone())
+                .callee()
+                .is_some_and(|callee| !callee.is_system())
+        })
 }
