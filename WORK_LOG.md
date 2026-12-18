@@ -12,6 +12,20 @@ Entries are grouped by date, newest first. Each entry references the merged PR o
 
 ### 2026-12-18
 
+- **PR #376**: feat(typing): read string and enum methods in constant expressions
+- **PR #384**: feat(names): resolve the names inside a checker and its instances
+- **PR #398**: refactor(elab): share one scope-path walk between builder and plan
+- **PR #396**: refactor(elab): derive a missing parameter's file from its parent
+- **PR #358**: feat(elab): read $signed, $unsigned and size casts in constant expressions
+- **PR #394**: refactor: share the string-to-integer conversion of typing and elab
+- **PR #392**: refactor(elab): find the top modules from a set of instantiated names
+- **PR #390**: test: share the scratch-directory lifecycle between suites
+- **Issue #397** (closed): Share scope-path traversal between the elaboration builder and plan
+- **Issue #395** (closed): Derive the missing-parameter diagnostic file from the parent scope
+- **Issue #388** (closed): Reuse bounded string-to-integer conversion in typing and elaboration
+- **Issue #389** (closed): Replace repeated instantiation scans in elaboration root selection
+- **Issue #385** (closed): Share scratch-directory cleanup between value and typing differential tests
+
 - **PR #386**: fix(typing): read $clog2 of a real operand
 - **PR #379**: fix: read a computed or cast operand's state alike in both evaluators
 - **PR #381**: fix(names): tell the static qualifier from the static lifetime
