@@ -419,6 +419,26 @@ impl Evaluator<'_> {
             .unwrap_or(Index::Unknown)
     }
 
+    /// Reads the index of a string. `Str[index]` is equivalent to `getc`
+    /// (IEEE 1800-2017 §6.16, Table 6-9), whose argument is an `int`
+    /// (§6.16.3): a two-state index is converted to 32 signed bits, so the
+    /// bits above the 32nd are dropped, as they are for `getc`.
+    fn string_index_for(&mut self, node: &SyntaxNode, want: bool) -> Index {
+        let mut evaluated = self.eval_element(&SyntaxElement::Node(node.clone()), SELF, want);
+        if evaluated.ty.is_integral() {
+            if let Some(Value::Int(bits, _)) = &evaluated.value {
+                if bits.is_two_state() {
+                    evaluated.value = evaluated
+                        .value
+                        .map(|value| value.convert_to(&DataType::int()));
+                }
+            }
+        }
+        // An index of 32 bits is inside i128.
+        self.index_of(evaluated, &SyntaxElement::Node(node.clone()), want)
+            .unwrap_or(Index::Unknown)
+    }
+
     /// The key of an entry of an assignment pattern (IEEE 1800-2017
     /// §10.9.1): a constant index, read as a constant whatever is asked of
     /// the pattern's values. A type reached this way is one written with a
@@ -1039,7 +1059,7 @@ impl Evaluator<'_> {
             if exprs.len() != 1 || operator.is_some() {
                 return Err(self.error(select.text_range(), "`string` has no bits to select"));
             }
-            let index = match self.index_for(&exprs[0], want) {
+            let index = match self.string_index_for(&exprs[0], want) {
                 Index::Known { number } => Some(number),
                 Index::Unknown => None,
                 Index::Broken => return Err(Self::poison()),

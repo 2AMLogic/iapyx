@@ -2388,6 +2388,11 @@ fn string_index_cases() -> (Vec<Case>, Vec<(Case, &'static str, &'static str)>) 
         "ns[1][6]",
         "ns[ns[1] - 98]",
         "ns[1] == ns.getc(1)",
+        // An index wider than an `int` is converted to one, as the argument
+        // of `getc` is (§6.16.3): bit 32 of the index does not count.
+        "ns[64'h1_0000_0001]",
+        "ns.getc(64'h1_0000_0001)",
+        "ns[64'h1_0000_0001] == ns.getc(64'h1_0000_0001)",
         "si_local()",
         "si_argument(ns, 1)",
         "si_argument(ns, 5)",

@@ -11760,6 +11760,13 @@ fn an_index_of_a_string_reads_the_byte_that_getc_returns() {
         ("H[2]", -1),
         ("H[1]", 98),
         ("S[1'bx]", 0),
+        // An index wider than an `int` is converted to one, as the argument
+        // of `getc` is: bit 32 does not count, and bit 31 is a sign.
+        ("S[64'h1_0000_0001]", 98),
+        ("S[64'h1_0000_0000]", 97),
+        ("S[64'hffff_ffff]", 0),
+        ("S[64'h1_ffff_ffff]", 0),
+        ("S[(129'h1 << 128) | 129'h1]", 98),
         ("A[1][0]", 99),
         ("A[0][1]", 98),
         ("S[S[1] - 97]", 98),
@@ -11781,6 +11788,8 @@ fn an_index_of_a_string_reads_the_byte_that_getc_returns() {
         ("S[1]", "S.getc(1)"),
         ("S[2]", "S.getc(2)"),
         ("S[-1]", "S.getc(-1)"),
+        ("S[64'h1_0000_0001]", "S.getc(64'h1_0000_0001)"),
+        ("S[64'h1_ffff_ffff]", "S.getc(64'h1_ffff_ffff)"),
         ("H[2]", "H.getc(2)"),
     ] {
         assert_eq!(typed_sv(&scope, index), typed_sv(&scope, getc), "{index}");
