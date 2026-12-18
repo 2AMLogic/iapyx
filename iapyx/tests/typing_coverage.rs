@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 25] = [
+const PROBES: [Probe; 27] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -69,6 +69,16 @@ const PROBES: [Probe; 25] = [
         section: "§6.16",
         construct: "len",
         source: "localparam string S = \"ab\"; localparam N = S.len();",
+    },
+    Probe {
+        section: "§6.16",
+        construct: "a string operand of a concatenation",
+        source: "localparam string S = \"ab\"; localparam T = {S};",
+    },
+    Probe {
+        section: "§5.6.3, §20.6.2, §20.9",
+        construct: "unpacked operand of a bit-vector query",
+        source: "localparam int A[2] = '{1, 2}; localparam N = $countones(A);",
     },
     Probe {
         section: "§6.19",
