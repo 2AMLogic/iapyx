@@ -68,6 +68,12 @@ impl Value {
         Value::Int(Vec4::from_u128(width, value as u128), Sign::Signed)
     }
 
+    /// An `int` result: 32 signed bits whatever the number, as the array
+    /// query functions give (IEEE 1800-2017 §20.7).
+    pub fn int32(value: i128) -> Value {
+        Value::Int(Vec4::from_u128(32, value as u128), Sign::Signed)
+    }
+
     /// The bits of an integral value, when it is one.
     pub fn bits(&self) -> Option<&Vec4> {
         match self {

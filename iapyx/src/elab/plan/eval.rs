@@ -2258,6 +2258,10 @@ fn system_call(
     // A data type written as the one argument gives `$bits` the bits of
     // the type (IEEE 1800 §20.6.2).
     if let Some(written) = data_type_argument(call) {
+        if let Err(diagnostic) = BitQuery::validate_bare(callee, Some(call), name) {
+            cx.report_range(diagnostic.range, diagnostic.message);
+            return Value::Error;
+        }
         return match param::data_type(cx, &written) {
             Value::Type(ty) if name == "$bits" => bits_of_type(cx, &written, &ty),
             Value::Error => Value::Error,
@@ -2664,7 +2668,7 @@ fn array_query(
         );
     }
     match query_dimensions(bare, &dimensions, found.unpacked, number) {
-        ArrayQuery::Value(value) => Value::integer(value),
+        ArrayQuery::Value(value) => Value::int32(value),
         ArrayQuery::NotConstant => invalid(
             cx,
             value.syntax(),
@@ -2704,8 +2708,28 @@ fn queried_dimensions(cx: &mut impl Constants, argument: &Arg) -> Dimensions {
         return Dimensions::default();
     };
     match declared_dimensions(cx, &node) {
-        Some(dimensions) => dimensions,
+        Some(mut dimensions) => {
+            // A select of an array of strings reads the width of the
+            // string it selects, not that of the first one the array
+            // holds; the declared bounds of a fixed-size element stay.
+            if let Some(Value::Str(bytes)) = string_leaf(&value) {
+                dimensions.ranges.truncate(dimensions.unpacked);
+                dimensions
+                    .ranges
+                    .extend(implicit_range(Some(8 * bytes.len() as u32)));
+            }
+            dimensions
+        }
         None => Dimensions::of_value(&value),
+    }
+}
+
+/// The string a value holds, through the first elements of its arrays.
+fn string_leaf(value: &Value) -> Option<&Value> {
+    match value {
+        Value::Str(_) => Some(value),
+        Value::Array { elements, .. } => elements.first().and_then(string_leaf),
+        _ => None,
     }
 }
 

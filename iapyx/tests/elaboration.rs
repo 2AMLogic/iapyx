@@ -8498,6 +8498,15 @@ fn malformed_constant_system_function_calls_are_rejected() {
             "requires a bare system function identifier",
         ),
         ("$bits(int,)", "$bits"),
+        (
+            "$bits.extra(int)",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$bits[0](int)",
+            "requires a bare system function identifier",
+        ),
+        ("$bits(int) with (0)", "does not accept a `with` clause"),
     ] {
         let found = systemverilog(&format!(
             "module top; localparam [7:0] D = 8'h12; localparam Q = {call}; endmodule"
@@ -8511,4 +8520,44 @@ fn malformed_constant_system_function_calls_are_rejected() {
             found.render()
         );
     }
+}
+
+/// A select of an array of strings reads the width of the string it
+/// selects, in a declaration range and in an initializer alike.
+#[test]
+fn array_query_of_a_selected_string_reads_that_string() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam string T[0:1] = '{\"a\", \"abcd\"};\n",
+        "  localparam int N0 = $size(T[0]), N1 = $size(T[1]);\n",
+        "  wire [$size(T[1]) - 1:0] w;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "N0"), Some(Const::int(8, 32, true)));
+    assert_eq!(top_parameter(&found, "N1"), Some(Const::int(32, 32, true)));
+    let packed = found
+        .design
+        .r#type(found.design.object(object(&found, "top.w")).ty)
+        .packed
+        .clone();
+    assert_eq!(packed, vec![Dim::new(31, 0)]);
+}
+
+/// An array query gives an `int` whatever the declared bounds, also in an
+/// inferred parameter.
+#[test]
+fn array_query_of_large_bounds_keeps_the_int_type() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam logic [64'd4294967303:64'd4294967296] A = 8'h12;\n",
+        "  localparam L = $left(A), R = $right(A);\n",
+        "  localparam int BL = $bits(L), BR = $bits(R);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "L"), Some(Const::int(7, 32, true)));
+    assert_eq!(top_parameter(&found, "R"), Some(Const::int(0, 32, true)));
+    assert_eq!(top_parameter(&found, "BL"), Some(Const::int(32, 32, true)));
+    assert_eq!(top_parameter(&found, "BR"), Some(Const::int(32, 32, true)));
 }
