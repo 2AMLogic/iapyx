@@ -1312,8 +1312,8 @@ fn packed_struct_array_slice_types_allow_runtime_system_functions() {
 fn packed_struct_array_slice_base_keeps_a_failing_constant_call() {
     let scope = scope_of_sv(
         "typedef struct packed { logic [3:0] x; } A; typedef A [3:2] AA; \
-         localparam AA V = 8'hA5; int pos; localparam int A[2] = '{1, 2}; \
-         function automatic int base(); return A.size(); endfunction \
+         localparam AA V = 8'hA5; int pos; localparam int values[2] = '{1, 2}; \
+         function automatic int base(); return values.size(); endfunction \
          function automatic int runtime_base(); return pos; endfunction \
          function automatic int bad_width(); return V[2 +: $time()]; endfunction \
          function automatic int missing_base(); return missing; endfunction",
@@ -9786,6 +9786,102 @@ fn enum_queries_use_the_declared_type_of_the_receiver() {
                 .any(|message| message.contains("variable")),
             "{text}: {diagnostics:?}"
         );
+    }
+}
+
+#[test]
+fn enum_queries_read_declared_types_in_constant_functions() {
+    let scope = scope_of_sv(
+        "typedef enum { A = 2, B = 4, C = 7 } e_t; e_t r; e_t a[2]; int i; \
+         typedef struct packed { e_t item; int num; } record_t; record_t v; \
+         function automatic int count(); return r.num(); endfunction \
+         function automatic int bare_count(); return r.num; endfunction \
+         function automatic e_t first(); return r.first; endfunction \
+         function automatic e_t last(); return r.last(); endfunction \
+         function automatic int member_count(); return v.item.num(); endfunction \
+         function automatic e_t indexed_first(input int j); return a[j].first; endfunction \
+         function automatic e_t indexed_last(); return a[i].last(); endfunction \
+         function automatic int shadow(input record_t r); return r.num; endfunction \
+         localparam int N = count();",
+    );
+    for (expression, expected) in [
+        ("N", 3),
+        ("count()", 3),
+        ("bare_count()", 3),
+        ("first()", 2),
+        ("last()", 7),
+        ("member_count()", 3),
+        ("indexed_first(1)", 2),
+        ("indexed_last()", 7),
+        ("shadow(record_t'({B, 32'd9}))", 9),
+    ] {
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(expected),
+            "{expression}"
+        );
+    }
+
+    // Validate value reads even in statements a constant call does not run.
+    for expression in [
+        "r.next", "r.next()", "r.prev", "r.prev()", "r.name", "r.name()", "v.num", "v.num()",
+    ] {
+        let scope = scope_of_sv(&format!(
+            "typedef enum {{ A, B, C }} e_t; e_t r; \
+             typedef struct packed {{ int num; }} record_t; record_t v; \
+             function automatic int bad(); if (0) return {expression}; return 0; endfunction"
+        ));
+        let mut diagnostics = Diagnostics::new();
+        assert_eq!(
+            eval_sv_diags(&scope, "bad()", &mut diagnostics),
+            None,
+            "{expression}"
+        );
+        assert!(
+            diagnostics
+                .messages()
+                .iter()
+                .any(|message| message.contains("variable")),
+            "{expression}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn method_arguments_must_be_values() {
+    let scope = scope_of_sv(
+        "typedef int index_t; typedef string text_t; localparam string S = \"ab\"; \
+         typedef enum { A, B, C } e_t; localparam e_t E = A;",
+    );
+    for (text, at) in [
+        ("S.getc(index_t)", 7..14),
+        ("S.compare(text_t)", 10..16),
+        ("E.next(index_t)", 7..14),
+    ] {
+        let node = expr_sv(text);
+        for want in [false, true] {
+            let mut diagnostics = Diagnostics::new();
+            common::with_scope(&scope, &mut diagnostics, |evaluator| {
+                if want {
+                    assert_eq!(evaluator.evaluate(&node, None), None, "{text}");
+                } else {
+                    assert_eq!(evaluator.type_of(&node), DataType::Error, "{text}");
+                }
+            });
+            let [error] = diagnostics.errors() else {
+                panic!("{text}: {diagnostics:?}");
+            };
+            assert!(
+                error.message.contains("is a type, not a value"),
+                "{text}: {error:?}"
+            );
+            let start = node.text_range().start.as_usize();
+            assert_eq!(
+                (error.range.start.as_usize() - start)..(error.range.end.as_usize() - start),
+                at,
+                "{text}"
+            );
+        }
     }
 }
 

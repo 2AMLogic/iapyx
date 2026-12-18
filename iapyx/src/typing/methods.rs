@@ -306,6 +306,7 @@ impl Evaluator<'_> {
         }
         let ty = formal.data_type();
         let evaluated = self.argument(argument, Context::of_target(&ty), want);
+        let evaluated = self.only_value(evaluated, argument.syntax().text_range());
         if evaluated.ty == DataType::Error {
             return None;
         }
