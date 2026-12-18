@@ -75,9 +75,8 @@
 //! missing simulator fail the test there, and the version each simulator
 //! reports must equal the one `tools/oracle/pins.toml` pins.
 
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use iapyx::names::Design;
@@ -85,7 +84,11 @@ use iapyx_syntax::Language;
 
 mod differential_common;
 
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
 use differential_common::references;
+use oracle_scratch::Scratch;
 
 /// Programs both references elaborate, so name resolution reports nothing.
 const ACCEPTED: &[(&str, &str)] = &[
@@ -610,19 +613,13 @@ fn ours(program: &str) -> Result<Vec<String>, String> {
         .collect())
 }
 
-fn scratch_directory(name: &str) -> PathBuf {
-    let work = env::temp_dir().join(format!("iapyx-names-{name}-{}", std::process::id()));
-    fs::create_dir_all(&work).expect("a scratch directory");
-    work
-}
-
 #[test]
 fn the_references_and_iapyx_accept_the_same_names() {
     let references = references();
-    let work = scratch_directory("accepted");
+    let work = Scratch::new("iapyx-names", "accepted");
     let mut failures = Vec::new();
     for (index, (name, program)) in ACCEPTED.iter().enumerate() {
-        let source = work.join(format!("case{index}.sv"));
+        let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
         let ours = ours(program);
         eprintln!("case {index} ({name}): {ours:?}");
@@ -631,7 +628,7 @@ fn the_references_and_iapyx_accept_the_same_names() {
         }
         for (simulator, _path, version) in &references {
             let reference = match *simulator {
-                "iverilog" => iverilog(&source, &work, index),
+                "iverilog" => iverilog(&source, work.path(), index),
                 _ => verilator(&source),
             };
             match (&reference, &ours) {
@@ -646,7 +643,6 @@ fn the_references_and_iapyx_accept_the_same_names() {
             }
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -664,18 +660,17 @@ fn upward_lookup_from_a_live_generate_block_matches_icarus() {
         "endmodule\n",
     );
     assert_eq!(ours(program).unwrap(), Vec::<String>::new());
-    let work = scratch_directory("active-generate");
-    let source = work.join("top.sv");
+    let work = Scratch::new("iapyx-names", "active-generate");
+    let source = work.path().join("top.sv");
     fs::write(&source, program).unwrap();
     for (name, _, version) in references() {
         if name == "iverilog" {
-            iverilog(&source, &work, 0).unwrap();
+            iverilog(&source, work.path(), 0).unwrap();
         } else {
             let error = verilator(&source).expect_err("Verilator rejects the upward reference");
             assert!(error.contains("scope/variable: 'l'"), "{version}: {error}");
         }
     }
-    fs::remove_dir_all(work).unwrap();
 }
 
 /// A net or a variable is declared before it is used, wherever the use is
@@ -693,7 +688,7 @@ fn use_before_declaration_matches_icarus_and_the_standard() {
             "module top; initial t; endmodule\n",
         ),
     ];
-    let work = scratch_directory("declaration-order");
+    let work = Scratch::new("iapyx-names", "declaration-order");
     for (index, program) in programs.iter().enumerate() {
         let ours = ours(program).unwrap();
         assert_eq!(ours.len(), 1, "case {index}: {ours:?}");
@@ -701,11 +696,11 @@ fn use_before_declaration_matches_icarus_and_the_standard() {
             ours[0].contains("is used before its declaration"),
             "case {index}: {ours:?}"
         );
-        let source = work.join(format!("case{index}.sv"));
+        let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).unwrap();
         for (name, _, version) in references() {
             if name == "iverilog" {
-                let error = iverilog(&source, &work, index)
+                let error = iverilog(&source, work.path(), index)
                     .expect_err("Icarus Verilog refuses the use before the declaration");
                 assert!(error.contains("error:"), "{version}: {error}");
             } else {
@@ -715,7 +710,6 @@ fn use_before_declaration_matches_icarus_and_the_standard() {
             }
         }
     }
-    fs::remove_dir_all(work).unwrap();
 }
 
 /// "If a wildcard imported symbol is made locally visible in a scope, any
@@ -736,7 +730,7 @@ fn a_declaration_after_a_wildcard_import_matches_icarus_and_differs_from_verilat
             "module top; localparam R=p::V; endmodule\n",
         ),
     ];
-    let work = scratch_directory("wildcard-import-order");
+    let work = Scratch::new("iapyx-names", "wildcard-import-order");
     let simulators = references();
     for (index, program) in programs.iter().enumerate() {
         let ours = ours(program).unwrap();
@@ -745,11 +739,11 @@ fn a_declaration_after_a_wildcard_import_matches_icarus_and_differs_from_verilat
             ours[0].contains("is declared after a reference made it locally visible"),
             "{ours:?}"
         );
-        let source = work.join(format!("case{index}.sv"));
+        let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).unwrap();
         for (name, _, version) in &simulators {
             if *name == "iverilog" {
-                let error = iverilog(&source, &work, index)
+                let error = iverilog(&source, work.path(), index)
                     .expect_err("Icarus Verilog refuses the declaration after the reference");
                 assert!(
                     error.contains("has already been imported into this scope"),
@@ -764,7 +758,6 @@ fn a_declaration_after_a_wildcard_import_matches_icarus_and_differs_from_verilat
             }
         }
     }
-    fs::remove_dir_all(work).unwrap();
 }
 
 /// `$unit::` does not reach a name the compilation unit defines later
@@ -784,28 +777,27 @@ fn unit_qualification_forward_reference_matches_the_standard_not_the_references(
         ours[0].contains("is used before its declaration"),
         "{ours:?}"
     );
-    let work = scratch_directory("unit-order");
-    let source = work.join("top.sv");
+    let work = Scratch::new("iapyx-names", "unit-order");
+    let source = work.path().join("top.sv");
     fs::write(&source, program).unwrap();
     for (name, _, version) in references() {
         let accepted = match name {
-            "iverilog" => iverilog(&source, &work, 0),
+            "iverilog" => iverilog(&source, work.path(), 0),
             _ => verilator(&source),
         };
         accepted.unwrap_or_else(|error| {
             panic!("{name} {version} refuses the program, as §3.12.1 requires; update docs/name-resolution-coverage.md: {error}")
         });
     }
-    fs::remove_dir_all(work).unwrap();
 }
 
 #[test]
 fn the_references_and_iapyx_refuse_the_same_names() {
     let references = references();
-    let work = scratch_directory("refused");
+    let work = Scratch::new("iapyx-names", "refused");
     let mut failures = Vec::new();
     for (index, (name, program, expected)) in REJECTED.iter().enumerate() {
-        let source = work.join(format!("case{index}.sv"));
+        let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
         let ours = ours(program);
         eprintln!("refused case {index} ({name}): {ours:?}");
@@ -823,7 +815,7 @@ fn the_references_and_iapyx_refuse_the_same_names() {
         }
         for (simulator, _path, version) in &references {
             let refused = match *simulator {
-                "iverilog" => iverilog(&source, &work, index),
+                "iverilog" => iverilog(&source, work.path(), index),
                 _ => verilator(&source),
             };
             if refused.is_ok() {
@@ -833,7 +825,6 @@ fn the_references_and_iapyx_refuse_the_same_names() {
             }
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -855,10 +846,10 @@ struct Port<'a> {
 /// checked.
 fn check_ports(scratch: &str, programs: &[Port<'_>]) {
     let references = references();
-    let work = scratch_directory(scratch);
+    let work = Scratch::new("iapyx-names", scratch);
     let mut failures = Vec::new();
     for (index, port) in programs.iter().enumerate() {
-        let source = work.join(format!("case{index}.sv"));
+        let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, port.program).expect("the source");
         let ours = ours(port.program);
         eprintln!("case {index} ({}): {ours:?}", port.name);
@@ -867,7 +858,7 @@ fn check_ports(scratch: &str, programs: &[Port<'_>]) {
         }
         for (simulator, _path, version) in &references {
             let reference = match *simulator {
-                "iverilog" => iverilog(&source, &work, index),
+                "iverilog" => iverilog(&source, work.path(), index),
                 _ => verilator(&source),
             };
             let as_expected = match (*simulator, &reference) {
@@ -897,7 +888,6 @@ fn check_ports(scratch: &str, programs: &[Port<'_>]) {
             ));
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -2382,10 +2372,10 @@ fn out_of_block_methods_agree_with_verilator() {
             &["Can't find typedef/interface: 'T'"],
         ),
     ];
-    let work = scratch_directory("out-of-block");
+    let work = Scratch::new("iapyx-names", "out-of-block");
     let mut failures = Vec::new();
     for (index, &(name, program, errors)) in programs.iter().enumerate() {
-        let source = work.join(format!("case{index}.sv"));
+        let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
         let ours = ours(program);
         eprintln!("case {index} ({name}): {ours:?}");
@@ -2410,7 +2400,6 @@ fn out_of_block_methods_agree_with_verilator() {
             ));
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -2478,10 +2467,10 @@ fn nested_class_disagreements_with_verilator_follow_the_standard() {
             "`T`",
         ),
     ];
-    let work = scratch_directory("nested-class-differs");
+    let work = Scratch::new("iapyx-names", "nested-class-differs");
     let mut failures = Vec::new();
     for (index, &(name, program, message)) in programs.iter().enumerate() {
-        let source = work.join(format!("case{index}.sv"));
+        let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
         let ours = ours(program);
         eprintln!("case {index} ({name}): {ours:?}");
@@ -2495,7 +2484,6 @@ fn nested_class_disagreements_with_verilator_follow_the_standard() {
             ));
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -2524,7 +2512,7 @@ struct StaticMember<'a> {
 #[test]
 fn static_members_match_the_references_or_the_standard() {
     let references = references();
-    let work = scratch_directory("static-members");
+    let work = Scratch::new("iapyx-names", "static-members");
     let mut failures = Vec::new();
     let nested = |member: &str, body: &str| {
         format!(
@@ -2634,7 +2622,7 @@ fn static_members_match_the_references_or_the_standard() {
         },
     ];
     for (index, probe) in programs.iter().enumerate() {
-        let source = work.join(format!("case{index}.sv"));
+        let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, probe.program).expect("the source");
         let ours = ours(probe.program);
         eprintln!("case {index} ({}): {ours:?}", probe.name);
@@ -2643,7 +2631,7 @@ fn static_members_match_the_references_or_the_standard() {
         }
         for (simulator, _path, version) in &references {
             let reference = match *simulator {
-                "iverilog" => iverilog(&source, &work, index),
+                "iverilog" => iverilog(&source, work.path(), index),
                 _ => verilator(&source),
             };
             let expected = match *simulator {
@@ -2677,7 +2665,6 @@ fn static_members_match_the_references_or_the_standard() {
             ));
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
