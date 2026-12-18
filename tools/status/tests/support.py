@@ -6,8 +6,6 @@ scripts standing where cargo would put iapyx; the designs are
 tools/corpus_fixture.py's.
 """
 
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
@@ -20,6 +18,12 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parent.parent
 SCRIPT = TOOLS / "status"
 REPO = TOOLS.parent.parent
+
+sys.path.insert(0, str(TOOLS.parent))
+
+from testsupport import load_fixture, load_module  # noqa: E402
+
+sys.path.pop(0)
 
 FAKE_IAPYX = """#!/bin/sh
 # A stand-in for an iapyx command: it writes the file `-o` names and accepts
@@ -65,16 +69,10 @@ exit 9
 """
 
 
-def load(path, name):
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_loader(name, loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
-
-
-CONFORMANCE = load(TOOLS.parent / "conformance" / "tests" / "support.py", "conformance_support")
-FIXTURE = load(TOOLS.parent / "corpus_fixture.py", "corpus_fixture")
+CONFORMANCE = load_module(
+    "conformance_support", TOOLS.parent / "conformance" / "tests" / "support.py"
+)
+FIXTURE = load_fixture()
 
 test_file = CONFORMANCE.test_file
 archive = FIXTURE.archive

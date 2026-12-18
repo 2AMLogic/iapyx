@@ -11,8 +11,6 @@ README.md.
 """
 
 import argparse
-import importlib.machinery
-import importlib.util
 import json
 import os
 import re
@@ -60,6 +58,12 @@ EXIT_ENVIRONMENT = 5
 
 SHA = re.compile(r"^[0-9a-f]{40}$")
 
+sys.path.insert(0, str(HERE.parent))
+
+from module_loader import load_module  # noqa: E402
+
+sys.path.pop(0)
+
 
 class StatusError(Exception):
     def __init__(self, code, message):
@@ -72,20 +76,11 @@ def note(message):
     print(f"{PROGRAM}: {message}")
 
 
-def load(name, path):
-    """A tool script of this repository, loaded as a module."""
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_loader(name, loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
-
-
-SUITE = load("conformance", CONFORMANCE)
+SUITE = load_module("conformance", CONFORMANCE)
 # The stages of the suite in the order a run passes through them, derived from
 # the runner's own tuple so that a stage added there is reported here.
 STAGES = tuple(reversed(SUITE.STAGES))
-CORPUS = load("corpus", ROOT / "tools" / "corpus" / "corpus")
+CORPUS = load_module("corpus", ROOT / "tools" / "corpus" / "corpus")
 
 
 def target_dir():
