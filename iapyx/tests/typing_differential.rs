@@ -1869,7 +1869,7 @@ fn string_lengths_match_both_references() {
     if !have_iverilog || !have_verilator {
         return;
     }
-    let dir = Scratch::new("stringlengths");
+    let dir = Scratch::new("iapyx-typing-differential", "stringlengths");
     let cases = string_length_cases();
     let source = module(&STRING_LENGTHS, &cases);
     let mut mismatches = Vec::new();
@@ -1904,7 +1904,7 @@ fn string_and_enum_methods_match_verilator() {
     ) {
         return;
     }
-    let dir = Scratch::new("stringmethods");
+    let dir = Scratch::new("iapyx-typing-differential", "stringmethods");
     let cases = string_method_cases();
     let source = module(&STRING_METHODS, &cases);
     let output = run_verilator(&dir, "stringmethods", &source);
