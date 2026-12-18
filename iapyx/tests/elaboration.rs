@@ -8523,6 +8523,120 @@ fn real_parameter(found: &Elaborated, name: &str) -> f64 {
     }
 }
 
+/// The real a parameter holds at a path of the design.
+fn real_at(found: &Elaborated, path: &str) -> f64 {
+    let Some(Found::Object(id)) = found.design.find(path) else {
+        panic!("{path} is not in the design");
+    };
+    match &found.design.object(id).kind {
+        ObjKind::Param { value, .. } => match value.as_ref() {
+            Some(Const::Real(value)) => *value,
+            other => panic!("{path} is {other:?}, not a real"),
+        },
+        _ => panic!("{path} is not a parameter"),
+    }
+}
+
+/// A real parameter reads an integral value with `x` or `z` bits by its
+/// known bits, each unknown bit 0 and the others kept, wherever its value
+/// is given: in a parameter initializer, from a literal, a name or a select
+/// of one, in an element of an array of reals, in an instance override, in
+/// a defparam value and in a generate block. A cast to `real` reads its
+/// operand the same way, and a string literal as the unsigned constant it
+/// stands for (IEEE 1364-2005 §2.6.1, §5.4.1; IEEE 1800 §6.24.1). Icarus
+/// Verilog 13.0 and Verilator 5.054 read each so.
+#[test]
+fn a_real_parameter_reads_an_integral_value_by_its_known_bits() {
+    let found = systemverilog(
+        r#"module inner #(parameter real R = 1.5) (input logic [7:0] a);
+  localparam real L = R;
+  initial $display("%m R=%0d L=%0d", R, L);
+endmodule
+module top;
+  localparam [15:0] P = 16'hAB;
+  localparam real A = 8'hx, B = 8'bz, C = 4'b1x01, D = P[11:4], E = 8'hA5, F = 8'shFE, G = "AB";
+  localparam real U [0:2] = '{8'hx1, 2.5, 8'hzz};
+  localparam real M = U[0], N = U[1], O = U[2];
+  localparam I = real'(8'hx1), J = real'(8'shFE), K = real'("AB"), Q = real'(3.5);
+  inner u0();
+  inner u1();
+  inner #(.R(8'hx7)) u2();
+  defparam u0.R = 8'hx3;
+  if (A == 0.0 && C == 9.0 && D == 10.0 && M == 1.0) begin : taken
+    localparam real T = 8'hx5;
+    initial $display("%m T=%0d", T);
+  end else begin : skipped
+    initial $display("%m");
+  end
+endmodule"#,
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("A", 0.0),
+        ("B", 0.0),
+        ("C", 9.0),
+        ("D", 10.0),
+        ("E", 165.0),
+        ("F", -2.0),
+        ("G", 16706.0),
+        ("M", 1.0),
+        ("N", 2.5),
+        ("O", 0.0),
+        ("I", 1.0),
+        ("J", -2.0),
+        ("K", 16706.0),
+        ("Q", 3.5),
+        ("u0.R", 3.0),
+        ("u0.L", 3.0),
+        ("u1.R", 1.5),
+        ("u2.R", 7.0),
+        ("u2.L", 7.0),
+        ("taken.T", 5.0),
+    ] {
+        let value = real_at(&found, &format!("top.{name}"));
+        assert_eq!(value, expected, "top.{name}");
+    }
+    assert!(
+        found.design.find("top.skipped").is_none(),
+        "the condition is true: {}",
+        found.render()
+    );
+    // The same initializer in Verilog-2005.
+    let found = plain(concat!(
+        "module top;\n",
+        "  parameter real R = 8'hx1;\n",
+        "  localparam real A = 8'hx, B = 8'bz, C = 4'b1x01, D = R;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [("A", 0.0), ("B", 0.0), ("C", 9.0), ("D", 1.0)] {
+        assert_eq!(
+            real_at(&found, &format!("top.{name}")),
+            expected,
+            "top.{name}"
+        );
+    }
+}
+
+/// A cast to `real` of an operand that is no number is an error at the
+/// operand, as Verilator 5.054 refuses it.
+#[test]
+fn a_cast_to_real_of_a_value_that_is_no_number_is_reported_at_the_operand() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam real A [0:1] = '{1.5, 2.5};\n",
+        "  localparam R = real'(A);\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.sv:3:24: the operand of a cast to `real` shall be an integral \
+          value, a real or a string (IEEE 1800 §6.24.1), and this is an unpacked array"
+        ]
+    );
+}
+
 /// The mathematical functions give a real of their arguments (IEEE
 /// 1364-2005 §17.11; IEEE 1800-2017 §20.8), in a parameter initializer, a
 /// declaration range, a generate condition, an instance override and a

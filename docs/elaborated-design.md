@@ -296,6 +296,18 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   (IEEE 1364-2005 §2.6.1), and to a real parameter that value as a real.
   Icarus Verilog 13.0 rejects an integer given to a `string` parameter;
   Verilator 5.054 takes its bytes, as elaboration does.
+- **An integral value given to a real parameter.** A real parameter, an
+  element of an array of reals and a cast to `real` read an integral value
+  by its known bits, each `x` and each `z` bit 0 and the others kept with
+  their sign, as a real operator reads it (IEEE 1364-2005 §4.8.2, §5.4.1;
+  IEEE 1800 §6.24.1): `localparam real R = 8'hx1;` is 1.0. A string given
+  to either is the unsigned constant it stands for (§2.6.1), so a cast of
+  the string literal `"AB"` to `real` is 16706.0. Icarus Verilog 13.0 and
+  Verilator 5.054 read an unsigned value the same way; of a signed value
+  with an unknown bit they disagree, which
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
+  records. A cast to `real` of a value that is no number is an error at
+  the operand.
 - **A real given to an integer parameter.** The real is rounded to the
   nearest integer, away from zero at a half, and written in two's
   complement in the parameter's width (IEEE 1364-2005 §4.8.2, §5.4.1): a

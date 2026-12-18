@@ -1055,28 +1055,17 @@ pub(crate) fn convert(
         } => to_integer(cx, value, *width, *sign, *two_state, node),
         ResolvedType::Real => match value {
             Value::Real(_) => value,
-            Value::Int(_, _) | Value::Str(_) => {
-                let real = match &value {
-                    // The whole literal, as an unsigned value (IEEE 1364-2005 §2.6.1).
-                    Value::Str(bytes) => Some(
-                        bytes
-                            .iter()
-                            .copied()
-                            .fold(0f64, |value, byte| value * 256.0 + f64::from(byte)),
-                    ),
-                    _ => value.to_f64(),
-                };
-                match real {
-                    Some(real) => Value::Real(real),
-                    None => {
-                        cx.report(
-                            node,
-                            "a real parameter given a value with x or z bits".to_owned(),
-                        );
-                        Value::Error
-                    }
-                }
-            }
+            // An integral value is read by its known bits, an `x` or a `z`
+            // bit 0, as a real operator reads it (IEEE 1364-2005 §4.8.2,
+            // §5.4.1), and a string as the unsigned constant it stands for
+            // (§2.6.1).
+            Value::Int(bits, sign) => Value::Real(eval::real_of_bits(&bits, sign)),
+            Value::Str(bytes) => Value::Real(
+                bytes
+                    .iter()
+                    .copied()
+                    .fold(0f64, |value, byte| value * 256.0 + f64::from(byte)),
+            ),
             value => mismatch(cx, value, node, "a real parameter given"),
         },
     }
