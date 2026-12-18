@@ -2489,7 +2489,10 @@ fn parameterized_classes_agree_with_verilator() {
         "class C #(type T = int, int W = 1); T x; endclass\n",
         "class F #(type V = D); V z; endclass\n",
         "class N #(int p, int r = 1); int s; endclass\n",
-        "class K #(localparam int q = 1, type T = int); T x; endclass\n",
+        "class K #(localparam int q = 1, parameter type T = int); T x; endclass\n",
+        "package pk; class D; int m; endclass class Q #(int P); endclass endpackage\n",
+        "class G #(type T = pk::D); T x; endclass\n",
+        "class H #(type T = D, type U = T); U x; endclass\n",
     );
     let programs: &[(&str, &str, &[&str], &[&str])] = &[
         (
@@ -2519,6 +2522,78 @@ fn parameterized_classes_agree_with_verilator() {
         (
             "member_through_the_default_type_of_a_type_parameter",
             "module top; F a; initial $display(a.z.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "qualified_type_actual_and_default",
+            "module top; C #(.T(pk::D)) a; G b; G #(.T()) c; initial $display(a.x.m, b.x.m, c.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "explicit_builtin_overrides_class_default",
+            "module top; F #(int) a; initial $display(a.z.m); endmodule\n",
+            &["Member"],
+            &["`z` is a variable and has no member `m`"],
+        ),
+        (
+            "dependent_default_in_specialization",
+            "module top; H #(E) a; H b; initial $display(a.x.n, b.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "dependent_default_does_not_use_overridden_type",
+            "module top; H #(E) a; initial $display(a.x.m); endmodule\n",
+            &["Member 'm' not found in class 'E'"],
+            &["`x` is a variable and has no member `m`"],
+        ),
+        (
+            "positional_override_skips_local_parameter",
+            "module top; K #(D) a; initial $display(a.x.m); endmodule\n",
+            &[],
+            &[],
+        ),
+        (
+            "positional_override_past_overridable_parameters",
+            "module top; K #(D, 2) a; endmodule\n",
+            &["Parameter not found"],
+            &["its assignment gives more"],
+        ),
+        (
+            "required_parameter_in_nested_type",
+            "module top; C #(N) a; endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`N` has no default specialization: parameter `p` has no default value"],
+        ),
+        (
+            "empty_required_parameter_override",
+            "module top; N #(.p()) a; endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`N` has no default specialization: parameter `p` has no default value"],
+        ),
+        (
+            "required_parameter_in_scope_prefix",
+            "module top; int x = N#()::p; endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`N` has no default specialization: parameter `p` has no default value"],
+        ),
+        (
+            "required_parameter_in_qualified_scope_prefix",
+            "module top; int x = pk::Q#()::P; endmodule\n",
+            &["Class parameter without default value is never given value"],
+            &["`Q` has no default specialization: parameter `P` has no default value"],
+        ),
+        (
+            "unknown_parameter_in_scope_prefix",
+            "module top; int x = B#(.BAD(2))::K; endmodule\n",
+            &["Parameter not found: 'BAD'"],
+            &["parameter `BAD` is not declared by `B`"],
+        ),
+        (
+            "required_parameters_supplied",
+            "module top; C #(N#(2)) a; N #(.p(2)) b; int x = N#(2)::p; int y = B#(.K())::K; int z = pk::Q#(2)::P; initial $display(a.x.s, b.s); endmodule\n",
             &[],
             &[],
         ),

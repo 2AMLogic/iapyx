@@ -1038,14 +1038,6 @@ fn is_bindable(kind: ElementKind) -> bool {
     is_selectable(kind) || matches!(kind, ElementKind::Config)
 }
 
-/// The type an override gives a type parameter (§6.20.3): what it names,
-/// and the `class_type` it is written as, whose parameter assignment gives
-/// the class's type parameters their types (§8.25).
-struct TypeActual {
-    target: Target,
-    class_type: Option<SyntaxNode>,
-}
-
 /// `1 dimension`, `2 dimensions`.
 fn dimensions(count: usize) -> String {
     if count == 1 {
@@ -2187,16 +2179,7 @@ impl Builder {
                 match target {
                     Some(Target::Symbol(id)) => Ok(id),
                     Some(Target::Scope(id)) if self.scopes[id].kind == ScopeKind::Class => {
-                        let class = &self.scopes[id];
-                        class
-                            .parent
-                            .and_then(|parent| {
-                                self.scopes[parent]
-                                    .symbols
-                                    .get(class.name.as_ref()?)
-                                    .copied()
-                            })
-                            .ok_or(Miss::NotFound)
+                        self.class_symbol(id).ok_or(Miss::NotFound)
                     }
                     _ => {
                         self.typed.push(pending.node.clone());
@@ -2291,9 +2274,12 @@ impl Builder {
                                 scope,
                                 file,
                                 &pending.node,
-                                pending.class_type.as_ref(),
+                                pending
+                                    .class_type
+                                    .as_ref()
+                                    .and_then(|class| class.child_node(PARAM_VALUE_ASSIGNMENT))
+                                    .as_ref(),
                                 symbol,
-                                &name,
                             ) {
                                 for &declared in &pending.symbols {
                                     self.named_types.insert(declared, reference.clone());
@@ -2314,7 +2300,7 @@ impl Builder {
                                 self.named_types.insert(
                                     declared,
                                     TypeRef {
-                                        named: symbol,
+                                        named: Some(symbol),
                                         arguments: Vec::new(),
                                     },
                                 );
@@ -3124,7 +3110,7 @@ impl Builder {
         }
         let in_bind = self.in_bind;
         self.in_bind = InBind::Instance;
-        let resolved = self.resolve_hierarchical(scope, file, node, &parsed, PathUse::Value, None);
+        let resolved = self.resolve_hierarchical(scope, file, &parsed, PathUse::Value, None);
         self.in_bind = in_bind;
         let mut reported: Vec<_> = self.diagnostics.drain(before..).collect();
         let Resolved {
@@ -4554,9 +4540,13 @@ impl Builder {
             // The reference walk of the class reports a path that does not
             // resolve; only the base binding is wanted here.
             let reported = self.diagnostics.len();
+            let typed = self.typed.len();
+            let references = self.references.len();
             let Resolved { target, .. } =
                 self.resolve_path(scope, file, path.syntax(), &parsed, PathUse::Value, None);
             self.diagnostics.truncate(reported);
+            self.typed.truncate(typed);
+            self.references.truncate(references);
             let class = match target {
                 Some(Target::Symbol(symbol)) => match self.symbols[symbol].kind {
                     SymbolKind::Element(base) => Some(base),
@@ -4924,6 +4914,7 @@ impl Builder {
                             system: false,
                             keyword: None,
                             selects: Vec::new(),
+                            assignment: None,
                         }],
                         links: Vec::new(),
                     };
@@ -5785,6 +5776,18 @@ impl Builder {
         }
     }
 
+    /// The declaration naming a class reached through a qualified scope.
+    fn class_symbol(&self, scope: ScopeId) -> Option<SymbolId> {
+        let class = &self.scopes[scope];
+        if class.kind != ScopeKind::Class {
+            return None;
+        }
+        self.scopes[class.parent?]
+            .symbols
+            .get(class.name.as_ref()?)
+            .copied()
+    }
+
     /// A class name may resolve to its declaration or to its qualified scope.
     fn require_type(&self, target: Target) -> Result<(), &'static str> {
         match target {
@@ -5811,7 +5814,7 @@ impl Builder {
         scope: ScopeId,
         file: FileId,
         value: &SyntaxNode,
-    ) -> Option<TypeActual> {
+    ) -> Option<TypeRef> {
         let argument = value
             .child_node(ARG_LIST)
             .and_then(|list| list.child_node(ARG))?;
@@ -5856,16 +5859,22 @@ impl Builder {
         &mut self,
         scope: ScopeId,
         file: FileId,
-        class_type: &SyntaxNode,
+        assignment: &SyntaxNode,
         element: ElementId,
     ) -> (Vec<(SymbolId, TypeRef)>, BTreeSet<SymbolId>) {
-        let parameters = self.class_parameters(element);
+        let parameters: Vec<_> = self
+            .class_parameters(element)
+            .into_iter()
+            .filter(|&parameter| {
+                !matches!(
+                    self.symbols[parameter].kind,
+                    SymbolKind::Param { local: true } | SymbolKind::TypeParam { local: true }
+                )
+            })
+            .collect();
         let mut arguments = Vec::new();
         let mut given = BTreeSet::new();
-        let assignment = class_type
-            .child_node(PARAM_VALUE_ASSIGNMENT)
-            .and_then(|assignment| assignment.child_node(PARAM_VALUE_LIST));
-        let Some(assignment) = assignment else {
+        let Some(assignment) = assignment.child_node(PARAM_VALUE_LIST) else {
             return (arguments, given);
         };
         let name = self.elements[element].name.clone();
@@ -5915,11 +5924,11 @@ impl Builder {
                             file,
                             value.text_range(),
                             format!(
-                                "`{name}` declares {} and its assignment gives more",
-                                if parameters.is_empty() {
-                                    "no parameter".to_owned()
-                                } else {
-                                    format!("{} parameters", parameters.len())
+                                "`{name}` has {} and its assignment gives more",
+                                match parameters.len() {
+                                    0 => "no overridable parameters".to_owned(),
+                                    1 => "1 overridable parameter".to_owned(),
+                                    count => format!("{count} overridable parameters"),
                                 }
                             ),
                         );
@@ -5930,23 +5939,26 @@ impl Builder {
             let Some(parameter) = parameter else {
                 continue;
             };
-            given.insert(parameter);
-            if !matches!(self.symbols[parameter].kind, SymbolKind::TypeParam { .. }) {
-                continue;
-            }
-            let actual = match &written {
-                Some(_) => self.check_type_actual(scope, file, &value),
-                None => self.check_type_value(scope, file, &value),
+            // An empty named assignment selects the declaration default.
+            let argument = if written.is_some() {
+                value
+                    .child_node(ARG_LIST)
+                    .and_then(|list| list.child_node(ARG))
+            } else {
+                Some(value)
             };
-            if let Some(TypeActual {
-                target: Target::Symbol(named),
-                class_type,
-            }) = actual
-            {
-                arguments.push((
-                    parameter,
-                    self.type_reference(named, class_type, scope, file),
-                ));
+            let Some(argument) = argument else {
+                continue;
+            };
+            given.insert(parameter);
+            if matches!(self.symbols[parameter].kind, SymbolKind::TypeParam { .. }) {
+                let reference = self
+                    .check_type_value(scope, file, &argument)
+                    .unwrap_or(TypeRef {
+                        named: None,
+                        arguments: Vec::new(),
+                    });
+                arguments.push((parameter, reference));
             }
         }
         (arguments, given)
@@ -5968,21 +5980,15 @@ impl Builder {
             .collect();
         for parameter in parameters {
             let declared = self.symbols[parameter].node.clone();
-            let Some(TypeActual {
-                target: Target::Symbol(named),
-                class_type,
-            }) = self.check_type_value(scope, file, &declared)
-            else {
-                continue;
-            };
-            let reference = self.type_reference(named, class_type, scope, file);
-            self.named_types.insert(parameter, reference);
+            if let Some(reference) = self.check_type_value(scope, file, &declared) {
+                self.named_types.insert(parameter, reference);
+            }
         }
     }
 
     /// What the type that names the class `symbol` denotes (IEEE 1800
-    /// §8.25): the class, with what the parameter assignment of its
-    /// `class_type` gives its type parameters. The unadorned name of a
+    /// §8.25): the class, with what its parameter assignment gives its
+    /// type parameters. The unadorned name of a
     /// class denotes its default specialization, which a class lacks when
     /// a parameter of its header has no default value: its name is then not
     /// a type, which is reported at the type.
@@ -5991,31 +5997,30 @@ impl Builder {
         scope: ScopeId,
         file: FileId,
         path: &SyntaxNode,
-        class_type: Option<&SyntaxNode>,
+        assignment: Option<&SyntaxNode>,
         symbol: SymbolId,
-        name: &str,
     ) -> Option<TypeRef> {
         let element = match &self.symbols[symbol].kind {
             SymbolKind::Element(element) => *element,
             _ => {
                 return Some(TypeRef {
-                    named: symbol,
+                    named: Some(symbol),
                     arguments: Vec::new(),
                 });
             }
         };
-        let (arguments, given) = match class_type {
-            Some(class_type) => self.class_assignment(scope, file, class_type, element),
+        let (arguments, given) = match assignment {
+            Some(assignment) => self.class_assignment(scope, file, assignment, element),
             None => (Vec::new(), BTreeSet::new()),
         };
-        let written = class_type.map_or_else(
-            || name.to_owned(),
-            |class| {
-                class
-                    .text()
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect()
+        let name = &self.symbols[symbol].name;
+        let written = assignment.map_or_else(
+            || name.clone(),
+            |assignment| {
+                format!(
+                    "{name}{}",
+                    assignment.text().replace(char::is_whitespace, "")
+                )
             },
         );
         let missing = self
@@ -6034,50 +6039,21 @@ impl Builder {
             return None;
         }
         Some(TypeRef {
-            named: symbol,
+            named: Some(symbol),
             arguments,
         })
     }
 
-    /// What the type `named` that an override gives a type parameter
-    /// denotes, for a member read through a specialization of a
-    /// parameterized class (IEEE 1800 §8.25): the class, with what the
-    /// parameter assignment of its `class_type` gives its type parameters.
-    fn type_reference(
-        &mut self,
-        named: SymbolId,
-        class_type: Option<SyntaxNode>,
-        scope: ScopeId,
-        file: FileId,
-    ) -> TypeRef {
-        let element = match &self.symbols[named].kind {
-            SymbolKind::Element(element) if self.elements[*element].kind == ElementKind::Class => {
-                *element
-            }
-            _ => {
-                return TypeRef {
-                    named,
-                    arguments: Vec::new(),
-                };
-            }
-        };
-        let arguments = match class_type {
-            Some(class_type) => self.class_assignment(scope, file, &class_type, element).0,
-            None => Vec::new(),
-        };
-        TypeRef { named, arguments }
-    }
-
     /// Checks the outer type of an override (§6.20.3): `argument` holds the
     /// data type or the expression given to a type parameter, the argument
-    /// of a `.name(value)`. Returns what the type names and the `class_type`
-    /// it is written as, when it is a type.
+    /// of a `.name(value)`. Returns the type reference including its
+    /// specialization, or an unnamed reference for a built-in or inline type.
     fn check_type_value(
         &mut self,
         scope: ScopeId,
         file: FileId,
         argument: &SyntaxNode,
-    ) -> Option<TypeActual> {
+    ) -> Option<TypeRef> {
         // A named or an inline type may be written in a `data_type` the
         // grammar wraps in another.
         let data_type = argument
@@ -6114,7 +6090,12 @@ impl Builder {
                 }
             }
         };
-        let actual = actual?;
+        let Some(actual) = actual else {
+            return data_type.map(|_| TypeRef {
+                named: None,
+                arguments: Vec::new(),
+            });
+        };
         let parsed = path::parse(&actual);
         let Resolved {
             mut target,
@@ -6142,7 +6123,17 @@ impl Builder {
             instance,
             sites,
         });
-        target.map(|target| TypeActual { target, class_type })
+        let symbol = match target? {
+            Target::Symbol(symbol) | Target::Member(symbol) => symbol,
+            Target::Scope(scope) if self.scopes[scope].kind == ScopeKind::Class => {
+                self.class_symbol(scope)?
+            }
+            _ => return None,
+        };
+        let assignment = class_type
+            .and_then(|class| class.child_node(PARAM_VALUE_ASSIGNMENT))
+            .or_else(|| parsed.segments.last()?.assignment.clone());
+        self.class_type_reference(scope, file, &actual, assignment.as_ref(), symbol)
     }
 
     /// A bare `.x` connection reads `x` in the instantiating scope (IEEE 1800
@@ -6242,6 +6233,15 @@ impl Builder {
         for select in node.child_nodes(SELECT) {
             self.walk(scope, file, &select);
         }
+        self.reference_path(scope, file, node.clone(), is_call);
+        // The specialization check reads type actuals. The ordinary walk
+        // reads value actuals and any nested expressions in the caller.
+        for assignment in node.child_nodes(PARAM_VALUE_ASSIGNMENT) {
+            self.walk(scope, file, &assignment);
+        }
+    }
+
+    fn reference_path(&mut self, scope: ScopeId, file: FileId, node: SyntaxNode, is_call: bool) {
         if self.typed.contains(&node) || node.children().any(|child| self.typed.contains(&child)) {
             return;
         }
@@ -6478,7 +6478,7 @@ impl Builder {
                 _ => match self.lookup(scope, &first.text, self.used(file, node)) {
                     Ok(symbol) if self.bound.contains_key(&symbol) => {
                         let mut resolved =
-                            self.resolve_hierarchical(scope, file, node, parsed, usage, site);
+                            self.resolve_hierarchical(scope, file, parsed, usage, site);
                         // A simple expression names its declaration, including when
                         // a different bind supplies it in each enclosing instance.
                         let declaration =
@@ -6545,7 +6545,7 @@ impl Builder {
                 },
             };
         }
-        self.resolve_hierarchical(scope, file, node, parsed, usage, site)
+        self.resolve_hierarchical(scope, file, parsed, usage, site)
     }
 
     /// A path of two names or more: its first name is searched where the
@@ -6557,7 +6557,6 @@ impl Builder {
         &mut self,
         scope: ScopeId,
         file: FileId,
-        node: &SyntaxNode,
         parsed: &Path,
         usage: PathUse,
         site: Option<InstanceId>,
@@ -6605,7 +6604,7 @@ impl Builder {
                 return Resolved::single(None, None);
             }
             _ if parsed.links.first() == Some(&Link::Scope) => {
-                Head::Lexical(self.scope_link(scope, file, node, &text, first))
+                Head::Lexical(self.scope_link(scope, file, &text, first))
             }
             _ => self.head(scope, file, &text, first, site),
         };
@@ -6743,7 +6742,22 @@ impl Builder {
             let link = parsed.links[index - 1];
             let call = usage == PathUse::Call && index == parsed.segments.len() - 1;
             let stepped = match link {
-                Link::Scope => self.step_scope(current.clone(), segment, file, text),
+                Link::Scope => {
+                    if let (Cursor::Scope(class, _), Some(assignment)) =
+                        (&current, &previous.assignment)
+                    {
+                        if let Some(symbol) = self.class_symbol(*class) {
+                            self.class_type_reference(
+                                read_in.scope,
+                                file,
+                                &previous.node,
+                                Some(assignment),
+                                symbol,
+                            );
+                        }
+                    }
+                    self.step_scope(current.clone(), segment, file, text)
+                }
                 Link::Member => {
                     self.step_member(current.clone(), segment, file, text, call, &bindings)
                 }
@@ -7942,6 +7956,7 @@ impl Builder {
             system: false,
             keyword: None,
             selects: Vec::new(),
+            assignment: None,
         };
         let mut resolved =
             Resolved::single(Some(Target::Symbol(symbol)), self.instances[site].parent);
@@ -8662,7 +8677,6 @@ impl Builder {
         &mut self,
         scope: ScopeId,
         file: FileId,
-        path: &SyntaxNode,
         text: &str,
         first: &Segment,
     ) -> Option<Cursor> {
@@ -8681,7 +8695,7 @@ impl Builder {
                     // class is not a prefix of `::`: a specialization is
                     // (§8.25.1).
                     if !self.class_parameters(element).is_empty()
-                        && path::parameter_assignment(path, first).is_none()
+                        && first.assignment.is_none()
                         && !self.written_in_class(scope, file, &first.node, element)
                     {
                         self.error(
@@ -9287,7 +9301,8 @@ impl Builder {
         if depth > 32 {
             return None;
         }
-        match &self.symbols[reference.named].kind {
+        let named = reference.named?;
+        match &self.symbols[named].kind {
             SymbolKind::Element(element) if self.elements[*element].kind == ElementKind::Class => {
                 Some((
                     self.elements[*element].scope,
@@ -9302,14 +9317,19 @@ impl Builder {
             }
             SymbolKind::Typedef { .. } => self
                 .named_types
-                .get(&reference.named)
+                .get(&named)
                 .and_then(|own| self.denoted_at(own, enclosing, depth + 1)),
-            SymbolKind::TypeParam { .. } => enclosing
-                .iter()
-                .find(|(parameter, _)| *parameter == reference.named)
-                .map(|(_, given)| given)
-                .or_else(|| self.named_types.get(&reference.named))
-                .and_then(|given| self.denoted_at(given, &[], depth + 1)),
+            SymbolKind::TypeParam { .. } => {
+                if let Some((_, given)) =
+                    enclosing.iter().find(|(parameter, _)| *parameter == named)
+                {
+                    self.denoted_at(given, &[], depth + 1)
+                } else {
+                    self.named_types
+                        .get(&named)
+                        .and_then(|default| self.denoted_at(default, enclosing, depth + 1))
+                }
+            }
             _ => None,
         }
     }
@@ -9326,20 +9346,25 @@ impl Builder {
             return reference.clone();
         }
         let replace = |found: &TypeRef| self.substituted(found, enclosing, depth + 1);
-        match &self.symbols[reference.named].kind {
+        let Some(named) = reference.named else {
+            return reference.clone();
+        };
+        match &self.symbols[named].kind {
             SymbolKind::Typedef { .. } => self
                 .named_types
-                .get(&reference.named)
+                .get(&named)
                 .map_or_else(|| reference.clone(), replace),
-            SymbolKind::TypeParam { .. } => enclosing
-                .iter()
-                .find(|(parameter, _)| *parameter == reference.named)
-                .map(|(_, given)| given)
-                .or_else(|| self.named_types.get(&reference.named))
-                .map_or_else(
-                    || reference.clone(),
-                    |given| self.substituted(given, &[], depth + 1),
-                ),
+            SymbolKind::TypeParam { .. } => {
+                if let Some((_, given)) =
+                    enclosing.iter().find(|(parameter, _)| *parameter == named)
+                {
+                    self.substituted(given, &[], depth + 1)
+                } else {
+                    self.named_types
+                        .get(&named)
+                        .map_or_else(|| reference.clone(), replace)
+                }
+            }
             _ => TypeRef {
                 named: reference.named,
                 arguments: reference

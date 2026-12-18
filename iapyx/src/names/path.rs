@@ -25,6 +25,8 @@ pub(crate) struct Segment {
     pub keyword: Option<&'static str>,
     /// The `[ ... ]` after the name.
     pub selects: Vec<SyntaxNode>,
+    /// The parameter assignment on a qualifying class name.
+    pub assignment: Option<SyntaxNode>,
 }
 
 #[derive(Clone, Debug)]
@@ -87,7 +89,13 @@ pub(crate) fn parse(node: &SyntaxNode) -> Path {
                             .is_some_and(|token| token.kind() == SYSTEM_IDENT),
                         keyword: keyword(&child),
                         selects: Vec::new(),
+                        assignment: None,
                     });
+                }
+                PARAM_VALUE_ASSIGNMENT => {
+                    if let Some(last) = path.segments.last_mut() {
+                        last.assignment = Some(child);
+                    }
                 }
                 SELECT => {
                     if let Some(last) = path.segments.last_mut() {
@@ -99,23 +107,6 @@ pub(crate) fn parse(node: &SyntaxNode) -> Path {
         }
     }
     path
-}
-
-/// The `#(...)` written after the name `segment` of a path, when the path
-/// writes one after that name.
-pub(crate) fn parameter_assignment(path: &SyntaxNode, segment: &Segment) -> Option<SyntaxNode> {
-    let mut after = false;
-    for element in path.children_with_tokens() {
-        match element {
-            SyntaxElement::Node(node) if node == segment.node => after = true,
-            SyntaxElement::Node(node) if after && node.kind() == PATH_NAME => return None,
-            SyntaxElement::Node(node) if after && node.kind() == PARAM_VALUE_ASSIGNMENT => {
-                return Some(node)
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 impl Path {

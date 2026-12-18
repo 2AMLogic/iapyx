@@ -56,14 +56,15 @@ pub(super) struct PendingType {
     pub class_type: Option<SyntaxNode>,
 }
 
-/// A named type as a declaration writes it (IEEE 1800 §8.25): the class, the
+/// A type as a declaration writes it (IEEE 1800 §8.25): the class, the
 /// typedef or the type parameter it names, and, for a class with a
 /// parameter assignment, what the assignment gives each of its type
 /// parameters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TypeRef {
-    /// The class, the typedef or the type parameter the type names.
-    pub named: SymbolId,
+    /// The class, typedef or type parameter named, or no name for a built-in
+    /// or inline type. An explicit unnamed type still overrides a default.
+    pub named: Option<SymbolId>,
     /// Each type parameter the assignment gives a type to, with that type.
     pub arguments: Vec<(SymbolId, TypeRef)>,
 }

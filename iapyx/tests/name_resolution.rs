@@ -11484,3 +11484,137 @@ fn a_parameterized_class_names_its_types_in_external_method_return_types() {
         &["`C` is a parameterized class; outside the class, `::` needs a specialization"],
     );
 }
+
+// The type actual may be qualified, and an explicit non-class type
+// overrides a class default just as another class does (§8.25).
+#[test]
+fn class_type_arguments_preserve_qualified_types_and_explicit_builtin_overrides() {
+    let classes = concat!(
+        "package pk; class D; int m; endclass endpackage\n",
+        "class D; int other; endclass\n",
+        "class C #(type T = pk::D); T x; endclass\n",
+        "class F #(type T = D); T x; endclass\n",
+    );
+    let design = resolve(&format!(
+        "{classes}module top; F #(.T(pk::D)) a; C b; C #(.T()) c; initial $display(a.x.m, b.x.m, c.x.m); endmodule\n"
+    ));
+    clean(&design);
+    let Target::Member(explicit) = target(&design, "a.x.m") else {
+        panic!("expected a class member");
+    };
+    assert_eq!(target(&design, "b.x.m"), Target::Member(explicit));
+    assert_eq!(target(&design, "c.x.m"), Target::Member(explicit));
+    assert_eq!(design.symbol(explicit).name, "m");
+    one_error(
+        &resolve(&format!(
+            "{classes}module top; C #(int) a; initial $display(a.x.m); endmodule\n"
+        )),
+        &["`x` is a variable and has no member `m`"],
+    );
+    one_error(
+        &resolve(&format!(
+            "{classes}module top; F #(int) a; initial $display(a.x.other); endmodule\n"
+        )),
+        &["`x` is a variable and has no member `other`"],
+    );
+}
+
+// A default referring to another type parameter is evaluated in the
+// specialization's bindings (§8.25).
+#[test]
+fn dependent_class_type_defaults_use_the_specialization() {
+    let classes = concat!(
+        "class D; int m; endclass\n",
+        "class E; int n; endclass\n",
+        "class B #(type V = int); V z; endclass\n",
+        "class C #(type T = D, type U = T); U x; B #(U) y; endclass\n",
+    );
+    let design = resolve(&format!(
+        "{classes}module top; C #(E) a; C b; initial $display(a.x.n, b.x.m, a.y.z.n, b.y.z.m); endmodule\n"
+    ));
+    clean(&design);
+    for (path, owner) in [
+        ("a.x.n", "E"),
+        ("b.x.m", "D"),
+        ("a.y.z.n", "E"),
+        ("b.y.z.m", "D"),
+    ] {
+        let Target::Member(member) = target(&design, path) else {
+            panic!("expected a class member");
+        };
+        assert_eq!(design.symbol(member).scope, body(&design, owner));
+    }
+    one_error(
+        &resolve(&format!(
+            "{classes}module top; C #(E) a; initial $display(a.x.m); endmodule\n"
+        )),
+        &["`x` is a variable and has no member `m`"],
+    );
+    one_error(
+        &resolve(&format!(
+            "{classes}module top; C #(int) a; initial $display(a.y.z.m); endmodule\n"
+        )),
+        &["`z` is a variable and has no member `m`"],
+    );
+}
+
+// Local parameters are skipped by ordered assignments (§8.25, §6.20.4).
+#[test]
+fn ordered_class_arguments_skip_local_parameters() {
+    let classes = concat!(
+        "class D; int m; endclass\n",
+        "class C #(localparam int L = 1, parameter type T = int); T x; endclass\n",
+    );
+    let design = resolve(&format!(
+        "{classes}module top; C #(D) a; initial $display(a.x.m); endmodule\n"
+    ));
+    clean(&design);
+    let Target::Member(member) = target(&design, "a.x.m") else {
+        panic!("expected a class member");
+    };
+    assert_eq!(design.symbol(member).scope, body(&design, "D"));
+    one_error(
+        &resolve(&format!("{classes}module top; C #(D, 2) a; endmodule\n")),
+        &["its assignment gives more"],
+    );
+}
+
+// Every explicit specialization, including a type argument and a
+// qualifier of a scoped name, must supply required parameters (§8.25).
+#[test]
+fn class_specializations_require_parameters_in_nested_types_and_scope_prefixes() {
+    let classes = concat!(
+        "class N #(int P); int m; endclass\n",
+        "class C #(type T = int); T x; endclass\n",
+        "class K #(int P = 1); endclass\n",
+        "package pk; class Q #(int P); endclass endpackage\n",
+    );
+    for declaration in [
+        "C #(N) a;",
+        "C #(N#()) a;",
+        "N #(.P()) a;",
+        "int x = N#()::P;",
+        "int x = N#(.P())::P;",
+    ] {
+        let design = resolve(&format!("{classes}module top; {declaration} endmodule\n"));
+        one_error(
+            &design,
+            &["`N` has no default specialization: parameter `P` has no default value"],
+        );
+    }
+    one_error(
+        &resolve(&format!(
+            "{classes}module top; int x = pk::Q#()::P; endmodule\n"
+        )),
+        &["`Q` has no default specialization: parameter `P` has no default value"],
+    );
+    one_error(
+        &resolve(&format!(
+            "{classes}module top; int x = K#(.BAD(2))::P; endmodule\n"
+        )),
+        &["parameter `BAD` is not declared by `K`"],
+    );
+    clean(&resolve(&format!(
+        "{classes}module top; C #(N#(2)) a; N #(.P(2)) b; int x = N#(2)::P; int y = K#(.P())::P; int z = pk::Q#(2)::P; initial $display(a.x.m, b.m); endmodule\n"
+    )));
+}
