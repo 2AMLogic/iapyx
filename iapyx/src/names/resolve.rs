@@ -952,6 +952,44 @@ struct Selection {
     parents: Vec<ScopeId>,
     // All instances of a cell are selected by more specific instance rules.
     shadowed: bool,
+    // What the whole configuration binds to another definition.
+    rebound: std::rc::Rc<Rebound>,
+}
+
+/// What a configuration binds to a definition other than the declared one
+/// (§33.4.1): a hierarchical identifier in an override value that passes
+/// through such an instance would name a parameter of the other definition.
+#[derive(Default)]
+struct Rebound {
+    /// Cells a cell clause binds to another cell.
+    cells: BTreeSet<ElementId>,
+    /// Names of instances an instance clause binds to another cell. An
+    /// instance clause names a path, and only its last name is kept.
+    instances: BTreeSet<String>,
+}
+
+impl ConfigBindings {
+    fn rebound(&self) -> Rebound {
+        fn collect(rule: &InstanceRules, name: Option<&str>, found: &mut BTreeSet<String>) {
+            if let Some(name) = name.filter(|_| rule.selected && rule.bound.is_some()) {
+                found.insert(name.to_owned());
+            }
+            for (name, child) in &rule.children {
+                collect(child, Some(name), found);
+            }
+        }
+        let mut instances = BTreeSet::new();
+        collect(&self.instances, None, &mut instances);
+        Rebound {
+            cells: self
+                .cells
+                .iter()
+                .filter(|(declared, bound)| declared != bound)
+                .map(|(&declared, _)| declared)
+                .collect(),
+            instances,
+        }
+    }
 }
 
 /// Instance clauses indexed by their path from a design top. A rule may keep
@@ -3437,6 +3475,7 @@ impl Builder {
         let mut bindings = ConfigBindings::default();
         let mut instance_clauses = Vec::new();
         let mut cell_overrides = Vec::new();
+        let mut instance_overrides = Vec::new();
         for clause in &clauses {
             match clause.first_token().map(|token| token.kind()) {
                 Some(KW_default) => {
@@ -3628,8 +3667,15 @@ impl Builder {
                 rule.bound = bound;
             }
             if let Some(use_clause) = clause.child_node(CONFIG_USE) {
-                self.config_overrides(bound, selected, &use_clause, file, scope);
+                instance_overrides.push((bound, selected, use_clause));
             }
+        }
+        // Names in override values are read once every clause is known: the
+        // definition an instance has depends on all of them (§33.4.1).
+        let rebound = std::rc::Rc::new(bindings.rebound());
+        for (bound, mut selected, use_clause) in instance_overrides {
+            selected.rebound = rebound.clone();
+            self.config_overrides(bound, selected, &use_clause, file, scope);
         }
         for (bound, cell, use_clause) in cell_overrides {
             let parents = match cell {
@@ -3640,6 +3686,7 @@ impl Builder {
                 shadowed: parents.is_none(),
                 parents: parents.unwrap_or_default(),
                 cell,
+                rebound: rebound.clone(),
             };
             self.config_overrides(bound, selected, &use_clause, file, scope);
         }
@@ -4135,7 +4182,7 @@ impl Builder {
             parents => parents.to_vec(),
         };
         self.config_name(&parents, selected.cell, file, node, |this, read_in| {
-            this.config_path_in(read_in, file, node, &parsed)
+            this.config_path_in(read_in, file, node, &parsed, &selected.rebound)
         });
     }
 
@@ -4143,8 +4190,33 @@ impl Builder {
     /// starting in `read_in` (IEEE 1800 §33.4.3): it names a parameter and
     /// not another declaration, and does not resolve through an arrayed
     /// instance or a generate block.
-    fn config_path_in(&mut self, read_in: ScopeId, file: FileId, node: &SyntaxNode, parsed: &Path) {
+    fn config_path_in(
+        &mut self,
+        read_in: ScopeId,
+        file: FileId,
+        node: &SyntaxNode,
+        parsed: &Path,
+        rebound: &Rebound,
+    ) {
         let text = parsed.text();
+        if let Some(name) = self.rebound_instance(read_in, parsed, rebound) {
+            self.error(
+                file,
+                node.text_range(),
+                format!(
+                    "`{text}` passes through the instance `{name}`, which the configuration binds to another definition: iapyx does not resolve a hierarchical identifier in an override through a bound instance (§33.4.3)"
+                ),
+            );
+            self.references.push(Reference {
+                node: node.clone(),
+                scope: read_in,
+                file,
+                target: None,
+                instance: None,
+                sites: Vec::new(),
+            });
+            return;
+        }
         let Resolved {
             target,
             instance,
@@ -4183,6 +4255,43 @@ impl Builder {
             instance,
             sites,
         });
+    }
+
+    /// The first instance a hierarchical identifier read starting in
+    /// `read_in` passes through, among the declared hierarchy, that the
+    /// configuration binds to another definition. An instance clause is
+    /// matched by its last name, so an unrelated instance of that name can
+    /// be reported too.
+    fn rebound_instance(
+        &self,
+        read_in: ScopeId,
+        parsed: &Path,
+        rebound: &Rebound,
+    ) -> Option<String> {
+        if rebound.cells.is_empty() && rebound.instances.is_empty() {
+            return None;
+        }
+        let (_, through) = parsed.segments.split_last()?;
+        let first = through.first()?;
+        let mut symbol = std::iter::successors(Some(read_in), |&id| self.scopes[id].parent)
+            .find_map(|id| self.scopes[id].symbols.get(&first.text).copied())?;
+        for (index, segment) in through.iter().enumerate() {
+            let SymbolKind::Instance {
+                target: Some(target),
+                gate: false,
+            } = self.symbols[symbol].kind
+            else {
+                return None;
+            };
+            if rebound.instances.contains(&segment.text) || rebound.cells.contains(&target) {
+                return Some(segment.text.clone());
+            }
+            let next = parsed.segments.get(index + 1)?;
+            symbol = *self.scopes[self.elements[target].scope]
+                .symbols
+                .get(&next.text)?;
+        }
+        None
     }
 
     /// What an override name denotes when it resolves to a non-parameter.
@@ -4298,6 +4407,16 @@ impl Builder {
         }
     }
 
+    /// Whether `scope`, written in `owner`, is elaborated in an instance of
+    /// it: a generate block no conditional or case took, or a loop that
+    /// runs no iteration, has no instance in the static instance tree
+    /// (IEEE 1800 clause 27). An element no instance of the tree is of, as
+    /// one only a configuration binds, has nothing to tell its scopes apart.
+    fn generate_scope_active(&self, owner: ElementId, scope: ScopeId) -> bool {
+        let root = self.elements[owner].scope;
+        scope == root || self.sites_of[root].is_empty() || !self.sites_of[scope].is_empty()
+    }
+
     /// The declaring scopes of instances of `cell` below the design tops,
     /// except instances selected by a more specific instance rule (§33.4.1).
     /// A declaration can be reached by several paths, only some of which
@@ -4342,6 +4461,11 @@ impl Builder {
                     continue;
                 };
                 if self.element_of(symbol.scope) != Some(owner) {
+                    continue;
+                }
+                // An instance in a generate scope no instance of its element
+                // elaborates does not exist, nor do the instances below it.
+                if !self.generate_scope_active(owner, symbol.scope) {
                     continue;
                 }
                 // Instance paths name instances directly in their element.

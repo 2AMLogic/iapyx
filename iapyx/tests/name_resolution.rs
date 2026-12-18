@@ -6582,6 +6582,94 @@ fn a_cell_override_recognizes_only_the_enclosing_generate_loop_index_as_a_parame
 }
 
 #[test]
+fn a_cell_override_reads_only_the_parents_of_instances_that_are_elaborated() {
+    let program = concat!(
+        "module top; parameter SIZE=2; leaf a(); mid m(); if (0) begin : g logic SIZE; leaf c(); end endmodule\n",
+        "module mid; parameter SIZE=3; leaf b(); endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; cell leaf use leaf.W(SIZE); endconfig\n",
+    );
+    clean(&resolve(program));
+    let unselected_case = program.replace(
+        "if (0) begin : g logic SIZE; leaf c(); end",
+        "case (1) 0: begin : g logic SIZE; leaf c(); end default: ; endcase",
+    );
+    clean(&resolve(&unselected_case));
+    let no_iterations = program.replace("if (0) begin", "for (genvar i=0; i<0; i++) begin");
+    clean(&resolve(&no_iterations));
+    // The same declarations are read once the block is elaborated.
+    for enabled in [
+        program.replace("if (0)", "if (1)"),
+        unselected_case.replace("case (1) 0:", "case (0) 0:"),
+        no_iterations.replace("i<0", "i<1"),
+    ] {
+        error_at(
+            &enabled,
+            4,
+            "SIZE)",
+            &["is a variable", "generate block `g`"],
+        );
+    }
+}
+
+#[test]
+fn an_override_value_does_not_pass_through_an_instance_the_configuration_binds() {
+    let program = concat!(
+        "module top; empty s(); leaf a(); mid m(); endmodule\n",
+        "module mid; sized s(); leaf b(); endmodule\n",
+        "module empty; endmodule\n",
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; instance top.s use sized; cell leaf use leaf.W(s.SIZE); endconfig\n",
+    );
+    // Neither the declared hierarchy nor the bound one is read for the value.
+    an_error_at(
+        program,
+        6,
+        "s.SIZE",
+        &[
+            "passes through the instance `s`",
+            "binds to another definition",
+        ],
+    );
+    // A binding that removes the parameter is reported alike.
+    let removed = program
+        .replace("empty s(); leaf a", "sized s(); leaf a")
+        .replace("use sized;", "use empty;");
+    an_error_at(
+        &removed,
+        6,
+        "s.SIZE",
+        &[
+            "passes through the instance `s`",
+            "through a bound instance",
+        ],
+    );
+    // So is a binding by a cell clause, and one written after the override.
+    let by_cell = program.replace("instance top.s use sized;", "cell empty use sized;");
+    an_error_at(&by_cell, 6, "s.SIZE", &["passes through the instance `s`"]);
+    // An instance clause's own value is read after every rule is known.
+    let instance_value = concat!(
+        "module top; empty s(); leaf a(); endmodule\n",
+        "module empty; endmodule\n",
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "config cfg; design top; instance top.a use .W(s.SIZE); instance top.s use sized; endconfig\n",
+    );
+    an_error_at(
+        instance_value,
+        5,
+        "s.SIZE",
+        &["passes through the instance `s`"],
+    );
+    // Without a binding, the declared hierarchy is read.
+    let unbound = program
+        .replace(" instance top.s use sized;", "")
+        .replace("empty s(); leaf a", "sized s(); leaf a");
+    clean(&resolve(&unbound));
+}
+
+#[test]
 fn a_hierarchical_identifier_in_an_override_names_a_design_parameter() {
     let program = concat!(
         "parameter UNIT_IDX = 1;\n",
