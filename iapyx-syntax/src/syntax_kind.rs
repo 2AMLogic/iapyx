@@ -762,7 +762,9 @@ pub enum SyntaxKind {
     WITH_CLAUSE,
     /// `let name ( ports ) = expression ;` (§11.12).
     LET_DECL,
-    /// `bind scope [ : instance [range] ] target [ ( connections ) ] ;` (§23.11).
+    /// `bind target [ : target {, target} ] instantiation ;`, where a target
+    /// is a scope or an instance and the instantiation is an
+    /// `INSTANTIATION` without its `;` (§23.11).
     BIND_DECL,
 
     // ---- nodes of the verification half of IEEE 1800, a production of

@@ -287,7 +287,9 @@ impl Builder {
                     name: decl.name.clone(),
                     array: decl.array,
                 };
-                let child_body = if decl.node.kind() == DECL_ITEM {
+                // An instance a bind declares is written in another
+                // definition than the one the plan repeats.
+                let child_body = if self.bound.contains(&symbol) || decl.node.kind() == DECL_ITEM {
                     defaults.get(&child)
                 } else {
                     body.and_then(|body| body.children.get(&decl.node.text_range()))
