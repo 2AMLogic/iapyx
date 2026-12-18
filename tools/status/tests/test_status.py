@@ -1,4 +1,6 @@
+import json
 import re
+import shutil
 import subprocess
 import tomllib
 import unittest
@@ -64,14 +66,12 @@ class SuiteTest(StatusCase):
         table_ = summary(self.written())
         self.assertEqual(table_[f"Corpus: under {self.icarus}"], ["1 of 1", "reference"])
         self.assertEqual(table_["Corpus: designs completing under iapyx"], ["0 of 1", "—"])
-        self.assertEqual(
-            table_[f"Suite: simulation stage under {self.icarus}"],
-            ["206 of 307", "reference"],
-        )
-        self.assertEqual(
-            table_[f"Suite: simulation stage under {self.verilator}"],
-            ["294 of 307", "reference"],
-        )
+        for name, title in (("iverilog", self.icarus), ("verilator", self.verilator)):
+            data = json.loads((REPO / "tools" / "conformance" / "baselines" / f"{name}.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                table_[f"Suite: simulation stage under {title}"],
+                [f"{data['outcomes']['pass']} of {len(data['tests'])}", "reference"],
+            )
 
     def test_the_record_carries_what_was_measured(self):
         self.write()
@@ -148,6 +148,54 @@ class SuiteTest(StatusCase):
         result = self.write("--revision", head, GIT_DIR=str(other))
         self.assertEqual(result.returncode, 10, result.stderr)
         self.assertEqual(record(self.written()), before)
+
+    def test_a_measurement_back_at_the_published_report_is_unchanged_against_it(self):
+        # The workflow measures against the report on main. Main publishes 2/3,
+        # a pending report moves to 3/3, then the measurement returns to 2/3:
+        # that run must exit 10, which is what makes the workflow withdraw the
+        # pending report.
+        published = self.tmp / "published.md"
+        first = self.status("--out", published)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        pending = self.tmp / "pending.md"
+        second = self.status("--out", pending, "--previous", published, FAKE_IAPYX_REFUSE="*-bad.*")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("3 of 3 tests passed", pending.read_text(encoding="utf-8"))
+        returned = self.tmp / "returned.md"
+        third = self.status("--out", returned, "--previous", published)
+        self.assertEqual(third.returncode, 10, third.stderr)
+        self.assertFalse(returned.exists())
+
+    def test_a_baseline_only_change_moves_the_report_and_is_what_it_shows(self):
+        baselines = self.tmp / "baselines"
+        shutil.copytree(REPO / "tools" / "conformance" / "baselines", baselines)
+        was = json.loads((baselines / "iverilog.json").read_text(encoding="utf-8"))
+        self.assertEqual(self.write(IAPYX_STATUS_BASELINES=str(baselines)).returncode, 0)
+        shown = f"{was['outcomes']['pass']} of {len(was['tests'])}"
+        self.assertEqual(summary(self.written())[f"Suite: simulation stage under {self.icarus}"][0], shown)
+        self.assertEqual(record(self.written())["baselines"]["icarus"], shown)
+        was["outcomes"]["pass"] += 1
+        (baselines / "iverilog.json").write_text(json.dumps(was), encoding="utf-8")
+        result = self.write(IAPYX_STATUS_BASELINES=str(baselines))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        moved = f"{was['outcomes']['pass']} of {len(was['tests'])}"
+        self.assertEqual(summary(self.written())[f"Suite: simulation stage under {self.icarus}"][0], moved)
+        self.assertEqual(record(self.written())["baselines"]["icarus"], moved)
+
+    def test_a_format_1_report_without_baselines_is_regenerated(self):
+        self.write()
+        old = self.written()
+        data = record(old)
+        del data["baselines"]
+        start = old.index("<!-- iapyx-status")
+        end = old.index("\n-->", start)
+        previous = self.tmp / "old.md"
+        previous.write_text(
+            old[: start + len("<!-- iapyx-status")] + "\n" + json.dumps(data) + old[end:], encoding="utf-8"
+        )
+        result = self.status("--out", self.out, "--previous", previous)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("baselines", record(self.written()))
 
     def test_the_previous_report_can_be_another_file(self):
         self.write()
@@ -316,6 +364,32 @@ class CorpusTest(StatusCase):
         text = self.written()
         self.assertEqual(rows(text, self.header())["tiny"][1:3], ["completes", "not run → completes"])
         self.assertEqual(summary(text)["Corpus: designs completing under iapyx"], ["1 of 1", "+1 complete"])
+
+    def test_a_corpus_command_can_ask_for_the_top_module_and_the_name(self):
+        config = self.config
+        config.write_text(
+            'schema = 1\n\n[corpus.verilog]\n'
+            f'build = "{self.simulator} -o {{work}}/a.out -s {{top}} -N {{name}} {{sources}}"\n'
+            'run = "{work}/a.out"\n',
+            encoding="utf-8",
+        )
+        self.entries("tiny")
+        result = self.write()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_corpus_placeholder_with_no_value_is_refused_when_the_config_is_read(self):
+        for name in ("file", "tool_flags"):
+            with self.subTest(name=name):
+                self.config.write_text(
+                    'schema = 1\n\n[corpus.verilog]\n'
+                    f'build = "{self.simulator} -o {{work}}/a.out {{{name}}}"\n'
+                    'run = "{work}/a.out"\n',
+                    encoding="utf-8",
+                )
+                self.entries("tiny")
+                result = self.write()
+                self.assertEqual(result.returncode, 3)
+                self.assertIn(f"{{{name}}} has no value here", result.stderr)
 
     def test_a_verilog_command_that_cannot_be_run_is_an_environment_error(self):
         write_config(self.config, [], corpus=self.tmp / "bin" / "nowhere")

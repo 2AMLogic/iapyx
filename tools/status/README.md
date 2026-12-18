@@ -38,7 +38,8 @@ else `status.toml` next to the script), `--manifest PATH` the corpus manifest
 (`IAPYX_CORPUS_MANIFEST`, else `corpus/manifest.toml`) and `--timeout SECONDS`
 the limit of each build and run of a design (default: 600). The runner's own
 variables apply, `IAPYX_CONFORMANCE_HOME` and `IAPYX_CONFORMANCE_PIN` among
-them; the tests use them.
+them; the tests use them, and `IAPYX_STATUS_BASELINES` names another
+directory of reference baselines.
 
 ## What is measured
 
@@ -65,8 +66,12 @@ them; the tests use them.
 
 A command template may use the suite runner's placeholders (`{file}`,
 `{sources}`, `{include}`, `{defines}`, `{work}`, ...) and `{target}`, cargo's
-target directory: `target/`, or `CARGO_TARGET_DIR` when it is set. The report
-records the template as written, never the path it resolved to on a machine,
+target directory. A corpus command is given `{sources}`, `{include}`,
+`{defines}`, `{top}` (the manifest's top module), `{name}` and `{work}`; `{file}`
+and `{tool_flags}` have no value for a design and are refused when the
+configuration is read. The reference counts are part of the record, so a
+changed baseline moves the report. `{target}` is `target/`, or
+`CARGO_TARGET_DIR` when it is set. The report records the template as written, never the path it resolved to on a machine,
 so a report made elsewhere compares equal.
 
 ## The change since the previous report
@@ -104,7 +109,10 @@ after every push to `main` and by hand. It fetches the suite, builds iapyx,
 runs `tools/status/status` and, when the report moved, commits it to the
 `status/report` branch and opens one pull request for it, labelled
 `loom:review-requested` so the normal review and merge path publishes it; a
-pull request already open for the branch is updated in place. A push that
+pull request already open for the branch is updated in place. When a later
+run measures what the report on `main` already says (a revert, say), the
+pending pull request is obsolete: the job closes it and deletes the branch, so
+it cannot publish a number `main` no longer has. A push that
 changes nothing but `docs/status.md`, the merge of that pull request, does
 not run the job again. The tests run with the other tools' tests in
 [`oracles.yml`](../../.github/workflows/oracles.yml), on every pull request.

@@ -239,6 +239,9 @@ fn the_pass_rate_report_is_regenerated_on_main_and_publishes_through_a_pull_requ
         "tools/conformance/conformance fetch",
         "tools/status/status --out docs/status.md",
         "loom:review-requested",
+        "steps.report.outputs.moved == 'false'",
+        "gh pr close",
+        "git push origin --delete status/report",
     ] {
         assert!(text.contains(step), "the workflow has no `{step}`");
     }

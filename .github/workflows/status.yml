@@ -3,8 +3,9 @@
 # with the change since the previous report. The report reaches main through a
 # pull request, which the repository's required checks gate, so the job pushes
 # the report to the status/report branch and opens or updates one pull request
-# for it. A push that changes nothing but the report does not run the job
-# again. tools/status/README.md says how the commands measured are chosen.
+# for it; when the measurement returns to the published report, the pending
+# one is closed and its branch deleted. A push that changes nothing but the
+# report does not run the job again. tools/status/README.md says how the commands measured are chosen.
 name: status
 
 on:
@@ -97,6 +98,23 @@ jobs:
             gh pr create --base main --head status/report \
               --title "docs(status): regenerate the pass-rate report" \
               --body-file "$RUNNER_TEMP/body.md" --label loom:review-requested
+          fi
+
+      - name: Withdraw a pending report that main no longer measures
+        if: steps.report.outputs.moved == 'false' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.STATUS_TOKEN || github.token }}
+        run: |
+          # The measurement is back at the published report, so a report still
+          # waiting on status/report is obsolete: merging it would publish a
+          # number main no longer has. Deleting its branch closes its pull request.
+          gh auth setup-git
+          if git ls-remote --exit-code --heads origin status/report >/dev/null; then
+            number=$(gh pr list --head status/report --state open --json number --jq '.[0].number // empty')
+            if [ -n "$number" ]; then
+              gh pr close "$number" --comment "Closed by the \`status\` workflow: the measurement of \`${{ github.sha }}\` equals the report on \`main\`, so this report is obsolete. Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            fi
+            git push origin --delete status/report
           fi
 
       - name: Say when the report waits for a pull request

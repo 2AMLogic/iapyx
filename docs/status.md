@@ -93,7 +93,7 @@ tools/status/status --out docs/status.md
 
 <!-- iapyx-status
 {
-"format": 1, "kind": "iapyx-status", "revision": "75adbad0bfa2f38578f23765ac09754f3f351a1b", "date": "2026-12-15", "suite": {"name": "sv-tests", "revision": "ba02493469aec57e6706c736c126a892e319b785", "licence": "ISC"}, "references": {"icarus": "Icarus Verilog 13.0", "verilator": "Verilator 5.054"},
+"format": 1, "kind": "iapyx-status", "revision": "75adbad0bfa2f38578f23765ac09754f3f351a1b", "date": "2026-12-15", "suite": {"name": "sv-tests", "revision": "ba02493469aec57e6706c736c126a892e319b785", "licence": "ISC"}, "references": {"icarus": "Icarus Verilog 13.0", "verilator": "Verilator 5.054"}, "baselines": {"icarus": "206 of 307", "verilator": "294 of 307"},
 "stages": {
 "preprocessing": {"command": "{target}/debug/iapyx-preproc -o {work}/pp.v -I{include} -D{defines} {file}", "outcomes": {"pass": 100, "fail": 0, "unsupported": 0, "timeout": 0}, "selected": 100},
 "parsing": {"command": null, "selected": 774},

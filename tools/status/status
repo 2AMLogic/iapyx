@@ -29,12 +29,17 @@ CONFIG = HERE / "status.toml"
 REPORT = ROOT / "docs" / "status.md"
 CONFORMANCE = ROOT / "tools" / "conformance" / "conformance"
 PINS = ROOT / "tools" / "oracle" / "pins.toml"
-BASELINES = ROOT / "tools" / "conformance" / "baselines"
+BASELINES = Path(
+    os.environ.get("IAPYX_STATUS_BASELINES") or ROOT / "tools" / "conformance" / "baselines"
+)
 FORMAT = 1
 KIND = "iapyx-status"
 MARKER = "<!-- iapyx-status"
 CLOSE = "-->"
 TARGET = "{target}"
+# The placeholders a corpus command can be given: the design has no single
+# `{file}` and the manifest carries no per-tool flags.
+CORPUS_PLACEHOLDERS = ("sources", "include", "defines", "top", "name", "work")
 # A reference: the section of pins.toml that pins it, its name in a report
 # and the file its suite baseline is kept in.
 REFERENCES = {
@@ -46,7 +51,7 @@ COMPLETES = "completes"
 FAILS = "fails"
 NOT_RUN = "not run"
 NONE = "—"
-HEAD = ("format", "kind", "revision", "date", "suite", "references")
+HEAD = ("format", "kind", "revision", "date", "suite", "references", "baselines")
 VOLATILE = ("revision", "date")
 
 # Outside the range an unhandled exception (1) or a usage error (2) can take.
@@ -92,15 +97,23 @@ def command_text(template):
     return template.replace(TARGET, target_dir())
 
 
-def template(value, where, key):
+def template(value, where, key, allowed=None):
     """A command template: a non-empty string whose placeholders are the
-    suite runner's, or `{target}`."""
+    suite runner's, or `{target}`; `allowed` narrows them to those the
+    caller can supply."""
     if not isinstance(value, str) or not value.strip():
         raise StatusError(EXIT_CONFIG, f"{where}: {key} must be a command template")
     try:
         SUITE.expand(value.replace(TARGET, "target"), SUITE.PROBE)
     except SUITE.ConformanceError as err:
         raise StatusError(EXIT_CONFIG, f"{where}: {err.message}") from err
+    if allowed is not None:
+        for name in SUITE.PLACEHOLDER.findall(value.replace(TARGET, "")):
+            if name not in allowed:
+                raise StatusError(
+                    EXIT_CONFIG,
+                    f"{where}: {{{name}}} has no value here; expected one of {', '.join(allowed)}",
+                )
     return value
 
 
@@ -147,7 +160,7 @@ def load_config(text):
         )
     bench = (
         {
-            key: template(verilog[key], "[corpus.verilog] in status.toml", key)
+            key: template(verilog[key], "[corpus.verilog] in status.toml", key, CORPUS_PLACEHOLDERS)
             for key in ("build", "run")
         }
         if verilog is not None
@@ -197,6 +210,12 @@ def baseline(name):
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
     return f"{data['outcomes']['pass']} of {len(data['tests'])}"
+
+
+def baselines():
+    """Each reference's baseline count, for the record: only those with one."""
+    counts = {name: baseline(name) for name in REFERENCES}
+    return {name: count for name, count in counts.items() if count}
 
 
 def run_stage(stage, target, work):
@@ -281,6 +300,8 @@ def run_design(design, bench, home, timeout, work):
         "sources": [str(path / source) for source in design["sources"]],
         "include": [str(path / include) for include in design.get("includes", [])],
         "defines": list(design.get("defines", [])),
+        "top": design["top"],
+        "name": design["name"],
         "work": str(scratch),
     }
     record = {"iapyx": COMPLETES}
@@ -454,7 +475,7 @@ def summary_rows(record, before):
     for name, title in record["references"].items():
         rows.append([f"Corpus: under {title}", f"{recorded(designs, name)} of {total}", "reference"])
     for name, title in record["references"].items():
-        count = baseline(name)
+        count = record["baselines"].get(name)
         if count:
             rows.append([f"Suite: simulation stage under {title}", count, "reference"])
     return rows
@@ -679,6 +700,7 @@ def run(args):
         "date": date,
         "suite": suite_pin(),
         "references": references(),
+        "baselines": baselines(),
         "stages": stages,
         "clauses": clauses,
         "designs": designs,
