@@ -8243,19 +8243,18 @@ fn a_bind_instantiation_clashes_with_a_name_of_its_target() {
         &["`s` clashes with a variable in the module name space of `cpu`: a bind instantiation shall not introduce an instance name that clashes with another name there (§23.11)"],
     );
     assert!(!has_instance(&design, "top.c.s"));
-    // An instance two directives introduce into the same scope clashes with
-    // the first, though they bind into different instances of it.
+    // A clash in one target does not prevent placement in another.
     let design = resolve(concat!(
         "module sub(input x); endmodule\n",
         "module cpu; logic a; endmodule\n",
-        "module top; cpu c1(), c2(); bind c1 sub s(a); bind c2 sub s(a); endmodule\n",
+        "module top; cpu c1(), c2(); bind c1 sub s(a); bind cpu: c1, c2 sub s(a); endmodule\n",
     ));
     one_error(
         &design,
-        &["t.sv:3:59: error: `s` clashes with an instance in the module name space of `cpu`"],
+        &["`s` clashes with an instance in the module name space of `cpu`"],
     );
     assert!(has_instance(&design, "top.c1.s"));
-    assert!(!has_instance(&design, "top.c2.s"));
+    assert!(has_instance(&design, "top.c2.s"));
 }
 
 #[test]
@@ -8515,14 +8514,12 @@ fn a_target_instance_is_read_as_a_hierarchical_name_written_at_the_directive() {
         );
         assert!(!has_instance(&design, "top.c.x"));
     }
-    // Through a generate block, as an element of an instance array and as
-    // the whole array; the second form names one instance, so the list is
-    // that of the first form.
+    // Through a generate block and as a whole instance array.
     let design = resolve(concat!(
         "module sub(input x); endmodule\n",
         "module cpu; logic a; endmodule\n",
         "module top; cpu c[2](); if (1) begin : g cpu u(); end\n",
-        "  bind cpu: g.u, c[1], c sub s(a);\n",
+        "  bind cpu: g.u, c sub s(a);\n",
         "endmodule\n",
     ));
     clean(&design);
@@ -8655,6 +8652,116 @@ fn a_directive_in_an_element_bound_into_one_instance_is_read_in_that_instance() 
 }
 
 #[test]
+fn a_bind_processes_readers_created_by_later_directives() {
+    let reader = "module reader; bind c sub s(); endmodule";
+    let top = "module top; cpu c(); reader r(); holder h(); bind h reader extra(); endmodule";
+    for modules in [[reader, top], [top, reader]] {
+        let design = resolve(&format!(
+            "module cpu; endmodule\nmodule sub; endmodule\nmodule holder; cpu c(); endmodule\n{}",
+            modules.join("\n")
+        ));
+        clean(&design);
+        for path in ["top.c.s", "top.h.extra", "top.h.c.s"] {
+            assert!(has_instance(&design, path), "{path}");
+        }
+        assert_eq!(read_in_instances(&design, "c"), ["top.h.extra", "top.r"]);
+    }
+}
+
+#[test]
+fn disjoint_bind_targets_can_declare_the_same_name() {
+    for prefix in ["", "cpu: "] {
+        let design = resolve(&format!(
+            "module left; wire x; endmodule\nmodule right; wire y; endmodule\nmodule cpu; endmodule\n\
+             module top; cpu a(), b(); bind {prefix}a left s(); bind {prefix}b right s();\n\
+             wire x = a.s.x; wire y = b.s.y; endmodule"
+        ));
+        clean(&design);
+        for (path, module) in [("top.a.s", "left"), ("top.b.s", "right")] {
+            assert_eq!(
+                design.instance(instance_at(&design, path)).element,
+                Some(element(&design, module))
+            );
+        }
+    }
+    // The second declaration has its own connections as well as its own type.
+    let design = resolve(concat!(
+        "interface bus; endinterface\nmodule sub(bus p); endmodule\n",
+        "module cpu; bus good(); endmodule\nmodule top; cpu a(), b();\n",
+        "bind a sub s(good); bind b sub s(42); endmodule",
+    ));
+    one_error(&design, &["`42` is not an interface instance"]);
+}
+
+#[test]
+fn repeated_bind_targets_place_each_child_once() {
+    for directives in [
+        "module top; cpu c(); bind cpu: c, c sub s(); endmodule",
+        "module binder; bind top.c sub s(); endmodule module top; binder p(), q(); cpu c(); endmodule",
+    ] {
+        let design = resolve(&format!(
+            "module sub; wire y; endmodule\nmodule cpu; endmodule\n{directives}\n\
+             module probe; wire y = top.c.s.y; endmodule"
+        ));
+        clean(&design);
+        let children = (0..design.instances().len())
+            .filter(|&id| design.instance_path(id) == ["top", "c", "s"]);
+        assert_eq!(children.count(), 1);
+    }
+}
+
+#[test]
+fn an_indexed_bind_target_reports_the_select_without_placing_a_child() {
+    for prefix in ["", "cpu: "] {
+        for (index, expected) in [
+            ("I", "indexed bind target"),
+            ("MISSING", "`MISSING` is not declared"),
+        ] {
+            for path in [
+                format!("c[{index}]"),
+                format!("h[{index}].u"),
+                format!("g[{index}].u"),
+            ] {
+                let source = format!(
+                    "module sub; endmodule\nmodule cpu; endmodule\nmodule holder; cpu u(); endmodule\n\
+                     module top; parameter I = 0; cpu c[2](); holder h[2]();\n\
+                     for (genvar n = 0; n < 2; n++) begin : g cpu u(); end\n\
+                     bind {prefix}{path} sub s(); endmodule"
+                );
+                let design = resolve(&source);
+                let at = if index == "I" { "[" } else { "MISSING" };
+                let column = source.lines().last().unwrap().find(at).unwrap() + 1;
+                one_error(&design, &[&format!("t.sv:6:{column}: error:"), expected]);
+                assert!(design
+                    .instances()
+                    .iter()
+                    .all(|instance| instance.name != "s"));
+                if index == "I" {
+                    assert!(matches!(target(&design, "I"), Target::Symbol(_)));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bound_checker_name_is_visible_only_in_its_targets() {
+    let design = resolve(concat!(
+        "checker prop; endchecker\nmodule cpu; endmodule\n",
+        "module top; cpu a(), b(); bind a prop s(); initial $display(a.s, b.s); endmodule"
+    ));
+    one_error(&design, &["`s` is not an instance in `b`", "b.s"]);
+    assert!(
+        matches!(target(&design, "a.s"), Target::Symbol(id) if matches!(design.symbol(id).kind, SymbolKind::CheckerInstance { .. }))
+    );
+    let design = resolve(concat!(
+        "checker prop; endchecker\nmodule cpu; initial $display(s); endmodule\n",
+        "module top; cpu a(), b(); bind a prop s(); endmodule",
+    ));
+    one_error(&design, &["`s` is not declared in the instance `top.b`"]);
+}
+
+#[test]
 fn the_instances_a_bind_places_are_in_the_order_of_the_tree() {
     let design = resolve(concat!(
         "module sub(input x); endmodule\n",
@@ -8695,6 +8802,7 @@ fn a_bind_does_not_bind_underneath_another_bind_instantiation() {
             "t.sv:5:1: error: a bind statement shall not bind an instantiation underneath the scope of another bind instantiation (§23.11)",
         ],
     );
+    assert!(!has_instance(&design, "top.c.s.x"));
     // A directive written in a module that is bound is read where it binds.
     let design = resolve(concat!(
         "module sub; endmodule\nmodule other; endmodule\nmodule cpu; endmodule\n",

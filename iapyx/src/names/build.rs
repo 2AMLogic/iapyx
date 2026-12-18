@@ -122,6 +122,15 @@ pub(super) struct PendingBind {
     pub placed: Placed,
 }
 
+/// A name introduced by one or more bind declarations in the same element.
+#[derive(Default)]
+pub(super) struct BoundName {
+    pub declarations: HashMap<(FileId, TextRange), SymbolId>,
+    /// Which declaration occupies the name in each target instance. Includes
+    /// checkers, which have no child in the static instance tree.
+    pub at: HashMap<InstanceId, SymbolId>,
+}
+
 pub(crate) struct Builder {
     pub files: Vec<File>,
     pub unit: ScopeId,
@@ -195,17 +204,13 @@ pub(crate) struct Builder {
     pub(super) extern_methods: BTreeSet<SymbolId>,
     /// The `bind` directives of the files (IEEE 1800 §23.11), in order.
     pub(super) binds: Vec<PendingBind>,
-    /// The instances a `bind` directive declares in the scope of its
-    /// target, which the elaboration plan does not repeat and the walk of
-    /// the instance tree does not instantiate: each is placed by its
-    /// directive, under the instances it is bound into.
-    pub(super) bound: BTreeSet<SymbolId>,
+    /// Per-instance declarations for each bound name, keyed by the symbol
+    /// in the target element's lexical scope.
+    pub(super) bound: BTreeMap<SymbolId, BoundName>,
     /// What names of a `bind` directive are being read (IEEE 1800 §23.11).
     pub(super) in_bind: InBind,
-    /// The instances a directive that names target instances is bound
-    /// into, with the element they instantiate: while its instantiation is
-    /// read, a name is read in those instances of that element and in no
-    /// other (§23.11).
+    /// Restricts lookup to a directive's new readers during placement, or to
+    /// its target instances while resolving its ports and parameters (§23.11).
     pub(super) bind_sites: Option<BoundInstances>,
     /// The scope the name of an instantiated checker is read in, when it
     /// is not the scope of the connections: where a `bind` directive is
@@ -277,7 +282,7 @@ impl Builder {
             out_of_block_bodies: BTreeMap::new(),
             extern_methods: BTreeSet::new(),
             binds: Vec::new(),
-            bound: BTreeSet::new(),
+            bound: BTreeMap::new(),
             in_bind: InBind::None,
             bind_sites: None,
             checker_scope: None,

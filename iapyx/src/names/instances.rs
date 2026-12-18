@@ -7,8 +7,8 @@ use iapyx_syntax::SyntaxKind::{DECL_ITEM, INSTANTIATION, PATH_EXPR};
 
 use super::build::{BindForm, Builder};
 use super::{
-    path, ElementId, Instance, InstanceId, ScopeId, ScopeKind, SymbolId, SymbolKind, Target,
-    TextRange, ROOT,
+    path, ElementId, Instance, InstanceId, ScopeId, ScopeKind, SymbolId, SymbolKind, TextRange,
+    ROOT,
 };
 use crate::elab::{self, plan};
 
@@ -125,6 +125,7 @@ impl Builder {
         // their targets name, which exist from here on (§23.11).
         self.place_bound_instances(&bodies);
         self.order_instances();
+        self.read_bound_instances();
     }
 
     /// The elements the `bind` directives that are read instantiate (IEEE
@@ -321,7 +322,7 @@ impl Builder {
                 // An instance a bind declares is placed by its directive
                 // under the instances it is bound into, not by the element
                 // it is written in (§23.11).
-                if self.bound.contains(&symbol) {
+                if self.bound.contains_key(&symbol) {
                     continue;
                 }
                 let declaration = Declaration {
@@ -406,34 +407,11 @@ impl Builder {
             .iter()
             .map(|&old| scopes[old].take().expect("every instance has its scopes"))
             .collect();
-        for bind in &mut self.binds {
-            for (_, parents) in &mut bind.placed {
-                for parent in parents.iter_mut() {
-                    *parent = new[*parent];
-                }
-                parents.sort_unstable();
-            }
-            let BindForm::Instances { targets, .. } = &mut bind.form else {
-                continue;
-            };
-            // A reference of a target instance names instances, which the
-            // new order numbers again.
-            let instance = |target: Option<Target>| match target {
-                Some(Target::Instance(id)) => Some(Target::Instance(new[id])),
-                other => other,
-            };
-            for reference in targets
-                .iter_mut()
-                .filter_map(|target| target.reference.as_mut())
-            {
-                reference.target = instance(reference.target);
-                reference.instance = reference.instance.map(|id| new[id]);
-                for site in &mut reference.sites {
-                    site.instance = new[site.instance];
-                    site.target = instance(site.target);
-                    site.descended = site.descended.map(|id| new[id]);
-                }
-            }
+        for name in self.bound.values_mut() {
+            name.at = std::mem::take(&mut name.at)
+                .into_iter()
+                .map(|(parent, declaration)| (new[parent], declaration))
+                .collect();
         }
     }
 }

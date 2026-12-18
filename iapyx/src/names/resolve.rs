@@ -2452,40 +2452,61 @@ impl Builder {
     /// once the instance it is written in exists, and one that no instance
     /// reads, as in a generate block that is not elaborated, binds nothing.
     pub(super) fn place_bound_instances(&mut self, bodies: &BTreeMap<ElementId, ActiveBody>) {
-        let mut waiting: Vec<usize> = (0..self.binds.len()).collect();
-        while !waiting.is_empty() {
+        // Before reordering, each scope's sites grow by appending new IDs.
+        // A bound subtree can add readers even to a directive already read.
+        let mut seen = vec![(0, BTreeSet::new()); self.binds.len()];
+        loop {
             let before = self.instances.len();
-            let mut rest = Vec::new();
-            for &bind in &waiting {
-                if self
-                    .reference_sites(self.binds[bind].scope, &None)
-                    .is_empty()
-                {
-                    rest.push(bind);
-                } else {
-                    self.place_bound_bind(bind, bodies);
+            for (bind, (count, placed)) in seen.iter_mut().enumerate() {
+                let scope = self.binds[bind].scope;
+                let sites = self.reference_sites(scope, &None);
+                if *count == sites.len() {
+                    continue;
+                }
+                let readers = sites[*count..].to_vec();
+                *count = sites.len();
+                self.bind_sites = self.element_of(scope).map(|element| (element, readers));
+                let diagnostics = self.diagnostics.len();
+                let references = self.references.len();
+                let (_, bound) = self.instances_bound_into(bind);
+                self.bind_sites = None;
+                // Record lookup results once, with all readers and final IDs.
+                self.diagnostics.truncate(diagnostics);
+                self.references.truncate(references);
+                if let Some(instantiation) = self.binds[bind].node.child_node(INSTANTIATION) {
+                    for (element, mut parents) in bound {
+                        parents.retain(|parent| placed.insert(*parent));
+                        if parents.is_empty() {
+                            continue;
+                        }
+                        self.declare_bound_instances(
+                            bind,
+                            element,
+                            &parents,
+                            &instantiation,
+                            bodies,
+                        );
+                    }
                 }
             }
-            // A round that places nothing never will.
             if self.instances.len() == before {
                 break;
             }
-            waiting = rest;
         }
     }
 
-    /// Places the instances of one `bind` directive, under the instances it
-    /// binds into (IEEE 1800 §23.11).
-    fn place_bound_bind(&mut self, bind: usize, bodies: &BTreeMap<ElementId, ActiveBody>) {
-        let bound = self.instances_bound_into(bind);
-        let Some(instantiation) = self.binds[bind].node.child_node(INSTANTIATION) else {
-            self.binds[bind].placed = bound;
-            return;
-        };
-        for (element, parents) in &bound {
-            self.declare_bound_instances(bind, *element, parents, &instantiation, bodies);
+    /// Records target references and diagnostics after placement and reordering.
+    pub(super) fn read_bound_instances(&mut self) {
+        for bind in 0..self.binds.len() {
+            if !self
+                .reference_sites(self.binds[bind].scope, &None)
+                .is_empty()
+            {
+                let (form, placed) = self.instances_bound_into(bind);
+                self.binds[bind].form = form;
+                self.binds[bind].placed = placed;
+            }
         }
-        self.binds[bind].placed = bound;
     }
 
     /// The instances the directive binds into, by the element they
@@ -2497,31 +2518,32 @@ impl Builder {
     /// and a module name, binding shall only occur to the specified
     /// instance". One that names target instances binds into those of them
     /// it may bind into.
-    fn instances_bound_into(&mut self, bind: usize) -> Placed {
+    fn instances_bound_into(&mut self, bind: usize) -> (BindForm, Placed) {
         let (scope, file) = (self.binds[bind].scope, self.binds[bind].file);
         match self.binds[bind].form.clone() {
-            BindForm::Unread | BindForm::Rejected => Vec::new(),
+            form @ (BindForm::Unread | BindForm::Rejected) => (form, Vec::new()),
             BindForm::Scope(element) => {
                 let Some(first) = Self::bind_names(&self.binds[bind].node).into_iter().next()
                 else {
-                    return Vec::new();
+                    return (BindForm::Rejected, Vec::new());
                 };
                 let before = self.diagnostics.len();
                 let (found, reference) = self.instances_named(scope, file, &first);
-                let mut reported: Vec<_> = self.diagnostics.drain(before..).collect();
                 if found.is_empty() {
                     // The name is the module or the interface alone.
+                    self.diagnostics.truncate(before);
                     let parents = self
                         .instances
                         .iter()
                         .enumerate()
-                        .filter(|(_, instance)| instance.element == Some(element))
+                        .filter(|(id, instance)| {
+                            instance.element == Some(element) && !self.under_bound(*id)
+                        })
                         .map(|(id, _)| id)
                         .collect();
-                    return vec![(element, parents)];
+                    return (BindForm::Scope(element), vec![(element, parents)]);
                 }
-                self.diagnostics.append(&mut reported);
-                self.binds[bind].form = BindForm::Instances {
+                let form = BindForm::Instances {
                     scope: None,
                     targets: vec![BindTarget {
                         node: first.clone(),
@@ -2529,13 +2551,13 @@ impl Builder {
                     }],
                 };
                 let valid = self.instances_to_bind(&found, None, file, &first);
-                self.by_element(&valid)
+                (form, self.by_element(valid))
             }
             BindForm::Instances {
                 scope: target,
                 ref targets,
             } => {
-                let mut bound: BTreeMap<ElementId, Vec<InstanceId>> = BTreeMap::new();
+                let mut parents = BTreeSet::new();
                 let mut read = Vec::with_capacity(targets.len());
                 for named in targets {
                     let (found, reference) = self.instances_named(scope, file, &named.node);
@@ -2544,15 +2566,13 @@ impl Builder {
                         reference,
                     });
                     let valid = self.instances_to_bind(&found, target, file, &named.node);
-                    for (element, instances) in self.by_element(&valid) {
-                        bound.entry(element).or_default().extend(instances);
-                    }
+                    parents.extend(valid);
                 }
-                self.binds[bind].form = BindForm::Instances {
+                let form = BindForm::Instances {
                     scope: target,
                     targets: read,
                 };
-                bound.into_iter().collect()
+                (form, self.by_element(parents))
             }
         }
     }
@@ -2572,7 +2592,7 @@ impl Builder {
         instantiation: &SyntaxNode,
         bodies: &BTreeMap<ElementId, ActiveBody>,
     ) {
-        let (scope, file) = (self.binds[bind].scope, self.binds[bind].file);
+        let file = self.binds[bind].file;
         let body = self.elements[element].scope;
         let type_node = instantiation.child_node(PATH_EXPR);
         if self.elements[element].kind == ElementKind::Interface {
@@ -2598,45 +2618,45 @@ impl Builder {
         }
         for instance in instantiation.child_nodes(INSTANCE) {
             let parsed = ast::Instance::from_syntax(instance.clone());
-            let Some(name) = parsed.name().map(str::to_owned) else {
+            let Some(name) = parsed.name() else {
                 continue;
             };
             let at = instance
                 .child_node(NAME)
                 .map_or_else(|| instance.text_range(), |node| node.text_range());
-            if let Some(&clash) = self.scopes[body].symbols.get(&name) {
-                let what = self.symbols[clash].kind.as_str();
-                let target = self.elements[element].name.as_str();
-                self.error(
-                    file,
-                    at,
-                    format!(
-                        "`{name}` clashes with {what} in the module name space of `{target}`: a bind instantiation shall not introduce an instance name that clashes with another name there (§23.11)"
-                    ),
-                );
-                continue;
-            }
-            let Some(symbol) = self.declare(
-                body,
-                &name,
-                SymbolKind::Instance {
-                    target: None,
-                    gate: false,
-                },
-                instance.clone(),
-                file,
-            ) else {
-                continue;
-            };
-            self.symbols[symbol].array = parsed.array().is_some();
-            self.bound.insert(symbol);
-            if let Some(node) = &type_node {
-                self.resolve_target(PendingTarget {
-                    scope,
-                    symbol,
-                    node: node.clone(),
+            let name = path::identifier_text(name);
+            let first = self.scopes[body].symbols.get(name).copied();
+            let mut available = Vec::new();
+            let mut clash = None;
+            for &parent in parents {
+                let occupied = first.and_then(|first| match self.bound.get(&first) {
+                    Some(bound) => bound.at.get(&parent).copied(),
+                    None => Some(first),
                 });
+                if let Some(other) = occupied {
+                    clash = Some(other);
+                } else {
+                    available.push(parent);
+                }
             }
+            if let Some(other) = clash {
+                let what = self.symbols[other].kind.as_str();
+                let target = &self.elements[element].name;
+                self.error(file, at, format!(
+                    "`{name}` clashes with {what} in the module name space of `{target}`: a bind instantiation shall not introduce an instance name that clashes with another name there (§23.11)"
+                ));
+            }
+            if available.is_empty() {
+                continue;
+            }
+            let symbol = self.bound_declaration(bind, body, &parsed, name, first);
+            let bound = self
+                .bound
+                .get_mut(&first.unwrap_or(symbol))
+                .expect("registered bound name");
+            bound
+                .at
+                .extend(available.iter().map(|&parent| (parent, symbol)));
             // A checker instance is not in the static instance tree (§23.6).
             let SymbolKind::Instance {
                 target: Some(child),
@@ -2648,10 +2668,10 @@ impl Builder {
             let declaration = Declaration {
                 symbol: Some(symbol),
                 scope: body,
-                name: name.clone(),
+                name: name.to_owned(),
                 array: self.symbols[symbol].array,
             };
-            for &parent in parents {
+            for parent in available {
                 let mut path = self.elements_above(parent);
                 self.instantiate(
                     child,
@@ -2663,6 +2683,58 @@ impl Builder {
                 );
             }
         }
+    }
+
+    /// Each source declaration has its own type and connections. The first
+    /// declaration also holds the name's slot in the element's lexical scope.
+    fn bound_declaration(
+        &mut self,
+        bind: usize,
+        body: ScopeId,
+        parsed: &ast::Instance,
+        name: &str,
+        first: Option<SymbolId>,
+    ) -> SymbolId {
+        let (scope, file) = (self.binds[bind].scope, self.binds[bind].file);
+        let node = parsed.syntax();
+        let key = (file, node.text_range());
+        if let Some(&id) = first.and_then(|id| self.bound.get(&id)?.declarations.get(&key)) {
+            return id;
+        }
+        let id = self.symbols.len();
+        self.symbols.push(Symbol {
+            name: name.to_owned(),
+            scope: body,
+            node: node.clone(),
+            file,
+            kind: SymbolKind::Instance {
+                target: None,
+                gate: false,
+            },
+            members: None,
+            array: parsed.array().is_some(),
+        });
+        let first = *self.scopes[body]
+            .symbols
+            .entry(name.to_owned())
+            .or_insert(id);
+        self.bound
+            .entry(first)
+            .or_default()
+            .declarations
+            .insert(key, id);
+        if let Some(node) = self.binds[bind]
+            .node
+            .child_node(INSTANTIATION)
+            .and_then(|inst| inst.child_node(PATH_EXPR))
+        {
+            self.resolve_target(PendingTarget {
+                scope,
+                symbol: id,
+                node,
+            });
+        }
+        id
     }
 
     /// Among the instances a directive names, those it can bind into
@@ -2677,9 +2749,9 @@ impl Builder {
         scope: Option<ElementId>,
         file: FileId,
         node: &SyntaxNode,
-    ) -> Vec<InstanceId> {
+    ) -> BTreeSet<InstanceId> {
         let text = path::parse(node).text();
-        let mut valid = Vec::new();
+        let mut valid = BTreeSet::new();
         for &instance in found {
             let Some(element) = self.instances[instance].element else {
                 continue;
@@ -2719,15 +2791,15 @@ impl Builder {
                 );
                 continue;
             }
-            valid.push(instance);
+            valid.insert(instance);
         }
         valid
     }
 
     /// The instances grouped by the element they instantiate.
-    fn by_element(&self, instances: &[InstanceId]) -> Placed {
+    fn by_element(&self, instances: BTreeSet<InstanceId>) -> Placed {
         let mut grouped: BTreeMap<ElementId, Vec<InstanceId>> = BTreeMap::new();
-        for &instance in instances {
+        for instance in instances {
             if let Some(element) = self.instances[instance].element {
                 grouped.entry(element).or_default().push(instance);
             }
@@ -2740,9 +2812,10 @@ impl Builder {
     fn under_bound(&self, mut instance: InstanceId) -> bool {
         while instance != ROOT {
             let current = &self.instances[instance];
-            if current
-                .symbol
-                .is_some_and(|symbol| self.bound.contains(&symbol))
+            if self.scopes[current.scope]
+                .symbols
+                .get(&current.name)
+                .is_some_and(|id| current.symbol.is_some() && self.bound.contains_key(id))
             {
                 return true;
             }
@@ -2782,9 +2855,15 @@ impl Builder {
         if parsed.links.len() + 1 != parsed.segments.len() {
             return (Vec::new(), None);
         }
+        let before = self.diagnostics.len();
+        for select in node.child_nodes(SELECT) {
+            self.walk(scope, file, &select);
+        }
+        if self.diagnostics.len() > before {
+            return (Vec::new(), None);
+        }
         let in_bind = self.in_bind;
         self.in_bind = InBind::Instance;
-        let before = self.diagnostics.len();
         let resolved = self.resolve_hierarchical(scope, file, &parsed, PathUse::Value, None);
         self.in_bind = in_bind;
         let mut reported: Vec<_> = self.diagnostics.drain(before..).collect();
@@ -2862,6 +2941,16 @@ impl Builder {
             };
             self.error(file, node.text_range(), message);
         }
+        if let Some(select) = node.child_node(SELECT).filter(|_| !found.is_empty()) {
+            self.error(
+                file,
+                select.text_range(),
+                format!(
+                    "placement for an indexed bind target is not supported yet: `{text}` (§23.11)"
+                ),
+            );
+            return (Vec::new(), None);
+        }
         (
             found,
             Some(Reference {
@@ -2932,7 +3021,11 @@ impl Builder {
             }
         }
         let mut under = BTreeSet::new();
-        for &start in &self.bound {
+        for &start in self
+            .bound
+            .values()
+            .flat_map(|name| name.declarations.values())
+        {
             let SymbolKind::Instance {
                 target: Some(start),
                 ..
@@ -4196,6 +4289,27 @@ impl Builder {
                 Some("this") | Some("super") => Resolved::single(Some(Target::Builtin), None),
                 _ if first.system => Resolved::single(Some(Target::Builtin), None),
                 _ => match self.lookup(scope, &first.text, self.used(file, node)) {
+                    Ok(symbol) if self.bound.contains_key(&symbol) => {
+                        let mut resolved =
+                            self.resolve_hierarchical(scope, file, parsed, usage, site);
+                        // A simple expression names its declaration, including when
+                        // a different bind supplies it in each enclosing instance.
+                        let declaration =
+                            |target: &mut Option<Target>, owner: &mut Option<InstanceId>| {
+                                if let Some(Target::Instance(id)) = *target {
+                                    let instance = &self.instances[id];
+                                    if let Some(symbol) = instance.symbol {
+                                        *target = Some(Target::Symbol(symbol));
+                                        *owner = instance.parent;
+                                    }
+                                }
+                            };
+                        declaration(&mut resolved.target, &mut resolved.instance);
+                        for read in &mut resolved.sites {
+                            declaration(&mut read.target, &mut read.descended);
+                        }
+                        resolved.compact_sites()
+                    }
                     Ok(symbol) => {
                         self.check_outer_instance_property(scope, file, node, symbol, &first.text);
                         let array = self
@@ -5234,6 +5348,32 @@ impl Builder {
             self.check_outer_instance_property(scope, file, &first.node, symbol, &first.text);
         }
         match found {
+            Ok(symbol) if self.bound.contains_key(&symbol) => {
+                let used = self.used(file, &first.node);
+                let mut found = Vec::new();
+                let mut missing = Vec::new();
+                for &reader in self.reference_sites(scope, &site) {
+                    let cursor = self
+                        .cursor_of(symbol, Some(reader))
+                        .or_else(|| self.search_upward(reader, &first.text, used));
+                    if cursor.is_none() {
+                        missing.push(reader);
+                    }
+                    found.push((reader, cursor));
+                }
+                if !missing.is_empty() {
+                    self.error(
+                        file,
+                        first.node.text_range(),
+                        format!(
+                            "`{}` is not declared {} ({text})",
+                            first.text,
+                            self.among(&missing)
+                        ),
+                    );
+                }
+                Head::Downward(found)
+            }
             Ok(symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Element(id) if self.elements[id].kind.is_instantiated()) => {
                 Head::Each(self.upward(scope, file, text, first, &Miss::NotFound, site))
             }
@@ -6044,12 +6184,24 @@ impl Builder {
     }
 
     /// The instances of the static tree that the `INSTANCE` node declares.
-    fn sites_of_instance(&self, scope: ScopeId, instance: &SyntaxNode) -> Vec<InstanceId> {
+    fn sites_of_instance(
+        &self,
+        scope: ScopeId,
+        file: FileId,
+        instance: &SyntaxNode,
+    ) -> Vec<InstanceId> {
         let symbol = instance
             .child_node(NAME)
             .and_then(|name| path::identifier(&name))
             .and_then(|name| self.scopes[scope].symbols.get(&name));
-        let Some(&symbol) = symbol.filter(|&&id| self.symbols[id].node == *instance) else {
+        let symbol = symbol.and_then(|&id| match self.bound.get(&id) {
+            Some(bound) => bound
+                .declarations
+                .get(&(file, instance.text_range()))
+                .copied(),
+            None => (self.symbols[id].node == *instance).then_some(id),
+        });
+        let Some(symbol) = symbol else {
             return Vec::new();
         };
         self.sites(scope)
@@ -6088,7 +6240,7 @@ impl Builder {
             };
             self.actual_uses.insert((file, path.text_range()), usage);
         }
-        let sites = self.sites_of_instance(scope, instance);
+        let sites = self.sites_of_instance(scope, file, instance);
         let total = sites.len();
         let mut failures: Vec<(Problem, Vec<InstanceId>)> = Vec::new();
         for site in sites {
@@ -6282,7 +6434,9 @@ impl Builder {
                 if let Some(&symbol) = self.scopes[id].symbols.get(name).filter(|&symbol| {
                     current != site || declared_before(&self.tables(), id, *symbol, used)
                 }) {
-                    return self.cursor_of(symbol, instance.parent);
+                    if let Some(cursor) = self.cursor_of(symbol, instance.parent) {
+                        return Some(cursor);
+                    }
                 }
                 if self.scopes[id].element.is_some() {
                     break;
@@ -6441,7 +6595,7 @@ impl Builder {
                 if self.scopes[scope].kind == ScopeKind::Enum {
                     Some(Cursor::Member(symbol))
                 } else {
-                    self.cursor_of(symbol, instance)
+                    self.member_cursor(symbol, instance, segment, file, text)
                 }
             }
             Cursor::Symbol(symbol) | Cursor::Modport(symbol, _) => {
@@ -6524,7 +6678,7 @@ impl Builder {
             }
             Cursor::Scope(scope, instance) => self
                 .scope_member(scope, segment, file, text)
-                .and_then(|symbol| self.cursor_of(symbol, instance)),
+                .and_then(|symbol| self.member_cursor(symbol, instance, segment, file, text)),
             Cursor::Instance(ROOT) => match self.children_of_root(&segment.text) {
                 Some(child) => Some(Cursor::Instance(child)),
                 None => {
@@ -6545,35 +6699,8 @@ impl Builder {
                     .element
                     .expect("only the root instance has no element");
                 let body = self.elements[element].scope;
-                let bound_here = |this: &mut Self, symbol: SymbolId| {
-                    match this.cursor_of(symbol, Some(id)) {
-                        // An instance a `bind` directive binds into the
-                        // instances it names is in no other one (§23.11).
-                        Some(Cursor::Symbol(declared))
-                            if this.bound.contains(&declared)
-                                && matches!(
-                                    this.symbols[declared].kind,
-                                    SymbolKind::Instance {
-                                        target: Some(_),
-                                        gate: false
-                                    }
-                                ) =>
-                        {
-                            this.error(
-                                file,
-                                segment.node.text_range(),
-                                format!(
-                                    "`{}` is not an instance in `{instance}`: a `bind` directive binds it into the instances it names ({text})",
-                                    segment.text
-                                ),
-                            );
-                            None
-                        }
-                        found => found,
-                    }
-                };
-                match self.scopes[body].symbols.get(&segment.text) {
-                    Some(&symbol) => bound_here(self, symbol),
+                match self.scopes[body].symbols.get(&segment.text).copied() {
+                    Some(symbol) => self.member_cursor(symbol, Some(id), segment, file, text),
                     None => {
                         self.error(
                             file,
@@ -6679,7 +6806,7 @@ impl Builder {
                         return None;
                     }
                 }
-                self.cursor_of(symbol, instance)
+                self.member_cursor(symbol, instance, segment, file, text)
             }
             Cursor::Package(package) => {
                 let name = self.elements[package].name.clone();
@@ -6845,8 +6972,31 @@ impl Builder {
         false
     }
 
+    fn member_cursor(
+        &mut self,
+        symbol: SymbolId,
+        instance: Option<InstanceId>,
+        segment: &Segment,
+        file: FileId,
+        text: &str,
+    ) -> Option<Cursor> {
+        let cursor = self.cursor_of(symbol, instance);
+        if let Some(id) = instance.filter(|_| cursor.is_none() && self.bound.contains_key(&symbol))
+        {
+            self.error(file, segment.node.text_range(), format!(
+                "`{}` is not an instance in `{}`: a `bind` directive binds it into the instances it names ({text})",
+                segment.text, self.instances[id].name
+            ));
+        }
+        cursor
+    }
+
     /// Where a symbol lets a hierarchical name go.
     fn cursor_of(&self, symbol: SymbolId, instance: Option<InstanceId>) -> Option<Cursor> {
+        let symbol = match (self.bound.get(&symbol), instance) {
+            (Some(name), Some(parent)) => *name.at.get(&parent)?,
+            _ => symbol,
+        };
         match &self.symbols[symbol].kind {
             SymbolKind::Instance { .. } => Some(
                 instance
