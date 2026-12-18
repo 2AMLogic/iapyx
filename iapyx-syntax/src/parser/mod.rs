@@ -2668,7 +2668,9 @@ impl<'s> Parser<'s> {
 
     // ---- configurations --------------------------------------------------------
 
-    /// `config name ; design ... ; { rule } endconfig` (§13).
+    /// `config name ; { localparam ... ; } design ... ; { rule } endconfig
+    /// [: name]` (§13, §A.1.5). The local parameters, which come before the
+    /// design statement, and the label are IEEE 1800's.
     fn config_decl(&mut self) {
         let mark = self.start(CONFIG_DECL);
         self.attributes();
@@ -2677,11 +2679,13 @@ impl<'s> Parser<'s> {
             self.name();
         }
         self.expect(SEMI);
+        let mut designed = false;
         while !self.at_any(&[KW_endconfig, EOF]) {
             let before = self.raw();
             self.begin_item();
             match self.kind() {
                 KW_design => {
+                    designed = true;
                     let item = self.start(CONFIG_DESIGN);
                     self.bump();
                     while self.cell_ref() {
@@ -2715,6 +2719,7 @@ impl<'s> Parser<'s> {
                     self.expect(SEMI);
                     self.complete(item);
                 }
+                KW_localparam if self.is_sv() && !designed => self.param_decl(),
                 _ => {
                     self.error(format!(
                         "expected a configuration clause, found {}",
@@ -2726,6 +2731,9 @@ impl<'s> Parser<'s> {
             self.recover_stuck(before);
         }
         self.expect(KW_endconfig);
+        if self.is_sv() {
+            self.end_label();
+        }
         self.eat(SEMI);
         self.complete(mark);
     }
@@ -2740,14 +2748,96 @@ impl<'s> Parser<'s> {
             self.complete(list);
         } else if self.eat(KW_use) {
             let clause = self.start(CONFIG_USE);
-            self.cell_ref();
-            if self.eat(COLON) {
-                self.expect(KW_config);
-            }
+            self.config_use_clause();
             self.complete(clause);
         } else {
             self.error("expected `liblist` or `use`");
         }
+    }
+
+    /// What follows `use` (§A.1.5). IEEE 1364-2005 writes
+    /// `[library .] cell [: config]` and IEEE 1800
+    /// `[library .] cell [named_parameter_assignment { , ... }] [: config]`
+    /// or `named_parameter_assignment { , ... } [: config]`.
+    fn config_use_clause(&mut self) {
+        if self.is_sv() {
+            self.config_use_cell();
+            self.config_named_params();
+        } else {
+            self.cell_ref();
+        }
+        if self.eat(COLON) {
+            self.expect(KW_config);
+        }
+    }
+
+    /// The cell a use clause names, `[library .] cell`, which a `.` that a
+    /// named parameter assignment follows does not continue (IEEE 1800
+    /// §A.1.5, `use lib.cell.name(value)`).
+    fn config_use_cell(&mut self) {
+        let mark = self.start(CELL_REF);
+        loop {
+            if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                self.name();
+            } else if self.at(STAR) {
+                self.bump();
+            } else {
+                break;
+            }
+            if !self.at(DOT) || self.at_named_param(0) {
+                break;
+            }
+            self.bump();
+        }
+        self.complete(mark);
+    }
+
+    /// The `named_parameter_assignment { , named_parameter_assignment }` of
+    /// a use clause (IEEE 1800 §A.1.5): `.name([value])`.
+    fn config_named_params(&mut self) {
+        if !self.at_named_param(0) {
+            return;
+        }
+        let list = self.start(CONFIG_PARAM_LIST);
+        loop {
+            let param = self.start(CONFIG_PARAM);
+            if self.eat(DOT) {
+                self.name();
+                let args = self.start(ARG_LIST);
+                self.expect(LPAREN);
+                if !self.at(RPAREN) {
+                    let arg = self.start(ARG);
+                    self.param_value();
+                    self.complete(arg);
+                }
+                self.expect(RPAREN);
+                self.complete(args);
+            } else {
+                // Each entry is a named assignment (§A.1.5): a name alone,
+                // as in `use leaf.W(4), X;`, lacks its dot and its value.
+                self.error(format!(
+                    "expected `.` and a named parameter assignment, found {}",
+                    self.found()
+                ));
+                if self.at_any(&[IDENT, ESCAPED_IDENT]) {
+                    self.name();
+                }
+                self.recover_until_comma_or_close();
+            }
+            self.complete(param);
+            if !self.eat(COMMA) {
+                break;
+            }
+        }
+        self.complete(list);
+    }
+
+    /// Whether a `.` at `dot`, an identifier after it and a `(` after that
+    /// stand at the current token: a named parameter assignment begins.
+    fn at_named_param(&self, dot: usize) -> bool {
+        self.nth(dot) == DOT
+            && matches!(self.nth(dot + 1), IDENT | ESCAPED_IDENT)
+            && self.nth(dot + 2) == LPAREN
     }
 
     /// `[library .] cell` in a configuration, with `*` and `.` as a path.
