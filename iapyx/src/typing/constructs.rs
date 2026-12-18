@@ -17,9 +17,14 @@ use crate::typing::scope::Binding;
 use crate::typing::value::Value;
 
 /// A one-bit result: the type of a comparison, a reduction or a logical
-/// operator, unsigned and four-state.
-pub(crate) fn flag(value: Option<Bit>) -> Evaluated {
-    Evaluated::new(DataType::logic(), value.map(Value::from_bit))
+/// operator, unsigned. It is `bit` when each operand gives a two-state type
+/// to the result and `logic` otherwise (IEEE 1800-2017 §6.11.2). The result
+/// gives a two-state type to the expression it stands in when each operand
+/// does and its own value holds no unknown bit.
+pub(crate) fn flag(value: Option<Bit>, two_state: bool) -> Evaluated {
+    let known = value.is_none_or(|bit| !bit.is_unknown());
+    Evaluated::new(DataType::flag_of(two_state), value.map(Value::from_bit))
+        .computed(two_state && known)
 }
 
 /// The logical `or` of two bits, `x` when the first does not settle it.
@@ -127,7 +132,7 @@ impl Evaluator<'_> {
         if typed.ty == DataType::Error {
             return Self::poison();
         }
-        let cast_type = self.cast_type(node, &typed.ty);
+        let (cast_type, signing) = self.cast_type(node, &typed.ty);
         if cast_type == DataType::Error {
             return Self::poison();
         }
@@ -153,10 +158,18 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return Self::poison();
         }
-        Evaluated::new(
-            cast_type.clone(),
-            evaluated.value.map(|value| value.convert_to(&cast_type)),
-        )
+        if let Some(sign) = signing {
+            // A signing cast preserves the operand's bits and the state it
+            // would give a concatenation, including a bare literal's state.
+            let two_state = evaluated.concatenated_two_state();
+            let value = evaluated.value.map(|value| match value {
+                Value::Int(bits, _) => Value::Int(bits, sign),
+                other => other.convert_to(&cast_type),
+            });
+            return Evaluated::new(cast_type, value).computed(two_state);
+        }
+        let value = evaluated.value.map(|value| value.convert_to(&cast_type));
+        Evaluated::new(cast_type, value)
     }
 
     /// Integral set membership (IEEE 1800-2017 §11.4.13). Size the operands
@@ -197,7 +210,7 @@ impl Evaluator<'_> {
             sign = signs_together(sign, ty.sign().unwrap_or_default());
         }
         if !want {
-            return flag(None);
+            return flag(None, false);
         }
         if let Err(message) = checked_width(width, "the comparison") {
             return self.error(inside.syntax().text_range(), message);
@@ -236,7 +249,7 @@ impl Evaluator<'_> {
             };
             result = bit_or(result, matched);
         }
-        flag(Some(result))
+        flag(Some(result), false)
     }
 
     /// A streaming concatenation `{<< [size] { ... }}` or `{>> [size] { ... }}`:
