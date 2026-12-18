@@ -44,9 +44,8 @@
 //! missing simulator fail the test there, and the version each simulator
 //! reports must equal the one `tools/oracle/pins.toml` pins.
 
-use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use iapyx::design::{Code, Found, Section};
@@ -55,7 +54,11 @@ use iapyx_syntax::Language;
 
 mod differential_common;
 
+#[path = "../../tools/oracle/scratch.rs"]
+mod oracle_scratch;
+
 use differential_common::references;
+use oracle_scratch::Scratch;
 
 const PROGRAMS: &[(&str, &str, Language)] = &[
     (
@@ -1285,16 +1288,10 @@ fn lint(name: &str, source: &Path) -> Result<(), String> {
 /// with why.
 type Case<'a> = (&'a str, &'a str, Language, Option<(&'a str, &'a str)>);
 
-fn scratch_directory(name: &str) -> PathBuf {
-    let work = env::temp_dir().join(format!("iapyx-elab-{name}-{}", std::process::id()));
-    fs::create_dir_all(&work).expect("a scratch directory");
-    work
-}
-
 #[test]
 fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters() {
     let references = references();
-    let work = scratch_directory("differential");
+    let work = Scratch::new("iapyx-elab", "differential");
     let mut failures = Vec::new();
     // Each program with the reference it is not compared with, and why.
     let programs: Vec<Case<'_>> = PROGRAMS
@@ -1318,7 +1315,7 @@ fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters
         }))
         .collect();
     for (index, (name, program, language, disagreement)) in programs.iter().enumerate() {
-        let source = work.join(format!(
+        let source = work.path().join(format!(
             "case{index}.{}",
             if *language == Language::Verilog2005 {
                 "v"
@@ -1339,8 +1336,8 @@ fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters
                 continue;
             }
             let reference = match *simulator {
-                "iverilog" => run_iverilog(&source, &work, index),
-                _ => run_verilator(&source, &work, index),
+                "iverilog" => run_iverilog(&source, work.path(), index),
+                _ => run_verilator(&source, work.path(), index),
             };
             match (reference, &ours) {
                 (Ok(reference), Ok(ours)) if lines(&reference) == **ours => {}
@@ -1356,17 +1353,16 @@ fn the_references_and_iapyx_elaborate_the_same_hierarchy_and_the_same_parameters
             failures.push(format!("case {index} ({name}): iapyx: {error}"));
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
 fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
     let references = references();
-    let work = scratch_directory("rejected");
+    let work = Scratch::new("iapyx-elab", "rejected");
     let mut failures = Vec::new();
     for (index, program) in REJECTED.iter().enumerate() {
-        let source = work.join(format!("case{index}.sv"));
+        let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, program).expect("the source");
         match ours(program, Language::SystemVerilog, false) {
             Err(error) if !error.starts_with("the parser") => {}
@@ -1379,7 +1375,7 @@ fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
         }
         for (simulator, _path, _) in &references {
             let rejected: Result<(), String> = match *simulator {
-                "iverilog" => run_iverilog(&source, &work, index)
+                "iverilog" => run_iverilog(&source, work.path(), index)
                     .map_or(Ok(()), |_| Err("iverilog accepted the program".to_owned())),
                 _ => lint("verilator", &source),
             };
@@ -1390,17 +1386,16 @@ fn the_references_and_iapyx_reject_the_same_bad_elaboration() {
             }
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
 fn a_syntax_error_icarus_verilog_makes_and_verilator_does_not_is_made_here_too() {
     let references = references();
-    let work = scratch_directory("syntax");
+    let work = Scratch::new("iapyx-elab", "syntax");
     let mut failures = Vec::new();
     for (index, (name, program, reason)) in ICARUS_SYNTAX.iter().enumerate() {
-        let source = work.join(format!("case{index}.v"));
+        let source = work.path().join(format!("case{index}.v"));
         fs::write(&source, program).expect("the source");
         match ours(program, Language::Verilog2005, false) {
             Err(error) if error.starts_with("the parser") => {}
@@ -1413,7 +1408,7 @@ fn a_syntax_error_icarus_verilog_makes_and_verilator_does_not_is_made_here_too()
         }
         for (simulator, _path, _) in &references {
             let recorded: Result<(), String> = match *simulator {
-                "iverilog" => run_iverilog(&source, &work, index)
+                "iverilog" => run_iverilog(&source, work.path(), index)
                     .map_or(Ok(()), |_| Err("iverilog accepted the program".to_owned())),
                 _ => match lint("verilator", &source) {
                     Err(_) => Ok(()),
@@ -1427,15 +1422,14 @@ fn a_syntax_error_icarus_verilog_makes_and_verilator_does_not_is_made_here_too()
             }
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
 fn an_earlier_specparam_supplies_a_cast_width() {
     let references = references();
-    let work = scratch_directory("specparam-cast-width");
-    let source = work.join("top.sv");
+    let work = Scratch::new("iapyx-elab", "specparam-cast-width");
+    let source = work.path().join("top.sv");
     for width in ["W", "(W)"] {
         let program = format!(
             "module top;\n  specparam W = 4;\n  specparam X = {width}'(8'hAB);\n  \
@@ -1450,7 +1444,7 @@ fn an_earlier_specparam_supplies_a_cast_width() {
         for (simulator, _, version) in &references {
             match *simulator {
                 "iverilog" => assert_eq!(
-                    lines(&run_iverilog(&source, &work, 0).unwrap()),
+                    lines(&run_iverilog(&source, work.path(), 0).unwrap()),
                     ["top X=11"],
                     "{simulator} {version}, {width}"
                 ),
@@ -1458,7 +1452,6 @@ fn an_earlier_specparam_supplies_a_cast_width() {
             }
         }
     }
-    fs::remove_dir_all(&work).ok();
 }
 
 /// A specparam gives a delay or a timing check its value, and a parameter
@@ -1469,7 +1462,7 @@ fn an_earlier_specparam_supplies_a_cast_width() {
 #[test]
 fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
     let references = references();
-    let work = scratch_directory("specparam");
+    let work = Scratch::new("iapyx-elab", "specparam");
     let program = concat!(
         "module leaf #(parameter n = 1); initial $display(\"%m n=%0d\", n); endmodule\n",
         "module top;\n",
@@ -1478,7 +1471,7 @@ fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
         "  leaf #(delay + 2) u();\n",
         "endmodule\n",
     );
-    let source = work.join("case0.sv");
+    let source = work.path().join("case0.sv");
     fs::write(&source, program).expect("the source");
     let Err(error) = ours(program, Language::SystemVerilog, false) else {
         panic!("iapyx accepted a program that reads a specparam in a parameter");
@@ -1512,7 +1505,7 @@ fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
         let mut command = Command::new(*simulator);
         command.args(flags);
         if *simulator == "iverilog" {
-            command.arg("-o").arg(work.join("case0.vvp"));
+            command.arg("-o").arg(work.path().join("case0.vvp"));
         }
         let ran = command
             .arg(&source)
@@ -1526,7 +1519,6 @@ fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
     }
-    fs::remove_dir_all(&work).ok();
 }
 
 /// A control bit of `$countbits` is one of `'0`, `'1`, `'x` and `'z` (IEEE
@@ -1537,7 +1529,7 @@ fn a_specparam_read_by_a_parameter_is_rejected_as_verilator_rejects_it() {
 #[test]
 fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
     let references = references();
-    let work = scratch_directory("countbits");
+    let work = Scratch::new("iapyx-elab", "countbits");
     let program = concat!(
         "module top;\n",
         "  localparam [7:0] v = 8'b0000_0001;\n",
@@ -1548,7 +1540,7 @@ fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
     // The references also print `n` at elaboration, which shows the control
     // bit each of them selects; iapyx stops at the control bit before.
     let reference_program = program.replace("endmodule", "  $info(\"N=%0d\", n);\nendmodule");
-    let source = work.join("case0.sv");
+    let source = work.path().join("case0.sv");
     fs::write(&source, reference_program).expect("the source");
     let Err(error) = ours(program, Language::SystemVerilog, false) else {
         panic!("iapyx accepted a real control bit of `$countbits`");
@@ -1584,7 +1576,7 @@ fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
         let mut command = Command::new(*simulator);
         command.args(flags);
         if *simulator == "iverilog" {
-            command.arg("-o").arg(work.join("case0.vvp"));
+            command.arg("-o").arg(work.path().join("case0.vvp"));
         }
         let ran = command
             .arg(&source)
@@ -1598,7 +1590,6 @@ fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
     }
-    fs::remove_dir_all(&work).ok();
 }
 
 /// A system function name is case-sensitive (IEEE 1800-2017 §5.6.3). Icarus
@@ -1609,7 +1600,7 @@ fn a_real_control_bit_of_countbits_is_rejected_as_icarus_rejects_it() {
 #[test]
 fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_it() {
     let references = references();
-    let work = scratch_directory("mis-cased");
+    let work = Scratch::new("iapyx-elab", "mis-cased");
     let mut failures = Vec::new();
     let mut index = 0;
     for call in [
@@ -1647,8 +1638,8 @@ fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_i
                 ),
             ),
         ] {
-            let source = work.join(format!("case{index}.sv"));
-            let model = work.join(format!("case{index}.vvp"));
+            let source = work.path().join(format!("case{index}.sv"));
+            let model = work.path().join(format!("case{index}.vvp"));
             index += 1;
             fs::write(&source, &program).expect("the source");
             match ours(&program, Language::SystemVerilog, false) {
@@ -1709,7 +1700,6 @@ fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_i
             }
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -1721,7 +1711,7 @@ fn a_system_function_name_in_another_case_is_rejected_as_the_references_reject_i
 #[test]
 fn a_negative_real_operand_of_a_size_cast_is_pinned_as_verilator_prints_it() {
     let references = references();
-    let work = scratch_directory("size-cast-real");
+    let work = Scratch::new("iapyx-elab", "size-cast-real");
     let program = r#"module top;
   localparam logic signed [199:0] X = 200'(-2.5), Y = 200'(2.5), A = 200'(-0.5);
   localparam logic signed [128:0] B = 129'(-2.5);
@@ -1737,7 +1727,7 @@ endmodule"#;
         ours(program, Language::SystemVerilog, false).unwrap(),
         expected
     );
-    let source = work.join("case0.sv");
+    let source = work.path().join("case0.sv");
     fs::write(&source, program).expect("the source");
     for (simulator, _path, version) in &references {
         let changed = format!(
@@ -1745,7 +1735,7 @@ endmodule"#;
              docs/elaboration-coverage.md records; make the record again"
         );
         if *simulator == "iverilog" {
-            let Err(error) = run_iverilog(&source, &work, 0) else {
+            let Err(error) = run_iverilog(&source, work.path(), 0) else {
                 panic!("{changed}: the program was accepted");
             };
             assert!(
@@ -1753,7 +1743,7 @@ endmodule"#;
                 "{changed}: {error}"
             );
         } else {
-            let printed = run_verilator(&source, &work, 0)
+            let printed = run_verilator(&source, work.path(), 0)
                 .unwrap_or_else(|error| panic!("{changed}: {error}"));
             assert_eq!(
                 lines(&printed),
@@ -1763,7 +1753,6 @@ endmodule"#;
             );
         }
     }
-    fs::remove_dir_all(&work).ok();
 }
 
 /// The width of an indexed part select shall be a positive constant integer
@@ -1774,14 +1763,14 @@ endmodule"#;
 #[test]
 fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects_it() {
     let references = references();
-    let work = scratch_directory("indexed-width");
+    let work = Scratch::new("iapyx-elab", "indexed-width");
     let program = concat!(
         "module top;\n",
         "  localparam [15:0] P = 16'hABCD;\n",
         "  localparam X = P[2+:1-2];\n",
         "endmodule\n",
     );
-    let source = work.join("case0.sv");
+    let source = work.path().join("case0.sv");
     fs::write(&source, program).expect("the source");
     let Err(error) = ours(program, Language::SystemVerilog, false) else {
         panic!("iapyx accepted an indexed part select whose width is negative");
@@ -1814,7 +1803,7 @@ fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects
         let mut command = Command::new(*simulator);
         command.args(flags);
         if *simulator == "iverilog" {
-            command.arg("-o").arg(work.join("case0.vvp"));
+            command.arg("-o").arg(work.path().join("case0.vvp"));
         }
         let ran = command
             .arg(&source)
@@ -1828,7 +1817,6 @@ fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
     }
-    fs::remove_dir_all(&work).ok();
 }
 
 /// Icarus permits an indexed part select of a scalar where Verilator requires
@@ -1836,13 +1824,13 @@ fn an_indexed_part_select_with_a_negative_width_is_rejected_as_verilator_rejects
 #[test]
 fn an_indexed_part_select_of_a_scalar_is_accepted_as_icarus_accepts_it() {
     let references = references();
-    let work = scratch_directory("indexed-scalar");
+    let work = Scratch::new("iapyx-elab", "indexed-scalar");
     let program = r#"module top;
         localparam logic F = 1'b1;
         localparam X = F[0+:1];
         initial $display("%m %0d", X);
     endmodule"#;
-    let source = work.join("case0.sv");
+    let source = work.path().join("case0.sv");
     fs::write(&source, program).expect("the source");
 
     assert_eq!(
@@ -1851,13 +1839,15 @@ fn an_indexed_part_select_of_a_scalar_is_accepted_as_icarus_accepts_it() {
     );
     for (simulator, _path, version) in &references {
         match *simulator {
-            "iverilog" => assert_eq!(lines(&run_iverilog(&source, &work, 0).unwrap()), ["top 1"]),
+            "iverilog" => assert_eq!(
+                lines(&run_iverilog(&source, work.path(), 0).unwrap()),
+                ["top 1"]
+            ),
             _ => lint("verilator", &source).unwrap_or_else(|error| {
                 panic!("{simulator} {version} changed the scalar select result: {error}")
             }),
         }
     }
-    fs::remove_dir_all(&work).ok();
 }
 
 /// A specparam is declared in the body of a module or in a specify block
@@ -1872,7 +1862,7 @@ fn an_indexed_part_select_of_a_scalar_is_accepted_as_icarus_accepts_it() {
 fn a_specparam_inside_a_generate_block_is_rejected_as_the_references_reject_it() {
     const RULE: &str = "a specparam may not be declared inside a generate block";
     let references = references();
-    let work = scratch_directory("specparam-generate");
+    let work = Scratch::new("iapyx-elab", "specparam-generate");
     let mut failures = Vec::new();
     // Each program with `@` marking the name of the specparam of its
     // generate block, and the language it is read as.
@@ -1947,7 +1937,7 @@ fn a_specparam_inside_a_generate_block_is_rejected_as_the_references_reject_it()
         let line = marked[..at].matches('\n').count() + 1;
         let column = at - marked[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
         let program = marked.replace('@', "");
-        let source = work.join(format!(
+        let source = work.path().join(format!(
             "case{index}.{}",
             if language == Language::Verilog2005 {
                 "v"
@@ -1988,7 +1978,9 @@ fn a_specparam_inside_a_generate_block_is_rejected_as_the_references_reject_it()
             let mut command = Command::new(*simulator);
             command.args(flags);
             if *simulator == "iverilog" {
-                command.arg("-o").arg(work.join(format!("case{index}.vvp")));
+                command
+                    .arg("-o")
+                    .arg(work.path().join(format!("case{index}.vvp")));
             }
             let ran = command
                 .arg(&source)
@@ -2005,7 +1997,6 @@ fn a_specparam_inside_a_generate_block_is_rejected_as_the_references_reject_it()
             }
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -2022,7 +2013,7 @@ fn a_specparam_inside_a_generate_block_is_rejected_as_the_references_reject_it()
 fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it() {
     const RULE: &str = "a specparam may not be declared in";
     let references = references();
-    let work = scratch_directory("specparam-interface-program");
+    let work = Scratch::new("iapyx-elab", "specparam-interface-program");
     let mut failures = Vec::new();
     // Each program with `@` marking the name of its specparam, the kind of
     // definition the specparam is declared in, and what Icarus Verilog
@@ -2120,7 +2111,7 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
         let line = marked[..at].matches('\n').count() + 1;
         let column = at - marked[..at].rfind('\n').map_or(0, |newline| newline + 1) + 1;
         let program = marked.replace('@', "");
-        let source = work.join(format!("case{index}.sv"));
+        let source = work.path().join(format!("case{index}.sv"));
         fs::write(&source, &program).expect("the source");
         match ours(&program, Language::SystemVerilog, false) {
             Err(error) if error.contains(&format!("top.sv:{line}:{column}: error: {RULE} {kind}:")) => {}
@@ -2152,7 +2143,9 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
             let mut command = Command::new(*simulator);
             command.args(flags);
             if *simulator == "iverilog" {
-                command.arg("-o").arg(work.join(format!("case{index}.vvp")));
+                command
+                    .arg("-o")
+                    .arg(work.path().join(format!("case{index}.vvp")));
             }
             let ran = command
                 .arg(&source)
@@ -2172,7 +2165,6 @@ fn a_specparam_in_an_interface_or_a_program_is_rejected_as_verilator_rejects_it(
             }
         }
     }
-    fs::remove_dir_all(&work).ok();
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
@@ -2191,18 +2183,17 @@ fn a_forward_specparam_reference_is_rejected_even_when_the_references_accept_it(
         error.contains("top.sv:2:15: error: `D` is used before its specparam declaration"),
         "{error}"
     );
-    let work = scratch_directory("specparam-order");
-    let source = work.join("top.sv");
+    let work = Scratch::new("iapyx-elab", "specparam-order");
+    let source = work.path().join("top.sv");
     fs::write(&source, program).unwrap();
     for (tool, _, _) in references() {
         let result = if tool == "iverilog" {
-            run_iverilog(&source, &work, 0)
+            run_iverilog(&source, work.path(), 0)
         } else {
-            run_verilator(&source, &work, 0)
+            run_verilator(&source, work.path(), 0)
         };
         assert_eq!(lines(&result.unwrap()), ["top A=3"], "{tool}");
     }
-    fs::remove_dir_all(&work).ok();
 }
 
 /// A real operand of a size cast is rounded to the nearest integer, away
@@ -2213,7 +2204,7 @@ fn a_forward_specparam_reference_is_rejected_even_when_the_references_accept_it(
 #[test]
 fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
     let references = references();
-    let work = scratch_directory("size-cast-real-rounding");
+    let work = Scratch::new("iapyx-elab", "size-cast-real-rounding");
     let program = concat!(
         "module top;\n",
         "  localparam real R = -2.5;\n",
@@ -2227,7 +2218,7 @@ fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
         "endmodule",
         "  $info(\"A=%0d B=%0d C=%0d\", A, B, C);\nendmodule",
     );
-    let source = work.join("case0.sv");
+    let source = work.path().join("case0.sv");
     fs::write(&source, &reference_program).expect("the source");
     assert_eq!(
         ours(program, Language::SystemVerilog, false).unwrap(),
@@ -2259,7 +2250,7 @@ fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
         let mut command = Command::new(*simulator);
         command.args(flags);
         if *simulator == "iverilog" {
-            command.arg("-o").arg(work.join("case0.vvp"));
+            command.arg("-o").arg(work.path().join("case0.vvp"));
         }
         let ran = command
             .arg(&source)
@@ -2273,7 +2264,6 @@ fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
     }
-    fs::remove_dir_all(&work).ok();
 }
 
 /// `$signed` and `$unsigned` take an integral argument (IEEE 1364-2005
@@ -2284,7 +2274,7 @@ fn a_real_operand_of_a_size_cast_is_rounded_as_verilator_rounds_it() {
 #[test]
 fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_it() {
     let references = references();
-    let work = scratch_directory("sign-string");
+    let work = Scratch::new("iapyx-elab", "sign-string");
     let program = concat!(
         "module top;\n",
         "  parameter string S = \"A\";\n",
@@ -2295,7 +2285,7 @@ fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_i
     // Verilator also prints the value at elaboration; Icarus Verilog stops
     // at the call, as iapyx does.
     let reference_program = program.replace("endmodule", "  $info(\"X=%0d\", X);\nendmodule");
-    let source = work.join("case0.sv");
+    let source = work.path().join("case0.sv");
     fs::write(&source, &reference_program).expect("the source");
     let Err(error) = ours(program, Language::SystemVerilog, false) else {
         panic!("iapyx accepted a `string` parameter given to `$signed`");
@@ -2332,7 +2322,7 @@ fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_i
         let mut command = Command::new(*simulator);
         command.args(flags);
         if *simulator == "iverilog" {
-            command.arg("-o").arg(work.join("case0.vvp"));
+            command.arg("-o").arg(work.path().join("case0.vvp"));
         }
         let ran = command
             .arg(&source)
@@ -2346,5 +2336,4 @@ fn a_string_argument_of_the_signedness_functions_is_rejected_as_icarus_rejects_i
              docs/elaboration-coverage.md records; make the record again: {printed}"
         );
     }
-    fs::remove_dir_all(&work).ok();
 }
