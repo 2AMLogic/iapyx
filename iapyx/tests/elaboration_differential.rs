@@ -771,6 +771,15 @@ endmodule"#,
 /// program or prints different values.
 const ICARUS_ONLY: &[(&str, &str, &str)] = &[
     (
+        "a string parameter given to a real parameter",
+        r#"module top;
+  localparam string S = "AB";
+  localparam real R = S;
+  initial $display("%m r=%0d", R);
+endmodule"#,
+        "Icarus Verilog 13.0 reads the string as the unsigned constant it stands for; Verilator 5.054 stops with `Internal Error: ../V3Number.cpp: Number operation called with non-logic (double or string) argument`. IEEE 1364-2005 §2.6.1.",
+    ),
+    (
         "wide integral rtoi inside and outside a constant function",
         r#"module top;
   function automatic integer truncate(input logic [63:0] v);
