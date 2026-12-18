@@ -9880,3 +9880,235 @@ fn a_name_of_a_bound_element_is_read_through_the_instance_it_is_bound_in() {
     assert!(matches!(target(&design, "top.q"), Target::Symbol(_)));
     assert!(matches!(target(&design, "c.a"), Target::Symbol(_)));
 }
+
+// ---- covergroup review findings (§19.5–§19.10)
+
+#[test]
+fn an_unnamed_coverpoint_keeps_the_scope_and_the_context_of_its_bins() {
+    clean(&resolve(concat!(
+        "module top; int a, b;\n",
+        "  covergroup cg;\n",
+        "    coverpoint a + b { bins evens[] = {[0:7]} with (item % 2 == 0); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "module top; int a, b;\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a; pb: coverpoint b;\n",
+        "    cross pa, pb { bins low = binsof(pa); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    coverpoint a + 1 { bins lo = {1}; bins lo = {2}; }\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "lo = {2}",
+        &["`lo` is already declared in this scope as a bins"],
+    );
+}
+
+#[test]
+fn a_cross_filter_reads_the_crossed_values_by_their_labels() {
+    clean(&resolve(concat!(
+        "module top; int a, b;\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a; pb: coverpoint b;\n",
+        "    X: cross pa, pb {\n",
+        "      bins pos = X with (pa > pb);\n",
+        "      bins q = binsof(pa) with (pa > pb);\n",
+        "    }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn item_in_a_filter_is_the_head_of_a_path() {
+    clean(&resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a { bins x[] = pa with (item[0] == 1); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg;\n",
+        "    \\pa : coverpoint a { bins x[] = \\pa  with (\\item  > 1); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn an_imported_variable_crossed_is_a_coverpoint_a_hierarchical_name_reaches() {
+    for import in ["import p::x;", "import p::*;"] {
+        clean(&resolve(&format!(
+            concat!(
+                "package p; int x; endpackage\n",
+                "module top; {} int y;\n",
+                "  covergroup cg; py: coverpoint y; X: cross x, py; endgroup\n",
+                "  cg c = new();\n",
+                "  initial c.x.get_coverage();\n",
+                "endmodule\n",
+            ),
+            import
+        )));
+    }
+}
+
+#[test]
+fn a_cross_lists_coverpoints_and_variables_only() {
+    error_at(
+        concat!(
+            "module top; int a, b;\n",
+            "  covergroup cg;\n",
+            "    pa: coverpoint a; pb: coverpoint b;\n",
+            "    ab: cross pa, pb;\n",
+            "    bad: cross ab, pb;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        5,
+        "ab",
+        &["`ab` is a cross of covergroup `cg`"],
+    );
+    error_at(
+        concat!(
+            "module top; parameter P = 1; int b;\n",
+            "  covergroup cg;\n",
+            "    pb: coverpoint b;\n",
+            "    bad: cross P, pb;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        4,
+        "P",
+        &["`P` is a parameter; a cross of covergroup `cg` lists its coverpoints and variables"],
+    );
+}
+
+#[test]
+fn a_member_of_option_is_checked_on_a_hierarchical_path() {
+    for (written, member) in [
+        ("c.option.unknown_option = 0;", "unknown_option"),
+        ("c.pa.option.unknown_option = 0;", "unknown_option"),
+        ("cg::type_option.unknown_option = 0;", "unknown_option"),
+        ("c.pa.option.name = \"x\";", "name"),
+    ] {
+        let program = format!(
+            concat!(
+                "module top; int a;\n",
+                "  covergroup cg; pa: coverpoint a; endgroup\n",
+                "  cg c = new();\n",
+                "  initial begin {} end\n",
+                "endmodule\n",
+            ),
+            written
+        );
+        error_at(&program, 4, member, &["option"]);
+    }
+    clean(&resolve(concat!(
+        "module top; int a;\n",
+        "  covergroup cg; pa: coverpoint a; endgroup\n",
+        "  cg c = new();\n",
+        "  initial begin\n",
+        "    c.option.weight = 1; c.pa.option.auto_bin_max = 2;\n",
+        "    cg::type_option.strobe = 1; c.option.name = \"x\";\n",
+        "  end\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn the_type_and_the_label_of_a_typed_coverpoint_are_checked() {
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    bit [3:0] coverpoint a;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "bit",
+        &["a coverpoint with a data type is named by its label"],
+    );
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    bit [BAD:0] pa: coverpoint a;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "BAD",
+        &["`BAD` is not declared"],
+    );
+    error_at(
+        concat!(
+            "module top; int a;\n",
+            "  covergroup cg;\n",
+            "    absent_t pa: coverpoint a;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        3,
+        "absent_t",
+        &["`absent_t` is not declared"],
+    );
+}
+
+#[test]
+fn the_whole_argument_of_binsof_is_checked_and_names_are_canonical() {
+    for (argument, shown) in [
+        ("pa.lo.missing", "pa.lo.missing"),
+        ("pa + nowhere", "pa + nowhere"),
+    ] {
+        let program = format!(
+            concat!(
+                "module top; int a, b;\n",
+                "  covergroup cg;\n",
+                "    pa: coverpoint a {{ bins lo = {{1}}; }} pb: coverpoint b;\n",
+                "    X: cross pa, pb {{ bins z = binsof({}); }}\n",
+                "  endgroup\n",
+                "endmodule\n",
+            ),
+            argument
+        );
+        error_at(&program, 4, "(", &[shown]);
+    }
+    clean(&resolve(concat!(
+        "module top; int a, b;\n",
+        "  covergroup cg;\n",
+        "    pa: coverpoint a { bins lo = {1}; } pb: coverpoint b;\n",
+        "    cross \\pa , pb { bins z = binsof(pa.lo); }\n",
+        "  endgroup\n",
+        "endmodule\n",
+    )));
+}
+
+#[test]
+fn a_duplicate_coverage_name_is_reported_at_the_second_declaration() {
+    error_at(
+        concat!(
+            "module top; int a, b;\n",
+            "  covergroup cg;\n",
+            "    X: cross a, b;\n",
+            "    X: coverpoint a;\n",
+            "  endgroup\n",
+            "endmodule\n",
+        ),
+        4,
+        "X",
+        &["`X` is already a cross of this covergroup"],
+    );
+}
