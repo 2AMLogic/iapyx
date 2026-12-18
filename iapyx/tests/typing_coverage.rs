@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 27] = [
+const PROBES: [Probe; 28] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -175,6 +175,12 @@ const PROBES: [Probe; 27] = [
         construct: "a range in an arm of case ... inside",
         source: "function automatic int f(input int x); \
                  case (x) inside [1:2], 5: return 1; default: return 0; endcase endfunction localparam P = f(1);",
+    },
+    Probe {
+        section: "§13.4",
+        construct: "case ... matches",
+        source: r#"function automatic int f(input string s);
+                   case (s) matches .*: return 1; default: return 0; endcase endfunction localparam P = f("ab");"#,
     },
     Probe {
         section: "§8, §25",

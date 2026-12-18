@@ -1207,6 +1207,17 @@ impl Frame {
         statement: &ast::CaseStmt,
         range: TextRange,
     ) -> Ran {
+        if let Some(keyword) = statement
+            .syntax()
+            .children_with_tokens()
+            .find(|element| element.kind() == SyntaxKind::KW_matches)
+        {
+            evaluator.diags.unsupported(
+                keyword.text_range(),
+                "`case ... matches` in a constant function",
+            );
+            return Err(());
+        }
         let Some(selector) = statement.selector() else {
             return fail(evaluator, range, "the `case` has no selector");
         };

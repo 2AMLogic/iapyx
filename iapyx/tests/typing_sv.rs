@@ -12718,6 +12718,22 @@ fn inside_compares_strings_by_their_characters() {
     }
 }
 
+#[test]
+fn inside_keeps_wildcards_on_the_set_member_beside_a_string() {
+    use iapyx_value::Bit;
+
+    let scope = scope_of_sv(r#"localparam string S = "z";"#);
+    for (operand, member, expected) in [
+        ("4'b1010", "4'b1?1?", Bit::One),
+        ("4'b1x10", "4'b1010", Bit::X),
+    ] {
+        for set in [member.to_owned(), format!("{member}, S")] {
+            let expr = format!("{operand} inside {{{set}}}");
+            assert_eq!(eval_sv(&scope, &expr), Value::from_bit(expected), "{expr}");
+        }
+    }
+}
+
 /// Beside a string, `inside` takes a string or an integral value as its
 /// operand and as each member: a real or an aggregate after a string of
 /// the string type is an error at it. A range orders its bounds with the
@@ -13904,36 +13920,61 @@ fn a_range_in_an_arm_of_case_inside_is_not_read_yet() {
             "module m;\nlocalparam string S = \"ab\";\nfunction automatic int f({parameter}); \
              case (x) inside [1:2], 5: return 1; default: return 0; endcase endfunction\nlocalparam P = {call};\nendmodule\n"
         );
-        let parse = iapyx_syntax::Language::SystemVerilog.parse(&source);
-        assert!(parse.is_ok(), "{}", parse.render("m.sv"));
-        let mut scope = MapScope::new();
-        let mut diagnostics = Diagnostics::new();
-        for item in common::module_items(&parse) {
-            scope.add_item(&item, &mut diagnostics);
-        }
-        assert!(
-            diagnostics.errors().is_empty(),
-            "{parameter}: {:?}",
-            diagnostics.messages()
-        );
-        let unsupported = diagnostics.unsupported_constructs();
-        assert_eq!(
-            unsupported.len(),
-            1,
-            "{parameter}: {:?}",
-            diagnostics.messages()
-        );
-        assert_eq!(
-            unsupported[0].message,
-            "a range in an arm of `case ... inside` in a constant function is not supported yet"
-        );
-        let range = unsupported[0].range;
-        assert_eq!(
-            &source[range.start.as_usize()..range.end.as_usize()],
+        one_unsupported_at(
+            &source,
             "[1:2]",
-            "{parameter}"
+            "a range in an arm of `case ... inside` in a constant function is not supported yet",
         );
     }
+}
+
+#[test]
+fn case_matches_in_a_constant_function_is_reported_at_the_keyword() {
+    for (ty, arg, pattern) in [
+        ("string", r#""ab""#, r#""ab" &&& 0"#),
+        ("string", r#""ab""#, ".*"),
+        ("int", "1", "1 &&& 0"),
+    ] {
+        let source = format!(
+            "module m; function automatic int f(input {ty} s); \
+             case (s) matches {pattern}: return 1; default: return 0; endcase \
+             endfunction localparam P = f({arg}); endmodule"
+        );
+        one_unsupported_at(
+            &source,
+            "matches",
+            "`case ... matches` in a constant function is not supported yet",
+        );
+    }
+}
+
+fn one_unsupported_at(source: &str, construct: &str, message: &str) {
+    let parse = Language::SystemVerilog.parse(source);
+    assert!(parse.is_ok(), "{}", parse.render("m.sv"));
+    let mut scope = MapScope::new();
+    let mut diagnostics = Diagnostics::new();
+    for item in common::module_items(&parse) {
+        scope.add_item(&item, &mut diagnostics);
+    }
+    assert!(
+        diagnostics.errors().is_empty(),
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    let unsupported = diagnostics.unsupported_constructs();
+    assert_eq!(
+        unsupported.len(),
+        1,
+        "{source}: {:?}",
+        diagnostics.messages()
+    );
+    assert_eq!(unsupported[0].message, message, "{source}");
+    let range = unsupported[0].range;
+    assert_eq!(
+        &source[range.start.as_usize()..range.end.as_usize()],
+        construct,
+        "{source}"
+    );
 }
 
 #[test]

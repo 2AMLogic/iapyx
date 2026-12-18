@@ -314,25 +314,20 @@ impl Evaluator<'_> {
         let mut members = members.iter();
         let mut result = Bit::Zero;
         for (low, high) in items {
-            let low_type = members.next().expect("the type of each member");
-            // The low bound is at most the operand, and the operand at
-            // most the high bound; what is reported names the bound.
-            let bounds = std::iter::once((low, operand, low_type, low.text_range())).chain(
-                high.as_ref().map(|high| {
-                    let high_type = members.next().expect("the type of each bound");
-                    (operand, high, high_type, high.text_range())
-                }),
-            );
             let mut matched = Bit::One;
-            for (lhs, rhs, ty, range) in bounds {
-                let kind = match high {
+            for (index, member) in std::iter::once(low).chain(high).enumerate() {
+                let ty = members.next().expect("the type of each member or bound");
+                // A singleton is the right operand of wildcard equality.
+                // A range tests low <= operand and operand <= high.
+                let (kind, lhs, rhs) = match high {
                     None if operand_type.is_integral() && ty.is_integral() => {
-                        SyntaxKind::EQ_QUESTION
+                        (SyntaxKind::EQ_QUESTION, operand, member)
                     }
-                    None => SyntaxKind::EQ2,
-                    Some(_) => SyntaxKind::LE,
+                    None => (SyntaxKind::EQ2, operand, member),
+                    Some(_) if index == 0 => (SyntaxKind::LE, member, operand),
+                    Some(_) => (SyntaxKind::LE, operand, member),
                 };
-                let compared = self.comparison_in(kind, lhs, rhs, range, want);
+                let compared = self.comparison_in(kind, lhs, rhs, member.text_range(), want);
                 if compared.ty == DataType::Error {
                     return Self::poison();
                 }
