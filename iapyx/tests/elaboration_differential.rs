@@ -210,6 +210,24 @@ const PROGRAMS: &[(&str, &str, Language)] = &[
         Language::SystemVerilog,
     ),
     (
+        "unknown bits of parameters printed in decimal",
+        concat!(
+            "module leaf #(parameter V = 1); initial $display(\"%m V=%0d\", V); endmodule\n",
+            "module top;\n",
+            "  localparam A1 = 4'bx, A2 = 4'bx1, A3 = 4'bx000, A4 = 4'bxz;\n",
+            "  localparam A5 = 4'bz, A6 = 4'bz1, A7 = 8'b0000_z0x1;\n",
+            "  localparam B1 = 4'bxxzz, B2 = 4'bzx01, B3 = 4'bz000;\n",
+            "  parameter P = 4'bx1;\n",
+            "  leaf #(4'bz1) u();\n",
+            "  leaf #(.V(4'bx000)) v();\n",
+            "  initial $display(\"%m A1=%0d A2=%0d A3=%0d A4=%0d A5=%0d A6=%0d A7=%0d\",\n",
+            "                   A1, A2, A3, A4, A5, A6, A7);\n",
+            "  initial $display(\"%m B1=%0d B2=%0d B3=%0d P=%0d\", B1, B2, B3, P);\n",
+            "endmodule\n",
+        ),
+        Language::SystemVerilog,
+    ),
+    (
         "indexed part selects of constants",
         concat!(
             "module leaf; initial $display(\"%m\"); endmodule\n",
