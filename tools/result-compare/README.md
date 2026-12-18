@@ -18,7 +18,8 @@ designs, are in [`docs/comparison.md`](../../docs/comparison.md).
 | `tests/designs/` | That design: a counter, its testbench and the dump wrapper both references run |
 
 It takes no part in a run. It has no dependency outside the standard
-library.
+library; its tests add `rustix` on Unix, for the execute check of the
+`PATH` lookup they share with the differential suites.
 
 ## Usage
 
@@ -90,8 +91,8 @@ cargo test -p result-compare
 ```
 
 `tests/oracle.rs` runs the two references on the counter design when
-`iverilog`, `vvp` and `verilator` are on the PATH, and prints `SKIP`
-otherwise. To run it against the pinned builds:
+`iverilog`, `vvp` and `verilator` are executable on the PATH, and prints
+`SKIP` otherwise. To run it against the pinned builds:
 
 ```sh
 PATH="$PWD/tools/oracle:$PATH" cargo test -p result-compare --test oracle -- --nocapture
