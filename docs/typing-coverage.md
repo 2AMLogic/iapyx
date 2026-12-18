@@ -424,8 +424,11 @@ For two `bit [7:0]` variables, `type(a+b)` gives `bit [7:0]` here and in
 Verilator 5.054, since the type of an operator's result has a two-state
 element when each operand's type has one (§11.3.4). For `bit [7:0] a` and
 the literal `8'd0`, `type(a+8'd0)` gives `logic [7:0]` here: a number
-literal is of a four-state type whatever its digits (§5.7). What Verilator
-5.054 gives that expression was not measured.
+literal is of a four-state type whatever its digits (§5.7). Verilator
+5.054 gives that expression `bit [7:0]`: `type(a + 8'd0) == type(bit
+[7:0])` is `1` there and `0` here. The case is in no differential test, and
+`tests/typing_sv.rs::type_references_compare_by_the_matching_rules`
+records this crate's reading.
 
 ### The comparison of two type references
 

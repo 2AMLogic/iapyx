@@ -159,7 +159,7 @@ fn a_type_reference_distinguishes_scope_resolution_from_hierarchy() {
 #[test]
 fn type_references_compare_by_the_matching_rules() {
     let scope = scope_of_sv(
-        "int i; int unsigned u; integer n; time t; longint l; \
+        "int i; int unsigned u; integer n; time t; longint l; bit [7:0] bw; \
          bit signed [31:0] sb; bit [31:0] b; logic signed [31:0] ls; logic [7:0] l8; \
          logic [3:0][7:0] p; logic [31:0] p32; \
          real r; realtime rt; shortreal sr; string s; chandle ch; \
@@ -236,6 +236,11 @@ fn type_references_compare_by_the_matching_rules() {
     // Grouping parentheses change nothing.
     assert_eq!(same("(type(i)) == (type(int))"), Some(1));
     assert_eq!(same("(type(n)) != type(int)"), Some(1));
+    // A number literal is of a four-state type whatever its digits (§5.7),
+    // so a sum with one is four-state where Verilator 5.054 gives `bit`.
+    assert_eq!(same("type(bw + 8'd0) == type(logic [7:0])"), Some(1));
+    assert_eq!(same("type(bw + 8'd0) == type(bit [7:0])"), Some(0));
+    assert_eq!(same("type(bw + bw) == type(bit [7:0])"), Some(1));
 }
 
 /// A type comparison takes the type of each operand and reads no value: a
