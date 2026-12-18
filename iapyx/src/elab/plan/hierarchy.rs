@@ -1405,16 +1405,17 @@ impl Builder {
                 if matches!(selector, Value::Error) {
                     return Err(selector_node.text_range());
                 }
-                let mut chosen = None;
+                // Every item is read first: the comparison type is that of the
+                // selector and all the items together, so a real among them makes
+                // each comparison a comparison of reals, whichever arm it is in.
+                let mut arms = Vec::new();
                 let mut default = None;
                 for arm in generate.arms() {
                     if arm.kind() == CASE_DEFAULT {
                         default = arm.child_node(GENERATE_ITEM);
                         continue;
                     }
-                    if chosen.is_some() {
-                        continue;
-                    }
+                    let mut items = Vec::new();
                     for pattern in ast::CaseItem::from_syntax(arm.clone()).patterns() {
                         let mut cx = Context {
                             builder: self,
@@ -1422,9 +1423,34 @@ impl Builder {
                             scope,
                             in_specparam: false,
                         };
-                        // The arms compare with the case equality (IEEE 1364-2005 §12.4.3).
                         let item = eval::eval(&mut cx, &pattern);
-                        let matches = match (&selector, &item) {
+                        if matches!(item, Value::Error) {
+                            return Err(pattern.text_range());
+                        }
+                        items.push((pattern, item));
+                    }
+                    arms.push((arm, items));
+                }
+                let any_real = matches!(selector, Value::Real(_))
+                    || arms.iter().any(|(_, items)| {
+                        items.iter().any(|(_, item)| matches!(item, Value::Real(_)))
+                    });
+                let mut chosen = None;
+                'arms: for (arm, items) in &arms {
+                    for (pattern, item) in items {
+                        // The arms compare with the case equality (IEEE 1364-2005 §12.4.3).
+                        let matches = match (&selector, item) {
+                            // With a real among the operands every comparison is of
+                            // reals, an integral operand read by its own sign with
+                            // an x or z bit as 0, as Verilator 5.054 reads it.
+                            _ if any_real
+                                && matches!(&selector, Value::Real(_) | Value::Int(..))
+                                && matches!(item, Value::Real(_) | Value::Int(..)) =>
+                            {
+                                eval::real_of(&selector)
+                                    .zip(eval::real_of(item))
+                                    .is_some_and(|(a, b)| a == b)
+                            }
                             (Value::Int(a, a_sign), Value::Int(b, b_sign)) => {
                                 a.case_eq(b, expression_sign([*a_sign, *b_sign])) == Bit::One
                             }
@@ -1435,23 +1461,14 @@ impl Builder {
                             | (Value::Int(bits, _), string @ Value::Str(_)) => {
                                 Value::string_from_bits(bits).as_ref() == Some(string)
                             }
-                            _ if matches!(&selector, Value::Real(_) | Value::Int(..))
-                                && matches!(&item, Value::Real(_) | Value::Int(..)) =>
-                            {
-                                selector
-                                    .to_f64()
-                                    .zip(item.to_f64())
-                                    .is_some_and(|(a, b)| a == b)
-                            }
-                            (_, Value::Error) => return Err(pattern.text_range()),
                             _ => {
-                                self.unsupported(&pattern, file, Section::Generate, "not supported yet: comparing different types in a generate case");
+                                self.unsupported(pattern, file, Section::Generate, "not supported yet: comparing different types in a generate case");
                                 return Err(pattern.text_range());
                             }
                         };
                         if matches {
                             chosen = arm.child_node(GENERATE_ITEM);
-                            break;
+                            break 'arms;
                         }
                     }
                 }

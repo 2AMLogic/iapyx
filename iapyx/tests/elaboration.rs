@@ -1707,6 +1707,11 @@ fn a_generate_case_selects_by_a_real_selector() {
         "  case (M) S: begin : signed_item wire w; end default: begin : signed_fallback wire w; end endcase\n",
         "  case (S) -3.0: begin : signed_selector wire w; end default: begin : signed_selector_fallback wire w; end endcase\n",
         "  case (R) 5 / 2: begin : quotient wire w; end default: begin : quotient_fallback wire w; end endcase\n",
+        "  localparam signed [7:0] NEG = -1;\n",
+        "  case (NEG) 8'hff: begin : control_match wire w; end default: begin : control_fallback wire w; end endcase\n",
+        "  case (NEG) 8'hff: begin : int_match wire w; end 0.5: begin : half wire w; end default: begin : mixed_fallback wire w; end endcase\n",
+        "  case (5.0) X: begin : real_selector_x wire w; end default: begin : real_selector_x_fallback wire w; end endcase\n",
+        "  case (X) 5.0: begin : real_item_x wire w; end default: begin : real_item_x_fallback wire w; end endcase\n",
         "endmodule\n",
     ));
     assert!(found.diagnostics.is_empty(), "{}", found.render());
@@ -1737,6 +1742,15 @@ fn a_generate_case_selects_by_a_real_selector() {
         ("signed_selector_fallback", false),
         ("quotient", false),
         ("quotient_fallback", true),
+        ("control_match", true),
+        ("control_fallback", false),
+        ("int_match", false),
+        ("half", false),
+        ("mixed_fallback", true),
+        ("real_selector_x", true),
+        ("real_selector_x_fallback", false),
+        ("real_item_x", true),
+        ("real_item_x_fallback", false),
     ] {
         let scope = match found.design.find(&format!("top.{block}")) {
             Some(Found::Scope(scope)) => Some(scope),
