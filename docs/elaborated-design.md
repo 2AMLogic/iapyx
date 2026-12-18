@@ -210,6 +210,25 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   errors, as both references report them. `$bits` of a real, a string or an
   event type is an error (IEEE 1800 §20.6.2), where Verilator 5.054 gives
   64 for a real type and Icarus Verilog 13.0 rejects it too.
+- **Signedness functions and size casts.** `$signed(x)` and `$unsigned(x)`
+  keep the bits of an integral `x` at the width of `x` and read them with
+  that signedness (IEEE 1364-2005 §5.5.2; IEEE 1800 §11.7). A size cast
+  `N'(x)` gives the low `N` bits of `x` with the signedness of `x` (IEEE
+  1800 §6.24.1): `x` is read as the right side of an assignment to `N` bits
+  is (IEEE 1364-2005 §5.5.2), so a sum keeps its carry when `N` is the
+  wider and a shift keeps the width of its left operand. A real operand is
+  rounded to the nearest integer, away from zero at a half (IEEE 1364-2005
+  §4.8.2), and a string literal is the unsigned constant it stands for
+  (§2.6.1). The size shall be a positive constant integer and the operand
+  an integral value; each is an error where it is written. Both are read in
+  a parameter initializer, a range bound, a generate condition, an instance
+  override, a defparam value and a probe. A size cast also keeps its
+  operand's signedness inside a constant function. Icarus Verilog
+  13.0 refuses a real operand, which Verilator 5.054 rounds, and
+  elaboration follows Verilator. A `string` parameter given to `$signed`
+  is refused by Icarus Verilog and read as 0 by Verilator, and
+  elaboration refuses it. The readings are in
+  [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree).
 - **Unpacked array parameters.** A parameter with unpacked dimensions
   (IEEE 1800 §6.20.2, §6.7) takes an assignment pattern with one element
   per position, from the left bound of each dimension, or the name of

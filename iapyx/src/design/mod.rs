@@ -302,9 +302,10 @@ pub struct Override {
     /// The parameter's name for a named override, `.W(8)`.
     pub name: Option<String>,
     /// The expression written. `None` for an empty override, `.N()`, and
-    /// when a data type or an assignment pattern stands in its place,
-    /// `#(.T(int))` or `#(.p('{1}))`: the value those give is on the
-    /// instantiated parameter.
+    /// when a data type, an assignment pattern, a cast or a call of a
+    /// constant function stands in its place, `#(.T(int))`, `#(.p('{1}))`
+    /// or `#(.W(8'(x)))`: the value those give is on the instantiated
+    /// parameter.
     pub value: Option<ExprId>,
     pub loc: Loc,
 }

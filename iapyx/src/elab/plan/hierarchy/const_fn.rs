@@ -33,7 +33,7 @@ use crate::typing::{Diagnostics, Evaluator, Value as Typed};
 const GENERATED_FUNCTION: &str =
     "a constant function may not be declared inside a generate block (IEEE 1800 §13.4.3)";
 
-pub(super) enum Declaration {
+pub(in crate::elab::plan) enum Declaration {
     Index(i128),
     Parameter(usize),
     /// A specparam of the module body (IEEE 1364-2005 §3.12). It gives a
@@ -50,7 +50,15 @@ pub(super) enum Declaration {
         base: SyntaxNode,
         declarator: ast::DeclItem,
     },
+    /// A named event or a genvar outside its loop iteration.
+    Nonconstant,
     Other,
+}
+
+impl Declaration {
+    pub(in crate::elab::plan) fn is_value_name(&self) -> bool {
+        !matches!(self, Self::Other)
+    }
 }
 
 fn definition(plan: &Plan, scope: &Scope) -> Option<usize> {
@@ -125,6 +133,7 @@ fn item_declaration(item: &Item, name: &str, in_generate: bool) -> Option<Declar
                 base: node.clone(),
                 declarator,
             },
+            Item::Event(_) | Item::Genvar(_) => Declaration::Nonconstant,
             _ => Declaration::Other,
         });
     }
@@ -255,6 +264,25 @@ pub(super) fn find_declaration<'a>(
     }
 }
 
+impl Plan {
+    pub(in crate::elab::plan) fn declaration(
+        &self,
+        id: ScopeId,
+        name: &str,
+    ) -> Option<(ScopeId, Declaration)> {
+        find_declaration(self, id, name, |id| {
+            let scope = &self.scopes[id];
+            let constant = named_constant(
+                name,
+                scope.file,
+                scope.params.iter().map(|p| &p.declared),
+                scope.specparams.iter().map(|p| &p.declared),
+            );
+            (scope, constant)
+        })
+    }
+}
+
 /// Parameter values are resolved lazily during hierarchy construction and
 /// are already available when lowering declaration bounds.
 #[derive(Clone, Copy)]
@@ -279,16 +307,7 @@ impl Scopes<'_, '_> {
         if let Some(builder) = self.building {
             builder.borrow().declaration(self.plan, id, name)
         } else {
-            find_declaration(self.plan, id, name, |id| {
-                let scope = &self.plan.scopes[id];
-                let constant = named_constant(
-                    name,
-                    scope.file,
-                    scope.params.iter().map(|p| &p.declared),
-                    scope.specparams.iter().map(|p| &p.declared),
-                );
-                (scope, constant)
-            })
+            self.plan.declaration(id, name)
         }
     }
 
@@ -431,7 +450,9 @@ impl Resolver for ScopeView<'_, '_> {
                 &base,
                 &declarator,
             ))),
-            Declaration::Other => Some(Binding::variable(DataType::Error)),
+            Declaration::Nonconstant | Declaration::Other => {
+                Some(Binding::variable(DataType::Error))
+            }
         }
     }
 
