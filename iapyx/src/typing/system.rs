@@ -314,6 +314,17 @@ impl BitQuery {
                 format!("`{name}` requires SystemVerilog"),
             ));
         }
+        Self::validate_bare(callee, call, name)
+    }
+
+    /// A system function with a bare identifier and no `with` clause, in
+    /// any language (IEEE 1364-2005 §17; IEEE 1800-2017 syntax 20-9).
+    pub(crate) fn validate_bare(
+        callee: &ast::PathExpr,
+        call: Option<&ast::Call>,
+        name: &str,
+    ) -> Result<(), Diagnostic> {
+        let node = callee.syntax();
         if node
             .descendant_tokens()
             .filter(|token| !token.is_trivia())
@@ -749,6 +760,10 @@ impl Evaluator<'_> {
         let [arg, rest @ ..] = args else {
             return self.error(range, format!("`${name}` takes one or two arguments"));
         };
+        if !rest.is_empty() && matches!(name, "dimensions" | "unpacked_dimensions") {
+            // The two counts take no dimension number (IEEE 1800-2017 §20.7).
+            return self.error(range, format!("`${name}` takes one argument"));
+        }
         let evaluated = self.type_or_expression(arg);
         if evaluated.ty == DataType::Error {
             return Evaluated::error();

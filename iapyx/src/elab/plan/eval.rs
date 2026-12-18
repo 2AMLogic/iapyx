@@ -88,7 +88,7 @@ impl Dimensions {
     /// bounds and its element's dimensions after them, a data type its own,
     /// and a string the bytes of it as an unsigned constant (IEEE 1364-2005
     /// §2.6.1).
-    pub(super) fn of_value(value: &Value) -> Self {
+    pub(crate) fn of_value(value: &Value) -> Self {
         match value {
             Value::Int(bits, _) => Self {
                 ranges: implicit_range(Some(bits.width())),
@@ -2239,7 +2239,14 @@ fn system_call(
         };
     }
     let bare = &name[1..];
-    if let Some(expected) = math_arguments(bare) {
+    let math = math_arguments(bare);
+    if math.is_some() || matches!(bare, "itor" | "rtoi" | "bitstoreal" | "realtobits") {
+        if let Err(diagnostic) = BitQuery::validate_bare(callee, Some(call), name) {
+            cx.report_range(diagnostic.range, diagnostic.message);
+            return Value::Error;
+        }
+    }
+    if let Some(expected) = math {
         return math_function(cx, call, name, expected);
     }
     if is_array_query(bare) {
@@ -2366,6 +2373,9 @@ fn data_type_argument(call: &iapyx_syntax::ast::Call) -> Option<SyntaxNode> {
     let [argument] = arguments.as_slice() else {
         return None;
     };
+    if list.has_trailing_comma() {
+        return None;
+    }
     argument
         .syntax()
         .children()
@@ -2646,6 +2656,13 @@ fn array_query(
         }
         _ => unreachable!("at most two arguments"),
     };
+    if number.is_some() && matches!(bare, "dimensions" | "unpacked_dimensions") {
+        return invalid(
+            cx,
+            node,
+            &format!("`{name}` takes one argument, no dimension number"),
+        );
+    }
     match query_dimensions(bare, &dimensions, found.unpacked, number) {
         ArrayQuery::Value(value) => Value::integer(value),
         ArrayQuery::NotConstant => invalid(
@@ -2686,12 +2703,37 @@ fn queried_dimensions(cx: &mut impl Constants, argument: &Arg) -> Dimensions {
     let Some((node, value)) = argument_value(cx, argument) else {
         return Dimensions::default();
     };
-    match single_name(&node) {
-        Some(name) => cx
-            .constant(&name, &node)
-            .map_or_else(Dimensions::default, |constant| constant.dimensions),
+    match declared_dimensions(cx, &node) {
+        Some(dimensions) => dimensions,
         None => Dimensions::of_value(&value),
     }
+}
+
+/// The declared dimensions of a name the expression stands for through its
+/// parentheses, less the unpacked dimensions its selects consume; `None`
+/// when it is not such a name or a select reaches into a packed part.
+fn declared_dimensions(cx: &mut impl Constants, node: &SyntaxNode) -> Option<Dimensions> {
+    let node = unwrapped(node);
+    if node.kind() != PATH_EXPR {
+        return None;
+    }
+    let mut names = node.child_nodes(PATH_NAME);
+    let name = super::simple_name(names.next()?.first_token_text()?);
+    if names.next().is_some() {
+        return None;
+    }
+    let selects = node.child_nodes(SELECT).count();
+    let constant = cx.constant(&name, &node)?;
+    if selects == 0 {
+        return Some(constant.dimensions);
+    }
+    let mut dimensions = constant.dimensions;
+    if !matches!(constant.value, Value::Array { .. }) || selects > dimensions.unpacked {
+        return None;
+    }
+    dimensions.ranges.drain(..selects);
+    dimensions.unpacked -= selects;
+    Some(dimensions)
 }
 
 #[cfg(test)]

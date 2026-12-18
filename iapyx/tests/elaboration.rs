@@ -8394,3 +8394,121 @@ fn the_constant_system_functions_report_invalid_calls_at_the_source() {
         verilog.render()
     );
 }
+
+/// A signed operand wider than 128 bits keeps its sign where a constant
+/// expression makes it a real: `-1` at 128 and at 129 bits reads `-1.0`,
+/// as Icarus Verilog 13.0 reads it.
+#[test]
+fn a_wide_signed_operand_keeps_its_sign_as_a_real() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam signed [127:0] N = -1;\n",
+        "  localparam signed [128:0] W = -1;\n",
+        "  localparam signed [128:0] M = -(129'sd1 << 100);\n",
+        "  localparam signed [128:0] P = 129'sd1 << 100;\n",
+        "  localparam real A = $floor(N), B = $itor(W), C = $floor(W), D = $itor(M), E = $itor(P);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let two_100 = 2f64.powi(100);
+    for (name, expected) in [
+        ("A", -1.0),
+        ("B", -1.0),
+        ("C", -1.0),
+        ("D", -two_100),
+        ("E", two_100),
+    ] {
+        assert_eq!(real_parameter(&found, name), expected, "top.{name}");
+    }
+}
+
+/// The array queries read a string parameter by its bytes in an
+/// initializer and in a declaration range alike, and an array of strings
+/// counts its own unpacked dimensions once.
+#[test]
+fn array_queries_of_a_string_parameter_agree_across_contexts() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam string S = \"ab\";\n",
+        "  localparam string T[0:1] = '{\"ab\", \"cd\"};\n",
+        "  localparam int N = $size(S), U = $unpacked_dimensions(T);\n",
+        "  wire [$size(S) - 1:0] w;\n",
+        "  wire [$unpacked_dimensions(T):0] v;\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "N"), Some(Const::int(16, 32, true)));
+    assert_eq!(top_parameter(&found, "U"), Some(Const::int(1, 32, true)));
+    let packed = |name: &str| {
+        found
+            .design
+            .r#type(found.design.object(object(&found, name)).ty)
+            .packed
+            .clone()
+    };
+    assert_eq!(packed("top.w"), vec![Dim::new(15, 0)]);
+    assert_eq!(packed("top.v"), vec![Dim::new(1, 0)]);
+}
+
+/// The declared bounds of a name survive its parentheses, and an element
+/// select of an unpacked array drops only the dimensions it consumes.
+#[test]
+fn array_queries_keep_declared_bounds_through_grouping_and_selects() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam logic [0:7] A = 8'h12;\n",
+        "  localparam logic [0:7] U[0:1] = '{8'h12, 8'h34};\n",
+        "  localparam LA = $left(A), LP = $left((A)), LU = $left(U[0]), RU = $right(U[1]);\n",
+        "  localparam IP = $increment((A)), DU = $dimensions(U[0]), UU = $unpacked_dimensions(U[0]);\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [
+        ("LA", 0),
+        ("LP", 0),
+        ("LU", 0),
+        ("RU", 7),
+        ("IP", -1),
+        ("DU", 1),
+        ("UU", 0),
+    ] {
+        assert_eq!(
+            top_parameter(&found, name),
+            Some(Const::int(expected as u64, 32, true)),
+            "top.{name}"
+        );
+    }
+}
+
+/// A system function call with a dimension number for a count, a `with`
+/// clause, a longer callee, a select on the callee or a trailing comma is
+/// rejected at the call.
+#[test]
+fn malformed_constant_system_function_calls_are_rejected() {
+    for (call, reason) in [
+        ("$dimensions(D, 1)", "takes one argument"),
+        ("$unpacked_dimensions(D, 1)", "takes one argument"),
+        ("$sqrt(4) with (1)", "does not accept a `with` clause"),
+        (
+            "$sqrt.extra(4)",
+            "requires a bare system function identifier",
+        ),
+        (
+            "$rtoi[0](3.9)",
+            "requires a bare system function identifier",
+        ),
+        ("$bits(int,)", "$bits"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top; localparam [7:0] D = 8'h12; localparam Q = {call}; endmodule"
+        ));
+        assert!(
+            found
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains(reason)),
+            "{call}: {}",
+            found.render()
+        );
+    }
+}

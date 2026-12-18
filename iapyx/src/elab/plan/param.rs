@@ -341,7 +341,11 @@ impl ResolvedType {
                     ranges: vec![(*left, *right)],
                     unpacked: 1,
                 };
-                let inner = element.dimensions(value);
+                let first = match value {
+                    Value::Array { elements, .. } => elements.first(),
+                    _ => None,
+                };
+                let inner = element.dimensions(first.unwrap_or(value));
                 dimensions.ranges.extend(inner.ranges);
                 dimensions.unpacked += inner.unpacked;
                 dimensions
