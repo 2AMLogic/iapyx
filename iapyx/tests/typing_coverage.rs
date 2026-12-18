@@ -59,7 +59,7 @@ struct Probe {
     source: &'static str,
 }
 
-const PROBES: [Probe; 26] = [
+const PROBES: [Probe; 29] = [
     Probe {
         section: "§3.12",
         construct: "PATHPULSE$",
@@ -122,8 +122,23 @@ const PROBES: [Probe; 26] = [
     },
     Probe {
         section: "§10.9",
-        construct: "value of another type",
-        source: "localparam int A = '{1};",
+        construct: "real",
+        source: "localparam real R = '{1.5};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "enum",
+        source: "typedef enum logic [1:0] { E0, E1 } e_t; localparam e_t E = '{1'b01};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "scalar of one bit",
+        source: "localparam logic V = '{1'b1};",
+    },
+    Probe {
+        section: "§10.9",
+        construct: "union",
+        source: "typedef union { int a; bit b; } u_t; localparam u_t U = '{1, 0};",
     },
     Probe {
         section: "§10.9",

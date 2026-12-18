@@ -88,7 +88,11 @@ so it is read where a target is known: at the top of an initializer, in
 [`Evaluator::evaluate`] and [`Evaluator::check_assignment`]. A positional
 pattern gives a fixed-size unpacked array or an unpacked struct one value
 per element or member, with a replication `N { value, ... }` giving the
-values of its list `N` times over where it is written; a keyed pattern gives a fixed-size unpacked array
+values of its list `N` times over where it is written. A packed struct
+takes the same patterns for its members, and a packed array, a vector and an
+integer atom type one value for each element of the first packed dimension
+or each bit of the atom, the parts assembled into one packed value. A keyed
+pattern gives a fixed-size unpacked array
 the value of each `index: value` entry to the element its index names in
 the declared range, and the value of a `default` entry to every element no
 entry names. The declared element type applies to every entry, including
