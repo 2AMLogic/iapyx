@@ -317,7 +317,7 @@ impl Scopes<'_, '_> {
         if let Some(builder) = self.building {
             let mut builder = builder.borrow_mut();
             let ty = builder.resolve_specparam_type(self.plan, id, index);
-            if !self.in_specparam && !matches!(ty, ResolvedType::Inferred) {
+            if !self.in_specparam && !matches!(ty, ResolvedType::Inferred { .. }) {
                 return binding_of(&Value::Error, &ty);
             }
             builder.resolve_specparam(self.plan, id, index, None);
@@ -574,8 +574,8 @@ fn parameter_type(value: &Value, ty: &ResolvedType) -> Option<DataType> {
                 dims: vec![ArrayDimension::Fixed(Range::new(*left, *right))],
             })
         }
-        ResolvedType::Inferred => match value {
-            Value::Int(bits, sign) => DataType::vector(bits.width(), *sign),
+        ResolvedType::Inferred { two_state } => match value {
+            Value::Int(bits, sign) => DataType::vector_of(bits.width(), *sign, *two_state),
             Value::Real(_) => DataType::real(),
             Value::Str(_) => DataType::String,
             Value::Array { .. } | Value::Type(_) | Value::Error => return None,

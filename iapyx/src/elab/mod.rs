@@ -923,7 +923,7 @@ impl Elaborator<'_> {
                     loc,
                 },
                 &plan::Value::integer(*value),
-                &plan::param::ResolvedType::Inferred,
+                &plan::param::ResolvedType::Inferred { two_state: false },
             );
         }
         // The parameters and the specparams are declared as they are written,
@@ -1167,7 +1167,7 @@ impl Elaborator<'_> {
             ResolvedType::String => Type::of(Element::String),
             ResolvedType::Type
             | ResolvedType::Error
-            | ResolvedType::Inferred
+            | ResolvedType::Inferred { .. }
             | ResolvedType::Signing(_) => Type::ERROR,
         }
     }

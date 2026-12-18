@@ -2464,17 +2464,42 @@ fn a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand() {
     assert!(found.design.find("top.skipped").is_none());
 }
 
+/// `c ? a : b` evaluates the arm its condition selects and not the other
+/// (IEEE 1800-2017 §11.4.11), so where a select after a concatenation reads
+/// the state type of each operand (§11.4.12, §11.5.1, §6.11.2), an unknown
+/// bit that only the evaluation of the arm left would produce is not seen.
+/// The arm left is still read for its diagnostics, and the width and the
+/// signedness of both arms are the conditional's. An unknown bit in the arm
+/// selected, or an arm of a four-state type, is read as before. The typing
+/// layer reads these rows the same way in
+/// `tests/typing_sv.rs::computed_and_cast_operands_of_a_concatenation_have_the_state_type_of_their_operands`.
 #[test]
-fn a_select_after_a_concatenation_accounts_for_both_conditional_arms() {
+fn a_select_after_a_concatenation_reads_only_the_arm_a_known_condition_selects() {
     for (expression, expected) in [
-        ("{YES ? A : (A / ZERO), B}[9+:8]", "x0101101"),
-        ("{YES ? A : {A / ZERO}, B}[9+:8]", "x0101101"),
-        ("{NO ? (A / ZERO) : A, B}[9+:8]", "x0101101"),
-        ("{NO ? {A / ZERO} : A, B}[9+:8]", "x0101101"),
+        ("{YES ? A : (A / ZERO), B}[9+:8]", "00101101"),
+        ("{YES ? A : {A / ZERO}, B}[9+:8]", "00101101"),
+        ("{NO ? (A / ZERO) : A, B}[9+:8]", "00101101"),
+        ("{NO ? {A / ZERO} : A, B}[9+:8]", "00101101"),
         ("{YES ? ((A / ZERO) & ZERO) : ZERO, B}[16]", "x"),
-        ("{NO ? ((A / ZERO) & ZERO) : ZERO, B}[16]", "x"),
+        ("{NO ? ((A / ZERO) & ZERO) : ZERO, B}[16]", "0"),
+        ("{YES ? A : (A / ZERO) & ZERO, B}[9+:8]", "00101101"),
+        ("{YES ? A : {A, A / ZERO}, B}[17:9]", "000101101"),
+        ("{YES ? A : ((A / ZERO) == A), B}[8+:2]", "10"),
+        ("{YES ? A : $clog2(X), B}[40+:8]", "00000000"),
+        ("{NO ? $clog2(X) : A, B}[40+:8]", "00000000"),
         ("{YES ? A : B, B}[9+:8]", "00101101"),
         ("{NO ? A : B, B}[9+:8]", "01010010"),
+        // The bits of the arm selected, inside the vector.
+        ("{YES ? A : (A / ZERO), B}[9:2]", "10101001"),
+        ("{NO ? (A / ZERO) : A, B}[9:2]", "10101001"),
+        // An unknown bit in the arm selected, and an arm of a four-state
+        // type, selected or left.
+        ("{YES ? (A / ZERO) : A, B}[9:2]", "xx101001"),
+        ("{YES ? (A / ZERO) : A, B}[9+:8]", "xxxxxxxx"),
+        ("{NO ? A : (A / ZERO), B}[9+:8]", "xxxxxxxx"),
+        ("{YES ? A : C, B}[9+:8]", "x0101101"),
+        ("{NO ? C : A, B}[9+:8]", "x0101101"),
+        ("{YES ? A : 8'hx0, B}[9+:8]", "x0101101"),
         // At the enclosing 16-bit width the divisor is 256, so neither arm produces X.
         (
             "{(YES ? A : A / (8'hff + 8'd1)) + 16'd0, B}[9+:16]",
@@ -2483,10 +2508,11 @@ fn a_select_after_a_concatenation_accounts_for_both_conditional_arms() {
     ] {
         let found = systemverilog(&format!(
             "module top;
-               localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
-               localparam bit YES = 1, NO = 0;
-               localparam Q = {expression};
-             endmodule"
+                localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+                localparam logic [7:0] C = 8'h5a, X = 8'hx0;
+                localparam bit YES = 1, NO = 0;
+                localparam Q = {expression};
+              endmodule"
         ));
         assert!(
             found.diagnostics.is_empty(),
@@ -2497,6 +2523,80 @@ fn a_select_after_a_concatenation_accounts_for_both_conditional_arms() {
             panic!("expected an integral parameter for {expression}")
         };
         assert_eq!(value, Vec4::parse(expected).unwrap(), "{expression}");
+    }
+    // The arm left is still read: a name it does not declare, a construct
+    // elaboration does not read and a branch of another kind are reported
+    // there.
+    for (expression, reason) in [
+        (
+            "{YES ? A : missing, B}[9+:8]",
+            "`missing` does not name a parameter",
+        ),
+        (
+            "{NO ? missing : A, B}[9+:8]",
+            "`missing` does not name a parameter",
+        ),
+        (
+            "{YES ? A : (A inside {B}), B}[9+:8]",
+            "an `inside` expression",
+        ),
+        (
+            "{NO ? 1.5 : A, B}[9+:8]",
+            "a real operand in a concatenation",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+                localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+                localparam bit YES = 1, NO = 0;
+                localparam Q = {expression};
+              endmodule"
+        ));
+        assert!(
+            problems(&found, Severity::Error)
+                .iter()
+                .any(|problem| problem.contains(reason)),
+            "{expression}: {:?}",
+            problems(&found, Severity::Error)
+        );
+    }
+    // The width and the signedness of both arms are the conditional's.
+    let found = systemverilog(
+        "module top;
+           localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+           localparam bit YES = 1, NO = 0;
+           localparam W = YES ? A : 16'h0000;
+           localparam S = YES ? 8'sh5A : (signed'(A) / signed'(ZERO));
+           localparam U = YES ? A : (A / ZERO);
+           localparam R0 = YES ? A : (A / ZERO), R1 = NO ? (A / ZERO) : A;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, width, signed) in [("W", 16, false), ("S", 8, true), ("U", 8, false)] {
+        match &found
+            .design
+            .object(object(&found, &format!("top.{name}")))
+            .kind
+        {
+            ObjKind::Param {
+                value:
+                    Some(Const::Int {
+                        value,
+                        signed: found,
+                    }),
+                ..
+            } => {
+                assert_eq!(value.width(), width, "{name}");
+                assert_eq!(*found, signed, "{name}");
+            }
+            other => panic!("`{name}` is {other:?}"),
+        }
+    }
+    for name in ["R0", "R1"] {
+        let Some(Const::Int { value, .. }) = top_parameter(&found, name) else {
+            panic!("`{name}` is not an integral parameter")
+        };
+        assert_eq!(value, Vec4::parse("01011010").unwrap(), "{name}");
     }
 }
 
@@ -2558,7 +2658,14 @@ fn a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it(
         ("{A & 'x, B}[9+:8]", "x0x0xx0x"),
         ("{(A:A:A), B}[9+:8]", "00101101"),
         ("{A & '1, B}[9+:8]", "00101101"),
-        ("{Y ? A : (A / 8'd0), B}[9+:8]", "x0101101"),
+        // The arm a known condition leaves is not evaluated (IEEE 1800-2017
+        // §11.4.11), so an unknown bit only it would produce is not seen;
+        // one in the arm selected is, and so is an arm of a four-state type.
+        ("{Y ? A : (A / 8'd0), B}[9+:8]", "00101101"),
+        ("{N ? (A / 8'd0) : A, B}[9+:8]", "00101101"),
+        ("{Y ? A : $clog2(X), B}[40+:8]", "00000000"),
+        ("{Y ? (A / 8'd0) : A, B}[9+:8]", "xxxxxxxx"),
+        ("{Y ? A : C, B}[9+:8]", "x0101101"),
     ] {
         // A function no constant expression calls is reported, so the
         // fixture declares the ones the expression reads.
@@ -2581,7 +2688,7 @@ fn a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it(
             "module top;
                 localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
                 localparam logic [7:0] C = 8'h5a, X = 8'hx0;
-                localparam bit Y = 1'b1;
+                localparam bit Y = 1'b1, N = 1'b0;
                 {functions}
                 localparam Q = {expression};
               endmodule"
@@ -2595,6 +2702,133 @@ fn a_select_after_a_computed_or_cast_operand_reads_as_the_typing_layer_reads_it(
             panic!("expected an integral parameter for {expression}")
         };
         assert_eq!(value, Vec4::parse(expected).unwrap(), "{expression}");
+    }
+}
+
+/// An untyped parameter has the type of its final value (IEEE 1364-2005
+/// §3.11; IEEE 1800-2017 §6.20.2), and the constant evaluator reads a select
+/// of it as the typing layer does (§11.5.1, §6.11.2): a value whose type is
+/// two-state, a `bit` vector, `int` or another integer atom type, gives it a
+/// two-state type when the value holds no unknown bit, so a select outside
+/// its range reads `0`; a number literal is of a four-state type (§5.7), and
+/// so is a value computed with one; and a value that holds an unknown bit
+/// gives it a four-state type, which keeps the `x`, as Icarus Verilog 13.0
+/// and Verilator 5.054 keep it in an untyped parameter. A default, an
+/// override, a `defparam` and a specparam read the same way. The typing layer
+/// reads these initializers in
+/// `tests/typing_sv.rs::an_untyped_parameter_takes_a_two_state_type_only_from_a_known_value`.
+#[test]
+fn an_untyped_parameter_takes_the_state_of_its_value_in_elaboration() {
+    for (expression, select, expected) in [
+        ("A + B", "[9]", "0"),
+        ("A", "[9]", "0"),
+        ("{A, B}", "[16]", "0"),
+        ("A ? B : A", "[9]", "0"),
+        ("Y ? A : (A / 8'd0)", "[9]", "0"),
+        ("A == B", "[2]", "0"),
+        ("$bits(X)", "[40]", "0"),
+        ("8'h5A", "[9]", "x"),
+        ("A + 8'd0", "[9]", "x"),
+        ("A / 8'd0", "[9]", "x"),
+        ("A / ZERO", "[9]", "x"),
+        ("$clog2(X)", "[40]", "x"),
+        ("Y ? A : C", "[9]", "x"),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+                localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+                localparam logic [7:0] C = 8'h5a, X = 8'hx0;
+                localparam bit Y = 1'b1;
+                localparam P = {expression};
+                localparam Q = P{select};
+              endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "localparam P = {expression}; P{select}: {}",
+            found.render()
+        );
+        let Some(Const::Int { value, .. }) = top_parameter(&found, "Q") else {
+            panic!("expected an integral parameter for `P{select}` of `{expression}`")
+        };
+        assert_eq!(
+            value,
+            Vec4::parse(expected).unwrap(),
+            "localparam P = {expression}; P{select}"
+        );
+    }
+    // The unknown bits stay in the parameter, in its width and with its
+    // signedness.
+    let found = systemverilog(
+        "module top;
+           localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+           localparam logic [7:0] X = 8'hx0;
+           localparam Q = A / ZERO, N = $clog2(X), K = $clog2(8), S = A + B;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    let unknown = |width: u32, signed: bool| Const::Int {
+        value: Vec4::filled(width, Bit::X),
+        signed,
+    };
+    for (name, value) in [
+        ("Q", unknown(8, false)),
+        ("N", unknown(32, true)),
+        ("K", Const::int(3, 32, true)),
+        ("S", Const::int(0xFF, 8, false)),
+    ] {
+        assert_eq!(top_parameter(&found, name), Some(value), "{name}");
+    }
+    // An override and a `defparam` give the parameter its type too.
+    let found = systemverilog(
+        "module leaf; parameter P = 1; localparam R = P[9]; endmodule
+         module top;
+           localparam bit [7:0] A = 8'h5a, B = 8'ha5;
+           leaf #(.P(A + B)) u0();
+           leaf #(.P(A + 8'd0)) u1();
+           leaf u2();
+           defparam u2.P = A + B;
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (instance, expected) in [("u0", "0"), ("u1", "x"), ("u2", "0")] {
+        match &found
+            .design
+            .object(object(&found, &format!("top.{instance}.R")))
+            .kind
+        {
+            ObjKind::Param {
+                value: Some(Const::Int { value, .. }),
+                ..
+            } => assert_eq!(*value, Vec4::parse(expected).unwrap(), "{instance}"),
+            other => panic!("`top.{instance}.R` is {other:?}"),
+        }
+    }
+    // A specparam of no written type reads the same.
+    let found = systemverilog(
+        "module top(input a, output wire y, y2);
+           localparam bit [7:0] A = 8'h5a, B = 8'ha5;
+           localparam logic [7:0] X = 8'hx0;
+           specparam SP = A + B, ST = SP[9];
+           specparam SN = $clog2(X), SM = SN[40];
+           wire w;
+           assign #ST w = a;
+           assign y = w;
+           buf #(SM) g (y2, a);
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for (name, expected) in [("ST", "0"), ("SM", "x")] {
+        match &found
+            .design
+            .object(object(&found, &format!("top.{name}")))
+            .kind
+        {
+            ObjKind::Specparam {
+                value: Some(Const::Int { value, .. }),
+            } => assert_eq!(*value, Vec4::parse(expected).unwrap(), "{name}"),
+            other => panic!("`top.{name}` is {other:?}"),
+        }
     }
 }
 
