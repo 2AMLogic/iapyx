@@ -378,6 +378,42 @@ fn elsif_takes_a_constant_expression_with_macros_expanded() {
 }
 
 #[test]
+fn a_string_in_an_elsif_condition_reads_the_escape_sequences_of_the_language() {
+    // The same reader as every other stage (IEEE 1364-2005 §2.6.1; IEEE
+    // 1800-2017 §5.9.2): `"\101"` and `"\x41"` are `A`, and `"\377"` and
+    // `"\xff"` are the same byte.
+    let text = concat!(
+        "`ifdef MISSING\n",
+        "`elsif \"\\101\" == \"A\" && \"\\x41\" == \"A\" && \"\\377\" == \"\\xff\"\n",
+        "wire taken;\n",
+        "`endif\n",
+        "`ifdef MISSING\n",
+        "`elsif \"\\101\" != \"A\" || \"\\x41\" != \"A\" || \"\\377\" != \"\\xff\"\n",
+        "wire dropped;\n",
+        "`endif\n",
+    );
+    let out = Memory::new(&[("top.v", text)]).one(text);
+    assert!(!out.has_errors(), "{:?}", out.diagnostics);
+    assert_eq!(squeezed(&out.text), "wire taken;");
+}
+
+#[test]
+fn a_continued_string_in_an_elsif_compares_equal_to_its_joined_bytes() {
+    let program = concat!(
+        "`define ID(x) x\n",
+        "`ifdef MISSING\n",
+        "`elsif \"a\\\nb\" == \"ab\" && `ID(`ID(\"c\\\nd\")) == \"cd\"\n",
+        "wire taken;\n",
+        "`else\nwire dropped;\n`endif\n",
+    );
+    for newline in ["\n", "\r\n"] {
+        let out = Memory::default().one(&program.replace('\n', newline));
+        assert!(!out.has_errors(), "{:?}", out.diagnostics);
+        assert_eq!(squeezed(&out.text), "wire taken;");
+    }
+}
+
+#[test]
 fn an_unsized_integer_or_real_above_32_bits_is_not_read_as_a_width() {
     let memory = Memory::default();
     for condition in [

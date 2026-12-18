@@ -326,7 +326,14 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         .collect();
     design.roots = builder.roots;
     design.constant_functions = builder.ran;
-    design.diagnostics.extend(builder.diagnostics);
+    // Instances can evaluate the same literal. After the final defparam pass,
+    // report each undefined escape once at its source location.
+    let mut reported_escapes = HashSet::new();
+    design
+        .diagnostics
+        .extend(builder.diagnostics.into_iter().filter(|diagnostic| {
+            diagnostic.code != Code::Literal || reported_escapes.insert(diagnostic.loc)
+        }));
 }
 
 /// The name an instantiation names: the last segment of its target.
@@ -460,6 +467,17 @@ impl Constants for Context<'_> {
         self.builder.diagnostics.push(Diagnostic::error(
             Code::Parameter,
             loc(file, range),
+            message,
+        ));
+    }
+
+    fn undefined_escape(&mut self, _literal: &SyntaxNode, backslash: TextRange, message: String) {
+        // What expression elaboration reports for the same literal, so a
+        // literal both read is reported once.
+        let file = self.builder.scopes[self.scope].scope.file;
+        self.builder.diagnostics.push(Diagnostic::error(
+            Code::Literal,
+            loc(file, backslash),
             message,
         ));
     }
@@ -1977,47 +1995,57 @@ impl Builder {
             );
             return;
         }
+        // IEEE 1800-2017 §7.4.2: a dimension written as a size starts
+        // at zero. A range instead uses its two explicit bounds.
         let mut bounds = ast::exprs(&array);
-        let left = bounds.next().map(|bound| {
-            let mut cx = Context {
-                builder: self,
-                design,
-                scope,
-                in_specparam: false,
-            };
-            eval::eval(&mut cx, &bound)
-        });
-        let right = bounds.next().map(|bound| {
-            let mut cx = Context {
-                builder: self,
-                design,
-                scope,
-                in_specparam: false,
-            };
-            eval::eval(&mut cx, &bound)
-        });
-        let (Some(left), Some(right)) = (left, right) else {
-            self.report(
-                &array,
-                file,
-                "an instance array without both its bounds".to_owned(),
-            );
-            return;
-        };
-        let (Some(left), Some(right)) = (left.to_i128(), right.to_i128()) else {
-            if !matches!(left, Value::Error) && !matches!(right, Value::Error) {
+        let (first, second) = match (bounds.next(), bounds.next()) {
+            (Some(first), second) if second.is_some() || array.language().is_systemverilog() => {
+                (first, second)
+            }
+            _ => {
                 self.report(
                     &array,
                     file,
-                    "an instance array whose bounds are not constant integers".to_owned(),
+                    "an instance array without both its bounds".to_owned(),
                 );
+                return;
             }
-            return;
         };
-        let (low, high) = if left <= right {
-            (left, right)
-        } else {
-            (right, left)
+        let mut cx = Context {
+            builder: self,
+            design,
+            scope,
+            in_specparam: false,
+        };
+        let first = eval::eval(&mut cx, &first);
+        let second = second.map(|bound| eval::eval(&mut cx, &bound));
+        let extent = match second {
+            Some(second) => match (first.to_i128(), second.to_i128()) {
+                (Some(left), Some(right)) => Some((left.min(right), left.max(right))),
+                _ if matches!(first, Value::Error) || matches!(second, Value::Error) => return,
+                _ => None,
+            },
+            None => match first.to_i128() {
+                Some(size) if size > 0 => Some((0, size - 1)),
+                Some(_) => {
+                    self.report(
+                        &array,
+                        file,
+                        "an instance array whose size is not positive".to_owned(),
+                    );
+                    return;
+                }
+                None if matches!(first, Value::Error) => return,
+                None => None,
+            },
+        };
+        let Some((low, high)) = extent else {
+            self.report(
+                &array,
+                file,
+                "an instance array whose bounds are not constant integers".to_owned(),
+            );
+            return;
         };
         match high
             .checked_sub(low)

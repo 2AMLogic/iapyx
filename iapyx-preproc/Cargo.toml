@@ -16,6 +16,7 @@ name = "iapyx-preproc"
 path = "src/bin/iapyx-preproc.rs"
 
 [dependencies]
+iapyx-syntax = { path = "../iapyx-syntax" }
 
 [dev-dependencies]
 
