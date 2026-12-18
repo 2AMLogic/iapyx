@@ -17,8 +17,9 @@ use iapyx_syntax::SyntaxKind::CALL;
 use iapyx_syntax::SyntaxNode;
 
 use super::eval::{self, unescape, Constant, Constants};
+use super::hierarchy::const_fn::Declaration;
 use super::value::Value;
-use super::{render_path, Parameter, Plan, ScopeId, ScopeKind, Specparam};
+use super::{render_path, Parameter, Plan, ScopeId};
 
 impl Plan {
     /// Every probe of the design, one line each, in the order of the scopes.
@@ -148,45 +149,12 @@ impl Probe<'_> {
     }
 }
 
-/// What a name denotes in a scope of the hierarchy, or in the generate
-/// blocks that enclose it up to its module instance: a loop index at its
-/// iteration (IEEE 1364-2005 §12.4.1; IEEE 1800 §27.4), a parameter, or a
-/// specparam (IEEE 1364-2005 §3.12; IEEE 1800 §6.20.5).
-enum Named<'a> {
-    Index(i128),
-    Parameter(&'a Parameter),
-    Specparam {
-        specparam: &'a Specparam,
-        /// The file of the scope that declares it.
-        file: usize,
-    },
-}
-
-fn named<'a>(design: &'a Plan, scope: ScopeId, name: &str) -> Option<Named<'a>> {
-    let mut current = Some(scope);
-    while let Some(id) = current {
-        let scope = &design.scopes[id];
-        if let Some(value) = scope.loop_index(name) {
-            return Some(Named::Index(value));
-        }
-        if let Some(parameter) = scope.params.iter().find(|p| p.name == name) {
-            return Some(Named::Parameter(parameter));
-        }
-        if let Some(specparam) = scope.specparams.iter().find(|s| s.name == name) {
-            return Some(Named::Specparam {
-                specparam,
-                file: scope.file,
-            });
-        }
-        if !matches!(scope.kind, ScopeKind::Generate { .. }) {
-            break;
-        }
-        current = scope.parent;
-    }
-    None
-}
-
 impl Plan {
+    fn has_value_name(&self, scope: ScopeId, name: &str) -> bool {
+        self.declaration(scope, name)
+            .is_some_and(|(_, declaration)| declaration.is_value_name())
+    }
+
     /// The value of the constant expression `node` as the scope `scope` of
     /// the plan reads it, which is as a range bound or a generate condition
     /// reads one (IEEE 1364-2005 §3.12, §12.2.2): a parameter or a loop index
@@ -219,13 +187,32 @@ fn parameter(parameter: &Parameter) -> Constant {
     }
 }
 
-impl Constants for Reader<'_> {
-    fn constant(&mut self, name: &str, _at: &SyntaxNode) -> Option<Constant> {
-        match named(self.design, self.scope, &super::simple_name(name)) {
-            Some(Named::Index(value)) => Some(Constant::index(value)),
-            Some(Named::Parameter(found)) => Some(parameter(found)),
+impl Reader<'_> {
+    fn find(&self, name: &str) -> Option<Constant> {
+        let (scope, declared) = self
+            .design
+            .declaration(self.scope, &super::simple_name(name))?;
+        match declared {
+            Declaration::Index(value) => Some(Constant::index(value)),
+            Declaration::Parameter(index) => {
+                Some(parameter(&self.design.scopes[scope].params[index]))
+            }
             _ => None,
         }
+    }
+}
+
+impl Constants for Reader<'_> {
+    fn constant(&mut self, name: &str, _at: &SyntaxNode) -> Option<Constant> {
+        self.find(name)
+    }
+
+    fn lookup(&mut self, name: &str) -> Option<Value> {
+        self.find(name).map(|constant| constant.value)
+    }
+
+    fn has_value_name(&self, name: &str) -> bool {
+        self.design.has_value_name(self.scope, name)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, _message: String) {}
@@ -236,16 +223,20 @@ impl Probe<'_> {
     /// that enclose it: a loop index at its iteration, a parameter, or a
     /// specparam, which a process expression may read.
     fn find(&mut self, name: &str, at: Option<&SyntaxNode>) -> Option<Constant> {
-        match named(self.design, self.scope, &super::simple_name(name)) {
-            Some(Named::Index(value)) => Some(Constant::index(value)),
-            Some(Named::Parameter(found)) => Some(parameter(found)),
-            Some(Named::Specparam { specparam, file }) => {
-                let scope = &self.design.scopes[self.scope];
+        let name = super::simple_name(name);
+        let (scope, declaration) = self.design.declaration(self.scope, &name)?;
+        let scope = &self.design.scopes[scope];
+        match declaration {
+            Declaration::Index(value) => Some(Constant::index(value)),
+            Declaration::Parameter(index) => Some(parameter(&scope.params[index])),
+            Declaration::Specparam { index, declared } => {
+                let specparam = &scope.specparams[index];
                 if let Some(at) = at {
+                    let file = self.design.scopes[self.scope].file;
                     if let Some(error) = super::specparam_order_error(
-                        &super::simple_name(name),
-                        super::loc(file, specparam.declared.decl.text_range()),
-                        super::loc(scope.file, at.text_range()),
+                        &name,
+                        declared,
+                        super::loc(file, at.text_range()),
                     ) {
                         self.errors.push(error);
                         return Some(Constant {
@@ -261,7 +252,7 @@ impl Probe<'_> {
                     two_state: specparam.ty.two_state(),
                 })
             }
-            None => None,
+            _ => None,
         }
     }
 }
@@ -283,6 +274,10 @@ impl Constants for Probe<'_> {
 
     fn lookup(&mut self, name: &str) -> Option<Value> {
         self.find(name, None).map(|constant| constant.value)
+    }
+
+    fn has_value_name(&self, name: &str) -> bool {
+        self.design.has_value_name(self.scope, name)
     }
 
     fn report_range(&mut self, _range: iapyx_syntax::TextRange, message: String) {

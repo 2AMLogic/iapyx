@@ -287,10 +287,7 @@ impl Value {
         match self {
             Value::Int(bits, own) => Value::Int(convert_bits(bits, width, *own, two_state), sign),
             Value::Real(real) => Value::Int(Vec4::from_real(width, *real, two_state), sign),
-            Value::Str(bytes) => Value::Int(
-                Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
-                sign,
-            ),
+            Value::Str(bytes) => Value::Int(convert_string_bits(bytes, width), sign),
             Value::Array(_) | Value::Struct(_) => self.clone(),
         }
     }
@@ -477,6 +474,16 @@ pub(crate) fn convert_bits(bits: &Vec4, width: u32, sign: Sign, two_state: bool)
     converted
 }
 
+/// The bits of a string as a type `width` bits wide takes them (IEEE
+/// 1364-2005 §2.6.1; IEEE 1800-2017 §5.9): its bytes, the ones the width
+/// cannot hold dropped at the left, extended with zeros at the left when
+/// short. The caller attaches the signedness of the type.
+pub(crate) fn convert_string_bits(bytes: &[u8], width: u32) -> Vec4 {
+    let keep = (width as usize).div_ceil(8);
+    let start = bytes.len().saturating_sub(keep);
+    Value::byte_string_bits(&bytes[start..]).resized(width, Sign::Unsigned)
+}
+
 /// Every `x` and `z` of a two-state conversion becomes `0` (IEEE 1800-2017
 /// §6.3.2: a two-state type holds no other value).
 fn collapse_unknown(bits: &Vec4) -> Vec4 {
@@ -533,7 +540,7 @@ impl core::fmt::Display for Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{convert_bits, Value};
+    use super::{convert_bits, convert_string_bits, Value};
     use crate::typing::data_type::{DataType, RealType};
     use iapyx_value::{Bit, Sign};
 
@@ -646,6 +653,37 @@ mod tests {
     }
 
     #[test]
+    fn a_string_takes_the_low_bits_of_an_integral_type() {
+        let unsigned = |width: u32| DataType::vector(width, Sign::Unsigned);
+        assert_eq!(
+            Value::string("abcd").convert_to(&unsigned(8)).to_string(),
+            "8'b01100100"
+        );
+        assert_eq!(
+            Value::string("abcd").convert_to(&unsigned(12)).to_string(),
+            "12'b001101100100"
+        );
+        assert_eq!(
+            Value::string("A").convert_to(&unsigned(16)).to_string(),
+            "16'b0000000001000001"
+        );
+        assert_eq!(
+            Value::string("").convert_to(&unsigned(16)).to_string(),
+            "16'b0000000000000000"
+        );
+        assert_eq!(
+            Value::Str(vec![0x80])
+                .convert_to(&DataType::vector(8, Sign::Signed))
+                .to_i128(),
+            Some(-128)
+        );
+        assert_eq!(
+            Value::Str(vec![0x80]).convert_to(&unsigned(8)).to_i128(),
+            Some(128)
+        );
+    }
+
+    #[test]
     fn converted_bits_follow_the_value_sign_and_the_two_state_rule() {
         let value = Value::from_bits(iapyx_value::Vec4::parse("1x01").unwrap(), Sign::Signed);
         let bits = value.bits().unwrap();
@@ -662,6 +700,45 @@ mod tests {
             "00001001"
         );
         assert_eq!(convert_bits(bits, 3, Sign::Signed, true).to_string(), "001");
+    }
+
+    #[test]
+    fn converted_string_bits_keep_the_low_bits_and_extend_with_zeros() {
+        let strings: [&[u8]; 11] = [
+            b"",
+            b"\0",
+            b"\x80",
+            b"\xff",
+            b"A",
+            b"ab",
+            b"abc",
+            b"\0\x01\x80\xff\0",
+            b"0123456789abcdef",
+            b"0123456789abcdefg",
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef",
+        ];
+        for bytes in strings {
+            for width in 0..=130 {
+                let converted = convert_string_bits(bytes, width);
+                assert_eq!(converted.width(), width, "{bytes:?} in {width} bits");
+                assert_eq!(
+                    converted,
+                    Value::byte_string_bits(bytes).resized(width, Sign::Unsigned),
+                    "{bytes:?} in {width} bits"
+                );
+                for i in 0..width {
+                    let expected = match bytes.len().checked_sub(1 + i as usize / 8) {
+                        Some(index) => Bit::from_bool(bytes[index] >> (i % 8) & 1 == 1),
+                        None => Bit::Zero,
+                    };
+                    assert_eq!(
+                        converted.bit(i),
+                        expected,
+                        "{bytes:?} in {width} bits, bit {i}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

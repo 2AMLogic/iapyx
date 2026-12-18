@@ -193,7 +193,7 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
             }
         };
     }
-    let mut instantiated: Vec<(String, String)> = Vec::new();
+    let mut instantiated: HashSet<String> = HashSet::new();
     for definition in &design.definitions {
         for item in &definition.items {
             let syntax = item.syntax();
@@ -204,7 +204,9 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
                 if let Some(target) =
                     instantiation_target(&ast::Instantiation::from_syntax(inner.clone()))
                 {
-                    instantiated.push((definition.name.clone(), target));
+                    if target != definition.name {
+                        instantiated.insert(target);
+                    }
                 }
             }
         }
@@ -214,10 +216,7 @@ pub(super) fn root_definitions(design: &mut super::Plan, top: Option<&str>) -> V
         .iter()
         .enumerate()
         .filter(|(_, definition)| {
-            definition.kind == DefinitionKind::Module
-                && !instantiated.iter().any(|(parent, target)| {
-                    target == &definition.name && parent != &definition.name
-                })
+            definition.kind == DefinitionKind::Module && !instantiated.contains(&definition.name)
         })
         .map(|(index, _)| index)
         .collect()
@@ -411,6 +410,12 @@ impl Constants for Context<'_> {
 
     fn lookup(&mut self, name: &str) -> Option<Value> {
         self.find(name, None).map(|constant| constant.value)
+    }
+
+    fn has_value_name(&self, name: &str) -> bool {
+        self.builder
+            .declaration(self.design, self.scope, name)
+            .is_some_and(|(_, declaration)| declaration.is_value_name())
     }
 
     fn specparam_bits(
