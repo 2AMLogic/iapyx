@@ -6433,6 +6433,58 @@ fn bit_vector_queries_report_an_unpacked_operand_as_unread_at_the_operand_both_w
     }
 }
 
+/// An unpacked array containing reals or strings cannot be a fixed-size
+/// bit-stream operand (IEEE 1800-2017 §6.24.3, §20.9). Both evaluators report
+/// the error at the operand, including for arrays nested in other arrays.
+#[test]
+fn bit_vector_queries_report_invalid_array_operands_at_the_operand_both_ways() {
+    for declaration in [
+        "localparam real A[2] = '{1.5, 3.0};",
+        r#"localparam string A[2] = '{"a", "bc"};"#,
+        "localparam real A[2][2] = '{'{1.5, 3.0}, '{4.0, 5.0}};",
+        r#"localparam string A[2][2] = '{'{"a", "b"}, '{"c", "d"}};"#,
+    ] {
+        for (call, name) in [
+            ("$countbits(A, '1)", "countbits"),
+            ("$countones(A)", "countones"),
+            ("$onehot(A)", "onehot"),
+            ("$onehot0(A)", "onehot0"),
+            ("$isunknown(A)", "isunknown"),
+        ] {
+            for source in [
+                format!("module top;\n  {declaration}\n  localparam N = {call};\nendmodule"),
+                format!(
+                    "module top;\n  {declaration}\n  function automatic int f();\n    return {call};\n  endfunction\n  localparam N = f();\nendmodule"
+                ),
+            ] {
+                let found = systemverilog(&source);
+                let [diagnostic] = found.diagnostics.as_slice() else {
+                    panic!("{source}: {}", found.render());
+                };
+                assert_eq!(
+                    diagnostic.code,
+                    Code::Parameter,
+                    "{source}: {}",
+                    found.render()
+                );
+                assert_eq!(diagnostic.section, None, "{source}: {}", found.render());
+                assert_eq!(
+                    diagnostic.message,
+                    format!("`${name}` requires a bit-stream expression"),
+                    "{source}: {}",
+                    found.render()
+                );
+                assert_eq!(
+                    found.design.sources().text(diagnostic.loc.unwrap()),
+                    Some("A"),
+                    "{source}: {}",
+                    found.render()
+                );
+            }
+        }
+    }
+}
+
 /// A real operand of a bit-vector query is an error of the design at the
 /// operand: the operand shall be of a bit-stream type, and `real` is not
 /// one (IEEE 1800-2017 §20.9, §6.24.3). Elaboration and the evaluator of a

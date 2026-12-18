@@ -128,6 +128,27 @@ pub(crate) fn bits_of(ty: &DataType) -> Option<u32> {
     }
 }
 
+/// Whether a type is a fixed-size bit-stream type (IEEE 1800-2017
+/// §6.24.3, §20.9). Test the types of the parts without computing their
+/// widths: an aggregate can qualify even if its total width exceeds a
+/// representable bit count.
+fn is_fixed_bit_stream(ty: &DataType) -> bool {
+    match ty {
+        DataType::Array(array) => {
+            array
+                .dims
+                .iter()
+                .all(|dim| matches!(dim, ArrayDimension::Fixed(_)))
+                && is_fixed_bit_stream(&array.element)
+        }
+        DataType::Struct(record) if !record.union => record
+            .members
+            .iter()
+            .all(|member| is_fixed_bit_stream(&member.ty)),
+        _ => ty.is_integral(),
+    }
+}
+
 /// `$clog2` of an integral value, read as unsigned over its whole width
 /// (IEEE 1364-2005 §17.11; IEEE 1800-2017 §20.8). The position of the
 /// highest set bit is the result for a power of two, and any lower set bit
@@ -792,9 +813,7 @@ impl Evaluator<'_> {
 
     /// How a bit-vector query and `$countbits` read their value operand
     /// (IEEE 1800-2017 §20.9): at the operand and in the words elaboration
-    /// reports. An unpacked operand is a form iapyx has yet to read. A
-    /// string operand and a real one are errors of the design, because the
-    /// operand shall be of a fixed-size bit-stream type and neither is one.
+    /// reports. Only fixed-size bit-stream aggregates are deferred.
     /// `false` after a diagnostic, and for an operand already reported.
     fn bit_stream_operand(
         &mut self,
@@ -805,29 +824,18 @@ impl Evaluator<'_> {
         if evaluated.ty == DataType::Error {
             return false;
         }
+        if evaluated.ty.is_integral() {
+            return true;
+        }
         let at = operand.syntax().text_range();
-        // An unpacked array of strings or reals is no bit-stream type
-        // whatever its elements hold, so it takes the integral-argument
-        // error below; only an array of elements iapyx has yet to read
-        // is deferred.
-        let unfit_array = matches!(
-            &evaluated.ty,
-            DataType::Array(array)
-                if array.base_element().is_real() || *array.base_element() == DataType::String
-        );
-        if evaluated.ty.is_aggregate() && !unfit_array {
+        if is_fixed_bit_stream(&evaluated.ty) {
             self.unsupported(at, format!("`${name}` of an unpacked value"));
-            return false;
-        }
-        if evaluated.ty == DataType::String {
+        } else if evaluated.ty == DataType::String {
             self.error(at, string_operand(name));
-            return false;
-        }
-        if evaluated.ty.is_real() {
+        } else {
             self.error(at, format!("`${name}` requires a bit-stream expression"));
-            return false;
         }
-        true
+        false
     }
 
     /// A bit-vector query takes a self-determined integral argument.

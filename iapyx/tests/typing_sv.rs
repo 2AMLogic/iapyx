@@ -8729,42 +8729,75 @@ fn bit_query_typing_reports_an_unpacked_operand_as_unsupported() {
     }
 }
 
-/// An unpacked array of reals is no bit-stream type (IEEE 1800-2017
-/// §6.24.3, §20.9): each bit-vector query reports it as an error of the
-/// design, where the array of `int` beside it is a deferred form.
+/// An unpacked aggregate may be deferred only when all its elements and
+/// members have fixed-size bit-stream types (IEEE 1800-2017 §6.24.3, §20.9).
 #[test]
-fn bit_query_typing_reports_an_array_of_reals_as_an_error_not_as_unsupported() {
-    let scope = scope_of_sv("localparam real A[2] = '{1.5, 3.0};\nlocalparam int B[2] = '{1, 2};");
-    for (expression, control) in [
-        ("$countbits(A, '1)", "$countbits(B, '1)"),
-        ("$countones(A)", "$countones(B)"),
-        ("$onehot(A)", "$onehot(B)"),
-        ("$onehot0(A)", "$onehot0(B)"),
-        ("$isunknown(A)", "$isunknown(B)"),
+fn bit_query_typing_checks_the_types_inside_aggregate_operands() {
+    for (declaration, valid) in [
+        ("localparam int A[2] = '{1, 2};", true),
+        ("localparam real A[2] = '{1.5, 3.0};", false),
+        (r#"localparam string A[2] = '{"a", "bc"};"#, false),
+        ("typedef real row_t[2]; row_t A[2];", false),
+        ("chandle A[2];", false),
+        ("event A[2];", false),
+        ("struct { real r; } A;", false),
+        ("struct { real r; } A[2];", false),
+        ("struct { string s[2]; int i; } A;", false),
+        ("struct { int i; bit b[2]; } A;", true),
+        ("struct { int i; bit b[2]; } A[2];", true),
+        ("int A[2][2];", true),
+        ("union packed { int i; int j; } A[2];", true),
+        ("union { int i; int j; } A;", false),
+        ("int A[];", false),
+        ("int A[$];", false),
+        ("int A[int];", false),
+        ("struct { int i[]; } A;", false),
     ] {
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(
-            eval_sv_diags(&scope, expression, &mut diagnostics),
-            None,
-            "{expression}"
-        );
-        assert!(
-            diagnostics.unsupported_constructs().is_empty(),
-            "{expression}: {:?}",
-            diagnostics.all()
-        );
-        let [error] = diagnostics.errors() else {
-            panic!("{expression}: {:?}", diagnostics.all());
-        };
-        assert!(
-            error.message.contains("needs an integral argument"),
-            "{expression}: {}",
-            error.message
-        );
-        let mut diagnostics = Diagnostics::new();
-        assert_eq!(eval_sv_diags(&scope, control, &mut diagnostics), None);
-        assert!(diagnostics.errors().is_empty(), "{control}");
-        assert_eq!(diagnostics.unsupported_constructs().len(), 1, "{control}");
+        let scope = scope_of_sv(declaration);
+        for (expression, name) in [
+            ("$countbits(A, '1)", "countbits"),
+            ("$countones(A)", "countones"),
+            ("$onehot(A)", "onehot"),
+            ("$onehot0(A)", "onehot0"),
+            ("$isunknown(A)", "isunknown"),
+        ] {
+            let node = expr_sv(expression);
+            let mut diagnostics = Diagnostics::new();
+            assert_eq!(
+                typed_sv_diags(&scope, expression, &mut diagnostics),
+                DataType::Error,
+                "{declaration}: {expression}"
+            );
+            let diagnostic = if valid {
+                assert!(diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+                let [unsupported] = diagnostics.unsupported_constructs() else {
+                    panic!("{declaration}: {expression}: {:?}", diagnostics.all());
+                };
+                assert_eq!(
+                    unsupported.message,
+                    format!("`${name}` of an unpacked value is not supported yet")
+                );
+                unsupported
+            } else {
+                assert!(
+                    diagnostics.unsupported_constructs().is_empty(),
+                    "{declaration}: {expression}: {:?}",
+                    diagnostics.all()
+                );
+                let [error] = diagnostics.errors() else {
+                    panic!("{declaration}: {expression}: {:?}", diagnostics.all());
+                };
+                assert_eq!(
+                    error.message,
+                    format!("`${name}` requires a bit-stream expression")
+                );
+                error
+            };
+            let offset = node.text_range().start.as_usize();
+            let (start, end) = diagnostic.range.as_usize();
+            let text = &node.text()[start - offset..end - offset];
+            assert_eq!(text, "A", "{declaration}: {expression}");
+        }
     }
 }
 
