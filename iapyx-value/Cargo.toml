@@ -16,6 +16,9 @@ categories = ["science", "simulation", "no-std"]
 [dev-dependencies]
 proptest = "1.12"
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [[bench]]
 name = "throughput"
 harness = false
