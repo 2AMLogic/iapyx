@@ -3,9 +3,13 @@
 import json
 import os
 import sys
+import time
 import unittest
 
 from support import REPO, TINY, CorpusCase, design, manifest, recorded
+
+CHILD_DELAY = 2
+MARGIN = 0.3
 
 
 class Run(CorpusCase):
@@ -101,6 +105,17 @@ class Run(CorpusCase):
         result = self.run_fake(path, "--json", "--timeout", "2", env={"FAKE_HANG": "1"})
         self.assertEqual(result.returncode, 1)
         self.assertEqual(json.loads(result.stdout)["tiny"]["icarus"]["reason"], "timed out or crashed")
+
+    def test_a_simulator_that_leaves_a_child_behind_takes_it_down_at_the_timeout(self):
+        path = self.fetched()
+        marker = self.tmp / "late"
+        launched = time.monotonic()
+        result = self.run_fake(path, "--json", "--timeout", "1", env={"FAKE_CHILD": str(marker)})
+        time.sleep(max(0, launched + CHILD_DELAY + MARGIN - time.monotonic()))
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["tiny"]["icarus"]["reason"], "timed out or crashed")
+        self.assertIn("started", (self.home / "build" / "tiny" / "icarus.log").read_text())
+        self.assertFalse(marker.exists())
 
     def test_ci_requires_enough_designs_under_both(self):
         entries = self.fetched_entries(design(), design(name="second"))

@@ -1,5 +1,6 @@
 import json
 import os
+import time
 import unittest
 
 from support import (
@@ -15,6 +16,8 @@ OK = 0
 STRICT = 1
 USAGE = 2
 SIMULATOR = 5
+CHILD_DELAY = 2
+MARGIN = 0.3
 
 
 def sim(name, tags, act, **extra):
@@ -347,6 +350,26 @@ class RunTest(SuiteTestCase):
         self.assertLess(hang["build"]["seconds"], 4)
         self.assertIsNone(hang["run"])
         self.assertEqual(doc["options"]["build_timeout"], 1)
+
+    def test_a_simulator_that_leaves_a_child_behind_takes_it_down_at_the_timeout(self):
+        """`//@spawn`: while simulating, the simulator starts a child that
+        writes $FAKE_MARKER two seconds in, then hangs past its limit."""
+        suite = write_suite(
+            self.tmp / "suite",
+            {"chapter-9/9.2--spawn.sv": sim("spawn", "9.2", "spawn", timeout="1")},
+        )
+        marker = self.tmp / "late"
+        launched = time.monotonic()
+        doc = self.outcomes("--simulator", "iverilog", "--suite", suite, FAKE_MARKER=str(marker))
+        time.sleep(max(0, launched + CHILD_DELAY + MARGIN - time.monotonic()))
+        (spawn,) = doc["tests"]
+        self.assertEqual(
+            (spawn["outcome"], spawn["observed"], spawn["phase"], spawn["returncode"]),
+            ("timeout", "timeout", "run", -9),
+        )
+        self.assertTrue(spawn["run"]["timed_out"])
+        self.assertIn("started", spawn["run"]["log"])
+        self.assertFalse(marker.exists())
 
     def test_a_missing_library_is_reported_not_run(self):
         result = self.conformance("run", "--simulator", "iverilog", "--match", "uvm")

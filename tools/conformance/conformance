@@ -18,7 +18,6 @@ import platform
 import re
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -112,6 +111,15 @@ def pinned_module():
 
 
 PINNED = pinned_module()
+
+
+def timed_process_module():
+    """tools/timed_process.py, loaded as a module: the child process with a
+    time limit that the simulator runners share."""
+    return load_module("timed_process", HERE.parent / "timed_process.py")
+
+
+TIMED_PROCESS = timed_process_module()
 
 
 def load_pin(text):
@@ -947,41 +955,20 @@ def classify(expected, build, run, patterns=UNSUPPORTED):
     return ("unsupported" if state == "unsupported" else "fail"), state
 
 
-def kill_group(proc):
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (AttributeError, OSError):
-        proc.kill()
-
-
 def run_phase(command, cwd, timeout):
-    started = time.monotonic()
+    """One command of a test, with its stdin closed: the command as strings,
+    its exit status, whether `timeout` ended it, the seconds it took and what
+    it printed. A command that cannot start is a simulator error."""
     try:
-        proc = subprocess.Popen(
-            command,
-            cwd=str(cwd),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
-            start_new_session=True,
-        )
+        done = TIMED_PROCESS.run(command, cwd, timeout, stdin=subprocess.DEVNULL)
     except OSError as err:
         raise ConformanceError(EXIT_SIMULATOR, f"cannot run {command[0]}: {err.strerror}") from err
-    timed_out = False
-    try:
-        output, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_group(proc)
-        output, _ = proc.communicate()
-        timed_out = True
     return {
         "command": [str(token) for token in command],
-        "returncode": proc.returncode,
-        "timed_out": timed_out,
-        "seconds": round(time.monotonic() - started, 3),
-        "output": output or "",
+        "returncode": done.returncode,
+        "timed_out": done.timed_out,
+        "seconds": round(done.seconds, 3),
+        "output": done.output,
     }
 
 
