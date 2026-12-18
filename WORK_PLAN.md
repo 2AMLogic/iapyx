@@ -7,7 +7,7 @@ The body below is a snapshot of GitHub label state as of the last merged docs-ma
 <!-- Maintained automatically by the Guide triage agent. Manual edits are fine but may be overwritten. -->
 
 <!-- guide:plan-body:start -->
-_Generated: 2026-12-18T10:16:36Z (snapshot; compare against live labels)_
+_Generated: 2026-12-18T11:45:24Z (snapshot; compare against live labels)_
 ## Operator Attention: Merge-Risk-Hold Pileup
 
 Judge-approved PRs under a hold (`loom:blocked` or `loom:operator`) — a human merge decision, or the prerequisite shown, is missing.
@@ -58,15 +58,14 @@ Issues currently being built (`loom:building`).
 - **#277**: Interface connections are not distributed over an array of module instances (§25.3)
 - **#359**: typing: a size cast of a real operand is typed unsigned, where Verilator reads it signed
 - **#393**: Share one PATH lookup for reference simulators in test helpers
-- **#409**: elab: $bits of a net or a variable is rejected in a constant expression
+- **#423**: Share one strip_comments between the two conformance runners
 
 ## PRs Awaiting Review
 
 PRs waiting on Judge (`loom:review-requested`).
 
 - **#287**: fix(names): distribute interface arrays over arrays of instances *(held)*
-- **#401**: feat(elab): read the constant system functions at elaboration
-- **#419**: feat(names): resolve a bind directive that names target instances
+- **#422**: fix(typing): read a size cast of a real operand signed
 
 ## Approved (Awaiting Merge)
 
@@ -88,7 +87,6 @@ Issues carrying `loom:curated`.
 - **#226**: Elaboration has two string-literal escape decoders that disagree, and an octal escape above \377 yields two bytes *(curated)*
 - **#277**: Interface connections are not distributed over an array of module instances (§25.3) *(curated)*
 - **#359**: typing: a size cast of a real operand is typed unsigned, where Verilator reads it signed *(curated)*
-- **#416**: typing: a misspelt system function in an index of an unexecuted statement is not reported *(curated)*
 
 ## Proposed (Architect / Hermit)
 
@@ -113,9 +111,9 @@ Issues carrying `loom:curated`.
 | Ready (`loom:issue`, net of holds/building/open-linked-PRs) | 0 |
 | In Progress (`loom:building`) | 12 |
 | Held, no other bucket | 0 |
-| PRs awaiting review | 3 |
+| PRs awaiting review | 2 |
 | Approved PRs awaiting merge | 5 |
-| Curated | 7 |
+| Curated | 6 |
 | Architect / Hermit proposals | 1 |
 | Active epics | 6 |
 <!-- guide:plan-body:end -->
