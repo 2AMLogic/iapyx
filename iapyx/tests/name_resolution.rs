@@ -6115,6 +6115,62 @@ fn a_nested_class_does_not_read_an_instance_property_of_its_outer_class_by_name(
     )));
 }
 
+// The receiver check applies where the member is bound: a first segment of
+// a longer path, a property inherited by the outer class and a method.
+#[test]
+fn a_nested_class_does_not_reach_an_outer_instance_member_through_a_path_or_a_method() {
+    let message = |name: &str, what: &str, class: &str| {
+        format!("`{name}` is a {what} of the class `{class}`, which a nested class reads through an object")
+    };
+    for (outer, body, name, what, class) in [
+        (
+            "class P; int v; endclass\nclass C; P p; class D; function int m(); return p.v; endfunction endclass endclass\n",
+            "p.v;",
+            "p",
+            "property",
+            "C",
+        ),
+        (
+            "class B; int q; endclass\nclass C extends B; class D; function int m(); return q; endfunction endclass endclass\n",
+            "q;",
+            "q",
+            "property",
+            "C",
+        ),
+        (
+            "class C;\n  function int h(); return 1; endfunction\n  class D; function int m(); return h(); endfunction endclass\nendclass\n",
+            "h()",
+            "h",
+            "method",
+            "C",
+        ),
+    ] {
+        let line = outer.lines().enumerate().filter(|(_, l)| l.contains("return ") && l.contains(body)).last().unwrap().0 + 1;
+        one_error_at(outer, line, body, &[message(name, what, class)]);
+    }
+    clean(&resolve(concat!(
+        "class P; int v; endclass\n",
+        "class B; int q; endclass\n",
+        "class C;\n",
+        "  static function int sg(); return 1; endfunction\n",
+        "  class D extends B;\n",
+        "    C outer;\n",
+        "    function int m(); return outer.p.v + q + sg(); endfunction\n",
+        "  endclass\n",
+        "  P p;\n",
+        "endclass\n",
+    )));
+}
+
+// An escaped nested class name is the name its symbol is declared under.
+#[test]
+fn an_escaped_nested_class_name_is_named_through_its_outer_class() {
+    clean(&resolve(concat!(
+        "class C; class \\D ; int field; endclass endclass\n",
+        "module top; C::D d; initial $display(d.field); endmodule\n",
+    )));
+}
+
 #[test]
 fn a_method_declared_outside_a_nested_class_is_checked_against_its_prototype() {
     for (prototype, outside, message) in [

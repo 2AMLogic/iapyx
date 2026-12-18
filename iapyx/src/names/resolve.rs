@@ -3159,7 +3159,10 @@ impl Builder {
         name: &str,
     ) {
         let declared = &self.symbols[symbol];
-        if declared.kind != SymbolKind::Var {
+        if !matches!(
+            declared.kind,
+            SymbolKind::Var | SymbolKind::Function | SymbolKind::Task
+        ) {
             return;
         }
         let Some(owner) = self.scopes[declared.scope]
@@ -3168,55 +3171,62 @@ impl Builder {
         else {
             return;
         };
-        // The innermost class that holds the reference.
+        // The classes that enclose the reference, innermost first.
+        let mut classes = Vec::new();
         let mut at = Some(scope);
-        let mut inner = None;
         while let Some(current) = at {
             if let Some(element) = self.scopes[current]
                 .element
                 .filter(|&element| self.elements[element].kind == ElementKind::Class)
             {
-                inner = Some(element);
-                break;
+                classes.push(element);
             }
             at = self.scopes[current].parent;
         }
-        let Some(inner) = inner.filter(|&inner| inner != owner) else {
+        let Some((&inner, outer)) = classes.split_first() else {
             return;
         };
-        // A property the innermost class inherits is its own.
+        // A member the innermost class declares or inherits is its own.
         if self.tables().class_member(inner, name) == Some(symbol) {
             return;
         }
-        let owner_scope = self.elements[owner].scope;
-        let mut up = self.scopes[self.elements[inner].scope].parent;
-        while let Some(current) = up {
-            if current == owner_scope {
-                // The declaration is the declarator; the qualifiers are on
-                // the declaration that holds it.
-                let range = self.symbols[symbol].node.text_range();
-                let is_static = self.elements[owner].node.descendants().any(|holder| {
-                    holder.kind() == VAR_DECL
-                        && holder.text_range().contains(range.start)
-                        && holder
-                            .children_with_tokens()
-                            .any(|part| part.kind() == KW_static)
-                });
-                if is_static {
-                    return;
-                }
-                let class = self.elements[owner].name.clone();
-                self.error(
-                    file,
-                    node.text_range(),
-                    format!(
-                        "`{name}` is a property of the class `{class}`, which a nested class reads through an object: a nested class has no handle to an instance of its outer class, so a name that is not static does not name it ({name})"
-                    ),
-                );
-                return;
-            }
-            up = self.scopes[current].parent;
+        // Lookup found it through an enclosing class, declared there or in
+        // a base class of it.
+        let tables = self.tables();
+        let Some(&through) = outer
+            .iter()
+            .find(|&&class| tables.class_member(class, name) == Some(symbol))
+        else {
+            return;
+        };
+        // The declaration is the declarator; the qualifiers are on the
+        // declaration that holds it.
+        let range = self.symbols[symbol].node.text_range();
+        let is_static = self.elements[owner].node.descendants().any(|holder| {
+            matches!(
+                holder.kind(),
+                VAR_DECL | FUNCTION_DECL | TASK_DECL | CLASS_METHOD
+            ) && holder.text_range().contains(range.start)
+                && holder
+                    .children_with_tokens()
+                    .any(|part| part.kind() == KW_static)
+        });
+        if is_static {
+            return;
         }
+        let class = self.elements[through].name.clone();
+        let what = if self.symbols[symbol].kind == SymbolKind::Var {
+            "property"
+        } else {
+            "method"
+        };
+        self.error(
+            file,
+            node.text_range(),
+            format!(
+                "`{name}` is a {what} of the class `{class}`, which a nested class reads through an object: a nested class has no handle to an instance of its outer class, so a name that is not static does not name it ({name})"
+            ),
+        );
     }
 
     fn resolve_path(
@@ -4241,6 +4251,9 @@ impl Builder {
         site: Option<InstanceId>,
     ) -> Head {
         let found = self.lookup(scope, &first.text, self.used(file, &first.node));
+        if let Ok(symbol) = found {
+            self.check_outer_instance_property(scope, file, &first.node, symbol, &first.text);
+        }
         match found {
             Ok(symbol) if matches!(self.symbols[symbol].kind, SymbolKind::Element(id) if self.elements[id].kind.is_instantiated()) => {
                 Head::Each(self.upward(scope, file, text, first, &Miss::NotFound, site))

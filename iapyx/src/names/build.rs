@@ -372,6 +372,8 @@ impl Builder {
         node: SyntaxNode,
         file: FileId,
     ) -> ElementId {
+        // The scope and element carry the name the symbol table keys.
+        let name = path::identifier_text(name);
         let scope_kind = match kind {
             ElementKind::Module | ElementKind::Macromodule => ScopeKind::Module,
             ElementKind::Interface => ScopeKind::Interface,
