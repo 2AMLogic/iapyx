@@ -2520,10 +2520,11 @@ fn math_function(
 /// §17.4; IEEE 1800-2017 §20.4), each of one argument. `$itor` gives a
 /// real of an integral value, and of a real argument the integer it rounds
 /// to, away from zero at a half (§4.8.2), as Icarus Verilog 13.0 reads it.
-/// `$rtoi` truncates a real toward zero into the 32 bits of an `integer`,
-/// and keeps the low 32 bits of an integral argument. `$realtobits` gives
-/// the 64 bits of the real its argument reads as, and `$bitstoreal` the
-/// real of the low 64 bits of an integral argument.
+/// `$rtoi` truncates a real toward zero into a 32-bit `integer`. It extends
+/// a narrower integral argument according to its signedness and keeps the
+/// low 32 bits of a wider one. `$realtobits` gives the 64 bits of the real
+/// its argument reads as, and `$bitstoreal` the real of the low 64 bits of
+/// an integral argument.
 fn conversion(cx: &mut impl Constants, call: &iapyx_syntax::ast::Call, name: &str) -> Value {
     let arguments = match arguments_of(cx, call, name, 1) {
         Ok(arguments) => arguments,
@@ -2557,7 +2558,7 @@ fn conversion(cx: &mut impl Constants, call: &iapyx_syntax::ast::Call, name: &st
         },
         Value::Int(bits, sign) => match bare {
             "itor" => Value::Real(real_of_bits(&bits, sign)),
-            "rtoi" => Value::Int(known_bits(&bits).resized(32, Sign::Signed), Sign::Signed),
+            "rtoi" => Value::Int(known_bits(&bits).resized(32, sign), Sign::Signed),
             "realtobits" => bits_of(real_of_bits(&bits, sign)),
             _ => Value::Real(bitstoreal(&bits)),
         },
@@ -2565,7 +2566,7 @@ fn conversion(cx: &mut impl Constants, call: &iapyx_syntax::ast::Call, name: &st
             let constant = packed_string(&bytes);
             match bare {
                 "itor" => Value::Real(real_of_bits(&constant, Sign::Unsigned)),
-                "rtoi" => Value::Int(constant.resized(32, Sign::Signed), Sign::Signed),
+                "rtoi" => Value::Int(constant.resized(32, Sign::Unsigned), Sign::Signed),
                 "realtobits" => bits_of(real_of_bits(&constant, Sign::Unsigned)),
                 _ => Value::Real(bitstoreal(&constant)),
             }
