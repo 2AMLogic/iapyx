@@ -4,9 +4,11 @@ The profiler is meant to profile the bench the corpus runs, so both runner
 entry points make the same call of `cocotb_tools.runner.build`, and each
 keeps its own rebuild policy and wave setting. The stand-in records the call;
 nothing here needs a simulator, and no design is fetched: the stand-in builds
-nothing, so the files a recipe names need not exist.
+nothing, so the files a recipe names need not exist. Both also read the
+totals of a run's `results.xml` through the module the call comes from.
 """
 
+import inspect
 import json
 import os
 import subprocess
@@ -14,7 +16,18 @@ import sys
 import unittest
 from pathlib import Path
 
-from support import PROFILE, ROOT_MANIFEST, TINY, CorpusCase, cocotb_design, fake_cocotb, load_profiler, load_script
+from support import (
+    PROFILE,
+    ROOT_MANIFEST,
+    TINY,
+    TOOLS,
+    CorpusCase,
+    cocotb_design,
+    fake_cocotb,
+    load_module,
+    load_profiler,
+    load_script,
+)
 
 CORPUS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SIMS = ("icarus", "verilator")
@@ -198,6 +211,58 @@ class BuildCall(CorpusCase):
             (result["code"], result["error"], result["output"]),
             (None, "the build failed", "the compiler refused the design\n"),
         )
+
+
+class Counts(CorpusCase):
+    """`counts` of tools/cocotb_build.py: the totals of a run's results.xml, read
+    the same way by the corpus runner and the profiler."""
+
+    BUILD = TOOLS.parent / "cocotb_build.py"
+    SUITE = (
+        '<testsuite name="tb" tests="4" failures="1" errors="2" skipped="0" time="0.01">'
+        '<testcase classname="test_module" name="test_ok" time="0.001"/>'
+        '<testcase classname="test_module" name="test_fails" time="0.001"><failure/></testcase>'
+        "</testsuite>"
+    )
+    SUITES = f'<testsuites name="tiny">{SUITE}</testsuites>'
+    TOTALS = {"tests": 4, "failures": 1, "errors": 2}
+
+    def setUp(self):
+        super().setUp()
+        self.counts = load_module("cocotb_build", self.BUILD).counts
+        sys.path.insert(0, str(CORPUS))
+        self.addCleanup(sys.path.remove, str(CORPUS))
+        import cocotb_run
+
+        self.runner = cocotb_run
+
+    def write(self, text, name="results.xml"):
+        path = self.tmp / name
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_a_testsuite_root_gives_its_totals(self):
+        self.assertEqual(self.counts(self.write(self.SUITE)), self.TOTALS)
+
+    def test_a_testsuites_root_gives_the_totals_of_its_testsuite(self):
+        self.assertEqual(self.counts(self.write(self.SUITES)), self.TOTALS)
+
+    def test_a_missing_or_malformed_file_gives_no_totals(self):
+        cases = {
+            "missing": self.tmp / "missing.xml",
+            "truncated": self.write('<testsuite tests="4" fail', "truncated.xml"),
+            "no suite": self.write("<testsuites/>", "no-suite.xml"),
+        }
+        for case, path in cases.items():
+            with self.subTest(case):
+                self.assertEqual(self.counts(path), {})
+
+    def test_the_runner_and_the_profiler_read_the_totals_through_the_one_definition(self):
+        for tool in (self.runner, load_profiler()):
+            with self.subTest(tool.__name__):
+                self.assertFalse(hasattr(tool, "counts"))
+                build = tool.cocotb_build_module()
+                self.assertEqual(Path(inspect.getsourcefile(build.counts)), self.BUILD)
 
 
 if __name__ == "__main__":

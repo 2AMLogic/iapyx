@@ -5,7 +5,8 @@ Reads the recipe tools/corpus/corpus wrote, builds the design with the
 simulator the recipe names, through the build call of tools/cocotb_build.py
 that tools/cocotb-profile makes too, runs the test module unchanged and
 prints one JSON record: the build time, the simulation times, the counts
-results.xml reports and the simulator's log. The bench is never edited; only
+results.xml reports and the simulator's log. The counts, like the build
+call, are read through tools/cocotb_build.py. The bench is never edited; only
 the environment around it is set.
 
 With "dump": true in the recipe the run also writes dump.vcd into the build
@@ -26,7 +27,6 @@ import json
 import os
 import sys
 import time
-import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -39,8 +39,8 @@ sys.path.pop(0)
 
 
 def cocotb_build_module():
-    """tools/cocotb_build.py, loaded as a module: the cocotb build call that
-    this runner and the profiler share."""
+    """tools/cocotb_build.py, loaded as a module: the cocotb build call, and
+    the reading of results.xml, that this runner and the profiler share."""
     return load_module("cocotb_build", HERE.parent / "cocotb_build.py")
 
 
@@ -59,15 +59,6 @@ module iapyx_dump;
 endmodule
 """
 
-def counts(results):
-    try:
-        root = ElementTree.parse(results).getroot()
-    except (OSError, ElementTree.ParseError):
-        return {}
-    suite = root if root.tag == "testsuite" else root.find("testsuite")
-    if suite is None:
-        return {}
-    return {key: int(suite.get(key, "0")) for key in ("tests", "failures", "errors")}
 
 def main():
     recipe = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -130,10 +121,11 @@ def main():
             log += f"\n{err}\n"
         runs.append(time.monotonic() - start)
         log += read(build / SIM_LOG)
-        found = counts(results)
+        found = COCOTB_BUILD.counts(results)
         if code or found.get("failures") or found.get("errors"):
             break
-    report(build_seconds=build_seconds, runs=runs, code=code, log=log, **counts(build / RESULTS))
+    found = COCOTB_BUILD.counts(build / RESULTS)
+    report(build_seconds=build_seconds, runs=runs, code=code, log=log, **found)
 
 def read(path):
     try:
