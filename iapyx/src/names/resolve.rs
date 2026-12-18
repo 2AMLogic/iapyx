@@ -4052,7 +4052,8 @@ impl Builder {
                 // `.T()` gives a type parameter its declared default
                 // (§33.4.3): only an actual is a type to check.
                 if let Some(argument) = param.argument().filter(|_| value.is_some()) {
-                    if selected.unknown_generate.is_none()
+                    if (selected.unknown_generate.is_none()
+                        || !self.config_depends_on_parent(scope, &argument))
                         && matches!(
                             symbol.map(|id| &self.symbols[id].kind),
                             Some(SymbolKind::TypeParam { .. })
@@ -4060,16 +4061,10 @@ impl Builder {
                     {
                         let read = self.config_read_in(scope, &selected, &argument);
                         if let Some(actual) = self.type_actual(file, &argument) {
-                            self.config_name(
-                                &read,
-                                selected.cell,
-                                file,
-                                &actual,
-                                |this, read_in| {
-                                    let reference = this.type_reference(read_in, file, &actual);
-                                    this.references.push(reference);
-                                },
-                            );
+                            self.config_name(&read, &selected, file, &actual, |this, read_in| {
+                                let reference = this.type_reference(read_in, file, &actual);
+                                this.references.push(reference);
+                            });
                             // `config_name` records the name's reference
                             // last: what is not a type has no target.
                             if let Some(reference) = self.references.pop() {
@@ -4083,7 +4078,10 @@ impl Builder {
                 self.connection_reference(scope, file, name, symbol);
             }
             if let Some(value) = value {
-                if let Some(uncertain) = selected.unknown_generate {
+                let uncertain = selected
+                    .unknown_generate
+                    .filter(|_| self.config_depends_on_parent(scope, &value));
+                if let Some(uncertain) = uncertain {
                     let parent = self.config_parent_name(uncertain);
                     let cell = &self.elements[selected.cell.expect("selected cell")].name;
                     self.error(
@@ -4098,6 +4096,27 @@ impl Builder {
                 }
             }
         }
+    }
+
+    /// Whether reading `node`, the value of an override, depends on which
+    /// parent scope it is read in (§33.4.3): it names something the
+    /// configuration does not declare itself. While the activity of a
+    /// generate branch is unknown, only such a value cannot be checked; a
+    /// literal, a local parameter of the configuration or a type keyword
+    /// reads the same in every parent.
+    fn config_depends_on_parent(&self, scope: ScopeId, node: &SyntaxNode) -> bool {
+        node.descendants()
+            .filter(|inner| inner.kind() == PATH_EXPR)
+            .any(|inner| {
+                let parsed = path::parse(&inner);
+                let Some(first) = parsed.segments.first() else {
+                    return false;
+                };
+                !(first.system
+                    || first.keyword.is_some()
+                    || (parsed.segments.len() == 1
+                        && self.scopes[scope].symbols.contains_key(&first.text)))
+            })
     }
 
     /// The value of a parameter override (IEEE 1800 §33.4.3): a literal, a
@@ -4254,7 +4273,7 @@ impl Builder {
             [] => vec![scope],
             parents => parents.to_vec(),
         };
-        self.config_name(&parents, selected.cell, file, node, |this, read_in| {
+        self.config_name(&parents, selected, file, node, |this, read_in| {
             this.config_path_in(read_in, file, node, &parsed, selected)
         });
     }
@@ -4365,7 +4384,7 @@ impl Builder {
         let child_rule = |rule: Option<&'a InstanceRules>, name: &str| {
             rule.and_then(|rule| rule.children.get(name))
         };
-        let (mut element, mut rules) = if let Some(symbol) = lexical {
+        let (element, rules) = if let Some(symbol) = lexical {
             let declared = instance_target(symbol)?;
             let scope = self.symbols[symbol].scope;
             let owner = self.element_of(scope)?;
@@ -4381,6 +4400,41 @@ impl Builder {
             };
             (declared, rules.unwrap_or_else(|| vec![None]))
         } else {
+            // A name an upward search finds (§23.8) is read through the
+            // instances that enclose each occurrence being read.
+            if !root {
+                for &site in self.sites(read_in) {
+                    let Some(Cursor::Instance(found)) = self.search_upward(site, &first.text, None)
+                    else {
+                        continue;
+                    };
+                    let mut chain = Vec::new();
+                    let mut current = found;
+                    while current != ROOT {
+                        chain.push(current);
+                        current = self.instances[current].parent.unwrap_or(ROOT);
+                    }
+                    chain.reverse();
+                    let Some(&top) = chain.first() else {
+                        continue;
+                    };
+                    let Some(top_element) = self.instances[top]
+                        .element
+                        .filter(|element| selected.tops.contains(element))
+                    else {
+                        continue;
+                    };
+                    let mut walked: Vec<&str> = chain
+                        .iter()
+                        .map(|&id| self.instances[id].name.as_str())
+                        .collect();
+                    walked.extend(names[1..].iter().map(|segment| segment.text.as_str()));
+                    let rules = vec![bindings.instances.children.get(&self.instances[top].name)];
+                    if let Some(name) = self.rebound_along(bindings, top_element, rules, &walked) {
+                        return Some(name);
+                    }
+                }
+            }
             // A hierarchical name can start at a design top.
             let top = selected
                 .tops
@@ -4389,22 +4443,42 @@ impl Builder {
                 .find(|&top| self.elements[top].name == first.text)?;
             (top, vec![bindings.instances.children.get(&first.text)])
         };
-        for (index, segment) in names.iter().enumerate() {
+        let walked: Vec<&str> = names.iter().map(|segment| segment.text.as_str()).collect();
+        self.rebound_along(bindings, element, rules, &walked)
+    }
+
+    /// The first of the instances `names`, the first of them an occurrence
+    /// of `element` under `rules`, whose effective binding changes its
+    /// definition.
+    fn rebound_along<'a>(
+        &self,
+        bindings: &'a ConfigBindings,
+        mut element: ElementId,
+        mut rules: Vec<Option<&'a InstanceRules>>,
+        names: &[&str],
+    ) -> Option<String> {
+        for (index, &name) in names.iter().enumerate() {
             if rules
                 .iter()
                 .any(|&rule| bindings.effective(element, rule) != element)
             {
-                return Some(segment.text.clone());
+                return Some(name.to_owned());
             }
-            let Some(next) = names.get(index + 1) else {
+            let Some(&next) = names.get(index + 1) else {
                 break;
             };
             let symbol = *self.scopes[self.elements[element].scope]
                 .symbols
-                .get(&next.text)?;
-            element = instance_target(symbol)?;
+                .get(next)?;
+            element = match self.symbols[symbol].kind {
+                SymbolKind::Instance {
+                    target,
+                    gate: false,
+                } => target?,
+                _ => return None,
+            };
             for rule in &mut rules {
-                *rule = child_rule(*rule, &next.text);
+                *rule = rule.and_then(|rule| rule.children.get(next));
             }
         }
         None
@@ -4492,7 +4566,7 @@ impl Builder {
                 let parsed = path::parse(&child);
                 self.config_name(
                     &selected.parents,
-                    selected.cell,
+                    selected,
                     file,
                     &child,
                     |this, read_in| {
@@ -4674,16 +4748,58 @@ impl Builder {
     fn config_name(
         &mut self,
         scopes: &[ScopeId],
-        cell: Option<ElementId>,
+        selected: &Selection<'_>,
         file: FileId,
         node: &SyntaxNode,
         resolve: impl Fn(&mut Self, ScopeId),
     ) {
         let [scope] = scopes else {
-            self.config_name_in_each(scopes, cell, file, node, resolve);
+            self.config_name_in_each(scopes, selected, file, node, resolve);
             return;
         };
-        resolve(self, *scope);
+        self.config_read(*scope, selected.tops, &resolve);
+    }
+
+    /// `resolve` the name of an override starting in `scope`, in the
+    /// instances of its element that the configured design contains: an
+    /// upward search (§23.8) does not leave the design for an instance of
+    /// the element under another top-level module (§33.4.1.2).
+    fn config_read(
+        &mut self,
+        scope: ScopeId,
+        tops: &[ElementId],
+        resolve: &impl Fn(&mut Self, ScopeId),
+    ) {
+        let kept = self.element_of(scope).and_then(|element| {
+            let all = self.sites_of.get(scope)?;
+            let kept: Vec<InstanceId> = all
+                .iter()
+                .copied()
+                .filter(|&site| self.instance_in_design(site, tops))
+                .collect();
+            (!kept.is_empty() && kept.len() != all.len()).then_some((element, kept))
+        });
+        let saved = kept.map(|kept| self.bind_sites.replace(kept));
+        resolve(self, scope);
+        if let Some(saved) = saved {
+            self.bind_sites = saved;
+        }
+    }
+
+    /// Whether the static instance `site` is below one of the design `tops`.
+    fn instance_in_design(&self, mut site: InstanceId, tops: &[ElementId]) -> bool {
+        while site != ROOT {
+            let instance = &self.instances[site];
+            match instance.parent {
+                Some(parent) if parent != ROOT => site = parent,
+                _ => {
+                    return instance
+                        .element
+                        .is_some_and(|element| tops.contains(&element))
+                }
+            }
+        }
+        false
     }
 
     /// The name `node`, resolved starting in each scope of `scopes` (IEEE
@@ -4697,7 +4813,7 @@ impl Builder {
     fn config_name_in_each(
         &mut self,
         scopes: &[ScopeId],
-        cell: Option<ElementId>,
+        selected: &Selection<'_>,
         file: FileId,
         node: &SyntaxNode,
         resolve: impl Fn(&mut Self, ScopeId),
@@ -4706,7 +4822,7 @@ impl Builder {
         for &scope in scopes {
             let references = self.references.len();
             let diagnostics = self.diagnostics.len();
-            resolve(self, scope);
+            self.config_read(scope, selected.tops, &resolve);
             let produced = self.references.split_off(references);
             let found = self.diagnostics.split_off(diagnostics);
             let own = produced
@@ -4769,7 +4885,7 @@ impl Builder {
             self.diagnostics.push(diagnostic);
         }
         if !unresolved_in.is_empty() {
-            let message = self.config_unresolved(node, cell, scopes, &unresolved_in);
+            let message = self.config_unresolved(node, selected.cell, scopes, &unresolved_in);
             self.error(file, node.text_range(), message);
         }
     }

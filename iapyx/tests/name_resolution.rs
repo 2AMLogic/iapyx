@@ -12321,3 +12321,76 @@ fn a_hierarchical_interface_array_is_sized_in_its_declaring_instance() {
         "`h.a` is an array of 4 elements; the instance array `u` of `leaf` has 3 instances (h.a)".into()
     ]);
 }
+
+#[test]
+fn an_upward_name_in_a_cell_override_is_read_through_the_configured_bindings() {
+    // IEEE 1800-2017 §33.4.3: a name is read starting in the parent scope of
+    // each instance, and §23.8 finds `s` in the instance that encloses it.
+    // A binding that gives `s` another definition removes its `SIZE`.
+    let program = concat!(
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module empty; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "module left_m; leaf a(); endmodule\n",
+        "module right_m; leaf b(); endmodule\n",
+        "module top; sized s(); left_m l(); right_m r(); endmodule\n",
+        "config cfg; design top;\n",
+        "  cell leaf use leaf.W(s.SIZE);\n",
+        "endconfig\n",
+    );
+    clean(&resolve(program));
+    for binding in ["  instance top.s use empty;\n", "  cell sized use empty;\n"] {
+        let bound = program.replace("endconfig", &format!("{binding}endconfig"));
+        let rendered = rendered(&resolve(&bound));
+        assert!(
+            rendered
+                .iter()
+                .any(|line| line.contains("`s.SIZE` passes through the instance `s`")),
+            "{rendered:#?}"
+        );
+    }
+}
+
+#[test]
+fn an_upward_name_in_a_cell_override_is_read_only_in_the_configured_design() {
+    // `design top;` excludes `spare`, so its instance of `left_m` is not read.
+    let program = concat!(
+        "module sized; parameter SIZE=3; endmodule\n",
+        "module leaf #(parameter W=1) (); endmodule\n",
+        "module left_m; leaf a(); endmodule\n",
+        "module right_m; leaf b(); endmodule\n",
+        "module top; sized s(); left_m l(); right_m r(); endmodule\n",
+        "module spare; left_m l(); endmodule\n",
+        "config cfg; design top;\n",
+        "  cell leaf use leaf.W(s.SIZE);\n",
+        "endconfig\n",
+    );
+    clean(&resolve(program));
+}
+
+#[test]
+fn a_value_that_reads_alike_in_every_parent_is_checked_when_generate_activity_is_unknown() {
+    // The activity of `g` cannot be established, but a literal, a local
+    // parameter of the configuration and a type keyword read the same in
+    // every parent (§33.4.3).
+    let program = |decl: &str, value: &str| {
+        format!(
+            "module leaf #(parameter W=1, parameter type T=logic) (); endmodule\n\
+             module mid #(parameter EN=0) (); if (EN) begin : g leaf b(); end endmodule\n\
+             module top; leaf a(); mid m(); endmodule\n\
+             config cfg; {decl}\n  design top;\n  instance top.m use .EN(1);\n  cell leaf use {value};\n\
+             endconfig\n"
+        )
+    };
+    clean(&resolve(&program("", "leaf.W(2)")));
+    clean(&resolve(&program("localparam K=2;", "leaf.W(K)")));
+    clean(&resolve(&program("", "leaf.T(int)")));
+    // A name read in the parent depends on which parent is selected.
+    let rendered = rendered(&resolve(&program("", "leaf.W(SIZE)")));
+    assert!(
+        rendered
+            .iter()
+            .any(|line| line.contains("cannot determine generate activity")),
+        "{rendered:#?}"
+    );
+}
