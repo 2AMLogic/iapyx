@@ -2691,6 +2691,16 @@ fn an_untaken_constant_call_checks_referenced_function_bodies() {
 
     let found = systemverilog(
         "module top;
+           function automatic int dead(); return 7; endfunction
+           function automatic int outer_fn(); if (0) return dead(); return 5; endfunction
+           localparam P = 1 ? 42 : outer_fn();
+         endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(42, 32, true)));
+
+    let found = systemverilog(
+        "module top;
            function automatic int first(); return second(); endfunction
            function automatic int second(); return first(); endfunction
            localparam P = 1 ? 42 : first();
@@ -2744,6 +2754,10 @@ fn an_untaken_constant_call_checks_the_constancy_of_its_arguments() {
             "`$random` is not a constant system function",
         ),
         ("id($time)", "`$time` is not a constant system function"),
+        (
+            "with_bad_system()",
+            "`$CLOG2` is not a constant system function",
+        ),
         ("with_default()", "`runtime_signal` is a variable"),
         ("id(with_default())", "`runtime_signal` is a variable"),
     ] {
@@ -2752,6 +2766,7 @@ fn an_untaken_constant_call_checks_the_constancy_of_its_arguments() {
                function automatic int with_default(input int a = runtime_signal);
                  return a;
                endfunction
+               function automatic int with_bad_system(); return $CLOG2(8); endfunction
                localparam P = 1 ? 42 : {expression};
              endmodule"
         ));
@@ -7258,6 +7273,28 @@ fn constant_system_functions_match_the_name_as_written() {
             Some(call),
             "{call}"
         );
+
+        // Reading only the return type still checks system function names,
+        // including calls inside a type query in a referenced body.
+        let expected = format!("`{written}` is not a constant system function");
+        for body in [call.to_owned(), format!("$bits({call})")] {
+            for expression in ["1 ? 42 : f(V)", "0 ? f(V) : 42"] {
+                let found = systemverilog(&format!(
+                    "module top;
+                       localparam [7:0] V = 8'h42;
+                       function automatic int f(input [7:0] v); return {body}; endfunction
+                       localparam P = {expression};
+                     endmodule"
+                ));
+                assert!(
+                    problems(&found, Severity::Error)
+                        .iter()
+                        .any(|error| error.contains(&expected)),
+                    "{body}, {expression}: {}",
+                    found.render()
+                );
+            }
+        }
 
         // Directly in a constant expression the operand is the module's `V`.
         let direct = call.replace("(v)", "(V)");

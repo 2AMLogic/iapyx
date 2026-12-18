@@ -404,10 +404,9 @@ fn call_children(
     }
 
     let type_query = callee.is_system()
-        && name.strip_prefix('$').is_some_and(|name| {
-            let name = name.to_ascii_lowercase();
-            name == "bits" || crate::typing::system::is_array_query(&name)
-        });
+        && name
+            .strip_prefix('$')
+            .is_some_and(|name| name == "bits" || crate::typing::system::is_array_query(name));
     for (index, arg) in args.into_iter().enumerate() {
         let operand = if type_query && index == 0 {
             Access::Type
@@ -421,8 +420,14 @@ fn call_children(
 
 fn check_system_call(path: &ast::PathExpr, access: Access) -> Result<(), BodyError> {
     let name = path.name().unwrap_or_default();
-    let system_name = name.trim_start_matches('$').to_ascii_lowercase();
-    if access == Access::Read && !crate::typing::system::is_constant_function(&system_name) {
+    let system_name = name.trim_start_matches('$');
+    // System function names are case-sensitive (IEEE 1800-2017 §5.6.3).
+    // A type query can read a runtime function's type, but a misspelt
+    // constant function is invalid even when only its type is needed.
+    if !crate::typing::system::is_constant_function(system_name)
+        && (access == Access::Read
+            || crate::typing::system::is_constant_function(&system_name.to_ascii_lowercase()))
+    {
         return Err(BodyError::Invalid(
             path.syntax().text_range(),
             format!("`{name}` is not a constant system function"),
