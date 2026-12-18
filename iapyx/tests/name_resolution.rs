@@ -11618,3 +11618,387 @@ fn class_specializations_require_parameters_in_nested_types_and_scope_prefixes()
         "{classes}module top; C #(N#(2)) a; N #(.P(2)) b; int x = N#(2)::P; int y = K#(.P())::P; int z = pk::Q#(2)::P; initial $display(a.x.m, b.m); endmodule\n"
     )));
 }
+
+#[test]
+fn an_interface_array_is_distributed_over_an_array_of_instances() {
+    // Each instance of an array takes one element of the interface array
+    // connected to its port, by position as by name (§23.3.3.5, §25.3).
+    for connection in ["a", ".p(a)"] {
+        let design = resolve(&format!(
+            "interface bus; wire x; endinterface\nmodule leaf(bus p); wire w = p.x; endmodule\nmodule top; bus a[4](); leaf u[4]({connection}); endmodule"
+        ));
+        clean(&design);
+        assert_eq!(
+            target(&design, "p.x"),
+            interface_member(&design, "bus", "x")
+        );
+    }
+    // The dimensions may be two, and each may be written as a size or as a
+    // range.
+    for (array, instances) in [("[2][2]", "[2][2]"), ("[0:3]", "[4]"), ("[3:0]", "[3:0]")] {
+        clean(&resolve(&format!(
+            "interface bus; wire x; endinterface\nmodule leaf(bus p); wire w = p.x; endmodule\nmodule top; bus a{array}(); leaf u{instances}(a); endmodule"
+        )));
+    }
+    // An actual with the dimensions of the port goes to every instance: a
+    // scalar interface, one element of an array, or a subarray of one.
+    for (array, actual) in [
+        ("", "a"),
+        ("[2]", "a[0]"),
+        ("[2]", "a[0:1]"),
+        ("[2][2]", "a[0]"),
+        ("[2][2]", "a[1][0:1]"),
+        ("[2][2]", "a[0:1][0]"),
+    ] {
+        clean(&resolve(&format!(
+            "interface bus; wire x; endinterface\nmodule leaf(bus p); wire w = p.x; endmodule\nmodule top; bus a{array}(); leaf u[2](.p({actual})); endmodule"
+        )));
+    }
+    // An array of interface ports takes one subarray to each instance, and
+    // a whole array where the port alone has its dimensions.
+    for (formal, reads, array, instances, connection) in [
+        ("bus p[2]", "wire w = p[0].x;", "[2][2]", "[2]", "a"),
+        ("bus p[2]", "wire w = p[0].x;", "[2][2]", "[2]", ".p(a)"),
+        (
+            "bus p[2]",
+            "wire w = p[0].x;",
+            "[2][2][2]",
+            "[2][2]",
+            ".p(a)",
+        ),
+        ("bus p[2]", "wire w = p[0].x;", "[2]", "[2]", ".p(a)"),
+        (
+            "bus p[2]",
+            "wire w = p[0].x;",
+            "[2][2][2]",
+            "[2]",
+            ".p(a[0])",
+        ),
+    ] {
+        clean(&resolve(&format!(
+            "interface bus; wire x; endinterface\nmodule leaf({formal}); {reads} endmodule\nmodule top; bus a{array}(); leaf u{instances}({connection}); endmodule"
+        )));
+    }
+    // A modport selects the view of each element (§25.5).
+    let design = resolve(concat!(
+        "interface bus; wire x; modport m (input x); endinterface\n",
+        "module leaf(bus.m p); wire w = p.x; endmodule\n",
+        "module top; bus a[2](); leaf u[2](a.m); endmodule\n",
+    ));
+    clean(&design);
+    assert_eq!(
+        target(&design, "p.x"),
+        interface_member(&design, "bus", "x")
+    );
+    let design = resolve(concat!(
+        "interface bus; wire x, hidden; modport m (input x); endinterface\n",
+        "module leaf(interface p); wire w = p.x, z = p.hidden; endmodule\n",
+        "module top; bus a[2](); leaf u[2](.p(a.m)); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["`hidden` is not declared in modport `m` of interface `bus`, the port `p` names (p.hidden)"],
+    );
+    // A generic port, an interface port forwarded through an array port of
+    // the instantiating element, an implicit `.name` connection, and a data
+    // port beside the interface port.
+    clean(&resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(interface p); wire w = p.x; endmodule\n",
+        "module top; bus a[4](); leaf u[4](a); endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus p); wire w = p.x; endmodule\n",
+        "module mid(bus q[2]); leaf u[2](q); endmodule\n",
+        "module top; bus a[2](); mid v(.q(a)); endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus p, input logic c); wire w = p.x & c; endmodule\n",
+        "module top; bus p[2](); logic c; leaf u[2](.p, .c(c)); endmodule\n",
+    )));
+    // A scalar interface port forwarded to each instance, and an ordered
+    // connection in a generate block.
+    clean(&resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus p); wire w = p.x; endmodule\n",
+        "module mid(bus q); leaf u[2](q); endmodule\n",
+        "module top; bus a(); mid v(.q(a)); endmodule\n",
+    )));
+    clean(&resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus p, input logic c); wire w = p.x & c; endmodule\n",
+        "module top; if (1) begin : g bus a[2](); leaf u[2](a, 1'b0); end endmodule\n",
+    )));
+    // The other rules of a connection apply as before: the port takes its
+    // interface only, an index needs a dimension, and the actual shall not
+    // resolve through an arrayed instance (§25.3).
+    one_error(
+        &resolve(concat!(
+            "interface bus_a; wire x; endinterface interface bus_b; wire x; endinterface\n",
+            "module leaf(bus_a p); endmodule\n",
+            "module top; bus_b b[2](); leaf u[2](.p(b)); endmodule\n",
+        )),
+        &["`b` is an instance of interface `bus_b`; the port `p` of `leaf` is an instance of interface `bus_a` (b)"],
+    );
+    one_error(
+        &resolve(concat!(
+            "interface bus; wire x; endinterface\n",
+            "module leaf(bus p); wire w = p.x; endmodule\n",
+            "module top; bus a[2](); leaf u[2](.p(a[0][1])); endmodule\n",
+        )),
+        &["instance array `a` requires 1 index, found 2 (a[0][1])"],
+    );
+    one_error_at(
+        concat!(
+            "interface bus_a; logic x; logic y; modport m (input x); endinterface\n",
+            "module holder; bus_a a(); endmodule\n",
+            "module leaf(bus_a p); assign p.x = 1; endmodule\n",
+            "module top; holder h[2](); leaf u[4](.p(h[0].a)); endmodule\n",
+        ),
+        4,
+        "h[0]",
+        &[resolves_through(
+            "h[0].a",
+            "arrayed instance `h`",
+            "p",
+            "leaf",
+        )],
+    );
+}
+
+#[test]
+fn a_mismatch_between_an_interface_array_and_an_array_of_instances_is_reported() {
+    // `@` marks the name the mismatch is reported at.
+    let connect = |formal: &str, top: &str| {
+        let column = format!("module top; {top}")
+            .find('@')
+            .map_or(0, |at| at + 1);
+        let member = match formal.matches('[').count() {
+            2 => "p[0][0].x",
+            1 => "p[0].x",
+            _ => "p.x",
+        };
+        let design = resolve(&format!(
+            "interface bus; wire x; modport m (input x); endinterface\nmodule leaf({formal}); wire w = {member}; endmodule\nmodule top; {} endmodule\n",
+            top.replace('@', "")
+        ));
+        (column, design)
+    };
+    // The actual has dimensions that neither the instance array nor the
+    // port takes (§23.3.3.5).
+    for (formal, top, written, dimensions, takes) in [
+        (
+            "bus p",
+            "bus a[2][2](); leaf u[2](@a);",
+            "a",
+            "2 dimensions",
+            "takes 1 dimension and the port `p` of `leaf` takes none",
+        ),
+        (
+            "bus p",
+            "bus a[2][2](); leaf u[2](.p(@a[0:1]));",
+            "a[0:1]",
+            "2 dimensions",
+            "takes 1 dimension and the port `p` of `leaf` takes none",
+        ),
+        (
+            "bus p",
+            "bus a[2](); leaf u[2][2](@a);",
+            "a",
+            "1 dimension",
+            "takes 2 dimensions and the port `p` of `leaf` takes none",
+        ),
+        (
+            "bus p[2]",
+            "bus a[2][2][2](); leaf u[2](@a);",
+            "a",
+            "3 dimensions",
+            "takes 1 dimension and the port `p` of `leaf` takes 1 dimension",
+        ),
+        (
+            "bus p[2]",
+            "bus a[2][2][2](); leaf u[2](.p(@a[0:1]));",
+            "a[0:1]",
+            "3 dimensions",
+            "takes 1 dimension and the port `p` of `leaf` takes 1 dimension",
+        ),
+        (
+            "bus p[2][2]",
+            "bus a[2][2][2](); leaf u[2][2](.p(@a));",
+            "a",
+            "3 dimensions",
+            "takes 2 dimensions and the port `p` of `leaf` takes 2 dimensions",
+        ),
+    ] {
+        let (column, design) = connect(formal, top);
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:3:{column}: error: `{written}` is an array of {dimensions}; the instance array `u` of `leaf` {takes} ({written})"
+            )],
+        );
+    }
+    // A dimension the instance array takes has another size than the
+    // instance array's, as the elaboration plan reads their constant
+    // expressions, a parameter's value included.
+    for (top, written, elements, has) in [
+        (
+            "bus a[4](); leaf u[3](@a);",
+            "a",
+            "4 elements",
+            "3 instances",
+        ),
+        (
+            "bus a[2](); leaf u[4](@a);",
+            "a",
+            "2 elements",
+            "4 instances",
+        ),
+        (
+            "bus a[0:3](); leaf u[1:0](.p(@a));",
+            "a",
+            "4 elements",
+            "2 instances",
+        ),
+        (
+            "bus a[2](); leaf u[3](.p(@a[0:1]));",
+            "a[0:1]",
+            "2 elements",
+            "3 instances",
+        ),
+        (
+            "bus a[4](); leaf u[3](a.@m);",
+            "a.m",
+            "4 elements",
+            "3 instances",
+        ),
+        (
+            "bus a[2](); leaf u[3](.p(@a[0+:2]));",
+            "a[0+:2]",
+            "2 elements",
+            "3 instances",
+        ),
+        (
+            "parameter N = 3; bus a[4](); leaf u[N](@a);",
+            "a",
+            "4 elements",
+            "3 instances",
+        ),
+        (
+            "parameter M = 4; bus a[M](); leaf u[3](@a);",
+            "a",
+            "4 elements",
+            "3 instances",
+        ),
+    ] {
+        let (column, design) = connect("bus p", top);
+        one_error(
+            &design,
+            &[&format!(
+                "t.sv:3:{column}: error: `{written}` is an array of {elements}; the instance array `u` of `leaf` has {has} ({written})"
+            )],
+        );
+    }
+    // At an array port, only the dimensions the instance array takes are
+    // compared, not those the port takes.
+    let (column, design) = connect("bus p[2]", "bus a[4][2](); leaf u[2](.p(@a));");
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{column}: error: `a` is an array of 4 elements; the instance array `u` of `leaf` has 2 instances (a)"
+        )],
+    );
+    // The sizes are read in each instance of the element that encloses the
+    // instantiation, a parameter overridden there included; the instances
+    // connected wrongly are named unless all of them are.
+    let design = resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus p); wire w = p.x; endmodule\n",
+        "module mid #(parameter N = 3); bus a[3](); leaf u[N](a); endmodule\n",
+        "module p1; mid m(); endmodule\n",
+        "module p2; mid #(.N(4)) m(); endmodule\n",
+        "module top; p1 x(); p2 y(); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["t.sv:3:54: error: `a` is an array of 3 elements; the instance array `u` of `leaf` has 4 instances (a in the instance `top.y.m.u`)"],
+    );
+    // The sizes of a multidimensional array of instances are not compared:
+    // the elaboration plan reads none yet, so the count is.
+    for top in [
+        "bus a[2][4](); leaf u[2][3](a);",
+        "bus a[4][2](); leaf u[2][3](a[0:1]);",
+    ] {
+        let (_, design) = connect("bus p", top);
+        clean(&design);
+    }
+    // A slice as wide as the instance array distributes over it.
+    for (formal, top) in [
+        ("bus p", "bus a[4](); leaf u[2](.p(a[0:1]));"),
+        ("bus p", "bus a[4](); leaf u[2](.p(a[1-:2]));"),
+        ("bus p", "bus a[-1:0](); leaf u[2](a);"),
+        ("bus p[2]", "bus a[4][2](); leaf u[2](.p(a[0:1]));"),
+    ] {
+        let (_, design) = connect(formal, top);
+        clean(&design);
+    }
+    // The dimensions the port itself takes are compared with their own
+    // sizes, as at any array port.
+    let (column, design) = connect("bus p[2]", "bus a[2][3](); leaf u[2](.p(@a));");
+    one_error(
+        &design,
+        &[&format!(
+            "t.sv:3:{column}: error: `a` is an array of 2x3 elements, of which the instance array `u` of `leaf` takes 1 dimension; the port `p` of `leaf` is an array of interface ports with 2 elements (a)"
+        )],
+    );
+    // Without the array of instances, the array still needs its index.
+    let design = resolve(concat!(
+        "interface bus; wire x; endinterface\n",
+        "module leaf(bus p); wire w = p.x; endmodule\n",
+        "module top; bus a[2](); leaf u(a); endmodule\n",
+    ));
+    one_error(
+        &design,
+        &["t.sv:3:32: error: instance array `a` requires an index (a)"],
+    );
+}
+
+#[test]
+fn a_hierarchical_interface_array_is_sized_in_its_declaring_instance() {
+    for (actual, declaration) in [
+        ("top.a", "bus a[N]();"),
+        ("top.h.a", "holder #(.N(N)) h();"),
+    ] {
+        let program = |count| {
+            format!(
+                "interface bus; wire x; endinterface\n\
+                 module leaf(bus p); wire w = p.x; endmodule\n\
+                 module holder #(parameter N = 1); bus a[N](); endmodule\n\
+                 module mid; localparam N = {count}; leaf u[N]({actual}); endmodule\n\
+                 module top; localparam N = 4; {declaration} mid m(); endmodule"
+            )
+        };
+        one_error_at(&program(3), 4, "a);", &[format!(
+            "`{actual}` is an array of 4 elements; the instance array `u` of `leaf` has 3 instances ({actual})"
+        )]);
+        clean(&resolve(&program(4)));
+    }
+    // One static sibling declaration has a different parameter value in
+    // each generate iteration. Pair each connection with its own sibling.
+    let program = |width| {
+        format!(
+            "interface bus; wire x; endinterface\n\
+             module leaf(bus p); wire w = p.x; endmodule\n\
+             module holder #(parameter N); bus a[N](); endmodule\n\
+             module mid #(parameter N); leaf u[N](h.a); endmodule\n\
+             module pair #(parameter N); holder #(.N(N)) h(); mid #(.N({width})) m(); endmodule\n\
+             module top; for (genvar i = 3; i <= 4; i++) begin : g pair #(.N(i)) v(); end endmodule"
+        )
+    };
+    clean(&resolve(&program("N")));
+    one_error_at(&program("3"), 4, "a);", &[
+        "`h.a` is an array of 4 elements; the instance array `u` of `leaf` has 3 instances (h.a)".into()
+    ]);
+}

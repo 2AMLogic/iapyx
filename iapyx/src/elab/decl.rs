@@ -1072,7 +1072,12 @@ impl eval::Constants for RangeConstants<'_, '_> {
     }
 
     fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        super::plan::operand_bits_resolved(self.elaborator.hierarchy, self.ctx.plan_scope, node)
+        super::plan::operand_bits_resolved(
+            self.elaborator.hierarchy,
+            self.ctx.plan_scope,
+            node,
+            |diagnostic| self.elaborator.report(diagnostic),
+        )
     }
 
     fn constant_function(
@@ -1096,6 +1101,16 @@ impl eval::Constants for RangeConstants<'_, '_> {
     fn report_range(&mut self, range: iapyx_syntax::TextRange, message: String) {
         self.elaborator
             .error(Code::Range, self.elaborator.range(range), message);
+    }
+
+    fn undefined_escape(
+        &mut self,
+        _literal: &SyntaxNode,
+        backslash: iapyx_syntax::TextRange,
+        message: String,
+    ) {
+        self.elaborator
+            .error(Code::Literal, self.elaborator.range(backslash), message);
     }
 
     fn unsupported(&mut self, node: &SyntaxNode, what: &str) {

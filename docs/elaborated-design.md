@@ -152,11 +152,28 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   extended with zeros, or with `x` or `z` when its leftmost digit is one
   of them, and truncated to its size; an unsized one is at least 32 bits;
   `?` is `z`. An unbased unsized literal keeps its fill bit for
-  context-dependent extension (IEEE 1800 §5.7.1). A string's escape sequences are decoded (§2.6.1; IEEE 1800
-  adds `\v`, `\f`, `\a` and `\xhh`). An escape sequence the standard does
-  not define is reported: Verilator rejects it, and Icarus Verilog drops
-  the backslash and prints the character, which is what the design holds
-  after the report.
+  context-dependent extension (IEEE 1800 §5.7.1). A string's escape
+  sequences are read by one reader, `iapyx_syntax::string::unescape`,
+  which the typing layer, expression elaboration, the plan's constant
+  evaluation and the preprocessor's `` `elsif `` expression all use, so no
+  two stages disagree on what a literal holds. `\n`, `\t`, `\\`, `\"` and
+  the octal `\ddd` are IEEE 1364-2005 §2.6.1; `\v`, `\f`, `\a` and `\xhh`,
+  one or two hexadecimal digits, are IEEE 1800-2017 §5.9.2, as is a
+  backslash that ends a line and continues the string on the next. Every
+  escape is one byte: an octal escape over 255 keeps its low eight bits,
+  as Icarus Verilog 13.0 and Verilator 5.054 read `"\400"` as 0 and
+  `"\777"` as 255, though §2.6.1 lets an implementation report the
+  overflow, and `\377` and `\xff` are the byte 0xFF, in a parameter's
+  value as in a literal. An escape the standard does not define, such as
+  `\d`, `\q`, `\r` or `\x` with no digit, is reported once an occurrence,
+  at its backslash, by expression elaboration and by the plan, and the
+  literal holds the character after the backslash: Verilator 5.054 refuses
+  the program, Icarus Verilog 13.0 holds that character for `\d` and `\q`,
+  and the two disagree on `\x` and `\r`
+  ([where the references disagree](elaboration-coverage.md#where-the-references-disagree)).
+  Expression elaboration also reports a string holding a null character
+  written as an octal `\0`; the plan, the typing layer and both references
+  accept it.
 - **Selects of a constant.** An out-of-range bit-select or one with an
   `x` or `z` in its index reads `0` for a two-state constant and `x` for
   a four-state constant (IEEE 1800-2017 §11.5.1). A genvar is four-state.
@@ -420,6 +437,19 @@ the pinned references, Icarus Verilog 13.0 and Verilator 5.054, accept on
   `-g2005`, and refuses `{a, b}++`, which
   [elaboration-coverage.md](elaboration-coverage.md#where-the-references-disagree)
   records.
+- **Generate constructs.** The initialization and the step of a loop
+  generate construct are one assignment each (IEEE 1364-2005 §12.4.1 and
+  A.4.2 `genvar_assignment`; IEEE 1800 §27.4 and A.4.2
+  `genvar_initialization`, `genvar_iteration`): a second assignment is a
+  syntax error at its comma, which both references make too. A case
+  generate construct takes `case` alone, and `casez` or `casex` there is a
+  syntax error at the keyword, which both references make too. In a generate
+  case, a real selector or item makes every numeric comparison real. Item
+  values are evaluated in source order until the first match. An integral
+  operand converts by its own signedness with each X or Z bit read as zero,
+  whether it is written as a literal or named by a parameter.
+  [The reference results](elaboration-coverage.md#where-the-references-disagree)
+  cover both forms and an integral match before a later real item.
 
 ## What is reported
 

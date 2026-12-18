@@ -12,3 +12,6 @@ categories = ["science", "simulation"]
 publish = false
 
 [dependencies]
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }

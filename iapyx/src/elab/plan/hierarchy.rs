@@ -326,7 +326,14 @@ pub(super) fn run(design: &mut super::Plan, roots: &[usize]) {
         .collect();
     design.roots = builder.roots;
     design.constant_functions = builder.ran;
-    design.diagnostics.extend(builder.diagnostics);
+    // Instances can evaluate the same literal. After the final defparam pass,
+    // report each undefined escape once at its source location.
+    let mut reported_escapes = HashSet::new();
+    design
+        .diagnostics
+        .extend(builder.diagnostics.into_iter().filter(|diagnostic| {
+            diagnostic.code != Code::Literal || reported_escapes.insert(diagnostic.loc)
+        }));
 }
 
 /// The name an instantiation names: the last segment of its target.
@@ -460,6 +467,17 @@ impl Constants for Context<'_> {
         self.builder.diagnostics.push(Diagnostic::error(
             Code::Parameter,
             loc(file, range),
+            message,
+        ));
+    }
+
+    fn undefined_escape(&mut self, _literal: &SyntaxNode, backslash: TextRange, message: String) {
+        // What expression elaboration reports for the same literal, so a
+        // literal both read is reported once.
+        let file = self.builder.scopes[self.scope].scope.file;
+        self.builder.diagnostics.push(Diagnostic::error(
+            Code::Literal,
+            loc(file, backslash),
             message,
         ));
     }
@@ -1402,39 +1420,35 @@ impl Builder {
                     in_specparam: false,
                 };
                 let selector = eval::eval(&mut cx, &selector_node);
-                match selector {
-                    Value::Error => return Err(selector_node.text_range()),
-                    Value::Real(_) => {
-                        self.unsupported(
-                            &selector_node,
-                            file,
-                            Section::Generate,
-                            "not supported yet: a real generate case selector",
-                        );
-                        return Err(selector_node.text_range());
-                    }
-                    _ => {}
+                if matches!(selector, Value::Error) {
+                    return Err(selector_node.text_range());
                 }
+                let any_real = matches!(selector, Value::Real(_))
+                    || const_fn::has_real_case_item(&mut cx, &generate);
                 let mut chosen = None;
                 let mut default = None;
-                for arm in generate.arms() {
+                'arms: for arm in generate.arms() {
                     if arm.kind() == CASE_DEFAULT {
                         default = arm.child_node(GENERATE_ITEM);
                         continue;
                     }
-                    if chosen.is_some() {
-                        continue;
-                    }
                     for pattern in ast::CaseItem::from_syntax(arm.clone()).patterns() {
-                        let mut cx = Context {
-                            builder: self,
-                            design,
-                            scope,
-                            in_specparam: false,
-                        };
-                        // The arms compare with the case equality (IEEE 1364-2005 §12.4.3).
                         let item = eval::eval(&mut cx, &pattern);
+                        if matches!(item, Value::Error) {
+                            return Err(pattern.text_range());
+                        }
+                        // The arms compare with the case equality (IEEE 1364-2005 §12.4.3).
                         let matches = match (&selector, &item) {
+                            // With a real among the operands every comparison is of
+                            // reals, an integral operand read by its own sign with
+                            // an x or z bit as 0.
+                            (Value::Int(..) | Value::Real(_), Value::Int(..) | Value::Real(_))
+                                if any_real =>
+                            {
+                                eval::real_of(&selector)
+                                    .zip(eval::real_of(&item))
+                                    .is_some_and(|(a, b)| a == b)
+                            }
                             (Value::Int(a, a_sign), Value::Int(b, b_sign)) => {
                                 a.case_eq(b, expression_sign([*a_sign, *b_sign])) == Bit::One
                             }
@@ -1445,7 +1459,6 @@ impl Builder {
                             | (Value::Int(bits, _), string @ Value::Str(_)) => {
                                 Value::string_from_bits(bits).as_ref() == Some(string)
                             }
-                            (_, Value::Error) => return Err(pattern.text_range()),
                             _ => {
                                 self.unsupported(&pattern, file, Section::Generate, "not supported yet: comparing different types in a generate case");
                                 return Err(pattern.text_range());
@@ -1453,7 +1466,7 @@ impl Builder {
                         };
                         if matches {
                             chosen = arm.child_node(GENERATE_ITEM);
-                            break;
+                            break 'arms;
                         }
                     }
                 }
@@ -1483,7 +1496,7 @@ impl Builder {
         let file = self.file(scope);
         let generate = ast::GenerateFor::from_syntax(node.clone());
         let spec = generate.spec().ok_or(node.text_range())?;
-        let mut parts = spec.children();
+        let mut parts = spec.children().filter(|part| part.kind() != ERROR);
         let (Some(init), Some(condition), Some(step)) = (parts.next(), parts.next(), parts.next())
         else {
             self.report(
@@ -1521,11 +1534,12 @@ impl Builder {
             return Err(spec.text_range());
         }
         if parts.next().is_some() {
-            self.unsupported(
-                node,
+            self.report(
+                &spec,
                 file,
-                Section::Generate,
-                "not supported yet: multiple assignments in a loop generate header",
+                "a loop generate construct takes one assignment in its initialization and one in \
+                 its step (IEEE 1364-2005 §12.4.1; IEEE 1800 §27.4)"
+                    .to_owned(),
             );
             return Err(spec.text_range());
         }
@@ -1981,47 +1995,57 @@ impl Builder {
             );
             return;
         }
+        // IEEE 1800-2017 §7.4.2: a dimension written as a size starts
+        // at zero. A range instead uses its two explicit bounds.
         let mut bounds = ast::exprs(&array);
-        let left = bounds.next().map(|bound| {
-            let mut cx = Context {
-                builder: self,
-                design,
-                scope,
-                in_specparam: false,
-            };
-            eval::eval(&mut cx, &bound)
-        });
-        let right = bounds.next().map(|bound| {
-            let mut cx = Context {
-                builder: self,
-                design,
-                scope,
-                in_specparam: false,
-            };
-            eval::eval(&mut cx, &bound)
-        });
-        let (Some(left), Some(right)) = (left, right) else {
-            self.report(
-                &array,
-                file,
-                "an instance array without both its bounds".to_owned(),
-            );
-            return;
-        };
-        let (Some(left), Some(right)) = (left.to_i128(), right.to_i128()) else {
-            if !matches!(left, Value::Error) && !matches!(right, Value::Error) {
+        let (first, second) = match (bounds.next(), bounds.next()) {
+            (Some(first), second) if second.is_some() || array.language().is_systemverilog() => {
+                (first, second)
+            }
+            _ => {
                 self.report(
                     &array,
                     file,
-                    "an instance array whose bounds are not constant integers".to_owned(),
+                    "an instance array without both its bounds".to_owned(),
                 );
+                return;
             }
-            return;
         };
-        let (low, high) = if left <= right {
-            (left, right)
-        } else {
-            (right, left)
+        let mut cx = Context {
+            builder: self,
+            design,
+            scope,
+            in_specparam: false,
+        };
+        let first = eval::eval(&mut cx, &first);
+        let second = second.map(|bound| eval::eval(&mut cx, &bound));
+        let extent = match second {
+            Some(second) => match (first.to_i128(), second.to_i128()) {
+                (Some(left), Some(right)) => Some((left.min(right), left.max(right))),
+                _ if matches!(first, Value::Error) || matches!(second, Value::Error) => return,
+                _ => None,
+            },
+            None => match first.to_i128() {
+                Some(size) if size > 0 => Some((0, size - 1)),
+                Some(_) => {
+                    self.report(
+                        &array,
+                        file,
+                        "an instance array whose size is not positive".to_owned(),
+                    );
+                    return;
+                }
+                None if matches!(first, Value::Error) => return,
+                None => None,
+            },
+        };
+        let Some((low, high)) = extent else {
+            self.report(
+                &array,
+                file,
+                "an instance array whose bounds are not constant integers".to_owned(),
+            );
+            return;
         };
         match high
             .checked_sub(low)

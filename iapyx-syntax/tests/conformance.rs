@@ -22,8 +22,8 @@
 //! simulator is found. The `pinned-oracles` CI job sets
 //! `IAPYX_REQUIRE_ORACLES`, which requires the selected simulator to
 //! report the version in `tools/oracle/pins.toml`. The test includes
-//! the version check from `tools/oracle/pin.rs` with `#[path]`, as the
-//! two differential suites do.
+//! the version check and the `PATH` lookup from `tools/oracle/pin.rs` with
+//! `#[path]`, as the differential suites do.
 //! The files of [`MISREAD`] are the exception in the elaboration bucket:
 //! SystemVerilog that the oracle reads as Verilog-2005 and this parser
 //! rejects.
@@ -176,26 +176,13 @@ fn select_oracle(
     path: Option<OsString>,
     required: bool,
 ) -> Option<PathBuf> {
-    let on_path = |command: &OsStr| {
-        path.as_ref().and_then(|paths| {
-            env::split_paths(paths)
-                .map(|dir| dir.join(command))
-                .find(|binary| {
-                    #[cfg(unix)]
-                    if rustix::fs::access(binary, rustix::fs::Access::EXEC_OK).is_err() {
-                        return false;
-                    }
-                    binary.is_file()
-                })
-        })
-    };
     let found = match named {
         // A bare name is a command, looked up on `PATH` as a spawn would.
         Some(name) if Path::new(&name).components().count() == 1 && !name.is_empty() => {
-            on_path(&name)?
+            oracle_pin::find_tool(&name, path.as_deref())?
         }
         Some(name) => PathBuf::from(name),
-        None => on_path(OsStr::new(tool))?,
+        None => oracle_pin::find_tool(OsStr::new(tool), path.as_deref())?,
     };
     let found = std::path::absolute(&found).unwrap_or(found);
     if required {

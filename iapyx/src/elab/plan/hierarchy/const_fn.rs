@@ -10,9 +10,10 @@
 //! reported as one.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use iapyx_syntax::ast::{self, AstNode};
+use iapyx_syntax::string::Undefined;
 use iapyx_syntax::SyntaxKind::{self, PATH_EXPR, PATH_NAME};
 use iapyx_syntax::{SyntaxNode, TextRange};
 use iapyx_value::Sign;
@@ -349,7 +350,7 @@ impl Scopes<'_, '_> {
             declared_in: Some(&declared),
             ..declared
         };
-        evaluate(&mut Evaluator::new(&site, diagnostics))
+        site.with_evaluator(diagnostics, evaluate)
     }
 
     fn declaration(&self, id: ScopeId, name: &str) -> Option<(ScopeId, Declaration)> {
@@ -402,6 +403,17 @@ impl Scopes<'_, '_> {
 struct Evaluation {
     ran: RefCell<HashSet<Loc>>,
     typing_declarations: RefCell<Vec<(ScopeId, String)>>,
+    /// A function may read the same literal on every iteration of a loop.
+    undefined_escapes: RefCell<BTreeMap<Loc, Undefined>>,
+}
+
+impl Evaluation {
+    fn take_literal_diagnostics(&self) -> impl Iterator<Item = Diagnostic> {
+        self.undefined_escapes
+            .take()
+            .into_iter()
+            .map(|(at, escape)| Diagnostic::error(Code::Literal, at, escape.message()))
+    }
 }
 
 /// Reads a scope of the hierarchy through the typing layer's resolver.
@@ -415,6 +427,24 @@ struct ScopeView<'a, 'b> {
 }
 
 impl ScopeView<'_, '_> {
+    fn with_evaluator<T>(
+        &self,
+        diagnostics: &mut Diagnostics,
+        evaluate: impl FnOnce(&mut Evaluator<'_>) -> T,
+    ) -> T {
+        let report = |range, escape: Undefined| {
+            let mut at = loc(self.file, range);
+            at.start += escape.offset;
+            self.evaluation
+                .undefined_escapes
+                .borrow_mut()
+                .insert(at, escape);
+        };
+        let mut evaluator = Evaluator::new(self, diagnostics);
+        evaluator.on_undefined_escape = Some(&report);
+        evaluate(&mut evaluator)
+    }
+
     fn object_type(
         &self,
         id: ScopeId,
@@ -429,10 +459,10 @@ impl ScopeView<'_, '_> {
         self.evaluation.typing_declarations.borrow_mut().push(key);
         // Both packed and unpacked bounds are lexical to the declaration.
         let owner = ScopeView { id, ..*self };
-        let mut diagnostics = Diagnostics::new();
-        let mut evaluator = Evaluator::new(&owner, &mut diagnostics);
-        let ty = evaluator.type_in(base).unwrap_or_else(DataType::logic);
-        let ty = evaluator.with_dimensions(&ty, declarator);
+        let ty = owner.with_evaluator(&mut Diagnostics::new(), |evaluator| {
+            let ty = evaluator.type_in(base).unwrap_or_else(DataType::logic);
+            evaluator.with_dimensions(&ty, declarator)
+        });
         self.evaluation.typing_declarations.borrow_mut().pop();
         ty
     }
@@ -714,6 +744,34 @@ fn value_of(ty: &DataType, value: Typed) -> Result<Value, &'static str> {
     }
 }
 
+/// Look at item types before comparing a generate case. Only the value pass
+/// reports an unread item, and only if the first-match search reaches it.
+pub(super) fn has_real_case_item(cx: &mut Context<'_>, generate: &ast::GenerateCase) -> bool {
+    let builder = RefCell::new(&mut *cx.builder);
+    let scopes = Scopes {
+        plan: cx.design,
+        building: Some(&builder),
+        in_specparam: cx.in_specparam,
+    };
+    scopes.with_evaluator(
+        cx.scope,
+        &Evaluation::default(),
+        &mut Diagnostics::new(),
+        |evaluator| {
+            generate
+                .arms()
+                .filter_map(ast::CaseItem::cast)
+                .flat_map(|arm| arm.patterns())
+                .any(
+                    |item| match ast::Number::cast(super::eval::unwrapped(&item)) {
+                        Some(number) => number.is_real(),
+                        None => evaluator.type_of(&item).is_real(),
+                    },
+                )
+        },
+    )
+}
+
 /// The width of the type of the operand of `$bits` in the scopes being
 /// built, when the operand names a specparam, a net or a variable.
 pub(super) fn operand_bits(
@@ -729,6 +787,7 @@ pub(super) fn operand_bits(
         },
         cx.scope,
         node,
+        |diagnostic| builder.borrow_mut().diagnostics.push(diagnostic),
     )
 }
 
@@ -737,6 +796,7 @@ pub(in crate::elab) fn operand_bits_resolved(
     plan: &Plan,
     scope: ScopeId,
     node: &SyntaxNode,
+    report: impl FnMut(Diagnostic),
 ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
     bits(
         Scopes {
@@ -746,6 +806,7 @@ pub(in crate::elab) fn operand_bits_resolved(
         },
         scope,
         node,
+        report,
     )
 }
 
@@ -758,6 +819,7 @@ fn bits(
     scopes: Scopes<'_, '_>,
     id: ScopeId,
     node: &SyntaxNode,
+    report: impl FnMut(Diagnostic),
 ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
     let mut names = std::iter::once(node.clone())
         .chain(node.descendants())
@@ -782,9 +844,11 @@ fn bits(
         return None;
     }
     let mut diagnostics = Diagnostics::new();
-    let ty = scopes.with_evaluator(id, &Evaluation::default(), &mut diagnostics, |evaluator| {
+    let evaluation = Evaluation::default();
+    let ty = scopes.with_evaluator(id, &evaluation, &mut diagnostics, |evaluator| {
         evaluator.type_of(node)
     });
+    evaluation.take_literal_diagnostics().for_each(report);
     if let Some(error) = diagnostics.errors().first() {
         return Some(Err(error.clone()));
     }
@@ -922,6 +986,7 @@ fn run(
             )
         })
         .collect();
+    reported.extend(evaluation.take_literal_diagnostics());
     reported.extend(
         diagnostics
             .unsupported_constructs()

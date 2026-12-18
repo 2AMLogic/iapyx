@@ -723,6 +723,231 @@ fn an_escape_sequence_the_standard_does_not_define_is_reported() {
     assert_eq!(lines(&found).len(), 1);
 }
 
+#[test]
+fn display_probes_report_undefined_escapes_in_formats_and_arguments() {
+    for arguments in [r#""%m\q""#, r#""%m %0d", "\q""#, r#""%m %0d", ("\q")"#] {
+        let program = format!("module top; initial $display({arguments}); endmodule");
+        let files = vec![SourceFile::new(
+            "top.sv",
+            Language::SystemVerilog.parse(&program),
+        )];
+        assert_eq!(
+            iapyx::elab::probe::lines(files, Some("top")).unwrap_err(),
+            "unknown escape sequence `\\q`",
+            "{arguments}"
+        );
+    }
+}
+
+#[test]
+fn display_probes_report_each_parameter_escape_once_across_instances() {
+    let program = concat!(
+        "module leaf; localparam S = \"\\q\\q\"; endmodule\n",
+        "module top; leaf a(); leaf b(); endmodule\n",
+    );
+    let files = vec![SourceFile::new(
+        "top.sv",
+        Language::SystemVerilog.parse(program),
+    )];
+    let errors = iapyx::elab::probe::lines(files, Some("top")).unwrap_err();
+    assert_eq!(
+        errors.lines().collect::<Vec<_>>(),
+        [
+            "top.sv:1:30: error: unknown escape sequence `\\q`",
+            "top.sv:1:32: error: unknown escape sequence `\\q`",
+        ]
+    );
+}
+
+#[test]
+fn an_undefined_escape_is_reported_once_per_occurrence_in_an_expression() {
+    // `\d` and `\x` with no digit are in neither table (IEEE 1364-2005
+    // §2.6.1; IEEE 1800-2017 §5.9.2): one report per occurrence, at its
+    // backslash, and the character after the backslash is what is held.
+    let found = plain(concat!(
+        "module top;\n",
+        "  reg [63:0] r;\n",
+        "  reg [7:0] s;\n",
+        "  initial begin r = \"a\\d\\db\"; s = \"\\x\"; end\n",
+        "endmodule\n",
+    ));
+    assert_eq!(
+        problems(&found, Severity::Error),
+        [
+            "top.v:4:23: unknown escape sequence `\\d`".to_owned(),
+            "top.v:4:25: unknown escape sequence `\\d`".to_owned(),
+            "top.v:4:36: unknown escape sequence `\\x`".to_owned(),
+        ]
+    );
+    let (_, body) = procedural(&found, "top", 0);
+    let StmtKind::Block { stmts, .. } = &stmt(&found, body).kind else {
+        panic!("a block");
+    };
+    for (id, held) in [stmts[0], stmts[1]]
+        .into_iter()
+        .zip([b"addb".to_vec(), b"x".to_vec()])
+    {
+        assert!(matches!(
+            &expr(&found, rhs_of(&found, id)).kind,
+            Const(Const::Str(bytes)) if *bytes == held
+        ));
+    }
+}
+
+#[test]
+fn typed_constant_expressions_report_each_undefined_escape_and_keep_their_values() {
+    let source = r#"module top;
+  wire x;
+  function automatic integer identity(input integer a);
+    identity = a;
+  endfunction
+  localparam W = $bits({x, "\q"});
+  localparam P = identity("\q");
+endmodule"#;
+    let found = systemverilog(source);
+    assert_eq!(top_parameter(&found, "W"), Some(Const::int(9, 32, true)));
+    assert_eq!(top_parameter(&found, "P"), Some(Const::int(113, 32, true)));
+    assert!(
+        found.diagnostics.iter().all(|d| d.code == Code::Literal),
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        lines(&found),
+        [
+            r#"top.sv:6:29: error: unknown escape sequence `\q`"#,
+            r#"top.sv:7:28: error: unknown escape sequence `\q`"#,
+        ]
+    );
+}
+
+#[test]
+fn a_width_query_and_a_declaration_report_shared_literal_escapes_once() {
+    let found = systemverilog(
+        r#"module top;
+  function automatic int width(input int n);
+    width = n + "\q";
+  endfunction
+  wire [width(0)+$bits("\q")-1:0] x;
+  wire [$bits({x, "\q\q"})-1:0] y;
+  localparam W = $bits(y);
+endmodule"#,
+    );
+    assert_eq!(top_parameter(&found, "W"), Some(Const::int(137, 32, true)));
+    assert!(
+        found.diagnostics.iter().all(|d| d.code == Code::Literal),
+        "{}",
+        found.render()
+    );
+    assert_eq!(
+        lines(&found),
+        [
+            r#"top.sv:3:18: error: unknown escape sequence `\q`"#,
+            r#"top.sv:5:25: error: unknown escape sequence `\q`"#,
+            r#"top.sv:6:20: error: unknown escape sequence `\q`"#,
+            r#"top.sv:6:22: error: unknown escape sequence `\q`"#,
+        ]
+    );
+}
+
+#[test]
+fn a_string_parameter_keeps_each_byte_of_its_literal() {
+    // `\377` and `\xff` are each the one byte 0xFF (IEEE 1364-2005 §2.6.1;
+    // IEEE 1800-2017 §5.9.2), in a parameter's value as in a literal: the
+    // plan's bytes reach the design's constant whole.
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam string S = \"\\xff\";\n",
+        "  localparam T = \"\\377\";\n",
+        "  localparam U = \"\\400\";\n",
+        "  localparam V = \"\\xff\\377\";\n",
+        "endmodule\n",
+    ));
+    assert!(!found.has_errors(), "{}", found.render());
+    for (name, held) in [
+        ("S", &[0xff][..]),
+        ("T", &[0xff][..]),
+        ("U", &[0x00][..]),
+        ("V", &[0xff, 0xff][..]),
+    ] {
+        let parameter = found.design.object(object(&found, &format!("top.{name}")));
+        // A `string` parameter holds the bytes; an untyped one is the packed
+        // vector of eight bits a character the literal is (IEEE 1364-2005
+        // §2.6.1).
+        let ObjKind::Param {
+            value: Some(value), ..
+        } = &parameter.kind
+        else {
+            panic!(
+                "`{name}` is not a parameter with a value: {:?}",
+                parameter.kind
+            );
+        };
+        let bytes = match value {
+            Const::Str(bytes) => bytes.clone(),
+            Const::Int { value, .. } if value.width() % 8 == 0 => {
+                let bits = value.to_u128().expect("a known value");
+                let count = (value.width() / 8) as usize;
+                bits.to_be_bytes()[16 - count..].to_vec()
+            }
+            other => panic!("`{name}` is neither a string nor a packed vector: {other:?}"),
+        };
+        assert_eq!(bytes, held, "{name}");
+    }
+}
+
+#[test]
+fn elaboration_and_typing_agree_on_the_bytes_of_a_string_literal() {
+    use iapyx::typing::{Diagnostics, Evaluator, MapScope, Value};
+    use iapyx_syntax::ast::AstNode;
+    use iapyx_syntax::SyntaxKind;
+
+    let scope = MapScope::new();
+    for (literal, held) in [
+        (r#""\x""#, &b"x"[..]),
+        (r#""\400""#, &b"\x00"[..]),
+        (r#""\d""#, &b"d"[..]),
+        (r#""\377""#, &b"\xff"[..]),
+        (r#""\xff""#, &b"\xff"[..]),
+        (r#""\101\x41""#, &b"AA"[..]),
+        ("\"a\\\nb\"", &b"ab"[..]),
+    ] {
+        let source = format!("module m; wire y = {literal}; endmodule");
+        let found = plain(&source);
+        let (_, rhs) = assigns(&found, "m")[0];
+        let Const(Const::Str(bytes)) = &expr(&found, rhs).kind else {
+            panic!("{literal:?} is not a string literal");
+        };
+        assert_eq!(bytes, held, "elaboration reads {literal:?}");
+
+        let item = parse(&source)
+            .syntax()
+            .descendant(SyntaxKind::DECL_ITEM)
+            .unwrap();
+        let node = iapyx_syntax::ast::DeclItem::cast(item)
+            .unwrap()
+            .value()
+            .unwrap();
+        let mut diagnostics = Diagnostics::new();
+        let typed = Evaluator::new(&scope, &mut diagnostics)
+            .evaluate(&node, None)
+            .unwrap_or_else(|| panic!("{literal:?} does not evaluate"));
+        let Value::Int(bits, _) = typed else {
+            panic!("{literal:?} is not an integral value in typing");
+        };
+        let number = held
+            .iter()
+            .fold(0u128, |number, &byte| number << 8 | u128::from(byte));
+        assert_eq!(
+            bits.width(),
+            8 * held.len() as u32,
+            "typing reads {literal:?}"
+        );
+        assert_eq!(bits.to_u128(), Some(number), "typing reads {literal:?}");
+        assert!(!diagnostics.has_errors(), "{literal:?}");
+    }
+}
+
 // ---- where a design came from -----------------------------------------------
 
 #[test]
@@ -1684,6 +1909,106 @@ fn a_generate_block_declares_its_nets_variables_and_events_at_once() {
         assert_eq!(declared.kind, kind, "{name}");
         assert_eq!(declared.scope, block, "{name}");
         assert!(design.find(&format!("top.{name}")).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn a_generate_case_stops_evaluating_items_at_the_first_match() {
+    for later in ["4097'hf0", "int'({<<{8'h0f}})"] {
+        let source = format!(
+            "module top;
+               localparam [7:0] MODE = 1;
+               case (MODE)
+                 1: begin : active wire w; end
+                 {later}: begin : other wire w; end
+                 default: begin : fallback wire w; end
+               endcase
+             endmodule"
+        );
+        let found = systemverilog(&source);
+        assert!(found.diagnostics.is_empty(), "{later}: {}", found.render());
+        assert!(found.design.is_complete());
+        assert!(found.design.find("top.active.w").is_some());
+        assert!(found.design.find("top.other").is_none());
+        assert!(found.design.find("top.fallback").is_none());
+    }
+}
+
+#[test]
+fn a_generate_case_selects_by_a_real_selector() {
+    let found = systemverilog(concat!(
+        "module top;\n",
+        "  localparam real R = 2.5, N = -1.5, Z = -0.0, M = -3.0;\n",
+        "  localparam T = 3;\n",
+        "  localparam [7:0] X = 8'hx5;\n",
+        "  localparam signed [7:0] S = -8'sd3;\n",
+        "  case (R) 2: begin : int_item wire w; end 2.5: begin : equal wire w; end default: begin : fell_back wire w; end endcase\n",
+        "  case (R) 2.0: begin : other wire w; end default: begin : other_fallback wire w; end endcase\n",
+        "  case (N) -1.5: begin : negative wire w; end default: begin : negative_fallback wire w; end endcase\n",
+        "  case (T) 2.5: begin : real_item wire w; end 3.0: begin : whole wire w; end default: begin : whole_fallback wire w; end endcase\n",
+        "  case (Z) 0: begin : signed_zero wire w; end default: begin : signed_zero_fallback wire w; end endcase\n",
+        "  case (R) R: begin : itself wire w; end endcase\n",
+        "  case (1.0 / 0.0) 1.0 / 0.0: begin : infinite wire w; end default: begin : infinite_fallback wire w; end endcase\n",
+        "  case (0.0 / 0.0) 0.0 / 0.0: begin : nan wire w; end default: begin : nan_fallback wire w; end endcase\n",
+        "  case (R) X: begin : unknown wire w; end default: begin : unknown_fallback wire w; end endcase\n",
+        "  case (M) S: begin : signed_item wire w; end default: begin : signed_fallback wire w; end endcase\n",
+        "  case (S) -3.0: begin : signed_selector wire w; end default: begin : signed_selector_fallback wire w; end endcase\n",
+        "  case (R) 5 / 2: begin : quotient wire w; end default: begin : quotient_fallback wire w; end endcase\n",
+        "  localparam signed [7:0] NEG = -1;\n",
+        "  case (NEG) 8'hff: begin : control_match wire w; end default: begin : control_fallback wire w; end endcase\n",
+        "  case (NEG) 8'hff: begin : int_match wire w; end 0.5: begin : half wire w; end default: begin : mixed_fallback wire w; end endcase\n",
+        "  case (NEG) 8'hff: begin : early wire w; end (R + 1): begin : sum wire w; end default: begin : sum_fallback wire w; end endcase\n",
+        "  case (5.0) X: begin : real_selector_x wire w; end default: begin : real_selector_x_fallback wire w; end endcase\n",
+        "  case (X) 5.0: begin : real_item_x wire w; end default: begin : real_item_x_fallback wire w; end endcase\n",
+        "endmodule\n",
+    ));
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete(), "{}", found.render());
+    for (block, taken) in [
+        ("int_item", false),
+        ("equal", true),
+        ("fell_back", false),
+        ("other", false),
+        ("other_fallback", true),
+        ("negative", true),
+        ("negative_fallback", false),
+        ("real_item", false),
+        ("whole", true),
+        ("whole_fallback", false),
+        ("signed_zero", true),
+        ("signed_zero_fallback", false),
+        ("itself", true),
+        ("infinite", true),
+        ("infinite_fallback", false),
+        ("nan", false),
+        ("nan_fallback", true),
+        ("unknown", false),
+        ("unknown_fallback", true),
+        ("signed_item", true),
+        ("signed_fallback", false),
+        ("signed_selector", true),
+        ("signed_selector_fallback", false),
+        ("quotient", false),
+        ("quotient_fallback", true),
+        ("control_match", true),
+        ("control_fallback", false),
+        ("int_match", false),
+        ("half", false),
+        ("mixed_fallback", true),
+        ("early", false),
+        ("sum", false),
+        ("sum_fallback", true),
+        ("real_selector_x", true),
+        ("real_selector_x_fallback", false),
+        ("real_item_x", true),
+        ("real_item_x_fallback", false),
+    ] {
+        let scope = match found.design.find(&format!("top.{block}")) {
+            Some(Found::Scope(scope)) => Some(scope),
+            None => None,
+            other => panic!("`top.{block}` is {other:?}"),
+        };
+        assert_eq!(scope.is_some(), taken, "top.{block}");
     }
 }
 
@@ -10121,4 +10446,76 @@ fn a_relation_of_two_strings_is_unread_in_an_initializer_and_read_in_a_constant_
     assert_eq!(top_parameter(&found, "N"), Some(Const::int(1, 32, true)));
     assert_eq!(top_parameter(&found, "M"), Some(Const::int(0, 32, true)));
     assert_eq!(top_parameter(&found, "K"), Some(Const::int(1, 32, true)));
+}
+
+#[test]
+fn an_instance_array_written_as_a_size_elaborates_from_zero() {
+    // "[size] becomes the same as [0:size-1]" (IEEE 1800-2017 §7.4.2).
+    let found = systemverilog(
+        "module leaf; wire q; endmodule
+module top;
+  leaf sized[3](), descending[2:0]();
+endmodule",
+    );
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    for path in [
+        "top.sized[0]",
+        "top.sized[2]",
+        "top.descending[0]",
+        "top.descending[2]",
+    ] {
+        assert!(found.design.find(path).is_some(), "{path}");
+    }
+    assert!(found.design.find("top.sized[3]").is_none());
+    // A size that is not positive declares no element.
+    let found = systemverilog(
+        "module leaf; wire q; endmodule
+module top; leaf none[0](); endmodule",
+    );
+    assert_eq!(
+        problems(&found, Severity::Error),
+        ["top.sv:2:22: an instance array whose size is not positive".to_owned()],
+        "{}",
+        found.render()
+    );
+}
+
+#[test]
+fn instance_array_size_shorthand_is_specific_to_systemverilog() {
+    let source = concat!(
+        "module leaf; endmodule\n",
+        "module top; wire q, a;\n",
+        "  leaf u[3](), v[2:0]();\n",
+        "  buf b[3](q, a), c[2:0](q, a);\n",
+        "endmodule"
+    );
+    for (found, shorthand) in [(plain(source), false), (systemverilog(source), true)] {
+        let errors = problems(&found, Severity::Error);
+        let missing_bounds: Vec<_> = errors
+            .iter()
+            .filter(|error| error.contains("an instance array without both its bounds"))
+            .map(String::as_str)
+            .collect();
+        if shorthand {
+            assert!(missing_bounds.is_empty(), "{}", found.render());
+        } else {
+            assert_eq!(
+                missing_bounds,
+                [
+                    "top.v:3:9: an instance array without both its bounds",
+                    "top.v:4:8: an instance array without both its bounds",
+                ]
+            );
+        }
+        for index in 0..3 {
+            for name in ["u", "b"] {
+                let path = format!("top.{name}[{index}]");
+                assert_eq!(found.design.find(&path).is_some(), shorthand, "{path}");
+            }
+            for name in ["v", "c"] {
+                let path = format!("top.{name}[{index}]");
+                assert!(found.design.find(&path).is_some(), "{path}");
+            }
+        }
+    }
 }
