@@ -2330,13 +2330,10 @@ impl Builder {
             if !matches!(value, Value::Error) {
                 self.defparam_targets
                     .insert(index, self.scopes[target].scope.node.clone());
-                found
-                    .entry(self.scope_key(target))
-                    .or_default()
-                    .insert(
-                        last.clone(),
-                        (index, value, untyped_two_state.unwrap_or(false)),
-                    );
+                found.entry(self.scope_key(target)).or_default().insert(
+                    last.clone(),
+                    (index, value, untyped_two_state.unwrap_or(false)),
+                );
             }
         }
         self.defparam_values = found;
