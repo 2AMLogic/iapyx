@@ -395,6 +395,48 @@ fn an_unknown_bit_propagates_through_a_constant_expression() {
     assert_eq!(decimal(&design, "top", "B"), "5");
 }
 
+/// A value that is not two-state prints with `%0d` as Icarus Verilog 13.0
+/// and Verilator 5.054 print it: `x` when every bit is `x`, `X` when some
+/// are, `z` when every bit is `z` and `Z` when some are and none is `x`, so
+/// that one with `x` and `z` prints `X`.
+#[test]
+fn format_decimal_prints_the_letter_case_of_a_value_with_unknown_bits() {
+    let design = design(concat!(
+        "module top;\n",
+        "  localparam A1 = 4'bx, A2 = 4'bx1, A3 = 4'bx000, A4 = 4'bxz;\n",
+        "  localparam A5 = 4'bz, A6 = 4'bz1, A7 = 8'b0000_z0x1;\n",
+        "  localparam B1 = 4'bxxzz, B2 = 4'bzx01, B3 = 4'bz000, B4 = 1'bx, B5 = 1'bz;\n",
+        "  initial $display(\"%m A1=%0d A2=%0d A3=%0d A4=%0d A5=%0d A6=%0d A7=%0d\",\n",
+        "                   A1, A2, A3, A4, A5, A6, A7);\n",
+        "endmodule\n",
+    ));
+    assert!(
+        design.diagnostics.is_empty(),
+        "{}",
+        design.render_diagnostics()
+    );
+    for (name, expected) in [
+        ("A1", "x"),
+        ("A2", "X"),
+        ("A3", "X"),
+        ("A4", "X"),
+        ("A5", "z"),
+        ("A6", "Z"),
+        ("A7", "X"),
+        ("B1", "X"),
+        ("B2", "X"),
+        ("B3", "Z"),
+        ("B4", "x"),
+        ("B5", "z"),
+    ] {
+        assert_eq!(decimal(&design, "top", name), expected, "{name}");
+    }
+    assert_eq!(
+        design.probe_lines().unwrap(),
+        ["top A1=x A2=X A3=X A4=X A5=z A6=Z A7=X"]
+    );
+}
+
 #[test]
 fn a_based_literal_keeps_its_size_its_sign_and_the_bits_of_its_digits() {
     use iapyx_value::Sign;
@@ -1196,7 +1238,7 @@ fn declared_signing_two_state_types_and_unsized_literals_set_parameter_values() 
         ("B", "255"),
         ("C", "-1"),
         ("D", "5"),
-        ("E", "x"),
+        ("E", "X"),
         ("F", "255"),
         ("G", "32"),
         ("H", "1"),
@@ -1803,7 +1845,7 @@ fn integral_casts_use_context_and_clog2_uses_the_full_unsigned_vector() {
         ("ROUND", "2"),
         ("NEG", "-2"),
         ("BYTE", "-123"),
-        ("INTEGER", "x"),
+        ("INTEGER", "X"),
         ("WIDE", "128"),
         ("POWER", "200"),
         ("ABOVE", "201"),
@@ -1925,7 +1967,7 @@ fn each_integer_type_keyword_gives_its_width_signing_and_state_to_parameters_and
     }
     // A packed range takes its state from the vector type keyword it
     // follows.
-    for (keyword, value) in [("bit", "2"), ("logic", "x"), ("reg", "x")] {
+    for (keyword, value) in [("bit", "2"), ("logic", "X"), ("reg", "X")] {
         let design = design(&format!(
             "module top; localparam {keyword} [1:0] R = 2'b1x; endmodule\n"
         ));
