@@ -5795,7 +5795,8 @@ fn a_configuration_declares_its_local_parameters_in_itself() {
     let unit = *design.symbols_of(design.unit()).get("t").unwrap();
     assert_eq!(target(&design, "t"), Target::Symbol(unit));
     // A local parameter is assigned a literal value (§33.4.3).
-    for (initializer, at) in [("P + 1", "P"), ("U", "U"), ("2 * 3", "2")] {
+    // A sign is one operator on a number: two are an expression.
+    for (initializer, at) in [("P + 1", "P"), ("U", "U"), ("2 * 3", "2"), ("- -1", "- -1")] {
         let program = format!(
             concat!(
                 "int U = 3;\n",
@@ -6072,6 +6073,148 @@ fn a_use_clause_of_a_configuration_overrides_parameters_of_the_cell_it_names() {
         4,
         "NOSUCH",
         &["`NOSUCH` is not declared"],
+    );
+}
+
+#[test]
+fn an_override_reads_the_names_the_configuration_does_not_declare_in_the_parent_of_the_instance() {
+    // The compilation unit that encloses the configuration does not hide the
+    // parent's declaration (§33.4.3).
+    let program = concat!(
+        "parameter WIDTH = 13;\n",
+        "config cfg;\n",
+        "  design top;\n",
+        "  instance top.a use .W(WIDTH);\n",
+        "endconfig\n",
+        "module top #(parameter type PT = int); parameter WIDTH = 8; leaf a(); sib s(); endmodule\n",
+        "module leaf #(parameter W = 1, parameter type T = int) (); endmodule\n",
+        "module sib #(parameter SIZE = 2) (); endmodule\n",
+    );
+    let top_width = |design: &Design| Target::Symbol(symbol_of(design, "top", "WIDTH"));
+    let design = resolve(program);
+    clean(&design);
+    assert_eq!(target(&design, "WIDTH"), top_width(&design));
+    // A name relative to the parent, a type parameter of the parent, and a
+    // cell rule whose only instance is in the parent.
+    let design = resolve(&program.replace(".W(WIDTH)", ".W(s.SIZE)"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "s.SIZE"),
+        Target::Symbol(symbol_of(&design, "sib", "SIZE"))
+    );
+    let design = resolve(&program.replace(".W(WIDTH)", ".T(PT)"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "PT"),
+        Target::Symbol(symbol_of(&design, "top", "PT"))
+    );
+    let design = resolve(&program.replace("instance top.a use", "cell leaf use"));
+    clean(&design);
+    assert_eq!(target(&design, "WIDTH"), top_width(&design));
+    // A local parameter of the configuration is found first.
+    let design =
+        resolve(&program.replace("config cfg;\n", "config cfg;\n  localparam WIDTH = 4;\n"));
+    clean(&design);
+    assert_eq!(
+        target(&design, "WIDTH"),
+        Target::Symbol(symbol_of(&design, "cfg", "WIDTH"))
+    );
+    // A name neither declares is not declared.
+    an_error_at(
+        &program.replace(".W(WIDTH)", ".W(NOSUCH)"),
+        4,
+        "NOSUCH",
+        &["`NOSUCH` is not declared"],
+    );
+}
+
+#[test]
+fn a_hierarchical_identifier_in_an_override_names_a_design_parameter() {
+    let program = concat!(
+        "parameter UNIT_IDX = 1;\n",
+        "config cfg;\n",
+        "  localparam K = 1;\n",
+        "  design top;\n",
+        "  instance top.a use .W(top.WIDTH);\n",
+        "endconfig\n",
+        "module top; parameter WIDTH = 8; parameter FLAGS = 4'b0101; int dynamic_value;\n",
+        "  leaf a(); sib bank [1:0] ();\n",
+        "  if (1) begin : g localparam K = 3; end\n",
+        "endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+        "module sib #(parameter SIZE = 2) (); endmodule\n",
+    );
+    let with = |value: &str| program.replace("top.WIDTH", value);
+    for value in ["top.WIDTH", "top.FLAGS[1]", "top.FLAGS[K]"] {
+        clean(&resolve(&with(value)));
+    }
+    let design = resolve(program);
+    assert_eq!(
+        target(&design, "top.WIDTH"),
+        Target::Symbol(symbol_of(&design, "top", "WIDTH"))
+    );
+    for (value, at, expected) in [
+        ("top.g.K", "g", "resolves through the generate block"),
+        (
+            "top.bank[0].SIZE",
+            "bank",
+            "resolves through the arrayed instance `bank`",
+        ),
+        (
+            "top.FLAGS[UNIT_IDX]",
+            "[UNIT_IDX]",
+            "is not a literal or a local parameter of the configuration",
+        ),
+        ("top.dynamic_value", "dynamic_value", "not a parameter"),
+    ] {
+        an_error_at(&with(value), 5, at, &[expected]);
+    }
+}
+
+#[test]
+fn only_a_built_in_constant_system_function_is_called_in_an_override() {
+    let program = concat!(
+        "config cfg;\n",
+        "  design top;\n",
+        "  instance top.a use .W($clog2(8));\n",
+        "endconfig\n",
+        "module top; leaf a(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+        "function int cf(int n); return n + 1; endfunction\n",
+    );
+    clean(&resolve(program));
+    an_error_at(
+        &program.replace("$clog2(8)", "cf(1)"),
+        3,
+        "cf",
+        &["`cf` is called in the value of an override"],
+    );
+}
+
+#[test]
+fn an_override_only_use_clause_takes_the_configuration_suffix_of_the_cell_it_selects() {
+    let program = concat!(
+        "config cfg;\n",
+        "  design top;\n",
+        "  instance top.a use .W(4):config;\n",
+        "endconfig\n",
+        "config leaf; design leaf; endconfig\n",
+        "module top; leaf a(); endmodule\n",
+        "module leaf #(parameter W = 1) (); endmodule\n",
+    );
+    clean(&resolve(program));
+    clean(&resolve(
+        &program.replace("instance top.a use", "cell leaf use"),
+    ));
+    // The configuration of that name shall exist.
+    let missing = program.replace("config leaf; design leaf; endconfig\n", "");
+    an_error_at(&missing, 3, "use", &["`leaf` names no configuration"]);
+    // A suffix with nothing to bind is still reported.
+    error_at(
+        &program.replace(".W(4)", ""),
+        3,
+        "use",
+        &["a use clause of a configuration names no cell"],
     );
 }
 
