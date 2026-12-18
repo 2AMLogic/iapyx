@@ -459,7 +459,12 @@ impl Evaluator<'_> {
             .find(|child| child.kind() == SyntaxKind::DATA_TYPE);
         match written {
             Some(node) => Evaluated::new(self.data_type(&node), None),
-            None => self.argument(arg, SELF, false),
+            None => match arg.expr() {
+                Some(ast::Expr::Node(ast::ExprKind::Type(reference))) => {
+                    Evaluated::new(self.type_reference(reference.syntax()), None)
+                }
+                _ => self.argument(arg, SELF, false),
+            },
         }
     }
 

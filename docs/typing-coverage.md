@@ -83,14 +83,14 @@ reported as unsupported where it is written.
 | 1800-2017 | Annex A.8.1, A.8.4; §11.4.12, §11.5.1 | The one select after a concatenation and after a replication: a bit select, a part select and an indexed part select of the operands as one unsigned vector, unsigned and of the select's width, extended to its context as a leaf; a position outside the vector, and every position of an unknown index, reads `0` when every operand is two-state and `x` otherwise | done | | `concat`, `replication`, `selected` | `tests/typing_sv.rs::a_select_after_a_concatenation_or_a_replication_reads_one_unsigned_vector`, `tests/typing_sv.rs::concatenation_selects_preserve_the_state_type_of_the_operands`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §20.6.2, §20.9 | `$bits` of a fixed-size bit-stream expression or type; `$countones`, `$onehot`, `$onehot0`, `$isunknown`; `$countbits` with the control bits `'0`, `'1`, `'x` and `'z`, a control expression read by its least significant bit, and an `int` for the count | partial | an `unpacked operand of a bit-vector query`, reported as unsupported at the operand | `bits_function`, `bit_query`, `countbits` | `tests/typing_sv.rs::bits_requires_a_bit_stream_type`, `tests/typing_sv.rs::bit_query_functions`, `tests/typing_sv.rs::countbits_counts_the_bits_a_control_bit_names`, `tests/typing_sv.rs::countbits_typing_reports_invalid_calls`, `tests/typing_sv.rs::countbits_typing_checks_every_control`, `tests/typing_sv.rs::countbits_typing_reads_a_string_literal_control_both_ways`, `tests/typing_sv.rs::countbits_typing_matches_the_name_as_written`, `tests/typing_sv.rs::countbits_typing_reports_an_unpacked_operand_as_unsupported`, `tests/typing_sv.rs::bit_query_typing_reports_an_unpacked_operand_as_unsupported`, `tests/typing_sv.rs::bit_query_typing_reports_a_real_operand_at_the_operand`, `tests/typing_sv.rs::array_query_functions_read_the_dimensions`, `tests/typing_sv.rs::bits_and_array_queries_take_a_type_keyword`, `tests/typing_differential.rs::known_expressions_match_both_references` |
 | 1800-2017 | §13.4 | Constant functions of IEEE 1800: ports in the header, default arguments, declarations with initial values, `for` with a declaration, compound assignment, `++`, `return`; an assignment to a member of a local struct, to a member of a struct that is an element of an array, to a member of a packed struct as a part select of its bits, to a member nested in either, with a select inside the member, by a compound assignment or `++`, and with a whole struct assigned before or after; an index before the member that names no element gives no member a value, and the right-hand side is still read in the member's type; a `foreach`: each loop variable takes, in nested loops, the indices of one dimension of an array the function names, from the left bound of its range to its right bound, over a fixed-size unpacked array of one or more dimensions, over an argument, over a constant of the scope, over a member of a struct or an element of an array a path names, and over the packed dimensions of an integral value, an integer atom type having the implicit range of its width and an enum the range of its base; an empty loop variable skips its dimension, fewer loop variables than dimensions iterate the first ones only, a header that names none runs the body not at all, a loop variable is an `int` of its loop alone and its value at the end of a pass gives the next index, more loop variables than dimensions are an error, and a second loop variable of one name is an error at the second | partial | a `foreach` over a dynamic array, a queue or an associative array | `call_function`, `frame`, `selection_path`, `store`, `member_selection`, `foreach_loop`, `foreach_level`, `foreach_dimensions` | `tests/typing_sv.rs::constant_functions_of_ieee_1800`, `tests/typing_sv.rs::calls_bind_actuals_to_formals_in_both_typing_modes`, `tests/typing_sv.rs::function_defaults_follow_the_declared_type`, `tests/typing_sv.rs::nested_packed_assignments_update_only_the_selected_bits`, `tests/typing_sv.rs::a_constant_function_assigns_a_member_of_a_struct`, `tests/typing_sv.rs::writes_to_struct_members_report_their_target`, `tests/typing_sv.rs::struct_member_writes_check_assignment_compatibility`, `tests/typing_sv.rs::constant_array_writes_diagnose_values_above_the_allocation_limit`, `tests/typing_differential.rs::struct_member_assignments_match_both_references`, `tests/typing_sv.rs::a_constant_function_iterates_with_foreach`, `tests/typing_differential.rs::foreach_loops_match_both_references`, `tests/typing_differential.rs::foreach_loops_of_several_dimensions_match_verilator` |
-| 1800-2017 | §6.23 | `type ( expression )` as a data type | not started | `type ( expression )` | | |
+| 1800-2017 | §6.23 | A type reference in a declaration or cast takes the self-determined type of an unevaluated expression or the data type written as its operand. It preserves declared bounds, signing and aggregate identity. Hierarchical names and elements of dynamic objects are illegal in the expression. | partial | `comparison of type references` | `type_reference`, `path`, `selection` | `tests/typing_sv.rs::type_references_use_the_operand_type_without_reading_its_value`, `tests/typing_sv.rs::type_references_preserve_array_bounds_members_and_enum_identity`, `tests/typing_sv.rs::type_reference_errors_point_to_the_invalid_operand_or_declaration`, `tests/typing_differential.rs::type_reference_declarations_match_verilator` |
 | 1800-2017 | §8, §25 | Classes, virtual classes and interfaces as types | not started | `class`, `virtual` interface | | |
 | 1800-2017 | §18 | Randomize and its constraints | not started | `randomize` | | |
 | 1364-2005, 1800-2017 | §4.3, §26 | A name or a type in another scope: a hierarchical name, a name qualified by a package | not started | a `hierarchical name`, a `type in another scope` | | |
 
 ## Totals
 
-54 rows: 41 done, 8 partial, 5 not started.
+54 rows: 41 done, 9 partial, 4 not started.
 
 ## Reference disagreements
 
@@ -318,6 +318,22 @@ case on a union array.
 An ordinary slice of a `[1:0]` array of `logic signed [3:0]` follows the
 signed structs above: `SE[1:0] < 0` is false in Verilator 5.054 and in this
 crate, and true in Icarus Verilog 13.0.
+
+### Type references in declarations
+
+IEEE 1800-2017 §6.23 permits an expression's type in a declaration or cast.
+Icarus Verilog 13.0 rejects `typedef type(sample) sample_t;` at the type
+reference. Verilator 5.054 accepts it and checks the bounds, widths, signs
+and cast values in `type_reference_declarations_match_verilator`.
+Verilator also accepts `type(sample) v;` and `typedef type(q[0]) t;` for
+a queue `q`. This crate diagnoses both. Section 6.23 requires `var` for
+the variable declaration and forbids elements of dynamic objects in the
+operand.
+
+The reference uses the same expression typing as the rest of the evaluator.
+For two `bit [7:0]` variables, `type(a+b)` currently gives `logic [7:0]`
+here and `bit [7:0]` in Verilator 5.054. Issue #350 tracks state propagation
+through computed expressions (§11.3.4).
 
 ### Array queries with a type argument
 
