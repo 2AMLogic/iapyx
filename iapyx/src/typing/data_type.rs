@@ -447,6 +447,12 @@ impl ArrayType {
         (layers.flat_map(|array| &array.dims), base)
     }
 
+    /// The type of the elements once every dimension, through typedef
+    /// layers, is indexed away.
+    pub fn base_element(&self) -> &DataType {
+        self.shape().1
+    }
+
     /// The number of elements of a fixed-size array; `None` when any
     /// dimension is not fixed.
     pub fn element_count(&self) -> Option<u128> {
