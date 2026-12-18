@@ -21,7 +21,7 @@
 use iapyx_syntax::ast::{AstNode, BinaryExpr, ConditionalExpr, Expr, UnaryExpr};
 use iapyx_syntax::SyntaxKind::*;
 use iapyx_syntax::{Language, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken, TextRange};
-use iapyx_value::{vec4::lanes_for, width, width::expression_sign, Bit, Sign, Vec4};
+use iapyx_value::{width, width::expression_sign, Bit, Sign, Vec4};
 
 use super::param;
 use super::value::Value;
@@ -1642,64 +1642,6 @@ fn cast(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
     }
 }
 
-/// A real rounded to an integer, to the nearest, away from zero at a half
-/// (IEEE 1364-2005 §4.8.2).
-pub fn round_real(real: f64) -> i128 {
-    if real >= 0.0 {
-        (real + 0.5).floor() as i128
-    } else {
-        (real - 0.5).ceil() as i128
-    }
-}
-
-/// The bits of a real converted to an integral value `width` bits wide:
-/// rounded to the nearest integer, away from zero at a half (IEEE
-/// 1364-2005 §4.8.2), then written in two's complement, which extends a
-/// negative value with ones and keeps the low `width` bits (§5.4.1). The
-/// integer is taken from the real's significand, so it is exact at every
-/// width and is never cut off at 128 bits; the reference simulators
-/// convert a real without that limit too. A NaN or an infinity is no
-/// integer: every bit is `x`, or `0` in a two-state type (IEEE 1800
-/// §6.11.2).
-pub fn real_bits(real: f64, width: u32, two_state: bool) -> Vec4 {
-    if !real.is_finite() {
-        return if two_state {
-            Vec4::zero(width)
-        } else {
-            Vec4::unknown(width)
-        };
-    }
-    let magnitude = real.round().abs();
-    // A real of a magnitude below 2^53 is the rounded integer itself; a
-    // larger one is an integer already, its significand times a power of
-    // two.
-    let (significand, shift) = if magnitude < 9_007_199_254_740_992.0 {
-        (magnitude as u64, 0)
-    } else {
-        let bits = magnitude.to_bits();
-        (
-            (1u64 << 52) | bits & ((1u64 << 52) - 1),
-            ((bits >> 52) & 0x7ff) - 1075,
-        )
-    };
-    let mut limbs = vec![0u64; lanes_for(width)];
-    let (whole, part) = (shift / 64, shift % 64);
-    if let Some(limb) = limbs.get_mut(whole as usize) {
-        *limb = significand << part;
-    }
-    if part != 0 {
-        if let Some(limb) = limbs.get_mut(whole as usize + 1) {
-            *limb = significand >> (64 - part);
-        }
-    }
-    let bits = Vec4::from_value(width, &limbs);
-    if real < 0.0 {
-        bits.neg(width, Sign::Unsigned)
-    } else {
-        bits
-    }
-}
-
 /// The token of the string literal an argument is, alone or in its
 /// parentheses; `None` for any other argument, a parameter of the string
 /// type among them.
@@ -1974,12 +1916,22 @@ fn call(cx: &mut impl Constants, node: &SyntaxNode) -> Value {
                 Some(logarithm) => Value::integer(logarithm),
                 None => Value::Int(Vec4::unknown(32), Sign::Signed),
             },
-            Value::Real(real) => Value::integer(
-                round_real(real)
-                    .saturating_sub(1)
-                    .checked_ilog2()
-                    .map_or(0, |bits| i128::from(bits) + 1),
-            ),
+            // A real is rounded to an integer first, and the bits of that
+            // integer are counted at any magnitude, not through a 128-bit
+            // integer: a finite real rounds to less than 2^1024. A real
+            // above -0.5 rounds to a nonnegative integer.
+            Value::Real(real) if real.is_finite() && real > -0.5 => {
+                match clog2_of(&Vec4::from_real(1024, real, false)) {
+                    Some(logarithm) => Value::integer(logarithm),
+                    None => Value::Int(Vec4::unknown(32), Sign::Signed),
+                }
+            }
+            // The standard sets no value for a negative argument (IEEE
+            // 1364-2005 §17.11): 0. A NaN or an infinity names no integer
+            // to count: `x`, as Icarus Verilog 13.0 prints it; Verilator
+            // 5.054 prints 0.
+            Value::Real(real) if real.is_finite() => Value::integer(0),
+            Value::Real(_) => Value::Int(Vec4::unknown(32), Sign::Signed),
             _ => unsupported(cx, argument, "`$clog2` of a nonnumeric value"),
         },
         _ if name == "$bits" => match value {
