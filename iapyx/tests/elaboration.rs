@@ -2027,9 +2027,8 @@ fn a_select_after_a_parenthesized_expression_is_a_syntax_error() {
 /// `{2{ {0{A}}, B }}` in both languages, and reject `{0{A}}`, `{ {0{A}} }`,
 /// `{ ({0{A}}) }`, `{ {0{A}}, {0{B}} }`, `{3{ {0{A}} }}` and a real among
 /// the operands of a replication with a count of zero. The operand of no
-/// bits leaves the state type of the vector to the operands that remain; a
-/// replication with a positive count, as any other operand that is not a
-/// name of a constant, still counts as four-state.
+/// bits leaves the state type of the vector to the operands that remain.
+/// A replication with a positive count carries its operands' state type.
 #[test]
 fn a_select_after_a_concatenation_or_a_replication_is_read() {
     let top = concat!(
@@ -2049,6 +2048,7 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
         "  localparam Z8 = {2{ {0{A}}, T }}[16];\n",
         "  localparam Z9 = {3{ {0{A}}, {0{B}}, B, {0{A}} }};\n",
         "  localparam ZA = { ({0{A}}), B };\n",
+        "  localparam ZB = { {2{A}}, T }[24];\n",
         "  padded u0();\n",
         "  padded #(.N(2)) u2();\n",
         "  padded #(.N(3)) u3();\n",
@@ -2086,11 +2086,12 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
         ("top.Z3", 8, "01011010"),
         ("top.Z4", 8, "01011010"),
         ("top.Z5", 1, "0"),
-        ("top.Z6", 1, "x"),
+        ("top.Z6", 1, "0"),
         ("top.Z7", 16, "1010010110100101"),
         ("top.Z8", 1, "0"),
         ("top.Z9", 24, "101001011010010110100101"),
         ("top.ZA", 8, "10100101"),
+        ("top.ZB", 1, "x"),
         ("top.u0.Z", 8, "10100101"),
         ("top.u2.Z", 10, "0010100101"),
         ("top.u3.Z", 11, "00010100101"),
@@ -2225,8 +2226,10 @@ fn a_select_after_a_concatenation_or_a_replication_is_read() {
 /// while C's declared logic type makes both `{A,C}` and `{C,A}` four-state.
 /// Selecting bit 16 distinguishes the types because §11.5.1 gives an
 /// invalid bit-select `0` or `x`. For `[9+:8]` iapyx reads the out-of-range
-/// bit as `0` in the two-state result and `x` in the mixed result. L1 exercises the
-/// four-state fallback for operands other than named constants.
+/// bit as `0` in the two-state result and `x` in the mixed result. L1 is a
+/// literal operand, of a four-state type whatever its digits (§5.7); Verilator
+/// 5.054, which holds no `x`, reads `00101101` for it. Operands that are not
+/// names are read by the test that follows.
 #[test]
 fn a_select_after_a_concatenation_of_two_state_constants_reads_zero_outside_it() {
     let top = concat!(
@@ -2328,6 +2331,171 @@ fn a_select_after_a_concatenation_of_two_state_constants_reads_zero_outside_it()
             diagnostic.message
         );
         assert!(found.has_errors(), "{initializer}");
+    }
+}
+
+/// An operand of a concatenation that is not a name of a constant has the
+/// type of its own expression. Under iapyx's interpretation of IEEE
+/// 1800-2017 §11.4.12 and §6.11.2, an operator, a select, a nested
+/// concatenation and a nested replication over two-state constants give a
+/// two-state type, so a select after the concatenation reads `0` outside
+/// the vector. An operand that reads a four-state constant, whose value
+/// holds an unknown bit or whose type the evaluator does not read, a call
+/// to a system function or to a constant function, gives a four-state type,
+/// and the select reads `x`. A number literal standing as an operand is
+/// four-state whatever its digits (§5.7), which is L1 in the test above.
+/// Verilator 5.054, which holds no `x`, reads `00101101` for R1 to R3 and
+/// `01010010` for R4, a select wholly outside the vector; Icarus Verilog
+/// 13.0 reports a syntax error at each select.
+#[test]
+fn a_select_after_a_concatenation_reads_the_type_of_each_two_state_operand() {
+    let top = concat!(
+        "module inner #(parameter V = 0); endmodule\n",
+        "module top;\n",
+        "  localparam bit [7:0] A = 8'h5A, B = 8'hA5;\n",
+        "  localparam logic [7:0] C = 8'h5A;\n",
+        "  localparam logic L = 1'b1;\n",
+        "  localparam string S = \"Z\";\n",
+        "  localparam byte unsigned CH = S[0];\n",
+        "  function automatic bit [7:0] mask();\n",
+        "    mask = 8'h5A;\n",
+        "  endfunction\n",
+        "  localparam R1 = {A + 8'd0, B}[9+:8];\n",
+        "  localparam R2 = {A[7:0], B}[9+:8];\n",
+        "  localparam R3 = { {A, B} }[9+:8];\n",
+        "  localparam R4 = { 2{ {A, B} } }[33+:8];\n",
+        "  localparam R5 = { {A + 8'd0, B} }[9+:8];\n",
+        "  localparam R6 = {2{A + 8'd0}}[17:9];\n",
+        "  localparam R7 = { {2{A, B}} }[33+:8];\n",
+        "  localparam R8 = { ~A, B }[9+:8];\n",
+        "  localparam R9 = { (A[3:0]), (B[3:0]) }[6+:4];\n",
+        "  localparam R10 = { A ? B : A, B }[9+:8];\n",
+        "  localparam R11 = {S[0], B}[9+:8];\n",
+        "  localparam R12 = {CH, B}[9+:8];\n",
+        "  localparam R13 = { A ? A : B, B }[9+:8];\n",
+        "  localparam R14 = {(A:A:A), B}[9+:8];\n",
+        "  localparam R15 = {(8'h01 / (8'hff + 8'h01)) & 16'd0, B}[17+:16];\n",
+        "  localparam S11 = {L ? A : B, B}[9+:8];\n",
+        "  localparam S12 = {$bits(B) ? A : B, B}[9+:8];\n",
+        "  localparam S13 = {(A:8'h5a:A), B}[9+:8];\n",
+        "  localparam S14 = {(A / 8'd0) ? A : A, B}[9+:8];\n",
+        "  localparam S15 = {(A / 8'd0) & 8'd0, B}[9+:8];\n",
+        "  localparam S16 = {((A / 8'd0) !== 8'h00), B}[8+:2];\n",
+        "  localparam S17 = {((A / 8'd0) || A), B}[8+:2];\n",
+        "  localparam S18 = {(&((A / 8'd0) & 8'hfe)), B}[8+:2];\n",
+        "  localparam S19 = {(A >> ((A / 8'd0) & 8'd0)), B}[9+:8];\n",
+        "  localparam S1 = {A + C, B}[9+:8];\n",
+        "  localparam S2 = { {A + 8'd0, C}, B }[25:18];\n",
+        "  localparam S3 = { {A, C}, B }[25:18];\n",
+        "  localparam S4 = { {2{A + C}} }[9+:8];\n",
+        "  localparam S5 = { A + 8'hx0, B }[9+:8];\n",
+        "  localparam S6 = { A / 8'd0, B }[9+:8];\n",
+        "  localparam S7 = { $bits(A), B }[40+:8];\n",
+        "  localparam S8 = { A + $bits(A), B }[48+:8];\n",
+        "  localparam S9 = { mask(), B }[9+:8];\n",
+        "  localparam S10 = { A + mask(), B }[9+:8];\n",
+        "  wire [{A + 8'd0, B}[17:9]:0] w;\n",
+        "  inner #({ {A, B} }[9+:8]) u();\n",
+        "  if ({A[7:0], B}[16] == 1'b0) begin : taken end else begin : skipped end\n",
+        "endmodule\n",
+    );
+    let found = systemverilog(top);
+    assert!(found.diagnostics.is_empty(), "{}", found.render());
+    assert!(found.design.is_complete());
+    let integer = |path: &str| match &found.design.object(object(&found, path)).kind {
+        ObjKind::Param {
+            value: Some(Const::Int { value, .. }),
+            ..
+        } => (value.width(), value.clone()),
+        other => panic!("`{path}` is {other:?}"),
+    };
+    for (path, width, expected) in [
+        ("top.R1", 8, "00101101"),
+        ("top.R2", 8, "00101101"),
+        ("top.R3", 8, "00101101"),
+        ("top.R4", 8, "00000000"),
+        ("top.R5", 8, "00101101"),
+        ("top.R6", 9, "000101101"),
+        ("top.R7", 8, "00000000"),
+        ("top.R8", 8, "01010010"),
+        ("top.R9", 4, "0010"),
+        ("top.R10", 8, "01010010"),
+        ("top.R11", 8, "00101101"),
+        ("top.R12", 8, "00101101"),
+        ("top.R13", 8, "00101101"),
+        ("top.R14", 8, "00101101"),
+        ("top.R15", 16, "0000000000000000"),
+        ("top.S11", 8, "x0101101"),
+        ("top.S12", 8, "x0101101"),
+        ("top.S13", 8, "x0101101"),
+        ("top.S14", 8, "x0101101"),
+        ("top.S15", 8, "x0000000"),
+        ("top.S16", 2, "x1"),
+        ("top.S17", 2, "x1"),
+        ("top.S18", 2, "x0"),
+        ("top.S19", 8, "x0101101"),
+        ("top.S1", 8, "x1011010"),
+        ("top.S2", 8, "xx010110"),
+        ("top.S3", 8, "xx010110"),
+        ("top.S4", 8, "x1011010"),
+        ("top.S5", 8, "xxxxxxxx"),
+        ("top.S6", 8, "xxxxxxxx"),
+        ("top.S7", 8, "xxxxxxxx"),
+        ("top.S8", 8, "xxxxxxxx"),
+        ("top.S9", 8, "x0101101"),
+        ("top.S10", 8, "x1011010"),
+        ("top.u.V", 8, "00101101"),
+    ] {
+        assert_eq!(
+            integer(path),
+            (width, Vec4::parse(expected).unwrap()),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        found
+            .design
+            .r#type(found.design.object(object(&found, "top.w")).ty)
+            .packed,
+        vec![Dim::new(45, 0)]
+    );
+    assert!(found.design.find("top.taken").is_some());
+    assert!(found.design.find("top.skipped").is_none());
+}
+
+#[test]
+fn a_select_after_a_concatenation_accounts_for_both_conditional_arms() {
+    for (expression, expected) in [
+        ("{YES ? A : (A / ZERO), B}[9+:8]", "x0101101"),
+        ("{YES ? A : {A / ZERO}, B}[9+:8]", "x0101101"),
+        ("{NO ? (A / ZERO) : A, B}[9+:8]", "x0101101"),
+        ("{NO ? {A / ZERO} : A, B}[9+:8]", "x0101101"),
+        ("{YES ? ((A / ZERO) & ZERO) : ZERO, B}[16]", "x"),
+        ("{NO ? ((A / ZERO) & ZERO) : ZERO, B}[16]", "x"),
+        ("{YES ? A : B, B}[9+:8]", "00101101"),
+        ("{NO ? A : B, B}[9+:8]", "01010010"),
+        // At the enclosing 16-bit width the divisor is 256, so neither arm produces X.
+        (
+            "{(YES ? A : A / (8'hff + 8'd1)) + 16'd0, B}[9+:16]",
+            "0000000000101101",
+        ),
+    ] {
+        let found = systemverilog(&format!(
+            "module top;
+               localparam bit [7:0] A = 8'h5a, B = 8'ha5, ZERO = 0;
+               localparam bit YES = 1, NO = 0;
+               localparam Q = {expression};
+             endmodule"
+        ));
+        assert!(
+            found.diagnostics.is_empty(),
+            "{expression}: {}",
+            found.render()
+        );
+        let Some(Const::Int { value, .. }) = top_parameter(&found, "Q") else {
+            panic!("expected an integral parameter for {expression}")
+        };
+        assert_eq!(value, Vec4::parse(expected).unwrap(), "{expression}");
     }
 }
 
