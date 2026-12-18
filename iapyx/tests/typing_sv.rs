@@ -11627,6 +11627,48 @@ fn bits_requires_a_bit_stream_type() {
         .any(|msg| msg.contains("bit-stream") && msg.contains("real")));
 }
 
+/// `$bits` of a net or a variable is the width of its declared type: the
+/// operand is typed and not evaluated (IEEE 1800-2017 §11.2.1, §20.6.2),
+/// alone, selected, concatenated, an unpacked array and an integer atom type.
+#[test]
+fn bits_of_a_net_or_a_variable_reads_the_declared_type() {
+    let scope = scope_of_sv(
+        "parameter W = 8; wire [7:0] n; logic [4:0] v; wire [W-1:0] wide; \
+         wire [3:0] a [0:2]; wire scalar; int i; byte b; time t; longint l;",
+    );
+    for (expression, bits) in [
+        ("$bits(n)", 8),
+        ("$bits(v)", 5),
+        ("$bits(wide)", 8),
+        ("$bits(n[3:1])", 3),
+        ("$bits({n, v})", 13),
+        ("$bits(n + v)", 8),
+        ("$bits(a)", 12),
+        ("$bits(a[1])", 4),
+        ("$bits(scalar)", 1),
+        ("$bits(i)", 32),
+        ("$bits(b)", 8),
+        ("$bits(t)", 64),
+        ("$bits(l)", 64),
+    ] {
+        assert_eq!(
+            typed_sv(&scope, expression),
+            DataType::int(),
+            "{expression}"
+        );
+        assert_eq!(
+            eval_sv(&scope, expression).to_i128(),
+            Some(bits),
+            "{expression}"
+        );
+    }
+    assert_eq!(eval_sv(&scope, "$bits(n) * 2").to_i128(), Some(16));
+    // The value of a net or a variable is not a constant expression.
+    let mut diagnostics = Diagnostics::new();
+    assert!(eval_sv_diags(&scope, "v", &mut diagnostics).is_none());
+    assert!(!diagnostics.errors().is_empty(), "{:?}", diagnostics.all());
+}
+
 /// A system function that is not a constant one still has a type, so a
 /// variable or net initializer that calls it type-checks (IEEE 1800-2017
 /// §20.15, §20.3); only a constant context reports it.

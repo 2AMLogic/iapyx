@@ -1047,11 +1047,8 @@ impl eval::Constants for RangeConstants<'_, '_> {
         constant
     }
 
-    fn specparam_bits(
-        &mut self,
-        node: &SyntaxNode,
-    ) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
-        super::plan::specparam_bits_resolved(self.elaborator.hierarchy, self.ctx.plan_scope, node)
+    fn operand_bits(&mut self, node: &SyntaxNode) -> Option<Result<u32, iapyx_syntax::Diagnostic>> {
+        super::plan::operand_bits_resolved(self.elaborator.hierarchy, self.ctx.plan_scope, node)
     }
 
     fn constant_function(
