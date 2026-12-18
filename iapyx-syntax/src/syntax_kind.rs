@@ -654,6 +654,10 @@ pub enum SyntaxKind {
     CONFIG_USE,
     /// A `cell [.lib] [design]` reference in a configuration.
     CELL_REF,
+    /// The parameter overrides of a use clause of a configuration (§A.1.5).
+    CONFIG_PARAM_LIST,
+    /// One override of that list: `name = value` or `.name(value)`.
+    CONFIG_PARAM,
     /// A list of comma-separated elements.
     LIST,
     /// A parenthesised list `( ... )` not covered by a more specific kind.

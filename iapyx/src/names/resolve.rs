@@ -3357,6 +3357,11 @@ impl Builder {
                 );
             }
         }
+        // The local parameters of the configuration (IEEE 1800 §33.4.3):
+        // what their types and their values name is read in it.
+        for param in config.localparams() {
+            self.walk(scope, file, param.syntax());
+        }
         let mut default_liblist: Option<TextRange> = None;
         // The instance paths a use clause binds to a configuration, and the
         // cells whose instances one binds (§33.4.2).
@@ -3541,6 +3546,32 @@ impl Builder {
                 break;
             }
         }
+        // `endconfig [ : config_identifier ]` (A.1.5): the label is the name
+        // of the configuration it closes.
+        let label = config
+            .syntax()
+            .children_with_tokens()
+            .skip_while(|element| element.kind() != KW_endconfig)
+            .filter_map(|element| match element {
+                SyntaxElement::Node(node) if node.kind() == NAME => Some(node),
+                _ => None,
+            })
+            .next();
+        if let Some(node) = label {
+            let named = path::identifier(&node).is_some_and(|label| label == name);
+            if !named {
+                self.error(
+                    file,
+                    node.text_range(),
+                    format!(
+                        "`{}` does not name the configuration `{name}` it closes: the label of `endconfig` is the name of the configuration (A.1.5)",
+                        node.text()
+                    ),
+                );
+            }
+            let symbol = named.then(|| self.element_symbol(element)).flatten();
+            self.connection_reference(scope, file, node, symbol);
+        }
     }
 
     /// The cell a `[library .] cell` reference of a configuration names
@@ -3671,7 +3702,8 @@ impl Builder {
     /// The names of a use clause of a configuration (IEEE 1800 §33.4.1.6):
     /// the cell an instance or a cell is bound to, a module, a primitive, an
     /// interface, a program or a configuration, and with `:config` a
-    /// configuration. The element the clause binds to.
+    /// configuration. The element the clause binds to. Its parameter
+    /// overrides are read in the configuration (§33.4.3).
     fn config_use(
         &mut self,
         at: TextRange,
@@ -3689,13 +3721,15 @@ impl Builder {
                 at,
                 "a use clause of a configuration names no cell (§33.4.1.6)".to_owned(),
             );
+            self.config_overrides(None, use_clause, file, scope);
             return None;
         };
         let config = use_clause
             .children_with_tokens()
             .any(|element| element.kind() == COLON);
-        let found = self.config_cell(&names, file, scope, config)?;
-        if !is_bindable(self.elements[found].kind) {
+        let found = self.config_cell(&names, file, scope, config);
+        let bound = found.filter(|&found| is_bindable(self.elements[found].kind));
+        if let Some(found) = found.filter(|_| bound.is_none()) {
             self.error(
                 file,
                 last.range,
@@ -3705,9 +3739,73 @@ impl Builder {
                     self.elements[found].kind.with_article()
                 ),
             );
-            return None;
         }
-        Some(found)
+        // A clause with `:config` binds an instance to a configuration, and
+        // no clause of the standard says what its overrides name.
+        self.config_overrides(bound.filter(|_| !config), use_clause, file, scope);
+        bound
+    }
+
+    /// The parameter overrides of a use clause (IEEE 1800 §33.4.3, A.1.5):
+    /// each names a parameter of the cell the clause binds to, and a local
+    /// parameter is one that cannot be overridden; its value is read in the
+    /// configuration. With `bound` `None` the values are read and the names
+    /// are not compared.
+    fn config_overrides(
+        &mut self,
+        bound: Option<ElementId>,
+        use_clause: &SyntaxNode,
+        file: FileId,
+        scope: ScopeId,
+    ) {
+        let Some(list) = use_clause.child_node(CONFIG_PARAM_LIST) else {
+            return;
+        };
+        let body = bound.map(|cell| self.elements[cell].scope);
+        let cell = bound.map(|cell| self.elements[cell].name.clone());
+        for param in ast::ConfigParam::from_list(&list) {
+            let node = param.syntax();
+            if let Some(name) = node.child_node(NAME) {
+                let text = path::identifier(&name).unwrap_or_default();
+                let declared = body.and_then(|body| self.scopes[body].symbols.get(&text).copied());
+                let symbol = match declared.map(|id| &self.symbols[id].kind) {
+                    Some(SymbolKind::Param { local } | SymbolKind::TypeParam { local }) => {
+                        if *local {
+                            self.error(
+                                file,
+                                name.text_range(),
+                                format!(
+                                    "local parameter `{text}` of `{}` cannot be overridden",
+                                    cell.as_deref().unwrap_or_default()
+                                ),
+                            );
+                        }
+                        declared
+                    }
+                    _ => {
+                        if let Some(cell) = &cell {
+                            self.error(
+                                file,
+                                name.text_range(),
+                                format!("parameter `{text}` is not declared by `{cell}`"),
+                            );
+                        }
+                        None
+                    }
+                };
+                if matches!(
+                    symbol.map(|id| &self.symbols[id].kind),
+                    Some(SymbolKind::TypeParam { .. })
+                ) {
+                    let argument = param.argument();
+                    self.check_type_value(scope, file, &argument);
+                }
+                self.connection_reference(scope, file, name, symbol);
+            }
+            if let Some(value) = param.value() {
+                self.walk(scope, file, &value);
+            }
+        }
     }
 
     /// The instance path of an instance clause after its first name (IEEE
@@ -5219,6 +5317,14 @@ impl Builder {
         else {
             return;
         };
+        self.check_type_value(scope, file, &argument);
+    }
+
+    /// Checks the outer type of an override (§6.20.3): `argument` holds the
+    /// data type or the expression given to a type parameter, the argument
+    /// of a `.name(value)` or the `name = value` of a use clause of a
+    /// configuration read as Verilog-2005.
+    fn check_type_value(&mut self, scope: ScopeId, file: FileId, argument: &SyntaxNode) {
         let actual = if let Some(data_type) = argument.child_node(DATA_TYPE) {
             data_type
                 .child_node(CLASS_TYPE)
